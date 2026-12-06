@@ -1383,6 +1383,85 @@ fn guarded_width(solver: &mut Solver<B64>, ty_width: u32, yes: u64, no: u64) -> 
 }
 
 #[test]
+fn scalar_unique_width_skips_equal_output_combinations() {
+    if !resolver_test("scalar_unique_width_skips_equal_output_combinations") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        for deferred in [false, true] {
+            for (exclude_other, empty) in [(true, false), (false, false), (true, true)] {
+                let run = |enumerate| {
+                    let mut config = Config::new();
+                    config.solver_options.no_smt = no_smt;
+                    config.solver_options.finite_domain_enumeration = true;
+                    let context = Context::new(config);
+                    let mut solver = Solver::<B64>::new(&context);
+                    let site = SourceLoc::unknown();
+                    let lhs = solver.declare_bitvector(32, site);
+                    let rhs = solver.declare_bitvector(32, site);
+                    let literal = |value| bits64(value, 32);
+                    let eq = |sym, value| Eq(Box::new(Var(sym)), Box::new(literal(value)));
+                    for (sym, values) in [(lhs, [1, 2, 4, 8]), (rhs, [16, 32, 64, 8])] {
+                        solver.assert(
+                            values
+                                .into_iter()
+                                .map(|value| eq(sym, value))
+                                .reduce(|a, b| Or(Box::new(a), Box::new(b)))
+                                .unwrap(),
+                        );
+                    }
+                    let width = solver.define_bitvector(
+                        Bvadd(Box::new(literal(6)), Box::new(Bvand(Box::new(Var(lhs)), Box::new(Var(rhs))))),
+                        site,
+                    );
+                    // 任一输入组合都能与这个未解释谓词同真。全量枚举仍会为每组输入化简它。
+                    let predicate = solver.fresh();
+                    solver.add(Def::DeclareFun(predicate, vec![Ty::BitVec(32), Ty::BitVec(32)], Ty::Bool));
+                    solver.assert(App(predicate, vec![Var(lhs), Var(rhs)]));
+                    if exclude_other {
+                        solver.assert(not(And(Box::new(eq(lhs, 8)), Box::new(eq(rhs, 8)))));
+                    }
+                    if empty {
+                        solver.assert(Eq(
+                            Box::new(Bvadd(Box::new(Var(lhs)), Box::new(Var(rhs)))),
+                            Box::new(literal(255)),
+                        ));
+                    }
+                    if exclude_other && !empty && deferred && !no_smt {
+                        assert_eq!(solver.check_sat(site), SmtResult::Sat);
+                    }
+                    let check = |solver: &mut Solver<B64>| {
+                        STRUCTURAL_BOOLS.set(0);
+                        AST_SIMPLIFY_CALLS.set(0);
+                        NARROW_CALLS.set(0);
+                        if enumerate {
+                            assert_eq!(solver.resolve_scalar(width, site), FiniteDomain::Bounded(vec![literal(6)]));
+                        } else {
+                            let value = crate::primop::proven_symbolic_i128(width, solver, site).unwrap();
+                            assert_eq!(value, (exclude_other && !empty).then_some(6));
+                        }
+                        (NARROW_CALLS.get(), STRUCTURAL_BOOLS.get(), AST_SIMPLIFY_CALLS.get())
+                    };
+                    if deferred {
+                        solver.with_deferred_region_queries(check)
+                    } else {
+                        check(&mut solver)
+                    }
+                };
+                let counts = run(false);
+                if exclude_other && !empty && deferred && !no_smt {
+                    // 分别固定断言收窄、结构布尔判定和原生化简的次数。
+                    assert_eq!(run(true), (61, 64, 52));
+                    assert_eq!(counts, (0, 20, 39));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_resolver_arm_scope() {
     if !resolver_test("scalar_resolver_arm_scope") {
         return;

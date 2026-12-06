@@ -1521,7 +1521,10 @@ fn proven_symbolic_i128_in_scope<B: BV>(
 ) -> Result<Option<i128>, ExecError> {
     let Some(width) = solver.length(sym) else { return Ok(None) };
     use crate::smt::FiniteDomain;
-    let domain = solver.resolve_scalar_in_scope(sym, info, persist);
+    let domain = solver.resolve_unique_scalar(sym, info, persist);
+    if crate::executor::program_control::stopping() {
+        return Ok(None);
+    }
     match &domain {
         FiniteDomain::Known(values) | FiniteDomain::Bounded(values) if values.len() == 1 => {
             if matches!(&domain, FiniteDomain::Bounded(_)) && !solver.region_queries_deferred() {

@@ -448,10 +448,8 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         }
     }
 
-    fn enumerate_upper(&mut self, sym: Sym) -> Bound {
+    fn visit_upper(&mut self, sym: Sym, mut record: impl FnMut(Ast<'ctx>, Formula)) -> Option<()> {
         let root = self.build(&Exp::Var(sym))?;
-        let mut seen = HashMap::new();
-        let mut output = Vec::new();
         // 完整遍历才可使用上界。标量缓存保留原来的预算边界。
         let mut remaining = if self.loop_inputs { LOOP_PROOF_BUDGET } else { SCALAR_PROOF_BUDGET };
         let complete = self.visit(&root, None, |mut value, _, _, _| {
@@ -461,13 +459,22 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             let Some(constant) = required_constant(value.finite_bits(), "标量上界必须为位向量常量") else {
                 return false;
             };
-            if seen.insert(value.z3_ast, value).is_none() {
-                output.push(constant);
-            }
+            record(value, constant);
             remaining -= 1;
             self.loop_inputs || remaining > 0
         });
-        complete.then_some(output)
+        complete.then_some(())
+    }
+
+    fn enumerate_upper(&mut self, sym: Sym) -> Bound {
+        let mut seen = HashMap::new();
+        let mut output = Vec::new();
+        self.visit_upper(sym, |ast, constant| {
+            if seen.insert(ast.z3_ast, ast).is_none() {
+                output.push(constant);
+            }
+        })?;
+        Some(output)
     }
 
     fn retain_guarded(
@@ -804,6 +811,46 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.definition_upper(prefix, sym, count, false)
     }
 
+    /// 只反证不同于首选值的组合。单值上界的可行性仍由消费方认证。
+    pub(super) fn combined_unique_scalar(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        sym: Sym,
+        in_range: impl Fn(&Formula) -> bool,
+    ) -> Option<FiniteDomain> {
+        // 反证异值也能在空域上成立。无法立即查询的路径只有在已知可行时才能跳过
+        // 首选值的组合，否则继续沿用原值域判定以保留空域结果。
+        if (self.region_queries_deferred() || !self.validates_candidates()) && !self.knowledge.sat {
+            return None;
+        }
+        let mut seen = HashMap::<_, (_, usize)>::new();
+        let mut candidates: Vec<(_, usize)> = Vec::new();
+        self.with_choice_graph(prefix, |graph| {
+            graph.visit_upper(sym, |ast, value| match seen.entry(ast.z3_ast) {
+                std::collections::hash_map::Entry::Occupied(entry) => candidates[entry.get().1].1 += 1,
+                std::collections::hash_map::Entry::Vacant(entry) if in_range(&value) => {
+                    entry.insert((ast, candidates.len()));
+                    candidates.push((value, 1));
+                }
+                _ => (),
+            })
+        })?;
+        let mut candidates = candidates.into_iter().peekable();
+        let Some(first) = candidates.next() else { return Some(FiniteDomain::Known(Vec::new())) };
+        let unique_upper = candidates.peek().is_none();
+        let (value, _) = candidates.fold(first, |best, other| if other.1 > best.1 { other } else { best });
+        if !unique_upper {
+            let different = Exp::Neq(Box::new(Exp::Var(sym)), Box::new(value.clone()));
+            if self.visit_combined_values(prefix, &different, true, |_, _| false) != Some(true) {
+                return None;
+            }
+        }
+        if stopping() {
+            return None;
+        }
+        Some(FiniteDomain::Bounded(vec![value]))
+    }
+
     /// 只依赖完整字段取值的容量证明；停止、中途求值失败和未遍历的组合均无结果。
     pub(crate) fn bit_length_candidates(&self, sym: Sym) -> Bound {
         let prefix = PathConditions::new(self)?;
@@ -1029,7 +1076,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
             let completed = graph.visit(&root, None, |value, stack, assignments, _| {
                 // 此组合已无法满足目标，路径约束只会继续缩小可行域。
-                if skip_false && value.clone().structural_bool() == Some(false) {
+                if skip_false && value.get_bool_value().or_else(|| value.clone().structural_bool()) == Some(false) {
                     return true;
                 }
                 let mut projected = HashMap::new();
