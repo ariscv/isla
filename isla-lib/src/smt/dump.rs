@@ -105,14 +105,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         head.extend(self.transaction_conditions.iter().cloned().map(|condition| {
             super::Event::Smt(super::Def::Assert(condition), super::DefAttrs::default(), super::SourceLoc::unknown())
         }));
-        let trace = Arc::new(Some(Trace {
-            checkpoints: self.trace.checkpoints,
-            head,
-            event_guards: self.trace.event_guards.clone(),
-            head_prefix: None,
-            projected: None,
-            tail: self.trace.tail.clone(),
-        }));
+        let trace = Arc::new(Some(
+            Trace {
+                checkpoints: self.trace.checkpoints,
+                head,
+                event_guards: self.trace.event_guards.clone(),
+                sealed_head: None,
+                head_prefix: None,
+                projected: None,
+                tail: self.trace.tail.clone(),
+            }
+            .seal(),
+        ));
         Checkpoint { num: self.trace.checkpoints + 1, next_var: self.next_var, trace, cycles: self.cycles }
     }
 }

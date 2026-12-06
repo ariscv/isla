@@ -831,14 +831,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             0
         };
-        let trace = Arc::new(Some(Trace {
-            checkpoints: state.entry.num,
-            head: facts,
-            event_guards: Vec::new(),
-            head_prefix: None,
-            projected,
-            tail: state.entry.trace.clone(),
-        }));
+        let trace = Arc::new(Some(
+            Trace {
+                checkpoints: state.entry.num,
+                head: facts,
+                event_guards: Vec::new(),
+                sealed_head: None,
+                head_prefix: None,
+                projected,
+                tail: state.entry.trace.clone(),
+            }
+            .seal(),
+        ));
         (Checkpoint { num: state.entry.num + 1, next_var: self.next_var, trace, cycles: 0 }, definition_nodes)
     }
 

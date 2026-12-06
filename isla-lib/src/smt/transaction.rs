@@ -950,6 +950,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             checkpoints: self.trace.checkpoints,
             head: Vec::with_capacity(self.transaction_conditions.len()),
             event_guards,
+            sealed_head: None,
             head_prefix: Some(prefix.clone()),
             projected,
             tail: self.trace.tail.clone(),
