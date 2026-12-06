@@ -1155,6 +1155,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 辅助查询的完整前提。按稳定前缀排序时，先放稳定断言，再放当前臂和目标。
     /// 活动guard必须留在可撤销后缀，不能被固化成跨臂事实。
     pub(super) fn region_query_complete(&self, assumptions: &[Z3_ast], stable_order: bool) -> (Vec<Z3_ast>, usize) {
+        let entry_assumptions = self.arm_entry_z3.assumptions();
         unsafe {
             let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, self.z3_solver);
             Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
@@ -1166,7 +1167,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if stable_order {
                 let guards = self.transaction_condition_scopes.iter().filter(|scope| scope.is_none()).count();
                 assert!(published.len() >= guards, "每个活动guard必须对应一个主solver断言");
-                let buffered = self.arm_entry_assumptions.len()
+                let buffered = entry_assumptions.len()
                     + self
                         .transaction_events
                         .iter()

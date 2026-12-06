@@ -226,6 +226,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 现有构造接口不能临时切换后端，因此在此资源边界配对替换、恢复 solver。
     pub(crate) fn with_incremental_checks<T>(&mut self, query: impl FnOnce(&mut Self) -> T) -> T {
         assert!(self.transaction_depth() > 0, "增量查询必须位于保存点内");
+        self.sync_arm_entry_z3();
         let original = self.z3_solver;
         let was_incremental = self.incremental_checks;
         self.incremental_checks = true;
@@ -342,6 +343,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.clear_stashed_model();
             self.last_check_sat = false;
             if !lazy {
+                self.sync_arm_entry_z3();
                 unsafe {
                     let native_scope = crate::executor::stats::region_cost::Scope::enter(
                         crate::executor::stats::region_cost::Category::NativeScope,
@@ -403,6 +405,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut savepoint = self.savepoints.pop().unwrap();
         if savepoint.guard.is_some() {
             if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
+                self.sync_arm_entry_z3();
                 unsafe {
                     let native_scope = crate::executor::stats::region_cost::Scope::enter(
                         crate::executor::stats::region_cost::Category::NativeScope,
@@ -511,6 +514,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.clear_stashed_model();
         self.last_check_sat = false;
         if native {
+            self.sync_arm_entry_z3();
             unsafe {
                 let native_scope = crate::executor::stats::region_cost::Scope::enter(
                     crate::executor::stats::region_cost::Category::NativeScope,
@@ -550,6 +554,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.knowledge.sat = unchanged && (self.knowledge.sat || saved.sat);
         self.knowledge.change();
         if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
+            self.sync_arm_entry_z3();
             unsafe {
                 let native_scope = crate::executor::stats::region_cost::Scope::enter(
                     crate::executor::stats::region_cost::Category::NativeScope,
@@ -595,6 +600,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.knowledge.change();
         if let Some(guard) = savepoint.guard {
             if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
+                self.sync_arm_entry_z3();
                 unsafe {
                     let native_scope = crate::executor::stats::region_cost::Scope::enter(
                         crate::executor::stats::region_cost::Category::NativeScope,
@@ -1154,6 +1160,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 查询入口后缀、正文缓冲和活动臂条件。AST 必须存活到 Z3 check 返回，不能只收集裸指针。
     pub(super) fn transaction_assertions(&self) -> Vec<Ast<'ctx>> {
+        self.sync_arm_entry_z3();
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::ReplayAssert,
         );
@@ -1165,7 +1172,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             _ => None,
         });
         let assertions = self
-            .arm_entry_assumptions
+            .arm_entry_z3
+            .assumptions()
             .iter()
             .cloned()
             .chain(buffered)

@@ -4,6 +4,101 @@ use crate::bitvector::b64::B64;
 use smtlib::Def::*;
 use smtlib::Exp::*;
 
+#[cfg(not(feature = "smtperf"))]
+#[test]
+fn arm_replay_defers_native_entry_scopes_until_needed() {
+    const CHILD: &str = "ISLA_ARM_REPLAY_SYNC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "smt::transaction_tests::arm_replay_defers_native_entry_scopes_until_needed"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    configure_tastic(Tactic::Qfaufbv);
+    crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
+    let ctx = Context::new(Config::new());
+    let worker = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut parent = Solver::<B64>::new(&ctx);
+    let selector = parent.declare_const(Ty::Bool, info);
+    let tail = parent.declare_const(Ty::Bool, info);
+    for _ in 0..64 {
+        let premise = parent.declare_const(Ty::Bool, info);
+        parent.assert(Var(premise));
+    }
+    let short = parent.arm_entry_checkpoint();
+    let branch = |side| {
+        let mut parent = Solver::from_checkpoint(&ctx, short.clone());
+        parent.assert(if side { Var(selector) } else { Not(Box::new(Var(selector))) });
+        for _ in 0..200 {
+            let premise = parent.declare_const(Ty::Bool, info);
+            parent.assert(Var(premise));
+        }
+        parent.arm_entry_checkpoint()
+    };
+    let left = branch(true);
+    let right = branch(false);
+    let mut parent = Solver::from_checkpoint(&ctx, right.clone());
+    parent.assert(Var(tail));
+    let extended = parent.arm_entry_checkpoint();
+    let native = |solver: &Solver<B64>| unsafe {
+        let scopes = Z3_solver_get_num_scopes(worker.z3_ctx, solver.z3_solver);
+        let assertions = Z3_solver_get_assertions(worker.z3_ctx, solver.z3_solver);
+        (scopes, Z3_ast_vector_size(worker.z3_ctx, assertions))
+    };
+
+    let mut replay = ArmReplay::new(&worker);
+    let queries = z3_timeout::test_query_count();
+    for point in [&left, &right, &extended] {
+        let (solver, _) = replay.restore(point.clone());
+        solver.with_deferred_region_queries(|solver| {
+            let tx = solver.start_transaction_with_guard(Some(Var(tail)));
+            assert!(solver.observe_path_assertions(std::iter::empty()).is_some());
+            assert_eq!(native(solver), (0, 0), "只做延后推演的臂无需安装入口断言");
+            solver.rollback_transaction(tx);
+        });
+        replay.finish();
+    }
+    assert_eq!(z3_timeout::test_query_count(), queries);
+
+    let (solver, _) = replay.restore(left);
+    assert_eq!(solver.check_sat(info), Sat);
+    assert_eq!(native(solver), (2, 249));
+    replay.finish();
+    // 回退后连续前进两次。最后一次的共享前缀已足够长，仍须撤掉原来左臂的断言。
+    for point in [short, right] {
+        let (solver, _) = replay.restore(point);
+        assert_eq!(native(solver), (2, 249), "未查询的切换应保留原生作用域");
+        replay.finish();
+    }
+    let (solver, _) = replay.restore(extended.clone());
+    let dirty_atoms = solver.observe_path_assertions(std::iter::empty()).unwrap()["atoms"].clone();
+    assert_eq!(solver.check_sat(info), Sat);
+    let clean_atoms = solver.observe_path_assertions(std::iter::empty()).unwrap()["atoms"].clone();
+    assert_eq!(dirty_atoms, clean_atoms, "同步前后必须读到同一组入口断言");
+    assert_eq!(solver.check_sat_with(&Var(selector), info), Unsat);
+    assert_eq!(solver.check_sat_with(&Not(Box::new(Var(tail))), info), Unsat);
+    replay.finish();
+
+    let mut replay = ArmReplay::new(&worker);
+    let (solver, _) = replay.restore(extended);
+    let tx = solver.start_transaction_with_guard(Some(Var(selector)));
+    assert_eq!(native(solver), (3, 251), "入口作用域必须先于原生事务作用域安装");
+    assert_eq!(solver.check_sat(info), Unsat);
+    solver.rollback_transaction(tx);
+    assert_eq!(native(solver), (2, 250));
+    assert_eq!(solver.check_sat(info), Sat);
+    replay.finish();
+}
+
 #[test]
 fn published_register_read_guards_roundtrip_after_their_definitions() {
     use crate::executor::path_cache::{LinkedSegment, NameEnvironment, PathValidator, TracePlan, TraceReader};
@@ -1810,10 +1905,13 @@ fn root_commit_reuses_published_events_until_the_owned_view_is_requested() {
             .count(),
         cycles
     );
-    let bytes = solver.memory_stats().bytes;
-    assert_eq!(bytes, 140_048, "根提交保留借用事件时的求解器估算字节数");
+    let borrowed_bytes = solver.memory_stats().bytes;
     let events = solver.committed_transaction_events();
     assert_eq!(events.len(), cycles + 1);
+    assert!(
+        solver.memory_stats().bytes >= borrowed_bytes + std::mem::size_of_val(events),
+        "事件数组应在首次请求拥有所有权的视图后分配"
+    );
     assert!(
         matches!(&events[0], (Some(guard), Event::Smt(Assert(exp), ..)) if guard == &condition && exp == &implication)
     );

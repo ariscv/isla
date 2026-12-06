@@ -379,6 +379,7 @@ pub(super) fn timeout_dump_from_checkpoint<B: BV>(
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
     fn benchmark_to_smt2(&mut self, assumption: Option<&Exp<Sym>>) -> String {
+        self.sync_arm_entry_z3();
         let assumption_ast = assumption.map(|assumption| self.translate_exp(assumption));
         unsafe {
             let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, self.z3_solver);

@@ -17,10 +17,70 @@ pub(crate) struct ArmReplay<'ctx, B> {
     solver: Solver<'ctx, B>,
     marks: Vec<Mark>,
     undo: Vec<DeclarationUndo<'ctx>>,
-    assertions: Vec<Ast<'ctx>>,
+}
+
+#[derive(Default)]
+pub(super) struct ArmEntryZ3Sync<'ctx> {
+    pub(super) desired: Vec<Ast<'ctx>>,
     /// 每个原生作用域的起始断言偏移。回滚最多重装一个保留片段的 AST。
-    scopes: Vec<usize>,
-    installed: usize,
+    scopes: RefCell<Vec<usize>>,
+    installed: Cell<usize>,
+    /// 自上次同步以来，各次重放仍共同保留的断言数。
+    common_prefix: Cell<usize>,
+    pub(super) dirty: Cell<bool>,
+}
+
+impl<'ctx> ArmEntryZ3Sync<'ctx> {
+    /// 入口假设直接借用当前快照的后缀，重放后必须重新同步才能读取。
+    pub(super) fn assumptions(&self) -> &[Ast<'ctx>] {
+        assert!(!self.dirty.get(), "必须同步入口断言后再收集查询假设");
+        &self.desired[self.installed.get()..]
+    }
+}
+
+impl<B> Solver<'_, B> {
+    pub(super) fn sync_arm_entry_z3(&self) {
+        let entry = &self.arm_entry_z3;
+        if !entry.dirty.get() {
+            return;
+        }
+        assert!(self.transaction_condition_scopes.iter().all(Option::is_some), "同步入口断言前不能叠加原生事务作用域");
+
+        let ctx = self.ctx.z3_ctx;
+        let native = self.z3_solver;
+        let mut installed = entry.installed.get();
+        let common_prefix = entry.common_prefix.get();
+        let mut scopes = entry.scopes.borrow_mut();
+        let total = entry.desired.len();
+        unsafe {
+            let old_scopes = scopes.len();
+            assert_eq!(Z3_solver_get_num_scopes(ctx, native) as usize, old_scopes);
+            while installed > common_prefix {
+                installed = scopes.pop().expect("回滚入口断言必须有原生作用域");
+            }
+            let pop = old_scopes - scopes.len();
+            if pop > 0 {
+                Z3_solver_pop(ctx, native, pop.try_into().unwrap());
+            }
+            if total - installed > 2 * RETAINED_ASSUMPTIONS {
+                let stable_end = total - RETAINED_ASSUMPTIONS;
+                while installed < stable_end {
+                    if scopes.last().is_none_or(|start| installed - start == ASSERTIONS_PER_SCOPE) {
+                        scopes.push(installed);
+                        Z3_solver_push(ctx, native);
+                    }
+                    let end = (scopes.last().unwrap() + ASSERTIONS_PER_SCOPE).min(stable_end);
+                    for ast in &entry.desired[installed..end] {
+                        Z3_solver_assert(ctx, native, ast.z3_ast);
+                    }
+                    installed = end;
+                }
+            }
+        }
+        entry.installed.set(installed);
+        entry.common_prefix.set(installed);
+        entry.dirty.set(false);
+    }
 }
 
 impl<B> Trace<B> {
@@ -84,14 +144,7 @@ impl<B> Checkpoint<B> {
 
 impl<'ctx, B: BV> ArmReplay<'ctx, B> {
     pub(crate) fn new(ctx: &'ctx Context) -> Self {
-        Self {
-            solver: Solver::new(ctx),
-            marks: Vec::new(),
-            undo: Vec::new(),
-            assertions: Vec::new(),
-            scopes: Vec::new(),
-            installed: 0,
-        }
+        Self { solver: Solver::new(ctx), marks: Vec::new(), undo: Vec::new() }
     }
 
     pub(crate) fn options(&self) -> (SolverOptions, bool) {
@@ -152,13 +205,14 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
             }
         }
         self.marks.truncate(common);
-        self.assertions.truncate(mark.assertions);
+        let mut assertions = std::mem::take(&mut solver.arm_entry_z3.desired);
+        assertions.truncate(mark.assertions);
         solver.asserts_since_check = mark.assertions;
         solver.floating_point_seen.set(mark.floating_point);
         solver.next_var = mark.enum_next;
         solver.knowledge = dedup::Knowledge::default();
         solver.replay_mode = ReplayMode::ArmEntry;
-        solver.replay_assertions = Some(std::mem::take(&mut self.assertions));
+        solver.replay_assertions = Some(assertions);
         let trace_events = new.last().copied().map(finite_domain::TraceEvents::new);
         for (index, trace) in new.iter().enumerate().skip(segment) {
             let start = if index == segment { offset } else { 0 };
@@ -178,41 +232,10 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         drop(trace_events);
         solver.replay_mode = ReplayMode::None;
         self.undo = std::mem::take(&mut solver.declaration_undo);
-        self.assertions = solver.replay_assertions.take().unwrap();
-
-        // 原生求解器只持有稳定前缀。最后一段随每次查询提交，活跃 B 之间无需为
-        // 每次后缀变化 push/pop。检查点及正文仍读取完整的定义、索引与断言迹。
-        let ctx = solver.ctx.z3_ctx;
-        let native = solver.z3_solver;
-        let mut installed = self.installed;
-        let total = self.assertions.len();
-        unsafe {
-            let old_scopes = self.scopes.len();
-            while installed > mark.assertions {
-                installed = self.scopes.pop().expect("回滚入口断言必须有原生作用域");
-            }
-            let pop = old_scopes - self.scopes.len();
-            if pop > 0 {
-                Z3_solver_pop(ctx, native, pop.try_into().unwrap());
-            }
-            if total - installed > 2 * RETAINED_ASSUMPTIONS {
-                let stable_end = total - RETAINED_ASSUMPTIONS;
-                while installed < stable_end {
-                    if self.scopes.last().is_none_or(|start| installed - start == ASSERTIONS_PER_SCOPE) {
-                        self.scopes.push(installed);
-                        Z3_solver_push(ctx, native);
-                    }
-                    let end = (self.scopes.last().unwrap() + ASSERTIONS_PER_SCOPE).min(stable_end);
-                    for ast in &self.assertions[installed..end] {
-                        Z3_solver_assert(ctx, native, ast.z3_ast);
-                    }
-                    installed = end;
-                }
-            }
-        }
-        self.installed = installed;
-        solver.arm_entry_assumptions.clear();
-        solver.arm_entry_assumptions.extend_from_slice(&self.assertions[installed..]);
+        let entry = &mut solver.arm_entry_z3;
+        entry.desired = solver.replay_assertions.take().unwrap();
+        entry.common_prefix.set(entry.common_prefix.get().min(mark.assertions));
+        entry.dirty.set(true);
 
         solver.trace.checkpoints = point.num;
         solver.trace.tail = point.trace;
