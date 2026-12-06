@@ -198,6 +198,82 @@ fn lines(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
+pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<Sample>, observations: Vec<Value>) {
+    let _signal_lock = difftest::SIGNAL_TEST_LOCK.lock().unwrap();
+    let options = Options {
+        mode: Mode::Campaign,
+        scenario: "黄金回归".into(),
+        corpus: None,
+        inputs: None,
+        mutations: None,
+        output: output.to_path_buf(),
+        random_seed: 0,
+        budget: None,
+        fuzz_producers: None,
+        class_limit: None,
+        control_percent: 0,
+        certify_all: false,
+        feedback: false,
+        known_bug_policy: KnownBugPolicy::Filter,
+        difftest: None,
+    };
+    let identity =
+        ClassIdentity { scenario_config_id: options.scenario.clone(), path_signature: 123, guard_vector: "0".into() };
+    let directory = Directory { classes: BTreeMap::from([(identity.clone(), (0, 0))]) };
+    let schedule = Mutex::new(Schedule {
+        entries: vec![Vec::new()],
+        coverage: CoverageFeedback::default(),
+        hits: vec![0],
+        weighted: FeedbackScheduler::new(vec![1.0], None),
+        baseline: ClassScheduler::new(1, None),
+    });
+    let mut feedback = LogFeedback::default();
+    let mut results = Results {
+        samples: Vec::new(),
+        records: Vec::new(),
+        judged: Vec::new(),
+        certificates: Vec::new(),
+        parent_entries: Vec::new(),
+        mutant_buckets: BTreeSet::new(),
+        observations: Vec::new(),
+        corpus_log: BufWriter::new(std::fs::File::create(output.join("corpus-added.jsonl")).unwrap()),
+        log_feedback: &mut feedback,
+        difftest: DifftestResults::default(),
+    };
+    let (sender, prepared) = crossbeam::channel::unbounded();
+    for sample in samples {
+        let row = json!({"sample_id":sample.sample_id,"sample":sample,"path_signature":123,"guard_vector":"0"});
+        sender
+            .send(Prepared {
+                sample,
+                record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
+                judged: Some(row.clone()),
+                certificate: Some(row),
+                feature: Some(Feature { identity: identity.clone(), ..Feature::example("0", "访存") }),
+                parent_entry: None,
+            })
+            .unwrap();
+    }
+    drop(sender);
+
+    let (mut hardware, submissions) = DifftestExecutor::with_mock_observations(observations);
+    results.receive_hardware(&options, &[identity], &schedule, &mut hardware, prepared, 1);
+    drop(hardware);
+    assert_eq!(
+        submissions.into_iter().map(|(index, sample)| (index, sample.sample_id)).collect::<Vec<_>>(),
+        [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7)]
+    );
+    results.difftest.write_summary(output);
+    super::super::report::write(
+        &options,
+        &directory,
+        &results.samples,
+        &results.records,
+        &results.judged,
+        results.log_feedback,
+    );
+}
+
 #[test]
 fn root_cause_groups_merge_distinct_pte_keys() {
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/root-cause-groups");

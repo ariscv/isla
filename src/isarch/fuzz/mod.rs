@@ -92,6 +92,8 @@ impl Session {
 
 pub use classifier::run;
 #[cfg(test)]
+mod golden_regression;
+#[cfg(test)]
 use io::canonical_coordinates;
 #[cfg(test)]
 mod tests;

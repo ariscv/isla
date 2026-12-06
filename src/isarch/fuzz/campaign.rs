@@ -1058,4 +1058,4 @@ pub(super) fn run<B: BV>(
 
 #[cfg(test)]
 #[path = "campaign/tests.rs"]
-mod tests;
+pub(super) mod tests;

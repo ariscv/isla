@@ -1,0 +1,1533 @@
+[
+  {
+    "name": "sv39-load-0",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42950328320,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 0,
+      "tval": 0,
+      "rd": 8163308518547533172
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 56931009025,
+        "expected_value": 56931009025
+      },
+      {
+        "address": 227724036096,
+        "value": 1376419577947,
+        "expected_value": 1376419577947
+      },
+      {
+        "address": 5505678311424,
+        "value": 8163308518547533172,
+        "expected_value": 8163308518547533172
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      227724036096
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa000a0000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j check_result\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_unexpected_trap\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x7149e5d8b7f22d74\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0xd415a4201\n    bne t2, t1, fail_memory\n    li t0, 0x3505690800\n    ld t2, 0(t0)\n    li t1, 0x1407900005b\n    bne t2, t1, fail_memory\n    li t0, 0x501e4000000\n    ld t2, 0(t0)\n    li t1, 0x7149e5d8b7f22d74\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0xd415a4201\n    .dword 0x3505690800\n    .dword 0x1407900005b\n    .dword 0x501e4000000\n    .dword 0x7149e5d8b7f22d74\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-load-1",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42950068224,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 0,
+      "tval": 0,
+      "rd": 537133057
+    },
+    "writes": [
+      {
+        "address": 2148534272,
+        "value": 546308315,
+        "expected_value": 546308315
+      },
+      {
+        "address": 2149580800,
+        "value": 537133057,
+        "expected_value": 537133057
+      },
+      {
+        "address": 2185232384,
+        "value": 537133057,
+        "expected_value": 537133057
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2148534272
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00060800\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j check_result\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_unexpected_trap\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20040001\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80100800\n    ld t2, 0(t0)\n    li t1, 0x209000db\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\n    li t0, 0x82400000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100800\n    .dword 0x209000db\n    .dword 0x80200000\n    .dword 0x20040001\n    .dword 0x82400000\n    .dword 0x20040001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-load-2",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 13,
+      "tval": 536870912,
+      "rd": 0
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 797498905889,
+        "expected_value": 797498905889
+      },
+      {
+        "address": 3189995624448,
+        "value": 1880125646337,
+        "expected_value": 1880125646337
+      },
+      {
+        "address": 7520502583296,
+        "value": 10274165537433401380,
+        "expected_value": 10274165537433401380
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      3189995624448,
+      7520502583296
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    mv x31, x2\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 13\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x0\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0xb9aea39521\n    bne t2, t1, fail_memory\n    li t0, 0x2e6ba8e5800\n    ld t2, 0(t0)\n    li t1, 0x1b5c038a601\n    bne t2, t1, fail_memory\n    li t0, 0x6d700e29000\n    ld t2, 0(t0)\n    li t1, 0x8e952b1f16473824\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0xb9aea39521\n    .dword 0x2e6ba8e5800\n    .dword 0x1b5c038a601\n    .dword 0x6d700e29000\n    .dword 0x8e952b1f16473824\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-load-3",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 13,
+      "tval": 536870912,
+      "rd": 0
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 734439407633,
+        "expected_value": 734439407633
+      }
+    ],
+    "pte_addresses": [
+      2149580800
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    mv x31, x2\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 13\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x0\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0xab00000011\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0xab00000011\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-load-4",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 13,
+      "tval": 536870912,
+      "rd": 0
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 18014401042841601,
+        "expected_value": 18014401042841601
+      }
+    ],
+    "pte_addresses": [
+      2149580800
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    mv x31, x2\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 13\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x0\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x40000097000001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0x40000097000001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-store-0",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 0,
+      "tval": 0,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 1100048760833,
+        "expected_value": 0
+      },
+      {
+        "address": 4400195045376,
+        "value": 537395423,
+        "expected_value": 537395423
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      4400195045376
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j check_result\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_unexpected_trap\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x0\n    bne t2, t1, fail_memory\n    li t0, 0x40080100800\n    ld t2, 0(t0)\n    li t1, 0x200800df\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0x10020040001\n    .dword 0x40080100800\n    .dword 0x200800df\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-store-1",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42950592512,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 0,
+      "tval": 0,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 1848225026081,
+        "expected_value": 1848225026081
+      },
+      {
+        "address": 4840744812544,
+        "value": 18446744073709551615,
+        "expected_value": 0
+      },
+      {
+        "address": 7392900106240,
+        "value": 1210186203647,
+        "expected_value": 1210186203647
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      7392900106240
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa000e0800\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j check_result\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_unexpected_trap\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x1ae52cbd021\n    bne t2, t1, fail_memory\n    li t0, 0x46712e00000\n    ld t2, 0(t0)\n    li t1, 0x0\n    bne t2, t1, fail_memory\n    li t0, 0x6b94b2f4800\n    ld t2, 0(t0)\n    li t1, 0x119c4b801ff\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0x1ae52cbd021\n    .dword 0x46712e00000\n    .dword 0xffffffffffffffff\n    .dword 0x6b94b2f4800\n    .dword 0x119c4b801ff\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-store-2",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 15,
+      "tval": 536870912,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 1921246139937,
+        "expected_value": 1921246139937
+      },
+      {
+        "address": 5112374251520,
+        "value": 4652701936323615786,
+        "expected_value": 4652701936323615786
+      },
+      {
+        "address": 7684984559616,
+        "value": 1278093563169,
+        "expected_value": 1278093563169
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      7684984559616,
+      5112374251520
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 15\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x1bf53319621\n    bne t2, t1, fail_memory\n    li t0, 0x4a651405000\n    ld t2, 0(t0)\n    li t1, 0x4091b7c290575c2a\n    bne t2, t1, fail_memory\n    li t0, 0x6fd4cc65800\n    ld t2, 0(t0)\n    li t1, 0x12994501521\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0x1bf53319621\n    .dword 0x4a651405000\n    .dword 0x4091b7c290575c2a\n    .dword 0x6fd4cc65800\n    .dword 0x12994501521\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-store-3",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 15,
+      "tval": 536870912,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 9235019129287558113,
+        "expected_value": 9235019129287558113
+      }
+    ],
+    "pte_addresses": [
+      2149580800
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 15\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x802960f8071f43e1\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0x802960f8071f43e1\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv39-store-4",
+    "satp": 9223372036855300608,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 15,
+      "tval": 536870912,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 18014398509482137,
+        "expected_value": 18014398509482137
+      }
+    ],
+    "pte_addresses": [
+      2149580800
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x8000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 15\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x40000000000099\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0x40000000000099\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-load-0",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42950068224,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 0,
+      "tval": 0,
+      "rd": 537133057
+    },
+    "writes": [
+      {
+        "address": 2148532224,
+        "value": 537133057,
+        "expected_value": 537133057
+      },
+      {
+        "address": 2148534272,
+        "value": 537395931,
+        "expected_value": 537395931
+      },
+      {
+        "address": 2149580800,
+        "value": 537133057,
+        "expected_value": 537133057
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2148532224,
+      2148534272
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00060800\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j check_result\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_unexpected_trap\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20040001\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80100000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\n    li t0, 0x80100800\n    ld t2, 0(t0)\n    li t1, 0x200802db\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100000\n    .dword 0x20040001\n    .dword 0x80100800\n    .dword 0x200802db\n    .dword 0x80200000\n    .dword 0x20040001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-load-1",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42950330368,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 0,
+      "tval": 0,
+      "rd": 537133057
+    },
+    "writes": [
+      {
+        "address": 2148532224,
+        "value": 537133057,
+        "expected_value": 537133057
+      },
+      {
+        "address": 2148534272,
+        "value": 537134113,
+        "expected_value": 537134113
+      },
+      {
+        "address": 2148536320,
+        "value": 9223372037391917257,
+        "expected_value": 9223372037391917257
+      },
+      {
+        "address": 2149580800,
+        "value": 541100033,
+        "expected_value": 541100033
+      },
+      {
+        "address": 2164400128,
+        "value": 537133057,
+        "expected_value": 537133057
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2164400128,
+      2148534272,
+      2148536320
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa000a0800\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j check_result\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_unexpected_trap\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20040001\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80100000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\n    li t0, 0x80100800\n    ld t2, 0(t0)\n    li t1, 0x20040421\n    bne t2, t1, fail_memory\n    li t0, 0x80101000\n    ld t2, 0(t0)\n    li t1, 0x80000000200420c9\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x20408801\n    bne t2, t1, fail_memory\n    li t0, 0x81022000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100000\n    .dword 0x20040001\n    .dword 0x80100800\n    .dword 0x20040421\n    .dword 0x80101000\n    .dword 0x80000000200420c9\n    .dword 0x80200000\n    .dword 0x20408801\n    .dword 0x81022000\n    .dword 0x20040001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-load-2",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 13,
+      "tval": 536870912,
+      "rd": 0
+    },
+    "writes": [
+      {
+        "address": 2148532224,
+        "value": 537133057,
+        "expected_value": 537133057
+      },
+      {
+        "address": 2148534272,
+        "value": 260584255783067,
+        "expected_value": 260584255783067
+      },
+      {
+        "address": 2149580800,
+        "value": 537133057,
+        "expected_value": 537133057
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2148532224,
+      2148534272
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    mv x31, x2\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 13\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x0\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80100000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\n    li t0, 0x80100800\n    ld t2, 0(t0)\n    li t1, 0xed000000009b\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100000\n    .dword 0x20040001\n    .dword 0x80100800\n    .dword 0xed000000009b\n    .dword 0x80200000\n    .dword 0x20040001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-load-3",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42950068224,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 13,
+      "tval": 536870912,
+      "rd": 0
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 2142319750401,
+        "expected_value": 2142319750401
+      },
+      {
+        "address": 5681706670080,
+        "value": 13486603113595451,
+        "expected_value": 13486603113595451
+      },
+      {
+        "address": 8569279000576,
+        "value": 1420426667777,
+        "expected_value": 1420426667777
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      8569279000576,
+      5681706670080
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00060800\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    mv x31, x2\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 13\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x0\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x1f2cc352d01\n    bne t2, t1, fail_memory\n    li t0, 0x52ae01b9800\n    ld t2, 0(t0)\n    li t1, 0x2fe9fe7bd0023b\n    bne t2, t1, fail_memory\n    li t0, 0x7cb30d4b000\n    ld t2, 0(t0)\n    li t1, 0x14ab806e701\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0x1f2cc352d01\n    .dword 0x52ae01b9800\n    .dword 0x2fe9fe7bd0023b\n    .dword 0x7cb30d4b000\n    .dword 0x14ab806e701\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-load-4",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42950328320,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "load",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 45315,
+      "assembly": "ld x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 13,
+      "tval": 536870912,
+      "rd": 0
+    },
+    "writes": [
+      {
+        "address": 2148534272,
+        "value": 153,
+        "expected_value": 153
+      },
+      {
+        "address": 2149580800,
+        "value": 539885569,
+        "expected_value": 539885569
+      },
+      {
+        "address": 2159542272,
+        "value": 537133057,
+        "expected_value": 537133057
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2159542272,
+      2148534272
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa000a0000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0000b103\n    mv x31, x2\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    mv x31, x2\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 13\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x0\n    bne x31, t0, fail_rd\ncheck_memory:\n    li t0, 0x80100800\n    ld t2, 0(t0)\n    li t1, 0x99\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x202e0001\n    bne t2, t1, fail_memory\n    li t0, 0x80b80000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100800\n    .dword 0x99\n    .dword 0x80200000\n    .dword 0x202e0001\n    .dword 0x80b80000\n    .dword 0x20040001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-store-0",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 0,
+      "tval": 0,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2148532224,
+        "value": 18446744073709551615,
+        "expected_value": 0
+      },
+      {
+        "address": 2148534272,
+        "value": 537134081,
+        "expected_value": 537134081
+      },
+      {
+        "address": 2148536320,
+        "value": 537133279,
+        "expected_value": 537133279
+      },
+      {
+        "address": 2149580800,
+        "value": 548143105,
+        "expected_value": 548143105
+      },
+      {
+        "address": 2192572416,
+        "value": 537133057,
+        "expected_value": 537133057
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2192572416,
+      2148534272,
+      2148536320
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j check_result\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_unexpected_trap\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80100000\n    ld t2, 0(t0)\n    li t1, 0x0\n    bne t2, t1, fail_memory\n    li t0, 0x80100800\n    ld t2, 0(t0)\n    li t1, 0x20040401\n    bne t2, t1, fail_memory\n    li t0, 0x80101000\n    ld t2, 0(t0)\n    li t1, 0x200400df\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x20ac0001\n    bne t2, t1, fail_memory\n    li t0, 0x82b00000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100000\n    .dword 0xffffffffffffffff\n    .dword 0x80100800\n    .dword 0x20040401\n    .dword 0x80101000\n    .dword 0x200400df\n    .dword 0x80200000\n    .dword 0x20ac0001\n    .dword 0x82b00000\n    .dword 0x20040001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-store-1",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42950068224,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 0,
+      "tval": 0,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2148532224,
+        "value": 2332295169,
+        "expected_value": 0
+      },
+      {
+        "address": 2148536320,
+        "value": 537133279,
+        "expected_value": 537133279
+      },
+      {
+        "address": 2149580800,
+        "value": 537133057,
+        "expected_value": 537133057
+      },
+      {
+        "address": 9329182720,
+        "value": 537134081,
+        "expected_value": 537134081
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2148532224,
+      9329182720,
+      2148536320
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00060800\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j check_result\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_unexpected_trap\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80100000\n    ld t2, 0(t0)\n    li t1, 0x0\n    bne t2, t1, fail_memory\n    li t0, 0x80101000\n    ld t2, 0(t0)\n    li t1, 0x200400df\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\n    li t0, 0x22c100800\n    ld t2, 0(t0)\n    li t1, 0x20040401\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100000\n    .dword 0x8b040001\n    .dword 0x80101000\n    .dword 0x200400df\n    .dword 0x80200000\n    .dword 0x20040001\n    .dword 0x22c100800\n    .dword 0x20040401\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-store-2",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42950066176,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 15,
+      "tval": 536870912,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2149580800,
+        "value": 174552037377,
+        "expected_value": 174552037377
+      },
+      {
+        "address": 698208149504,
+        "value": 1199079836961,
+        "expected_value": 1199079836961
+      },
+      {
+        "address": 4796319348736,
+        "value": 6217744168518303,
+        "expected_value": 6217744168518303
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      698208149504,
+      4796319348736
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00060000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 15\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x28a41cb801\n    bne t2, t1, fail_memory\n    li t0, 0xa29072e000\n    ld t2, 0(t0)\n    li t1, 0x1172eba4d21\n    bne t2, t1, fail_memory\n    li t0, 0x45cbae93800\n    ld t2, 0(t0)\n    li t1, 0x1617016078029f\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80200000\n    .dword 0x28a41cb801\n    .dword 0xa29072e000\n    .dword 0x1172eba4d21\n    .dword 0x45cbae93800\n    .dword 0x1617016078029f\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-store-3",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42949804032,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 15,
+      "tval": 536870912,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2148534272,
+        "value": 95,
+        "expected_value": 95
+      },
+      {
+        "address": 2149580800,
+        "value": 543293441,
+        "expected_value": 543293441
+      },
+      {
+        "address": 2173173760,
+        "value": 537133057,
+        "expected_value": 537133057
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2173173760,
+      2148534272
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa00020000\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 15\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80100800\n    ld t2, 0(t0)\n    li t1, 0x5f\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x20620001\n    bne t2, t1, fail_memory\n    li t0, 0x81880000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100800\n    .dword 0x5f\n    .dword 0x80200000\n    .dword 0x20620001\n    .dword 0x81880000\n    .dword 0x20040001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  },
+  {
+    "name": "sv48-store-4",
+    "satp": 10376293541462147584,
+    "menvcfg": 0,
+    "status": 42950592512,
+    "registers": {
+      "x1": 536870912,
+      "x10": 0,
+      "x11": 0,
+      "x12": 0,
+      "x13": 0,
+      "x14": 0,
+      "x15": 0,
+      "x16": 0,
+      "x17": 0,
+      "x18": 0,
+      "x19": 0,
+      "x2": 0,
+      "x20": 0,
+      "x21": 0,
+      "x22": 0,
+      "x23": 0,
+      "x24": 0,
+      "x25": 0,
+      "x26": 0,
+      "x27": 0,
+      "x28": 0,
+      "x29": 0,
+      "x3": 0,
+      "x30": 0,
+      "x31": 0,
+      "x4": 0,
+      "x5": 0,
+      "x6": 0,
+      "x7": 0,
+      "x8": 0,
+      "x9": 0
+    },
+    "instruction": {
+      "access": "store",
+      "width": 8,
+      "unsigned": false,
+      "offset": 0,
+      "base": 1,
+      "register": 2,
+      "word": 2142243,
+      "assembly": "sd x2, 0(x1)"
+    },
+    "expected": {
+      "cause": 15,
+      "tval": 536870912,
+      "rd": null
+    },
+    "writes": [
+      {
+        "address": 2148532224,
+        "value": 537133057,
+        "expected_value": 537133057
+      },
+      {
+        "address": 2148534272,
+        "value": 159,
+        "expected_value": 159
+      },
+      {
+        "address": 2149580800,
+        "value": 537133057,
+        "expected_value": 537133057
+      }
+    ],
+    "pte_addresses": [
+      2149580800,
+      2148532224,
+      2148534272
+    ],
+    "assembly": ".section .text.init\n.globl _start\n.option norvc\n.option norelax\n_start:\n    li t0, 0x20008\n    csrc mstatus, t0\n    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n    csrw mie, zero\n    csrw mcause, zero\n    csrw mtval, zero\n    csrw mepc, zero\n    la t0, trap_handler\n    csrw mtvec, t0\n    la t0, initial_memory\n    la t3, initial_memory_end\ninitial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n    fence rw, rw\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x0\n    csrw pmpaddr1, t0\n    li t0, 0x0\n    csrw pmpaddr2, t0\n    li t0, 0x0\n    csrw pmpaddr3, t0\n    li t0, 0x0\n    csrw pmpaddr4, t0\n    li t0, 0x0\n    csrw pmpaddr5, t0\n    li t0, 0x0\n    csrw pmpaddr6, t0\n    li t0, 0x0\n    csrw pmpaddr7, t0\n    li t0, 0x0\n    csrw pmpaddr8, t0\n    li t0, 0x0\n    csrw pmpaddr9, t0\n    li t0, 0x0\n    csrw pmpaddr10, t0\n    li t0, 0x0\n    csrw pmpaddr11, t0\n    li t0, 0x0\n    csrw pmpaddr12, t0\n    li t0, 0x0\n    csrw pmpaddr13, t0\n    li t0, 0x0\n    csrw pmpaddr14, t0\n    li t0, 0x0\n    csrw pmpaddr15, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw 0x30a, t0\n    li t0, 0x9000000000080200\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, 0xa000e0800\n    csrw mscratch, t0\n    la t0, initial_registers\n    ld x1, 0(t0)\n    ld x10, 8(t0)\n    ld x11, 16(t0)\n    ld x12, 24(t0)\n    ld x13, 32(t0)\n    ld x14, 40(t0)\n    ld x15, 48(t0)\n    ld x16, 56(t0)\n    ld x17, 64(t0)\n    ld x18, 72(t0)\n    ld x19, 80(t0)\n    ld x2, 88(t0)\n    ld x20, 96(t0)\n    ld x21, 104(t0)\n    ld x22, 112(t0)\n    ld x23, 120(t0)\n    ld x24, 128(t0)\n    ld x25, 136(t0)\n    ld x26, 144(t0)\n    ld x27, 152(t0)\n    ld x28, 160(t0)\n    ld x29, 168(t0)\n    ld x3, 176(t0)\n    ld x30, 184(t0)\n    ld x31, 192(t0)\n    ld x4, 200(t0)\n    ld x6, 216(t0)\n    ld x7, 224(t0)\n    ld x8, 232(t0)\n    ld x9, 240(t0)\n    ld t0, 208(t0)\n    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\npayload_ins:\n    .4byte 0x0020b023\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    j fail_missing_trap\n.balign 4\ntrap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, 15\n    bne s0, t0, fail_cause\n    li t0, 0x20000000\n    bne s1, t0, fail_tval\n    j check_result\ncheck_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\ncheck_memory:\n    li t0, 0x80100000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\n    li t0, 0x80100800\n    ld t2, 0(t0)\n    li t1, 0x9f\n    bne t2, t1, fail_memory\n    li t0, 0x80200000\n    ld t2, 0(t0)\n    li t1, 0x20040001\n    bne t2, t1, fail_memory\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\nfail_unexpected_trap:\n    li a0, 1\nfail_unexpected_trap_trap:\n    .4byte 0x0005006b\n    j fail_unexpected_trap\nfail_missing_trap:\n    li a0, 1\nfail_missing_trap_trap:\n    .4byte 0x0005006b\n    j fail_missing_trap\nfail_rd:\n    li a0, 1\nfail_rd_trap:\n    .4byte 0x0005006b\n    j fail_rd\nfail_mepc:\n    li a0, 1\nfail_mepc_trap:\n    .4byte 0x0005006b\n    j fail_mepc\nfail_cause:\n    li a0, 1\nfail_cause_trap:\n    .4byte 0x0005006b\n    j fail_cause\nfail_tval:\n    li a0, 1\nfail_tval_trap:\n    .4byte 0x0005006b\n    j fail_tval\nfail_memory:\n    li a0, 1\nfail_memory_trap:\n    .4byte 0x0005006b\n    j fail_memory\n.section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n    .dword 0x20000000\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\n    .dword 0x0\ninitial_memory:\n    .dword 0x80100000\n    .dword 0x20040001\n    .dword 0x80100800\n    .dword 0x9f\n    .dword 0x80200000\n    .dword 0x20040001\ninitial_memory_end:\n",
+    "linker": "OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n"
+  }
+]
