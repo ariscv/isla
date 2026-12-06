@@ -114,13 +114,28 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
             ready.wait_while(state, no_work).unwrap()
         };
         let worker = &mut state.places[tid];
+        let affinity = worker.affinity.take();
         let assigned = worker.assigned.take();
-        worker.affinity = None;
         worker.idle = false;
         if let Some(job) = assigned {
             return Some(job);
         }
-        // 先推进可能阻塞区域汇合的臂，同类待办按入队顺序领取。
+        if let Some((task, checkpoint)) = affinity {
+            let best = state
+                .pending_arms
+                .iter()
+                .enumerate()
+                .filter_map(|(index, job)| {
+                    let WorkerJob::Arm(arm) = job else { return None };
+                    (arm.work.job.task == task)
+                        .then(|| (checkpoint.shared_arm_depth(&arm.work.job.checkpoint), std::cmp::Reverse(index)))
+                })
+                .max();
+            if let Some((_, std::cmp::Reverse(index))) = best {
+                return state.pending_arms.remove(index);
+            }
+        }
+        // 先推进可能阻塞区域汇合的臂。
         state.pending_arms.pop_front().or_else(|| state.pending_tasks.pop_front())
     }
 
@@ -215,5 +230,56 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                 next = queue.take(tid, false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_arm_worker_queue_prefers_the_longest_cached_prefix() {
+        let queue = WorkerQueue::new(1);
+        let state = TaskState::new();
+        let arms = Arc::new(region_arm::ArmQueue::new());
+        let frame = LocalFrame::<B64>::new(Name::from_u32(25), &[], &Ty::Unit, None, &[Instr::End]);
+        let task = TaskId::fresh();
+        let info = SourceLoc::unknown();
+        let mut trace = Trace::new();
+        let shallow = trace.checkpoint(0);
+        let deep = trace.checkpoint(0);
+
+        for (pc, checkpoint) in [(0, deep.clone()), (1, shallow), (2, deep.clone())] {
+            queue.push(WorkerJob::Arm(WorkerArm {
+                work: region_arm::QueuedArm {
+                    job: region_arm::ArmJob {
+                        slice: None,
+                        checkpoint,
+                        options: (Default::default(), false),
+                        base: frame.clone(),
+                        pc,
+                        guard: smtlib::Exp::Bool(true),
+                        task,
+                        fraction: Fraction::one(),
+                        timeout: PathTimeout::unlimited(),
+                        info,
+                    },
+                    cell: Arc::new(region_arm::ArmCell::new()),
+                    failure: ExecError::Type("测试区域臂".into(), info),
+                    parent_attempt: None,
+                },
+                state: &state,
+                stop: None,
+                queue: Arc::clone(&arms),
+            }));
+        }
+        let take_pc = |cached| match queue.take(0, cached).unwrap() {
+            WorkerJob::Arm(arm) => arm.work.job.pc,
+            WorkerJob::Task(_) => unreachable!(),
+        };
+        assert_eq!(take_pc(false), 0);
+        queue.advertise(0, Some((task, deep)));
+        assert_eq!([take_pc(true), take_pc(false)], [2, 1]);
+        queue.close();
     }
 }
