@@ -30,6 +30,7 @@
 //! This module loads a TOML file containing configuration for a specific instruction set
 //! architecture.
 
+use num_bigint::BigUint;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -251,12 +252,30 @@ pub struct DerivedBitConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolicRegisterConfig {
     pub name: String,
-    pub pin_mask: u64,
-    pub pin_value: u64,
+    pub pin_mask: BigUint,
+    pub pin_value: BigUint,
     pub nonzero_groups: Vec<Vec<u32>>,
     pub derive_bit: Option<DerivedBitConfig>,
     /// 枚举允许成员；与所有位约束互斥，保持配置顺序供固定编码译码使用。
     pub allowed: Option<Vec<String>>,
+}
+
+impl SymbolicRegisterConfig {
+    pub fn register_name(&self) -> &str {
+        self.name.split('.').next().unwrap()
+    }
+
+    pub fn pin_expressions<V>(&self, width: u32) -> (Exp<V>, Exp<V>) {
+        let exp = |value: &BigUint| {
+            assert!(value.bits() <= u64::from(width), "掩码或具体值超出 IR 位宽");
+            if value.bits() <= 64 {
+                crate::smt::smtlib::bits64(value.iter_u64_digits().next().unwrap_or(0), width)
+            } else {
+                Exp::Bits((0..u64::from(width)).map(|bit| value.bit(bit)).collect())
+            }
+        };
+        (exp(&self.pin_mask), exp(&self.pin_value))
+    }
 }
 
 /// `[[value_hints]]` 声明的维度类别。
@@ -267,7 +286,7 @@ pub struct SymbolicRegisterConfig {
 pub enum ValueHintTarget {
     /// 访存基址寄存器（GPR：x1..x31）——错位、边界±1、低位洞、对齐锚点。
     Base,
-    /// 源数据寄存器（向量 vr0..vr31 与浮点 f0..f31）——非零非恒等模式。
+    /// 源数据寄存器（向量与浮点）——非零非恒等模式。
     Data,
     /// 向量上下文（vl/vstart）——0/1/典型 VLMAX 界值。
     VectorCtx,
@@ -722,6 +741,20 @@ fn get_page_table_config(config: &Value) -> Result<Option<PageTableConfig>, Stri
 ///
 /// 与解析期已知的 `[registers.defaults]` 同名时拒绝配置。
 /// 调用方在注入目标专属默认值后再检查其引入的冲突。
+fn parse_symbolic_register_mask(value: &Value, context: &str) -> Result<BigUint, String> {
+    if let Some(text) = value.as_str() {
+        let (digits, radix) = text.strip_prefix("0x").map_or((text, 10), |hex| (hex, 16));
+        let digits = digits.strip_prefix('+').unwrap_or(digits);
+        let valid = |byte: u8| if radix == 10 { byte.is_ascii_digit() } else { byte.is_ascii_hexdigit() };
+        if !digits.is_empty() && digits.bytes().all(valid) {
+            return Ok(BigUint::parse_bytes(digits.as_bytes(), radix).unwrap());
+        }
+        Err(format!("{} 必须是无符号整数", context))
+    } else {
+        parse_u64_value(value, context).map(BigUint::from)
+    }
+}
+
 fn get_symbolic_registers<B: BV>(
     config: &Value,
     symtab: &Symtab,
@@ -734,7 +767,12 @@ fn get_symbolic_registers<B: BV>(
 
     let mut registers = Vec::new();
     for (name, entry) in table {
-        let Some(register) = symtab.get(&zencode::encode(name)) else {
+        let mut path = name.split('.');
+        let register_name = path.next().unwrap();
+        if register_name.is_empty() || path.any(str::is_empty) {
+            return Err(format!("symbolic_registers.{} 包含空字段名", name));
+        }
+        let Some(register) = symtab.get(&zencode::encode(register_name)) else {
             return Err(format!("symbolic_registers.{}：当前 IR 不存在该寄存器", name));
         };
         if default_registers.contains_key(&register) {
@@ -744,8 +782,8 @@ fn get_symbolic_registers<B: BV>(
             ));
         }
 
-        let mut pin_mask = 0;
-        let mut pin_value = 0;
+        let mut pin_mask = BigUint::default();
+        let mut pin_value = BigUint::default();
         let mut nonzero_groups = Vec::new();
         let mut derive_bit = None;
         let mut allowed = None;
@@ -764,6 +802,9 @@ fn get_symbolic_registers<B: BV>(
                     &["pin_mask", "pin_value", "nonzero_groups", "derive_bit", "allowed"],
                 )?;
                 if let Some(value) = sub.get("allowed") {
+                    if name.contains('.') {
+                        return Err(format!("symbolic_registers.{}.allowed 须指定顶层枚举寄存器", name));
+                    }
                     if sub.len() != 1 {
                         return Err(format!("symbolic_registers.{}.allowed 不能与位约束混用", name));
                     }
@@ -787,12 +828,14 @@ fn get_symbolic_registers<B: BV>(
                     allowed = Some(names);
                 }
                 if let Some(value) = sub.get("pin_mask") {
-                    pin_mask = parse_u64_value(value, &format!("symbolic_registers.{}.pin_mask", name))?;
+                    pin_mask = parse_symbolic_register_mask(value, &format!("symbolic_registers.{}.pin_mask", name))?;
                     pin_value = match sub.get("pin_value") {
-                        Some(value) => parse_u64_value(value, &format!("symbolic_registers.{}.pin_value", name))?,
+                        Some(value) => {
+                            parse_symbolic_register_mask(value, &format!("symbolic_registers.{}.pin_value", name))?
+                        }
                         None => return Err(format!("symbolic_registers.{}.pin_value 与 pin_mask 必须同时配置", name)),
                     };
-                    if pin_value & !pin_mask != 0 {
+                    if &pin_value & &pin_mask != pin_value {
                         return Err(format!(
                             "symbolic_registers.{}.pin_value 0x{:x} 含 pin_mask 0x{:x} 之外的位",
                             name, pin_value, pin_mask
@@ -820,13 +863,7 @@ fn get_symbolic_registers<B: BV>(
                             let Ok(index) = u32::try_from(index) else {
                                 return Err(format!("symbolic_registers.{}.nonzero_groups 位号超出 u32", name));
                             };
-                            if index >= 64 {
-                                return Err(format!(
-                                    "symbolic_registers.{}.nonzero_groups 位号 {} 超出 64 位 CSR 宽度",
-                                    name, index
-                                ));
-                            }
-                            if pin_mask >> index & 1 == 1 {
+                            if pin_mask.bit(u64::from(index)) {
                                 return Err(format!(
                                     "symbolic_registers.{}.nonzero_groups 位 {} 与 pin_mask 钉死位重叠",
                                     name, index
@@ -837,7 +874,7 @@ fn get_symbolic_registers<B: BV>(
                         nonzero_groups.push(parsed_group);
                     }
                 }
-                derive_bit = parse_derive_bit(sub, &format!("symbolic_registers.{}", name), pin_mask)?;
+                derive_bit = parse_derive_bit(sub, &format!("symbolic_registers.{}", name), &pin_mask)?;
             }
             _ => {
                 return Err(format!("symbolic_registers.{} 只接受 \"symbolic\" 字符串或子表，实际 {}", name, entry));
@@ -863,7 +900,11 @@ fn get_symbolic_registers<B: BV>(
 
 /// 解析 `derive_bit = { bit, groups }`。位号/组形状/与 pin_mask 的
 /// 冲突/自引用都在这里硬失败；与实际寄存器位宽的比较在注入期（配置期不知宽）。
-fn parse_derive_bit(sub: &toml::value::Table, root: &str, pin_mask: u64) -> Result<Option<DerivedBitConfig>, String> {
+fn parse_derive_bit(
+    sub: &toml::value::Table,
+    root: &str,
+    pin_mask: &BigUint,
+) -> Result<Option<DerivedBitConfig>, String> {
     let Some(value) = sub.get("derive_bit") else { return Ok(None) };
     let table = value.as_table().ok_or_else(|| format!("{}.derive_bit 应为 {{ bit, groups }} 表", root))?;
     allowed_table_keys(table, &format!("{}.derive_bit", root), &["bit", "groups"])?;
@@ -873,10 +914,7 @@ fn parse_derive_bit(sub: &toml::value::Table, root: &str, pin_mask: u64) -> Resu
     let Ok(bit) = u32::try_from(bit) else {
         return Err(format!("{}.derive_bit.bit 位号超出 u32", root));
     };
-    if bit >= 64 {
-        return Err(format!("{}.derive_bit.bit 位号 {} 超出 64 位 CSR 宽度", root, bit));
-    }
-    if pin_mask >> bit & 1 == 1 {
+    if pin_mask.bit(u64::from(bit)) {
         return Err(format!("{}.derive_bit.bit 位 {} 与 pin_mask 钉死位重叠：派生位不得再钉死", root, bit));
     }
 
@@ -901,10 +939,7 @@ fn parse_derive_bit(sub: &toml::value::Table, root: &str, pin_mask: u64) -> Resu
             let Ok(index) = u32::try_from(index) else {
                 return Err(format!("{}.derive_bit.groups 位号超出 u32", root));
             };
-            if index >= 64 {
-                return Err(format!("{}.derive_bit.groups 位号 {} 超出 64 位 CSR 宽度", root, index));
-            }
-            if pin_mask >> index & 1 == 1 {
+            if pin_mask.bit(u64::from(index)) {
                 return Err(format!("{}.derive_bit.groups 位 {} 与 pin_mask 钉死位重叠", root, index));
             }
             if index == bit {
@@ -3710,6 +3745,22 @@ kind = "fork_limit"
     }
 
     #[test]
+    fn symbolic_registers_parse_wide_mask_and_bit_groups() {
+        let (symtab, defaults) = symbolic_registers_fixture(&["vec_reg0"]);
+        let config = r#"
+            [symbolic_registers.vec_reg0]
+            pin_mask = "0x80000000000000000000000000000001"
+            pin_value = "0x80000000000000000000000000000000"
+            nonzero_groups = [[65, 66]]
+            derive_bit = { bit = 126, groups = [[100, 101]] }
+        "#;
+        let registers = get_symbolic_registers(&config.parse().unwrap(), &symtab, &defaults).unwrap();
+        assert_eq!(registers[0].name, "vec_reg0");
+        assert_eq!(registers[0].nonzero_groups, vec![vec![65, 66]]);
+        assert_eq!(registers[0].derive_bit, Some(DerivedBitConfig { bit: 126, groups: vec![vec![100, 101]] }));
+    }
+
+    #[test]
     fn symbolic_registers_parses_enum_allowed() {
         let (symtab, defaults) = symbolic_registers_fixture(&["cur_privilege", "User", "Supervisor"]);
         let value = r#"[symbolic_registers]
@@ -3759,8 +3810,8 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
         let registers = get_symbolic_registers(&value, &symtab, &defaults).unwrap();
         assert_eq!(registers.len(), 1);
         assert_eq!(registers[0].name, "x1");
-        assert_eq!(registers[0].pin_mask, 0);
-        assert_eq!(registers[0].pin_value, 0);
+        assert_eq!(registers[0].pin_mask, BigUint::default());
+        assert_eq!(registers[0].pin_value, BigUint::default());
         assert!(registers[0].nonzero_groups.is_empty());
         assert_eq!(registers[0].derive_bit, None);
         assert_eq!(registers[0].allowed, None);
@@ -3786,16 +3837,16 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
             vec![
                 SymbolicRegisterConfig {
                     name: "mstatus".to_string(),
-                    pin_mask: 0x8000_0030_0000_0000,
-                    pin_value: 0,
+                    pin_mask: 0x8000_0030_0000_0000u64.into(),
+                    pin_value: 0u64.into(),
                     nonzero_groups: vec![vec![13, 14]],
                     derive_bit: None,
                     allowed: None,
                 },
                 SymbolicRegisterConfig {
                     name: "satp".to_string(),
-                    pin_mask: 0,
-                    pin_value: 0,
+                    pin_mask: 0u64.into(),
+                    pin_value: 0u64.into(),
                     nonzero_groups: vec![],
                     derive_bit: None,
                     allowed: None,
@@ -3822,8 +3873,8 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
             get_symbolic_registers(&value, &symtab, &defaults).unwrap(),
             vec![SymbolicRegisterConfig {
                 name: "mstatus".to_string(),
-                pin_mask: 0x0000_183C_0000_0000,
-                pin_value: 0x0000_1008_0000_0000,
+                pin_mask: 0x0000_183C_0000_0000u64.into(),
+                pin_value: 0x0000_1008_0000_0000u64.into(),
                 nonzero_groups: vec![vec![13, 14]],
                 derive_bit: Some(DerivedBitConfig { bit: 63, groups: vec![vec![14, 13], vec![10, 9], vec![16, 15]] }),
                 allowed: None,
@@ -3837,8 +3888,8 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
         let cases = [
             (
                 r#"[symbolic_registers.mstatus]
-                derive_bit = { bit = 64, groups = [[14, 13]] }"#,
-                "派生位号超出 64 位",
+                derive_bit = { bit = 4294967296, groups = [[14, 13]] }"#,
+                "派生位号超出 u32",
             ),
             (
                 r#"[symbolic_registers.mstatus]
@@ -3862,8 +3913,8 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
             ),
             (
                 r#"[symbolic_registers.mstatus]
-                derive_bit = { bit = 63, groups = [[64]] }"#,
-                "组内位号超出 64 位",
+                derive_bit = { bit = 63, groups = [[4294967296]] }"#,
+                "组内位号超出 u32",
             ),
             (
                 r#"[symbolic_registers.mstatus]
@@ -3944,9 +3995,9 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
             ),
             (
                 r#"[symbolic_registers.mstatus]
-                nonzero_groups = [[64]]"#,
+                nonzero_groups = [[4294967296]]"#,
                 Some(&["mstatus"]),
-                "位号超出 64 位",
+                "位号超出 u32",
             ),
             (
                 r#"[symbolic_registers.mstatus]

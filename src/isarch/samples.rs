@@ -568,7 +568,7 @@ mod tests {
                 Val::Symbolic(solver.declare_bitvector(64, SourceLoc::unknown())),
             )])),
         );
-        // 非零高位与枚举覆盖格式化位序；符号 PMA 大小仍走模型接口。
+        // 非零高位与枚举覆盖格式化位序；符号模型绑定仍走模型接口。
         let Val::Symbolic(wide_symbol) = target.pre_state().get(&wide).unwrap() else {
             panic!("宽值必须符号化");
         };
@@ -586,8 +586,8 @@ mod tests {
         let enum_value =
             solver.declare_const(smtlib::Ty::Enum(isla_lib::smt::EnumId::from_name(enum_name)), SourceLoc::unknown());
         target.pre_state_mut().insert(enum_register, Val::Symbolic(enum_value));
-        let pma_size = solver.declare_bitvector(64, SourceLoc::unknown());
-        target.model_bindings.push(("pma_regions.test.size".into(), pma_size));
+        let model_limit = solver.declare_bitvector(64, SourceLoc::unknown());
+        target.model_bindings.push(("platform.timer.limit".into(), model_limit));
 
         let pre = target
             .pre_state()
@@ -746,7 +746,7 @@ mod tests {
         let info = SourceLoc::unknown();
         let mut memory = Memory::new();
         memory.add_symbolic_region(0x1000..0x1010);
-        super::super::memory_model::install_seq_memory(&mut memory, 64, &mut solver);
+        isla_lib::memory::install_seq_memory(&mut memory, 64, &mut solver, true);
         let g = solver.declare_const(Ty::Bool, info);
         solver.start_transaction();
         let mut values = Vec::new();

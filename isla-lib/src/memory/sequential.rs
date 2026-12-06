@@ -1,8 +1,7 @@
 //! 数组内存模型：用 SMT 字节数组 `(Array (_ BitVec addr_size) (_ BitVec 8))`
 //! 建模符号内存，使同一条执行路径内同地址读写保持一致：
 //!
-//! - 读：读值 == 逐字节 `Select` 后按小端 `Concat` 拼接（低地址在低位，与
-//!   小端字节序一致）；
+//! - 读：读值 == 逐字节 `Select` 后按目标字节序 `Concat` 拼接；
 //! - 写：对写数据逐字节 `Extract` 构造 `Store` 链；普通写发出事件即提交，
 //!   独占写按返回 Bool 条件提交，之后同一路径的读写都基于新数组；
 //! - Concrete／Constrained 区域：按需将具体内容或生成器约束接入初始数组；
@@ -35,6 +34,22 @@ use crate::smt::smtlib::{bits64, Def, Exp, Ty};
 use crate::smt::{ReadOpts, Solver, Sym, WriteOpts};
 use crate::source_loc::SourceLoc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryByteOrder {
+    Little,
+    Big,
+}
+
+impl MemoryByteOrder {
+    /// 将地址偏移映射到位向量中从最低有效字节起算的位置。
+    pub fn value_byte_index(self, offset: u32, bytes: u32) -> u32 {
+        match self {
+            Self::Little => offset,
+            Self::Big => bytes - 1 - offset,
+        }
+    }
+}
+
 /// 顺序内存回调：持有当前数组常量。每次符号写把数组重定义为新常量并更新此记录；
 /// 读路径只读，依赖 `Clone` 快照与执行路径的 fork 语义保持各路径独立。
 #[derive(Debug, Clone)]
@@ -42,6 +57,7 @@ pub struct SeqMemory {
     initial_memory_var: Sym,
     memory_var: Sym,
     addr_size: u32,
+    byte_order: MemoryByteOrder,
     exclusive_writes_succeed: bool,
 }
 
@@ -54,6 +70,16 @@ pub fn install_seq_memory<B: BV>(
     solver: &mut Solver<B>,
     exclusive_writes_succeed: bool,
 ) {
+    install_seq_memory_with_order(memory, addr_size, MemoryByteOrder::Little, solver, exclusive_writes_succeed);
+}
+
+pub fn install_seq_memory_with_order<B: BV>(
+    memory: &mut Memory<B>,
+    addr_size: u32,
+    byte_order: MemoryByteOrder,
+    solver: &mut Solver<B>,
+    exclusive_writes_succeed: bool,
+) {
     assert!(addr_size > 0, "数组索引位宽必须为正");
     let memory_var = solver.fresh();
     solver.add(Def::DeclareConst(memory_var, Ty::Array(Box::new(Ty::BitVec(addr_size)), Box::new(Ty::BitVec(8)))));
@@ -61,24 +87,24 @@ pub fn install_seq_memory<B: BV>(
         initial_memory_var: memory_var,
         memory_var,
         addr_size,
+        byte_order,
         exclusive_writes_succeed,
     }));
     log!(log::MEMORY, &format!("数组内存模型已启用: memory_var={} addr_size={}", memory_var, addr_size));
 }
 
-/// 读值逐字节拼接表达式（小端：addr+i 的字节位于第 i 字节）。
-fn smt_read_exp(memory: Sym, addr_exp: &Exp<Sym>, addr_size: u32, bytes: u64) -> Exp<Sym> {
-    let mut mem_exp = Exp::Select(Box::new(Exp::Var(memory)), Box::new(addr_exp.clone()));
-    for i in 1..bytes {
-        mem_exp = Exp::Concat(
-            Box::new(Exp::Select(
-                Box::new(Exp::Var(memory)),
-                Box::new(Exp::Bvadd(Box::new(addr_exp.clone()), Box::new(bits64(i, addr_size)))),
-            )),
-            Box::new(mem_exp),
-        )
-    }
-    mem_exp
+/// 从最低有效字节开始构造读取值。
+fn smt_read_exp(memory: Sym, addr_exp: &Exp<Sym>, addr_size: u32, bytes: u32, order: MemoryByteOrder) -> Exp<Sym> {
+    let select = |index| {
+        let offset = order.value_byte_index(index, bytes);
+        let address = if offset == 0 {
+            addr_exp.clone()
+        } else {
+            Exp::Bvadd(Box::new(addr_exp.clone()), Box::new(bits64(u64::from(offset), addr_size)))
+        };
+        Exp::Select(Box::new(Exp::Var(memory)), Box::new(address))
+    };
+    (1..bytes).fold(select(0), |result, index| Exp::Concat(Box::new(select(index)), Box::new(result)))
 }
 
 impl SeqMemory {
@@ -204,7 +230,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                                 solver.mark_bitvector(value);
                                 value
                             });
-                            // 生成器低字节对应区域起点，与读值的小端拼接一致。
+                            // 生成器位向量的字节位置沿用目标字节序。
                             let offset = Exp::Bvmul(
                                 Box::new(Exp::Bvsub(Box::new(region_addr.clone()), Box::new(bits64(range.start, 64)))),
                                 Box::new(bits64(8, 64)),
@@ -215,6 +241,12 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                                 Exp::Extract(width - 1, 0, Box::new(offset))
                             } else {
                                 offset
+                            };
+                            let shift = match self.byte_order {
+                                MemoryByteOrder::Little => shift,
+                                MemoryByteOrder::Big => {
+                                    Exp::Bvsub(Box::new(bits64(u64::from(width - 8), width)), Box::new(shift))
+                                }
                             };
                             Some(Exp::Extract(
                                 7,
@@ -239,7 +271,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
 
         let version = solver.select_ram_for_read(self.memory_var);
         if matches!(address, Val::Bits(_)) {
-            if let Some(data) = solver.concrete_ram_read(version, &array_addr, self.addr_size, bytes) {
+            if let Some(data) = solver.concrete_ram_read(version, &array_addr, self.addr_size, bytes, self.byte_order) {
                 return (Val::Bits(data), false);
             }
         }
@@ -247,7 +279,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         let value = solver.declare_bitvector(8 * bytes, SourceLoc::unknown());
         let read_prop = Exp::Eq(
             Box::new(Exp::Var(value)),
-            Box::new(smt_read_exp(version, &array_addr, self.addr_size, u64::from(bytes))),
+            Box::new(smt_read_exp(version, &array_addr, self.addr_size, bytes, self.byte_order)),
         );
         solver.assert(read_prop);
         (Val::Symbolic(value), false)
@@ -272,17 +304,17 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
             .unwrap_or_else(|err| panic!("符号写数据不是位向量 {:?}: {}", data, err));
         let array_addr = self.array_address(address, solver);
 
-        // 小端逐字节 Store 链：第 i 字节写到 addr+i
-        let mut mem_exp = Exp::Store(
-            Box::new(Exp::Var(self.memory_var)),
-            Box::new(array_addr.clone()),
-            Box::new(Exp::Extract(7, 0, Box::new(data_exp.clone()))),
-        );
+        let byte = |offset| {
+            let bit = self.byte_order.value_byte_index(offset, bytes) * 8;
+            Box::new(Exp::Extract(bit + 7, bit, Box::new(data_exp.clone())))
+        };
+        // 按地址递增的次序构造 Store 链。
+        let mut mem_exp = Exp::Store(Box::new(Exp::Var(self.memory_var)), Box::new(array_addr.clone()), byte(0));
         for i in 1..bytes {
             mem_exp = Exp::Store(
                 Box::new(mem_exp),
                 Box::new(Exp::Bvadd(Box::new(array_addr.clone()), Box::new(bits64(u64::from(i), self.addr_size)))),
-                Box::new(Exp::Extract(i * 8 + 7, i * 8, Box::new(data_exp.clone()))),
+                byte(i),
             );
         }
         // 独占写的返回布尔值表示是否提交。已由调用者确认成功的请求可直接更新数组。

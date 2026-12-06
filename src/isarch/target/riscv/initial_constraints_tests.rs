@@ -241,7 +241,7 @@ register zvl : %bv64
         .unwrap();
     // 同一组符号、两台求解器；分别检查新且非旧、旧且非新。
     let mut configured = Solver::from_checkpoint(&context, cp.clone());
-    let source: toml::Value = include_str!("../../configs/riscv64_difftest.toml").parse().unwrap();
+    let source: toml::Value = include_str!("../../../../configs/riscv64_difftest.toml").parse().unwrap();
     let mut selected_config: toml::Value = r#"pc = "PC"
 assembler = "as"
 objdump = "objdump"
@@ -276,7 +276,7 @@ stride = "16"
     .unwrap();
     if !vector {
         target.symbolic_csrs = config.symbolic_registers.clone();
-        target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &mut configured).unwrap();
+        target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &Bindings::default(), &mut configured).unwrap();
     }
     let selected: Vec<_> = config
         .initial_constraints
@@ -376,7 +376,7 @@ fn pmp_initial_domain_preserves_only_supported_address_modes() {
         vec![],
         vec![],
     );
-    let config: toml::Value = include_str!("../../configs/riscv64_xiangshan_fullsym.toml").parse().unwrap();
+    let config: toml::Value = include_str!("../../../../configs/riscv64_xiangshan_fullsym.toml").parse().unwrap();
     let constraints: Vec<_> = config["constraints"]["initial"]
         .as_array()
         .unwrap()
@@ -443,4 +443,32 @@ fn pmp_initial_domain_preserves_only_supported_address_modes() {
             }
         }
     }
+}
+
+#[test]
+fn setup_pre_state_resolves_vector_anybits_from_vlen() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let mut symtab = Symtab::new();
+    let vr0_text = zencode::encode("vr0");
+    let vlen_text = zencode::encode("vlen");
+    let vr0_name = symtab.intern(&vr0_text);
+    let vlen_name = symtab.intern(&vlen_text);
+    let mut shared_state = SharedState::empty(symtab);
+    shared_state.registers.insert(vr0_name, Ty::AnyBits);
+    let mut regs = RegisterBindings::new();
+    let vr0_ty = Ty::AnyBits;
+    regs.insert(vr0_name, false, UVal::Uninit(&vr0_ty));
+    let mut lets = Bindings::default();
+    lets.insert(vlen_name, UVal::Init(Val::I64(128)));
+    let mut target = RV64::default();
+
+    target.setup_pre_state(&mut regs, &lets, &shared_state, &mut solver, &HashMap::new()).unwrap();
+
+    let vr0 = match target.pre_state().get(&vr0_name).unwrap() {
+        Val::Symbolic(sym) => *sym,
+        value => panic!("防御性编程：vr0 未被符号化: {:?}", value),
+    };
+    assert_eq!(solver.length(vr0), Some(128));
 }

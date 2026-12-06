@@ -1,5 +1,5 @@
 pub mod riscv;
-pub use riscv::{RISCV, RV32, RV64};
+pub use riscv::{RiscvPte, RISCV, RV32, RV64};
 
 use super::encoding_slices::EncodingLayout;
 use super::exec::FixedInstruction;
@@ -11,6 +11,7 @@ use isla_lib::config::{InitialRegisterConfig, SymbolicRegisterConfig, ValueHintT
 use isla_lib::error::ExecError;
 use isla_lib::fmtval::FmtVal;
 use isla_lib::ir::{Bindings, IRTypeInfo, Name, SharedState, Symtab, Ty, UVal, Val};
+use isla_lib::memory::{Memory, MemoryByteOrder};
 use isla_lib::primop_util::{smt_value, symbolic};
 use isla_lib::register::RegisterBindings;
 #[cfg(test)]
@@ -19,11 +20,16 @@ use isla_lib::smt::Model;
 use isla_lib::smt::{smtlib, EnumMember, Solver, Sym};
 use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
-use riscv::PmpMode;
 
 #[derive(Debug, Clone)]
 pub struct PreStateCtx<B: BV> {
     map: HashMap<Name, Val<B>>,
+}
+
+impl<B: BV> Default for PreStateCtx<B> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<B: BV> PreStateCtx<B> {
@@ -82,6 +88,20 @@ where
 
     fn reg_list(&self) -> Vec<String>;
 
+    /// 指令联合类型和汇编转换函数在 IR 中的编码名称。
+    fn instruction_union(&self) -> &'static str {
+        ""
+    }
+
+    fn assembly_function(&self) -> &'static str {
+        ""
+    }
+
+    /// 为 IR 中未定宽的位向量寄存器提供宽度。
+    fn register_bit_width(&self, _: &str, _: &Bindings<B>, _: &Symtab) -> Option<u32> {
+        None
+    }
+
     /// 按编码优先级列出目标的入口。
     fn instruction_codecs(&self) -> &'static [InstructionCodec] {
         &[]
@@ -90,6 +110,24 @@ where
     /// 按归一化的 clause 名查询编码分片布局。
     fn encoding_slice_layout(&self, _: &str) -> Option<EncodingLayout> {
         None
+    }
+
+    fn extension_clauses(&self, _: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn dump_unsat_path(&self, _: &mut Solver<B>, _: &str, _: usize) {}
+
+    fn allow_reserved_encodings(&self) -> bool {
+        false
+    }
+
+    fn validate_fixed_instruction(&self, instruction: FixedInstruction) -> Result<(), String> {
+        if self.instruction_codecs().iter().any(|codec| codec.width == instruction.width) {
+            Ok(())
+        } else {
+            Err(format!("目标没有 {} 位固定编码的译码入口", instruction.width))
+        }
     }
 
     fn validate_slice_encoding(&self, _: FixedInstruction) -> Result<(), String> {
@@ -141,11 +179,21 @@ where
         type_info: &IRTypeInfo,
         defaults: &mut HashMap<Name, Val<B>>,
     ) -> Result<(), String> {
-        let _ = (symtab, type_info, defaults);
-        if merged.get("pma_regions").is_some() {
-            return Err(format!("{} 不接受 RISC-V target 配置", self.arch_pretty_name()));
-        }
+        let _ = (merged, symtab, type_info, defaults);
         Ok(())
+    }
+
+    /// 目标模型的内存地址位宽、访存载荷字节序和执行期回调。
+    fn memory_address_width(&self) -> u32 {
+        64
+    }
+
+    fn memory_byte_order(&self) -> MemoryByteOrder {
+        MemoryByteOrder::Little
+    }
+
+    fn initialize_memory(&self, memory: Option<Memory<B>>, _: &mut Solver<B>) -> Option<Memory<B>> {
+        memory
     }
 
     /// setup_pre_state 之后、首次可满足性检查与 checkpoint 之前初始化模型。
@@ -183,21 +231,22 @@ where
     /// `(sym & pin_mask) == pin_value`、位组非零域断言（组内按位或 != 0）与
     /// 派生位等价断言（target 位 ⇔ OR(每组组内全 1)，双向），
     /// 然后覆盖执行帧寄存器并同步 pre_state 记录（沿用 setup_pre_state 的
-    /// "执行与输出同一变量"约定）。只支持底层 64 位以内位向量的
-    /// 平铺形状：`Ty::Bits(w)` 或单 `bits(w)` 字段的 struct（mstatus
+    /// "执行与输出同一变量"约定）。顶层位向量和单字段包装沿用原配置，
+    /// 多字段结构通过点分路径选择位向量字段。平铺形状示例：`Ty::Bits(w)` 或单 `bits(w)` 字段的 struct（mstatus
     /// `struct zMstatus { zbits: %bv64 }` 即后者）；`allowed` 支持枚举成员集合。
     /// 枚举约束复用初态符号，类型或成员配置错误直接报错，其余内部形状错误硬 panic。
     fn apply_symbolic_csrs_to_registers<'ir>(
         &mut self,
         regs: &mut RegisterBindings<'ir, B>,
         shared_state: &SharedState<'ir, B>,
+        lets: &Bindings<B>,
         solver: &mut Solver<B>,
     ) -> Result<(), ExecError> {
         let csrs: Vec<SymbolicRegisterConfig> = self.symbolic_csrs().to_vec();
         for csr in &csrs {
             let symtab = &shared_state.symtab;
             let name = symtab
-                .get(&zencode::encode(&csr.name))
+                .get(&zencode::encode(csr.register_name()))
                 .unwrap_or_else(|| panic!("防御性编程：符号化 CSR {} 不在当前 IR symtab", csr.name));
             let ty = shared_state
                 .registers
@@ -247,67 +296,83 @@ where
                 self.pre_state_mut().insert(name, value);
                 continue;
             }
-            // 平铺形状解包：struct{bits(w)} 与 bits(w) 统一到 (宽度, 包装字段名)
-            let (width, wrap_field) = match ty {
-                Ty::Bits(width) => (*width, None),
-                Ty::Struct(struct_id) => {
-                    let struct_def = shared_state.type_info.structs.get(struct_id).unwrap_or_else(|| {
-                        panic!("防御性编程：符号化 CSR {} 的 struct {:?} 缺类型定义", csr.name, struct_id)
-                    });
-                    if struct_def.len() != 1 {
-                        panic!(
-                            "防御性编程：符号化 CSR {} 的 struct 有 {} 个字段，只支持单 bits 字段平铺形状",
-                            csr.name,
-                            struct_def.len()
-                        );
-                    }
-                    let (field_name, field_ty) = struct_def.iter().next().expect("防御性编程：非空 struct 缺首字段");
-                    match field_ty {
-                        Ty::Bits(width) => (*width, Some(*field_name)),
-                        other => panic!("防御性编程：符号化 CSR {} 的唯一字段类型 {:?} 不是位向量", csr.name, other),
-                    }
+            let mut field_path = Vec::new();
+            let mut field_ty = ty;
+            let explicit_path = csr.name.contains('.');
+            for field_text in csr.name.split('.').skip(1) {
+                let Ty::Struct(id) = field_ty else {
+                    return Err(ExecError::Type(
+                        format!("symbolic_registers.{}：{} 的上级须为结构体", csr.name, field_text),
+                        SourceLoc::unknown(),
+                    ));
+                };
+                let fields = shared_state.type_info.structs.get(id).expect("结构体缺少 IR 类型定义");
+                let field = symtab
+                    .get(&zencode::encode(field_text))
+                    .filter(|field| fields.contains_key(field))
+                    .ok_or_else(|| {
+                        ExecError::Type(
+                            format!("symbolic_registers.{}：IR 中没有字段 {}", csr.name, field_text),
+                            SourceLoc::unknown(),
+                        )
+                    })?;
+                field_path.push(field);
+                field_ty = &fields[&field];
+            }
+            if !explicit_path {
+                if let Ty::Struct(id) = field_ty {
+                    let fields = shared_state.type_info.structs.get(id).expect("结构体缺少 IR 类型定义");
+                    assert_eq!(fields.len(), 1, "符号化寄存器 {} 隐式路径只支持单 bits 字段", csr.name);
+                    let (&field, ty) = fields.iter().next().unwrap();
+                    field_path.push(field);
+                    field_ty = ty;
                 }
-                other => panic!(
-                    "防御性编程：符号化 CSR {} 的类型 {:?} 不支持（只支持 bits(w) 或单 bits 字段 struct）",
-                    csr.name, other
-                ),
+            }
+            let width = match field_ty {
+                Ty::Bits(width) => *width,
+                Ty::Bit => 1,
+                Ty::AnyBits => self
+                    .register_bit_width(&csr.name, lets, symtab)
+                    .expect("目标须为符号化寄存器提供未定宽位向量的宽度"),
+                other => panic!("符号化寄存器 {} 的 IR 字段类型 {:?} 不是位向量", csr.name, other),
             };
-            if width == 0 || width > 64 {
-                panic!("防御性编程：符号化 CSR {} 宽度 {} 超出 (0, 64] 支持范围", csr.name, width);
-            }
-            if width < 64 && csr.pin_mask >> width != 0 {
-                panic!(
-                    "防御性编程：符号化 CSR {} 的 pin_mask 0x{:x} 含超出 {} 位宽的钉死位",
-                    csr.name, csr.pin_mask, width
-                );
-            }
-            // setup_pre_state 已为同名寄存器建立符号值，并可能附加 initial_state
-            // 位约束。这里复用该符号，避免 CSR 配置把位约束留在已废弃的变量上。
+            assert!(width > 0, "符号化寄存器 {} 必须为正位宽", csr.name);
+            assert!(
+                csr.pin_mask.bits() <= u64::from(width),
+                "符号化寄存器 {} 的 pin_mask 0x{:x} 含超出 {} 位宽的钉死位",
+                csr.name,
+                csr.pin_mask,
+                width
+            );
+
+            // 复用初态字段的符号，保留配置约束及同一结构内已注入的其他字段。
             let existing = self.pre_state().get(&name);
-            let existing_bits = match existing {
-                Some(Val::Struct(fields)) if fields.len() == 1 => fields.values().next(),
-                value => value,
-            };
+            let existing_bits = field_path.iter().fold(existing, |value, field| {
+                value.map(|value| {
+                    let Val::Struct(fields) = value else { panic!("初态值与 IR 结构类型应一致") };
+                    &fields[field]
+                })
+            });
             let sym = match existing_bits {
                 Some(Val::Symbolic(sym)) => {
                     assert_eq!(solver.length(*sym), Some(width), "CSR 与初态符号位宽必须一致");
                     *sym
                 }
+                // 显式字段可覆盖 IR 初始化留下的具体值，包括先前注入的兄弟字段旁的值。
+                Some(_) if explicit_path => solver.declare_const(smtlib::Ty::BitVec(width), SourceLoc::unknown()),
                 Some(other) => {
                     return Err(ExecError::Type(
-                        format!("符号化 CSR {} 与具体初态 {:?} 冲突", csr.name, other),
+                        format!("符号化寄存器 {} 与具体初态 {:?} 冲突", csr.name, other),
                         SourceLoc::unknown(),
                     ));
                 }
                 None => solver.declare_const(smtlib::Ty::BitVec(width), SourceLoc::unknown()),
             };
-            if csr.pin_mask != 0 {
+            if csr.pin_mask.bits() != 0 {
+                let (mask, value) = csr.pin_expressions(width);
                 solver.assert(smtlib::Exp::Eq(
-                    Box::new(smtlib::Exp::Bvand(
-                        Box::new(smtlib::Exp::Var(sym)),
-                        Box::new(smtlib::bits64(csr.pin_mask, width)),
-                    )),
-                    Box::new(smtlib::bits64(csr.pin_value, width)),
+                    Box::new(smtlib::Exp::Bvand(Box::new(smtlib::Exp::Var(sym)), Box::new(mask))),
+                    Box::new(value),
                 ));
             }
             for group in &csr.nonzero_groups {
@@ -357,14 +422,22 @@ where
                     .expect("防御性编程：配置解析已拒绝空派生 groups");
                 solver.assert(smtlib::Exp::Eq(Box::new(target_exp), Box::new(or_exp)));
             }
-            let value = match wrap_field {
-                Some(field_name) => {
-                    let mut fields: ahash::HashMap<Name, Val<B>> =
-                        HashMap::with_capacity_and_hasher(1, ahash::RandomState::new());
-                    fields.insert(field_name, Val::Symbolic(sym));
-                    Val::Struct(fields)
+            let value = if field_path.is_empty() {
+                Val::Symbolic(sym)
+            } else if !explicit_path && existing.is_none() {
+                Val::Struct([(field_path[0], Val::Symbolic(sym))].into_iter().collect())
+            } else {
+                let mut root = match existing.or_else(|| regs.get_last_if_initialized(name)) {
+                    Some(value) => value.clone(),
+                    None => symbolic(ty, shared_state, solver, SourceLoc::unknown())?,
+                };
+                let mut value = &mut root;
+                for field in field_path {
+                    let Val::Struct(fields) = value else { panic!("初态值与 IR 结构类型应一致") };
+                    value = fields.get_mut(&field).expect("初态结构缺少 IR 字段");
                 }
-                None => Val::Symbolic(sym),
+                *value = Val::Symbolic(sym);
+                root
             };
             regs.assign(name, value.clone(), shared_state);
             self.pre_state_mut().insert(name, value);
@@ -386,7 +459,7 @@ where
         for csr in self.symbolic_csrs() {
             let symtab = &shared_state.symtab;
             let name = symtab
-                .get(&zencode::encode(&csr.name))
+                .get(&zencode::encode(csr.register_name()))
                 .unwrap_or_else(|| panic!("防御性编程：符号化 CSR {} 不在当前 IR symtab", csr.name));
             let value = self
                 .pre_state()
@@ -402,7 +475,7 @@ where
     /// complete model 补齐具体值写入 isa-state 的寄存器。默认无必输出寄存器。
     ///
     /// 原 `vector_context_registers`（RV64 覆写 vl/vstart/vtype/vcsr）的扩展
-    /// f0-f31/vr0-vr31 与 V 上下文同因——访存路径只把寄存器值织进 DefineConst 链、不产生断言，最终
+    /// f0-f31/向量寄存器 与 V 上下文同因——访存路径只把寄存器值织进 DefineConst 链、不产生断言，最终
     /// 模型不解释即被 arbitrary 过滤丢弃；而 JSON 的 post-memory 写数据又经
     /// complete model 补全输出具体值，重放侧没有 isa-state 初值可编程
     /// FPR/VPR，只能用 emu 自身复位值，post 期望不可比。寄存器值必须与 post
@@ -447,7 +520,7 @@ where
             match ty {
                 Ty::Bits(width) if *width > 0 => (),
                 Ty::Bit | Ty::I64 | Ty::I128 => (),
-                Ty::AnyBits if is_vector_register_name(&entry.name) => (),
+                Ty::AnyBits if self.register_bit_width(&entry.name, lets, &shared_state.symtab).is_some() => (),
                 _ => {
                     return Err(ExecError::Type(
                         format!("initial_state.{} 仅支持非零宽度位向量寄存器", entry.name),
@@ -460,7 +533,6 @@ where
             }
         }
         // pre_state 保存这些符号值，供执行路径结束后的 solve_pre_state 从模型中取回。
-        let pre_state = self.pre_state_mut();
         let symtab = &shared_state.symtab;
         let mut assigned = HashSet::new();
         for reg_name_str in reg_names.into_iter() {
@@ -472,25 +544,20 @@ where
             let recorded = if let Some(value) = fixed_prestate.get(&name) {
                 value.clone()
             } else {
-                match ty {
-                    // Sail 的 %bv 没有宽度信息；向量寄存器的宽度由已初始化的 let vlen 决定。
-                    Ty::AnyBits if is_vector_register_name(&reg_name_str) => {
-                        let vlen = u32::try_from(integer_let_from_lets(lets, symtab, "vlen"))
-                            .unwrap_or_else(|err| panic!("防御性编程：let vlen 不能作为 bitvector 宽度: {}", err));
-                        let vector_ty = Ty::Bits(vlen);
-                        symbolic(&vector_ty, shared_state, solver, SourceLoc::unknown()).unwrap_or_else(|err| {
-                            panic!("防御性编程：寄存器 {} 无法符号化，类型 {:?}: {:?}", reg_name_str, vector_ty, err)
-                        })
-                    }
-                    // 非向量 %bv 无法从当前上下文安全推断宽度，因此直接报告模型/配置错误。
-                    Ty::AnyBits => {
-                        panic!("防御性编程：寄存器 {} 是 %bv，但不是已知可由 vlen 定宽的 vr* 寄存器", reg_name_str)
-                    }
-                    // 普通位向量、结构体、枚举等类型都按 IR 类型递归创建 fresh symbolic value。
-                    _ => symbolic(ty, shared_state, solver, SourceLoc::unknown()).unwrap_or_else(|err| {
-                        panic!("防御性编程：寄存器 {} 无法符号化，类型 {:?}: {:?}", reg_name_str, ty, err)
-                    }),
-                }
+                let resolved;
+                let ty = if matches!(ty, Ty::AnyBits) {
+                    let width = self
+                        .register_bit_width(&reg_name_str, lets, symtab)
+                        .filter(|&width| width > 0)
+                        .unwrap_or_else(|| panic!("目标须为寄存器 {} 提供正位宽", reg_name_str));
+                    resolved = Ty::Bits(width);
+                    &resolved
+                } else {
+                    ty
+                };
+                symbolic(ty, shared_state, solver, SourceLoc::unknown()).unwrap_or_else(|err| {
+                    panic!("防御性编程：寄存器 {} 无法符号化，类型 {:?}: {:?}", reg_name_str, ty, err)
+                })
             };
             // Poison 表示该类型不能表达为求解器值；这是不可恢复的内部错误。
             if matches!(recorded, Val::Poison) {
@@ -498,19 +565,19 @@ where
             }
             // 同一个符号值既覆盖执行帧中的寄存器，也记录到 pre_state，保证执行和输出使用同一变量。
             regs.assign(name, recorded.clone(), shared_state);
-            pre_state.insert(name, recorded);
+            self.pre_state_mut().insert(name, recorded);
             assigned.insert(name);
         }
 
         for (&name, value) in fixed_prestate {
             if assigned.insert(name) {
                 regs.assign(name, value.clone(), shared_state);
-                pre_state.insert(name, value.clone());
+                self.pre_state_mut().insert(name, value.clone());
             }
         }
 
         for entry in &initial_state {
-            let mut value = pre_state.get_from_str(&entry.name, symtab).unwrap();
+            let mut value = self.pre_state().get_from_str(&entry.name, symtab).unwrap();
             while let Val::Struct(fields) = value {
                 if fields.len() != 1 {
                     return Err(ExecError::Type(
@@ -699,22 +766,6 @@ where
     fn pre_state_mut(&mut self) -> &mut PreStateCtx<B>;
 }
 
-fn is_vector_register_name(reg_name: &str) -> bool {
-    reg_name.strip_prefix("vr").is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
-}
-
-fn integer_let_from_lets<B: BV>(lets: &Bindings<B>, symtab: &Symtab, let_name: &str) -> i128 {
-    let name =
-        symtab.get(&zencode::encode(let_name)).unwrap_or_else(|| panic!("防御性编程：IR 中缺少 let {}", let_name));
-    let value = lets.get(&name).unwrap_or_else(|| panic!("防御性编程：let {} 未初始化", let_name));
-    match value {
-        UVal::Init(Val::I64(value)) => *value as i128,
-        UVal::Init(Val::I128(value)) => *value,
-        UVal::Init(value) => panic!("防御性编程：let {} 不是整数值: {:?}", let_name, value),
-        UVal::Uninit(ty) => panic!("防御性编程：let {} 仍未求值，类型 {:?}", let_name, ty),
-    }
-}
-
 /// CLI 固定 pre-state 输入的严格结构校验。只接受具体值，且递归核对字段、枚举
 /// 身份和向量长度；不能使用 Val::plausible 的浅检查替代。
 pub fn validate_fixed_prestate_value<B: BV>(
@@ -723,7 +774,7 @@ pub fn validate_fixed_prestate_value<B: BV>(
     value: &Val<B>,
     ty: &Ty<Name>,
     shared_state: &SharedState<B>,
-    lets: &Bindings<B>,
+    declared_width: Option<u32>,
     regs: &RegisterBindings<B>,
 ) -> Result<(), String> {
     fn validate<B: BV>(
@@ -741,12 +792,16 @@ pub fn validate_fixed_prestate_value<B: BV>(
             (Val::Bits(bits), Ty::Bits(width)) => bits.len() == *width,
             (Val::Bits(bits), Ty::Bit) => bits.len() == 1,
             (Val::Bits(bits), Ty::AnyBits) => anybits_width == Some(bits.len()),
-            (Val::MixedBits(segments), Ty::Bits(width)) => {
+            (Val::MixedBits(segments), Ty::Bits(_) | Ty::AnyBits) => {
                 let total: Option<u32> = segments.iter().try_fold(0u32, |length, segment| match segment {
                     isla_lib::ir::BitsSegment::Concrete(bits) => length.checked_add(bits.len()),
                     isla_lib::ir::BitsSegment::Symbolic(_) => None,
                 });
-                total == Some(*width)
+                let width = match ty {
+                    Ty::Bits(width) => Some(*width),
+                    _ => anybits_width,
+                };
+                total.is_some() && total == width
             }
             (Val::Enum(member), Ty::Enum(enum_id)) => {
                 member.enum_id.to_name() == *enum_id
@@ -805,17 +860,10 @@ pub fn validate_fixed_prestate_value<B: BV>(
     }
 
     let anybits_width = if matches!(ty, Ty::AnyBits) {
-        if is_vector_register_name(reg_name) {
-            Some(
-                u32::try_from(integer_let_from_lets(lets, &shared_state.symtab, "vlen"))
-                    .map_err(|error| format!("vlen 不能作寄存器宽度: {}", error))?,
-            )
-        } else {
-            match regs.get_last_if_initialized(reg_id) {
-                Some(Val::Bits(bits)) => Some(bits.len()),
-                _ => None,
-            }
-        }
+        declared_width.or_else(|| match regs.get_last_if_initialized(reg_id) {
+            Some(Val::Bits(bits)) => Some(bits.len()),
+            _ => None,
+        })
     } else {
         None
     };
@@ -845,6 +893,15 @@ impl<B: BV> Target<B> for ARM<B> {
     fn arch_pretty_name(&self) -> &'static str {
         "AArch64"
     }
+    fn configure_model(
+        &mut self,
+        merged: &toml::Value,
+        _: &Symtab,
+        _: &IRTypeInfo,
+        _: &mut HashMap<Name, Val<B>>,
+    ) -> Result<(), String> {
+        riscv::reject_platform_config(merged, self.arch_pretty_name())
+    }
     fn reg_list(&self) -> Vec<String> {
         let mut regs: Vec<String> = (0..31).map(|r| format!("R{}", r)).collect();
         regs.push("PC".to_string());
@@ -857,101 +914,6 @@ impl<B: BV> Target<B> for ARM<B> {
         &mut self.pre_state
     }
 }
-const PPN_MASK: u64 = 0xFFF_FFFF_FFF;
-
-#[derive(Debug)]
-pub struct RiscvPte {
-    pub bits: u64,
-}
-
-impl RiscvPte {
-    pub fn new(ppn: u64, flags: u64) -> Self {
-        Self { bits: ((ppn & PPN_MASK) << 10) | (flags & 0xFF) }
-    }
-
-    pub fn ppn(&self) -> u64 {
-        (self.bits >> 10) & PPN_MASK
-    }
-
-    pub fn flags(&self) -> u64 {
-        self.bits & 0xFF
-    }
-
-    pub fn is_valid(&self) -> bool {
-        self.bits & 1 != 0
-    }
-
-    pub fn has_read(&self) -> bool {
-        self.bits & 2 != 0
-    }
-
-    pub fn has_write(&self) -> bool {
-        self.bits & 4 != 0
-    }
-
-    pub fn has_execute(&self) -> bool {
-        self.bits & 8 != 0
-    }
-
-    pub fn to_bytes(&self) -> [u8; 8] {
-        self.bits.to_le_bytes()
-    }
-}
-
-fn encode_napot(base: u64, size: u64) -> u64 {
-    (base >> 2) | ((size >> 3) - 1)
-}
-
-fn encode_pmpcfg_byte(mode: PmpMode, permissions: &str, locked: bool) -> u8 {
-    let mode_bits = match mode {
-        PmpMode::Tor => 0b01,
-        PmpMode::Na4 => 0b10,
-        PmpMode::Napot => 0b11,
-    };
-
-    let mut cfg = 0u8;
-    if permissions.contains('r') {
-        cfg |= 1 << 0;
-    }
-    if permissions.contains('w') {
-        cfg |= 1 << 1;
-    }
-    if permissions.contains('x') {
-        cfg |= 1 << 2;
-    }
-    cfg |= mode_bits << 3;
-    if locked {
-        cfg |= 1 << 7;
-    }
-    cfg
-}
-
-fn insert_register<B: BV>(
-    symtab: &Symtab,
-    default_registers: &mut HashMap<Name, Val<B>>,
-    register_name: &str,
-    value: Val<B>,
-) -> Result<(), String> {
-    if let Some(name) = symtab.get(&zencode::encode(register_name)) {
-        default_registers.insert(name, value);
-        Ok(())
-    } else {
-        Err(format!("Could not find register {} when applying PMP configuration", register_name))
-    }
-}
-
-fn insert_symbolic_register<'ir, B: BV>(
-    symtab: &Symtab,
-    default_registers: &mut RegisterBindings<'ir, B>,
-    shared_state: &SharedState<'ir, B>,
-    register_name: &str,
-    value: Val<B>,
-) {
-    if let Some(name) = symtab.get(&zencode::encode(register_name)) {
-        default_registers.assign(name, value, shared_state);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1120,7 +1082,7 @@ mod tests {
             assert!(target.must_output_register(&format!("vr{index}")));
         }
         // 边界负例：x 寄存器、越界编号、非寄存器名不在此列
-        for register_name in ["x1", "f32", "f100", "vr32", "fx", "fr", "fcsr", "vlx"] {
+        for register_name in ["x1", "f32", "f100", "fx", "fr", "fcsr", "vlx"] {
             assert!(!target.must_output_register(register_name), "{} 不应是必输出寄存器", register_name);
         }
         // fd92696 起 reg_list 即 setup_pre_state 的待符号化集合：
@@ -1341,34 +1303,6 @@ mod tests {
     }
 
     #[test]
-    fn setup_pre_state_resolves_vector_anybits_from_vlen() {
-        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        let context = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&context);
-        let mut symtab = Symtab::new();
-        let vr0_text = zencode::encode("vr0");
-        let vlen_text = zencode::encode("vlen");
-        let vr0_name = symtab.intern(&vr0_text);
-        let vlen_name = symtab.intern(&vlen_text);
-        let mut shared_state = SharedState::empty(symtab);
-        shared_state.registers.insert(vr0_name, Ty::AnyBits);
-        let mut regs = RegisterBindings::new();
-        let vr0_ty = Ty::AnyBits;
-        regs.insert(vr0_name, false, UVal::Uninit(&vr0_ty));
-        let mut lets = Bindings::default();
-        lets.insert(vlen_name, UVal::Init(Val::I64(128)));
-        let mut target = rv64();
-
-        target.setup_pre_state(&mut regs, &lets, &shared_state, &mut solver, &HashMap::new()).unwrap();
-
-        let vr0 = match target.pre_state().get(&vr0_name).unwrap() {
-            Val::Symbolic(sym) => *sym,
-            value => panic!("防御性编程：vr0 未被符号化: {:?}", value),
-        };
-        assert_eq!(solver.length(vr0), Some(128));
-    }
-
-    #[test]
     fn setup_pre_state_overrides_initialized_non_anybits_register() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
@@ -1520,7 +1454,7 @@ mod tests {
         // 有符号，但访存路径只把它们的值织进 DefineConst 链、不产生断言，最终
         // 模型不解释 → arbitrary 过滤把它们从 isa-state 丢弃 → 重放无法编程
         // FPR/VPR，emu 用自身复位值与 JSON post（经 complete model 补全的值）
-        // 不可比。f0-f31 / vr0-vr31 必须与 V 上下文寄存器同机制必输出。
+        // 不可比。f0-f31 / 向量寄存器 必须与 V 上下文寄存器同机制必输出。
         let float_registers: Vec<String> = (0..32).map(|index| format!("f{index}")).collect();
         let vector_registers: Vec<String> = (0..32).map(|index| format!("vr{index}")).collect();
         let expected_registers: Vec<String> =
@@ -1627,8 +1561,8 @@ mod tests {
     ) -> SymbolicRegisterConfig {
         SymbolicRegisterConfig {
             name: name.to_string(),
-            pin_mask,
-            pin_value,
+            pin_mask: pin_mask.into(),
+            pin_value: pin_value.into(),
             nonzero_groups: groups,
             derive_bit: derive,
             allowed: None,
@@ -1655,7 +1589,7 @@ mod tests {
             value => panic!("x1 初态应为符号值，实际 {:?}", value),
         };
         target.symbolic_csrs = vec![symbolic_csr("x1", 0, 0, vec![], None)];
-        target.apply_symbolic_csrs_to_registers(&mut regs, &shared_state, &mut solver).unwrap();
+        target.apply_symbolic_csrs_to_registers(&mut regs, &shared_state, &Bindings::default(), &mut solver).unwrap();
         assert_eq!(target.pre_state().get(&name), Some(&Val::Symbolic(sym)));
         assert_eq!(regs.get_last_if_initialized(name), Some(&Val::Symbolic(sym)));
         for concrete_x1 in [0, 1, 7, 8, 0x2000_0000, u64::MAX] {
@@ -1725,7 +1659,9 @@ mod tests {
             symbolic_csr("satp", 0, 0, vec![], None),
         ];
 
-        target.apply_symbolic_csrs_to_registers(&mut regs, &fixture.shared_state, &mut solver).unwrap();
+        target
+            .apply_symbolic_csrs_to_registers(&mut regs, &fixture.shared_state, &Bindings::default(), &mut solver)
+            .unwrap();
 
         let mstatus_sym = mstatus_symbolic_val(&target, &fixture.mstatus_name);
         // 执行帧与 pre_state 共用同一符号
@@ -1797,7 +1733,9 @@ mod tests {
             let mut target = rv64();
             target.symbolic_csrs =
                 vec![symbolic_csr("mstatus", pin_mask, pin_value, vec![vec![13, 14]], Some(sd_derive()))];
-            target.apply_symbolic_csrs_to_registers(&mut regs, &fixture.shared_state, &mut solver).unwrap();
+            target
+                .apply_symbolic_csrs_to_registers(&mut regs, &fixture.shared_state, &Bindings::default(), &mut solver)
+                .unwrap();
             let sym = mstatus_symbolic_val(&target, &fixture.mstatus_name);
             if let Some(value) = forced {
                 solver.assert_eq(smtlib::Exp::Var(sym), smtlib::bits64(value, 64));
@@ -1905,7 +1843,9 @@ mod tests {
             regs.insert(narrow_name, false, UVal::Uninit(&Ty::Bits(32)));
             let context = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&context);
-            target.apply_symbolic_csrs_to_registers(&mut regs, &shared_state, &mut solver).unwrap();
+            target
+                .apply_symbolic_csrs_to_registers(&mut regs, &shared_state, &Bindings::default(), &mut solver)
+                .unwrap();
         }));
         let panic = result.expect_err("派生位超出位宽应 panic");
         let message = panic
@@ -1930,7 +1870,9 @@ mod tests {
         regs.insert(fixture.mstatus_name, false, UVal::Uninit(&mstatus_ty));
         let mut target = rv64();
         target.symbolic_csrs = vec![symbolic_csr("mstatus", 0x8000_0030_0000_0000, 0, vec![vec![13, 14]], None)];
-        target.apply_symbolic_csrs_to_registers(&mut regs, &fixture.shared_state, &mut solver).unwrap();
+        target
+            .apply_symbolic_csrs_to_registers(&mut regs, &fixture.shared_state, &Bindings::default(), &mut solver)
+            .unwrap();
         let sym = mstatus_symbolic_val(&target, &fixture.mstatus_name);
 
         // 钉一个合法模型值：FS=01（Initial），钉死位全 0
@@ -1995,7 +1937,9 @@ mod tests {
             regs.insert(wide_name, false, UVal::Uninit(&Ty::Bits(32)));
             let context = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&context);
-            target.apply_symbolic_csrs_to_registers(&mut regs, &shared_state, &mut solver).unwrap();
+            target
+                .apply_symbolic_csrs_to_registers(&mut regs, &shared_state, &Bindings::default(), &mut solver)
+                .unwrap();
         }));
         let panic = result.expect_err("pin_mask 超宽应 panic");
         let message = panic
@@ -2013,7 +1957,9 @@ mod tests {
             regs.insert(two_field_name, false, UVal::Uninit(two_field_ty));
             let context = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&context);
-            target.apply_symbolic_csrs_to_registers(&mut regs, &shared_state, &mut solver).unwrap();
+            target
+                .apply_symbolic_csrs_to_registers(&mut regs, &shared_state, &Bindings::default(), &mut solver)
+                .unwrap();
         }));
         let panic = result.expect_err("两字段 struct 应 panic");
         let message = panic
@@ -2038,7 +1984,9 @@ mod tests {
         let mut regs = RegisterBindings::new();
         let mstatus_ty = Ty::Struct(Name::from_u32(u32::MAX));
         regs.insert(fixture.mstatus_name, false, UVal::Uninit(&mstatus_ty));
-        target.apply_symbolic_csrs_to_registers(&mut regs, &fixture.shared_state, &mut solver).unwrap();
+        target
+            .apply_symbolic_csrs_to_registers(&mut regs, &fixture.shared_state, &Bindings::default(), &mut solver)
+            .unwrap();
         let sym = mstatus_symbolic_val(&target, &fixture.mstatus_name);
         solver.assert_eq(smtlib::Exp::Var(sym), smtlib::bits64(1 << 14, 64));
         assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
@@ -2087,14 +2035,14 @@ mod initial_state_tests {
             vec![InitialRegisterConfig { name: "fcsr".into(), fields: vec![(Some((7, 7)), Some(1))] }];
         target.symbolic_csrs = vec![SymbolicRegisterConfig {
             name: "fcsr".into(),
-            pin_mask: 1,
-            pin_value: 1,
+            pin_mask: 1u64.into(),
+            pin_value: 1u64.into(),
             nonzero_groups: Vec::new(),
             derive_bit: None,
             allowed: None,
         }];
         target.setup_pre_state(&mut regs, &Bindings::default(), &shared, &mut solver, &HashMap::new()).unwrap();
-        target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &mut solver).unwrap();
+        target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &Bindings::default(), &mut solver).unwrap();
         let current = target.pre_state().get(&fcsr).unwrap();
         let exp = smt_value(current, SourceLoc::unknown()).unwrap();
         solver.assert_eq(smtlib::Exp::Extract(7, 7, Box::new(exp.clone())), smtlib::bits64(0, 1));
@@ -2255,8 +2203,8 @@ mod symbolic_enum_tests {
             let mut target = RV64::<B64>::default();
             target.symbolic_csrs = vec![SymbolicRegisterConfig {
                 name: "cur_privilege".into(),
-                pin_mask: 0,
-                pin_value: 0,
+                pin_mask: 0u64.into(),
+                pin_value: 0u64.into(),
                 nonzero_groups: vec![],
                 derive_bit: None,
                 allowed: Some(vec!["User".into(), "Supervisor".into()]),
@@ -2265,7 +2213,7 @@ mod symbolic_enum_tests {
             regs.insert(register, false, UVal::Uninit(shared.registers.get(&register).unwrap()));
             target.setup_pre_state(&mut regs, &Bindings::default(), &shared, &mut solver, &HashMap::new()).unwrap();
             let before = target.pre_state().get(&register).unwrap().clone();
-            target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &mut solver).unwrap();
+            target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &Bindings::default(), &mut solver).unwrap();
             assert_eq!(target.pre_state().get(&register), Some(&before));
             assert_eq!(regs.get_last_if_initialized(register), Some(&before));
             let enum_id = EnumId::from_name(enum_name);
@@ -2311,14 +2259,19 @@ mod symbolic_enum_tests {
             let mut target = RV64::<B64>::default();
             target.symbolic_csrs = vec![SymbolicRegisterConfig {
                 name: "cur_privilege".into(),
-                pin_mask: 0,
-                pin_value: 0,
+                pin_mask: 0u64.into(),
+                pin_value: 0u64.into(),
                 nonzero_groups: vec![],
                 derive_bit: None,
                 allowed: Some(vec![member.into()]),
             }];
             let error = target
-                .apply_symbolic_csrs_to_registers(&mut RegisterBindings::new(), &shared, &mut solver)
+                .apply_symbolic_csrs_to_registers(
+                    &mut RegisterBindings::new(),
+                    &shared,
+                    &Bindings::default(),
+                    &mut solver,
+                )
                 .unwrap_err();
             assert!(
                 matches!(error, ExecError::Type(ref message, _) if message.contains("symbolic_registers.cur_privilege.allowed"))
@@ -2342,8 +2295,8 @@ mod symbolic_enum_tests {
         let mut target = RV64::<B64>::default();
         target.symbolic_csrs = vec![SymbolicRegisterConfig {
             name: "extra_mode".into(),
-            pin_mask: 0,
-            pin_value: 0,
+            pin_mask: 0u64.into(),
+            pin_value: 0u64.into(),
             nonzero_groups: vec![],
             derive_bit: None,
             allowed: Some(vec!["Enabled".into()]),
@@ -2351,7 +2304,7 @@ mod symbolic_enum_tests {
         let mut regs = RegisterBindings::new();
         regs.insert(register, false, UVal::Uninit(shared.registers.get(&register).unwrap()));
         target.setup_pre_state(&mut regs, &Bindings::default(), &shared, &mut solver, &HashMap::new()).unwrap();
-        target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &mut solver).unwrap();
+        target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &Bindings::default(), &mut solver).unwrap();
         assert_eq!(
             target.pre_state().get(&register),
             Some(&Val::Symbolic(Sym::from_u32(1))),
@@ -2361,7 +2314,3 @@ mod symbolic_enum_tests {
         assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
     }
 }
-
-#[cfg(test)]
-#[path = "initial_constraints_tests.rs"]
-mod initial_constraints_tests;

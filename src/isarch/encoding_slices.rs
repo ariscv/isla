@@ -328,7 +328,7 @@ pub fn plan_slice_batches<'ir, B: BV + Send + Sync>(
         // 分片寄存器钉值按 --prestate 语法解析并严格校验
         let prestate_args: Vec<String> =
             slice.prestate.iter().map(|(register, value)| format!("{} = {}", register, value)).collect();
-        let slice_prestate = super::exec::parse_fixed_prestate(&prestate_args, shared_state, regs, lets)
+        let slice_prestate = super::exec::parse_fixed_prestate(target, &prestate_args, shared_state, regs, lets)
             .map_err(|error| format!("编码分片 {} 的 prestate 钉值无效: {}", slice.clause, error))?;
         for (name, _) in &slice_prestate {
             if cli_prestate.contains_key(name) {

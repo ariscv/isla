@@ -351,7 +351,7 @@ enum ReadSource<'a, B> {
 }
 
 mod sequential;
-pub use sequential::{install_seq_memory, SeqMemory};
+pub use sequential::{install_seq_memory, install_seq_memory_with_order, MemoryByteOrder, SeqMemory};
 
 impl<B: BV> Memory<B> {
     pub fn new() -> Self {

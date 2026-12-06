@@ -47,7 +47,7 @@ use isla_lib::ir::{set_global_shared_state, AssertionMode, Bindings, SharedState
 use isla_lib::log;
 mod opts;
 use isla::isarch;
-use isla::isarch::target::{Target, RISCV, RV32, RV64};
+use isla::isarch::target::{Target, RV32, RV64};
 use opts::CommonOpts;
 
 /// isarch 支持的子命令
@@ -785,7 +785,7 @@ fn isla_main() -> i32 {
     // 这里对注入后的全集复查一次。
     if !isa_config.symbolic_registers.is_empty() {
         let conflict = isa_config.symbolic_registers.iter().find_map(|csr| {
-            let name = symtab.get(&isla_lib::zencode::encode(&csr.name))?;
+            let name = symtab.get(&isla_lib::zencode::encode(csr.register_name()))?;
             isa_config.default_registers.contains_key(&name).then_some(csr.name.clone())
         });
         if let Some(name) = conflict {
@@ -821,7 +821,7 @@ fn isla_main() -> i32 {
     match subcommand {
         Subcommand::ExportDag { .. } => unreachable!(),
         Subcommand::ListInstructions => {
-            let instructions = isarch::list_instructions(*shared_state, regs, lets);
+            let instructions = isarch::list_instructions(&model_target, *shared_state, regs, lets);
             let total_inst: usize = instructions.iter().map(|(_, names)| names.len()).sum();
             let total_clause = instructions.len();
             println!("共 {} 个 clause，{} 条指令：", total_clause, total_inst);
@@ -862,7 +862,10 @@ fn isla_main() -> i32 {
                 eprintln!("--instruction-bits/--prestate 只支持单一 --clause，不能与 --extension/--instruction-name/--all 混用");
                 return 1;
             }
-            let instruction = match instruction_bits.as_deref().map(isarch::exec::parse_fixed_instruction_bits) {
+            let instruction = match instruction_bits
+                .as_deref()
+                .map(|text| isarch::exec::parse_fixed_instruction_bits(text, &model_target))
+            {
                 Some(Ok(instruction)) => Some(instruction),
                 Some(Err(error)) => {
                     eprintln!("{}", error);
@@ -870,17 +873,18 @@ fn isla_main() -> i32 {
                 }
                 None => None,
             };
-            let prestate = match isarch::exec::parse_fixed_prestate(&prestate_args, shared_state, regs, lets) {
-                Ok(prestate) => prestate,
-                Err(error) => {
-                    eprintln!("{}", error);
-                    return 1;
-                }
-            };
+            let prestate =
+                match isarch::exec::parse_fixed_prestate(&model_target, &prestate_args, shared_state, regs, lets) {
+                    Ok(prestate) => prestate,
+                    Err(error) => {
+                        eprintln!("{}", error);
+                        return 1;
+                    }
+                };
             // --prestate 与 [symbolic_registers] 同名冲突（防歧义，硬失败）
             if !isa_config.symbolic_registers.is_empty() {
                 let conflict = isa_config.symbolic_registers.iter().find_map(|csr| {
-                    let name = shared_state.symtab.get(&isla_lib::zencode::encode(&csr.name))?;
+                    let name = shared_state.symtab.get(&isla_lib::zencode::encode(csr.register_name()))?;
                     prestate.contains_key(&name).then_some(csr.name.clone())
                 });
                 if let Some(name) = conflict {
@@ -944,7 +948,7 @@ fn isla_main() -> i32 {
                     target.platform = model_target.platform;
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
-                        isla::isarch::memory_builder::MemoryBuilder::from_config(&target, &isa_config)
+                        isla::isarch::target::riscv::MemoryBuilder::from_config(&target, &isa_config)
                             .and_then(|builder| builder.build())
                             .unwrap_or_else(|e| panic!("MemoryBuilder 构建初始内存失败: {}", e)),
                     );
@@ -976,7 +980,7 @@ fn isla_main() -> i32 {
                     target.initial_state = isa_config.initial_state.clone();
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
-                        isla::isarch::memory_builder::MemoryBuilder::from_config(&target, &isa_config)
+                        isla::isarch::target::riscv::MemoryBuilder::from_config(&target, &isa_config)
                             .and_then(|builder| builder.build())
                             .unwrap_or_else(|e| panic!("MemoryBuilder 构建初始内存失败: {}", e)),
                     );
