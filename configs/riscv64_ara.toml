@@ -1,0 +1,114 @@
+# Ara 两条 lane 的 2048 位配置。向量指令需要同宽 Sail IR。
+pc = "PC"
+model_primops = ["riscv_vector"]
+zero_announce_exit = true
+default_sizeof = 4
+in_program_order = ["sail_barrier"]
+clint_enabled = false
+
+[[toolchain]]
+name = "default"
+assembler = "riscv64-unknown-elf-as -march=rv64gc -mabi=lp64d"
+linker = "riscv64-unknown-elf-ld"
+nm = "riscv64-unknown-elf-nm"
+objdump = "riscv64-unknown-elf-objdump"
+
+[mmu]
+page_table_base = "0x300000"
+page_size = "4096"
+s2_page_table_base = "0x300000"
+s2_page_size = "4096"
+
+[threads]
+base = "0x80100000"
+top = "0x80300000"
+stride = "0x10000"
+
+[symbolic_addrs]
+base = "0x80310000"
+top = "0x80ff0000"
+stride = "0x10"
+
+[registers.defaults]
+pc_reset_address = "0x0000000080000000"
+
+[const_primops]
+sys_pmp_count = "0 : %i64"
+sys_pmp_usable_count = "0 : %i64"
+sys_pmp_grain = "0 : %i64"
+sys_enable_writable_misa = false
+sys_enable_writable_fiom = true
+sys_enable_experimental_extensions = false
+plat_enable_dirty_update = false
+plat_enable_misaligned_access = false
+plat_clint_size = "0x0000000000000000"
+
+[[memory_regions]]
+name = "ara_sample_ram"
+base = "0x80100000"
+size = "0x00f00000"
+region_type = "symbolic"
+
+# 露出仿真 SRAM 中不产生别名的 16 MiB，首个 1 MiB 留给测试程序。
+[[pma_regions]]
+name = "ara_ram"
+base = "0x80000000"
+size = "0x01000000"
+attr = "ram"
+atomic = false
+atomic_support = "none"
+reservability = "none"
+misaligned = "alignment_fault"
+
+[[pma_regions]]
+name = "ara_uart"
+base = "0xc0000000"
+size = "0x1000"
+attr = "mmio"
+atomic = false
+atomic_support = "none"
+
+[[pma_regions]]
+name = "ara_ctrl"
+base = "0xd0000000"
+size = "0x1000"
+attr = "mmio"
+atomic = false
+atomic_support = "none"
+
+[platform]
+isa = "riscv64"
+runner = "ara"
+
+[platform.dut]
+name = "Ara"
+executable = "hardware/build/verilator/Vara_tb_verilator"
+
+[platform.reference]
+name = "Spike"
+executable = "install/riscv-isa-sim/bin/spike"
+
+[platform.harness]
+vlen_bits = 2048
+elen_bits = 64
+reserved = [0x80000000, 0x80100000]
+ram_size = 0x01000000
+exit_address = 0xd0000000
+max_cycles = 2000000
+timeout_seconds = 120
+leaf_ppn_bits = 44
+pmp_address_bits = 54
+entry_mode = "mprv"
+
+[platform.harness.csr_init]
+medeleg = 0
+mstatus_mask = "0x20000"
+mstatus_value = "0x0"
+
+[platform.harness.paging]
+standard_paging = true
+svrsw60t59b = false
+nonleaf_reserved = true
+svnapot = { platform = false, model = false }
+svpbmt = { platform = false, model = false }
+svadu = false

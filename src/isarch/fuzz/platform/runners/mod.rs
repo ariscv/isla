@@ -1,4 +1,5 @@
 //! 平台执行器的公共接口与外部工具。
+pub mod ara;
 pub(in crate::isarch::fuzz) mod process;
 pub(super) mod xiangshan;
 

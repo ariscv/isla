@@ -119,7 +119,7 @@ impl RiscvReplayConfig {
             && self.contains("ram", address)
     }
 
-    fn ram_range(&self, address: u64, bytes: u64) -> bool {
+    pub(crate) fn ram_range(&self, address: u64, bytes: u64) -> bool {
         let Some(end) = address.checked_add(bytes) else {
             return false;
         };
@@ -133,8 +133,8 @@ impl RiscvReplayConfig {
 }
 
 fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &RiscvReplayConfig) -> Result<Vec<PmpEntry>, String> {
-    if platform.pmp.entries == 0 || platform.pmp.entries > 64 {
-        return Err("平台 PMP 条目数必须在 1..=64".into());
+    if platform.pmp.entries > 64 {
+        return Err("平台 PMP 条目数必须在 0..=64".into());
     }
     if platform.pmp.address_bits == 0 || platform.pmp.address_bits > 54 {
         return Err("平台 PMP 地址可写位宽必须在 1..=54".into());
@@ -146,7 +146,9 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &RiscvReplayConfig) -> R
         (None, None) => {
             let mut entries = vec![PmpEntry { address: 0, cfg: 0 }; platform.pmp.entries];
             // 历史夹具没有 PMP 前态；保留原有全地址 RWX 前导写入。
-            entries[0] = PmpEntry { address: u64::MAX, cfg: 0x1f };
+            if let Some(first) = entries.first_mut() {
+                *first = PmpEntry { address: u64::MAX, cfg: 0x1f };
+            }
             Ok(entries)
         }
         (Some(_), None) | (None, Some(_)) => Err("样本 PMP 配置必须同时包含 pmpcfg_n 与 pmpaddr_n".into()),
@@ -156,12 +158,13 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &RiscvReplayConfig) -> R
             if cfg.len() != address.len() {
                 return Err("样本 PMP 配置与地址向量长度不一致".into());
             }
-            if cfg.is_empty() {
+            if cfg.is_empty() && platform.pmp.entries != 0 {
                 return Err("样本 PMP 配置向量不能为空".into());
             }
             // E2 曾把 Sail 默认的 64 项全地址 RWX 寄存器整体写入样本。
             // 它等价于旧生成器注入的首项全地址 RWX，而不是显式 PMP 前态。
-            if cfg.len() == 64
+            if platform.pmp.entries != 0
+                && cfg.len() == 64
                 && cfg.iter().zip(address).all(|(cfg, address)| {
                     bits(&cfg["struct"]["bits"], 8) == Ok(0x1f) && bits(address, 64) == Ok(u64::MAX)
                 })
