@@ -87,7 +87,7 @@ impl<B: BV> MergeTerms<B> for Terms<'_, '_, B> {
     fn sort(&self, symbol: Sym) -> Option<Ty> {
         match self.index(symbol) {
             Some(index) => self.symbols[index].0.clone(),
-            None => self.solver.scalar_sort(symbol),
+            None => self.solver.constant_sort(symbol),
         }
     }
 

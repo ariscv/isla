@@ -75,7 +75,6 @@ mod region_merge;
 mod region_summary;
 pub mod samples;
 pub use merge_history::MergeHistory;
-pub(crate) use speculation::HostMemoryReason;
 mod merge_path_count;
 pub use merge_path_count::{structural_path_count, PathCount};
 pub use merge_record::{GuardedRegisterRead, MergeEnumeration, RegionMergeRecord, RegionRecordOutcome};
@@ -1209,7 +1208,7 @@ pub fn reset_registers<'ir, B: BV>(
 ) -> Result<(), ExecError> {
     for (loc, reset) in &shared_state.reset_registers {
         if !task_state.reset_registers.contains_key(loc) {
-            let value = reset(&frame.memory, shared_state.typedefs(), solver)?;
+            let value = reset.resolve(shared_state.typedefs(), solver)?;
             assert!(!value.contains_sym_bits(), "寄存器重置必须提供定长位向量");
             let mut accessor = Vec::new();
             assign_with_accessor(
@@ -1230,6 +1229,9 @@ pub fn reset_registers<'ir, B: BV>(
         }
     }
     for (loc, reset) in &task_state.reset_registers {
+        if frame.local_state.speculative_access.is_some() {
+            return Err(region_merge::reject(frame, SpeculativeRejectReason::HostIo));
+        }
         let value = reset(&frame.memory, shared_state.typedefs(), solver)?;
         assert!(!value.contains_sym_bits(), "寄存器重置必须提供定长位向量");
         let mut accessor = Vec::new();
@@ -9103,14 +9105,11 @@ mod tests {
             }
             fn write(
                 &mut self,
-                write_kind: Val<B64>,
-                address: u64,
-                data: Val<B64>,
-                solver: &mut Solver<B64>,
-                tag: Option<Val<B64>>,
+                request: crate::memory::WriteRequest<B64>,
+                _: u64,
+                _: &mut Solver<B64>,
             ) -> Result<Val<B64>, ExecError> {
-                let _ = (write_kind, address, solver, tag);
-                let Val::Bits(data) = data else { panic!("设备测试只写入具体字节") };
+                let Some(Val::Bits(data)) = request.data else { panic!("设备测试只写入具体字节") };
                 self.value = data.lower_u8();
                 Ok(Val::Bool(true))
             }

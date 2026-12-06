@@ -173,7 +173,7 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
         return;
     };
     let failure = &rows.iter().find(|row| row["kind"] == "merge_root_end").unwrap()["failure"];
-    assert_eq!(failure["subreason"], "opaque_range_overlap");
+    assert_eq!(failure["subreason"], "host_memory_write");
     assert_eq!(failure["at"]["function"], "reject_origin");
     assert_eq!(failure["at"]["pc"], 2);
     assert_eq!(failure["origin_stage"], "arm_execution");
@@ -181,7 +181,7 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
     assert_eq!(failure["fragment"], 1);
     assert!(failure["rejection_id"].is_number());
     let summary = rows.iter().find(|row| row["kind"] == "merge_value_summary").unwrap();
-    assert_eq!(summary["rejection_counts"]["opaque_range_overlap"], 1);
+    assert_eq!(summary["rejection_counts"]["host_memory_write"], 1);
 }
 
 fn assert_rejection_origin(
@@ -325,7 +325,7 @@ fn zhost_io_fixture(zu) {
                 crate::smt::WriteOpts::default(),
             )
             .unwrap_err(),
-        "opaque_range_overlap",
+        "host_memory_write",
         2,
     );
 
@@ -1267,7 +1267,7 @@ fn region_admission_force_rejects_reachable_back_edge() {
 fn memory_callback_in_continuation_uses_merged_address() {
     use crate::config::MergeStrategy::{Flat, Recursive};
     use crate::memory::{Memory, MemoryCallbacks, Region};
-    use crate::smt::{ReadOpts, WriteOpts};
+    use crate::smt::ReadOpts;
 
     #[derive(Clone, Debug)]
     struct Reads(Arc<Mutex<Vec<Val<B64>>>>);
@@ -1291,29 +1291,12 @@ fn memory_callback_in_continuation_uses_merged_address() {
 
         fn symbolic_write(
             &mut self,
-            _: &[Region<B64>],
+            _: &[crate::memory::Region<B64>],
             _: &mut Solver<B64>,
             _: Sym,
-            _: &Val<B64>,
-            _: &Val<B64>,
-            _: &Val<B64>,
-            _: u32,
-            _: &Option<Val<B64>>,
-            _: &WriteOpts,
-        ) -> bool {
-            panic!("本夹具只读内存");
-        }
-
-        fn symbolic_write_tag(
-            &mut self,
-            _: &[Region<B64>],
-            _: &mut Solver<B64>,
-            _: Sym,
-            _: &Val<B64>,
-            _: &Val<B64>,
-            _: &Val<B64>,
-        ) {
-            panic!("本夹具只读内存");
+            _: &crate::memory::WriteRequest<B64>,
+        ) -> Result<bool, ExecError> {
+            panic!("本夹具只读内存")
         }
     }
 

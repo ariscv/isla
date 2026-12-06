@@ -19,13 +19,11 @@ impl CustomRegion<B64> for Device {
 
     fn write(
         &mut self,
-        _: Val<B64>,
+        request: isla_lib::memory::WriteRequest<B64>,
         _: u64,
-        data: Val<B64>,
         _: &mut Solver<B64>,
-        _: Option<Val<B64>>,
     ) -> Result<Val<B64>, ExecError> {
-        let Val::Bits(data) = data else { panic!("测试设备要求具体字节") };
+        let Some(Val::Bits(data)) = request.data else { panic!("测试设备要求具体字节") };
         self.0 = data.lower_u8();
         Ok(Val::Bool(true))
     }

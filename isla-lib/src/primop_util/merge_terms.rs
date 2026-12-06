@@ -40,7 +40,7 @@ pub(crate) trait MergeTerms<B: BV> {
 
 impl<B: BV> MergeTerms<B> for Solver<'_, B> {
     fn sort(&self, symbol: Sym) -> Option<smtlib::Ty> {
-        self.scalar_sort(symbol)
+        self.constant_sort(symbol)
     }
 
     fn is_sail_bitvector(&self, symbol: Sym) -> bool {

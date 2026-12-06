@@ -47,10 +47,9 @@ use crate::bitvector::BV;
 use crate::ir::{Def, IRTypeInfo, Instr, Loc, Name, Reset, Symtab, URVal, Val};
 use crate::ir_lexer::new_ir_lexer;
 use crate::ir_parser::DefParser;
-use crate::primop_util::symbolic_from_typedefs;
 use crate::smt::smtlib::Exp;
 use crate::smt_parser;
-use crate::source_loc::{SourceLoc, SourceRegionSpec};
+use crate::source_loc::SourceRegionSpec;
 use crate::value_parser::{LocParser, URValParser, ValParser};
 use crate::zencode;
 
@@ -1278,24 +1277,13 @@ fn get_function_replacements<B: BV>(
     Ok(parsed)
 }
 
-pub fn reset_to_toml_value<B: BV>(
-    value: &Value,
-    symtab: &Symtab<'_>,
-    type_info: &IRTypeInfo,
-) -> Result<Reset<B>, String> {
-    Ok(from_toml_value_undef::<B>(value, symtab, type_info)?.into_reset())
-}
-
 impl<B: BV> URVal<B> {
     fn into_reset(self) -> Reset<B> {
-        Arc::new(move |_, typedefs, solver| match &self {
-            URVal::Init(value) => Ok(value.clone()),
-            URVal::Uninit(ty) => symbolic_from_typedefs(ty, typedefs, solver, SourceLoc::command_line()),
-        })
+        Arc::new(move |_, typedefs, solver| self.resolve(typedefs, solver))
     }
 }
 
-pub type Resets<B> = Vec<(Loc<Name>, Reset<B>)>;
+pub type Resets<B> = Vec<(Loc<Name>, URVal<B>)>;
 
 pub fn toml_reset_registers<B: BV>(toml: &Value, symtab: &Symtab, type_info: &IRTypeInfo) -> Result<Resets<B>, String> {
     if let Some(defaults) = toml.as_table() {
@@ -1304,7 +1292,7 @@ pub fn toml_reset_registers<B: BV>(toml: &Value, symtab: &Symtab, type_info: &IR
             .map(|(register, value)| {
                 if let Ok(loc) = LocParser::new().parse::<B, _, _>(symtab, type_info, new_ir_lexer(register)) {
                     if let Some(loc) = symtab.get_loc(&loc) {
-                        Ok((loc, reset_to_toml_value(value, symtab, type_info)?))
+                        Ok((loc, from_toml_value_undef(value, symtab, type_info)?))
                     } else {
                         Err(format!("Could not find register {} when parsing register reset information", register))
                     }
@@ -2100,7 +2088,7 @@ pub struct ISAConfig<B> {
     /// Default values for specified registers
     pub default_registers: HashMap<Name, Val<B>>,
     /// Reset values for specified registers
-    pub reset_registers: Vec<(Loc<Name>, Reset<B>)>,
+    pub reset_registers: Resets<B>,
     /// Constraints that should hold at reset_registers
     pub reset_constraints: Vec<Exp<Loc<String>>>,
     /// 所有初态注入完成后、编码预检前施加的通用约束。

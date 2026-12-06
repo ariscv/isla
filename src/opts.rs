@@ -37,7 +37,6 @@ use std::fs::File;
 use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::sync::Arc;
 
 use isla_lib::bitvector::BV;
 use isla_lib::config::ISAConfig;
@@ -48,10 +47,8 @@ use isla_lib::ir::serialize::{read_serialized_architecture, DeserializedArchitec
 use isla_lib::ir::*;
 use isla_lib::ir_parser;
 use isla_lib::log;
-use isla_lib::primop_util::symbolic_from_typedefs;
 use isla_lib::smt::{configure_tastic, z3_version, Tactic};
 use isla_lib::smt_parser;
-use isla_lib::source_loc::SourceLoc;
 use isla_lib::value_parser;
 use isla_lib::zencode;
 
@@ -250,9 +247,8 @@ pub fn architecture<B: BV>(hasher: &mut Sha256, matches: &Matches) -> Architectu
     })
 }
 
-pub fn reset_from_string<B: BV>(arg: String, symtab: &Symtab, type_info: &IRTypeInfo) -> (Loc<Name>, Reset<B>) {
-    let (loc, value) = match value_parser::UAssignParser::new().parse::<B, _, _>(symtab, type_info, new_ir_lexer(&arg))
-    {
+pub fn reset_from_string<B: BV>(arg: String, symtab: &Symtab, type_info: &IRTypeInfo) -> (Loc<Name>, URVal<B>) {
+    match value_parser::UAssignParser::new().parse::<B, _, _>(symtab, type_info, new_ir_lexer(&arg)) {
         Ok((loc, value)) => {
             if let Some(loc) = symtab.get_loc(&loc) {
                 (loc, value)
@@ -265,15 +261,7 @@ pub fn reset_from_string<B: BV>(arg: String, symtab: &Symtab, type_info: &IRType
             eprintln!("Could not parse register assignment: {}", arg);
             exit(1)
         }
-    };
-
-    (
-        loc,
-        Arc::new(move |_, typedefs, solver| match &value {
-            URVal::Init(value) => Ok(value.clone()),
-            URVal::Uninit(ty) => symbolic_from_typedefs(ty, typedefs, solver, SourceLoc::command_line()),
-        }),
-    )
+    }
 }
 
 fn default_parallelism() -> usize {

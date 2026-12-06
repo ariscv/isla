@@ -102,13 +102,6 @@ speculative_reject_reasons! {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum HostMemoryReason {
-    OpaqueRangeOverlap,
-    MissingRamVersion,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub(crate) enum RetryOperandKind {
     WriteWidth,
     ReadWidth,
@@ -124,7 +117,7 @@ pub(crate) enum RetryOperandKind {
 pub(crate) enum RejectionDetail {
     #[default]
     General,
-    HostMemory(HostMemoryReason),
+    HostMemory,
     StaticPrimitive(Arc<str>),
     StaticReset(Option<Arc<str>>),
     RetryOperand(RetryOperandKind),

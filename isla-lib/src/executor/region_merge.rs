@@ -594,11 +594,6 @@ pub(super) fn preflight<B: BV>(
     if ordinary_effect::is_interrupt(instruction, state, shared) {
         return Err(reject(frame, SpeculativeRejectReason::Interrupt));
     }
-    if matches!(instruction, Instr::Call(_, _, RESET_REGISTERS, ..) if !shared.functions.contains_key(&RESET_REGISTERS))
-        && !state.reset_registers.is_empty()
-    {
-        return Err(reject(frame, SpeculativeRejectReason::HostIo));
-    }
     let summaries = state.effect_summaries(shared);
     if let Instr::Call(_, _, callee, _, _) = &frame.instrs[frame.pc] {
         if summaries.get(callee).is_some_and(|summary| summary.non_returning) {
