@@ -711,7 +711,9 @@ pub(super) fn finish_register_state<B: BV>(
 ) {
     let local = cost::make_mut(&mut frame.local_state);
     let access = local.speculative_access.take().unwrap();
-    for reg in access.writes.modified_regs {
+    let mut modified_regs: Vec<_> = access.writes.modified_regs.into_iter().collect();
+    modified_regs.sort_unstable_by_key(|reg| reg.as_u32());
+    for reg in modified_regs {
         if !shared.untraced_registers.contains(&reg) {
             local.regs.prepare_read_event(reg, solver, info);
         }

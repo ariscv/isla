@@ -233,3 +233,61 @@ fn region_register_field_writes_keep_order_and_guards() {
         }
     }
 }
+
+#[test]
+fn nested_register_write_accessors_follow_root_to_leaf() {
+    let mut shared = empty_shared_state();
+    let [register, root, nested, outer, inner] =
+        ["zrecord", "zroot", "znested", "zouter", "zinner"].map(|name| shared.symtab.intern(name));
+    shared.registers.insert(register, Ty::Struct(root));
+    shared.type_info.structs.insert(root, BTreeMap::from([(outer, Ty::Struct(nested))]));
+    shared.type_info.structs.insert(nested, BTreeMap::from([(inner, Ty::Bool)]));
+    let location = Loc::Field(Box::new(Loc::Field(Box::new(Loc::Id(register)), outer)), inner);
+    let program = vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(location.clone(), Exp::Bool(false), info()),
+        Instr::Goto(4),
+        Instr::Copy(location, Exp::Bool(true), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
+        Instr::End,
+    ];
+    let value = |bit| {
+        Val::Struct([(outer, Val::Struct([(inner, Val::Bool(bit))].into_iter().collect()))].into_iter().collect())
+    };
+    for (enabled, strategy, expected_count) in [
+        (false, crate::config::MergeStrategy::Recursive, 2),
+        (true, crate::config::MergeStrategy::Recursive, 1),
+        (true, crate::config::MergeStrategy::Flat, 1),
+    ] {
+        let mut limits = ExecutionLimits::default().with_path_merging(enabled);
+        limits.merge_strategy = strategy;
+        let paths = paths_with_state(program.clone(), &shared, 1, limits, crate::memory::Memory::new(), |frame| {
+            frame.regs_mut().assign(register, value(false), &shared);
+        });
+        assert_eq!(paths.len(), expected_count);
+        for input in [false, true] {
+            let mut writes = Vec::new();
+            for path in &paths {
+                use smtlib::Exp::{Bool, Not, Var};
+                let context = Context::new(Config::new());
+                let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+                solver.assert_eq(Var(Sym::from_u32(0)), Bool(input));
+                if solver.check_sat(info()).is_unsat().unwrap() {
+                    continue;
+                }
+                for (event, guard) in path.checkpoint.trace().as_ref().unwrap().events_with_guards_rev() {
+                    if let Event::WriteReg(name, accessors, value) = event {
+                        if let Some(guard) = guard {
+                            if solver.check_sat_with(guard, info()).is_unsat().unwrap() {
+                                continue;
+                            }
+                            assert_eq!(solver.check_sat_with(&Not(Box::new(guard.clone())), info()), SmtResult::Unsat);
+                        }
+                        writes.push((*name, accessors.clone(), value.clone()));
+                    }
+                }
+            }
+            assert_eq!(writes, [(register, vec![Accessor::Field(outer), Accessor::Field(inner)], value(input))]);
+        }
+    }
+}

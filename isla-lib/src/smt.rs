@@ -163,6 +163,7 @@ impl SymRemap {
     pub fn event<B: BV>(&self, event: &Event<B>) -> Event<B> {
         use Event::*;
         match event {
+            Guarded(guard, event) => Guarded(self.exp(guard), Box::new(self.event(event))),
             Smt(definition, attributes, location) => Smt(self.def(definition), *attributes, *location),
             Fork(id, condition, branch, location) => Fork(*id, self.get(*condition), *branch, *location),
             Merge(id, paths, location) => Merge(*id, *paths, *location),
@@ -769,6 +770,8 @@ fn abbreviation_parts(exp: &Exp<Sym>) -> (Sym, &Exp<Sym>) {
 
 #[derive(Clone, Debug)]
 pub enum Event<B> {
+    /// 文本执行迹在整理时随事件携带守卫，求解器主迹使用独立的守卫索引。
+    Guarded(Exp<Sym>, Box<Event<B>>),
     Smt(Def, DefAttrs, SourceLoc),
     /// Fork ID, assertion, branch number, source location
     Fork(u64, Sym, u32, SourceLoc),
@@ -1062,7 +1065,7 @@ impl<B> Drop for Trace<B> {
 #[derive(Clone, Debug)]
 pub(crate) struct TraceHead<B> {
     pub(crate) events: Vec<Event<B>>,
-    event_guards: Vec<(usize, Exp<Sym>)>,
+    pub(crate) event_guards: Vec<(usize, Exp<Sym>)>,
     memory_events_before_arm: usize,
 }
 
@@ -1231,8 +1234,7 @@ impl<B: BV> Trace<B> {
         }
 
         std::iter::successors(Some(self), |trace| trace.tail.as_ref().as_ref()).flat_map(|trace| {
-            let event_guards = trace.sealed_head.as_ref().map_or(&trace.event_guards, |head| &head.event_guards);
-            guarded_rev(trace.local_len(), trace.local_events(), event_guards).chain(
+            guarded_rev(trace.local_len(), trace.local_events(), trace.local_event_guards()).chain(
                 trace
                     .head_prefix
                     .as_ref()
@@ -1240,6 +1242,10 @@ impl<B: BV> Trace<B> {
                     .flat_map(|prefix| guarded_rev(prefix.events.len(), prefix.events.iter(), &prefix.event_guards)),
             )
         })
+    }
+
+    pub(crate) fn local_event_guards(&self) -> &[(usize, Exp<Sym>)] {
+        self.sealed_head.as_ref().map_or(&self.event_guards, |head| &head.event_guards)
     }
 
     pub fn to_vec(&self) -> Vec<&Event<B>> {
@@ -2785,6 +2791,18 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         self.get_ast(ast, SmtDumpRequest::GetValues { expressions: vec![exp.clone()] })
     }
 
+    /// 使用同一个求解模型具体化执行迹守卫，包括模型中自由的布尔值。
+    pub fn concretize_guard(&mut self, guard: &Exp<Sym>) -> Result<bool, ExecError> {
+        let complete = self.complete_model;
+        self.complete_model = true;
+        let result = self.get_exp(guard);
+        self.complete_model = complete;
+        match result? {
+            ModelVal::Exp(Exp::Bool(active)) => Ok(active),
+            value => panic!("事件守卫必须为具体布尔值：{value:?}"),
+        }
+    }
+
     pub(crate) fn select_guarded<'a>(
         &mut self,
         guard: Sym,
@@ -4155,6 +4173,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 .expect("已验证的向量写日志必须能在事件出口展开");
         };
         match &mut event {
+            Event::Guarded(..) => panic!("文本执行迹的守卫包装不能加入求解器"),
             Event::ReadReg(_, _, value)
             | Event::WriteReg(_, _, value)
             | Event::AssumeReg(_, _, value)
@@ -5100,6 +5119,88 @@ mod query_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_roundtrip_preserves_two_slot_write_order() {
+        use crate::executor::path_cache::{LinkedSegment, TracePlan, TraceReader};
+        use smtlib::Exp::{Bool, Not, Var};
+        configure_tastic(Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let loc = SourceLoc::unknown();
+        let input = solver.declare_const(Ty::Bool, loc);
+        let left = Name::from_u32(10);
+        let right = Name::from_u32(11);
+        let write_slots = |solver: &mut Solver<B64>, value| {
+            solver
+                .add_event_with_guard(Event::WriteReg(left, vec![], Val::I64(value)), Some(Not(Box::new(Var(input)))));
+            solver.add_event_with_guard(Event::WriteReg(right, vec![], Val::I64(value)), Some(Var(input)));
+        };
+        write_slots(&mut solver, 7);
+        let mut sibling = solver.trace.clone();
+        let prefix = Arc::new(TraceHead {
+            events: mem::take(&mut solver.trace.head),
+            event_guards: mem::take(&mut solver.trace.event_guards),
+            memory_events_before_arm: 0,
+        });
+        solver.trace.head_prefix = Some(prefix.clone());
+        sibling.head.clear();
+        sibling.event_guards.clear();
+        sibling.head_prefix = Some(prefix);
+        write_slots(&mut solver, 9);
+        let first = checkpoint(&mut solver);
+        solver.trace = sibling;
+        write_slots(&mut solver, 11);
+        let second = checkpoint(&mut solver);
+
+        let check = |point: Checkpoint<B64>, last| {
+            for (value, register) in [(false, left), (true, right)] {
+                let mut solver = Solver::from_checkpoint(&context, point.clone());
+                solver.assert_eq(Var(input), Bool(value));
+                assert_eq!(solver.check_sat(loc), Sat);
+                let got = solver.trace().events_with_guards_rev().collect::<Vec<_>>();
+                let sequence = got
+                    .into_iter()
+                    .rev()
+                    .filter_map(|(event, guard)| match event {
+                        Event::WriteReg(name, accessors, Val::I64(data)) => {
+                            assert!(accessors.is_empty());
+                            let guard = guard.expect("槽写必须保留守卫");
+                            let mut model = Model::new(&solver);
+                            match model.get_exp(guard).unwrap() {
+                                ModelVal::Exp(Bool(true)) => Some((*name, *data)),
+                                ModelVal::Exp(Bool(false)) => None,
+                                result => panic!("下标守卫必须取具体布尔值：{result:?}"),
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(sequence, [(register, 7), (register, last)]);
+            }
+        };
+        check(first.clone(), 9);
+        check(second.clone(), 11);
+        let mut plan = TracePlan::default();
+        let first = plan.capture(&first);
+        let second = plan.capture(&second);
+        let segments: Vec<_> = plan.segments().collect();
+        assert_eq!(segments.len(), 2);
+        for decoded in [
+            serde_json::from_slice::<Vec<LinkedSegment<B64>>>(&serde_json::to_vec(&segments).unwrap()).unwrap(),
+            bincode::deserialize(&bincode::serialize(&segments).unwrap()).unwrap(),
+        ] {
+            let reader = TraceReader::from_linked(&decoded);
+            let a = reader.restore(&first);
+            let b = reader.restore(&second);
+            assert!(Arc::ptr_eq(
+                a.trace().as_ref().unwrap().head_prefix.as_ref().unwrap(),
+                b.trace().as_ref().unwrap().head_prefix.as_ref().unwrap(),
+            ));
+            check(a, 9);
+            check(b, 11);
+        }
+    }
+
     #[test]
     fn native_default_uses_plain_solver_and_models() {
         const CHILD: &str = "ISLA_NATIVE_DEFAULT_TEST_CHILD";
@@ -6903,17 +7004,17 @@ impl<B> Trace<B> {
     pub(crate) fn path_cache_head(&self) -> (usize, impl Iterator<Item = &Event<B>>, Option<&Arc<TraceHead<B>>>) {
         (self.local_len(), self.local_events(), self.head_prefix.as_ref())
     }
-    pub(crate) fn path_cache_prefix(events: Vec<Event<B>>) -> Arc<TraceHead<B>> {
-        Arc::new(TraceHead { events, event_guards: Vec::new(), memory_events_before_arm: 0 })
+    pub(crate) fn path_cache_prefix(events: Vec<Event<B>>, event_guards: Vec<(usize, Exp<Sym>)>) -> Arc<TraceHead<B>> {
+        Arc::new(TraceHead { events, event_guards, memory_events_before_arm: 0 })
     }
     pub(crate) fn from_path_cache_parts(
         checkpoints: usize,
         head: Vec<Event<B>>,
+        event_guards: Vec<(usize, Exp<Sym>)>,
         head_prefix: Option<Arc<TraceHead<B>>>,
         tail: Arc<Option<Trace<B>>>,
     ) -> Self {
-        Self { checkpoints, head, event_guards: Vec::new(), sealed_head: None, head_prefix, projected: None, tail }
-            .seal()
+        Self { checkpoints, head, event_guards, sealed_head: None, head_prefix, projected: None, tail }.seal()
     }
 }
 

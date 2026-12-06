@@ -55,6 +55,21 @@ impl<B: BV> Solver<'_, B> {
         self.validates_candidates().then(|| self.check_sat_with(condition, info))
     }
 
+    /// 只有结构判定或 SMT 反例查询证实条件不可满足时才返回 true。
+    /// 保存点隔离探测使用的模型，样本仍沿用原路径的见证。
+    pub fn proves_infeasible(&mut self, condition: &Exp<Sym>, info: SourceLoc) -> bool {
+        if self.structural_bool(condition) == Some(false) {
+            return true;
+        }
+        if !self.validates_candidates() {
+            return false;
+        }
+        let transaction = self.start_transaction();
+        let result = self.check_sat_with(condition, info);
+        self.rollback_transaction(transaction);
+        result == Unsat
+    }
+
     pub(crate) fn check_region_prefix_candidate(&mut self, guard: &Exp<Sym>, info: SourceLoc) -> SmtResult {
         assert!(self.validates_candidates(), "区域前缀必须经过求解器认证");
         self.with_region_resume_queries(|solver| {

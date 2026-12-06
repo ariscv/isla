@@ -2070,7 +2070,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             shared_state,
                             &fun_args[0],
                             &Val::Unit,
-                            solver.trace(),
+                            &mut solver,
                         );
                         let point = checkpoint(&mut solver);
                         // 驻留记录只持有共享检查点和重放所需的路径数据。
@@ -2134,13 +2134,14 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                 }
             }
             let mut trace_diagnostics = Vec::new();
-            let submit_trace = |frame, diagnostics: &mut Vec<(isla_lib::timeout::TimeoutDiagnostic, bool)>| {
-                isla_lib::executor::submit_trace_for_local_frame_with_diagnostics(
-                    frame,
-                    shared_state,
-                    std::mem::take(diagnostics),
-                );
-            };
+            let submit_trace =
+                |frame: &LocalFrame<'ir, B>, diagnostics: &mut Vec<(isla_lib::timeout::TimeoutDiagnostic, bool)>| {
+                    isla_lib::executor::submit_trace_for_local_frame_with_diagnostics(
+                        frame,
+                        shared_state,
+                        std::mem::take(diagnostics),
+                    );
+                };
             let error_recorder = ErrorRecorder {
                 collected,
                 reporter: timeout_reporter,
@@ -2161,7 +2162,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                 }
             };
 
-            match &exec_result {
+            match &mut exec_result {
                 Ok((run, frame)) => match run {
                     Run::Finished(value @ Val::Poison) => {
                         let reason = super::poison_diagnostic(frame, shared_state);
@@ -2208,7 +2209,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 shared_state,
                                 &fun_args[0],
                                 ret_val,
-                                solver.trace(),
+                                &mut solver,
                             );
                             if samples.resident.is_some()
                                 || samples.fuzz.is_some()
@@ -2925,6 +2926,15 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                             return;
                                         }
                                     };
+                                    #[cfg(feature = "tracetool")]
+                                    if shared_state.trace.ftrace_enabled() {
+                                        if let Err(error) = frame.concretize_function_trace(&mut model) {
+                                            trace_diagnostics =
+                                                error_recorder.record_error_diagnostic(&error, frame, shared_state);
+                                            submit_trace(frame, &mut trace_diagnostics);
+                                            return;
+                                        }
+                                    }
                                     log!(log::PATH_RESULT, "3. ==============================");
                                 }
                             }

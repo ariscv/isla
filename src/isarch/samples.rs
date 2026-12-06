@@ -8,7 +8,7 @@ use isla_lib::executor::samples::{Sample, SampleChecker, SamplePath};
 use isla_lib::executor::LocalFrame;
 use isla_lib::ir::{SharedState, Val};
 use isla_lib::register::RegisterBindings;
-use isla_lib::smt::{sample_witness_seed, Config, Context, Model, Solver};
+use isla_lib::smt::{sample_witness_seed, smtlib::Exp, Config, Context, Event, Model, Solver};
 use isla_lib::source_loc::SourceLoc;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -305,7 +305,7 @@ pub fn path<B: BV>(
     shared: &SharedState<B>,
     instruction: &Val<B>,
     result: &Val<B>,
-    trace: &isla_lib::smt::Trace<B>,
+    solver: &mut Solver<B>,
 ) -> SamplePath<B> {
     let mut pre: BTreeMap<_, _> = initial
         .iter()
@@ -320,25 +320,52 @@ pub fn path<B: BV>(
     }
     // 入口没有初始化的寄存器可能在执行途中首次读取。事件保存的是完整寄存器值，
     // 即使访问了字段也能补齐前态；写入之后的读取不得倒灌成输入。
-    let events = trace.to_vec();
-    let mut written = std::collections::HashSet::new();
-    for event in events.iter().rev() {
-        match event {
-            isla_lib::smt::Event::WriteReg(name, ..) => {
-                written.insert(*name);
+    let trace = solver.trace().clone();
+    let events: Vec<_> = trace.events_with_guards_rev().collect();
+    let mut written = std::collections::HashMap::new();
+    for &(event, guard) in events.iter().rev() {
+        let (name, value) = match event {
+            Event::WriteReg(name, ..) => {
+                let guard = guard.cloned().unwrap_or(Exp::Bool(true));
+                written
+                    .entry(*name)
+                    .and_modify(|earlier: &mut Exp<_>| {
+                        if guard == Exp::Bool(true) {
+                            *earlier = Exp::Bool(true);
+                        } else if *earlier != Exp::Bool(true) && *earlier != guard {
+                            let previous = std::mem::replace(earlier, Exp::Bool(false));
+                            *earlier = Exp::Or(Box::new(previous), Box::new(guard.clone()));
+                        }
+                    })
+                    .or_insert(guard);
+                continue;
             }
-            isla_lib::smt::Event::ReadReg(name, _, value) if !written.contains(name) => {
-                pre.entry(isla_lib::zencode::decode(shared.symtab.to_str(*name))).or_insert_with(|| value.clone());
+            Event::ReadReg(name, _, value) => (name, value),
+            Event::AssumeReg(name, accessor, value) if accessor.is_empty() => (name, value),
+            _ => continue,
+        };
+        let name_string = isla_lib::zencode::decode(shared.symtab.to_str(*name));
+        if let std::collections::btree_map::Entry::Vacant(slot) = pre.entry(name_string) {
+            let already_written = written.get(name).is_some_and(|condition| {
+                let counterexample = Exp::And(
+                    Box::new(guard.cloned().unwrap_or(Exp::Bool(true))),
+                    Box::new(Exp::Not(Box::new(condition.clone()))),
+                )
+                .eval();
+                solver.proves_infeasible(&counterexample, SourceLoc::unknown())
+            });
+            if !already_written {
+                slot.insert(value.clone());
             }
-            isla_lib::smt::Event::AssumeReg(name, accessor, value)
-                if accessor.is_empty() && !written.contains(name) =>
-            {
-                pre.entry(isla_lib::zencode::decode(shared.symtab.to_str(*name))).or_insert_with(|| value.clone());
-            }
-            _ => (),
         }
     }
-    let memory: Vec<_> = events.into_iter().rev().filter(|event| event.is_memory_read_or_write()).cloned().collect();
+    let memory: Vec<_> = events
+        .into_iter()
+        .rev()
+        .map(|(event, _)| event)
+        .filter(|event| event.is_memory_read_or_write())
+        .cloned()
+        .collect();
     let post = frame
         .regs()
         .iter()
@@ -461,6 +488,52 @@ pub fn isa_state<B: BV>(
 mod tests {
     use super::*;
     #[test]
+    fn samples_keep_first_reads_from_mutually_exclusive_arms() {
+        use isla_lib::bitvector::b64::B64;
+        use isla_lib::ir::{Symtab, Ty, UVal, TOP_LEVEL_LET};
+        use isla_lib::smt::{
+            smtlib::{self, Exp},
+            Event,
+        };
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let [left, right, overwritten] = ["zleft", "zright", "zoverwritten"].map(|name| symtab.intern(name));
+        let mut shared = SharedState::<B64>::empty(symtab);
+        let mut initial = RegisterBindings::new();
+        for register in [left, right, overwritten] {
+            shared.registers.insert(register, Ty::Bits(8));
+            initial.insert(register, false, UVal::Uninit(&Ty::Bits(8)));
+        }
+        let frame = LocalFrame::new(TOP_LEVEL_LET, &[], &Ty::Unit, None, &[]);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let condition = solver.declare_const(smtlib::Ty::Bool, SourceLoc::unknown());
+        let bit = |value| Val::Bits(B64::new(value, 8));
+        let read = |name, value| Event::ReadReg(name, vec![], bit(value));
+        let write = |name| Event::WriteReg(name, vec![], bit(99));
+        solver.start_transaction();
+        solver.start_transaction_with_guard(Some(Exp::Var(condition)));
+        solver.add_event(write(left));
+        solver.add_event(write(overwritten));
+        solver.add_event(read(left, 99));
+        solver.add_event(read(right, 12));
+        solver.commit_transaction();
+        solver.start_transaction_with_guard(Some(Exp::Not(Box::new(Exp::Var(condition)))));
+        solver.add_event(write(right));
+        solver.add_event(write(overwritten));
+        solver.add_event(read(left, 34));
+        solver.commit_transaction();
+        solver.add_event(read(overwritten, 99));
+        solver.commit_transaction();
+        let target = super::super::target::RV64::<B64>::default();
+        let sample = path(&target, &initial, &frame, &shared, &Val::Unit, &Val::Unit, &mut solver);
+        assert_eq!(
+            sample.pre,
+            BTreeMap::from([("$instruction".into(), Val::Unit), ("left".into(), bit(34)), ("right".into(), bit(12)),])
+        );
+    }
+
+    #[test]
     fn samples_preserve_lazy_register_input_without_treating_writes_as_input() {
         use isla_lib::bitvector::b64::B64;
         use isla_lib::ir::{Bindings, Symtab, Ty, UVal, TOP_LEVEL_LET};
@@ -504,7 +577,7 @@ mod tests {
                 solver.add_event(Event::WriteReg(register, vec![], value));
             }
             let target = super::super::target::RV64::<B64>::default();
-            let sample = path(&target, &initial, &frame, &shared, &Val::Unit, &Val::Unit, solver.trace());
+            let sample = path(&target, &initial, &frame, &shared, &Val::Unit, &Val::Unit, &mut solver);
             assert_eq!(sample.pre.get("lazy_input"), before.as_ref(), "懒初始化读取的原值必须进入样本前态");
             if write {
                 assert_eq!(sample.post["lazy_input"], Val::Bits(B64::new(7, 64)));

@@ -1025,7 +1025,7 @@ fn assign_with_accessor<'ir, B: BV>(
             } else {
                 if !shared_state.untraced_registers.contains(id) {
                     crate::primop_util::prepare_register_event(&mut v, solver, info)?;
-                    solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()));
+                    solver.add_event(Event::WriteReg(*id, accessor.iter().rev().cloned().collect(), v.clone()));
                 }
                 local_state.regs.assign(*id, v, shared_state);
             }
@@ -13438,7 +13438,7 @@ fn zcaller(za, zb) {
             Vec::new(),
         );
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-        let ir_path = PathBuf::from(manifest_dir).join("tests/fixtures/ir_cache_assumption.ir");
+        let ir_path = std::path::PathBuf::from(manifest_dir).join("tests/fixtures/ir_cache_assumption.ir");
         shared_state.trace.configure("itrace test title", ir_path, None, &shared_state.symtab);
         shared_state
     }

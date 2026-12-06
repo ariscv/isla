@@ -403,16 +403,32 @@ impl<'a, B: BV> PathValidator<'a, B> {
         self.state.max_used = self.active.last().and_then(|id| self.scopes[*id].max_used);
     }
 
-    fn add_scope(&mut self, parent: Option<usize>, segment: u64, prefix: bool, events: &[Event<B>]) -> usize {
+    fn add_scope(
+        &mut self,
+        parent: Option<usize>,
+        segment: u64,
+        prefix: bool,
+        events: &[Event<B>],
+        guards: &[(u64, Exp)],
+    ) -> usize {
         self.select_scope(parent);
         let start = self.state.declarations.len();
+        let mut guards = guards.iter().peekable();
         for (index, event) in events.iter().enumerate() {
             if let Some(sorts) = &mut self.state.legacy_sorts {
                 let limit = if prefix { EventLimit::Prefix(index) } else { EventLimit::Tail(index) };
                 sorts.position = Some((segment, limit));
             }
             self.state.event(event);
+            if guards.peek().is_some_and(|(position, _)| *position == index as u64) {
+                assert!(
+                    !matches!(event, Event::Smt(..) | Event::Fork(..) | Event::Merge(..)),
+                    "缓存控制事件不得带事件守卫"
+                );
+                self.state.exp(&guards.next().unwrap().1);
+            }
         }
+        assert!(guards.next().is_none(), "缓存事件守卫索引越界、重复或未排序");
         let id = self.scopes.len();
         self.scopes.push(Scope {
             parent,
@@ -433,9 +449,12 @@ impl<'a, B: BV> PathValidator<'a, B> {
         let depth = parent.map_or(0, |parent| parent.depth);
         assert_eq!(segment.checkpoints, depth, "缓存空段或检查点计数不一致");
         let parent_scope = parent.map(|parent| parent.scope);
+        if !matches!(segment.head_prefix, Some(HeadPrefix::Define(_))) {
+            assert!(segment.guards.prefix.is_empty(), "缓存共享前缀的守卫必须随前缀定义保存");
+        }
         let (scope, prefix_len, definition) = match &segment.head_prefix {
             Some(HeadPrefix::Define(events)) => {
-                let scope = self.add_scope(parent_scope, segment.id, true, events);
+                let scope = self.add_scope(parent_scope, segment.id, true, events, &segment.guards.prefix);
                 (Some(scope), events.len() as u64, Some((scope, events.len() as u64)))
             }
             Some(HeadPrefix::Reference(id)) => {
@@ -448,7 +467,7 @@ impl<'a, B: BV> PathValidator<'a, B> {
             None => (parent_scope, 0, None),
         };
         assert_eq!(segment.event_count, prefix_len + segment.events.len() as u64, "缓存段事件数不一致");
-        let scope = self.add_scope(scope, segment.id, false, &segment.events);
+        let scope = self.add_scope(scope, segment.id, false, &segment.events, &segment.guards.local);
         self.segments.push(SegmentState { scope, depth: depth + 1, parent: segment.parent, prefix: definition });
     }
 
@@ -589,6 +608,7 @@ mod tests {
                     checkpoints: 0,
                     event_count: 1,
                     head_prefix: None,
+                    guards: Default::default(),
                     events: vec![smt(Def::DeclareFun(1, vec![Ty::Bool], Ty::BitVec(8)))],
                 },
                 LinkedSegment {
@@ -597,6 +617,7 @@ mod tests {
                     checkpoints: 1,
                     event_count: 2,
                     head_prefix: Some(HeadPrefix::Define(vec![smt(Def::DeclareConst(2, Ty::BitVec(64)))])),
+                    guards: Default::default(),
                     events: vec![smt(Def::DeclareConst(3, Ty::BitVec(16)))],
                 },
                 LinkedSegment {
@@ -605,6 +626,7 @@ mod tests {
                     checkpoints: 1,
                     event_count: 4,
                     head_prefix: Some(HeadPrefix::Reference(1)),
+                    guards: Default::default(),
                     events: tail,
                 },
             ];
@@ -631,6 +653,7 @@ mod tests {
             checkpoints: 0,
             event_count: 1,
             head_prefix: None,
+            guards: Default::default(),
             events: vec![declare(0)],
         });
         validator.segment(&LinkedSegment {
@@ -639,6 +662,7 @@ mod tests {
             checkpoints: 1,
             event_count: 3,
             head_prefix: Some(HeadPrefix::Define(vec![require(0), declare(1)])),
+            guards: Default::default(),
             events: vec![declare(2)],
         });
         let sibling = LinkedSegment {
@@ -647,6 +671,7 @@ mod tests {
             checkpoints: 1,
             event_count: 4,
             head_prefix: Some(HeadPrefix::Reference(1)),
+            guards: Default::default(),
             events: vec![require(1), declare(2)],
         };
         validator.segment(&sibling);

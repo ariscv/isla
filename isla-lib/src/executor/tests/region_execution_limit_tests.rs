@@ -280,6 +280,8 @@ fn continuation_contract_sequential_keeps_visible_writes_in_order() {
 
 #[test]
 fn continuation_contract_sequential_keeps_call_and_return_together() {
+    use crate::smt::{test_queries::with_solver_options, SolverOptions};
+    use smtlib::Exp::{Bool, Not, Var};
     let mut shared = empty_shared_state();
     let callee = shared.symtab.intern("zsequential_callee");
     let [label, result, unused] = [910, 911, 912].map(test_name);
@@ -304,23 +306,39 @@ fn continuation_contract_sequential_keeps_call_and_return_together() {
     ];
     let mut limits = ExecutionLimits::default().with_path_merging(true);
     limits.merge_concrete_values = false;
-    let paths = paths_with_state(program, &shared, 2, limits, crate::memory::Memory::new(), |frame| {
-        frame.vars_mut().extend([(result, UVal::Init(Val::Bool(false))), (unused, UVal::Init(Val::Unit))]);
-    });
-    assert_eq!(paths.len(), 1);
-    let trace = paths[0].checkpoint.trace().as_ref().unwrap();
-    let calls = trace
-        .events_with_guards_rev()
-        .filter_map(|(event, guard)| match event {
-            Event::Function { name, call } if *name == callee => Some((*call, guard.expect("续行中的调用须带组守卫"))),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(calls.len(), 4);
-    for pair in calls.chunks_exact(2) {
-        assert_eq!(pair, [(false, pair[0].1), (true, pair[0].1)]);
+    for no_smt in [false, true] {
+        let paths = with_solver_options(SolverOptions { no_smt, ..Default::default() }, || {
+            paths_with_state(program.clone(), &shared, 2, limits.clone(), crate::memory::Memory::new(), |frame| {
+                frame.vars_mut().extend([(result, UVal::Init(Val::Bool(false))), (unused, UVal::Init(Val::Unit))]);
+            })
+        });
+        assert_eq!(paths.len(), 1);
+        let trace = paths[0].checkpoint.trace().as_ref().unwrap();
+        let calls = trace
+            .events_with_guards_rev()
+            .filter_map(|(event, guard)| match event {
+                Event::Function { name, call } if *name == callee => {
+                    Some((*call, guard.expect("续行中的调用须带组守卫")))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 4);
+        for input in [false, true] {
+            let context = Context::new(Config::new());
+            let mut solver = Solver::from_checkpoint(&context, paths[0].checkpoint.clone());
+            solver.assert_eq(Var(Sym::from_u32(0)), Bool(input));
+            assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+            let mut active = Vec::new();
+            for &(call, guard) in calls.iter().rev() {
+                if solver.check_sat_with(guard, info()).is_sat().unwrap() {
+                    assert_eq!(solver.check_sat_with(&Not(Box::new(guard.clone())), info()), SmtResult::Unsat);
+                    active.push((callee, call));
+                }
+            }
+            assert_eq!(active, [(callee, true), (callee, false)], "输入={input}，no_smt={no_smt}");
+        }
     }
-    assert_ne!(calls[0].1, calls[2].1);
 }
 
 #[test]
