@@ -18,7 +18,16 @@ impl PathMergeMemoryConfig {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ESTIMATED_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn estimated_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_ESTIMATED_BYTES.get() {
+        return bytes;
+    }
     unsafe { z3_sys::Z3_get_estimated_alloc_size() }
 }
 

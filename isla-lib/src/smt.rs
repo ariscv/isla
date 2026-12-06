@@ -1402,7 +1402,7 @@ pub struct Context {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_CONTEXT_LIFETIMES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    pub(crate) static TEST_CONTEXT_LIFETIMES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {

@@ -9,7 +9,7 @@ use crate::executor::frame::LocalFrame;
 use crate::smt::smtlib::Exp;
 use crate::smt::{Checkpoint, DeferredArmAssertions, Event, SliceSuffix, Solver, Sym, SymRemap};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub(super) struct ThreadSlot<'a> {
@@ -44,6 +44,10 @@ pub(super) trait ArmThreads<'ir, B: BV>: Sync {
     fn reserve(&self) -> Option<ThreadSlot<'_>>;
 
     fn suspend(&self) -> Option<Box<dyn FnOnce() + '_>> {
+        None
+    }
+
+    fn resume_requests(&self) -> Option<Arc<AtomicUsize>> {
         None
     }
 
@@ -144,8 +148,8 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
     ) {
         let mut queue = self.inner.lock().unwrap();
         loop {
-            let target = cell.inner.lock().unwrap();
-            if target.0 != ArmJobState::Claimed {
+            let mut target = cell.inner.lock().unwrap();
+            if target.state != ArmJobState::Claimed {
                 break;
             }
             // 优先协助最新入队的子臂，让等待它的上层臂尽早恢复。
@@ -156,6 +160,7 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
                 queue = self.inner.lock().unwrap();
             } else {
                 before_wait();
+                target.register_waiter(WaitFor::Delivery, threads.and_then(ArmThreads::resume_requests));
                 let failed = threads.and_then(ArmThreads::suspend);
                 drop(target);
                 queue.0 += 1;
@@ -171,8 +176,12 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
                     .changed
                     .wait_while(queue, |queue| queue.1.is_empty() && cell.state() == ArmJobState::Claimed)
                     .unwrap();
+                // 入队的新臂也能唤醒帮助者，此时交付单元仍可能等待结果。
+                cell.inner.lock().unwrap().request_resume(WaitFor::Delivery);
                 queue.0 -= 1;
                 drop(queue);
+                #[cfg(test)]
+                observe(state, "before_resume").expect("恢复名额观察点不可失败");
                 if let Some(threads) = threads {
                     threads.resume();
                 }
@@ -191,9 +200,37 @@ pub(crate) enum ArmJobState {
     Cancelled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitFor {
+    Delivery,
+    Worker,
+}
+
+struct JoinState<T> {
+    state: ArmJobState,
+    result: Option<Result<T, ExecError>>,
+    worker_running: bool,
+    waiter: Option<(WaitFor, Arc<AtomicUsize>)>,
+}
+
+impl<T> JoinState<T> {
+    fn register_waiter(&mut self, wait_for: WaitFor, requests: Option<Arc<AtomicUsize>>) {
+        assert!(self.waiter.is_none(), "远端臂只能由一个父线程等待");
+        self.waiter = requests.map(|requests| (wait_for, requests));
+    }
+
+    fn request_resume(&mut self, wait_for: WaitFor) {
+        if self.waiter.as_ref().is_some_and(|(event, _)| *event == wait_for) {
+            let (_, requests) = self.waiter.take().unwrap();
+            // 在发布唤醒之前登记，交付线程归还名额时即可看到请求。
+            requests.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// 状态与返回值共用锁，唤醒前先发布结果，等待者始终在锁内检查谓词。
 pub(crate) struct JoinCell<T> {
-    inner: Mutex<(ArmJobState, Option<Result<T, ExecError>>, bool)>,
+    inner: Mutex<JoinState<T>>,
     changed: Condvar,
     pub(super) cancelled: Arc<AtomicBool>,
 }
@@ -201,7 +238,12 @@ pub(crate) struct JoinCell<T> {
 impl<T> JoinCell<T> {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Mutex::new((ArmJobState::Queued, None, false)),
+            inner: Mutex::new(JoinState {
+                state: ArmJobState::Queued,
+                result: None,
+                worker_running: false,
+                waiter: None,
+            }),
             changed: Condvar::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -217,26 +259,28 @@ impl<T> JoinCell<T> {
 
     pub(super) fn worker_enqueued(&self) {
         let mut slot = self.inner.lock().unwrap();
-        assert!(!slot.2);
-        slot.2 = true;
+        assert!(!slot.worker_running);
+        slot.worker_running = true;
     }
 
     pub(super) fn worker_finished(&self) {
         let mut slot = self.inner.lock().unwrap();
-        assert!(slot.2);
-        slot.2 = false;
+        assert!(slot.worker_running);
+        slot.worker_running = false;
+        slot.request_resume(WaitFor::Worker);
         self.changed.notify_all();
     }
 
     pub(super) fn wait_for_worker<'ir, B: BV>(&self, threads: &dyn ArmThreads<'ir, B>) {
         let mut slot = self.inner.lock().unwrap();
-        if slot.2 {
+        if slot.worker_running {
+            slot.register_waiter(WaitFor::Worker, threads.resume_requests());
             if let Some(cleanup) = threads.suspend() {
                 drop(slot);
                 cleanup();
                 slot = self.inner.lock().unwrap();
             }
-            drop(self.changed.wait_while(slot, |slot| slot.2).unwrap());
+            drop(self.changed.wait_while(slot, |slot| slot.worker_running).unwrap());
             threads.resume();
         }
     }
@@ -251,10 +295,10 @@ impl<T> JoinCell<T> {
 
     fn claim_as(&self, state: ArmJobState) -> bool {
         let mut slot = self.inner.lock().unwrap();
-        if slot.0 != ArmJobState::Queued {
+        if slot.state != ArmJobState::Queued {
             return false;
         }
-        slot.0 = state;
+        slot.state = state;
         true
     }
 
@@ -263,32 +307,34 @@ impl<T> JoinCell<T> {
         if self.cancelled.load(Ordering::Acquire) {
             return;
         }
-        assert_eq!(slot.0, ArmJobState::Claimed);
-        slot.0 = if result.is_ok() { ArmJobState::Arrived } else { ArmJobState::Cancelled };
-        slot.1 = Some(result);
+        assert_eq!(slot.state, ArmJobState::Claimed);
+        slot.state = if result.is_ok() { ArmJobState::Arrived } else { ArmJobState::Cancelled };
+        slot.result = Some(result);
+        slot.request_resume(WaitFor::Delivery);
         self.changed.notify_all();
     }
 
     pub(super) fn cancel(&self, error: ExecError) {
         let mut slot = self.inner.lock().unwrap();
-        if matches!(slot.0, ArmJobState::Queued | ArmJobState::Claimed) {
+        if matches!(slot.state, ArmJobState::Queued | ArmJobState::Claimed) {
             self.cancelled.store(true, Ordering::Release);
-            slot.0 = ArmJobState::Cancelled;
-            slot.1 = Some(Err(error));
+            slot.state = ArmJobState::Cancelled;
+            slot.result = Some(Err(error));
+            slot.request_resume(WaitFor::Delivery);
             self.changed.notify_all();
         }
     }
 
     pub(crate) fn state(&self) -> ArmJobState {
-        self.inner.lock().unwrap().0
+        self.inner.lock().unwrap().state
     }
 
     pub(super) fn take(&self) -> Result<T, ExecError> {
         let slot = self.inner.lock().unwrap();
         self.changed
-            .wait_while(slot, |slot| slot.0 == ArmJobState::Claimed)
+            .wait_while(slot, |slot| slot.state == ArmJobState::Claimed)
             .unwrap()
-            .1
+            .result
             .take()
             .expect("远端臂只能交付一次")
     }

@@ -12,6 +12,16 @@ pub(super) struct WorkerArm<'ir, 'task, B: BV> {
     pub queue: Arc<region_arm::ArmQueue<'ir, B>>,
 }
 
+struct FinishGuard<'ir, B: BV> {
+    cell: Arc<region_arm::ArmCell<'ir, B>>,
+}
+
+impl<B: BV> Drop for FinishGuard<'_, B> {
+    fn drop(&mut self) {
+        self.cell.worker_finished();
+    }
+}
+
 pub(super) enum WorkerJob<'ir, 'task, B: BV> {
     Task(Task<'ir, 'task, B>),
     Arm(WorkerArm<'ir, 'task, B>),
@@ -98,9 +108,9 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
 
     pub(super) fn cancel_failed_starts(failed: Vec<WorkerArm<'ir, 'task, B>>) {
         for arm in failed {
-            arm.work.cell.cancel(arm.work.failure);
+            let finish = FinishGuard { cell: arm.work.cell };
+            finish.cell.cancel(arm.work.failure);
             arm.queue.wake();
-            arm.work.cell.worker_finished();
         }
     }
 
@@ -290,7 +300,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                         let mut leased_jobs = 0;
                         loop {
                             let Some(WorkerJob::Arm(arm)) = next.take() else { unreachable!() };
-                            let cell = Arc::clone(&arm.work.cell);
+                            let finish = FinishGuard { cell: Arc::clone(&arm.work.cell) };
                             let failure = arm.work.failure.clone();
                             let task = arm.work.job.task;
                             let checkpoint = arm.work.job.checkpoint.clone();
@@ -314,7 +324,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                             }));
                             let failed = queue.record_panic(result);
                             if failed {
-                                cell.cancel(failure);
+                                finish.cell.cancel(failure);
                                 sink.arms.as_ref().unwrap().wake();
                             }
                             leased_jobs += 1;
@@ -329,7 +339,9 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                             }
                             let reuse = !resident && !failed && !pressure && !recycle;
                             next = self.finish_job(scope, false, reuse);
-                            cell.worker_finished();
+                            #[cfg(test)]
+                            region_arm::observe(arm.state, "before_worker_finished").expect("收尾观察点不可失败");
+                            drop(finish);
                             if resident && !failed && !recycle {
                                 next = queue.take_with_cache(tid, Some(memory));
                             }

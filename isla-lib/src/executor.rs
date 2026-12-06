@@ -1492,15 +1492,16 @@ impl<'scope, 'env, 'ir: 'scope, 'task: 'scope, 'collector: 'scope, B: BV, R: Sen
         (!failed.is_empty()).then(|| Box::new(|| WorkerQueue::cancel_failed_starts(failed)) as Box<dyn FnOnce()>)
     }
 
+    fn resume_requests(&self) -> Option<Arc<AtomicUsize>> {
+        Some(Arc::clone(&self.runtime.resume_requests))
+    }
+
     fn resume(&self) {
         let (_, failed) = {
-            let mut permits = self.runtime.permits.lock().unwrap();
-            permits.resuming += 1;
-            #[cfg(test)]
-            self.runtime.resume_cv.notify_all();
+            let permits = self.runtime.permits.lock().unwrap();
             let mut permits = self.runtime.resume_cv.wait_while(permits, |p| p.active == self.runtime.limit).unwrap();
             permits.active += 1;
-            permits.resuming -= 1;
+            assert_ne!(self.runtime.resume_requests.fetch_sub(1, Ordering::AcqRel), 0);
             permits.sleeping -= 1;
             self.runtime.refill(self.scope, &mut permits, false)
         };
@@ -1509,7 +1510,7 @@ impl<'scope, 'env, 'ir: 'scope, 'task: 'scope, 'collector: 'scope, B: BV, R: Sen
 
     fn helper_capacity(&self) -> usize {
         let permits = self.runtime.permits.lock().unwrap();
-        if permits.resuming == 0 {
+        if self.runtime.resume_requests.load(Ordering::Acquire) == 0 {
             self.runtime.limit - permits.active
         } else {
             0
@@ -1551,7 +1552,6 @@ use arm_workers::{WorkerArm, WorkerJob, WorkerQueue};
 struct ThreadPermits<'ir, 'task, B: BV> {
     active: usize,
     sleeping: usize,
-    resuming: usize,
     pending_tasks: usize,
     queued_tasks: VecDeque<Task<'ir, 'task, B>>,
 }
@@ -1560,6 +1560,8 @@ struct MultiRuntime<'ir, 'task, 'collector, B: BV, R> {
     limit: usize,
     timeout: PathTimeout,
     permits: Mutex<ThreadPermits<'ir, 'task, B>>,
+    // 交付单元在唤醒父线程时发布请求，无需反向取得名额锁。
+    resume_requests: Arc<AtomicUsize>,
     next_tid: AtomicUsize,
     workers: Option<WorkerQueue<'ir, 'task, B>>,
     resume_cv: Condvar,
@@ -1584,10 +1586,10 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             permits: Mutex::new(ThreadPermits {
                 active: 0,
                 sleeping: 0,
-                resuming: 0,
                 pending_tasks: 0,
                 queued_tasks: VecDeque::new(),
             }),
+            resume_requests: Arc::new(AtomicUsize::new(0)),
             next_tid: AtomicUsize::new(if use_pool { limit } else { 0 }),
             workers: use_pool.then(|| WorkerQueue::new(limit)),
             resume_cv: Condvar::new(),
@@ -1612,7 +1614,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             let mut permits = self.permits.lock().unwrap();
             permits.pending_tasks += 1;
             permits.queued_tasks.push_back(task);
-            if permits.active == self.limit || permits.resuming != 0 {
+            if permits.active == self.limit || self.resume_requests.load(Ordering::Acquire) != 0 {
                 self.shared_state.execution_stats.task_queue_changed(permits.queued_tasks.len());
             }
             self.refill(scope, &mut permits, false)
@@ -1622,20 +1624,11 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
 
     fn try_reserve_thread(&self) -> bool {
         let mut permits = self.permits.lock().unwrap();
-        if permits.active == self.limit || permits.resuming != 0 {
+        if permits.active == self.limit || self.resume_requests.load(Ordering::Acquire) != 0 {
             return false;
         }
         permits.active += 1;
         true
-    }
-
-    #[cfg(test)]
-    fn wait_for_resume_request_for_test(&self) {
-        let (permits, _) = self
-            .resume_cv
-            .wait_timeout_while(self.permits.lock().unwrap(), Duration::from_secs(5), |permits| permits.resuming == 0)
-            .unwrap();
-        assert_eq!(permits.resuming, 1);
     }
 
     fn spawn_task_without_pool<'scope, 'env>(
@@ -1783,7 +1776,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                     }
                 }
             }
-            if permits.active == self.limit || permits.resuming != 0 {
+            if permits.active == self.limit || self.resume_requests.load(Ordering::Acquire) != 0 {
                 break;
             }
             // 优先继续最近分叉，避免宽前沿同时驻留。
@@ -1798,7 +1791,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
         if queued_before != permits.queued_tasks.len() {
             self.shared_state.execution_stats.task_queue_changed(permits.queued_tasks.len());
         }
-        if permits.resuming != 0 && permits.active < self.limit {
+        if self.resume_requests.load(Ordering::Acquire) != 0 && permits.active < self.limit {
             self.resume_cv.notify_all();
         }
         if permits.pending_tasks == 0 && permits.active == 0 && permits.sleeping == 0 {
@@ -1817,7 +1810,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                 permits = self.finished_cv.wait(permits).unwrap();
             }
         }
-        assert!(permits.queued_tasks.is_empty() && permits.resuming == 0);
+        assert!(permits.queued_tasks.is_empty() && self.resume_requests.load(Ordering::Acquire) == 0);
         if stats::memory_stats::enabled() {
             stats::memory_stats::queue_sample(permits.queued_tasks.iter(), permits.active);
         }

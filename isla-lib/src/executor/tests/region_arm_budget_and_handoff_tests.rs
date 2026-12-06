@@ -1,8 +1,46 @@
 use super::super::*;
+use region_arm::ArmThreads;
+use std::sync::mpsc;
+
 use crate::config::path_merge::{PathMergeCli, PATH_MERGE_CLI};
 use crate::config::{ExecutionLimitsConfig, PathMergeMemoryConfig};
 use crate::smt::SmtResult::{Sat, Unsat};
-use crate::smt::{configure_tastic, Model, Tactic};
+use crate::smt::{configure_tastic, Model, SolverOptions, Tactic};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+fn remote_arm<'ir>(
+    frame: &LocalFrame<'ir, B64>,
+    entry: Checkpoint<B64>,
+    memory: PathMergeMemoryConfig,
+) -> region_arm::QueuedArm<'ir, B64> {
+    let info = SourceLoc::unknown();
+    let region = Arc::new(crate::ir::regions::Region {
+        branch_pc: 0,
+        has_back_edge: false,
+        join: crate::ir::regions::RegionPoint::Instruction(1),
+        nodes: [0].into_iter().collect(),
+        kind: crate::ir::regions::RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    region_arm::QueuedArm {
+        job: region_arm::ArmJob {
+            slice: None,
+            checkpoint: entry,
+            options: (SolverOptions { memory, ..Default::default() }, false),
+            base: region_merge::prepare_region_base(frame, &region, 1, crate::config::MergeMode::Adaptive, info),
+            pc: 0,
+            guard: smtlib::Exp::Bool(true),
+            task: TaskId::fresh(),
+            fraction: Fraction::one(),
+            timeout: PathTimeout::unlimited(),
+            info,
+        },
+        cell: Arc::new(region_arm::ArmCell::new()),
+        failure: ExecError::Type("测试区域臂被取消".into(), info),
+        parent_attempt: None,
+    }
+}
 
 #[test]
 fn z3_memory_budget_cli_overrides_toml_and_parses_units() {
@@ -96,38 +134,233 @@ fn budget_watermark_controls_idle_context_retention() {
     assert!(!default.recycle_worker(0, 127));
     assert!(default.recycle_worker(0, 128));
 
-    let queue = WorkerQueue::new(1);
     let info = SourceLoc::unknown();
-    let state = TaskState::new();
-    let frame = LocalFrame::<B64>::new(Name::from_u32(25), &[], &Ty::Unit, None, &[Instr::End]);
-    let task = TaskId::fresh();
-    let entry = {
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::new(&ctx);
-        let entry = checkpoint(&mut solver);
-        queue.push(WorkerJob::Task(frame.task_with_checkpoint(task, &state, entry.clone())));
-        assert!(matches!(queue.take(0, false), Some(WorkerJob::Task(_))));
-        queue.advertise(0, Some((task, entry.clone())));
-        assert_eq!(solver.check_sat(info), Sat);
-        assert!(crate::smt::memory_reclaim::estimated_bytes() >= 1024 * 1024);
-        let pressure = PathMergeMemoryConfig { budget_mb: 1, ..memory };
-        assert!(queue.take_with_cache(0, Some(pressure)).is_none());
-        entry
-    };
-    queue.push(WorkerJob::Task(frame.task_with_checkpoint(task, &state, entry)));
-    let Some(WorkerJob::Task(job)) = queue.take(0, false) else { panic!("回收后必须继续派发") };
+    let code = [Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info), Instr::End];
+    let frame = LocalFrame::<B64>::new(Name::from_u32(25), &[], &Ty::Bool, None, &code);
     let ctx = Context::new(Config::new());
-    let mut solver = Solver::from_checkpoint(&ctx, job.checkpoint);
-    assert_eq!(solver.check_sat(info), Sat);
-    queue.close();
+    let entry = checkpoint(&mut Solver::new(&ctx));
+    let shared = super::empty_shared_state();
+    let collector = |_, _, _, _: &SharedState<B64>, _: Solver<B64>, _: &()| unreachable!();
+    for (bytes, second_claim, final_counts, reused) in
+        [(watermark - 1, (1, 0), (1, 1), 1), (watermark + 1, (2, 1), (2, 2), 0)]
+    {
+        let mut state = TaskState::new();
+        let (observed, claims) = mpsc::channel();
+        state.arm_test_hook = Some(Arc::new(move |point| {
+            if point == "worker_claimed" {
+                observed.send(crate::smt::TEST_CONTEXT_LIFETIMES.get()).unwrap();
+            }
+            Ok(())
+        }));
+        thread::scope(|scope| {
+            let runtime =
+                Arc::new(MultiRuntime::new(1, PathTimeout::unlimited(), true, &shared, Arc::new(()), &collector));
+            let sink = MultiForkSink {
+                runtime: runtime.clone(),
+                arms: Some(Arc::new(region_arm::ArmQueue::new())),
+                state: &state,
+                stop: None,
+                scope,
+            };
+            let worker = scope.spawn({
+                let runtime = runtime.clone();
+                move || {
+                    crate::smt::memory_reclaim::TEST_ESTIMATED_BYTES.set(Some(bytes));
+                    runtime.worker_loop(scope, 0);
+                    crate::smt::TEST_CONTEXT_LIFETIMES.get()
+                }
+            });
+            let mut observed = Vec::new();
+            for _ in 0..2 {
+                let work = remote_arm(&frame, entry.clone(), memory);
+                let cell = work.cell.clone();
+                assert!(sink.enqueue_reserved(work, &mut sink.reserve().unwrap()).is_none());
+                let claim = claims.recv_timeout(WAIT);
+                let arrived = claim.is_ok() && matches!(cell.take(), Ok(Some(packet)) if !packet.dead);
+                observed.push((claim, arrived));
+                runtime.wait_until_finished();
+            }
+            let workers = runtime.workers.as_ref().unwrap();
+            workers.close();
+            let counts = worker.join().unwrap();
+            assert!(workers.panic.lock().unwrap().is_none());
+            assert_eq!(observed, [(Ok((1, 0)), true), (Ok(second_claim), true)]);
+            assert_eq!(counts, final_counts);
+            assert_eq!(2 - counts.0, reused);
+        });
+    }
+}
+
+#[test]
+fn region_arm_delivery_keeps_a_permit_before_parent_calls_resume() {
+    configure_tastic(Tactic::Qfaufbv);
+    let shared = super::empty_shared_state();
+    let info = SourceLoc::unknown();
+    let code = [Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info), Instr::End];
+    let frame = LocalFrame::<B64>::new(Name::from_u32(25), &[], &Ty::Bool, None, &code);
+    let ctx = Context::new(Config::new());
+    let entry = checkpoint(&mut Solver::new(&ctx));
+    let collector = |_, _, _, _: &SharedState<B64>, _: Solver<B64>, _: &()| ();
+    let arms = Arc::new(region_arm::ArmQueue::new());
+    let cell = region_arm::ArmCell::new();
+    assert!(cell.try_claim());
+    let (sleeping, slept) = mpsc::channel();
+    let (waking, woke) = mpsc::channel();
+    let (resume, may_resume) = mpsc::channel();
+    let may_resume = Mutex::new(may_resume);
+    let mut parent_state = TaskState::new();
+    parent_state.arm_test_hook = Some(Arc::new(move |point| {
+        if point == "idle_helper" {
+            sleeping.send(()).unwrap();
+        }
+        if point == "before_resume" {
+            waking.send(()).unwrap();
+            may_resume.lock().unwrap().recv_timeout(WAIT).unwrap();
+        }
+        Ok(())
+    }));
+
+    thread::scope(|scope| {
+        let runtime = Arc::new(MultiRuntime::new(1, PathTimeout::unlimited(), true, &shared, Arc::new(()), &collector));
+        let workers = runtime.workers.as_ref().unwrap();
+        let sink = MultiForkSink {
+            runtime: runtime.clone(),
+            arms: Some(arms.clone()),
+            state: &parent_state,
+            stop: None,
+            scope,
+        };
+        assert!(runtime.try_reserve_thread());
+        let (arms, cell, parent_state) = (&arms, &cell, &parent_state);
+        let parent = scope.spawn(move || {
+            arms.help_until_with(cell, |_| unreachable!(), || {}, Some(&sink), parent_state);
+            assert!(matches!(cell.take(), Ok(None)));
+        });
+        slept.recv_timeout(WAIT).unwrap();
+        assert!(runtime.try_reserve_thread());
+        runtime.submit(scope, frame.task_with_checkpoint(TaskId::fresh(), parent_state, entry));
+        let remote_runtime = runtime.clone();
+        scope
+            .spawn(move || {
+                cell.deliver(Ok(None));
+                arms.wake();
+                remote_runtime.finish_job(scope, false, false);
+            })
+            .join()
+            .unwrap();
+        woke.recv_timeout(WAIT).unwrap();
+        let (active, queued) = {
+            let permits = runtime.permits.lock().unwrap();
+            (permits.active, permits.queued_tasks.len())
+        };
+        let run_task = || {
+            let Some(WorkerJob::Task(task)) = workers.take(0, false) else { panic!("应派发普通任务") };
+            runtime.clone().execute_task(scope, 0, task);
+            workers.advertise(0, None);
+            runtime.finish_job(scope, true, false);
+        };
+        // 即使普通任务抢先取得名额，也先排空它再报告断言失败。
+        if queued == 0 {
+            run_task();
+        }
+        resume.send(()).unwrap();
+        parent.join().unwrap();
+        let (resumed_active, resumed_queued) = {
+            let permits = runtime.permits.lock().unwrap();
+            (permits.active, permits.queued_tasks.len())
+        };
+        runtime.release_thread(scope);
+        if queued != 0 {
+            run_task();
+        }
+        runtime.wait_until_finished();
+        workers.close();
+        assert_eq!((active, queued), (0, 1));
+        assert_eq!((resumed_active, resumed_queued), (1, 1));
+    });
+}
+
+#[test]
+fn region_arm_worker_finishes_cell_when_teardown_panics() {
+    configure_tastic(Tactic::Qfaufbv);
+    let shared = super::empty_shared_state();
+    let info = SourceLoc::unknown();
+    let code = [Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info), Instr::End];
+    let frame = LocalFrame::<B64>::new(Name::from_u32(25), &[], &Ty::Bool, None, &code);
+    let ctx = Context::new(Config::new());
+    let entry = checkpoint(&mut Solver::new(&ctx));
+    let collector = |_, _, _, _: &SharedState<B64>, _: Solver<B64>, _: &()| unreachable!();
+    let (finishing, reached_finish) = mpsc::channel();
+    let (finish, may_finish) = mpsc::channel();
+    let may_finish = Mutex::new(may_finish);
+    let mut state = TaskState::new();
+    state.arm_test_hook = Some(Arc::new(move |point| {
+        if point == "before_worker_finished" {
+            finishing.send(()).unwrap();
+            may_finish.lock().unwrap().recv_timeout(WAIT).unwrap();
+            panic!("远端臂收尾测试 panic");
+        }
+        Ok(())
+    }));
+
+    struct Waiter(mpsc::Sender<()>);
+    impl<'ir> ArmThreads<'ir, B64> for Waiter {
+        fn reserve(&self) -> Option<region_arm::ThreadSlot<'_>> {
+            None
+        }
+
+        fn suspend(&self) -> Option<Box<dyn FnOnce() + '_>> {
+            self.0.send(()).unwrap();
+            None
+        }
+    }
+
+    let work = remote_arm(&frame, entry, Default::default());
+    let cell = work.cell.clone();
+    thread::scope(|scope| {
+        let runtime = Arc::new(MultiRuntime::new(1, PathTimeout::unlimited(), true, &shared, Arc::new(()), &collector));
+        let workers = runtime.workers.as_ref().unwrap();
+        let sink = MultiForkSink {
+            runtime: runtime.clone(),
+            arms: Some(Arc::new(region_arm::ArmQueue::new())),
+            state: &state,
+            stop: None,
+            scope,
+        };
+        let worker = scope.spawn({
+            let runtime = runtime.clone();
+            move || runtime.worker_loop(scope, 0)
+        });
+        assert!(sink.enqueue_reserved(work, &mut sink.reserve().unwrap()).is_none());
+        reached_finish.recv_timeout(WAIT).unwrap();
+        let (waiting, waited) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let cell = &cell;
+        let parent = scope.spawn(move || {
+            assert!(matches!(cell.take(), Ok(Some(packet)) if !packet.dead));
+            cell.wait_for_worker(&Waiter(waiting));
+            done.send(()).unwrap();
+        });
+        waited.recv_timeout(WAIT).unwrap();
+        finish.send(()).unwrap();
+        runtime.wait_until_finished();
+        workers.close();
+        worker.join().unwrap();
+        let completion = completed.recv_timeout(WAIT);
+        if completion.is_err() {
+            // 工作线程已经退出，可由测试清除登记以便报告回归。
+            cell.worker_finished();
+        }
+        parent.join().unwrap();
+        assert_eq!(completion, Ok(()));
+        let panic = workers.panic.lock().unwrap().take().unwrap();
+        assert_eq!(panic.downcast_ref::<&str>().copied(), Some("远端臂收尾测试 panic"));
+    });
 }
 
 #[test]
 fn sleep_handoff_spawns_spare_worker_and_resumes_parent_within_limit() {
     configure_tastic(Tactic::Qfaufbv);
-    use region_arm::ArmThreads;
-    use std::sync::mpsc;
-
     for mode in ["normal", "cancel", "panic"] {
         let mut state = TaskState::new();
         let (started, start) = mpsc::channel();
@@ -183,7 +416,6 @@ fn sleep_handoff_spawns_spare_worker_and_resumes_parent_within_limit() {
                 workers.push(WorkerJob::Task(task()));
                 assert!(matches!(workers.take(index, false), Some(WorkerJob::Task(_))));
             }
-            let spare_cell = Arc::new(region_arm::ArmCell::new());
             let stopped = Arc::new(AtomicBool::new(false));
             let ancestor = region_arm::Cancellation::new(stopped.clone(), None);
             let parent_runtime = runtime.clone();
@@ -207,35 +439,9 @@ fn sleep_handoff_spawns_spare_worker_and_resumes_parent_within_limit() {
             let sink =
                 MultiForkSink { runtime: runtime.clone(), arms: Some(arms.clone()), state: &state, stop: None, scope };
             let mut slot = sink.reserve().expect("睡眠父线程应让出名额");
-            let failure = ExecError::Type("测试区域臂被取消".into(), info);
-            let mut base = frame.clone();
-            let region = Arc::new(crate::ir::regions::Region {
-                branch_pc: 0,
-                has_back_edge: false,
-                join: crate::ir::regions::RegionPoint::Instruction(1),
-                nodes: [0].into_iter().collect(),
-                kind: crate::ir::regions::RegionKind::Reconvergent,
-                local_variables: Default::default(),
-            });
-            base = region_merge::prepare_region_base(&base, &region, 1, crate::config::MergeMode::Adaptive, info);
-            base.region_execution.as_mut().unwrap().remote_cancel = Some(ancestor);
-            let work = region_arm::QueuedArm {
-                job: region_arm::ArmJob {
-                    slice: None,
-                    checkpoint: entry.clone(),
-                    options: (Default::default(), false),
-                    base,
-                    pc: 0,
-                    guard: smtlib::Exp::Bool(true),
-                    task: TaskId::fresh(),
-                    fraction: Fraction::one(),
-                    timeout: PathTimeout::unlimited(),
-                    info,
-                },
-                cell: spare_cell.clone(),
-                failure,
-                parent_attempt: None,
-            };
+            let mut work = remote_arm(&frame, entry.clone(), Default::default());
+            work.job.base.region_execution.as_mut().unwrap().remote_cancel = Some(ancestor);
+            let spare_cell = work.cell.clone();
             assert!(sink.enqueue_reserved(work, &mut slot).is_none());
             let spare_tid = start.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_ne!(spare_tid, thread::current().id());
@@ -244,7 +450,7 @@ fn sleep_handoff_spawns_spare_worker_and_resumes_parent_within_limit() {
 
             target.deliver(Ok(None));
             arms.wake();
-            runtime.wait_for_resume_request_for_test();
+            assert_eq!(runtime.resume_requests.load(Ordering::Acquire), 1);
             assert!(!runtime.try_reserve_thread());
             runtime.submit(scope, task());
             assert_eq!(runtime.permits.lock().unwrap().queued_tasks.len(), 1);
@@ -277,7 +483,7 @@ fn sleep_handoff_spawns_spare_worker_and_resumes_parent_within_limit() {
                 _ => panic!("替补线程交付结果与 {mode} 路径不符"),
             }
             let permits = runtime.permits.lock().unwrap();
-            assert_eq!((permits.active, permits.sleeping, permits.resuming), (0, 0, 0));
+            assert_eq!((permits.active, permits.sleeping, runtime.resume_requests.load(Ordering::Acquire)), (0, 0, 0));
             assert_eq!(*collected.lock().unwrap(), serial);
             let panic = workers.panic.lock().unwrap().take();
             assert_eq!(
