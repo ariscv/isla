@@ -481,8 +481,7 @@ mod tests {
             solver: &mut Solver<B64>,
             result: Sym,
             request: &crate::memory::WriteRequest<B64>,
-        ) -> Result<bool, crate::memory::MemoryWriteError> {
-            request.require_host_io()?;
+        ) -> Result<bool, ExecError> {
             assert_eq!(solver.transaction_depth(), 0, "不透明回调必须由普通任务执行");
             solver.assert_eq(smtlib::Exp::Var(result), smtlib::Exp::Bool(matches!(request.address, Val::Bits(_))));
             Ok(false)

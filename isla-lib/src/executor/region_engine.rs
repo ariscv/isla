@@ -127,6 +127,9 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         }
         let mut reads = Vec::new();
         let remote = failed.region_execution.as_ref().is_some_and(|execution| execution.remote_cancel.is_some());
+        if remote {
+            failed.memory.validate_symbolic_state(solver);
+        }
         let (checkpoint, memory_guards) = solver.freeze_arm_error(owner, remote.then_some(&mut reads));
         failed.arm_error = Some((error.clone(), false));
         failed.arm_error_memory_guards = memory_guards.into();
@@ -909,6 +912,7 @@ fn prepare_state<'ir, B: BV>(
         return Err(incompatible());
     }
     let mut merged = base.clone();
+    Memory::join_symbolic_state(&mut merged.memory, &left.memory, &right.memory, solver, condition, info);
     merged.function_assumptions = left.function_assumptions.clone();
     merged.pc_counts = left.pc_counts.clone();
     if left.local_state.cycles != right.local_state.cycles {
@@ -918,10 +922,6 @@ fn prepare_state<'ir, B: BV>(
     } else if merged.local_state.cycles != left.local_state.cycles {
         cost::make_mut(&mut merged.local_state).cycles = left.local_state.cycles.clone();
     }
-    Memory::join_symbolic_state(&mut merged.memory, &left.memory, &right.memory, |a, b| {
-        use smtlib::Exp::{Ite, Var};
-        solver.define_join(Ite(Box::new(Var(condition)), Box::new(Var(a)), Box::new(Var(b))), false, info)
-    });
     let lhs = left.local_state.speculative_access.as_ref().unwrap();
     let rhs = right.local_state.speculative_access.as_ref().unwrap();
     let limits = state.execution_limits.as_ref();

@@ -9108,8 +9108,7 @@ mod tests {
                 request: crate::memory::WriteRequest<B64>,
                 _: u64,
                 _: &mut Solver<B64>,
-            ) -> Result<Val<B64>, crate::memory::MemoryWriteError> {
-                request.require_host_io()?;
+            ) -> Result<Val<B64>, ExecError> {
                 let Some(Val::Bits(data)) = request.data else { panic!("设备测试只写入具体字节") };
                 self.value = data.lower_u8();
                 Ok(Val::Bool(true))

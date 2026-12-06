@@ -37,7 +37,7 @@ use isla_lib::bitvector::{bzhi_u64, BV};
 use isla_lib::error::ExecError;
 use isla_lib::ir::Val;
 use isla_lib::log;
-use isla_lib::memory::{CustomRegion, Memory, MemoryWriteError, WriteRequest};
+use isla_lib::memory::{CustomRegion, Memory, WriteEffect, WriteRequest};
 use isla_lib::primop_util::smt_sbits;
 use isla_lib::smt::{
     smtlib::{bits64, Exp, Ty},
@@ -952,58 +952,53 @@ impl<B: BV> CustomRegion<B> for ImmutablePageTables<B> {
         Ok(desc)
     }
 
-    fn write(
-        &mut self,
-        request: WriteRequest<B>,
-        addr: u64,
-        solver: &mut Solver<B>,
-    ) -> Result<Val<B>, MemoryWriteError> {
+    fn write_effect(&self, _: &WriteRequest<B>) -> WriteEffect {
+        WriteEffect::Symbolic
+    }
+
+    fn write(&mut self, mut request: WriteRequest<B>, addr: u64, solver: &mut Solver<B>) -> Result<Val<B>, ExecError> {
         log!(log::MEMORY, &format!("Page table write: 0x{:x} <- {:?}", addr, request.data));
+
+        request.address = Val::Bits(B::from_u64(addr));
+        if request.bytes == 0 {
+            let value = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            return Ok(request.record_event(solver, value, self.region));
+        }
 
         let table_addr = addr & !0xFFF;
 
         // Ensure page table writes are also 8 bytes and aligned
         if (addr & 0b111) != 0 || request.bytes != 8 || table_addr < self.base_addr {
-            return Err(ExecError::BadWrite("unaligned page table write").into());
+            return Err(ExecError::BadWrite("unaligned page table write"));
         }
-        let write_desc = request.data.expect("页表写入必须提供描述符");
+        let write_desc = request.data.as_ref().expect("页表写入必须提供描述符");
 
         let offset = ((addr & 0xFFF) >> 3) as usize;
         let i = ((table_addr - self.base_addr) >> 12) as usize;
 
         let current_desc: Val<B> = match self.tables.get(i) {
             Some(PageTable { table }) => table[offset].to_val(solver),
-            None => return Err(ExecError::BadWrite("page table index out of bounds").into()),
+            None => return Err(ExecError::BadWrite("page table index out of bounds")),
         };
 
-        let (skip_sat_check, query) = match (current_desc, &write_desc) {
+        let (skip_sat_check, query) = match (current_desc, write_desc) {
             (Val::Bits(d1), Val::Bits(d2)) if d1 == *d2 => (true, Exp::Bool(true)),
             (Val::Bits(d1), Val::Symbolic(d2)) => (false, Exp::Eq(Box::new(smt_sbits(d1)), Box::new(Exp::Var(*d2)))),
             (Val::Symbolic(d1), Val::Bits(d2)) => (false, Exp::Eq(Box::new(Exp::Var(d1)), Box::new(smt_sbits(*d2)))),
             (Val::Symbolic(d1), Val::Symbolic(d2)) => (false, Exp::Eq(Box::new(Exp::Var(d1)), Box::new(Exp::Var(*d2)))),
             (Val::Bits(_), Val::Bits(_)) => {
-                return Err(ExecError::BadWrite("page table write trivially unsatisfiable").into())
+                return Err(ExecError::BadWrite("page table write trivially unsatisfiable"))
             }
-            (_, _) => return Err(ExecError::BadWrite("ill-typed descriptor").into()),
+            (_, _) => return Err(ExecError::BadWrite("ill-typed descriptor")),
         };
 
         let satisfiable = skip_sat_check || solver.check_sat_with(&query, SourceLoc::unknown()).is_sat()?;
 
         if satisfiable {
             let value = solver.declare_const(Ty::Bool, SourceLoc::unknown());
-            solver.add_event(Event::WriteMem {
-                value,
-                write_kind: request.kind,
-                address: Val::Bits(B::from_u64(addr)),
-                data: write_desc,
-                bytes: 8,
-                tag_value: request.tag,
-                opts: request.opts,
-                region: self.region,
-            });
-            Ok(Val::Symbolic(value))
+            Ok(request.record_event(solver, value, self.region))
         } else {
-            Err(ExecError::BadWrite("page table write unsatisfiable").into())
+            Err(ExecError::BadWrite("page table write unsatisfiable"))
         }
     }
 
@@ -1211,6 +1206,57 @@ mod tests {
         assert_eq!(table_address(tbl1), 0x5000_0000);
         assert_eq!(table_address(tbl2), 0x5000_0000 + 4096);
         assert_eq!(table_address(tbl3), 0x5000_0000 + 4096 * 2);
+    }
+
+    #[test]
+    fn 页表纯标签写记录零字节事件() {
+        use isla_lib::memory::Region;
+        use isla_lib::smt::WriteOpts;
+
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let addr = 0x5000_0000;
+        let mut tables = PageTables::<B64>::new("test", addr);
+        tables.alloc();
+        let mut memory = Memory::new();
+        memory.add_region(Region::Custom(tables.range(), Box::new(tables.freeze())));
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let address = Val::Bits(B64::new(addr + 1, 64));
+        let tag = Val::Bits(B64::new(1, 1));
+        let Val::Symbolic(result) = memory.write_tag(Val::Unit, address.clone(), tag.clone(), &mut solver).unwrap()
+        else {
+            panic!("页表纯标签写应返回符号布尔值")
+        };
+        assert!(solver.is_bool(result));
+        assert!(matches!(
+            memory.write(
+                Val::Unit,
+                address.clone(),
+                Val::Bits(B64::new(0, 64)),
+                &mut solver,
+                None,
+                WriteOpts::default()
+            ),
+            Err(ExecError::BadWrite("unaligned page table write"))
+        ));
+        let trace = solver.trace();
+        let writes: Vec<_> = trace.events_with_guards_rev().filter(|(event, _)| event.is_memory_write()).collect();
+        let [(
+            Event::WriteMem {
+                value,
+                address: actual_address,
+                data,
+                bytes: 0,
+                tag_value: Some(actual_tag),
+                region: "test",
+                ..
+            },
+            None,
+        )] = writes.as_slice()
+        else {
+            panic!("页表应记录一条无守卫的零字节标签写事件")
+        };
+        assert_eq!((*value, actual_address, data, actual_tag), (result, &address, &Val::Bits(B64::zero_width()), &tag));
     }
 
     /// A simple translation table walk for testing purposes. We

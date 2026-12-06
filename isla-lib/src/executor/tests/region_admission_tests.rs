@@ -1295,7 +1295,7 @@ fn memory_callback_in_continuation_uses_merged_address() {
             _: &mut Solver<B64>,
             _: Sym,
             _: &crate::memory::WriteRequest<B64>,
-        ) -> Result<bool, crate::memory::MemoryWriteError> {
+        ) -> Result<bool, ExecError> {
             panic!("本夹具只读内存")
         }
     }

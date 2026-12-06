@@ -428,7 +428,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         assert!(self.region_arrivals.is_empty(), "远端到达帧不得携带内层片段");
         assert!(self.arm_error.is_none(), "远端到达帧不得携带错误叶");
         cost::make_mut(&mut self.local_state).remap_symbols(remap);
-        Memory::map_symbolic_state(&mut self.memory, |symbol| remap.get(symbol));
+        Memory::map_symbolic_state(&mut self.memory, |slot| remap.get(slot.symbol));
         if let Some(execution) = &mut self.region_execution {
             execution.remap_symbols(remap);
         }
@@ -1148,7 +1148,7 @@ pub(super) mod tests {
             _: crate::memory::WriteRequest<B64>,
             _: u64,
             _: &mut Solver<B64>,
-        ) -> Result<Val<B64>, crate::memory::MemoryWriteError> {
+        ) -> Result<Val<B64>, ExecError> {
             panic!("本测试不写设备")
         }
         fn initial_value(&self, _: u64, _: u32) -> Option<B64> {
@@ -1223,7 +1223,7 @@ pub(super) mod tests {
             _: &mut Solver<B64>,
             _: Sym,
             _: &crate::memory::WriteRequest<B64>,
-        ) -> Result<bool, crate::memory::MemoryWriteError> {
+        ) -> Result<bool, ExecError> {
             panic!("本测试不写数组内存")
         }
     }

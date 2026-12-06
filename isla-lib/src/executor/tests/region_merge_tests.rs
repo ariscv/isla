@@ -4203,7 +4203,7 @@ impl crate::memory::MemoryCallbacks<B64> for F4ReadConstraint {
         _: &mut Solver<B64>,
         _: Sym,
         _: &crate::memory::WriteRequest<B64>,
-    ) -> Result<bool, crate::memory::MemoryWriteError> {
+    ) -> Result<bool, ExecError> {
         panic!("本夹具只读内存")
     }
 }

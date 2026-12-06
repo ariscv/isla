@@ -36,6 +36,7 @@
 //! so the bevhaior can be imposed later as part of the concurrency
 //! model.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::fmt;
@@ -64,13 +65,37 @@ pub struct WriteRequest<B> {
     pub bytes: u32,
     pub tag: Option<Val<B>>,
     pub opts: WriteOpts,
-    speculative: bool,
 }
 
-impl<B> WriteRequest<B> {
-    /// 在执行无法随求解器事务回滚的宿主写入之前调用。
-    pub fn require_host_io(&self) -> Result<(), MemoryWriteError> {
-        if self.speculative {
+impl<B: BV> WriteRequest<B> {
+    /// 记录符号写入，纯标签写使用零字节数据。
+    pub fn record_event(self, solver: &mut Solver<B>, value: Sym, region: &'static str) -> Val<B> {
+        let Self { kind, address, data, bytes, tag, opts } = self;
+        solver.add_event(Event::WriteMem {
+            value,
+            write_kind: kind,
+            address,
+            data: data.unwrap_or_else(|| Val::Bits(B::zero_width())),
+            bytes,
+            tag_value: tag,
+            opts,
+            region,
+        });
+        Val::Symbolic(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteEffect {
+    /// 写入仅更新符号状态并追加求解器事件。
+    Symbolic,
+    /// 写入包含无法随求解器事务回滚的宿主操作。
+    HostIo,
+}
+
+impl WriteEffect {
+    fn check(self, speculative: bool) -> Result<(), MemoryWriteError> {
+        if speculative && self == Self::HostIo {
             Err(MemoryWriteError::HostIo)
         } else {
             Ok(())
@@ -101,7 +126,7 @@ impl MemoryWriteError {
 
 /// 读取通过返回值和传入求解器中的约束表达符号效果。影响返回值且随路径
 /// 变化的状态必须由求解器表示，才能在汇合时按守卫合并。
-/// 写入通过符号状态与求解器事件交付。宿主写入须先调用请求的 `require_host_io`。
+/// 写入前由分派层检查后端声明的效果。
 pub trait CustomRegion<B> {
     /// 声明读取可在帧之间安全共享。默认 false，执行帧复制时调用 `clone_dyn`。
     fn is_pure_reader(&self) -> bool {
@@ -117,19 +142,24 @@ pub trait CustomRegion<B> {
         tag: bool,
     ) -> Result<Val<B>, ExecError>;
 
+    /// 这里只声明效果，默认为宿主写入。分派层允许后才会调用写入入口。
+    fn write_effect(&self, _: &WriteRequest<B>) -> WriteEffect {
+        WriteEffect::HostIo
+    }
+
     fn write(
         &mut self,
         request: WriteRequest<B>,
         address: Address,
         solver: &mut Solver<B>,
-    ) -> Result<Val<B>, MemoryWriteError>;
+    ) -> Result<Val<B>, ExecError>;
 
     /// 当前符号状态的槽位次序和类型在各臂间固定。
-    fn symbolic_state(&self) -> &[Sym] {
+    fn symbolic_state(&self) -> &[SymbolicMemorySlot] {
         &[]
     }
 
-    fn symbolic_state_mut(&mut self) -> &mut [Sym] {
+    fn symbolic_state_mut(&mut self) -> &mut [SymbolicMemorySlot] {
         &mut []
     }
 
@@ -233,8 +263,7 @@ impl<B> Region<B> {
 // Memory struct instead.
 
 /// 读取的符号效果由返回值和传入求解器中的约束表示。影响读值且随路径变化的状态
-/// 由求解器表示。写入通过符号状态与求解器事件交付。宿主写入须先调用
-/// 请求的 `require_host_io`。
+/// 由求解器表示。写入前由分派层检查回调声明的效果。
 pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync {
     /// 声明读取可在各帧之间共享，允许写时复制。默认 false，回调随执行帧克隆。
     fn is_pure_reader(&self) -> bool {
@@ -242,11 +271,11 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
     }
 
     /// 当前符号状态的槽位次序和类型在各臂间固定。
-    fn symbolic_state(&self) -> &[Sym] {
+    fn symbolic_state(&self) -> &[SymbolicMemorySlot] {
         &[]
     }
 
-    fn symbolic_state_mut(&mut self) -> &mut [Sym] {
+    fn symbolic_state_mut(&mut self) -> &mut [SymbolicMemorySlot] {
         &mut []
     }
 
@@ -302,6 +331,11 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
         tag: &Option<Val<B>>,
         opts: &ReadOpts,
     ) -> (Val<B>, bool);
+    /// 这里只声明效果，默认为宿主写入。分派层允许后才会调用写入入口。
+    fn write_effect(&self, _: &WriteRequest<B>) -> WriteEffect {
+        WriteEffect::HostIo
+    }
+
     /// 符号写回调。返回值语义与 `symbolic_read` 对称：为真表示追加了写地址
     /// 约束，`write_symbolic` 随后立即做可满足性检查，矛盾时以 BadWrite 判死。
     fn symbolic_write(
@@ -310,7 +344,7 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
         solver: &mut Solver<B>,
         value: Sym,
         request: &WriteRequest<B>,
-    ) -> Result<bool, MemoryWriteError>;
+    ) -> Result<bool, ExecError>;
 }
 
 /// `clone_box` 及其使用的 Clone 须隔离帧私有的宿主侧可变字段。
@@ -345,6 +379,7 @@ fn make_bv_bit_pair<B>(left: Val<B>, right: Val<B>) -> Val<B> {
 pub struct Memory<B> {
     regions: Vec<Region<B>>,
     client_info: Option<Box<dyn MemoryCallbacks<B>>>,
+    symbolic_layout: state::SymbolicMemoryLayout,
 }
 
 static DEFAULT_REGION_NAME: &str = "default";
@@ -386,10 +421,11 @@ enum ReadSource<'a, B> {
 mod sequential;
 mod state;
 pub use sequential::{install_seq_memory, SeqMemory};
+pub use state::SymbolicMemorySlot;
 
 impl<B: BV> Memory<B> {
     pub fn new() -> Self {
-        Memory { regions: Vec::new(), client_info: None }
+        Memory { regions: Vec::new(), client_info: None, symbolic_layout: Default::default() }
     }
 
     pub fn regions(&self) -> &[Region<B>] {
@@ -447,6 +483,9 @@ impl<B: BV> Memory<B> {
     }
 
     pub fn add_region(&mut self, region: Region<B>) {
+        if let Region::Custom(_, device) = &region {
+            self.symbolic_layout.register_custom(self.regions.len(), device.symbolic_state());
+        }
         self.regions.push(region)
     }
 
@@ -471,6 +510,7 @@ impl<B: BV> Memory<B> {
     }
 
     pub fn set_client_info(&mut self, info: Box<dyn MemoryCallbacks<B>>) {
+        self.symbolic_layout.register_client(info.symbolic_state());
         self.client_info = Some(info);
     }
 
@@ -534,9 +574,18 @@ impl<B: BV> Memory<B> {
         include_region: impl Fn(&Region<B>) -> bool,
         solver: &mut Solver<B>,
     ) -> Result<Overlap, ExecError> {
-        let addr_exp = project_region_address(Exp::Var(address), solver.length(address).expect("地址必须是位向量"));
-        let regions: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp)
+        let width = solver.length(address).expect("地址必须是位向量");
+        let addr_exp = project_region_address(Exp::Var(address), width);
+        let structural_upper = OnceCell::new();
+        let regions: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp, width)
             .filter(|(_, region, _)| include_region(region))
+            .filter(|(_, region, _)| {
+                let start = region.region_range().start;
+                start == 0
+                    || structural_upper
+                        .get_or_init(|| solver.structural_unsigned_upper(address))
+                        .is_none_or(|upper| u128::from(start) <= upper)
+            })
             .map(|(_, _, selected)| selected)
             .collect();
         let check_excluded =
@@ -586,6 +635,9 @@ impl<B: BV> Memory<B> {
 
         if let Some(r) = region_constraints.pop() {
             let constraint = region_constraints.drain(..).fold(r, |r1, r2| Or(Box::new(r1), Box::new(r2)));
+            if solver.structural_bool(&constraint) == Some(false) {
+                return Ok(Overlap::NoOverlap);
+            }
             match solver.check_sat_with(&constraint, SourceLoc::unknown()) {
                 Sat => {
                     let sat_address = {
@@ -639,9 +691,9 @@ impl<B: BV> Memory<B> {
             Val::Symbolic(address) => {
                 let info = SourceLoc::unknown();
                 // 只用低 64 位解析区域，后端和读事件仍收到原始地址。
-                let addr_exp =
-                    project_region_address(Exp::Var(*address), solver.length(*address).expect("读地址必须是位向量"));
-                let selected: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp).collect();
+                let width = solver.length(*address).expect("读地址必须是位向量");
+                let addr_exp = project_region_address(Exp::Var(*address), width);
+                let selected: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp, width).collect();
                 let split =
                     || ExecError::SymbolicLength(if tag { "read_memt_address" } else { "read_mem_address" }, info);
                 let needs_address = |region: &Region<B>| match region {
@@ -849,7 +901,7 @@ impl<B: BV> Memory<B> {
             }
             _ => unreachable!("写地址必须是位向量"),
         };
-        let request = WriteRequest { kind, address, data, bytes, tag, opts, speculative };
+        let request = WriteRequest { kind, address, data, bytes, tag, opts };
         if let Some(address) = concrete_addr {
             if excluded_concrete_hit(&self.regions, address, access_bytes) {
                 return Err(ExecError::BadWrite("excluded memory region").into());
@@ -859,11 +911,12 @@ impl<B: BV> Memory<B> {
                 .iter_mut()
                 .find(|region| !matches!(region, Region::Excluded(_)) && region.region_range().contains(&address))
             {
-                return contents.write(request, address, solver);
+                contents.write_effect(&request).check(speculative)?;
+                return Ok(contents.write(request, address, solver)?);
             }
         }
 
-        self.write_symbolic(request, solver, DEFAULT_REGION_NAME)
+        self.write_symbolic(request, solver, DEFAULT_REGION_NAME, speculative)
     }
 
     pub fn write_tag(
@@ -947,9 +1000,8 @@ impl<B: BV> Memory<B> {
         request: WriteRequest<B>,
         solver: &mut Solver<B>,
         region: &'static str,
+        speculative: bool,
     ) -> Result<Val<B>, MemoryWriteError> {
-        use crate::smt::smtlib::*;
-
         let info = SourceLoc::unknown();
         let access_bytes = request.bytes.max(1);
         let exclusion = if !self.regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
@@ -975,28 +1027,17 @@ impl<B: BV> Memory<B> {
             }
         }
 
-        let value = solver.fresh();
-        solver.add(Def::DeclareConst(value, Ty::Bool));
+        if let Some(c) = &self.client_info {
+            c.write_effect(&request).check(speculative)?;
+        }
+        let value = solver.declare_const(crate::smt::smtlib::Ty::Bool, info);
         if let Some(c) = &mut self.client_info {
             if c.symbolic_write(&self.regions, solver, value, &request)? && solver.check_sat(info).is_unsat()? {
                 return Err(ExecError::BadWrite("symbolic address falls in excluded memory region").into());
             }
         }
 
-        let WriteRequest { kind, address, data, bytes, tag, opts, .. } = request;
-        let data = data.unwrap_or_else(|| Val::Bits(B::zero_width()));
-        solver.add_event(Event::WriteMem {
-            value,
-            write_kind: kind,
-            address,
-            data,
-            bytes,
-            tag_value: tag,
-            opts,
-            region,
-        });
-
-        Ok(Val::Symbolic(value))
+        Ok(request.record_event(solver, value, region))
     }
 
     pub fn smt_address_constraint(
@@ -1046,10 +1087,18 @@ fn project_region_address(address: Exp<Sym>, width: u32) -> Exp<Sym> {
 fn symbolic_region_matches<'a, B>(
     regions: &'a [Region<B>],
     address: &'a Exp<Sym>,
+    width: u32,
 ) -> impl Iterator<Item = (usize, &'a Region<B>, Exp<Sym>)> + 'a {
     let mut unmatched = Exp::Bool(true);
-    regions.iter().enumerate().filter(|(_, region)| !matches!(region, Region::Excluded(_))).map(
-        move |(index, region)| {
+    let domain_end = 1u128 << width.min(64);
+    regions
+        .iter()
+        .enumerate()
+        .filter(move |(_, region)| {
+            let range = region.region_range();
+            !matches!(region, Region::Excluded(_)) && range.start < range.end && u128::from(range.start) < domain_end
+        })
+        .map(move |(index, region)| {
             let range = region.region_range();
             let in_region = Exp::And(
                 Box::new(Exp::Bvule(Box::new(bits64(range.start, 64)), Box::new(address.clone()))),
@@ -1059,8 +1108,7 @@ fn symbolic_region_matches<'a, B>(
             let selected = Exp::And(Box::new(previous.clone()), Box::new(in_region.clone()));
             unmatched = Exp::And(Box::new(previous), Box::new(Exp::Not(Box::new(in_region))));
             (index, region, selected)
-        },
-    )
+        })
 }
 
 /// 访问起点已在区域内，或沿模地址空间到区域起点的距离小于访问长度，即触碰区域。
@@ -1323,8 +1371,7 @@ mod tests {
             request: crate::memory::WriteRequest<B64>,
             address: u64,
             _: &mut Solver<B64>,
-        ) -> Result<Val<B64>, crate::memory::MemoryWriteError> {
-            request.require_host_io()?;
+        ) -> Result<Val<B64>, ExecError> {
             assert_eq!(address, 0x1002);
             assert!(request.tag.is_none());
             let Some(Val::Bits(bits)) = request.data else { panic!("设备写入必须是具体值") };
@@ -1601,7 +1648,7 @@ mod tests {
             _: &mut Solver<B64>,
             _: Sym,
             _: &crate::memory::WriteRequest<B64>,
-        ) -> Result<bool, crate::memory::MemoryWriteError> {
+        ) -> Result<bool, ExecError> {
             panic!("本测试不应写内存")
         }
     }
@@ -1737,10 +1784,10 @@ mod tests {
                             bytes: 1,
                             tag: None,
                             opts: WriteOpts::default(),
-                            speculative: false,
                         },
                         &mut solver,
                         DEFAULT_REGION_NAME,
+                        false,
                     )
                     .map_err(MemoryWriteError::ordinary)
                 } else {

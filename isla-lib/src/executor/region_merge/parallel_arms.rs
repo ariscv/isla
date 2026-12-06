@@ -211,6 +211,8 @@ fn run_b<'ir, B: BV>(
             {
                 return Ok(None);
             }
+            base.memory.assert_symbolic_layout_matches(&frame.memory);
+            frame.memory.validate_symbolic_state(solver);
             frame.region_execution.as_mut().unwrap().remote_cancel = None;
         }
         let suffix = solver.export_slice_suffix();
@@ -639,6 +641,13 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         }
     };
     phase("take");
+    base.memory.validate_symbolic_state(solver);
+    for frame in &packet.frames {
+        base.memory.assert_symbolic_layout_matches(&frame.memory);
+    }
+    for leaf in &packet.errors {
+        base.memory.assert_symbolic_layout_matches(&leaf.frame.memory);
+    }
     let import = cost.map(|_| ArmCpu::start());
     let remap =
         region_arm::reserve_arm_symbols(solver, packet.region.clone(), packet.arm.clone(), packet.symbols.clone());
@@ -690,6 +699,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     }
     solver.import_scalar_layouts(packet.scalar_layouts);
     for frame in &mut packet.frames {
+        frame.memory.validate_symbolic_state(solver);
         frame.region_execution.as_mut().unwrap().remote_cancel =
             base.region_execution.as_ref().unwrap().remote_cancel.clone();
         let arm = mapped.get(frame.region_arm.expect("到达帧必须有逻辑臂"));

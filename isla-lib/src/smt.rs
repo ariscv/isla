@@ -3894,6 +3894,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 只读查询标量 sort，供原语准入和复合值结构检查复用。
     pub(crate) fn scalar_sort(&self, v: Sym) -> Option<Ty> {
         let sort = self.decls.get(&v)?.sort();
+        self.sort_type(sort, false)
+    }
+
+    /// 汇合计划也需要查询内存数组的索引和元素类型。
+    pub(crate) fn constant_sort(&self, v: Sym) -> Option<Ty> {
+        let sort = self.decls.get(&v)?.sort();
+        self.sort_type(sort, true)
+    }
+
+    fn sort_type(&self, sort: Z3_sort, include_arrays: bool) -> Option<Ty> {
         unsafe {
             let ctx = self.ctx.z3_ctx;
             match Z3_get_sort_kind(ctx, sort) {
@@ -3904,6 +3914,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 SortKind::Datatype => self.enums.enums.iter().find_map(|(name, enumeration)| {
                     (enumeration.sort == sort).then_some(Ty::Enum(EnumId::from_name(*name)))
                 }),
+                SortKind::Array if include_arrays => Some(Ty::Array(
+                    Box::new(self.sort_type(Z3_get_array_sort_domain(ctx, sort), true)?),
+                    Box::new(self.sort_type(Z3_get_array_sort_range(ctx, sort), true)?),
+                )),
                 _ => None,
             }
         }

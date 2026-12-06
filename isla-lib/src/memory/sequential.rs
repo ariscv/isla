@@ -25,14 +25,15 @@
 //! 的 API 有差异，按本仓源码改写）。
 //!
 use super::{
-    project_region_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks,
-    MemoryWriteError, Region, WriteRequest,
+    project_region_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks, Region,
+    SymbolicMemorySlot, WriteEffect, WriteRequest,
 };
 use crate::bitvector::BV;
+use crate::error::ExecError;
 use crate::ir::Val;
 use crate::log;
 use crate::primop_util::{length_bits, smt_value};
-use crate::smt::smtlib::{bits64, Def, Exp, Ty};
+use crate::smt::smtlib::{bits64, Exp, Ty};
 use crate::smt::{ReadOpts, Solver, Sym};
 use crate::source_loc::SourceLoc;
 
@@ -40,7 +41,7 @@ use crate::source_loc::SourceLoc;
 /// 读路径只读，依赖 `Clone` 快照与执行路径的 fork 语义保持各路径独立。
 #[derive(Debug, Clone)]
 pub struct SeqMemory {
-    state: [Sym; 3],
+    state: [SymbolicMemorySlot; 3],
     addr_size: u32,
     exclusive_writes_succeed: bool,
 }
@@ -60,12 +61,17 @@ pub fn install_seq_memory<B: BV>(
     exclusive_writes_succeed: bool,
 ) {
     assert!(addr_size > 0, "数组索引位宽必须为正");
-    let memory_var = solver.fresh();
-    solver.add(Def::DeclareConst(memory_var, Ty::Array(Box::new(Ty::BitVec(addr_size)), Box::new(Ty::BitVec(8)))));
-    let tags =
-        solver.declare_const(Ty::Array(Box::new(Ty::BitVec(addr_size)), Box::new(Ty::BitVec(1))), SourceLoc::unknown());
+    let array_type = |element_width| Ty::Array(Box::new(Ty::BitVec(addr_size)), Box::new(Ty::BitVec(element_width)));
+    let bytes_ty = array_type(8);
+    let tags_ty = array_type(1);
+    let memory_var = solver.declare_const(bytes_ty.clone(), SourceLoc::unknown());
+    let tags = solver.declare_const(tags_ty.clone(), SourceLoc::unknown());
     memory.set_client_info(Box::new(SeqMemory {
-        state: [memory_var, memory_var, tags],
+        state: [
+            SymbolicMemorySlot::new("initial bytes", bytes_ty.clone(), memory_var),
+            SymbolicMemorySlot::new("bytes", bytes_ty, memory_var),
+            SymbolicMemorySlot::new("tags", tags_ty, tags),
+        ],
         addr_size,
         exclusive_writes_succeed,
     }));
@@ -108,11 +114,15 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         true
     }
 
-    fn symbolic_state(&self) -> &[Sym] {
+    fn write_effect(&self, _: &WriteRequest<B>) -> WriteEffect {
+        WriteEffect::Symbolic
+    }
+
+    fn symbolic_state(&self) -> &[SymbolicMemorySlot] {
         &self.state
     }
 
-    fn symbolic_state_mut(&mut self) -> &mut [Sym] {
+    fn symbolic_state_mut(&mut self) -> &mut [SymbolicMemorySlot] {
         &mut self.state
     }
 
@@ -164,7 +174,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
     ) -> (Val<B>, bool) {
         let array_addr = self.array_address(address, solver);
         if let Some(tag) = tag {
-            let version = solver.select_ram_for_read(self.state[TAGS]);
+            let version = solver.select_ram_for_read(self.state[TAGS].symbol);
             solver.assert_eq(
                 smt_value(tag, SourceLoc::unknown()).expect("读标签必须具有 SMT 表示"),
                 Exp::Select(Box::new(Exp::Var(version)), Box::new(array_addr.clone())),
@@ -182,7 +192,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                     SourceLoc::unknown(),
                 );
                 let region_addr = project_region_address(Exp::Var(byte_addr), self.addr_size);
-                for (region_index, region, selected) in symbolic_region_matches(regions, &region_addr) {
+                for (region_index, region, selected) in symbolic_region_matches(regions, &region_addr, self.addr_size) {
                     let initial_byte = if let Region::Concrete(_, contents) = region {
                         let mut initial_byte = bits64(0, 8);
                         let mut entries: Vec<_> = contents.iter().collect();
@@ -238,8 +248,10 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                         None
                     };
                     if let Some(initial_byte) = initial_byte {
-                        let initial =
-                            Exp::Select(Box::new(Exp::Var(self.state[INITIAL_BYTES])), Box::new(Exp::Var(byte_addr)));
+                        let initial = Exp::Select(
+                            Box::new(Exp::Var(self.state[INITIAL_BYTES].symbol)),
+                            Box::new(Exp::Var(byte_addr)),
+                        );
                         solver.assert(Exp::Or(
                             Box::new(Exp::Not(Box::new(selected))),
                             Box::new(Exp::Eq(Box::new(initial), Box::new(initial_byte))),
@@ -249,7 +261,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
             }
         }
 
-        let version = solver.select_ram_for_read(self.state[BYTES]);
+        let version = solver.select_ram_for_read(self.state[BYTES].symbol);
         if matches!(address, Val::Bits(_)) {
             if let Some(data) = solver.concrete_ram_read(version, &array_addr, self.addr_size, bytes) {
                 return (Val::Bits(data), false);
@@ -271,7 +283,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         solver: &mut Solver<B>,
         value: Sym,
         request: &WriteRequest<B>,
-    ) -> Result<bool, MemoryWriteError> {
+    ) -> Result<bool, ExecError> {
         let info = SourceLoc::unknown();
         let addr = self.array_address(&request.address, solver);
         let exclusive = request.opts.is_exclusive();
@@ -290,7 +302,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         if request.bytes != 0 {
             let data = request.data.as_ref().expect("有数据字节的写必须提供数据");
             let data = smt_value(data, info).expect("写数据必须具有 SMT 表示");
-            let previous = self.state[BYTES];
+            let previous = self.state[BYTES].symbol;
             let mut stored = Exp::Var(previous);
             for i in 0..request.bytes {
                 let index = if i == 0 {
@@ -304,13 +316,13 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                     Box::new(Exp::Extract(i * 8 + 7, i * 8, Box::new(data.clone()))),
                 );
             }
-            self.state[BYTES] = update(previous, stored);
+            self.state[BYTES].symbol = update(previous, stored);
         }
         if let Some(tag) = &request.tag {
             let tag = smt_value(tag, info).expect("写标签必须具有 SMT 表示");
-            let previous = self.state[TAGS];
+            let previous = self.state[TAGS].symbol;
             let stored = Exp::Store(Box::new(Exp::Var(previous)), Box::new(addr), Box::new(tag));
-            self.state[TAGS] = update(previous, stored);
+            self.state[TAGS].symbol = update(previous, stored);
         }
         Ok(false)
     }

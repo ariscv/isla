@@ -12,8 +12,9 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
     truth: bool,
 ) {
     let Some(mut selection) = solver.join_branch_selection(guard, truth) else { return };
-    crate::memory::Memory::map_symbolic_state(&mut frame.memory, |symbol| {
-        solver.select_join_symbol(symbol, &mut selection)
+    frame.memory.validate_symbolic_state(solver);
+    crate::memory::Memory::map_symbolic_state(&mut frame.memory, |slot| {
+        solver.select_join_symbol(slot.symbol, &mut selection)
     });
     let local = cost::make_mut(&mut frame.local_state);
     if let Some(cycles) = &mut local.cycles {
