@@ -18,17 +18,9 @@ pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {
     AST_CHILDREN_VISITS.set(AST_CHILDREN_VISITS.get() + 1);
     if Z3_is_app(z3, node) {
         let app = Z3_to_app(z3, node);
-        let arity = Z3_get_app_num_args(z3, app);
-        if arity == 0 {
-            return AstChildren::Leaf;
-        }
-        // 布尔及位向量应用的数值叶子均为零元，可以避开 AST 类别查询的全局锁。
-        // 浮点数值等其他排序的数值叶子可以带操作数，仍由 Z3 区分应用和数值。
-        let sort = rewrite::sort_kind_raw(z3, Z3_get_sort(z3, node));
-        if sort == SortKind::Bool as u32 || sort == SortKind::BV as u32 || Z3_get_ast_kind(z3, node) == AstKind::App {
-            AstChildren::Application(app, arity)
-        } else {
-            AstChildren::Leaf
+        match Z3_get_app_num_args(z3, app) {
+            0 => AstChildren::Leaf,
+            arity => AstChildren::Application(app, arity),
         }
     } else if Z3_get_ast_kind(z3, node) == AstKind::Var {
         AstChildren::Leaf
@@ -61,7 +53,7 @@ pub(super) fn may_contain_anchor(root: &Ast, anchor: &Ast) -> Option<bool> {
             }
         }
     }
-    Some(false)
+    (!stopping()).then_some(false)
 }
 
 /// 每个原生子项第一次出现在第几条可见普通断言中。已登记断言的根保活其子项。
