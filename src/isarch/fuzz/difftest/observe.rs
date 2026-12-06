@@ -373,7 +373,7 @@ pub(super) fn finish_result(
         // fail_cause 的入口已通过包装代码的 mepc 检查；仅对可定位到同一条被测指令的差异应用规则。
         let payload_pc_verified = result["trap_symbol"] == "fail_cause_trap"
             || (result["xs_result_observed"] == true && result["bucket"] == "three-way-mismatch");
-        if generated.expected.tval & 7 != 0
+        if generated.expected.tval & (generated.instruction.width - 1) != 0
             && (generated.expected.cause == misaligned || generated.expected.cause == access_fault)
             && payload_pc_verified
             && observation["native_result"]["mepc"] == symbols["payload_ins"]

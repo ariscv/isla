@@ -290,7 +290,7 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
     let observer = directory.join("native-observer.so");
     io::write_json(&profile, &fixture["profile"]);
     let mut generation = serde_json::Map::new();
-    for name in ["regions", "harness", "isa", "csr_init", "ir", "isla"] {
+    for name in ["regions", "harness", "pmp", "isa", "csr_init", "ir", "isla"] {
         generation.insert(name.into(), fixture["profile"][name].clone());
     }
     use sha2::{Digest, Sha256};
@@ -330,6 +330,10 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
         timeout: 5,
     };
     let cached = super::native::load_cached_profile(&config, &config.host);
+    let mut changed_profile = fixture["profile"].clone();
+    changed_profile["pmp"] = json!({"entries": 8, "address_bits": 46, "grain": 10});
+    io::write_json(&config.profile, &changed_profile);
+    assert!(std::panic::catch_unwind(|| super::native::load_cached_profile(&config, &config.host)).is_err());
     io::write_json(&config.profile, &json!({}));
     io::write_json(&config.lock, &json!({}));
     io::write_json(&config.files, &json!({}));
@@ -517,9 +521,15 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x90 mcause=5 mtval=0x1001 mepc=0x50\n";
     generated.instruction.access = testcase::Access::Load;
     generated.expected.cause = 4;
-    for (va, pc, expected) in
-        [(4097, 80, json!("misaligned_access_fault_priority")), (4096, 80, Value::Null), (4097, 84, Value::Null)]
-    {
+    for (width, va, pc, expected) in [
+        (4, 0x2000_0004, 80, Value::Null),
+        (4, 0x2000_0006, 80, json!("misaligned_access_fault_priority")),
+        (2, 0x2000_0002, 80, Value::Null),
+        (2, 0x2000_0003, 80, json!("misaligned_access_fault_priority")),
+        (1, 0x2000_0001, 80, Value::Null),
+        (4, 0x2000_0006, 84, Value::Null),
+    ] {
+        generated.instruction.width = width;
         generated.expected.tval = va;
         trace[1]["mepc"] = json!(pc);
         let observed = finish_result(
@@ -752,7 +762,7 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
         let profile = case.join("profile.json");
         io::write_json(&profile, &fixture["profile"]);
         let mut generation = serde_json::Map::new();
-        for name in ["regions", "harness", "isa", "csr_init", "ir", "isla"] {
+        for name in ["regions", "harness", "pmp", "isa", "csr_init", "ir", "isla"] {
             generation.insert(name.into(), fixture["profile"][name].clone());
         }
         generation["isla"].as_object_mut().unwrap().remove("isarch_sha256");

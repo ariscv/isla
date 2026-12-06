@@ -30,6 +30,7 @@ fn verify_profile(profile: &Value, lock: &Value) -> u64 {
     for name in ["regions", "harness", "isa", "csr_init", "ir", "isla"] {
         generation.insert(name.into(), profile.get(name).expect("平台缺少生成配置").clone());
     }
+    generation.insert("pmp".into(), profile.get("pmp").cloned().unwrap_or(Value::Null));
     if version == 2 {
         generation["isla"].as_object_mut().unwrap().remove("isarch_sha256");
     }

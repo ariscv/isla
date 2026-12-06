@@ -17,11 +17,13 @@ _start:
     la t0, initial_memory
     la t3, initial_memory_end
 initial_memory_loop:
+    bgeu t0, t3, initial_memory_done
     ld t1, 0(t0)
     ld t2, 8(t0)
     sd t2, 0(t1)
     addi t0, t0, 16
     bne t0, t3, initial_memory_loop
+initial_memory_done:
     fence rw, rw
 {{pmp_setup}}
 {{entry_setup}}
@@ -30,6 +32,7 @@ payload_ins:
 {{payload}}
 .balign 4
 trap_handler:
+{{trap_capture}}
 {{pmp_clear}}
 {{trap_check}}
 check_result:

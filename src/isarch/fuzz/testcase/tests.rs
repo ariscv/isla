@@ -150,9 +150,70 @@ fn pmp_setup_is_after_initialization_and_clears_both_cfg_groups_before_checks() 
     assert!(after_checks
         .starts_with("check_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n"));
     let trap = &assembly[assembly.find("trap_handler:\n").unwrap()..checks];
-    assert!(
-        trap.starts_with("trap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n")
-    );
+    assert!(trap.starts_with(
+        "trap_handler:\n    mv x31, x2\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n"
+    ));
+}
+
+#[test]
+fn trap_handler_saves_x5_before_clearing_pmp_and_s_return_keeps_load_result() {
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i642"] = json!({"bits":"00101"});
+    sample.post_registers.insert("x5".into(), sample.post_registers["x2"].clone());
+    platform.isla["scenario"].as_object_mut().unwrap().remove("instructions");
+
+    let generated = generate(&sample, &platform, EntryMode::S).unwrap();
+    let trap = &generated.assembly[generated.assembly.find("trap_handler:\n").unwrap()..];
+    assert!(trap.starts_with("trap_handler:\n    mv x31, x5\n    li t0, 0x0\n"));
+    assert!(generated.assembly.contains(&format!(
+        "payload_ins:\n    .4byte {:#010x}\n    mv x31, x5\ns_return:\n    ecall",
+        generated.instruction.word
+    )));
+}
+
+#[test]
+fn bare_machine_and_unconstrained_scenarios_generate_replayable_loads() {
+    let (mut bare, mut bare_platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
+    bare.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x8240_0000u64)}));
+    bare.post_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x8240_0000u64)}));
+    bare.pre_registers.insert("satp".into(), json!({"bits": format!("{:064b}", 0)}));
+    bare_platform.isla["scenario"].as_object_mut().unwrap().remove("va");
+    bare_platform.isla["scenario"].as_object_mut().unwrap().remove("satp_modes");
+    let generated = generate(&bare, &bare_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.satp >> 60, 0);
+    assert!(generated.pte_addresses.is_empty());
+
+    let (mut machine, mut machine_platform, _) = load("sv39-load-0");
+    machine.pre_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    machine_platform.isla["scenario"].as_object_mut().unwrap().remove("privilege_domain");
+    let generated = generate(&machine, &machine_platform, EntryMode::Mprv).unwrap();
+    assert_eq!((generated.status >> 11) & 3, 3);
+    assert_eq!(generated.status & (1 << 17), 0);
+
+    let (sample, mut unconstrained_platform, _) = load("sv39-load-0");
+    unconstrained_platform.isla.as_object_mut().unwrap().remove("scenario");
+    assert!(generate(&sample, &unconstrained_platform, EntryMode::Mprv).is_ok());
+}
+
+#[test]
+fn access_fault_without_memory_writes_generates_an_empty_initialization_table() {
+    let (mut sample, platform, _) = load("sv39-load-2");
+    clear_pmp(&mut sample);
+    sample.pre_memory.clear();
+    sample.post_memory.clear();
+    let va = sample::instruction(&sample).unwrap().effective_address(&sample.pre_registers).unwrap();
+    sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+        "tuple#%bv64_%union zExceptionType0":{"bits":format!("{va:064b}")},
+        "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Load_Access_Fault","value":{"unit":true}}
+    }}});
+    sample.post_registers.insert("x2".into(), sample.pre_registers["x2"].clone());
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.writes.is_empty());
+    assert!(generated
+        .assembly
+        .contains("initial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n"));
 }
 
 #[test]
@@ -367,7 +428,9 @@ fn memory_initialization_uses_one_table_loop_for_high_and_low_addresses() {
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert!(generated.writes.iter().any(|word| word.address == 0x501e4000000));
     assert!(!generated.linker.contains(".sample"));
-    assert!(generated.assembly.contains("initial_memory_loop:\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\n"));
+    assert!(generated.assembly.contains(
+        "initial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n"
+    ));
     let table =
         generated.assembly.split("initial_memory:\n").nth(1).unwrap().split("initial_memory_end:").next().unwrap();
     let table: Vec<u64> = table

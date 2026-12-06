@@ -190,6 +190,7 @@ pub(super) fn generate_for_difftest(
     } else {
         String::new()
     };
+    let trap_capture = capture.clone();
     let read_trap =
         "    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n";
     let mut payload = format!("    .4byte {:#010x}\n{capture}", generated.instruction.word);
@@ -199,7 +200,7 @@ pub(super) fn generate_for_difftest(
         payload.push_str(read_trap);
     }
     payload.push_str(if generated.expected.cause == 0 { "    j check_result\n" } else { "    j fail_missing_trap\n" });
-    let mut trap_check = format!("{capture}{read_trap}");
+    let mut trap_check = read_trap.to_owned();
     if generated.expected.cause == 0 {
         trap_check.push_str(if mode == EntryMode::S {
             "    la t0, s_return\n    bne s2, t0, fail_unexpected_trap\n    li t0, 9\n    bne s0, t0, fail_cause\n    bnez s1, fail_tval\n    j check_result\n"
@@ -234,6 +235,7 @@ pub(super) fn generate_for_difftest(
         ("entry_setup", entry),
         ("register_setup", register_setup),
         ("payload", payload),
+        ("trap_capture", trap_capture),
         ("trap_check", trap_check),
         ("result_check", result_check),
         ("memory_check", memory_check),

@@ -145,6 +145,23 @@ fn extract_ppn_boundaries_and_extended_bits() {
     }
 }
 
+#[test]
+fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
+    const PBMTE: u64 = 1 << 62;
+    let identity = Feature::example("pbmte", "").identity;
+    let va = 0xffffff8040000008;
+    let mut sample =
+        sample(9, va, &[(0x80200ff8, 0x20080401), (0x80201008, 0x200000d3 | (1 << 61)), (0x80000008, u64::MAX)], None);
+    sample.pre_registers.insert("menvcfg".into(), json!({"struct":{"bits":bits(PBMTE, 64)}}));
+    let enabled = extract(&sample, &identity);
+    assert_eq!(enabled.potential, 142);
+
+    sample.pre_registers.remove("menvcfg");
+    let disabled = extract(&sample, &identity);
+    // 已遇到的叶 PTE 均应计入字段桶；差别仅在其有效性判定，不能让缺省 menvcfg 丢掉观察证据。
+    assert_eq!(disabled.potential, 142);
+}
+
 fn set_scalar_instruction(sample: &mut Sample, access: Access, width: u64) {
     let (ctor, fields) = match access {
         Access::Load => (

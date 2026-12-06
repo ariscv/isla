@@ -470,19 +470,24 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     }
     let satp = bits(pre.get("satp").ok_or("缺少 satp")?, 64)?;
     let levels = match satp >> 60 {
+        0 => 0,
         8 => 3,
         9 => 4,
-        _ => return Err("仅支持 Sv39/Sv48".into()),
+        _ => return Err("仅支持 Bare/Sv39/Sv48".into()),
     };
     let status = bits(&pre.get("mstatus").ok_or("缺少 mstatus")?["struct"]["bits"], 64)?;
     let privilege = pre.get("cur_privilege").ok_or("缺少当前特权级")?["enum"].as_str().ok_or("特权级必须为枚举")?;
     let privilege_bits = match privilege {
         "User" => 0,
         "Supervisor" => 1,
-        _ => return Err("仅支持 U/S 前态".into()),
+        "Machine" => 3,
+        _ => return Err("仅支持 U/S/M 前态".into()),
     };
     if mode == EntryMode::S && privilege != "Supervisor" {
         return Err("真 S 态入口要求 Supervisor 前态".into());
+    }
+    if mode == EntryMode::S && levels == 0 {
+        return Err("真 S 态入口不支持 Bare 分页模式".into());
     }
     let menvcfg = bits(&pre.get("menvcfg").ok_or("缺少 menvcfg")?["struct"]["bits"], 64)?;
     if status & (1 << 17) != 0 {
@@ -539,15 +544,19 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     if tlb.iter().any(|entry| *entry != serde_json::json!({"ctor":"None<RTLB_Entry>","value":{"unit":true}})) {
         return Err("要求空 TLB".into());
     }
-    let scenario = platform.isla.get("scenario").ok_or("平台缺少场景约束")?;
+    let scenario = match platform.isla.get("scenario") {
+        Some(scenario) if scenario.is_object() => scenario,
+        Some(_) => return Err("平台场景约束必须为对象".into()),
+        None => &Value::Null,
+    };
     if let Some(allowed) = scenario.get("privilege_domain") {
         if !allowed.as_array().ok_or("privilege_domain 必须为数组")?.contains(&Value::String(privilege.into())) {
             return Err("特权级不满足场景约束".into());
         }
-    } else if privilege
-        != scenario.get("privilege").map_or("Supervisor", |v| v.as_str().expect("平台特权级必须为字符串"))
-    {
-        return Err("特权级不满足场景约束".into());
+    } else if let Some(required) = scenario.get("privilege") {
+        if privilege != required.as_str().expect("平台特权级必须为字符串") {
+            return Err("特权级不满足场景约束".into());
+        }
     }
     for constraints in [&platform.csr_init, scenario] {
         if let Some(mask) = constraints.get("mstatus_mask") {
@@ -674,6 +683,20 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     let mut expected_memory = post;
     let mut pte_addresses = Vec::new();
     let mut pte_levels = Vec::new();
+    if levels == 0 && cause == 0 {
+        let permission = match instruction.access {
+            Access::Load => 1,
+            Access::Store => 2,
+        };
+        if privilege != "Machine"
+            && !pmp_allows_s_access(&pmp_entries, platform.pmp.grain, va, instruction.width, permission)
+        {
+            return Err("Bare 模式目标访存不被 PMP 允许".into());
+        }
+        if platform.contains("device", va & !7) {
+            return Err(GenerateError::OutsideCommonRam(va));
+        }
+    }
     let va_bits = 12 + 9 * levels;
     let root = (satp & ((1 << 44) - 1)) << 12;
     let page_vas = if crosses_page { vec![va, second_page_va] } else { vec![va] };
@@ -827,15 +850,12 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
         writes.sort_by_key(|word| word.address);
     }
-    if writes.is_empty() {
-        return Err("样本没有可检查的内存".into());
-    }
     if mode == EntryMode::S && !pmp_allows_s_instruction_fetch(&pmp_entries, platform.pmp.grain, code_start, code_end) {
         return Err("S 态取指代码窗口未被 PMP 允许执行".into());
     }
     let status = (status & !((3 << 11) | (1 << 3) | (1 << 17)))
         | (privilege_bits << 11)
-        | if mode == EntryMode::Mprv { 1 << 17 } else { 0 };
+        | if mode == EntryMode::Mprv && privilege != "Machine" { 1 << 17 } else { 0 };
     Ok(Generated {
         registers,
         satp,
