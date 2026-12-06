@@ -154,6 +154,17 @@ struct Graph<'a, 'prefix, 'ctx, B> {
     scalar_proof_assertions: Option<usize>,
 }
 
+struct ScalarCombination {
+    stack: Vec<(usize, usize)>,
+    output: usize,
+}
+
+enum Projection<'a> {
+    Values,
+    Predicate,
+    Scalar { combinations: &'a [ScalarCombination], selected: usize },
+}
+
 impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
     fn build(&mut self, exp: &Formula) -> Option<Node> {
         self.build_definition(exp, None)
@@ -284,6 +295,9 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         let mut pending = vec![Step::Visit(exp, output)];
         let mut result: Option<Node> = None;
         while let Some(step) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             result = match step {
                 Step::Visit(exp, output) => match exp {
                     Var(sym) => {
@@ -448,18 +462,21 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         }
     }
 
-    fn visit_upper(&mut self, sym: Sym, mut record: impl FnMut(Ast<'ctx>, Formula)) -> Option<()> {
-        let root = self.build(&Exp::Var(sym))?;
+    fn visit_upper(
+        &self,
+        root: &Expression,
+        mut record: impl FnMut(Ast<'ctx>, Formula, &[(usize, usize)]),
+    ) -> Option<()> {
         // 完整遍历才可使用上界。标量缓存保留原来的预算边界。
         let mut remaining = if self.loop_inputs { LOOP_PROOF_BUDGET } else { SCALAR_PROOF_BUDGET };
-        let complete = self.visit(&root, None, |mut value, _, _, _| {
+        let complete = self.visit(root, None, |mut value, stack, _, _| {
             if remaining == 0 {
                 return false;
             }
             let Some(constant) = required_constant(value.finite_bits(), "标量上界必须为位向量常量") else {
                 return false;
             };
-            record(value, constant);
+            record(value, constant, stack);
             remaining -= 1;
             self.loop_inputs || remaining > 0
         });
@@ -467,9 +484,10 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
     }
 
     fn enumerate_upper(&mut self, sym: Sym) -> Bound {
+        let root = self.build(&Exp::Var(sym))?;
         let mut seen = HashMap::new();
         let mut output = Vec::new();
-        self.visit_upper(sym, |ast, constant| {
+        self.visit_upper(&root, |ast, constant, _| {
             if seen.insert(ast.z3_ast, ast).is_none() {
                 output.push(constant);
             }
@@ -823,32 +841,38 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if !self.validates_candidates() && !self.knowledge.sat {
             return None;
         }
-        let mut seen = HashMap::<_, (_, usize)>::new();
-        let mut candidates: Vec<(_, usize)> = Vec::new();
         self.with_choice_graph(prefix, |graph| {
-            graph.visit_upper(sym, |ast, value| match seen.entry(ast.z3_ast) {
-                std::collections::hash_map::Entry::Occupied(entry) => candidates[entry.get().1].1 += 1,
-                std::collections::hash_map::Entry::Vacant(entry) if in_range(&value) => {
-                    entry.insert((ast, candidates.len()));
-                    candidates.push((value, 1));
-                }
-                _ => (),
-            })
-        })?;
-        let mut candidates = candidates.into_iter().peekable();
-        let Some(first) = candidates.next() else { return Some(FiniteDomain::Known(Vec::new())) };
-        let unique_upper = candidates.peek().is_none();
-        let (value, _) = candidates.fold(first, |best, other| if other.1 > best.1 { other } else { best });
-        if !unique_upper {
-            let different = Exp::Neq(Box::new(Exp::Var(sym)), Box::new(value.clone()));
-            if self.visit_combined_values(prefix, &different, true, |_, _| false) != Some(true) {
+            let root = graph.build(&Exp::Var(sym))?;
+            let mut seen = HashMap::<_, (_, usize)>::new();
+            let mut outputs: Vec<(_, usize)> = Vec::new();
+            let mut combinations = Vec::new();
+            graph.visit_upper(&root, |ast, value, stack| {
+                let (_, output) = seen.entry(ast.z3_ast).or_insert_with(|| {
+                    let output = outputs.len();
+                    outputs.push((value, 0));
+                    (ast, output)
+                });
+                outputs[*output].1 += 1;
+                combinations.push(ScalarCombination { stack: stack.to_vec(), output: *output });
+            })?;
+            if stopping() {
                 return None;
             }
-        }
-        if stopping() {
-            return None;
-        }
-        Some(FiniteDomain::Bounded(vec![value]))
+            let mut candidates = outputs.into_iter().enumerate().filter(|(_, (value, _))| in_range(value)).peekable();
+            let Some(first) = candidates.next() else { return Some(FiniteDomain::Known(Vec::new())) };
+            let unique_upper = candidates.peek().is_none();
+            let (selected, (value, _)) = std::iter::once(first)
+                .chain(candidates)
+                .max_by_key(|(index, (_, count))| (*count, std::cmp::Reverse(*index)))
+                .unwrap();
+            if !unique_upper {
+                let projection = Projection::Scalar { combinations: &combinations, selected };
+                if self.project_combinations(graph, &root, projection, |_, _| false) != Some(true) {
+                    return None;
+                }
+            }
+            (!stopping()).then_some(FiniteDomain::Bounded(vec![value]))
+        })
     }
 
     /// 只依赖完整字段取值的容量证明；停止、中途求值失败和未遍历的组合均无结果。
@@ -938,7 +962,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         prefix: &PathConditions<'_, B>,
         exp: &Formula,
         skip_false: bool,
-        mut accept: impl FnMut(Ast<'ctx>, bool) -> bool,
+        accept: impl FnMut(Ast<'ctx>, bool) -> bool,
     ) -> Option<bool> {
         #[cfg(test)]
         COMBINED_VALUES_CALLS.set(COMBINED_VALUES_CALLS.get() + 1);
@@ -950,363 +974,391 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let excluded = graph.visit(&root, None, |mut value, _, _, _| value.structural_bool() == Some(false));
                 return (!stopping()).then_some(excluded);
             }
-            if graph.state.inputs.is_empty() {
+            let projection = if skip_false { Projection::Predicate } else { Projection::Values };
+            self.project_combinations(graph, &root, projection, accept)
+        })
+    }
+
+    fn project_combinations(
+        &self,
+        graph: &Graph<'_, '_, 'ctx, B>,
+        root: &Expression,
+        projection: Projection<'_>,
+        mut accept: impl FnMut(Ast<'ctx>, bool) -> bool,
+    ) -> Option<bool> {
+        let prefix = graph.prefix;
+        let skip_false = !matches!(projection, Projection::Values);
+        if stopping() || graph.state.inputs.is_empty() {
+            return None;
+        }
+        let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
+        let stage1 = super::scalar::enabled();
+        let ordinary = prefix.ordinary_assertion_count();
+        let has_arm_guards = self.region_queries_deferred() && !self.transaction_conditions.is_empty();
+        // 此入口仅以 Unsat 排除候选，局部前提仍有解时返回未证成。
+        // 精确枚举继续使用完整前缀。保留原下标以复用同一断言的翻译缓存。
+        let start = if skip_false {
+            self.savepoints.iter().rev().find_map(|point| point.refutation_start).unwrap_or(0)
+        } else {
+            0
+        };
+        if skip_false && start > 0 && crate::executor::stats::loop_observations::enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"kind":"loop_refutation_roots", "window":start, "count":ordinary - start})
+            );
+        }
+        let mut dependencies: Option<(HashSet<usize>, rewrites::InputDependencies)> = None;
+        let guard_projection = std::cell::OnceCell::new();
+        let mut source_dependencies = None;
+        let mut prepare = |index: usize, dependencies: &mut Option<_>| {
+            guard_projection.get_or_init(|| {
+                if stage1 {
+                    prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
+                }
+                // 化简普通断言的前件，整条消去时无需翻译断言本身。
+                if has_arm_guards {
+                    prefix.index.arm_facts.borrow_mut().update_guards(self, prefix);
+                }
+            });
+            let is_guard = index >= ordinary;
+            let exp = if is_guard {
+                &self.transaction_conditions[index - ordinary]
+            } else {
+                prefix.ordinary_assertion(ordinary - 1 - index)
+            };
+            let reduced = if !is_guard && has_arm_guards {
+                prefix.index.arm_facts.borrow_mut().guarded_assertion(exp, prefix)
+            } else {
+                Cow::Borrowed(exp)
+            };
+            if matches!(reduced.as_ref(), Exp::Bool(true)) {
                 return None;
             }
-            let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
-            let stage1 = super::scalar::enabled();
-            let ordinary = prefix.ordinary_assertion_count();
-            let has_arm_guards = self.region_queries_deferred() && !self.transaction_conditions.is_empty();
-            // 此入口仅以 Unsat 排除候选，局部前提仍有解时返回未证成。
-            // 精确枚举继续使用完整前缀。保留原下标以复用同一断言的翻译缓存。
-            let start = if skip_false {
-                self.savepoints.iter().rev().find_map(|point| point.refutation_start).unwrap_or(0)
-            } else {
-                0
-            };
-            if skip_false && start > 0 && crate::executor::stats::loop_observations::enabled() {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"kind":"loop_refutation_roots", "window":start, "count":ordinary - start})
-                );
-            }
-            let mut dependencies: Option<(HashSet<usize>, rewrites::InputDependencies)> = None;
-            let guard_projection = std::cell::OnceCell::new();
-            let mut source_dependencies = None;
-            let mut prepare = |index: usize, dependencies: &mut Option<_>| {
-                guard_projection.get_or_init(|| {
-                    if stage1 {
-                        prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
-                    }
-                    // 化简普通断言的前件，整条消去时无需翻译断言本身。
-                    if has_arm_guards {
-                        prefix.index.arm_facts.borrow_mut().update_guards(self, prefix);
-                    }
-                });
-                let is_guard = index >= ordinary;
-                let exp = if is_guard {
-                    &self.transaction_conditions[index - ordinary]
+            let ast = if stage1 && matches!(reduced, Cow::Borrowed(_)) {
+                let mut cache = prefix.index.projection.borrow_mut();
+                if is_guard {
+                    prefix.index.asts.get(cache.guards[index - ordinary])
                 } else {
-                    prefix.ordinary_assertion(ordinary - 1 - index)
-                };
-                let reduced = if !is_guard && has_arm_guards {
-                    prefix.index.arm_facts.borrow_mut().guarded_assertion(exp, prefix)
-                } else {
-                    Cow::Borrowed(exp)
-                };
-                if matches!(reduced.as_ref(), Exp::Bool(true)) {
-                    return None;
+                    prefix.projection_assertion(self, &mut cache, index, exp)
                 }
-                let ast = if stage1 && matches!(reduced, Cow::Borrowed(_)) {
-                    let mut cache = prefix.index.projection.borrow_mut();
-                    if is_guard {
-                        prefix.index.asts.get(cache.guards[index - ordinary])
-                    } else {
-                        prefix.projection_assertion(self, &mut cache, index, exp)
-                    }
-                } else {
-                    self.translate_exp(reduced.as_ref())
-                };
-                let (reachable, dependencies) = dependencies.get_or_insert_with(|| {
-                    let (reachable, required) = root.input_sets(batch_refutation);
-                    let dependencies = rewrites::InputDependencies::with_required(
-                        reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast, required.contains(&i))),
-                    );
-                    (reachable, dependencies)
-                });
-                let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
-                let inputs = direct_inputs(reduced.as_ref());
-                // 原生化简可能消去了输入，原始定义的依赖也参与判定。
-                let depends = !stage1
-                    || mask != 0
-                    || inputs.iter().any(|sym| {
-                        source_dependencies
-                            .get_or_insert_with(|| {
-                                prefix.affected_definitions(
-                                    reachable.iter().filter_map(|&i| graph.state.inputs[i].symbol),
-                                )
-                            })
-                            .contains(sym)
-                    });
-                Some((reduced, inputs, ast, mask, depends))
+            } else {
+                self.translate_exp(reduced.as_ref())
             };
-            let mut facts = None;
-            let guard_count = self.transaction_conditions.len();
-            let prioritize_guards = guard_count != 0 && self.ctx.has_unbounded_rewriting();
-            let mut negative_atoms = Vec::new();
-            let mut literals = HashMap::new();
-            if !batch_refutation {
-                let mut prepared = Vec::new();
-                let ordinary_indices = 0..ordinary - start;
-                let guard_indices = ordinary..ordinary + guard_count;
-                let indices = if prioritize_guards {
-                    guard_indices.chain(ordinary_indices)
-                } else {
-                    ordinary_indices.chain(guard_indices)
+            let (reachable, dependencies) = dependencies.get_or_insert_with(|| {
+                let (reachable, required) = root.input_sets(batch_refutation);
+                let dependencies = rewrites::InputDependencies::with_required(
+                    reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast, required.contains(&i))),
+                );
+                (reachable, dependencies)
+            });
+            let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
+            let inputs = direct_inputs(reduced.as_ref());
+            // 原生化简可能消去了输入，原始定义的依赖也参与判定。
+            let depends = !stage1
+                || mask != 0
+                || inputs.iter().any(|sym| {
+                    source_dependencies
+                        .get_or_insert_with(|| {
+                            prefix.affected_definitions(reachable.iter().filter_map(|&i| graph.state.inputs[i].symbol))
+                        })
+                        .contains(sym)
+                });
+            Some((reduced, inputs, ast, mask, depends))
+        };
+        let mut facts = None;
+        let guard_count = self.transaction_conditions.len();
+        let prioritize_guards = guard_count != 0 && self.ctx.has_unbounded_rewriting();
+        let mut negative_atoms = Vec::new();
+        let mut literals = HashMap::new();
+        if !batch_refutation {
+            let mut prepared = Vec::new();
+            let ordinary_indices = 0..ordinary - start;
+            let guard_indices = ordinary..ordinary + guard_count;
+            let indices = if prioritize_guards {
+                guard_indices.chain(ordinary_indices)
+            } else {
+                ordinary_indices.chain(guard_indices)
+            };
+            for index in indices {
+                let Some((exp, inputs, ast, mask, depends)) = prepare(index, &mut dependencies) else {
+                    if stopping() {
+                        return None;
+                    }
+                    continue;
                 };
-                for index in indices {
-                    let Some((exp, inputs, ast, mask, depends)) = prepare(index, &mut dependencies) else {
+                if !depends {
+                    match prefix.index.rewrites.for_assertion(index >= ordinary).simplified(ast.clone()).0 {
+                        Some(true) => continue,
+                        Some(false) => return Some(true),
+                        None => (),
+                    }
+                }
+                prepared.push((index, std::cell::OnceCell::from(Some((exp, inputs, ast, mask, depends)))));
+            }
+            facts = Some(prepared);
+            for sym in prefix.bool_symbols() {
+                let atom = self.decls[&sym].ast();
+                let negative = atom.mk_not();
+                literals.insert(atom.z3_ast, (sym, true));
+                literals.insert(negative.z3_ast, (sym, false));
+                negative_atoms.push(negative);
+            }
+        }
+        // 同一组已赋值符号的依赖只取决于原定义，与具体值无关。只在当前证明内
+        // 复用最近一组符号的判定，定义版本或活动前缀变化后会重新初始化。
+        let mut last_inputs = Vec::new();
+        let mut candidate_dependencies = None;
+        let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
+        let mut check = |value, stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>]| {
+            let mut projected = HashMap::new();
+            let mut anchors = Vec::new();
+            let mut values = Vec::new();
+            let mut free_replacements = Vec::new();
+            let mut bindings = Vec::new();
+            for &(index, next) in stack {
+                let input = &graph.state.inputs[index];
+                let assigned = assignments[index].as_ref().expect("活跃的有限域分支必须已有赋值");
+                if let Some(sym) = input.symbol {
+                    projected.insert(sym, Some(input.choices[next - 1].clone()));
+                }
+                anchors.push(input.anchor.z3_ast);
+                values.push(assigned.z3_ast);
+                if input.free {
+                    free_replacements.push((input.anchor.z3_ast, assigned.z3_ast));
+                } else {
+                    bindings.push(input.anchor.get(self.ctx).mk_eq(assigned));
+                }
+            }
+            let indices: Vec<_> = stack.iter().map(|&(index, _)| index).collect();
+            let replacements: Vec<_> = anchors.iter().copied().zip(values.iter().copied()).collect();
+            let mut local_replacements = HashMap::new();
+            let rewrites = prefix.index.rewrites.for_assertion(true);
+            let mut binding_dependencies =
+                rewrites::InputDependencies::new(free_replacements.iter().map(|&(from, _)| from).enumerate());
+            // 派生输入必须满足其定义。先用同组自由输入检查绑定，矛盾组无需访问路径断言。
+            // 幸存组仍按原顺序合取残余，绑定的化简结果已在重写表内。
+            if !free_replacements.is_empty()
+                && bindings.iter().any(|binding| {
+                    let Some((_, truth, fact)) =
+                        rewrites.narrow(&free_replacements, binding, &mut binding_dependencies, &mut subgraphs)
+                    else {
+                        return false;
+                    };
+                    rewrites.after_narrow(truth, fact).0 == Some(false)
+                })
+            {
+                return true;
+            }
+            let mut assigned_inputs: Vec<_> = projected.keys().copied().collect();
+            assigned_inputs.sort_unstable_by_key(|sym| sym.as_u32());
+            if assigned_inputs != last_inputs {
+                candidate_dependencies = None;
+                last_inputs = assigned_inputs;
+            }
+            let mut residual = Ast::mk_bool(self.ctx, true);
+            let mut assignments_by_literal = HashMap::new();
+            let mut exact = true;
+            let mut reuse_witness = self.has_stashed_model() && bindings.is_empty();
+            let mut possible = true;
+            let mut guard_and_binding_residuals = Vec::new();
+            // 有候选需要反证时才准备断言槽，先访问活动守卫。
+            let facts = facts.get_or_insert_with(|| {
+                (ordinary..ordinary + guard_count)
+                    .chain(0..ordinary - start)
+                    .map(|index| (index, std::cell::OnceCell::new()))
+                    .collect()
+            });
+            for pos in 0..facts.len() + bindings.len() {
+                let (source, original, is_guard) = if let Some((index, entry)) = facts.get(pos) {
+                    let Some((exp, inputs, ast, mask, depends)) =
+                        entry.get_or_init(|| prepare(*index, &mut dependencies))
+                    else {
                         if stopping() {
-                            return None;
+                            return false;
                         }
                         continue;
                     };
-                    if !depends {
-                        match prefix.index.rewrites.for_assertion(index >= ordinary).simplified(ast.clone()).0 {
-                            Some(true) => continue,
-                            Some(false) => return Some(true),
-                            None => (),
-                        }
-                    }
-                    prepared.push((index, std::cell::OnceCell::from(Some((exp, inputs, ast, mask, depends)))));
-                }
-                facts = Some(prepared);
-                for sym in prefix.bool_symbols() {
-                    let atom = self.decls[&sym].ast();
-                    let negative = atom.mk_not();
-                    literals.insert(atom.z3_ast, (sym, true));
-                    literals.insert(negative.z3_ast, (sym, false));
-                    negative_atoms.push(negative);
-                }
-            }
-            // 同一组已赋值符号的依赖只取决于原定义，与具体值无关。只在当前证明内
-            // 复用最近一组符号的判定，定义版本或活动前缀变化后会重新初始化。
-            let mut last_inputs = Vec::new();
-            let mut candidate_dependencies = None;
-            let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
-            let completed = graph.visit(&root, None, |value, stack, assignments, _| {
-                // 此组合已无法满足目标，路径约束只会继续缩小可行域。
-                if skip_false && value.get_bool_value().or_else(|| value.clone().structural_bool()) == Some(false) {
-                    return true;
-                }
-                let mut projected = HashMap::new();
-                let mut anchors = Vec::new();
-                let mut values = Vec::new();
-                let mut free_replacements = Vec::new();
-                let mut bindings = Vec::new();
-                for &(index, next) in stack {
-                    let input = &graph.state.inputs[index];
-                    let assigned = assignments[index].as_ref().expect("活跃的有限域分支必须已有赋值");
-                    if let Some(sym) = input.symbol {
-                        projected.insert(sym, Some(input.choices[next - 1].clone()));
-                    }
-                    anchors.push(input.anchor.z3_ast);
-                    values.push(assigned.z3_ast);
-                    if input.free {
-                        free_replacements.push((input.anchor.z3_ast, assigned.z3_ast));
-                    } else {
-                        bindings.push(input.anchor.get(self.ctx).mk_eq(assigned));
-                    }
-                }
-                let indices: Vec<_> = stack.iter().map(|&(index, _)| index).collect();
-                let replacements: Vec<_> = anchors.iter().copied().zip(values.iter().copied()).collect();
-                let mut local_replacements = HashMap::new();
-                let rewrites = prefix.index.rewrites.for_assertion(true);
-                let mut binding_dependencies =
-                    rewrites::InputDependencies::new(free_replacements.iter().map(|&(from, _)| from).enumerate());
-                // 派生输入必须满足其定义。先用同组自由输入检查绑定，矛盾组无需访问路径断言。
-                // 幸存组仍按原顺序合取残余，绑定的化简结果已在重写表内。
-                if !free_replacements.is_empty()
-                    && bindings.iter().any(|binding| {
-                        let Some((_, truth, fact)) =
-                            rewrites.narrow(&free_replacements, binding, &mut binding_dependencies, &mut subgraphs)
-                        else {
+                    (Some((exp.as_ref(), inputs.as_ref(), *mask, *depends)), ast, *index >= ordinary)
+                } else {
+                    (None, &bindings[pos - facts.len()], true)
+                };
+                #[cfg(test)]
+                JOINT_ORDINARY_VISITS.set(JOINT_ORDINARY_VISITS.get() + usize::from(!is_guard));
+                let early_guard = batch_refutation && is_guard && source.is_some();
+                let mut add_residual = |fact| {
+                    if early_guard {
+                        let mut guard = Ast::clone(&fact);
+                        // 单项区间判定也可能返回假，但原合取不逐项使用区间判定。
+                        if guard.structural_bool() == Some(false) && guard.get_bool_value() == Some(false) {
                             return false;
-                        };
-                        rewrites.after_narrow(truth, fact).0 == Some(false)
-                    })
-                {
-                    return true;
-                }
-                let mut assigned_inputs: Vec<_> = projected.keys().copied().collect();
-                assigned_inputs.sort_unstable_by_key(|sym| sym.as_u32());
-                if assigned_inputs != last_inputs {
-                    candidate_dependencies = None;
-                    last_inputs = assigned_inputs;
-                }
-                let mut residual = Ast::mk_bool(self.ctx, true);
-                let mut assignments_by_literal = HashMap::new();
-                let mut exact = true;
-                let mut reuse_witness = self.has_stashed_model() && bindings.is_empty();
-                let mut possible = true;
-                let mut guard_and_binding_residuals = Vec::new();
-                // 有候选需要反证时才准备断言槽，先访问活动守卫。
-                let facts = facts.get_or_insert_with(|| {
-                    (ordinary..ordinary + guard_count)
-                        .chain(0..ordinary - start)
-                        .map(|index| (index, std::cell::OnceCell::new()))
-                        .collect()
-                });
-                for pos in 0..facts.len() + bindings.len() {
-                    let (source, original, is_guard) = if let Some((index, entry)) = facts.get(pos) {
-                        let Some((exp, inputs, ast, mask, depends)) =
-                            entry.get_or_init(|| prepare(*index, &mut dependencies))
-                        else {
-                            if stopping() {
-                                return false;
-                            }
-                            continue;
-                        };
-                        (Some((exp.as_ref(), inputs.as_ref(), *mask, *depends)), ast, *index >= ordinary)
-                    } else {
-                        (None, &bindings[pos - facts.len()], true)
-                    };
-                    #[cfg(test)]
-                    JOINT_ORDINARY_VISITS.set(JOINT_ORDINARY_VISITS.get() + usize::from(!is_guard));
-                    let early_guard = batch_refutation && is_guard && source.is_some();
-                    let mut add_residual = |fact| {
-                        if early_guard {
-                            let mut guard = Ast::clone(&fact);
-                            // 单项区间判定也可能返回假，但原合取不逐项使用区间判定。
-                            if guard.structural_bool() == Some(false) && guard.get_bool_value() == Some(false) {
-                                return false;
-                            }
-                        }
-                        if is_guard && (batch_refutation || prioritize_guards) {
-                            guard_and_binding_residuals.push(fact);
-                        } else {
-                            residual = residual.mk_and(&fact);
-                        }
-                        true
-                    };
-                    let rewrites = prefix.index.rewrites.for_assertion(is_guard);
-                    let relevant = if let Some((_, _, mask, _)) = source {
-                        local_replacements
-                            .entry(mask)
-                            .or_insert_with(|| {
-                                indices
-                                    .iter()
-                                    .zip(&replacements)
-                                    .filter(|(index, _)| mask & input_bit(**index) != 0)
-                                    .map(|(_, pair)| *pair)
-                                    .collect::<Vec<_>>()
-                            })
-                            .as_slice()
-                    } else {
-                        &free_replacements
-                    };
-                    let inputs = if source.is_some() {
-                        &mut dependencies.as_mut().expect("已准备的断言必须已有依赖掩码").1
-                    } else {
-                        &mut binding_dependencies
-                    };
-                    let narrowed = if batch_refutation {
-                        let substituted = if relevant.is_empty() {
-                            Some((original.clone(), None))
-                        } else {
-                            subgraphs.substitute(original, relevant, inputs, true)
-                        };
-                        substituted.map(|(fact, folded)| {
-                            (fact.z3_ast == original.z3_ast, folded.or_else(|| fact.get_bool_value()), fact)
-                        })
-                    } else {
-                        rewrites.narrow(relevant, original, inputs, &mut subgraphs)
-                    };
-                    let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
-                    reuse_witness &= unchanged;
-                    if truth.is_none() {
-                        if let Some((source, inputs, _, _)) = source.filter(|(_, inputs, _, depends)| {
-                            *depends
-                                && !last_inputs.is_empty()
-                                && (is_guard
-                                    || inputs.iter().any(|&sym| {
-                                        candidate_dependencies
-                                            .get_or_insert_with(|| {
-                                                prefix.affected_definitions(last_inputs.iter().copied())
-                                            })
-                                            .contains(&sym)
-                                    }))
-                        }) {
-                            #[cfg(test)]
-                            JOINT_SOURCE_VISITS.set(JOINT_SOURCE_VISITS.get() + usize::from(!is_guard));
-                            let mut changed = false;
-                            // 按原式顺序求值。前一条断言已算出的定义直接从本组取。
-                            for &sym in inputs {
-                                changed |= match projected.get(&sym) {
-                                    Some(value) => value.is_some(),
-                                    None => self
-                                        .project_finite_definition_with_dependencies(
-                                            sym,
-                                            prefix,
-                                            &mut projected,
-                                            Some(candidate_dependencies.get_or_insert_with(|| {
-                                                prefix.affected_definitions(last_inputs.iter().copied())
-                                            })),
-                                        )
-                                        .is_some(),
-                                };
-                            }
-                            if changed {
-                                #[cfg(test)]
-                                JOINT_SOURCE_REBUILDS.set(JOINT_SOURCE_REBUILDS.get() + 1);
-                                let substituted = source
-                                    .map_var(&mut |sym| {
-                                        Ok::<_, std::convert::Infallible>(
-                                            projected[sym].clone().unwrap_or(Exp::Var(*sym)),
-                                        )
-                                    })
-                                    .unwrap();
-                                let Some(mut other) =
-                                    self.translate_exp(&substituted).substitute_many(&anchors, &values)
-                                else {
-                                    return false;
-                                };
-                                if batch_refutation {
-                                    // 原始定义上的代入与原生 AST 上的代入都是当前候选的前提。
-                                    if !add_residual(other) {
-                                        return true;
-                                    }
-                                } else if let Some(current) = other.structural_bool() {
-                                    truth = Some(current);
-                                    fact = other;
-                                    reuse_witness = false;
-                                }
-                            }
                         }
                     }
-                    let (truth, fact) =
-                        if batch_refutation { (truth, fact) } else { rewrites.after_narrow(truth, fact) };
-                    match truth {
-                        Some(true) => (),
-                        Some(false) => {
-                            possible = false;
-                            break;
-                        }
-                        None => {
-                            if let Some(&(sym, positive)) = literals.get(&fact.z3_ast) {
-                                if assignments_by_literal.insert(sym, positive).is_some_and(|prev| prev != positive) {
-                                    possible = false;
-                                    break;
-                                }
-                            } else {
-                                exact = false;
-                            }
-                            if !add_residual(fact) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                if possible {
-                    // 幸存候选仍按普通断言、活动守卫、绑定的原顺序合取原始投影项。
-                    for fact in guard_and_binding_residuals {
+                    if is_guard && (batch_refutation || prioritize_guards) {
+                        guard_and_binding_residuals.push(fact);
+                    } else {
                         residual = residual.mk_and(&fact);
                     }
+                    true
+                };
+                let rewrites = prefix.index.rewrites.for_assertion(is_guard);
+                let relevant = if let Some((_, _, mask, _)) = source {
+                    local_replacements
+                        .entry(mask)
+                        .or_insert_with(|| {
+                            indices
+                                .iter()
+                                .zip(&replacements)
+                                .filter(|(index, _)| mask & input_bit(**index) != 0)
+                                .map(|(_, pair)| *pair)
+                                .collect::<Vec<_>>()
+                        })
+                        .as_slice()
+                } else {
+                    &free_replacements
+                };
+                let inputs = if source.is_some() {
+                    &mut dependencies.as_mut().expect("已准备的断言必须已有依赖掩码").1
+                } else {
+                    &mut binding_dependencies
+                };
+                let narrowed = if batch_refutation {
+                    let substituted = if relevant.is_empty() {
+                        Some((original.clone(), None))
+                    } else {
+                        subgraphs.substitute(original, relevant, inputs, true)
+                    };
+                    substituted.map(|(fact, folded)| {
+                        (fact.z3_ast == original.z3_ast, folded.or_else(|| fact.get_bool_value()), fact)
+                    })
+                } else {
+                    rewrites.narrow(relevant, original, inputs, &mut subgraphs)
+                };
+                let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
+                reuse_witness &= unchanged;
+                if truth.is_none() {
+                    if let Some((source, inputs, _, _)) = source.filter(|(_, inputs, _, depends)| {
+                        *depends
+                            && !last_inputs.is_empty()
+                            && (is_guard
+                                || inputs.iter().any(|&sym| {
+                                    candidate_dependencies
+                                        .get_or_insert_with(|| prefix.affected_definitions(last_inputs.iter().copied()))
+                                        .contains(&sym)
+                                }))
+                    }) {
+                        #[cfg(test)]
+                        JOINT_SOURCE_VISITS.set(JOINT_SOURCE_VISITS.get() + usize::from(!is_guard));
+                        let mut changed = false;
+                        // 按原式顺序求值。前一条断言已算出的定义直接从本组取。
+                        for &sym in inputs {
+                            changed |= match projected.get(&sym) {
+                                Some(value) => value.is_some(),
+                                None => self
+                                    .project_finite_definition_with_dependencies(
+                                        sym,
+                                        prefix,
+                                        &mut projected,
+                                        Some(candidate_dependencies.get_or_insert_with(|| {
+                                            prefix.affected_definitions(last_inputs.iter().copied())
+                                        })),
+                                    )
+                                    .is_some(),
+                            };
+                        }
+                        if changed {
+                            #[cfg(test)]
+                            JOINT_SOURCE_REBUILDS.set(JOINT_SOURCE_REBUILDS.get() + 1);
+                            let substituted = source
+                                .map_var(&mut |sym| {
+                                    Ok::<_, std::convert::Infallible>(projected[sym].clone().unwrap_or(Exp::Var(*sym)))
+                                })
+                                .unwrap();
+                            let Some(mut other) = self.translate_exp(&substituted).substitute_many(&anchors, &values)
+                            else {
+                                return false;
+                            };
+                            if batch_refutation {
+                                // 原始定义上的代入与原生 AST 上的代入都是当前候选的前提。
+                                if !add_residual(other) {
+                                    return true;
+                                }
+                            } else if let Some(current) = other.structural_bool() {
+                                truth = Some(current);
+                                fact = other;
+                                reuse_witness = false;
+                            }
+                        }
+                    }
                 }
-                #[cfg(test)]
-                record_joint_residual(&residual);
-                // 反证只需判断整体能否为假。合取共享守卫后再化简，每个共享子图只处理一次。
-                if possible && residual.structural_bool() != Some(false) {
-                    let exact = exact || reuse_witness;
-                    return accept(value, exact);
+                let (truth, fact) = if batch_refutation { (truth, fact) } else { rewrites.after_narrow(truth, fact) };
+                match truth {
+                    Some(true) => (),
+                    Some(false) => {
+                        possible = false;
+                        break;
+                    }
+                    None => {
+                        if let Some(&(sym, positive)) = literals.get(&fact.z3_ast) {
+                            if assignments_by_literal.insert(sym, positive).is_some_and(|prev| prev != positive) {
+                                possible = false;
+                                break;
+                            }
+                        } else {
+                            exact = false;
+                        }
+                        if !add_residual(fact) {
+                            return true;
+                        }
+                    }
                 }
-                true
-            });
-            if stopping() {
-                return None;
             }
-            Some(completed)
-        })
+            if possible {
+                // 幸存候选仍按普通断言、活动守卫、绑定的原顺序合取原始投影项。
+                for fact in guard_and_binding_residuals {
+                    residual = residual.mk_and(&fact);
+                }
+            }
+            #[cfg(test)]
+            record_joint_residual(&residual);
+            // 反证只需判断整体能否为假。合取共享守卫后再化简，每个共享子图只处理一次。
+            if possible && residual.structural_bool() != Some(false) {
+                let exact = exact || reuse_witness;
+                return accept(value, exact);
+            }
+            true
+        };
+        let completed = match projection {
+            Projection::Values => {
+                graph.visit(root, None, |value, stack, assignments, _| check(value, stack, assignments))
+            }
+            Projection::Predicate => graph.visit(root, None, |value, stack, assignments, _| {
+                // 此组合已无法满足目标，路径约束只会继续缩小可行域。
+                value.get_bool_value().or_else(|| value.clone().structural_bool()) == Some(false)
+                    || check(value, stack, assignments)
+            }),
+            Projection::Scalar { combinations, selected } => {
+                let mut assignments = vec![None; graph.state.inputs.len()];
+                let satisfied = Ast::mk_bool(self.ctx, true);
+                combinations.iter().all(|combination| {
+                    if stopping() {
+                        return false;
+                    }
+                    // 输出编号对应第一遍求出的常量。同值组合无需再求值或投影断言。
+                    if combination.output == selected {
+                        return true;
+                    }
+                    for &(input, next) in &combination.stack {
+                        assignments[input] = Some(self.translate_exp(&graph.state.inputs[input].choices[next - 1]));
+                    }
+                    check(satisfied.clone(), &combination.stack, &assignments)
+                })
+            }
+        };
+        if stopping() {
+            return None;
+        }
+        Some(completed)
     }
 }
 

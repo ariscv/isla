@@ -815,6 +815,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut answer = self.projected_finite_domain(prefix, sym);
         if matches!(answer, FiniteDomain::Unknown) {
             if let Some(range) = unique_range {
+                if stopping() {
+                    return FiniteDomain::Unknown;
+                }
                 if let Some(domain) =
                     self.combined_unique_scalar(prefix, sym, |v| scalar::signed(v).is_none_or(|v| range.contains(&v)))
                 {

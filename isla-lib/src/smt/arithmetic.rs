@@ -110,10 +110,7 @@ impl<'ctx> Ast<'ctx> {
     fn extended_source_width(&self, signed: bool) -> Option<u32> {
         unsafe {
             let ctx = self.ctx.z3_ctx;
-            if Z3_get_ast_kind(ctx, self.z3_ast) != AstKind::App {
-                return None;
-            }
-            let app = Z3_to_app(ctx, self.z3_ast);
+            let (app, _) = rewrite::application(ctx, self.z3_ast)?;
             let count = Z3_get_app_num_args(ctx, app);
             if count == 0 {
                 return None;

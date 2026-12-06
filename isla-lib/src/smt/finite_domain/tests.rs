@@ -1458,11 +1458,70 @@ fn scalar_unique_width_skips_equal_output_combinations() {
                 if exclude_other && !empty && deferred && !no_smt {
                     // 分别固定断言收窄、结构布尔判定和原生化简的次数。
                     assert_eq!(run(true), (61, 64, 52));
-                    assert_eq!(counts, (0, 20, 39));
+                    assert_eq!(counts, (0, 4, 23));
                 }
             }
         }
     }
+}
+
+#[test]
+fn scalar_unique_width_arm_rollback_keeps_both_values() {
+    if !resolver_test("scalar_unique_width_arm_rollback_keeps_both_values") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let first = solver.declare_const(Ty::Bool, loc);
+    let second = solver.declare_const(Ty::Bool, loc);
+    let choose = |guard, yes, no| Ite(Box::new(Var(guard)), Box::new(yes), Box::new(no));
+    // 算术值臂使直接候选投影无法给出上界，实际消费方须走联合求值。
+    let twice = |value| Bvadd(Box::new(bits64(value, 8)), Box::new(bits64(value, 8)));
+    let selected = bits64(6, 8);
+    let width = solver.define_bitvector(choose(first, twice(3), choose(second, twice(3), twice(7))), loc);
+    solver.with_deferred_region_queries(|s| {
+        let arm = s.start_transaction_with_guard(Some(Or(Box::new(Var(first)), Box::new(Var(second)))));
+        let prefix = PathConditions::new(s).unwrap();
+        // 先只求上界，预热构图会读取的守卫。随后让两个输出都进入候选，验证反证的化简次数。
+        assert_eq!(
+            s.combined_unique_scalar(&prefix, width, |value| value == &selected),
+            Some(FiniteDomain::Bounded(vec![selected.clone()]))
+        );
+        AST_SIMPLIFY_CALLS.set(0);
+        assert_eq!(s.combined_unique_scalar(&prefix, width, |_| true), Some(FiniteDomain::Bounded(vec![selected])));
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同值组合无需原生化简");
+        assert_eq!(crate::primop::proven_symbolic_i128(width, s, loc).unwrap(), Some(6));
+        s.rollback_transaction(arm);
+        assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8), bits64(14, 8)]));
+    });
+    for value in [6, 14] {
+        assert_eq!(solver.check_sat_with(&equal(width, value), loc), SmtResult::Sat);
+    }
+}
+
+#[test]
+fn scalar_unique_width_stops_before_building_the_graph() {
+    if !resolver_test("scalar_unique_width_stops_before_building_the_graph") {
+        return;
+    }
+    use super::arithmetic::GUARD_DECLARATION_VISITS;
+    use crate::executor::program_control::{interrupted, CheckScope, ProgramControl};
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let (_, width) = guarded_width(&mut solver, 8, 2, 4);
+    let prefix = PathConditions::new(&solver).unwrap();
+    let _control = ProgramControl::install();
+    let _checks = CheckScope::enter(true);
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    GUARD_DECLARATION_VISITS.set(0);
+    assert_eq!(solver.combined_unique_scalar(&prefix, width, |_| true), None);
+    assert!(interrupted());
+    assert_eq!(GUARD_DECLARATION_VISITS.get(), 0, "收到停止请求后不再构图");
 }
 
 #[test]
