@@ -5,6 +5,66 @@ use smtlib::Def::*;
 use smtlib::Exp::*;
 
 #[test]
+fn published_register_read_guards_roundtrip_after_their_definitions() {
+    use crate::executor::path_cache::{LinkedSegment, NameEnvironment, PathValidator, TracePlan, TraceReader};
+    use crate::ir::{SharedState, Symtab};
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut symtab = Symtab::new();
+    let register = symtab.intern("register");
+    let shared = SharedState::<B64>::empty(symtab);
+    let names = NameEnvironment::capture(&shared.symtab, &shared.type_info);
+    let choice = solver.declare_const(Ty::Bool, loc);
+    solver.start_transaction();
+    let read = Event::ReadReg(register, vec![], Val::I64(7));
+    for guard in [Var(choice), Not(Box::new(Var(choice)))] {
+        solver.start_transaction_with_guard(Some(guard));
+        let arm = solver.new_logical_arm(None);
+        solver.with_logical_arm(arm, |solver| solver.add_region_register_read(read.clone(), 0));
+        solver.commit_transaction();
+    }
+    let late = solver.define_const(Var(choice), loc);
+    solver.start_transaction_with_guard(Some(Var(late)));
+    let arm = solver.new_logical_arm(None);
+    solver.with_logical_arm(arm, |solver| solver.add_region_register_read(read, 0));
+    solver.commit_transaction();
+    solver.commit_transaction();
+
+    let mut plan = TracePlan::default();
+    let point = plan.capture(&checkpoint(&mut solver));
+    let segments: Vec<_> = plan.segments().collect();
+    let mut validator = PathValidator::new(&names, &[], &[]);
+    for segment in &segments {
+        validator.segment(segment);
+    }
+    let json = serde_json::to_vec(&segments).unwrap();
+    let bin = bincode::serialize(&segments).unwrap();
+    let json_segments: Vec<LinkedSegment<B64>> = serde_json::from_slice(&json).unwrap();
+    let bin_segments: Vec<LinkedSegment<B64>> = bincode::deserialize(&bin).unwrap();
+    for decoded in [json_segments, bin_segments] {
+        assert_eq!(decoded, segments);
+        PathValidator::validate_read(&names, &[], &[], &decoded, &[]);
+        let restored = TraceReader::from_linked(&decoded).restore(&point);
+        let mut rebuilt = TracePlan::default();
+        assert_eq!(rebuilt.capture(&restored), point);
+        assert!(rebuilt.segments().eq(segments.iter().cloned()));
+        let reads: Vec<_> = restored
+            .trace()
+            .as_ref()
+            .unwrap()
+            .events_with_guards_rev()
+            .filter_map(|(event, guard)| matches!(event, Event::ReadReg(..)).then(|| guard.unwrap().clone()))
+            .collect();
+        assert_eq!(reads, [Var(late), Or(Box::new(Var(choice)), Box::new(Not(Box::new(Var(choice)))))]);
+        let mut replay = Solver::from_checkpoint(&ctx, restored);
+        assert_eq!(replay.check_sat(loc), SmtResult::Sat);
+    }
+}
+
+#[test]
 fn replayed_atomic_value_keeps_serial_abbreviation_decision() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
