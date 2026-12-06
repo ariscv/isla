@@ -6406,7 +6406,10 @@ mod tests {
                     events.insert(event as *const Event<B64>);
                     guards.extend(guard.map(std::ptr::from_ref));
                 }
-                let Event::Smt(Def::DefineConst(symbol, exp), attrs, _) = second.head_event(0) else { unreachable!() };
+                let blocks = std::cell::OnceCell::new();
+                let Event::Smt(Def::DefineConst(symbol, exp), attrs, _) = second.head_event(0, &blocks) else {
+                    unreachable!()
+                };
                 assert_eq!((*symbol, exp, attrs.attrs), (Sym::from_u32(2), &bits64(42, 8), 3));
 
                 let old = Checkpoint { trace: Arc::new(Some(old)), ..restored.clone() };
