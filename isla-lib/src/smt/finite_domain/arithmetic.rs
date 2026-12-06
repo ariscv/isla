@@ -818,9 +818,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         sym: Sym,
         in_range: impl Fn(&Formula) -> bool,
     ) -> Option<FiniteDomain> {
-        // 反证异值也能在空域上成立。无法立即查询的路径只有在已知可行时才能跳过
-        // 首选值的组合，否则继续沿用原值域判定以保留空域结果。
-        if (self.region_queries_deferred() || !self.validates_candidates()) && !self.knowledge.sat {
+        // 反证异值只证明取值。普通路径检查前缀可行性，延迟区域在出口剪除空域。
+        // 关闭 SMT 时无法认证空域，缺少可行性证明仍沿用原值域判定。
+        if !self.validates_candidates() && !self.knowledge.sat {
             return None;
         }
         let mut seen = HashMap::<_, (_, usize)>::new();

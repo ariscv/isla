@@ -1391,7 +1391,7 @@ fn scalar_unique_width_skips_equal_output_combinations() {
     configure_tastic(Tactic::Qfaufbv);
     for no_smt in [false, true] {
         for deferred in [false, true] {
-            for (exclude_other, empty) in [(true, false), (false, false), (true, true)] {
+            for (exclude_other, empty) in [(true, true), (true, false), (false, false)] {
                 let run = |enumerate| {
                     let mut config = Config::new();
                     config.solver_options.no_smt = no_smt;
@@ -1429,9 +1429,6 @@ fn scalar_unique_width_skips_equal_output_combinations() {
                             Box::new(literal(255)),
                         ));
                     }
-                    if exclude_other && !empty && deferred && !no_smt {
-                        assert_eq!(solver.check_sat(site), SmtResult::Sat);
-                    }
                     let check = |solver: &mut Solver<B64>| {
                         STRUCTURAL_BOOLS.set(0);
                         AST_SIMPLIFY_CALLS.set(0);
@@ -1440,7 +1437,14 @@ fn scalar_unique_width_skips_equal_output_combinations() {
                             assert_eq!(solver.resolve_scalar(width, site), FiniteDomain::Bounded(vec![literal(6)]));
                         } else {
                             let value = crate::primop::proven_symbolic_i128(width, solver, site).unwrap();
-                            assert_eq!(value, (exclude_other && !empty).then_some(6));
+                            let expected = (exclude_other && (!empty || (deferred && !no_smt))).then_some(6);
+                            assert_eq!(value, expected, "no_smt={no_smt}, deferred={deferred}, empty={empty}");
+                            if empty && deferred && !no_smt {
+                                let control = solver.define_const(Bool(true), site);
+                                let result =
+                                    solver.with_region_resume_queries(|s| s.check_region_exit(site, false, control));
+                                assert_eq!(result, Some(SmtResult::Unsat));
+                            }
                         }
                         (NARROW_CALLS.get(), STRUCTURAL_BOOLS.get(), AST_SIMPLIFY_CALLS.get())
                     };
