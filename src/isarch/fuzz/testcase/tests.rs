@@ -159,8 +159,9 @@ fn pmp_setup_is_after_initialization_and_clears_both_cfg_groups_before_checks() 
 fn exit_layout_accepts_empty_memory_check_block() {
     let mut symbols =
         BTreeMap::from([("check_memory".into(), 0x10), ("good_trap".into(), 0x10), ("good_trap_ins".into(), 0x14)]);
+    // 空检查块前是清 PMP 的 CSR 写，不是内存比较的条件分支。
     let mut disassembly = String::from(
-        "0000000c: 00000063 beq zero,zero,0\n00000010: 00000513 addi a0,zero,0\n00000014: 0005006b .word 0x0005006b\n",
+        "0000000c: 3a001073 csrw pmpcfg0,zero\n00000010: 00000513 addi a0,zero,0\n00000014: 0005006b .word 0x0005006b\n",
     );
     for (index, reason) in FAILURE_REASONS.iter().enumerate() {
         let address = 0x20 + index as u64 * 8;
@@ -173,6 +174,26 @@ fn exit_layout_accepts_empty_memory_check_block() {
     }
 
     assert!(check_exit_layout(&disassembly, &symbols).is_ok());
+}
+
+#[test]
+fn exit_layout_rejects_direct_jump_to_good_from_empty_memory_check_block() {
+    let mut symbols =
+        BTreeMap::from([("check_memory".into(), 0x10), ("good_trap".into(), 0x10), ("good_trap_ins".into(), 0x14)]);
+    let mut disassembly = String::from(
+        "0000000c: 0040006f j 0x10\n00000010: 00000513 addi a0,zero,0\n00000014: 0005006b .word 0x0005006b\n",
+    );
+    for (index, reason) in FAILURE_REASONS.iter().enumerate() {
+        let address = 0x20 + index as u64 * 8;
+        symbols.insert(format!("fail_{reason}"), address);
+        symbols.insert(format!("fail_{reason}_trap"), address + 4);
+        disassembly.push_str(&format!(
+            "{address:08x}: 00100513 addi a0,zero,1\n{:08x}: 0005006b .word 0x0005006b\n",
+            address + 4
+        ));
+    }
+
+    assert!(check_exit_layout(&disassembly, &symbols).unwrap_err().contains("绕过内存检查"));
 }
 
 #[test]
@@ -280,6 +301,111 @@ fn bare_machine_and_unconstrained_scenarios_generate_replayable_loads() {
     let (sample, mut unconstrained_platform, _) = load("sv39-load-0");
     unconstrained_platform.isla.as_object_mut().unwrap().remove("scenario");
     assert!(generate(&sample, &unconstrained_platform, EntryMode::Mprv).is_ok());
+}
+
+#[test]
+fn bare_access_skips_cold_tlb_validation() {
+    const PA: u64 = 0x8240_0000;
+    let (mut sample, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, None);
+    sample.pre_registers.insert("satp".into(), json!({"bits": format!("{:064b}", 0)}));
+    sample.pre_registers.insert("x1".into(), json!({"bits": format!("{PA:064b}")}));
+    sample.post_registers.insert("x1".into(), json!({"bits": format!("{PA:064b}")}));
+    sample.pre_registers.get_mut("tlb").unwrap()["vector"][0] = json!({"ctor":"Occupied"});
+    platform.isla["scenario"].as_object_mut().unwrap().remove("satp_modes");
+    platform.isla["scenario"]["va"] = json!(PA);
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.pte_addresses.is_empty());
+    assert_eq!(generated.expected.cause, 0);
+}
+
+#[test]
+fn mprv_machine_prestate_uses_mpp_for_translated_access() {
+    const MPRV: u64 = 1 << 17;
+    const MPP_SUPERVISOR: u64 = 1 << 11;
+
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"] =
+        json!({"bits": format!("{:064b}", MPRV | MPP_SUPERVISOR)});
+    platform.isla["scenario"].as_object_mut().unwrap().remove("privilege_domain");
+    platform.csr_init["mstatus_mask"] = json!(0);
+    platform.csr_init["mstatus_value"] = json!(0);
+    platform.isla["scenario"]["mstatus_mask"] = json!(0);
+    platform.isla["scenario"]["mstatus_value"] = json!(0);
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.status, MPRV | MPP_SUPERVISOR);
+    assert_eq!(generated.pte_addresses.len(), 3);
+}
+
+#[test]
+fn mprv_supervisor_prestate_checks_scenario_against_current_privilege() {
+    const MPRV: u64 = 1 << 17;
+
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
+    sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"] = json!({"bits": format!("{:064b}", MPRV)});
+    platform.isla["scenario"]["privilege_domain"] = json!(["User"]);
+    platform.csr_init["mstatus_mask"] = json!(0);
+    platform.csr_init["mstatus_value"] = json!(0);
+    platform.isla["scenario"]["mstatus_mask"] = json!(0);
+    platform.isla["scenario"]["mstatus_value"] = json!(0);
+
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("特权级不满足场景约束"));
+}
+
+#[test]
+fn s_entry_rejects_mprv_that_mret_cannot_replay() {
+    const MPRV: u64 = 1 << 17;
+
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
+    sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"] = json!({"bits": format!("{MPRV:064b}")});
+    platform.csr_init["mstatus_mask"] = json!(0);
+    platform.csr_init["mstatus_value"] = json!(0);
+    platform.isla["scenario"]["mstatus_mask"] = json!(0);
+    platform.isla["scenario"]["mstatus_value"] = json!(0);
+
+    assert!(generate(&sample, &platform, EntryMode::S).unwrap_err().contains("MPRV"));
+}
+
+#[test]
+fn machine_exception_skips_medeleg_checks() {
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, Some("E_Load_Access_Fault"));
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    sample.pre_registers.insert("medeleg".into(), json!({"bits": format!("{:064b}", 1u64 << 5)}));
+    platform.csr_init["medeleg"] = json!(1u64 << 5);
+    platform.isla["scenario"].as_object_mut().unwrap().remove("privilege_domain");
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.cause, 5);
+}
+
+#[test]
+fn unrelated_delegation_bits_do_not_reject_machine_trap_exit() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    sample.pre_registers.insert("medeleg".into(), json!({"bits": format!("{:064b}", 1u64 << 20)}));
+    sample.pre_registers.insert("mideleg".into(), json!({"bits": format!("{:064b}", 1u64 << 7)}));
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.cause, 0);
+    assert_eq!(generated.expected.tval, 0);
+}
+
+#[test]
+fn s_entry_accepts_bare_supervisor_samples_without_fetch_page_tables() {
+    const PA: u64 = 0x8240_0000;
+    let (mut sample, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, None);
+    sample.pre_registers.insert("satp".into(), json!({"bits": format!("{:064b}", 0)}));
+    sample.pre_registers.insert("x1".into(), json!({"bits": format!("{PA:064b}")}));
+    sample.post_registers.insert("x1".into(), json!({"bits": format!("{PA:064b}")}));
+    platform.isla["scenario"].as_object_mut().unwrap().remove("satp_modes");
+    platform.isla["scenario"]["va"] = json!(PA);
+
+    let generated = generate(&sample, &platform, EntryMode::S).unwrap();
+    assert_eq!(generated.satp, 0);
+    assert!(generated.pte_addresses.is_empty());
+    assert_eq!((generated.status >> 11) & 3, 1);
+    assert!(generated.assembly.contains("    mret\ns_entry:"));
 }
 
 #[test]
@@ -444,6 +570,8 @@ fn golden_semantics_for_twenty_real_samples() {
         assert_eq!(serde_json::to_value(&generated.expected).unwrap(), golden["expected"], "{name}");
         assert_eq!(serde_json::to_value(&generated.pte_addresses).unwrap(), golden["pte_addresses"], "{name}");
         let expected_words: Vec<Word> = serde_json::from_value(golden["writes"].clone()).unwrap();
+        let expected_words: Vec<_> =
+            expected_words.into_iter().filter(|word| word.value != 0xa55a_a55a_a55a_a55a).collect();
         assert_eq!(generated.writes, expected_words, "{name}");
         // 逐项核对冻结旧汇编的真实操作数，而不是只比较两份元数据。
         for (register, value) in &generated.registers {
@@ -488,7 +616,7 @@ fn golden_semantics_for_twenty_real_samples() {
                 .assembly
                 .contains(&format!("    .dword {:#x}\n    .dword {:#x}\n", word.address, word.value)));
         }
-        // 除内存初始化、寄存器表装载和原始编码外，检查及出口骨架须与旧版逐行相同。
+        // 相邻 PTE 诱饵已删除；其余检查及出口骨架须与旧版逐行相同。
         let old_tail = old.split("check_result:\n").nth(1).unwrap();
         let new_tail = generated
             .assembly
@@ -500,7 +628,11 @@ fn golden_semantics_for_twenty_real_samples() {
             .split(".section .rodata")
             .next()
             .unwrap();
-        assert_eq!(new_tail, old_tail, "{name}");
+        assert_eq!(
+            new_tail.split("good_trap:\n").nth(1).unwrap(),
+            old_tail.split("good_trap:\n").nth(1).unwrap(),
+            "{name}"
+        );
         *counts
             .entry((generated.instruction.access, generated.satp >> 60, generated.expected.cause == 0))
             .or_insert(0) += 1;
@@ -1217,6 +1349,115 @@ fn unaligned_lw_accepts_address_access_and_page_fault_samples() {
 }
 
 #[test]
+fn alignment_fault_needs_no_pte_bytes_and_accepts_subaccess_tval() {
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0002, 0, 0x43, Some("E_Load_Addr_Align"));
+    set_scalar_instruction(&mut sample, Access::Load, 4, false);
+    platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+    let tval = 0x2000_0003u64;
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = json!({"bits": format!("{tval:064b}")});
+    sample.pre_memory.clear();
+    sample.post_memory.clear();
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.cause, 4);
+    assert_eq!(generated.expected.tval, tval);
+    assert!(generated.pte_addresses.is_empty());
+    assert!(generated.writes.is_empty());
+}
+
+#[test]
+fn natural_alignment_fault_requires_the_effective_address_as_tval() {
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, Some("E_Load_Addr_Align"));
+    set_scalar_instruction(&mut sample, Access::Load, 4, false);
+    platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+    let va = sample::instruction(&sample).unwrap().effective_address(&sample.pre_registers).unwrap();
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] =
+        json!({"bits": format!("{:064b}", va + 1)});
+
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("异常地址"));
+}
+
+#[test]
+fn unaligned_alignment_fault_accepts_wrapped_subaccess_tval() {
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, Some("E_Load_Addr_Align"));
+    set_scalar_instruction(&mut sample, Access::Load, 2, false);
+    sample.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", u64::MAX)}));
+    sample.post_registers.insert("x1".into(), json!({"bits": format!("{:064b}", u64::MAX)}));
+    sample.pre_memory.clear();
+    sample.post_memory.clear();
+    platform.isla["scenario"]["va"] = json!(u64::MAX);
+    platform.isla["scenario"]["instructions"] = json!([0x0000_9103]);
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = json!({"bits": format!("{:064b}", 0)});
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, 0);
+}
+
+#[test]
+fn exceptional_store_accepts_unknown_prewrite_bytes() {
+    let (mut sample, mut platform, golden) = load("sv48-store-0");
+    let va = sample::instruction(&sample).unwrap().effective_address(&sample.pre_registers).unwrap();
+    sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+        "tuple#%bv64_%union zExceptionType0":{"bits":format!("{va:064b}")},
+        "tuple#%bv64_%union zExceptionType1":{"ctor":"E_SAMO_Access_Fault","value":{"unit":true}}
+    }}});
+    let ptes: Vec<u64> = serde_json::from_value(golden["pte_addresses"].clone()).unwrap();
+    for cell in &mut sample.pre_memory {
+        if !ptes.contains(&(cell.address & !7)) {
+            cell.value = None;
+        }
+    }
+    assert!(sample.pre_memory.iter().any(|cell| cell.value.is_none()));
+    platform.isla["scenario"].as_object_mut().unwrap().remove("instructions");
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.cause, 7);
+    assert!(generated.writes.contains(&Word { address: 0x8010_0000, value: u64::MAX, expected_value: 0 }));
+}
+
+#[test]
+fn exceptional_cross_page_store_fills_the_rest_of_a_partially_written_slot() {
+    use isla_lib::executor::samples::MemoryCell;
+
+    const VA: u64 = 0x2000_0ffc;
+    const PA: u64 = 0x8240_0ffc;
+    let (mut sample, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, Some("E_SAMO_Access_Fault"));
+    set_scalar_instruction(&mut sample, Access::Store, 8, false);
+    sample.pre_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 0x2211u64)}));
+    platform.isla["scenario"]["instructions"] = json!([0x0020_b023]);
+    for (memory, known) in [(&mut sample.pre_memory, false), (&mut sample.post_memory, true)] {
+        memory.retain(|cell| cell.address & !7 != PA & !7);
+        memory.extend([0x11, 0x22].into_iter().enumerate().map(|(offset, value)| MemoryCell {
+            address: PA + offset as u64,
+            value: known.then_some(value),
+            bytes: 1,
+        }));
+    }
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, VA);
+    assert!(generated.writes.contains(&Word {
+        address: PA & !7,
+        value: 0x5a5a_ddee_5a5a_5a5a,
+        expected_value: 0x5a5a_2211_5a5a_5a5a,
+    }));
+}
+
+#[test]
+fn page_walk_does_not_initialize_an_adjacent_pte_decoy_slot() {
+    let (sample, platform, _) = load("sv39-load-1");
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+
+    for address in generated.pte_addresses {
+        let adjacent = address + 8;
+        assert!(
+            !generated.writes.iter().any(|word| word.address == adjacent && word.value == 0xa55a_a55a_a55a_a55a),
+            "页表项 {address:#x} 的相邻槽不应被注入诱饵"
+        );
+    }
+}
+
+#[test]
 fn unaligned_cross_page_access_recovers_both_page_table_paths_and_rejects_device_page() {
     use crate::isarch::target::RiscvPte;
     use isla_lib::executor::samples::MemoryCell;
@@ -1311,6 +1552,19 @@ fn cross_page_faults_stop_at_the_faulting_segment_and_deduplicate_shared_ptes() 
     }
     let generated = generate(&first_fault, &first_platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.tval, VA);
+    assert!(!generated.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
+
+    // 第一页中的子访问地址同样必须停止遍历，不能索取尾页的设备映射。
+    let (mut first_subaccess_fault, first_subaccess_platform) =
+        load_with_leaf_mapping(FIRST_PA, 0, 0x43, Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut first_subaccess_fault, Access::Load, 8, false);
+    first_subaccess_fault.result = page_fault(VA + 1);
+    for memory in [&mut first_subaccess_fault.pre_memory, &mut first_subaccess_fault.post_memory] {
+        add_leaf(memory, VA + 4, 0x0200_1000);
+        set_pte(memory, sample::pte_address(BOTTOM_TABLE, VA, 0), 0);
+    }
+    let generated = generate(&first_subaccess_fault, &first_subaccess_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, VA + 1);
     assert!(!generated.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
 
     // 尾页故障的 tval 是尾页起始地址，且两页共用的上层 PTE 只保留一次。
