@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{atomic::AtomicBool, Arc, LazyLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const RETIRED: u64 = 64;
@@ -65,8 +65,12 @@ impl AraRunner {
         if harness.elen_bits != 64 || harness.vlen_bits < 128 || !harness.vlen_bits.is_power_of_two() {
             return Err("Ara 要求 ELEN 为 64，VLEN 为至少 128 的二次幂".into());
         }
-        if load_window[0] % 16 != 0
+        if harness.max_cycles > i32::MAX as u64 || max_cycles > i32::MAX as u64 {
+            return Err(format!("Ara 的 max_cycles 不得超过 {}", i32::MAX));
+        }
+        if load_window[0] != 0x8000_0000
             || load_window[0] >= load_window[1]
+            || load_window[1] > 0x8010_0000
             || load_window[0].checked_add(harness.ram_size).is_none_or(|end| end < load_window[1])
             || harness.exit_address % 8 != 0
             || max_cycles == 0
@@ -102,7 +106,7 @@ impl AraRunner {
         {
             return Err("Ara ELF 必须是入口位于装载窗口起点的静态小端 RISC-V ELF64".into());
         }
-        let loads = elf.program_headers.iter().filter(|segment| segment.p_type == ph::PT_LOAD).collect::<Vec<_>>();
+        let mut loads = elf.program_headers.iter().filter(|segment| segment.p_type == ph::PT_LOAD).collect::<Vec<_>>();
         if loads.iter().filter(|segment| segment.p_filesz != 0).map(|segment| segment.p_paddr).min() != Some(base)
             || loads.iter().any(|segment| {
                 segment.p_vaddr != segment.p_paddr
@@ -113,6 +117,14 @@ impl AraRunner {
             })
         {
             return Err("Ara ELF 的 PT_LOAD 段超出装载窗口或文件范围".into());
+        }
+        loads.sort_unstable_by_key(|segment| segment.p_paddr);
+        let mut previous_end = base;
+        for segment in loads.iter().filter(|segment| segment.p_memsz != 0) {
+            if segment.p_paddr < previous_end {
+                return Err("Ara ELF 的 PT_LOAD 内存区间重叠".into());
+            }
+            previous_end = segment.p_paddr + segment.p_memsz;
         }
         let file_offset = |address: u64, size: u64, flags: u32| {
             let limit = address.checked_add(size)?;
@@ -152,6 +164,14 @@ impl AraRunner {
         }
         let target = symbol("exit_target")?;
         let selector = file_offset(target, 1, ph::PF_W).ok_or("Ara ELF 的退出选择字节不在可写文件装载段")?;
+        if loads
+            .iter()
+            .filter(|segment| (segment.p_offset..segment.p_offset + segment.p_filesz).contains(&(selector as u64)))
+            .count()
+            > 1
+        {
+            return Err("Ara ELF 的退出选择字节文件偏移被多个 PT_LOAD 映射".into());
+        }
         if target >= stack_bottom || bytes[selector] != 0 {
             return Err("Ara ELF 的退出选择字节位置或初值错误".into());
         }
@@ -248,15 +268,15 @@ SECTIONS {{
         let ara_dir = directory.join("ara");
         let spike_dir = directory.join("spike");
         fs::create_dir(&ara_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
-        let elf = artifact.elf.canonicalize().map_err(|e| e.to_string())?;
         let (mut image, selector) = self.elf_image(artifact)?;
         let elf_sha256 = format!("{:x}", Sha256::digest(&image));
+        fs::write(ara_dir.join("program.elf"), &image).map_err(|e| e.to_string())?;
         // Spike 只需要改变可加载的选择字节，指令、数据与所有符号地址保持一致。
         image[selector] = 1;
         let spike_elf = spike_dir.join("program.elf");
         fs::write(&spike_elf, image).map_err(|e| e.to_string())?;
         let mut ara = Command::new(&self.config.dut.executable);
-        ara.arg("-c").arg(self.max_cycles.to_string()).arg("-l").arg(format!("ram,{},elf", elf.display()));
+        ara.arg("-c").arg(self.max_cycles.to_string()).arg("-l").arg("ram,program.elf,elf");
         let mut spike = Command::new(&self.config.reference.executable);
         spike
             .arg(format!("--isa={}", self.spike_isa))
@@ -305,6 +325,14 @@ SECTIONS {{
             ("phase".into(), json!("execute")),
             ("elf_sha256".into(), json!(elf_sha256)),
             ("reason".into(), json!(failure.map(Failure::label))),
+            ("command".into(), dut_evidence["command"].clone()),
+            ("log".into(), dut_evidence["log"].clone()),
+            ("exit_code".into(), dut_evidence["process"]["exit_code"].clone()),
+            ("signal".into(), dut_evidence["process"]["signal"].clone()),
+            ("elapsed".into(), dut_evidence["elapsed"].clone()),
+            ("log_complete".into(), json!(true)),
+            ("ara".into(), dut_evidence.clone()),
+            ("spike".into(), ref_evidence.clone()),
             ("dut".into(), dut_evidence),
             ("reference".into(), ref_evidence),
         ]);
@@ -392,7 +420,9 @@ fn run_side(
     let error_log = log_file.try_clone().map_err(|e| e.to_string())?;
     let arguments = command_line(command);
     command.current_dir(directory).stdin(Stdio::null()).stdout(log_file).stderr(error_log);
+    let started = Instant::now();
     let process = run_command(command, Some(stop), timeout);
+    let elapsed = started.elapsed().as_secs_f64();
     let log = fs::read(&log_path).map_err(|e| e.to_string())?;
     let log = String::from_utf8_lossy(&log);
     let (observed, process) = match process {
@@ -408,7 +438,12 @@ fn run_side(
         }
         Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error})),
     };
-    Ok((observed, json!({"command":arguments,"log":log_path,"process":process,"outcome":observed.label()})))
+    Ok((
+        observed,
+        json!({
+            "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,"outcome":observed.label()
+        }),
+    ))
 }
 
 fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
@@ -416,6 +451,10 @@ fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
         LazyLock::new(|| Regex::new(r"(?m)Core Test \*\*\* (SUCCESS|FAILED) \*\*\* \(tohost =\s*(\d+)\)\r?$").unwrap());
     static SPIKE_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^\*\*\* (FAILED) \*\*\* \(tohost = (\d+)\)\r?$").unwrap());
+    static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:|Assertion failed(?::| in |\r?$))")
+            .unwrap()
+    });
     if matches!(backend, Backend::Ara)
         && log.lines().any(|line| {
             line.starts_with("Simulation timeout of ") && line.ends_with(" cycles reached, shutting down simulation.")
@@ -423,7 +462,7 @@ fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
     {
         return Outcome::Unobserved(Failure::CycleLimit);
     }
-    if log.contains("%Error") || log.contains("Assertion failed") {
+    if ASSERTION.is_match(log) {
         return Outcome::Unobserved(Failure::Assertion);
     }
     if status < 0 {

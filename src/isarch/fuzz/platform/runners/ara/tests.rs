@@ -1,5 +1,5 @@
 use super::*;
-use crate::isarch::fuzz::platform::Platform;
+use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform};
 use std::os::unix::fs::PermissionsExt;
 
 fn config() -> PlatformConfig {
@@ -97,6 +97,43 @@ fn registry_and_zero_pmp_replay() {
 }
 
 #[test]
+fn rejects_load_windows_outside_the_reserved_ram() {
+    for (start, end) in [(0x7fff_fff0i64, 0x8010_0000i64), (0x8000_0010, 0x8010_0000), (0x8000_0000, 0x8010_0001)] {
+        let mut settings = config();
+        settings.harness["reserved"] = toml::Value::Array(vec![start.into(), end.into()]);
+        assert_eq!(
+            AraRunner::new(Arc::new(settings), &CliOverrides::default()).err().as_deref(),
+            Some("Ara 的装载窗口、退出地址或运行限额无效")
+        );
+    }
+    let mut settings = config();
+    settings.harness["reserved"] = toml::Value::Array(vec![0x8000_0000i64.into(), 0x800f_ffffi64.into()]);
+    assert_eq!(
+        AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().load_window,
+        [0x8000_0000, 0x800f_ffff]
+    );
+}
+
+#[test]
+fn rejects_cycle_limits_larger_than_the_simulator_accepts() {
+    let mut settings = config();
+    settings.harness["max_cycles"] = toml::Value::Integer(2_147_483_647);
+    assert_eq!(AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().max_cycles, 2_147_483_647);
+    let largest = CliOverrides { max_cycles: Some(2_147_483_647), ..CliOverrides::default() };
+    assert_eq!(AraRunner::new(Arc::new(config()), &largest).unwrap().max_cycles, 2_147_483_647);
+
+    let mut settings = config();
+    settings.harness["max_cycles"] = toml::Value::Integer(2_147_483_648);
+    let settings = Arc::new(settings);
+    let too_large = CliOverrides { max_cycles: Some(2_147_483_648), ..CliOverrides::default() };
+    for (settings, overrides) in
+        [(Arc::clone(&settings), &CliOverrides::default()), (settings, &largest), (Arc::new(config()), &too_large)]
+    {
+        assert_eq!(AraRunner::new(settings, overrides).err().as_deref(), Some("Ara 的 max_cycles 不得超过 2147483647"));
+    }
+}
+
+#[test]
 fn emits_and_verifies_the_shared_elf_layout() {
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
@@ -122,8 +159,28 @@ fn emits_and_verifies_the_shared_elf_layout() {
 }
 
 #[test]
+fn rejects_overlapping_loads_and_aliased_exit_selector() {
+    let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
+    let directory = work_dir("load-ranges");
+    let built = artifact(&directory);
+    let original = fs::read(&built.elf).unwrap();
+    for (offset, value, expected) in [
+        (160, 0x1011u64, "Ara ELF 的 PT_LOAD 内存区间重叠"),
+        (184, 0x200, "Ara ELF 的退出选择字节文件偏移被多个 PT_LOAD 映射"),
+        (72, 0x190, "Ara ELF 的退出选择字节文件偏移被多个 PT_LOAD 映射"),
+    ] {
+        let mut image = original.clone();
+        image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        fs::write(&built.elf, image).unwrap();
+        assert_eq!(runner.verify_elf(&built), Err(expected.into()));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn executes_and_compares_observed_outcomes() {
-    let directory = work_dir("execute");
+    let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
+    let directory = work_dir("execute,%Error,Assertion failed");
     let built = artifact(&directory);
     let mut settings = config();
     settings.dut.executable = directory.join("dut");
@@ -204,26 +261,63 @@ fn executes_and_compares_observed_outcomes() {
             "assertion",
             "invalid-exit",
         ),
+        (
+            0,
+            "Ara process terminated by signal",
+            "*** FAILED *** (tohost = 64)",
+            -15,
+            64,
+            false,
+            "other-failure",
+            "ref",
+            None,
+            Some(0),
+            "signal",
+            "retired",
+        ),
     ];
     for (
         index,
         (isla, dut_log, ref_log, dut_code, ref_code, agree, bucket, side, dut, reference, dut_outcome, ref_outcome),
     ) in fixtures.into_iter().enumerate()
     {
-        for (path, log, status) in
-            [(&settings.dut.executable, dut_log, dut_code), (&settings.reference.executable, ref_log, ref_code)]
-        {
-            std::fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{log}'\nexit {status}\n")).unwrap();
+        for (path, checks, log, status) in [
+            (
+                &settings.dut.executable,
+                "[ \"$4\" = 'ram,program.elf,elf' ] && [ -f program.elf ] || exit 99\n",
+                dut_log,
+                dut_code,
+            ),
+            (&settings.reference.executable, "", ref_log, ref_code),
+        ] {
+            let exit = if status == -15 { "kill -TERM $$".into() } else { format!("exit {status}") };
+            std::fs::write(path, format!("#!/bin/sh\n{checks}printf '%s\\n' '{log}'\n{exit}\n")).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let run = directory.join(index.to_string());
         std::fs::create_dir(&run).unwrap();
         case.expected.cause = isla;
         let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap().observation;
-        assert_eq!(
-            result.evidence["dut"]["command"],
-            json!([settings.dut.executable, "-c", "2000000", "-l", format!("ram,{},elf", built.elf.display())])
-        );
+        let ara_command = json!([settings.dut.executable, "-c", "2000000", "-l", "ram,program.elf,elf"]);
+        assert_eq!(result.evidence["dut"]["command"], ara_command);
+        assert_eq!(result.evidence["command"], ara_command);
+        assert_eq!(result.evidence["log"], json!(run.join("ara/run.log")));
+        let (exit_code, signal) = [
+            (Some(64), None),
+            (Some(132), None),
+            (Some(128), None),
+            (Some(0), None),
+            (Some(134), None),
+            (None, Some(15)),
+        ][index];
+        assert_eq!(result.evidence["exit_code"], json!(exit_code));
+        assert_eq!(result.evidence["signal"], json!(signal));
+        assert_eq!(result.evidence["log_complete"], true);
+        assert_eq!(result.evidence["elapsed"].is_f64(), true);
+        assert_eq!(result.evidence["elapsed"], result.evidence["dut"]["elapsed"]);
+        assert_eq!(result.evidence["ara"], result.evidence["dut"]);
+        assert_eq!(result.evidence["spike"], result.evidence["reference"]);
+        assert_eq!(fs::read_to_string(run.join("ara/run.log")).unwrap(), format!("{dut_log}\n"));
         assert_eq!(
             result.evidence["reference"]["command"],
             json!([
@@ -248,10 +342,28 @@ fn executes_and_compares_observed_outcomes() {
         );
         let mut image = std::fs::read(&built.elf).unwrap();
         assert_eq!(image[0x200], 0);
+        assert_eq!(fs::read(run.join("ara/program.elf")).unwrap(), image);
         image[0x200] = 1;
         assert_eq!(std::fs::read(run.join("spike/program.elf")).unwrap(), image);
     }
     std::fs::remove_dir_all(directory).unwrap();
+    drop(signal_lock);
+}
+
+#[test]
+fn recognizes_assertion_diagnostics_without_matching_paths() {
+    for diagnostic in [
+        "%Error: Assertion failed",
+        "[980] %Error: ara_tb_verilator.sv:47: Assertion failed in TOP.ara_tb_verilator",
+        "Assertion failed: invalid state",
+    ] {
+        assert_eq!(decode_exit(diagnostic, -6, Backend::Ara).label(), "assertion");
+    }
+    let log = "Loading /tmp/%Error: records/Assertion failed/program.elf\n\
+               %Error-cases/Assertion failed/program.elf\n\
+               Assertion failed/program.elf\n\
+               Core Test *** FAILED *** (tohost = 64)";
+    assert_eq!(decode_exit(log, 64, Backend::Ara).label(), "retired");
 }
 
 #[test]
