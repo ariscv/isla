@@ -117,6 +117,7 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
     let access_fault = match instruction.access {
         Access::Load => 5,
         Access::Store => 7,
+        Access::Vector => unreachable!("标量访存覆盖不处理向量指令"),
     };
     let mut entries = Vec::with_capacity(levels * 2);
     let mut page_vas = vec![va];

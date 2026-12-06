@@ -4,7 +4,10 @@ use super::{command_line, BuiltArtifact, ExecutionResult, PlatformRunner, Prepar
 use crate::isarch::fuzz::platform::{
     CliOverrides, DifftestObservation, MismatchVerdict, PlatformConfig, SideObservation, SideStatus,
 };
-use crate::isarch::isa::{riscv::EntryMode, LoweredCase};
+use crate::isarch::isa::{
+    riscv::{Access, EntryMode},
+    LoweredCase,
+};
 use goblin::elf::{header, program_header as ph, Elf};
 use isla_lib::executor::samples::Sample;
 use regex::Regex;
@@ -24,7 +27,11 @@ const RETIRED: u64 = 64;
 const INIT_TRAP: u64 = 65;
 const OBSERVATION_TRAP: u64 = 66;
 const UNKNOWN_TRAP: u64 = 67;
+const RD_MISMATCH: u64 = 68;
+const MEMORY_MISMATCH: u64 = 69;
 const TRAP_BASE: u64 = 128;
+const VSETVL: u32 = 0x8062_f057; // vsetvl x0, t0, t1
+const VLE8: u32 = 0x0202_8007; // vle8.v v0, (t0)
 const GCC_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic", "-march=rv64gc", "-mabi=lp64d"];
 
 #[derive(Deserialize)]
@@ -44,6 +51,7 @@ pub struct AraRunner {
     load_window: [u64; 2],
     ram_size: u64,
     exit_address: u64,
+    vlen_bits: u32,
     spike_isa: String,
     max_cycles: u64,
     timeout: Duration,
@@ -54,7 +62,7 @@ impl AraRunner {
         let harness: Harness =
             config.harness.clone().try_into().map_err(|e| format!("Ara 的 [platform.harness]：{e}"))?;
         if overrides.entry_mode.unwrap_or(harness.entry_mode) != EntryMode::Mprv {
-            return Err("Ara 标量测试程序仅支持 M 态入口".into());
+            return Err("Ara 测试程序仅支持 M 态入口".into());
         }
         let parse = |index: usize| {
             isla_lib::config::parse_u64_value(&harness.reserved[index], &format!("platform.harness.reserved[{index}]"))
@@ -83,6 +91,7 @@ impl AraRunner {
             load_window,
             ram_size: harness.ram_size,
             exit_address: harness.exit_address,
+            vlen_bits: harness.vlen_bits,
             spike_isa: format!("rv64gcv_zfh_zvfh_zvl{}b", harness.vlen_bits),
             max_cycles,
             timeout: Duration::from_secs(timeout),
@@ -197,11 +206,64 @@ impl PlatformRunner for AraRunner {
     fn emit_case(&self, case: &LoweredCase) -> Result<PreparedCase, String> {
         let riscv = case.riscv();
         if riscv.satp != 0 || riscv.status & (1 << 17) != 0 || !riscv.pmp_entries.is_empty() {
-            return Err("Ara 标量回放要求 M 态、satp=0、MPRV=0 和零项 PMP".into());
+            return Err("Ara 回放要求 M 态、satp=0、MPRV=0 和零项 PMP".into());
         }
-        let address = access_address(case);
-        if !riscv.replay.ram_range(address, riscv.instruction.width) {
-            return Err(format!("Ara 被测访存地址 {address:#x} 不在测试程序窗口之外的共同 RAM"));
+        if riscv.instruction.access == Access::Vector {
+            if riscv.vector.is_none() {
+                return Err("Ara 向量指令缺少向量前态".into());
+            }
+        } else {
+            let address = access_address(case);
+            if !riscv.replay.ram_range(address, riscv.instruction.width) {
+                return Err(format!("Ara 被测访存地址 {address:#x} 不在测试程序窗口之外的共同 RAM"));
+            }
+        }
+        let mut vector_setup = String::new();
+        let mut vector_data = String::new();
+        if let Some(vector) = &riscv.vector {
+            let vlen_bytes = (self.vlen_bits / 8) as usize;
+            writeln!(vector_setup, "    li t0, {vlen_bytes}\n    li t1, 0\n    .4byte {VSETVL:#010x}").unwrap();
+            for (&vd, bytes) in &vector.vregs {
+                if vd > 31 {
+                    return Err(format!("Ara 的向量寄存器编号超出 0..=31：{vd}"));
+                }
+                if bytes.len() != vlen_bytes {
+                    return Err(format!(
+                        "Ara 的向量寄存器 v{vd} 初值必须为 {vlen_bytes} 字节，实际为 {} 字节",
+                        bytes.len()
+                    ));
+                }
+                let load = VLE8 | (u32::from(vd) << 7);
+                writeln!(vector_setup, "    la t0, init_vreg_{vd}\n    .4byte {load:#010x}").unwrap();
+                let bytes = bytes.iter().map(|byte| format!("{byte:#04x}")).collect::<Vec<_>>().join(", ");
+                writeln!(vector_data, ".balign 16\ninit_vreg_{vd}:\n    .byte {bytes}").unwrap();
+            }
+            writeln!(
+                vector_setup,
+                "    li t0, {vl:#x}
+    li t1, {vtype:#x}
+    .4byte {VSETVL:#010x}
+    li t0, {vstart:#x}
+    csrw 0x008, t0
+    csrr t0, 0xc22
+    li t1, {vlen_bytes}
+    bne t0, t1, init_trap
+    csrr t0, 0xc20
+    li t1, {vl:#x}
+    bne t0, t1, init_trap
+    csrr t0, 0xc21
+    li t1, {vtype:#x}
+    bne t0, t1, init_trap
+    csrr t0, 0x008
+    li t1, {vstart:#x}
+    bne t0, t1, init_trap
+    li t0, 0
+    li t1, 0",
+                vl = vector.vl,
+                vtype = vector.vtype,
+                vstart = vector.vstart,
+            )
+            .unwrap();
         }
         let mut registers = String::new();
         if !case.registers.contains_key("x2") {
@@ -214,19 +276,53 @@ impl PlatformRunner for AraRunner {
         for word in &case.memory_writes {
             writeln!(memory, "    .dword {:#x}, {:#x}", word.address, word.value).unwrap();
         }
+        let mut post_checks = String::new();
+        let mut expected_memory = String::new();
+        if case.expected.cause == 0 {
+            let rd = riscv.instruction.register;
+            if let Some(expected) = case.expected.rd.filter(|_| rd != 0) {
+                let scratch = if rd == 5 { "t1" } else { "t0" };
+                writeln!(post_checks, "    li {scratch}, {expected:#x}\n    bne x{rd}, {scratch}, rd_mismatch")
+                    .unwrap();
+            }
+            if !case.memory_writes.is_empty() {
+                for word in &case.memory_writes {
+                    writeln!(expected_memory, "    .dword {:#x}, {:#x}", word.address, word.expected_value).unwrap();
+                }
+                post_checks.push_str(
+                    "    la t0, expected_memory
+    la t1, expected_memory_end
+3:  beq t0, t1, 4f
+    ld t2, 0(t0)
+    ld t3, 8(t0)
+    ld t4, 0(t2)
+    bne t4, t3, memory_mismatch
+    addi t0, t0, 16
+    j 3b
+4:
+",
+                );
+            }
+        }
         let assembly = format!(
             include_str!("ara.S"),
             status = format_args!("{:#x}", riscv.status),
             exit_address = format_args!("{:#x}", self.exit_address),
             instruction =
                 format_args!("{:#010x}", u32::from_le_bytes(case.instruction_bytes.as_slice().try_into().unwrap())),
+            vector_setup = vector_setup,
+            vector_data = vector_data,
             registers = registers,
             memory = memory,
+            post_checks = post_checks,
+            expected_memory = expected_memory,
             retired = RETIRED,
             trap_base = TRAP_BASE,
             init_trap = INIT_TRAP,
             observation_trap = OBSERVATION_TRAP,
             unknown_trap = UNKNOWN_TRAP,
+            rd_mismatch = RD_MISMATCH,
+            memory_mismatch = MEMORY_MISMATCH,
         );
         let [base, end] = self.load_window;
         let linker = format!(
@@ -302,13 +398,18 @@ SECTIONS {{
             Some(Failure::Assertion) => "framework-abort",
             Some(_) => "other-failure",
             None if agree => "agree",
-            None if dut == reference => "dut!=expected",
+            None if matches!(side, SideStatus::Neither) => "dut!=expected",
             None => "dut!=ref",
         };
         let instruction = &case.riscv().instruction;
+        let (width, aligned, pma) = if instruction.access == Access::Vector {
+            (None, None, None)
+        } else {
+            (Some(instruction.width), Some(access_address(case) % instruction.width == 0), Some("ram"))
+        };
         let group_key = json!({
-            "direction": side, "family": instruction.access, "width": instruction.width,
-            "aligned": access_address(case) % instruction.width == 0, "pma": "ram", "rule_id": null,
+            "direction": side, "family": instruction.access, "width": width,
+            "aligned": aligned, "pma": pma, "rule_id": null,
             "isla": isla.label(), "dut": dut.label(), "ref": reference.label(),
         });
         let mut observation = DifftestObservation::from_sides(
@@ -324,7 +425,7 @@ SECTIONS {{
         observation.evidence.extend([
             ("phase".into(), json!("execute")),
             ("elf_sha256".into(), json!(elf_sha256)),
-            ("reason".into(), json!(failure.map(Failure::label))),
+            ("reason".into(), json!(failure.map(Failure::label).or(dut.reason()).or(reference.reason()))),
             ("command".into(), dut_evidence["command"].clone()),
             ("log".into(), dut_evidence["log"].clone()),
             ("exit_code".into(), dut_evidence["process"]["exit_code"].clone()),
@@ -374,6 +475,8 @@ impl Failure {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Retired,
+    RdMismatch,
+    MemoryMismatch,
     Trap(u64),
     Unobserved(Failure),
 }
@@ -381,7 +484,7 @@ enum Outcome {
 impl Outcome {
     fn cause(self) -> Option<u64> {
         match self {
-            Self::Retired => Some(0),
+            Self::Retired | Self::RdMismatch | Self::MemoryMismatch => Some(0),
             Self::Trap(cause) => Some(cause),
             Self::Unobserved(_) => None,
         }
@@ -394,11 +497,20 @@ impl Outcome {
         }
     }
 
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::RdMismatch => Some("rd"),
+            Self::MemoryMismatch => Some("memory"),
+            Self::Unobserved(failure) => Some(failure.label()),
+            _ => None,
+        }
+    }
+
     fn label(self) -> String {
         match self {
             Self::Retired => "retired".into(),
             Self::Trap(cause) => format!("trap:{cause}"),
-            Self::Unobserved(failure) => failure.label().into(),
+            _ => self.reason().expect("失配或未观测到的结果必须有原因").into(),
         }
     }
 }
@@ -441,7 +553,8 @@ fn run_side(
     Ok((
         observed,
         json!({
-            "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,"outcome":observed.label()
+            "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
+            "outcome":observed.label(),"reason":observed.reason()
         }),
     ))
 }
@@ -483,6 +596,8 @@ fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
         INIT_TRAP => Outcome::Unobserved(Failure::InitTrap),
         OBSERVATION_TRAP => Outcome::Unobserved(Failure::ObservationTrap),
         UNKNOWN_TRAP => Outcome::Unobserved(Failure::UnknownTrap),
+        RD_MISMATCH => Outcome::RdMismatch,
+        MEMORY_MISMATCH => Outcome::MemoryMismatch,
         TRAP_BASE..=191 => Outcome::Trap(code - TRAP_BASE),
         _ => Outcome::Unobserved(Failure::InvalidExit),
     }
