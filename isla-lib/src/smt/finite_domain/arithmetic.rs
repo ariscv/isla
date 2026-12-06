@@ -985,11 +985,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             };
             let mut facts = None;
             let guard_count = self.transaction_conditions.len();
+            let prioritize_guards = guard_count != 0 && self.ctx.has_unbounded_rewriting();
             let mut negative_atoms = Vec::new();
             let mut literals = HashMap::new();
             if !batch_refutation {
                 let mut prepared = Vec::new();
-                for index in (0..ordinary - start).chain(ordinary..ordinary + guard_count) {
+                let ordinary_indices = 0..ordinary - start;
+                let guard_indices = ordinary..ordinary + guard_count;
+                let indices = if prioritize_guards {
+                    guard_indices.chain(ordinary_indices)
+                } else {
+                    ordinary_indices.chain(guard_indices)
+                };
+                for index in indices {
                     let Some((exp, inputs, ast, mask, depends)) = prepare(index, &mut dependencies) else {
                         if stopping() {
                             return None;
@@ -1107,7 +1115,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 return false;
                             }
                         }
-                        if batch_refutation && is_guard {
+                        if is_guard && (batch_refutation || prioritize_guards) {
                             guard_and_binding_residuals.push(fact);
                         } else {
                             residual = residual.mk_and(&fact);
