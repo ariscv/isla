@@ -367,6 +367,7 @@ fn region_arm_first_small_diamond_respects_thread_limit() {
 
 #[test]
 fn arm_queue_helper_runs_most_recent_arm_first() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let state = TaskState::new();
     let mut solver = Solver::new(&ctx);
@@ -394,6 +395,7 @@ fn arm_queue_helper_runs_most_recent_arm_first() {
 
 #[test]
 fn worker_queue_prioritizes_pending_arms_when_all_workers_are_busy() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let state = TaskState::new();
     let mut solver = Solver::new(&ctx);
