@@ -1,5 +1,6 @@
 //! 缓冲事件以共享节点保留各层守卫，在需要 SMT 表达式的边界展开。
 use crate::executor::stats::memory_stats::exp_heap_bytes;
+use crate::executor::stats::region_cost::{Category, Scope};
 use crate::smt::{smtlib::Exp, Sym, SymRemap};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -9,12 +10,29 @@ use std::sync::Arc;
 pub(in crate::smt) enum EventGuard {
     Expression(Exp<Sym>),
     // 左侧是本次提交的表达式节点，右侧是事件原有的守卫。
-    And(Arc<Self>, Arc<Self>),
+    // 析构时取走右侧引用，沿独占的链迭代释放。
+    And(Arc<Self>, Option<Arc<Self>>),
+}
+
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        let Self::And(_, inner) = self else { return };
+        let mut next = inner.take();
+        while let Some(inner) = next {
+            let Some(mut guard) = Arc::into_inner(inner) else { break };
+            let Self::And(_, inner) = &mut guard else { break };
+            next = inner.take();
+        }
+    }
 }
 
 impl EventGuard {
     pub(in crate::smt) fn new(exp: Exp<Sym>) -> Arc<Self> {
         Arc::new(Self::Expression(exp))
+    }
+
+    pub(super) fn and(outer: Arc<Self>, inner: Arc<Self>) -> Arc<Self> {
+        Arc::new(Self::And(outer, Some(inner)))
     }
 
     pub(super) fn layer(&self) -> &Exp<Sym> {
@@ -27,7 +45,7 @@ impl EventGuard {
         std::iter::from_fn(move || match current.take()? {
             Self::Expression(exp) => Some(exp),
             Self::And(outer, inner) => {
-                current = Some(inner);
+                current = Some(inner.as_deref().unwrap());
                 Some(outer.layer())
             }
         })
@@ -45,8 +63,10 @@ impl EventGuard {
     }
 
     pub(super) fn collect_variables(&self, variables: &mut HashSet<Sym, ahash::RandomState>) {
+        let scope = Scope::enter(Category::Traverse);
+        let _ = &scope;
         for exp in self.layers() {
-            exp.collect_variables(variables);
+            exp.collect_variables_in_scope(variables);
         }
     }
 
@@ -65,13 +85,13 @@ impl EventGuard {
                 }
                 Self::And(outer, inner) => {
                     pending.push((current, outer));
-                    current = inner;
+                    current = inner.as_deref().unwrap();
                 }
             }
         };
         for (original, outer) in pending.into_iter().rev() {
             let outer = outer.remap(remap, mapped);
-            result = Arc::new(Self::And(outer, result));
+            result = Self::and(outer, result);
             mapped.insert(original, result.clone());
         }
         result
@@ -86,7 +106,7 @@ impl EventGuard {
                 Self::Expression(exp) => return bytes + exp_heap_bytes(exp),
                 Self::And(outer, inner) => {
                     bytes += outer.heap_bytes(seen);
-                    current = inner;
+                    current = inner.as_deref().unwrap();
                 }
             }
         }

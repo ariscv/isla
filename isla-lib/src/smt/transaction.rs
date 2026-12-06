@@ -1124,7 +1124,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     continue;
                 }
             }
-            let combined = Arc::new(EventGuard::And(layer.clone(), inner.clone()));
+            let combined = EventGuard::and(layer.clone(), inner.clone());
             *condition = Some(combined.clone());
             previous = Some((inner, combined));
         }
