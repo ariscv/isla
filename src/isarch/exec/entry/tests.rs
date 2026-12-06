@@ -249,7 +249,7 @@ fn independent_entries_restore_guards_signatures_exceptions_and_effects() {
 fn fixture_names(symtab: &mut Symtab) -> [Name; 6] {
     [
         symtab.intern("zBarExec"),
-        symtab.intern("zinstruction"),
+        symtab.intern("zTestInstruction"),
         symtab.intern("zFooOp"),
         symtab.intern("zsecond"),
         symtab.intern("zfirst"),
@@ -1068,7 +1068,7 @@ fn frozen_rv64_entry_groups() {
         let mut solver = Solver::new(&ctx);
         let mut initial_regs = regs.clone();
         target.setup_pre_state(&mut initial_regs, &lets, &shared_state, &mut solver, &HashMap::new()).unwrap();
-        target.apply_symbolic_csrs_to_registers(&mut initial_regs, &shared_state, &mut solver).unwrap();
+        target.apply_symbolic_csrs_to_registers(&mut initial_regs, &shared_state, &lets, &mut solver).unwrap();
         target.initialize_execution(&mut initial_regs, &shared_state, &mut solver).unwrap();
         initial_regs
             .apply_constraints(

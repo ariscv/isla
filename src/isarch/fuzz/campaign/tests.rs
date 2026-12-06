@@ -109,7 +109,6 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        avoid_known_ppn_overflow: false,
         feedback: false,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
@@ -149,6 +148,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     let execute = || {
         let (samples, records, judged, timing) = run(
             &options,
+            std::slice::from_ref(&sample),
             std::slice::from_ref(&sample),
             &directory,
             std::slice::from_ref(&path),
@@ -565,7 +565,6 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         class_limit: None,
         control_percent: 100,
         certify_all,
-        avoid_known_ppn_overflow: false,
         feedback: true,
         known_bug_policy,
         difftest: Some(DifftestConfig {
@@ -601,7 +600,8 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     let shared = SharedState::<B64>::empty(Symtab::new());
     let (samples, records, judged, timing) = run(
         &options,
-        &[parent],
+        std::slice::from_ref(&parent),
+        std::slice::from_ref(&parent),
         &directory,
         &[],
         &[],

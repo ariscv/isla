@@ -67,6 +67,19 @@ fn sample(mode: u64, va: u64, ptes_and_data: &[(u64, u64)], exception: Option<&s
     }
 }
 
+fn platform() -> Platform {
+    serde_json::from_value(json!({
+        "regions":[{"base":0x100000_u64,"size":0x20000_u64,"kind":"ram"}],
+        "harness":{"reserved":[0x100000_u64,0x101000_u64],"xs_leaf_ppn_bits":36},
+        "isa":{
+            "standard_paging":true,"svrsw60t59b":true,"nonleaf_reserved":null,
+            "svnapot":null,"svpbmt":null,"svadu":false
+        },
+        "csr_init":{},"isla":{}
+    }))
+    .unwrap()
+}
+
 #[test]
 fn extract_sv39_sv48_with_eleven_pma_attributes() {
     let sv39 = sample(8, 0x80000000, &[(0x80200010, 0x9)], Some("E_Load_Page_Fault"));
@@ -109,7 +122,7 @@ fn extract_sv39_sv48_with_eleven_pma_attributes() {
     for ((sample, identity), (potential, buckets)) in
         [sv39, sv48, denied, access_fault].into_iter().zip(identities).zip(expected)
     {
-        let feature = extract(&sample, &identity);
+        let feature = extract(&sample, &identity, None);
         assert_eq!(feature.identity, identity);
         assert_eq!(feature.potential, potential);
         assert_eq!(feature.buckets, buckets.split_whitespace().map(str::to_owned).collect());
@@ -133,7 +146,7 @@ fn extract_ppn_boundaries_and_extended_bits() {
     ] {
         let value = 0xd980000000000200 | (address >> 2);
         let sample = sample(8, 0x80000000, &[(0x80200010, value)], Some("E_Load_Page_Fault"));
-        let feature = extract(&sample, &identity);
+        let feature = extract(&sample, &identity, None);
         assert_eq!(feature.potential, 71);
         assert_eq!(feature.buckets.len(), 14);
         assert!(feature.buckets.contains(&format!(r#"[2,"PPN","{bucket}"]"#)), "{address:#x}");
@@ -161,12 +174,12 @@ fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
     let mut sample =
         sample(9, va, &[(0x80200ff8, 0x20080401), (0x80201008, 0x200000d3 | (1 << 61)), (0x80000008, u64::MAX)], None);
     sample.pre_registers.insert("menvcfg".into(), json!({"struct":{"bits":bits(PBMTE, 64)}}));
-    let enabled = extract(&sample, &identity);
+    let enabled = extract(&sample, &identity, None);
     assert_eq!(enabled.potential, 142);
     assert!(enabled.buckets.contains(r#"[2,"PBMT",1]"#));
 
     sample.pre_registers.remove("menvcfg");
-    let disabled = extract(&sample, &identity);
+    let disabled = extract(&sample, &identity, None);
     // 已遇到的叶 PTE 均应计入字段桶；PBMTE 只改变该叶的有效性，不能让缺省 menvcfg 丢掉观察证据。
     assert_eq!(disabled.potential, 142);
     assert!(disabled.buckets.contains(r#"[2,"PBMT",1]"#));
@@ -182,7 +195,7 @@ fn extract_accepts_load_width_serialized_as_bitvector() {
     sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"]["tuple#%bv12_%bv5_%bv5_%bool_%i644"] =
         bits(4, 64);
 
-    let feature = extract(&sample, &identity);
+    let feature = extract(&sample, &identity, None);
 
     assert_eq!(feature.potential, 71);
     assert!(feature.buckets.contains(r#"[2,"V",1]"#));
@@ -193,7 +206,7 @@ fn extract_skips_reserved_satp_mode() {
     let identity = Feature::example("reserved-satp", "").identity;
     let sample = sample(1, 0x8000_0000, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
 
-    let feature = extract(&sample, &identity);
+    let feature = extract(&sample, &identity, None);
 
     assert_eq!(feature.potential, 0);
     assert!(feature.buckets.is_empty());
@@ -230,7 +243,7 @@ fn extract_keeps_pte_buckets_for_naturally_aligned_lw_and_sw() {
     for access in [Access::Load, Access::Store] {
         let mut sample = sample(8, 0x8000_0004, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
         set_scalar_instruction(&mut sample, access, 4);
-        let feature = extract(&sample, &identity);
+        let feature = extract(&sample, &identity, None);
         assert_eq!(feature.potential, 71, "{access:?}");
         assert!(feature.buckets.contains(r#"[2,"V",1]"#), "{access:?}");
     }
@@ -241,7 +254,7 @@ fn extract_keeps_pte_buckets_for_unaligned_lw() {
     let identity = Feature::example("unaligned", "").identity;
     let mut sample = sample(8, 0x8000_0006, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
     set_scalar_instruction(&mut sample, Access::Load, 4);
-    let feature = extract(&sample, &identity);
+    let feature = extract(&sample, &identity, None);
     assert_eq!(feature.potential, 71);
     assert!(feature.buckets.contains(r#"[2,"V",1]"#));
 }
@@ -252,8 +265,93 @@ fn extract_misaligned_fault_without_root_pte_is_empty() {
     for (access, exception) in [(Access::Load, "E_Load_Addr_Align"), (Access::Store, "E_SAMO_Addr_Align")] {
         let mut sample = sample(8, 0x8000_0000, &[], Some(exception));
         set_scalar_instruction(&mut sample, access, 4);
-        let feature = extract(&sample, &identity);
+        let feature = extract(&sample, &identity, None);
         assert_eq!(feature.potential, 0, "{access:?}");
         assert!(feature.buckets.is_empty(), "{access:?}");
     }
+}
+
+#[test]
+fn extract_uses_platform_isa_ram_and_reserved_window() {
+    let identity = Feature::example("platform", "").identity;
+    let platform = platform();
+    let mut sample = sample(
+        8,
+        0x8000_0000,
+        &[(0x0010_2010, (0x0010_3000 >> 2) | 1 | (1 << 59)), (0x0010_3000, (0x0010_0000 >> 2) | 0x9)],
+        Some("E_Load_Page_Fault"),
+    );
+    sample.pre_registers.insert("satp".into(), bits((8 << 60) | 0x102, 64));
+    sample.pre_registers.remove("pma_regions");
+
+    let reserved = extract(&sample, &identity, Some(&platform));
+    assert_eq!(reserved.potential, 136);
+    assert!(reserved.buckets.contains(r#"[1,"PPN","harness"]"#));
+
+    sample.pre_memory.truncate(8);
+    sample.pre_memory.extend(word(0x0010_3000, (0x0010_4000 >> 2) | 0x9));
+    let ram = extract(&sample, &identity, Some(&platform));
+    assert_eq!(ram.potential, 136);
+    assert!(ram.buckets.contains(r#"[1,"PPN","ram"]"#));
+}
+
+#[test]
+fn extract_records_tail_page_pte_buckets_for_cross_page_access() {
+    let identity = Feature::example("tail", "").identity;
+    let mut sample = sample(
+        8,
+        0x8000_0fff,
+        &[
+            (0x8020_0010, (0x8030_0000 >> 2) | 1),
+            (0x8030_0000, (0x8040_0000 >> 2) | 1),
+            (0x8040_0000, 0x9),
+            (0x8040_0008, 0xb),
+        ],
+        Some("E_Load_Page_Fault"),
+    );
+    set_scalar_instruction(&mut sample, Access::Load, 4);
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = bits(0x8000_1000, 64);
+
+    let feature = extract(&sample, &identity, None);
+
+    assert_eq!(feature.potential, 213);
+    assert!(feature.buckets.contains(r#"[0,"R",0]"#));
+    assert!(feature.buckets.contains(r#"[0,"R",1]"#));
+}
+
+#[test]
+fn extract_stops_before_tail_page_when_first_page_faults() {
+    let identity = Feature::example("first-fault", "").identity;
+    let mut sample = sample(
+        8,
+        0x8000_0fff,
+        &[
+            (0x8020_0010, (0x8030_0000 >> 2) | 1),
+            (0x8030_0000, (0x8040_0000 >> 2) | 1),
+            (0x8040_0000, 0),
+            (0x8040_0008, 0xb),
+        ],
+        Some("E_Load_Page_Fault"),
+    );
+    set_scalar_instruction(&mut sample, Access::Load, 4);
+
+    let feature = extract(&sample, &identity, None);
+
+    assert_eq!(feature.potential, 213);
+    assert!(feature.buckets.contains(r#"[0,"R",0]"#));
+    assert!(!feature.buckets.contains(r#"[0,"R",1]"#));
+}
+
+#[test]
+fn extract_wraps_tail_page_after_highest_virtual_address() {
+    let identity = Feature::example("highest-page", "").identity;
+    let mut sample = sample(10, u64::MAX, &[(0x8020_0ff8, 0x9), (0x8020_0000, 0xb)], Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut sample, Access::Load, 4);
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = bits(0, 64);
+
+    let feature = extract(&sample, &identity, None);
+
+    assert_eq!(feature.potential, 71);
+    assert!(feature.buckets.contains(r#"[4,"R",0]"#));
+    assert!(feature.buckets.contains(r#"[4,"R",1]"#));
 }

@@ -47,7 +47,7 @@ use isla_lib::ir::{set_global_shared_state, AssertionMode, Bindings, SharedState
 use isla_lib::log;
 mod opts;
 use isla::isarch;
-use isla::isarch::target::{Target, RISCV, RV32, RV64};
+use isla::isarch::target::{Target, RV32, RV64};
 use opts::CommonOpts;
 
 /// isarch 支持的子命令
@@ -444,6 +444,18 @@ fn resolve_witness_randomization(cli: Option<&str>, config: Option<&toml::Value>
     Ok(seed)
 }
 
+fn resolve_fuzz_witness_randomization(cli: Option<&str>, fuzz_seed: Option<u64>) -> Result<Option<u64>, String> {
+    match cli {
+        None => Ok(None),
+        Some("auto") => {
+            let seed = fuzz_seed.unwrap_or_else(rand::random);
+            eprintln!("见证随机种子 {seed}");
+            Ok(Some(seed))
+        }
+        _ => resolve_witness_randomization(cli, None),
+    }
+}
+
 fn program_timeout(cli: Option<String>, config: Option<&toml::Value>) -> Result<Duration, String> {
     let configured = if let Some(value) = config {
         let table = value.as_table().ok_or("[run_control] 必须是表")?;
@@ -566,7 +578,7 @@ fn isla_main() -> i32 {
     opts.optopt(
         "",
         "witness-randomization",
-        "solve-state 的 gen 代表值及样本导出随机化，接受 off、auto 或固定随机种子",
+        "solve-state/fuzz 的 gen 代表值及样本导出随机化，接受 off、auto 或固定随机种子；fuzz 的 auto 可复用 --fuzz-seed",
         "<mode>",
     );
     opts.optopt("", "trace-output", "ftrace/btrace 的输出文件；与 --itrace 共用时路径须一致", "<path>");
@@ -641,8 +653,10 @@ fn isla_main() -> i32 {
         return 0;
     }
 
-    if matches.opt_present("witness-randomization") && !matches!(subcommand, Subcommand::SolveState { .. }) {
-        eprintln!("--witness-randomization 仅用于 solve-state");
+    if matches.opt_present("witness-randomization")
+        && !matches!(subcommand, Subcommand::SolveState { .. } | Subcommand::Fuzz { .. })
+    {
+        eprintln!("--witness-randomization 仅用于 solve-state 和 fuzz");
         return 1;
     }
     let fuzz_options = if matches!(subcommand, Subcommand::Fuzz { .. }) {
@@ -713,19 +727,23 @@ fn isla_main() -> i32 {
             }
         }
     }
-    let witness_randomization_seed = if matches!(subcommand, Subcommand::SolveState { .. }) {
-        match resolve_witness_randomization(
+    let witness_randomization_seed = match subcommand {
+        Subcommand::SolveState { .. } => resolve_witness_randomization(
             matches.opt_str("witness-randomization").as_deref(),
             merged_config.get("witness_randomization"),
-        ) {
-            Ok(seed) => seed,
-            Err(error) => {
-                eprintln!("{error}");
-                return 1;
-            }
+        ),
+        Subcommand::Fuzz { .. } => resolve_fuzz_witness_randomization(
+            matches.opt_str("witness-randomization").as_deref(),
+            matches.opt_present("fuzz-seed").then(|| fuzz_options.as_ref().unwrap().random_seed),
+        ),
+        _ => Ok(None),
+    };
+    let witness_randomization_seed = match witness_randomization_seed {
+        Ok(seed) => seed,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
         }
-    } else {
-        None
     };
 
     if matches!(subcommand, Subcommand::SolveState { .. } | Subcommand::Fuzz { .. }) {
@@ -785,7 +803,7 @@ fn isla_main() -> i32 {
     // 这里对注入后的全集复查一次。
     if !isa_config.symbolic_registers.is_empty() {
         let conflict = isa_config.symbolic_registers.iter().find_map(|csr| {
-            let name = symtab.get(&isla_lib::zencode::encode(&csr.name))?;
+            let name = symtab.get(&isla_lib::zencode::encode(csr.register_name()))?;
             isa_config.default_registers.contains_key(&name).then_some(csr.name.clone())
         });
         if let Some(name) = conflict {
@@ -821,7 +839,7 @@ fn isla_main() -> i32 {
     match subcommand {
         Subcommand::ExportDag { .. } => unreachable!(),
         Subcommand::ListInstructions => {
-            let instructions = isarch::list_instructions(*shared_state, regs, lets);
+            let instructions = isarch::list_instructions(&model_target, *shared_state, regs, lets);
             let total_inst: usize = instructions.iter().map(|(_, names)| names.len()).sum();
             let total_clause = instructions.len();
             println!("共 {} 个 clause，{} 条指令：", total_clause, total_inst);
@@ -862,7 +880,10 @@ fn isla_main() -> i32 {
                 eprintln!("--instruction-bits/--prestate 只支持单一 --clause，不能与 --extension/--instruction-name/--all 混用");
                 return 1;
             }
-            let instruction = match instruction_bits.as_deref().map(isarch::exec::parse_fixed_instruction_bits) {
+            let instruction = match instruction_bits
+                .as_deref()
+                .map(|text| isarch::exec::parse_fixed_instruction_bits(text, &model_target))
+            {
                 Some(Ok(instruction)) => Some(instruction),
                 Some(Err(error)) => {
                     eprintln!("{}", error);
@@ -870,17 +891,18 @@ fn isla_main() -> i32 {
                 }
                 None => None,
             };
-            let prestate = match isarch::exec::parse_fixed_prestate(&prestate_args, shared_state, regs, lets) {
-                Ok(prestate) => prestate,
-                Err(error) => {
-                    eprintln!("{}", error);
-                    return 1;
-                }
-            };
+            let prestate =
+                match isarch::exec::parse_fixed_prestate(&model_target, &prestate_args, shared_state, regs, lets) {
+                    Ok(prestate) => prestate,
+                    Err(error) => {
+                        eprintln!("{}", error);
+                        return 1;
+                    }
+                };
             // --prestate 与 [symbolic_registers] 同名冲突（防歧义，硬失败）
             if !isa_config.symbolic_registers.is_empty() {
                 let conflict = isa_config.symbolic_registers.iter().find_map(|csr| {
-                    let name = shared_state.symtab.get(&isla_lib::zencode::encode(&csr.name))?;
+                    let name = shared_state.symtab.get(&isla_lib::zencode::encode(csr.register_name()))?;
                     prestate.contains_key(&name).then_some(csr.name.clone())
                 });
                 if let Some(name) = conflict {
@@ -944,7 +966,7 @@ fn isla_main() -> i32 {
                     target.platform = model_target.platform;
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
-                        isla::isarch::memory_builder::MemoryBuilder::from_config(&target, &isa_config)
+                        isla::isarch::target::riscv::MemoryBuilder::from_config(&target, &isa_config)
                             .and_then(|builder| builder.build())
                             .unwrap_or_else(|e| panic!("MemoryBuilder 构建初始内存失败: {}", e)),
                     );
@@ -976,7 +998,7 @@ fn isla_main() -> i32 {
                     target.initial_state = isa_config.initial_state.clone();
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
-                        isla::isarch::memory_builder::MemoryBuilder::from_config(&target, &isa_config)
+                        isla::isarch::target::riscv::MemoryBuilder::from_config(&target, &isa_config)
                             .and_then(|builder| builder.build())
                             .unwrap_or_else(|e| panic!("MemoryBuilder 构建初始内存失败: {}", e)),
                     );
@@ -1047,6 +1069,13 @@ mod tests {
                 run_all: false
             }
         );
+    }
+
+    #[test]
+    fn fuzz_见证随机化复用显式_fuzz_种子() {
+        assert_eq!(resolve_fuzz_witness_randomization(None, Some(19)).unwrap(), None);
+        assert_eq!(resolve_fuzz_witness_randomization(Some("23"), Some(19)).unwrap(), Some(23));
+        assert_eq!(resolve_fuzz_witness_randomization(Some("auto"), Some(19)).unwrap(), Some(19));
     }
 
     fn make_matches(args: &[&str]) -> getopts::Matches {

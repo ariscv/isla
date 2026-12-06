@@ -427,14 +427,18 @@ impl<B: BV> Checkpoint<B> {
         Checkpoint {
             num: 1,
             next_var: self.next_var,
-            trace: Arc::new(Some(Trace {
-                checkpoints: 0,
-                head: events,
-                event_guards,
-                head_prefix: None,
-                projected: None,
-                tail: Arc::new(None),
-            })),
+            trace: Arc::new(Some(
+                Trace {
+                    checkpoints: 0,
+                    head: events,
+                    event_guards,
+                    sealed_head: None,
+                    head_prefix: None,
+                    projected: None,
+                    tail: Arc::new(None),
+                }
+                .seal(),
+            )),
             cycles: 0,
         }
     }
@@ -618,7 +622,11 @@ impl<B: BV> Checkpoint<B> {
             }
             let mut num = original.num;
             for segment in suffix.iter().rev() {
-                trace = Arc::new(Some(Trace { checkpoints: num, tail: trace, ..(*segment).clone() }));
+                // 已封存的段只复制链接，事件、守卫和投影继续共享。
+                let mut segment = (*segment).clone();
+                segment.checkpoints = num;
+                segment.tail = trace;
+                trace = Arc::new(Some(segment));
                 num += 1;
             }
             Checkpoint { num, next_var: self.next_var, trace, cycles: self.cycles }
@@ -1038,12 +1046,28 @@ pub type EvPath<B> = Vec<Event<B>>;
 pub struct Trace<B> {
     checkpoints: usize,
     head: Vec<Event<B>>,
-    // 仅诊断开启时保存，按本段主迹位置排序，随检查点跨线程共享。
+    // 按本段局部事件的位置排序，包含投影内事件的位置。
     event_guards: Vec<(usize, Exp<Sym>)>,
+    // 封存时迁移局部事件和守卫，保留投影与共享前缀的原有边界。
+    sealed_head: Option<Arc<TraceHead<B>>>,
     // 同一逻辑段可由根事务共享的已发布事件和本叶事件组成。
     head_prefix: Option<Arc<TraceHead<B>>>,
     projected: Option<Arc<error_snapshot::Segment<B>>>,
     tail: Arc<Option<Trace<B>>>,
+}
+
+impl<B> Drop for Trace<B> {
+    fn drop(&mut self) {
+        if self.tail.is_none() {
+            return;
+        }
+        // 同一轮释放共用一个空尾。共享节点由最后释放引用的一方接着拆除。
+        let empty_tail = Arc::new(None);
+        let mut tail = mem::replace(&mut self.tail, empty_tail.clone());
+        while let Some(Some(mut segment)) = Arc::into_inner(tail) {
+            tail = mem::replace(&mut segment.tail, empty_tail.clone());
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1054,12 +1078,16 @@ pub(crate) struct TraceHead<B> {
 }
 
 impl<B> Trace<B> {
+    fn head_slice(&self) -> &[Event<B>] {
+        self.sealed_head.as_ref().map_or(&self.head, |head| &head.events)
+    }
+
     fn local_events(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
-        self.projected.iter().flat_map(|s| s.iter()).chain(&self.head)
+        self.projected.iter().flat_map(|s| s.iter()).chain(self.head_slice())
     }
 
     fn local_len(&self) -> usize {
-        self.projected.as_ref().map_or(0, |s| s.len) + self.head.len()
+        self.projected.as_ref().map_or(0, |s| s.len) + self.head_slice().len()
     }
 
     fn head_events(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
@@ -1083,7 +1111,22 @@ impl<B> Trace<B> {
             }
             index -= s.len;
         }
-        &self.head[index]
+        &self.head_slice()[index]
+    }
+
+    fn seal(mut self) -> Self {
+        self.seal_head();
+        self
+    }
+
+    fn seal_head(&mut self) {
+        if !self.head.is_empty() || !self.event_guards.is_empty() {
+            self.sealed_head = Some(Arc::new(TraceHead {
+                events: mem::take(&mut self.head),
+                event_guards: mem::take(&mut self.event_guards),
+                memory_events_before_arm: 0,
+            }));
+        }
     }
 }
 
@@ -1092,7 +1135,12 @@ impl<B: BV> Trace<B> {
         let mut trace = self;
         let defines_sym = |event: &Event<B>| event.defines_const(sym);
         loop {
-            if let Some(Event::Smt(_, attrs, _)) = trace.head.iter_mut().rev().find(|event| defines_sym(event)) {
+            if let Some(index) = trace.head_slice().iter().rposition(defines_sym) {
+                let head = match &mut trace.sealed_head {
+                    Some(head) => &mut Arc::make_mut(head).events,
+                    None => &mut trace.head,
+                };
+                let Event::Smt(_, attrs, _) = &mut head[index] else { unreachable!() };
                 *attrs = attrs.sail_bitvector();
                 break;
             }
@@ -1103,8 +1151,13 @@ impl<B: BV> Trace<B> {
                     unreachable!()
                 };
                 *attrs = attrs.sail_bitvector();
-                head.append(&mut trace.head);
-                trace.head = head;
+                let events = match &mut trace.sealed_head {
+                    Some(head) => &mut Arc::make_mut(head).events,
+                    None => &mut trace.head,
+                };
+                head.append(events);
+                *events = head;
+                trace.seal_head();
                 break;
             }
             if let Some(prefix) = &mut trace.head_prefix {
@@ -1124,6 +1177,7 @@ impl<B: BV> Trace<B> {
             checkpoints: 0,
             head: Vec::new(),
             event_guards: Vec::new(),
+            sealed_head: None,
             head_prefix: None,
             projected: None,
             tail: Arc::new(None),
@@ -1131,16 +1185,18 @@ impl<B: BV> Trace<B> {
     }
 
     pub fn checkpoint(&mut self, next_var: u32) -> Checkpoint<B> {
-        let mut head = Vec::new();
-        mem::swap(&mut self.head, &mut head);
-        let tail = Arc::new(Some(Trace {
-            checkpoints: self.checkpoints,
-            head,
-            event_guards: mem::take(&mut self.event_guards),
-            head_prefix: self.head_prefix.take(),
-            projected: self.projected.take(),
-            tail: self.tail.clone(),
-        }));
+        let tail = Arc::new(Some(
+            Trace {
+                checkpoints: self.checkpoints,
+                head: mem::take(&mut self.head),
+                event_guards: mem::take(&mut self.event_guards),
+                sealed_head: self.sealed_head.take(),
+                head_prefix: self.head_prefix.take(),
+                projected: self.projected.take(),
+                tail: self.tail.clone(),
+            }
+            .seal(),
+        ));
         self.checkpoints += 1;
         self.tail = tail.clone();
         Checkpoint { num: self.checkpoints, trace: tail, next_var, cycles: 0 }
@@ -1186,7 +1242,8 @@ impl<B: BV> Trace<B> {
         }
 
         std::iter::successors(Some(self), |trace| trace.tail.as_ref().as_ref()).flat_map(|trace| {
-            guarded_rev(trace.local_len(), trace.local_events(), &trace.event_guards).chain(
+            let event_guards = trace.sealed_head.as_ref().map_or(&trace.event_guards, |head| &head.event_guards);
+            guarded_rev(trace.local_len(), trace.local_events(), event_guards).chain(
                 trace
                     .head_prefix
                     .as_ref()
@@ -6230,6 +6287,270 @@ mod tests {
     }
 
     #[test]
+    fn shared_suffix_preserves_replay_and_shares_sealed_events() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut root = Solver::<B64>::new(&ctx);
+        let flag = root.declare_const(Ty::Bool, loc);
+        root.assert(Var(flag));
+        let root = checkpoint(&mut root);
+
+        for (encodings, length, segments, event_count, guard_count) in [
+            (1, 4, 2, 5, 2),
+            (2, 4, 4, 5, 2),
+            (32, 4, 64, 5, 2),
+            (1, 10_000, 2, 10_001, 9_998),
+            (2, 10_000, 4, 10_001, 9_998),
+            (32, 10_000, 64, 10_001, 9_998),
+        ] {
+            let mut originals = (0..encodings)
+                .map(|index| {
+                    let mut solver = Solver::from_checkpoint(&ctx, root.clone());
+                    solver.define_const(bits64(index as u64, 8), loc);
+                    // 让原编码的检查点深度不同，验证接回后逐段编号。
+                    if index % 2 != 0 {
+                        checkpoint(&mut solver);
+                    }
+                    checkpoint(&mut solver)
+                })
+                .collect::<Vec<_>>();
+            let mut base = root.clone();
+            base.reserve_shared_suffix(&mut originals);
+            let mut solver = Solver::from_checkpoint(&ctx, base.clone());
+            let result =
+                solver.with_def_attrs(DefAttrs::uninteresting(), |solver| solver.define_bitvector(bits64(42, 8), loc));
+            for index in 0..length - 2 {
+                solver.add_event(Event::Instr(Val::Vector(vec![Val::I64(index as i64), Val::Symbolic(result)])));
+            }
+            solver.trace.event_guards = (1..length - 1)
+                .map(|position| (position, And(Box::new(Var(flag)), Box::new(Bool(position % 2 == 0)))))
+                .collect();
+            solver.cycle_count();
+            let intermediate = checkpoint(&mut solver);
+            solver.cycle_count();
+            let candidate = checkpoint(&mut solver);
+
+            let mut chains = HashSet::new();
+            let mut events = HashSet::new();
+            let mut guards = HashSet::new();
+            let restored: Vec<_> = candidate.append_suffix_to(&base, &originals).collect();
+            assert_eq!(restored.len(), encodings);
+            let mut seen = HashSet::new();
+            candidate.estimated_bytes(&mut seen);
+            for point in &originals {
+                point.estimated_bytes(&mut seen);
+            }
+            assert_eq!(
+                restored.iter().map(|point| point.estimated_bytes(&mut seen)).sum::<usize>(),
+                segments * mem::size_of::<Option<Trace<B64>>>() + encodings * mem::size_of::<Checkpoint<B64>>(),
+                "复用候选的载荷后，估算新增字节只来自检查点与链接"
+            );
+            for (index, (original, restored)) in originals.iter().zip(&restored).enumerate() {
+                let source = candidate.trace().as_ref().unwrap();
+                let source_first = intermediate.trace().as_ref().unwrap();
+                let first = restored.trace().as_ref().unwrap();
+                let second = first.tail.as_ref().as_ref().unwrap();
+                assert!(Arc::ptr_eq(&second.tail, &original.trace));
+                assert_eq!(
+                    (restored.num, first.checkpoints, second.checkpoints),
+                    (original.num + 2, original.num + 1, original.num)
+                );
+                assert_eq!((restored.next_var, restored.cycles), (3, 2));
+                chains.extend([Arc::as_ptr(&restored.trace), Arc::as_ptr(&first.tail)]);
+
+                // 与原接法逐项比较。事件和守卫走消费者使用的有序迭代器。
+                let mut old_first = source_first.clone();
+                old_first.checkpoints = original.num;
+                old_first.tail = original.trace.clone();
+                Arc::make_mut(old_first.sealed_head.as_mut().unwrap());
+                let mut old = source.clone();
+                old.checkpoints = original.num + 1;
+                old.tail = Arc::new(Some(old_first));
+                Arc::make_mut(old.sealed_head.as_mut().unwrap());
+                for ((actual, actual_guard), (expected, expected_guard)) in
+                    first.events_with_guards_rev().zip(old.events_with_guards_rev())
+                {
+                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                    assert_eq!(actual_guard, expected_guard);
+                }
+                if length == 4 {
+                    let flag = Sym::from_u32(0);
+                    let encoding = Sym::from_u32(1);
+                    let result = Sym::from_u32(2);
+                    let attrs = DefAttrs::default();
+                    let expected: [(Event<B64>, Option<Exp<Sym>>); 8] = [
+                        (Event::Cycle, None),
+                        (Event::Cycle, None),
+                        (
+                            Event::Instr(Val::Vector(vec![Val::I64(1), Val::Symbolic(result)])),
+                            Some(And(Box::new(Var(flag)), Box::new(Bool(true)))),
+                        ),
+                        (
+                            Event::Instr(Val::Vector(vec![Val::I64(0), Val::Symbolic(result)])),
+                            Some(And(Box::new(Var(flag)), Box::new(Bool(false)))),
+                        ),
+                        (
+                            Event::Smt(
+                                Def::DefineConst(result, bits64(42, 8)),
+                                DefAttrs::uninteresting().sail_bitvector(),
+                                loc,
+                            ),
+                            None,
+                        ),
+                        (Event::Smt(Def::DefineConst(encoding, bits64(index as u64, 8)), attrs, loc), None),
+                        (Event::Smt(Def::Assert(Var(flag)), attrs, loc), None),
+                        (Event::Smt(Def::DeclareConst(flag, Ty::Bool), attrs, loc), None),
+                    ];
+                    let actual: Vec<_> = first.events_with_guards_rev().collect();
+                    assert_eq!(actual.len(), expected.len());
+                    for ((event, guard), (expected_event, expected_guard)) in actual.into_iter().zip(&expected) {
+                        assert_eq!(format!("{event:?}"), format!("{expected_event:?}"));
+                        assert_eq!(guard, expected_guard.as_ref());
+                    }
+                }
+                let mut expected_counts = if index % 2 == 0 { vec![2, 1] } else { vec![2, 1, 0] };
+                expected_counts.extend([length, 1]);
+                assert_eq!(first.segment_event_counts(), expected_counts);
+                for ((event, guard), (shared_event, shared_guard)) in
+                    first.events_with_guards_rev().zip(source.events_with_guards_rev()).take(event_count)
+                {
+                    assert!(std::ptr::eq(event, shared_event));
+                    assert_eq!(guard.map(std::ptr::from_ref), shared_guard.map(std::ptr::from_ref));
+                    events.insert(event as *const Event<B64>);
+                    guards.extend(guard.map(std::ptr::from_ref));
+                }
+                let blocks = std::cell::OnceCell::new();
+                let Event::Smt(Def::DefineConst(symbol, exp), attrs, _) = second.head_event(0, &blocks) else {
+                    unreachable!()
+                };
+                assert_eq!((*symbol, exp, attrs.attrs), (Sym::from_u32(2), &bits64(42, 8), 3));
+
+                let old = Checkpoint { trace: Arc::new(Some(old)), ..restored.clone() };
+                for point in [restored.clone(), old] {
+                    let mut replay = Solver::from_checkpoint(&ctx, point);
+                    assert_eq!(replay.fresh(), Sym::from_u32(3));
+                    assert_eq!(replay.get_cycle_count(), 2);
+                    assert_eq!(replay.check_sat(loc), Sat);
+                    let mut model = Model::new(&replay);
+                    assert!(matches!(model.get_val(&Val::Symbolic(Sym::from_u32(1))).unwrap(),
+                        Val::Bits(value) if value == B64::new(index as u64, 8)));
+                    assert!(matches!(model.get_val(&Val::Symbolic(result)).unwrap(),
+                        Val::Bits(value) if value == B64::new(42, 8)));
+                    assert!(replay.is_sail_bitvector(result));
+                }
+            }
+            assert_eq!(chains.len(), segments);
+            assert_eq!(events.len(), event_count, "各编码必须共用一份后缀事件");
+            assert_eq!(guards.len(), guard_count, "各编码必须共用一份守卫");
+        }
+    }
+
+    #[test]
+    fn shared_suffix_drops_deep_restored_checkpoints_on_a_small_stack() {
+        const DEPTH: usize = 16_384;
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut trace = Trace::<B64>::new();
+                for _ in 1..DEPTH {
+                    trace.checkpoint(0);
+                }
+                let original = trace.checkpoint(0);
+                for _ in 1..DEPTH {
+                    trace.checkpoint(0);
+                }
+                let candidate = trace.checkpoint(0);
+                let originals = [original.clone(), original.clone(), original.clone()];
+                let restored: Vec<_> = candidate.append_suffix_to(&original, &originals).collect();
+                assert_eq!(restored.len(), 3);
+                assert!(restored.iter().all(|point| point.num == 2 * DEPTH));
+                let ancestor = Arc::downgrade(&original.trace);
+                drop(originals);
+                drop(original);
+                drop(trace);
+                let mut restored = restored.into_iter();
+                drop(restored.next().unwrap());
+                assert_eq!(ancestor.strong_count(), 3);
+                drop(candidate);
+                drop(restored.next().unwrap());
+                assert_eq!(ancestor.strong_count(), 1);
+                drop(restored.next().unwrap());
+                assert_eq!(ancestor.strong_count(), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn shared_suffix_propagates_marks_without_changing_sibling_projections() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix_value = solver.declare_const(Ty::BitVec(8), loc);
+        let _ancestor = checkpoint(&mut solver);
+        let entry_value = solver.declare_const(Ty::BitVec(8), loc);
+        let base = checkpoint(&mut solver);
+        let originals = [base.clone(), base.clone()];
+
+        solver.mark_bitvector(prefix_value);
+        solver.mark_bitvector(entry_value);
+        let local = solver.declare_const(Ty::BitVec(8), loc);
+        let root = solver.start_transaction();
+        let arm = solver.new_logical_arm(None);
+        let (projected, candidate) = solver.with_logical_arm(arm, |solver| {
+            let projected = solver.define_const(Var(local), loc);
+            (projected, solver.arm_error_snapshot(arm).0)
+        });
+        solver.rollback_transaction(root);
+        let mut restored = candidate.append_suffix_to(&base, &originals);
+        let left = restored.next().unwrap();
+        let right = restored.next().unwrap();
+        assert_eq!(restored.count(), 0);
+        let projections =
+            [&left, &right, &candidate].map(|point| point.trace().as_ref().unwrap().projected.as_ref().unwrap());
+        assert!(Arc::ptr_eq(projections[0], projections[1]));
+        assert!(Arc::ptr_eq(projections[0], projections[2]));
+        let branch_marks = |point: Checkpoint<B64>| {
+            let replay = Solver::from_checkpoint(&ctx, point);
+            [prefix_value, entry_value, local, projected].map(|value| replay.is_sail_bitvector(value))
+        };
+        assert_eq!(branch_marks(base.clone()), [false, false, false, false]);
+        assert_eq!(branch_marks(left.clone()), [true, true, false, false]);
+        assert_eq!(branch_marks(right.clone()), [true, true, false, false]);
+        let mut replay = Solver::from_checkpoint(&ctx, left);
+        replay.mark_bitvector(local);
+        replay.mark_bitvector(projected);
+        let modified = checkpoint(&mut replay);
+        assert_eq!(branch_marks(modified), [true, true, true, true]);
+        assert_eq!(branch_marks(right), [true, true, false, false]);
+        assert_eq!(branch_marks(candidate), [true, true, false, false]);
+    }
+
+    #[test]
+    fn shared_suffix_preserves_repeated_definition_for_projection_check() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let base = checkpoint(&mut solver);
+        let value = solver.define_const(Bool(false), SourceLoc::unknown());
+        checkpoint(&mut solver);
+        solver.add(Def::DefineConst(value, Bool(true)));
+        let restored = base.with_suffix_from(&base, &checkpoint(&mut solver));
+        assert_eq!(restored.project_encoding_guard(&base), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "候选与辅助基点必须共享迹祖先")]
+    fn shared_suffix_rejects_unrelated_ancestor() {
+        let candidate = Trace::<B64>::new().checkpoint(0);
+        let unrelated = Trace::new().checkpoint(0);
+        candidate.append_suffix_to(&unrelated, &[]).count();
+    }
+
+    #[test]
     fn isolated_checkpoint_preserves_definitions_and_rebases_only_new_constraints() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -6615,7 +6936,8 @@ impl<B> Trace<B> {
         head_prefix: Option<Arc<TraceHead<B>>>,
         tail: Arc<Option<Trace<B>>>,
     ) -> Self {
-        Self { checkpoints, head, event_guards: Vec::new(), head_prefix, projected: None, tail }
+        Self { checkpoints, head, event_guards: Vec::new(), sealed_head: None, head_prefix, projected: None, tail }
+            .seal()
     }
 }
 
@@ -6687,13 +7009,13 @@ fn estimated_tail_bytes<B: BV>(tail: &Arc<Option<Trace<B>>>, seen: &mut HashSet<
         if let Some(projected) = &trace.projected {
             bytes += error_snapshot::Segment::estimated_bytes(projected, seen);
         }
-        if let Some(prefix) = &trace.head_prefix {
-            if seen.insert(Arc::as_ptr(prefix) as usize) {
+        for head in trace.head_prefix.iter().chain(&trace.sealed_head) {
+            if seen.insert(Arc::as_ptr(head) as usize) {
                 bytes += std::mem::size_of::<TraceHead<B>>()
-                    + prefix.events.capacity() * std::mem::size_of::<Event<B>>()
-                    + prefix.events.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>()
-                    + prefix.event_guards.capacity() * std::mem::size_of::<(usize, Exp<Sym>)>()
-                    + prefix
+                    + head.events.capacity() * std::mem::size_of::<Event<B>>()
+                    + head.events.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>()
+                    + head.event_guards.capacity() * std::mem::size_of::<(usize, Exp<Sym>)>()
+                    + head
                         .event_guards
                         .iter()
                         .map(|(_, guard)| crate::executor::stats::memory_stats::exp_heap_bytes(guard))

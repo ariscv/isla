@@ -996,6 +996,89 @@ pub(super) mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn shared_suffix_restores_signatures_in_original_order() {
+        use crate::smt::{checkpoint, configure_tastic, Config, Context, Tactic};
+
+        configure_tastic(Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        for signatures in [
+            &[0_u64][..],
+            &[0xe220a8397b1dcdaf, 0x910a2dec89025cc1],
+            &[
+                0x5c98ca2f20a938dc,
+                0x51594c06845a31cd,
+                0x5c981f1c32a014be,
+                0xa71ac142b2e3abbf,
+                0xf3008ff6990250d7,
+                0x8441d8045d0e0736,
+                0xd3d1ddfda4aae33b,
+                0x705e20b9b9e2e35f,
+                0xca7890569df3c997,
+                0x84459c5981031b0e,
+                0x101870419433104c,
+                0x70756bc35bd3f729,
+                0x23abf9cae34fb88f,
+                0x79b88b4898b39eb6,
+                0x4616cfa2eaffcd18,
+                0x890f92745d646696,
+                0xc66a070e986cfc38,
+                0x177f880ebb242f3e,
+                0xac8da0e868e16b0a,
+                0x43e4e0c488371820,
+                0x17c2a4b45f6e67d2,
+                0x4c1a2ca3389d09ec,
+                0xd081196045b0a484,
+                0x7bb6d1b7a4e435a3,
+                0xccae990d36b575c6,
+                0x7cd4c2007f3b675a,
+                0xcd77a12c3c8826cf,
+                0xf7ab3b9064bcae98,
+                0x79dc7c1e377c9eb1,
+                0xa46abafcc2967b68,
+                0x2f01113e25cc90e,
+                0x7e45e9a654a5bb02,
+            ],
+        ] {
+            let mut solver = Solver::<B64>::new(&context);
+            let root = checkpoint(&mut solver);
+            let mut prefix = root.clone();
+            let members: Vec<_> = (0..signatures.len()).collect();
+            let mut originals: Vec<_> = members
+                .iter()
+                .map(|&index| {
+                    let mut solver = Solver::from_checkpoint(&context, root.clone());
+                    solver.add_event(crate::smt::Event::Instr(Val::I64(index as i64)));
+                    checkpoint(&mut solver)
+                })
+                .collect();
+            prefix.reserve_shared_suffix(&mut originals);
+            let mut solver = Solver::from_checkpoint(&context, prefix.clone());
+            let symbol = solver.define_const(smtlib::Exp::Bool(true), loc);
+            solver.cycle_count();
+            let mut frame = LocalFrame::new(Name::from_u32(0), &[], &Ty::Unit, None, &[]).with_shared_path_roots(
+                &members,
+                signatures.len(),
+                Arc::from([]),
+                prefix,
+                originals,
+            );
+            let siblings = frame.restore_entries(&mut solver).unwrap();
+            let paths: Vec<_> = std::iter::once((frame, checkpoint(&mut solver))).chain(siblings).collect();
+            assert_eq!(paths.iter().map(|(frame, _)| frame.path_signature()).collect::<Vec<_>>(), signatures);
+            for (index, (frame, point)) in paths.into_iter().enumerate() {
+                assert!(!frame.has_shared_entries());
+                assert!(matches!(point.trace().as_ref().unwrap().to_vec().as_slice(), [
+                    crate::smt::Event::Cycle,
+                    crate::smt::Event::Smt(smtlib::Def::DefineConst(value, smtlib::Exp::Bool(true)), ..),
+                    crate::smt::Event::Instr(Val::I64(encoding)),
+                ] if *value == symbol && *encoding == index as i64));
+                assert_eq!(Solver::from_checkpoint(&context, point).get_cycle_count(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn frozen_and_resumed_frames_share_heavy_state_until_written() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Frame<'static, B64>>();

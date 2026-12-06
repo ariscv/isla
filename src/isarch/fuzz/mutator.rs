@@ -3,33 +3,14 @@ use super::{corpus::ClassIdentity, Mutator};
 use crate::isarch::{resident::ResidentPath, target::Target};
 use isla_lib::{
     bitvector::BV,
-    executor::samples::{
-        mutation::{PathMutator, ReadPreference},
-        Sample,
-    },
+    executor::samples::{mutation::PathMutator, Sample},
     ir::SharedState,
-    smt::{
-        smtlib::{bits64, Exp},
-        Context, Model, Solver, Sym,
-    },
+    smt::{Context, Model, Solver},
 };
 use rand::RngCore;
 use rand_chacha::ChaCha8Rng;
 use serde_json::Value;
 use std::cell::RefCell;
-
-/// 对参与守卫的 RISC-V 64 位读取，在其取值为有效叶页表项时限制物理页号。
-fn prefer_leaf_ppn(read: &Exp<Sym>, width: u32) -> Option<ReadPreference> {
-    if width != 64 {
-        return None;
-    }
-    let valid = Exp::Eq(Box::new(Exp::Extract(0, 0, Box::new(read.clone()))), Box::new(bits64(1, 1)));
-    let permissions = Exp::Neq(Box::new(Exp::Extract(2, 1, Box::new(read.clone()))), Box::new(bits64(2, 2)));
-    let leaf =
-        Exp::Neq(Box::new(Exp::Bvand(Box::new(read.clone()), Box::new(bits64(0xa, 64)))), Box::new(bits64(0, 64)));
-    let when = Exp::And(Box::new(valid), Box::new(Exp::And(Box::new(permissions), Box::new(leaf))));
-    Some(ReadPreference { when, bits: 46..54, value: bits64(0, 8) })
-}
 
 pub struct SolverMutator<'a, 'ctx, 'ir, B: BV> {
     pub path: &'a ResidentPath<B>,
@@ -38,7 +19,6 @@ pub struct SolverMutator<'a, 'ctx, 'ir, B: BV> {
     solver: RefCell<Solver<'ctx, B>>,
     mutator: RefCell<PathMutator<B>>,
     pub changes: RefCell<Vec<Value>>,
-    pub ppn_overflow_retained_for_class: RefCell<bool>,
 }
 impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
     pub fn new(
@@ -56,7 +36,6 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             solver: RefCell::new(solver),
             mutator: RefCell::new(mutator),
             changes: RefCell::new(Vec::new()),
-            ppn_overflow_retained_for_class: RefCell::new(false),
         }
     }
 }
@@ -69,8 +48,6 @@ impl<B: BV> Mutator for SolverMutator<'_, '_, '_, B> {
         assert_eq!(identity.path_signature, self.path.signature);
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
-        let avoid_overflow = record["avoid_known_ppn_overflow"].as_bool().expect("A/B 请求必须携带 PPN 偏好开关");
-        mutator.read_preference = (avoid_overflow && self.target.arch_name() == "riscv").then_some(prefer_leaf_ppn);
         let changed = mutator
             .generate(
                 &self.path.path,
@@ -85,7 +62,6 @@ impl<B: BV> Mutator for SolverMutator<'_, '_, '_, B> {
         if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
             eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
         }
-        *self.ppn_overflow_retained_for_class.borrow_mut() = mutator.read_preference_conflicts_with_class;
         changed.map(|changed| {
             *self.changes.borrow_mut() = changed.changes;
             let mut sample = changed.sample;
@@ -101,29 +77,5 @@ impl<B: BV> Mutator for SolverMutator<'_, '_, '_, B> {
             sample.ret_val.clear();
             sample
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use isla_lib::bitvector::b64::B64;
-    use isla_lib::smt::smtlib::{bits64, Exp};
-    use isla_lib::smt::{Config, SmtResult};
-    use isla_lib::source_loc::SourceLoc;
-
-    #[test]
-    fn riscv_preference_selects_only_valid_leaf_entries() {
-        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        let context = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&context);
-        assert!(prefer_leaf_ppn(&bits64(3, 32), 32).is_none());
-        for (flags, leaf) in [(0, false), (1, false), (2, false), (3, true), (5, false), (9, true), (15, true)] {
-            let preference = prefer_leaf_ppn(&bits64(0x003f_c000_0000_0000 | flags, 64), 64).unwrap();
-            assert_eq!(preference.bits, 46..54);
-            assert_eq!(preference.value, bits64(0, 8));
-            let condition = Exp::Eq(Box::new(preference.when), Box::new(Exp::Bool(leaf)));
-            assert!(matches!(solver.check_sat_with(&condition, SourceLoc::unknown()), SmtResult::Sat));
-        }
     }
 }

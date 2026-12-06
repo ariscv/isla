@@ -289,7 +289,6 @@ fn p1b_path_aliases_start_at_one() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        avoid_known_ppn_overflow: false,
         feedback: true,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
@@ -304,7 +303,7 @@ fn p1b_path_aliases_start_at_one() {
 }
 
 #[test]
-fn reconfirm_rejects_changed_path_state_and_rank() {
+fn reconfirm_rejects_changed_path_and_state() {
     let sample = example_sample();
     let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm");
     std::fs::create_dir_all(&output).unwrap();
@@ -313,16 +312,14 @@ fn reconfirm_rejects_changed_path_state_and_rank() {
     for (field, expected) in [
         ("path_signature", "样本 10 的路径签名改变"),
         ("result", "样本 10 的 result 改变"),
-        ("class_id", "样本 10 的类号为 1，当前规范守卫排序为 0"),
         ("terminal", "样本 10 的 terminal 改变"),
         ("unaccepted", "样本 10 未被任何路径接纳"),
     ] {
         let mut changed = row.clone();
-        let mut parent = sample.clone();
+        let parent = sample.clone();
         match field {
             "path_signature" => changed["path_signature"] = json!(124),
             "result" => changed["sample"]["result"] = json!({"bool":false}),
-            "class_id" => parent.class_id = Some(1),
             "terminal" => changed["sample"]["terminal"] = json!({"SailException":{"throw_location":"fixture:42"}}),
             "unaccepted" => (),
             _ => unreachable!(),
@@ -337,6 +334,89 @@ fn reconfirm_rejects_changed_path_state_and_rank() {
         .unwrap();
         assert_eq!(error, format!("语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：{expected}"));
     }
+}
+
+#[test]
+fn reconfirm_导入子集时重排原始类号() {
+    let mut sample = example_sample();
+    sample.class_id = Some(3);
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm-subset");
+    std::fs::create_dir_all(&output).unwrap();
+    let row = json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":sample});
+
+    let directory = super::corpus::Directory::reconfirm("场景", &[sample], &[Some(row)], &output).unwrap();
+    assert_eq!(directory.classes.values().collect::<Vec<_>>(), vec![&(0, 10)]);
+    let seed_map: Value = serde_json::from_reader(std::fs::File::open(output.join("seed-map.json")).unwrap()).unwrap();
+    assert_eq!(
+        seed_map,
+        json!([{"scene":"场景","identity":{"scenario_config_id":"场景","path_signature":123,"guard_vector":"0"},"path_signature":123,"guard_vector":"0","class_id":0,"source_class_id":3,"corpus_sample_id":10}])
+    );
+}
+
+#[test]
+fn reconfirm_拒绝同一路径复用源类号() {
+    let mut first = example_sample();
+    first.class_id = Some(3);
+    let mut second = first.clone();
+    second.sample_id = 11;
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm-source-class");
+    std::fs::create_dir_all(&output).unwrap();
+    let first_row =
+        json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":first});
+    let second_row =
+        json!({"path_signature":123,"guard_vector":"1","guard_unique":true,"post_unique":true,"sample":second});
+
+    let error =
+        super::corpus::Directory::reconfirm("场景", &[first, second], &[Some(first_row), Some(second_row)], &output)
+            .err()
+            .unwrap();
+
+    assert_eq!(error, "语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：样本 11 的源类号重复");
+}
+
+#[test]
+fn replay_按源类号定位父样本后记录本地类号() {
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/replay-local-class");
+    std::fs::create_dir_all(&output).unwrap();
+    let mutations = output.join("mutations.json");
+    let inputs = output.join("mutants.jsonl");
+    let record = json!({"sample_id":0,"operator":"M1","parent_path_signature":123,"parent_class_id":3,
+        "address":4096,"old_value":1,"new_value":129,"bits":[7]});
+    super::io::write_json(&mutations, &json!([record]));
+
+    let mut source = example_sample();
+    source.class_id = Some(3);
+    source.pre_registers.insert("fcsr".into(), json!({"bits":"0"}));
+    source.isa_state.insert("fcsr".into(), "0".into());
+    let mut local = source.clone();
+    local.class_id = Some(0);
+    let mut witness = local.clone();
+    witness.sample_id = 0;
+    witness.pre_memory[0].value = Some(129);
+    super::io::write_lines(&inputs, &[witness]);
+    let options = Options {
+        mode: Mode::ReplayLog,
+        scenario: "场景".into(),
+        corpus: Some("unused".into()),
+        inputs: Some(inputs),
+        mutations: Some(mutations),
+        output,
+        random_seed: 0,
+        budget: Some(1),
+        fuzz_producers: None,
+        class_limit: None,
+        control_percent: 0,
+        certify_all: false,
+        avoid_known_ppn_overflow: false,
+        feedback: false,
+        known_bug_policy: KnownBugPolicy::Filter,
+        difftest: None,
+    };
+
+    let (samples, records, _) = super::replay::prepare(&options, &[local], &[source]);
+
+    assert_eq!(samples.len(), 1);
+    assert_eq!(records[0]["parent_class_id"], 0);
 }
 
 #[test]
@@ -394,7 +474,6 @@ fn session_rejects_old_corpus_missing_isa_state() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        avoid_known_ppn_overflow: false,
         feedback: true,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
@@ -450,7 +529,6 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        avoid_known_ppn_overflow: false,
         feedback: true,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
@@ -494,7 +572,6 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        avoid_known_ppn_overflow: false,
         feedback: true,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,

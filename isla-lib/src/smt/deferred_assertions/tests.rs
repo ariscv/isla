@@ -90,14 +90,18 @@ fn verify_prefix(solver: &Solver<B64>) {
     let point = Checkpoint {
         num: state.entry.num + 1,
         next_var: solver.next_var,
-        trace: Arc::new(Some(Trace {
-            checkpoints: state.entry.num,
-            head: definitions,
-            event_guards: Vec::new(),
-            head_prefix: None,
-            projected: None,
-            tail: state.entry.trace.clone(),
-        })),
+        trace: Arc::new(Some(
+            Trace {
+                checkpoints: state.entry.num,
+                head: definitions,
+                event_guards: Vec::new(),
+                sealed_head: None,
+                head_prefix: None,
+                projected: None,
+                tail: state.entry.trace.clone(),
+            }
+            .seal(),
+        )),
         cycles: 0,
     };
     let mut replay = Solver::<B64>::from_checkpoint(solver.ctx, point);

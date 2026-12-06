@@ -608,6 +608,7 @@ impl Results<'_> {
 pub(super) fn run<B: BV>(
     options: &Options,
     corpus: &[Sample],
+    source_corpus: &[Sample],
     directory: &Directory,
     paths: &[ResidentPath<B>],
     facts: &[FastFacts],
@@ -618,6 +619,13 @@ pub(super) fn run<B: BV>(
     threads: usize,
 ) -> (Vec<Sample>, Vec<Value>, Vec<Option<Value>>, Value) {
     let started = Instant::now();
+    let feedback_platform = options.difftest.as_ref().and_then(|config| {
+        config.profile.is_file().then(|| {
+            serde_json::from_reader(std::fs::File::open(&config.profile).expect("读取反馈平台配置失败"))
+                .expect("反馈平台配置协议错误")
+        })
+    });
+    let feedback_platform = feedback_platform.as_ref();
     {
         let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
         let initial_identities = corpus
@@ -628,7 +636,7 @@ pub(super) fn run<B: BV>(
             corpus
                 .iter()
                 .zip(&initial_identities)
-                .map(|(sample, identity)| super::feedback::extract(sample, identity))
+                .map(|(sample, identity)| super::feedback::extract(sample, identity, feedback_platform))
                 .collect()
         } else {
             initial_identities
@@ -670,7 +678,7 @@ pub(super) fn run<B: BV>(
         let (controls, control_records) = if options.control_percent > 0 {
             let mut replay_options = options.clone();
             replay_options.mode = Mode::ReplayLog;
-            let (samples, records, audit) = super::replay::prepare(&replay_options, corpus);
+            let (samples, records, audit) = super::replay::prepare(&replay_options, corpus, source_corpus);
             super::io::write_json(&options.output.join("control-input-audit.json"), &audit);
             (samples, records)
         } else {
@@ -842,7 +850,6 @@ pub(super) fn run<B: BV>(
                                 let identity = &classes[target_index];
                                 let neighbor = target_index != parent_index;
                                 let mut record = json!({"sample_id":id,"operator":if neighbor {"B"} else {"A"},"form":if neighbor {"neighbor"} else {"within_class"},"parent_sample_id":parent.sample_id,"parent_path_signature":parent.path_signature,"parent_class_id":parent.class_id,"target_identity":identity});
-                                record["avoid_known_ppn_overflow"] = json!(options.avoid_known_ppn_overflow);
                                 record["parent_corpus_entry"] = json!({"identity":parent_identity,"input_id":entry.input_id});
                                 if use_neighbor && !neighbor {
                                     record["schedule_reason"] = json!("邻类额度已用完");
@@ -865,8 +872,6 @@ pub(super) fn run<B: BV>(
                                     )
                                 });
                                 mutator.try_mutate(&job.parent, &job.record, &mut job.rng).map(|sample| {
-                                    job.record["ppn_overflow_retained_for_class"] =
-                                        json!(*mutator.ppn_overflow_retained_for_class.borrow());
                                     job.record["changes"] = json!(*mutator.changes.borrow());
                                     (sample, job.record, Some(parent_entry))
                                 })
@@ -924,7 +929,7 @@ pub(super) fn run<B: BV>(
                         let feature = actual.as_ref().map(|identity| {
                             if options.feedback {
                                 let concrete_sample = serde_json::from_value(judged.as_ref().unwrap()["sample"].clone()).unwrap();
-                                super::feedback::extract(&concrete_sample, identity)
+                                super::feedback::extract(&concrete_sample, identity, feedback_platform)
                             } else {
                                 Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None }
                             }
@@ -1037,11 +1042,6 @@ pub(super) fn run<B: BV>(
         );
         super::io::write_lines(&options.output.join("feedback-observations.jsonl"), &results.observations);
         super::io::write_lines(&options.output.join("schedule-scores.jsonl"), &preparation.scores);
-        super::io::write_json(
-            &options.output.join("ppn-preference-summary.json"),
-            &json!({"enabled":options.avoid_known_ppn_overflow,"guided_requests":preparation.attempts,
-                "retained_for_class":results.records.iter().filter(|r| r["ppn_overflow_retained_for_class"] == true).count()}),
-        );
         super::io::write_lines(&options.output.join("certified.jsonl"), &results.certificates);
         (
             results.samples,

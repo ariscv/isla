@@ -48,7 +48,7 @@ use crate::error::ExecError;
 use crate::ir;
 use crate::ir::Val;
 use crate::log;
-use crate::primop_util::replace_mixed_bits;
+use crate::primop_util::{length_bits, replace_mixed_bits, smt_value};
 use crate::probe;
 use crate::smt::smtlib::{bits64, Def, Exp};
 use crate::smt::{Event, Model, ModelVal, ReadOpts, SmtResult, Solver, Sym, WriteOpts};
@@ -380,6 +380,9 @@ pub struct Memory<B> {
     regions: Vec<Region<B>>,
     client_info: Option<Box<dyn MemoryCallbacks<B>>>,
     symbolic_layout: state::SymbolicMemoryLayout,
+    // 通用内存沿用符号地址自身位宽检查排除区域，目标内存使用声明的位宽。
+    address_width: Option<u32>,
+    byte_order: MemoryByteOrder,
 }
 
 static DEFAULT_REGION_NAME: &str = "default";
@@ -420,12 +423,43 @@ enum ReadSource<'a, B> {
 
 mod sequential;
 mod state;
-pub use sequential::{install_seq_memory, SeqMemory};
+pub use sequential::{install_seq_memory, install_seq_memory_with_order, MemoryByteOrder, SeqMemory};
 pub use state::SymbolicMemorySlot;
 
 impl<B: BV> Memory<B> {
     pub fn new() -> Self {
-        Memory { regions: Vec::new(), client_info: None, symbolic_layout: Default::default() }
+        Memory {
+            regions: Vec::new(),
+            client_info: None,
+            symbolic_layout: Default::default(),
+            address_width: None,
+            byte_order: MemoryByteOrder::Little,
+        }
+    }
+
+    pub fn set_address_layout(&mut self, address_width: u32, byte_order: MemoryByteOrder) {
+        assert!(address_width > 0, "内存地址位宽必须为正");
+        self.address_width = Some(address_width);
+        self.byte_order = byte_order;
+    }
+
+    fn address_mask(&self) -> Address {
+        u64::MAX >> (64 - self.address_width.unwrap_or(64).min(64))
+    }
+
+    fn symbolic_region_address(&self, address: Sym, solver: &Solver<B>) -> (Exp<Sym>, u32) {
+        let width = solver.length(address).expect("地址必须是位向量");
+        let projected = width.min(self.address_width.unwrap_or(64)).min(64);
+        (project_address(project_address(Exp::Var(address), width, projected), projected, 64), projected)
+    }
+
+    fn address_exp(&self, address: &Val<B>, solver: &mut Solver<B>) -> Result<Exp<Sym>, ExecError> {
+        let loc = SourceLoc::unknown();
+        let exp = smt_value(address, loc)?;
+        match self.address_width {
+            Some(target_width) => Ok(project_address(exp, length_bits(address, solver, loc)?, target_width)),
+            None => Ok(exp),
+        }
     }
 
     pub fn regions(&self) -> &[Region<B>] {
@@ -552,11 +586,13 @@ impl<B: BV> Memory<B> {
 
     pub fn read_initial(&self, address: Address, bytes: u32) -> Result<Val<B>, ExecError> {
         let mut byte_vec: Vec<u8> = Vec::with_capacity(bytes as usize);
-        for i in address..(address + u64::from(bytes)) {
-            byte_vec.push(self.read_initial_byte(i)?)
+        let mask = self.address_mask();
+        for offset in 0..bytes {
+            byte_vec.push(self.read_initial_byte(address.wrapping_add(u64::from(offset)) & mask)?)
         }
-
-        reverse_endianness(&mut byte_vec);
+        if self.byte_order == MemoryByteOrder::Little {
+            byte_vec.reverse();
+        }
 
         if byte_vec.len() <= 8 {
             Ok(Val::Bits(B::from_bytes(&byte_vec)))
@@ -574,8 +610,7 @@ impl<B: BV> Memory<B> {
         include_region: impl Fn(&Region<B>) -> bool,
         solver: &mut Solver<B>,
     ) -> Result<Overlap, ExecError> {
-        let width = solver.length(address).expect("地址必须是位向量");
-        let addr_exp = project_region_address(Exp::Var(address), width);
+        let (addr_exp, width) = self.symbolic_region_address(address, solver);
         let structural_upper = OnceCell::new();
         let regions: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp, width)
             .filter(|(_, region, _)| include_region(region))
@@ -594,7 +629,7 @@ impl<B: BV> Memory<B> {
             if let Some(bits) = solver.structural_bits(address) {
                 let address = bits
                     .iter()
-                    .take(64)
+                    .take(width as usize)
                     .enumerate()
                     .fold(0, |address, (index, bit)| address | (u64::from(*bit) << index));
                 return Ok(Overlap::Unique(address));
@@ -618,7 +653,8 @@ impl<B: BV> Memory<B> {
 
         // 自约束回调负责排除区域时不请求拆分；其余调用方检查全部实际访问字节。
         if check_excluded {
-            let allowed = smt_excluded_constraint(&self.regions, &Var(address), bytes, solver)
+            let access_address = self.address_exp(&Val::Symbolic(address), solver)?;
+            let allowed = smt_excluded_constraint(&self.regions, &access_address, bytes, solver)
                 .expect("已选中的排除区域必须生成约束");
             // 无合法候选时无需拆分地址，交给符号读写追加排除约束并返回访问错误。
             match solver.structural_bool(&allowed) {
@@ -687,12 +723,11 @@ impl<B: BV> Memory<B> {
         let callback_constrains =
             !opts.is_ifetch && self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_reads());
         let concrete_addr = match address {
-            Val::Bits(address) => address.lower_u64(),
+            Val::Bits(address) => address.lower_u64() & self.address_mask(),
             Val::Symbolic(address) => {
                 let info = SourceLoc::unknown();
-                // 只用低 64 位解析区域，后端和读事件仍收到原始地址。
-                let width = solver.length(*address).expect("读地址必须是位向量");
-                let addr_exp = project_region_address(Exp::Var(*address), width);
+                // 用目标地址解析区域，后端和读事件仍收到原始地址。
+                let (addr_exp, width) = self.symbolic_region_address(*address, solver);
                 let selected: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp, width).collect();
                 let split =
                     || ExecError::SymbolicLength(if tag { "read_memt_address" } else { "read_mem_address" }, info);
@@ -771,7 +806,7 @@ impl<B: BV> Memory<B> {
             _ => return Err(ExecError::Type("Non bitvector address in read".to_string(), SourceLoc::unknown())),
         };
 
-        if excluded_concrete_hit(&self.regions, concrete_addr, bytes) {
+        if excluded_concrete_hit(&self.regions, concrete_addr, bytes, self.address_mask()) {
             return Err(ExecError::BadRead("excluded memory region"));
         }
         let Some(region) = self
@@ -828,12 +863,51 @@ impl<B: BV> Memory<B> {
         match self.resolve_read(&address, bytes, solver, tag, &opts)? {
             ReadSource::Backend(region) => self.read_symbolic(read_kind, address, bytes, solver, tag, opts, region),
             ReadSource::Concrete(start, contents) => {
-                read_concrete(contents, read_kind, start, address, bytes, solver, tag, opts, "concrete")
+                self.read_concrete(contents, read_kind, start, address, bytes, solver, tag, opts)
             }
             ReadSource::Constrained(generator) => {
                 Ok(read_constrained(generator, read_kind, address, bytes, solver, tag, opts))
             }
             ReadSource::Custom(start, device) => device.read(read_kind, start, bytes, solver, tag),
+        }
+    }
+
+    fn read_concrete(
+        &self,
+        memory: &HashMap<Address, u8>,
+        read_kind: Val<B>,
+        address: Address,
+        event_address: Val<B>,
+        bytes: u32,
+        solver: &mut Solver<B>,
+        tag: bool,
+        opts: ReadOpts,
+    ) -> Result<Val<B>, ExecError> {
+        if bytes > 8 {
+            return Err(ExecError::BadRead("Concrete read more than 8 bytes"));
+        }
+        let mask = self.address_mask();
+        let mut byte_vec: Vec<u8> = (0..bytes)
+            .map(|offset| *memory.get(&(address.wrapping_add(u64::from(offset)) & mask)).unwrap_or(&0))
+            .collect();
+        if self.byte_order == MemoryByteOrder::Little {
+            byte_vec.reverse();
+        }
+        log!(log::MEMORY, &format!("Read concrete: {:?}", byte_vec));
+        let value = Val::Bits(B::from_bytes(&byte_vec));
+        solver.add_memory_read_event(Event::ReadMem {
+            value: value.clone(),
+            read_kind,
+            address: event_address,
+            bytes,
+            tag_value: None,
+            opts,
+            region: "concrete",
+        });
+        if tag {
+            Ok(make_bv_bit_pair(value, Val::Bits(B::zeros(1))))
+        } else {
+            Ok(value)
         }
     }
 
@@ -874,7 +948,7 @@ impl<B: BV> Memory<B> {
         }
         let access_bytes = bytes.max(1);
         let concrete_addr = match &address {
-            Val::Bits(address) => Some(address.lower_u64()),
+            Val::Bits(address) => Some(address.lower_u64() & self.address_mask()),
             Val::Symbolic(symbol) => {
                 let callback_writes =
                     self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_writes());
@@ -903,7 +977,7 @@ impl<B: BV> Memory<B> {
         };
         let request = WriteRequest { kind, address, data, bytes, tag, opts };
         if let Some(address) = concrete_addr {
-            if excluded_concrete_hit(&self.regions, address, access_bytes) {
+            if excluded_concrete_hit(&self.regions, address, access_bytes, self.address_mask()) {
                 return Err(ExecError::BadWrite("excluded memory region").into());
             }
             if let Some(Region::Custom(_, contents)) = self
@@ -958,7 +1032,7 @@ impl<B: BV> Memory<B> {
             let value = Val::Symbolic(solver.declare_bitvector(8 * bytes, SourceLoc::unknown()));
             let constrained = self.regions.iter().any(|region| matches!(region, Region::Excluded(_)));
             if constrained {
-                let addr_exp = crate::primop_util::smt_value(&address, SourceLoc::unknown())?;
+                let addr_exp = self.address_exp(&address, solver)?;
                 let not_overlap = smt_excluded_constraint(&self.regions, &addr_exp, bytes, solver)
                     .expect("存在排除区域时必须生成排除约束");
                 solver.add(Def::Assert(not_overlap));
@@ -1009,7 +1083,7 @@ impl<B: BV> Memory<B> {
         } else if let Some(c) = &self.client_info {
             c.symbolic_write_exclusion(&self.regions, &request.address, access_bytes, solver)
         } else {
-            let addr_exp = crate::primop_util::smt_value(&request.address, info)?;
+            let addr_exp = self.address_exp(&request.address, solver)?;
             smt_excluded_constraint(&self.regions, &addr_exp, access_bytes, solver)
         };
         if let Some(allowed) = exclusion {
@@ -1073,11 +1147,11 @@ fn read_uses_backend<B>(region: &Region<B>, array_reads: bool) -> bool {
     }
 }
 
-fn project_region_address(address: Exp<Sym>, width: u32) -> Exp<Sym> {
-    if width > 64 {
-        Exp::Extract(63, 0, Box::new(address))
-    } else if width < 64 {
-        Exp::ZeroExtend(64 - width, Box::new(address))
+fn project_address(address: Exp<Sym>, width: u32, target_width: u32) -> Exp<Sym> {
+    if width > target_width {
+        Exp::Extract(target_width - 1, 0, Box::new(address))
+    } else if width < target_width {
+        Exp::ZeroExtend(target_width - width, Box::new(address))
     } else {
         address
     }
@@ -1113,16 +1187,17 @@ fn symbolic_region_matches<'a, B>(
 
 /// 访问起点已在区域内，或沿模地址空间到区域起点的距离小于访问长度，即触碰区域。
 /// 这一判断等价于逐字节检查，且不会为超大访问长度线性枚举。
-fn access_overlaps(range: &Range<Address>, address: Address, bytes: u32) -> bool {
+fn access_overlaps(range: &Range<Address>, address: Address, bytes: u32, mask: Address) -> bool {
     bytes != 0
         && range.start < range.end
-        && (range.contains(&address) || range.start.wrapping_sub(address) < u64::from(bytes))
+        && range.start <= mask
+        && (range.contains(&address) || (range.start.wrapping_sub(address) & mask) < u64::from(bytes))
 }
 
 /// 具体地址（读或写）是否落在任一判死区域内。
-fn excluded_concrete_hit<B: BV>(regions: &[Region<B>], address: Address, bytes: u32) -> bool {
+fn excluded_concrete_hit<B: BV>(regions: &[Region<B>], address: Address, bytes: u32, mask: Address) -> bool {
     regions.iter().any(|region| match region {
-        Region::Excluded(range) => access_overlaps(range, address, bytes),
+        Region::Excluded(range) => access_overlaps(range, address, bytes, mask),
         _ => false,
     })
 }
@@ -1260,17 +1335,6 @@ fn smt_disjoint_ranges<'a, B: BV>(
     Some(allowed)
 }
 
-fn reverse_endianness(bytes: &mut [u8]) {
-    if bytes.len() <= 2 {
-        bytes.reverse()
-    } else {
-        let (bytes_upper, bytes_lower) = bytes.split_at_mut(bytes.len() / 2);
-        reverse_endianness(bytes_upper);
-        reverse_endianness(bytes_lower);
-        bytes.rotate_left(bytes.len() / 2)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn read_constrained<B: BV>(
     generator: &dyn Fn(&mut Solver<B>) -> Sym,
@@ -1297,48 +1361,6 @@ fn read_constrained<B: BV>(
         make_bv_bit_pair(value, Val::Bits(B::zeros(1)))
     } else {
         value
-    }
-}
-
-fn read_concrete<B: BV>(
-    memory: &HashMap<Address, u8>,
-    read_kind: Val<B>,
-    address: Address,
-    event_address: Val<B>,
-    bytes: u32,
-    solver: &mut Solver<B>,
-    tag: bool,
-    opts: ReadOpts,
-    region: &'static str,
-) -> Result<Val<B>, ExecError> {
-    let mut byte_vec: Vec<u8> = Vec::with_capacity(bytes as usize);
-    for i in address..(address + u64::from(bytes)) {
-        byte_vec.push(*memory.get(&i).unwrap_or(&0))
-    }
-
-    reverse_endianness(&mut byte_vec);
-
-    if byte_vec.len() <= 8 {
-        log!(log::MEMORY, &format!("Read concrete: {:?}", byte_vec));
-
-        let value = Val::Bits(B::from_bytes(&byte_vec));
-        solver.add_memory_read_event(Event::ReadMem {
-            value,
-            read_kind,
-            address: event_address,
-            bytes,
-            tag_value: None,
-            opts,
-            region,
-        });
-        if tag {
-            Ok(make_bv_bit_pair(Val::Bits(B::from_bytes(&byte_vec)), Val::Bits(B::zeros(1))))
-        } else {
-            Ok(Val::Bits(B::from_bytes(&byte_vec)))
-        }
-    } else {
-        // TODO: Handle reads > 64 bits
-        Err(ExecError::BadRead("Concrete read more than 8 bytes"))
     }
 }
 
@@ -1390,6 +1412,69 @@ mod tests {
         fn clone_dyn(&self) -> Box<dyn Send + Sync + CustomRegion<B64>> {
             Box::new(self.clone())
         }
+    }
+
+    #[test]
+    fn 大端窄地址数组写与纯标签写共享投影() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let loc = SourceLoc::unknown();
+        let mut memory = Memory::new();
+        memory.add_concrete_region(0x24..0x26, HashMap::from([(0x24, 0xab), (0x25, 0xcd)]));
+        install_seq_memory_with_order(&mut memory, 8, MemoryByteOrder::Big, &mut solver, false);
+        let address = |num| Val::Bits(B64::new(num, 64));
+        let read = memory.read(Val::Unit, address(0x124), Val::I128(2), &mut solver, false, ReadOpts::ifetch());
+        assert_eq!(read.unwrap(), Val::Bits(B64::new(0xabcd, 16)));
+
+        memory
+            .write(Val::Unit, address(0x1ff), Val::Bits(B64::new(0x1234, 16)), &mut solver, None, WriteOpts::default())
+            .unwrap();
+        memory.write_tag(Val::Unit, address(0x2ff), Val::Bits(B64::new(1, 1)), &mut solver).unwrap();
+        let read = |addr, bytes, tag, solver: &mut Solver<B64>| {
+            memory.read(Val::Unit, addr, Val::I128(bytes), solver, tag, ReadOpts::default()).unwrap()
+        };
+        let wrapped_byte = smt_value(&read(address(0), 1, false, &mut solver), loc).unwrap();
+        assert!(solver
+            .check_sat_with(&Exp::Neq(Box::new(wrapped_byte), Box::new(bits64(0x34, 8))), loc)
+            .is_unsat()
+            .unwrap());
+        let symbol = solver.declare_bitvector(64, loc);
+        solver.assert_eq(Exp::Var(symbol), bits64(0x3ff, 64));
+        let Val::Struct(pair) = read(Val::Symbolic(symbol), 2, true, &mut solver) else {
+            panic!("标签读应返回数据和标签")
+        };
+        assert_eq!(solver.check_sat(loc), SmtResult::Sat);
+        for (field, value) in [(ir::BV_BIT_LEFT, bits64(0x1234, 16)), (ir::BV_BIT_RIGHT, bits64(1, 1))] {
+            let actual = smt_value(&pair[&field], loc).unwrap();
+            assert!(solver.check_sat_with(&Exp::Neq(Box::new(actual), Box::new(value)), loc).is_unsat().unwrap());
+        }
+    }
+
+    #[test]
+    fn 窄地址投影后的具体符号值在设备写前报告宿主边界() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let mut config = Config::new();
+        config.solver_options.no_smt = true;
+        let context = Context::new(config);
+        let mut solver = Solver::<B64>::new(&context);
+        let mut memory = Memory::new();
+        memory.set_address_layout(16, MemoryByteOrder::Little);
+        memory.add_region(Region::Custom(0x1002..0x1004, Box::new(TestDevice(B64::zeros(16)))));
+        let symbol = solver.define_bitvector(bits64(0x1_1002, 64), SourceLoc::unknown());
+        for address in [Val::Bits(B64::new(0x1_1002, 64)), Val::Symbolic(symbol)] {
+            let result = memory.write_request(
+                Val::Unit,
+                address,
+                None,
+                &mut solver,
+                Some(Val::Bits(B64::new(1, 1))),
+                WriteOpts::default(),
+                true,
+            );
+            assert!(matches!(result, Err(MemoryWriteError::HostIo)));
+        }
+        assert!(solver.trace().to_vec().iter().all(|event| !event.is_memory_write()));
     }
 
     #[test]

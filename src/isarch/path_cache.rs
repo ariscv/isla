@@ -234,7 +234,7 @@ mod tests {
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
                 load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
-            assert_eq!(loaded.manifest.schema_version, 10);
+            assert_eq!(loaded.manifest.schema_version, CACHE_SCHEMA_VERSION);
             assert_eq!(loaded.manifest.normal_paths, 0);
             assert_eq!(loaded.manifest.model_exception_paths, 1);
             let restored = &loaded.paths[0].path;
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn 双编码_完整快照_target_与文件损坏检查() {
-        use super::super::target::RV64;
+        use super::super::input_plan_tests::TestTarget;
         use isla_lib::{
             bitvector::BV,
             executor::samples::SamplePath,
@@ -420,16 +420,12 @@ mod tests {
         };
         smt::configure_tastic(smt::Tactic::Qfaufbv);
         let shared = SharedState::<B64>::empty(Symtab::new());
-        let mut target = RV64::default();
+        let mut target = TestTarget::default();
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
         let symbol = solver.declare_const(Ty::BitVec(8), SourceLoc::unknown());
         target.pre_state_mut().insert(Name::from_u32(0), Val::Symbolic(symbol));
-        target.platform = super::super::target::riscv::RiscvPlatformConfig::from_merged_toml(
-            &"[[pma_regions]]\nname='generic'\nbase=0\nsize='symbolic'\nattr='ram'".parse().unwrap(),
-        )
-        .unwrap();
-        target.model_bindings.push(("pma_regions.generic.size".into(), symbol));
+        target.bindings.push(("devices.timer.limit".into(), symbol));
         solver.add_event(smt::Event::Fork(
             u64::from(u32::MAX) + 1,
             symbol,
@@ -483,9 +479,8 @@ mod tests {
         assert_eq!(a.capture(&json.paths[0].checkpoint), b.capture(&bin.paths[0].checkpoint));
         assert_eq!(a.segments, b.segments);
         assert_eq!(json.facts, bin.facts);
-        let mut restored = RV64::default();
-        restored.platform = target.platform.clone();
-        assert_eq!(json.manifest.pma_sizes, vec![("generic".to_string(), symbol.as_u32())]);
+        let mut restored = TestTarget::default();
+        assert_eq!(json.manifest.model_bindings, vec![("devices.timer.limit".to_string(), symbol.as_u32())]);
         restore_target(&json.manifest, &mut restored);
         assert_eq!(target.pre_state().get(&Name::from_u32(0)), restored.pre_state().get(&Name::from_u32(0)));
         assert_eq!(target.model_bindings(), restored.model_bindings());
@@ -501,6 +496,45 @@ mod tests {
             .is_err())
         };
         let manifest = fs::read(directory.join("manifest.json")).unwrap();
+        let original: Value = serde_json::from_slice(&manifest).unwrap();
+        for invalid in [
+            json!([["devices.timer.limit", symbol.as_u32()], ["devices.timer.limit", symbol.as_u32()]]),
+            json!([["devices.timer.limit", symbol.as_u32() + 1]]),
+        ] {
+            let mut corrupted = original.clone();
+            corrupted["model_bindings"] = invalid;
+            fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
+            reject();
+        }
+        let duplicate_key =
+            format!("{{\"model_bindings\":[],{}", std::str::from_utf8(&manifest).unwrap().strip_prefix('{').unwrap());
+        fs::write(directory.join("manifest.json"), duplicate_key).unwrap();
+        reject();
+
+        let mut legacy = original;
+        legacy["schema_version"] = json!(10);
+        legacy.as_object_mut().unwrap().remove("model_bindings").unwrap();
+        legacy["pma_sizes"] = json!([["ram.first", symbol.as_u32()]]);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        for encoding in [Encoding::Json, Encoding::Bin] {
+            use super::super::target::{riscv::RiscvPlatformConfig, RV64};
+            let loaded =
+                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            assert_eq!(loaded.manifest.schema_version, 10);
+            assert_eq!(loaded.manifest.completeness, "complete");
+            assert_eq!(loaded.manifest.model_bindings, vec![("pma_regions.ram.first.size".into(), symbol.as_u32())]);
+            assert_eq!(loaded.paths.len(), 1);
+            assert_eq!(loaded.paths[0].signature, 42);
+            assert_eq!(loaded.paths[0].path.result, Val::Bits(B64::new(7, 8)));
+            assert_eq!(loaded.facts, json.facts);
+            let mut rv = RV64::<B64>::default();
+            rv.platform = RiscvPlatformConfig::from_merged_toml(
+                &"[[pma_regions]]\nname='ram.first'\nbase=0\nsize='symbolic'\nattr='ram'".parse().unwrap(),
+            )
+            .unwrap();
+            restore_target(&loaded.manifest, &mut rv);
+            assert_eq!(rv.model_bindings(), &[("pma_regions.ram.first.size".into(), symbol)]);
+        }
         let mut changed: Value = serde_json::from_slice(&manifest).unwrap();
         changed["schema_version"] = json!(1);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
@@ -518,6 +552,62 @@ mod tests {
         fs::write(directory.join("paths.json"), &data).unwrap();
         fs::remove_file(directory.join("segments.bin")).unwrap();
         reject();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn 零路径快照不写出没有声明的模型绑定() {
+        use super::super::{
+            solve_summary::SolveSummary,
+            target::{riscv::RiscvPlatformConfig, RV64},
+        };
+        use isla_lib::smt::Sym;
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let mut target = RV64::<B64>::default();
+        target.platform = RiscvPlatformConfig::from_merged_toml(
+            &"[[pma_regions]]\nname='ram.first'\nbase=0\nsize='symbolic'\nattr='ram'".parse().unwrap(),
+        )
+        .unwrap();
+        let key = "pma_regions.ram.first.size";
+        target.restore_model_bindings(&[(key.into(), Sym::from_u32(19))]).unwrap();
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "output/path-cache/zero-path-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let stages = Stages::new(None, Instant::now());
+        save(
+            &Options {
+                write: Some(directory.clone()),
+                format: vec![Encoding::Json, Encoding::Bin],
+                ..Default::default()
+            },
+            "generic",
+            &[],
+            &[],
+            &shared,
+            &target,
+            &SolveSummary::default().json(),
+            &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+            &mut Timing::default(),
+            &stages,
+        );
+        let loaded = load(&directory, Encoding::Bin, true, &shared, "generic", &stages);
+        assert!(loaded.manifest.model_bindings.is_empty());
+        assert!(loaded.paths.is_empty());
+        let mut restored = RV64::<B64>::default();
+        restored.platform = target.platform;
+        restore_target(&loaded.manifest, &mut restored);
+        assert!(restored.model_bindings().is_empty());
+        let mut corrupted: Value = serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        corrupted["model_bindings"] = json!([[key, 19]]);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            load(&directory, Encoding::Bin, true, &shared, "generic", &stages)
+        }))
+        .err()
+        .expect("零路径缓存必须拒绝未声明的绑定");
+        assert_eq!(error.downcast_ref::<String>().unwrap(), "缓存引用未声明的常量 v19");
         fs::remove_dir_all(directory).unwrap();
     }
 }
@@ -576,7 +666,7 @@ impl Stages {
 }
 
 // schema 10 移除模型异常过滤统计，分片格式沿用既有布局。
-const CACHE_SCHEMA_VERSION: u32 = 10;
+pub(super) const CACHE_SCHEMA_VERSION: u32 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -727,7 +817,7 @@ pub struct Manifest<B> {
     #[serde(default)]
     pub execution_error_paths: u64,
     pub pre_state: Vec<(Name, dto::value::Val<B>)>,
-    pub pma_sizes: Vec<(String, u32)>,
+    pub model_bindings: Vec<(String, u32)>,
     pub names: NameEnvironment,
 }
 
@@ -863,9 +953,33 @@ pub fn load_for_judge<B: BV>(
 }
 
 fn read_manifest(dir: &Path) -> (Instant, Value) {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct ManifestVisitor;
+    impl<'de> Visitor<'de> for ManifestVisitor {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("路径缓存清单对象")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut entries: M) -> Result<Value, M::Error> {
+            let mut manifest = serde_json::Map::new();
+            while let Some((key, value)) = entries.next_entry::<String, Value>()? {
+                if key == "model_bindings" && manifest.contains_key(&key) {
+                    return Err(M::Error::duplicate_field("model_bindings"));
+                }
+                manifest.insert(key, value);
+            }
+            Ok(Value::Object(manifest))
+        }
+    }
+
     let started = Instant::now();
-    let raw = serde_json::from_reader(File::open(dir.join("manifest.json")).expect("缓存 manifest 缺失，目录尚未发布"))
-        .expect("缓存 manifest 损坏");
+    let file = File::open(dir.join("manifest.json")).expect("缓存 manifest 缺失，目录尚未发布");
+    let mut deserializer = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    let raw = serde::Deserializer::deserialize_map(&mut deserializer, ManifestVisitor).expect("缓存 manifest 损坏");
+    deserializer.end().expect("缓存 manifest 损坏");
     (started, raw)
 }
 
@@ -876,9 +990,17 @@ fn load_inner<B: BV>(
     current: Option<(&SharedState<B>, &str)>,
     stages: &Stages,
     allow_uncertified: bool,
-    (started, raw): (Instant, Value),
+    (started, mut raw): (Instant, Value),
 ) -> Loaded<B> {
-    assert_eq!(raw["schema_version"], json!(CACHE_SCHEMA_VERSION), "缓存 schema 不兼容，请重新生成缓存");
+    match raw["schema_version"].as_u64() {
+        Some(version) if version == u64::from(CACHE_SCHEMA_VERSION) => (),
+        Some(10) => {
+            let manifest = raw.as_object_mut().expect("缓存清单应为对象");
+            let bindings = super::target::riscv::legacy_cache_bindings(manifest);
+            assert!(manifest.insert("model_bindings".into(), json!(bindings)).is_none(), "旧缓存重复声明绑定");
+        }
+        _ => assert_eq!(raw["schema_version"], json!(CACHE_SCHEMA_VERSION), "缓存 schema 不兼容，请重新生成缓存"),
+    }
     assert!(
         raw["valid"] != json!(false) && raw["errors"]["valid"] != json!(false),
         "路径缓存结果作废，拒绝用于 judge、--check-samples 或 fuzz：{}",
@@ -967,7 +1089,7 @@ fn load_inner<B: BV>(
         "缓存 manifest 路径清单不同"
     );
     let started = Instant::now();
-    PathValidator::validate_read(&manifest.names, &manifest.pre_state, &manifest.pma_sizes, &segments, &paths);
+    PathValidator::validate_read(&manifest.names, &manifest.pre_state, &manifest.model_bindings, &segments, &paths);
     timing.validate_seconds = started.elapsed().as_secs_f64();
     stages.record("cache_validate", timing.validate_seconds, json!({"paths":paths.len(),"segments":segments.len()}));
     let started = Instant::now();
@@ -1007,16 +1129,16 @@ fn load_inner<B: BV>(
 
 pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>) {
     assert_eq!(target.pre_state().len(), 0, "缓存读入前 Target 前态必须为空");
-    assert!(target.model_bindings().is_empty(), "缓存读入前 PMA 绑定必须为空");
+    assert!(target.model_bindings().is_empty(), "缓存读入前模型绑定必须为空");
     for (name, value) in &manifest.pre_state {
         assert!(target.pre_state_mut().insert(*name, value.clone().into()).is_none(), "缓存前态重复");
     }
-    // 兼容旧 schema：pma_sizes 保存 region 名，Target 使用完整输出键。
-    let bindings = manifest
-        .pma_sizes
-        .iter()
-        .map(|(name, sym)| (format!("pma_regions.{name}.size"), Sym::from_u32(*sym)))
-        .collect::<Vec<_>>();
+    if manifest.path_signatures.is_empty() {
+        assert!(manifest.model_bindings.is_empty(), "零路径缓存没有模型绑定的声明作用域");
+        return;
+    }
+    let bindings =
+        manifest.model_bindings.iter().map(|(key, sym)| (key.clone(), Sym::from_u32(*sym))).collect::<Vec<_>>();
     target.restore_model_bindings(&bindings).expect("缓存模型绑定与当前 target 配置不匹配");
 }
 

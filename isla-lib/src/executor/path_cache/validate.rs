@@ -312,11 +312,19 @@ pub struct PathValidator<'a, B> {
     pending: Vec<usize>,
     signatures: HashSet<u64>,
     pre_state: &'a [(Name, Val<B>)],
-    pma: &'a [(String, u32)],
+    model_bindings: &'a [(String, u32)],
 }
 
 impl<'a, B: BV> PathValidator<'a, B> {
-    pub fn new(names: &'a NameEnvironment, pre_state: &'a [(Name, Val<B>)], pma: &'a [(String, u32)]) -> Self {
+    pub fn new(
+        names: &'a NameEnvironment,
+        pre_state: &'a [(Name, Val<B>)],
+        model_bindings: &'a [(String, u32)],
+    ) -> Self {
+        let mut keys = HashSet::new();
+        for (key, _) in model_bindings {
+            assert!(keys.insert(key), "缓存模型绑定键重复");
+        }
         Self {
             state: Validator {
                 names,
@@ -332,18 +340,18 @@ impl<'a, B: BV> PathValidator<'a, B> {
             pending: Vec::new(),
             signatures: HashSet::new(),
             pre_state,
-            pma,
+            model_bindings,
         }
     }
 
     pub fn validate_read(
         names: &'a NameEnvironment,
         pre_state: &'a [(Name, Val<B>)],
-        pma: &'a [(String, u32)],
+        model_bindings: &'a [(String, u32)],
         segments: &'a [LinkedSegment<B>],
         paths: &[CachedPath<B>],
     ) {
-        let mut validator = Self::new(names, pre_state, pma);
+        let mut validator = Self::new(names, pre_state, model_bindings);
         validator.state.legacy_sorts = Some(LegacySorts { segments, position: None });
         for segment in segments {
             validator.segment(segment);
@@ -353,9 +361,12 @@ impl<'a, B: BV> PathValidator<'a, B> {
         }
         // 空缓存可以保留符号前态，此时没有任何路径为原型值提供声明作用域。
         if paths.is_empty() {
+            validator.select_scope(None);
+            for (_, symbol) in model_bindings {
+                validator.state.constant(*symbol);
+            }
             for (_, value) in pre_state {
                 if let Some((data, len, cap)) = value.legacy_sym_bits() {
-                    validator.select_scope(None);
                     validator.state.reject_sym_bits(data, len, cap);
                 }
             }
@@ -510,10 +521,8 @@ impl<'a, B: BV> PathValidator<'a, B> {
             validator.name(*n);
             validator.value(v);
         }
-        let mut pma_names = HashSet::new();
-        for (n, s) in self.pma {
-            assert!(pma_names.insert(n), "缓存 PMA 名字重复");
-            validator.constant(*s);
+        for (_, symbol) in self.model_bindings {
+            validator.constant(*symbol);
         }
         if let Some(max) = validator.max_used {
             assert!(path.checkpoint.next_var > max, "缓存 next_var 未超过已用 Sym：{max}");
@@ -525,6 +534,13 @@ impl<'a, B: BV> PathValidator<'a, B> {
 mod tests {
     use super::*;
     use crate::{bitvector::b64::B64, source_loc::SourceLoc};
+
+    #[test]
+    #[should_panic(expected = "缓存引用未声明的常量 v19")]
+    fn 零路径仍拒绝未声明的模型绑定() {
+        let names = NameEnvironment { symbols: vec![], mangled_names: vec![], enums: vec![], files: vec![] };
+        PathValidator::<B64>::validate_read(&names, &[], &[("devices.timer.limit".into(), 19)], &[], &[]);
+    }
 
     #[test]
     fn rec94_validate_exp() {
