@@ -1,9 +1,11 @@
 //! 查询资源边界：事务内复用完整约束前缀，事务外保留既有策略及显式增量范围。
 use super::*;
+use std::sync::Condvar;
 
 #[cfg(test)]
 thread_local! {
     static TEST_OBLIGATION_SELECTORS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(super) static TEST_ADMISSION_WAITING: Cell<Option<std::sync::mpsc::Sender<()>>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -11,34 +13,86 @@ pub(super) fn take_test_obligation_selectors() -> Vec<usize> {
     TEST_OBLIGATION_SELECTORS.take()
 }
 
-// 大型前缀的位向量搜索会同时构造大量子句。把其原生工作空间分批使用，
-// 其余执行线程仍可重写、查模型、寻找见证和进行普通查询。
-static PREFIX_SEARCHES: (std::sync::Mutex<usize>, std::sync::Condvar) =
-    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+// 大型前缀搜索和冻结认证共享原生工作空间额度。每个重型查询占一份额度。
+pub(super) const HEAVY_QUERY_CAPACITY: usize = 8;
+pub(super) static HEAVY_QUERIES: QueryAdmission = QueryAdmission::new(HEAVY_QUERY_CAPACITY);
 
-pub(super) struct PrefixSearch;
+pub(super) struct QueryAdmission {
+    capacity: usize,
+    active: Mutex<usize>,
+    changed: Condvar,
+}
 
-impl PrefixSearch {
-    pub(super) const CAPACITY: usize = 8;
+pub(super) struct QueryPermit<'a>(&'a QueryAdmission);
 
-    pub(super) fn acquire() -> Result<Self, SmtError> {
-        let mut active = PREFIX_SEARCHES.0.lock().unwrap();
-        while *active >= Self::CAPACITY {
+impl QueryAdmission {
+    const HEAVY_REPLAY_EVENTS: usize = 4096;
+
+    pub(super) const fn new(capacity: usize) -> Self {
+        assert!(capacity > 0);
+        Self { capacity, active: Mutex::new(0), changed: Condvar::new() }
+    }
+
+    pub(super) fn acquire(&self) -> Result<QueryPermit<'_>, SmtError> {
+        let mut active = self.active.lock().unwrap();
+        loop {
             if crate::executor::program_control::stopping() {
                 return Err(SmtError::ProgramStopped);
             }
-            (active, _) = PREFIX_SEARCHES.1.wait_timeout(active, Duration::from_millis(50)).unwrap();
+            if *active < self.capacity {
+                *active += 1;
+                return Ok(QueryPermit(self));
+            }
+            // 整场限时与信号沿用执行线程的停止协议。等待时释放准入锁。
+            #[cfg(test)]
+            if let Some(waiting) = TEST_ADMISSION_WAITING.take() {
+                let _ = waiting.send(());
+            }
+            (active, _) = self.changed.wait_timeout(active, Duration::from_millis(20)).unwrap();
         }
-        *active += 1;
-        Ok(Self)
+    }
+
+    pub(super) fn with_certification_context<T>(
+        &self,
+        source: &Context,
+        replay_events: usize,
+        run: impl FnOnce(&Context) -> T,
+    ) -> Result<T, SmtError> {
+        if crate::executor::program_control::stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        let _permit = if replay_events >= Self::HEAVY_REPLAY_EVENTS { Some(self.acquire()?) } else { None };
+        // 认证器及其 Context 先销毁，随后才归还额度。结果不得借用该 Context。
+        let context = Context::from_config(Rc::clone(&source.config));
+        Ok(run(&context))
+    }
+
+    #[cfg(test)]
+    pub(super) fn active(&self) -> usize {
+        *self.active.lock().unwrap()
     }
 }
 
-impl Drop for PrefixSearch {
+impl Drop for QueryPermit<'_> {
     fn drop(&mut self) {
-        let mut active = PREFIX_SEARCHES.0.lock().unwrap();
-        *active = active.checked_sub(1).expect("大型前缀搜索计数失衡");
-        PREFIX_SEARCHES.1.notify_one();
+        let mut active = self.0.active.lock().unwrap();
+        *active = active.checked_sub(1).expect("重型查询计数失衡");
+        self.0.changed.notify_one();
+    }
+}
+
+impl Context {
+    fn query_config(&self) -> impl Fn() -> Config + 'static {
+        let (options, validation) = (self.config.solver_options, self.config.validation);
+        let params = self.config.native_params.clone();
+        move || {
+            let mut config = Config::new();
+            (config.solver_options, config.validation) = (options, validation);
+            for (name, value) in &params {
+                config.set_param_value(name, value);
+            }
+            config
+        }
     }
 }
 
@@ -254,20 +308,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             return None;
         }
-        let (options, validation) = self.arm_context_options();
-        let timeout = self.ctx.native_timeout;
-        let rlimit = self.ctx.rlimit;
-        Some(move || {
-            let mut config = Config::new();
-            (config.solver_options, config.validation) = (options, validation);
-            if let Some(timeout) = timeout {
-                config.set_param_value("timeout", &timeout.as_millis().to_string());
-            }
-            if let Some(rlimit) = rlimit {
-                config.set_param_value("rlimit", &rlimit.to_string());
-            }
-            config
-        })
+        Some(self.ctx.query_config())
     }
 
     pub(crate) fn arm_error_queries(&self, count: usize) -> Option<ArmErrorQueries<'ctx, B>> {
@@ -372,7 +413,7 @@ impl<'ctx> QuerySolver<'ctx> {
     }
 
     pub(super) fn resource_budget(&self, override_limit: Option<u32>) -> Option<ResourceBudget> {
-        let limit = override_limit.or(self.ctx.rlimit)?;
+        let limit = override_limit.or(self.ctx.config.rlimit)?;
         let before = unsafe { proof_budget::resource_count(self.ctx, self.z3_solver).unwrap_or(0) };
         Some(ResourceBudget { limit, before })
     }
@@ -388,7 +429,7 @@ impl<'ctx> QuerySolver<'ctx> {
                 proof_budget::resource_count(self.ctx, self.z3_solver)
                     .is_some_and(|after| after.saturating_sub(budget.before) >= u64::from(budget.limit))
             });
-        z3_query_error(info, elapsed, self.ctx.native_timeout, reason, rlimit_exhausted)
+        z3_query_error(info, elapsed, self.ctx.config.native_timeout, reason, rlimit_exhausted)
     }
 
     /// 公式持有重放当时的 AST，后续恢复其它叶的常量绑定不影响此项。
@@ -521,7 +562,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     z3_solver: new_z3_solver(
                         self.ctx.z3_ctx,
                         config.tactic.as_c_str(),
-                        self.seed.map(|seed| (config.seed_param, seed)),
+                        self.seed.value().map(|seed| (config.seed_param, seed)),
                     ),
                     prefix: Vec::new(),
                     base_len: 0,
@@ -534,7 +575,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let fresh = new_z3_solver(
                         self.ctx.z3_ctx,
                         config.tactic.as_c_str(),
-                        self.seed.map(|seed| (config.seed_param, seed)),
+                        self.seed.value().map(|seed| (config.seed_param, seed)),
                     );
                     Z3_solver_dec_ref(self.ctx.z3_ctx, reusable.z3_solver);
                     reusable.z3_solver = fresh;
@@ -594,8 +635,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
         unsafe {
-            let z3_solver =
-                new_z3_solver(ctx.z3_ctx, config.tactic.as_c_str(), self.seed.map(|seed| (config.seed_param, seed)));
+            let z3_solver = new_z3_solver(
+                ctx.z3_ctx,
+                config.tactic.as_c_str(),
+                self.seed.value().map(|seed| (config.seed_param, seed)),
+            );
             QuerySolver::with_assertions(ctx, z3_solver, assertions)
         }
     }
@@ -605,8 +649,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let ctx = self.ctx.z3_ctx;
         if config.tactic != Tactic::Default
             || self.incremental_checks
-            || self.ctx.proof
-            || self.ctx.unsat_core
+            || self.ctx.config.proof
+            || self.ctx.config.unsat_core
             || target.is_some_and(|ast| !large_query_dag(ctx, &[ast.z3_ast]))
         {
             return None;
@@ -626,7 +670,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             let enum_ite = sat_lowering_fragment(self.ctx, assertions)?;
             let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
-            set_z3_solver_seed(ctx, z3_solver, self.seed.map(|seed| (config.seed_param, seed)));
+            set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
             Some(QuerySolver::with_assertions(self.ctx, z3_solver, assertions))
         })
     }
@@ -638,7 +682,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let z3_solver = new_z3_solver(
                 self.ctx.z3_ctx,
                 config.tactic.as_c_str(),
-                self.seed.map(|seed| (config.seed_param, seed)),
+                self.seed.value().map(|seed| (config.seed_param, seed)),
             );
             let query = QuerySolver::with_assertions(self.ctx, z3_solver, assertions);
             if let Some(limit) = limit {
@@ -1239,7 +1283,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let fresh = new_z3_solver(
                 self.ctx.z3_ctx,
                 config.tactic.as_c_str(),
-                self.seed.map(|seed| (config.seed_param, seed)),
+                self.seed.value().map(|seed| (config.seed_param, seed)),
             );
             if stable_len > 0 {
                 let base =

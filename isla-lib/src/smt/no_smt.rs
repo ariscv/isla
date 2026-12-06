@@ -33,7 +33,7 @@ pub fn options() -> SolverOptions {
 
 impl<B: BV> Solver<'_, B> {
     pub fn no_smt(&self) -> bool {
-        self.ctx.solver_options.no_smt
+        self.ctx.config.solver_options.no_smt
     }
 
     /// 候选验证返回 None 表示未查询、未认证；Some 保留实际判定或未完成查询的原因。

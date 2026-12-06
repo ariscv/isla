@@ -1011,6 +1011,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             .unwrap();
                         let direct = self
                             .ctx
+                            .config
                             .solver_options
                             .finite_domain_ground_eval
                             .then(|| {

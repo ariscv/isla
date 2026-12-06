@@ -92,7 +92,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         names: SmtDumpNames,
     ) -> Self {
         let mut solver = Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Smtlib2(names), None, false);
-        solver.replay(num, trace);
+        solver.replay(num, trace, false).unwrap();
         solver.next_var = next_var;
         solver
     }
@@ -506,7 +506,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let fresh = super::new_z3_solver(
                 self.ctx.z3_ctx,
                 config.tactic.as_c_str(),
-                self.seed.map(|seed| (config.seed_param, seed)),
+                self.seed.value().map(|seed| (config.seed_param, seed)),
             );
             let params = Z3_mk_params(self.ctx.z3_ctx);
             Z3_params_inc_ref(self.ctx.z3_ctx, params);
@@ -541,7 +541,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 String::new()
             };
             Z3_solver_dec_ref(self.ctx.z3_ctx, fresh);
-            serde_json::json!({"result":if result==Z3_L_TRUE {"sat"} else if result==Z3_L_FALSE {"unsat"} else {"unknown"},"check_milliseconds":wall_ms,"setup_milliseconds":setup_ms,"statistics_before":before,"statistics_after":after,"reason_unknown":reason,"timeout_ms":timeout_ms,"seed":self.seed,"assertions":count as usize + assumptions.len(),"scopes":0,"same_context":true,"same_ast":true})
+            serde_json::json!({"result":if result==Z3_L_TRUE {"sat"} else if result==Z3_L_FALSE {"unsat"} else {"unknown"},"check_milliseconds":wall_ms,"setup_milliseconds":setup_ms,"statistics_before":before,"statistics_after":after,"reason_unknown":reason,"timeout_ms":timeout_ms,"seed":self.seed.value(),"assertions":count as usize + assumptions.len(),"scopes":0,"same_context":true,"same_ast":true})
         }
     }
 }

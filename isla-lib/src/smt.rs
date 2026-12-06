@@ -64,6 +64,7 @@ use std::io::Write;
 use std::mem;
 use std::path::Path;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1299,6 +1300,7 @@ pub struct Config {
     pub solver_options: SolverOptions,
     pub(crate) validation: bool,
     z3_cfg: Z3_config,
+    native_params: Vec<(String, String)>,
     rlimit: Option<u32>,
     native_timeout: Option<Duration>,
     proof: bool,
@@ -1324,6 +1326,7 @@ impl Config {
         unsafe {
             Config {
                 z3_cfg: Z3_mk_config(),
+                native_params: Vec::new(),
                 solver_options,
                 validation: false,
                 rlimit: None,
@@ -1369,6 +1372,7 @@ impl Config {
             }
             _ => (),
         }
+        self.native_params.push((id.to_owned(), value.to_owned()));
         let id = CString::new(id).unwrap();
         let value = CString::new(value).unwrap();
         unsafe { Z3_set_param_value(self.z3_cfg, id.as_ptr(), value.as_ptr()) }
@@ -1395,17 +1399,17 @@ pub fn global_set_param_value(id: &str, value: &str) {
 
 /// Context is a wrapper around `Z3_context`.
 pub struct Context {
-    solver_options: SolverOptions,
-    validation: bool,
+    config: Rc<Config>,
     z3_ctx: Z3_context,
-    rlimit: Option<u32>,
-    native_timeout: Option<Duration>,
-    proof: bool,
-    unsat_core: bool,
     enum_cache: RefCell<HashMap<EnumSortKey, Enum>>,
     join_selectors: RefCell<HashMap<Z3_ast, usize>>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CONTEXT_LIFETIMES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {
@@ -1424,7 +1428,13 @@ unsafe extern "C" fn z3_error_handler(ctx: Z3_context, code: ErrorCode) {
 }
 
 impl Context {
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(config: Config) -> Self {
+        Self::from_config(Rc::new(config))
+    }
+
+    fn from_config(config: Rc<Config>) -> Self {
+        #[cfg(test)]
+        TEST_CONTEXT_LIFETIMES.set((TEST_CONTEXT_LIFETIMES.get().0 + 1, TEST_CONTEXT_LIFETIMES.get().1));
         static VERSION_CHECK: std::sync::Once = std::sync::Once::new();
         VERSION_CHECK.call_once(|| {
             let (mut major, mut minor, mut build, mut revision) = (0, 0, 0, 0);
@@ -1434,16 +1444,12 @@ impl Context {
                 "运行时 Z3 版本 {major}.{minor}.{build}.{revision} 低于最低版本 {min_major}.{min_minor}.{min_build}.{min_revision}");
         });
         unsafe {
-            let z3_ctx = Z3_mk_context_rc(cfg.z3_cfg);
+            // Z3 从原生配置复制上下文参数，多个独立 Context 可以沿用同一份配置。
+            let z3_ctx = Z3_mk_context_rc(config.z3_cfg);
             Z3_set_error_handler(z3_ctx, Some(z3_error_handler));
             Context {
-                solver_options: cfg.solver_options,
-                validation: cfg.validation,
+                config,
                 z3_ctx,
-                rlimit: cfg.rlimit,
-                native_timeout: cfg.native_timeout,
-                proof: cfg.proof,
-                unsat_core: cfg.unsat_core,
                 enum_cache: RefCell::new(HashMap::new()),
                 join_selectors: RefCell::default(),
                 structural_bools: RefCell::default(),
@@ -1453,8 +1459,8 @@ impl Context {
     }
 
     fn has_unbounded_rewriting(&self) -> bool {
-        self.rlimit.is_none()
-            && self.native_timeout.is_none()
+        self.config.rlimit.is_none()
+            && self.config.native_timeout.is_none()
             && !CUSTOM_Z3_GLOBAL_PARAMS.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -1476,6 +1482,8 @@ impl Drop for Context {
         self.structural_bools.get_mut().clear(self.z3_ctx);
         self.small_simplifications.get_mut().clear(self.z3_ctx);
         unsafe { Z3_del_context(self.z3_ctx) }
+        #[cfg(test)]
+        TEST_CONTEXT_LIFETIMES.set((TEST_CONTEXT_LIFETIMES.get().0, TEST_CONTEXT_LIFETIMES.get().1 + 1));
     }
 }
 
@@ -2520,7 +2528,7 @@ pub struct Solver<'ctx, B> {
     func_decls: HashMap<Sym, FuncDecl<'ctx>>,
     enums: Enums<'ctx>,
     z3_solver: Z3_solver,
-    seed: Option<u32>,
+    seed: SolverSeed,
     incremental_checks: bool,
     region_query: Option<query::RegionQuery<'ctx>>,
     floating_point_seen: Cell<bool>,
@@ -3417,6 +3425,22 @@ unsafe fn set_z3_solver_seed(ctx: Z3_context, solver: Z3_solver, seed: Option<(&
     }
 }
 
+#[derive(Clone, Copy)]
+enum SolverSeed {
+    Unspecified,
+    Automatic(u32),
+    Explicit(u32),
+}
+
+impl SolverSeed {
+    fn value(self) -> Option<u32> {
+        match self {
+            Self::Unspecified => None,
+            Self::Automatic(seed) | Self::Explicit(seed) => Some(seed),
+        }
+    }
+}
+
 impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 同线程辅助求解可共享AST管理器；各Solver的断言仍相互独立。
     pub fn context(&self) -> &'ctx Context {
@@ -3435,7 +3459,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn new_with_symbol_namer(
         ctx: &'ctx Context,
         symbol_namer: Z3SymbolNamer,
-        seed: Option<u32>,
+        explicit_seed: Option<u32>,
         random_phase: bool,
     ) -> Self {
         #[cfg(test)]
@@ -3443,11 +3467,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let config = SMT_CONFIG.get().expect("SMT 尚未初始化，请在程序启动时调用 smt::configure_tastic");
         unsafe {
             // Default 使用原生 solver，其余策略仍显式指定 tactic；均不按 logic 限制枚举支持。
-            let seed = seed.or_else(|| (config.tactic != Tactic::Default).then(fresh_random_seed));
+            let seed = match explicit_seed {
+                Some(seed) => SolverSeed::Explicit(seed),
+                None if config.tactic != Tactic::Default => SolverSeed::Automatic(fresh_random_seed()),
+                None => SolverSeed::Unspecified,
+            };
             let z3_solver = if random_phase {
-                witness::random_phase_solver(ctx, seed.unwrap())
+                witness::random_phase_solver(ctx, seed.value().unwrap())
             } else {
-                new_z3_solver(ctx.z3_ctx, config.tactic.as_c_str(), seed.map(|value| (config.seed_param, value)))
+                new_z3_solver(
+                    ctx.z3_ctx,
+                    config.tactic.as_c_str(),
+                    seed.value().map(|value| (config.seed_param, value)),
+                )
             };
 
             Solver {
@@ -3489,6 +3521,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 transaction_footprint: crate::executor::stats::region_progress::enabled()
                     .then(transaction::TransactionFootprint::default),
                 finite_prefix: ctx
+                    .config
                     .solver_options
                     .finite_domain_enumeration
                     .then(|| finite_domain::PrefixIndex::new(ctx)),
@@ -3518,7 +3551,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(crate) fn arm_context_options(&self) -> (SolverOptions, bool) {
-        (self.ctx.solver_options, self.ctx.validation)
+        (self.ctx.config.solver_options, self.ctx.config.validation)
     }
 
     pub(crate) fn next_join_symbol(&self) -> u32 {
@@ -3584,7 +3617,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Eq(_, _) => Ast::mk_eq(&operands[0], &operands[1]),
             Neq(_, _) => {
                 let equality = operands[0].mk_eq(&operands[1]);
-                rewrite::apply(equality, self.ctx.solver_options.bv_rewrite).mk_not()
+                rewrite::apply(equality, self.ctx.config.solver_options.bv_rewrite).mk_not()
             }
             And(..) => Ast::mk_and(&operands[0], &operands[1]),
             Or(..) => Ast::mk_or(&operands[0], &operands[1]),
@@ -3712,7 +3745,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 &operands[3],
             ),
         };
-        Ok::<_, std::convert::Infallible>(rewrite::apply(ast, self.ctx.solver_options.bv_rewrite))
+        Ok::<_, std::convert::Infallible>(rewrite::apply(ast, self.ctx.config.solver_options.bv_rewrite))
         }).unwrap()
     }
 
@@ -3753,7 +3786,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     self.translate_exp(exp)
                 };
                 let ast = self.translate_exp(guard).ite(&data(left), &data(right));
-                return rewrite::apply(ast, self.ctx.solver_options.bv_rewrite);
+                return rewrite::apply(ast, self.ctx.config.solver_options.bv_rewrite);
             }
         }
         if let Exp::Extract(hi, lo, operand) = exp {
@@ -4350,7 +4383,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     //     log!(log::VERBOSE, format!("Spent {:?} resetting {} {}", self.reset_duration, removed as f32 / total as f32, removedv as f32 / totalv as f32));
     // }
 
-    fn replay(&mut self, num: usize, trace: Arc<Option<Trace<B>>>) {
+    fn replay(&mut self, num: usize, trace: Arc<Option<Trace<B>>>, interruptible: bool) -> Result<(), SmtError> {
         // Some extra work would be required to replay on top of
         // another trace, so until we need to do that we'll check it's
         // empty:
@@ -4370,6 +4403,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let trace_events = trace.as_ref().as_ref().map(finite_domain::TraceEvents::new);
         for (segment, trace) in checkpoints.into_iter().rev().enumerate() {
             for (offset, event) in trace.head_events().enumerate() {
+                if interruptible && crate::executor::program_control::stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
                 self.add_event_internal(event);
                 if let Some(prefix) = &mut self.finite_prefix {
                     prefix.push(segment, offset, event, trace_events.as_ref().unwrap(), &[]);
@@ -4377,44 +4413,49 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         self.trace.checkpoints = num;
-        self.trace.tail = trace
+        self.trace.tail = trace;
+        Ok(())
     }
 
     pub fn from_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::restore_checkpoint(ctx, point, ReplayMode::History)
+        Self::new(ctx).restore_checkpoint(point, ReplayMode::History, false).unwrap()
     }
 
     /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。
     pub fn from_observation_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::restore_checkpoint(ctx, point, ReplayMode::None)
+        Self::new(ctx).restore_checkpoint(point, ReplayMode::None, false).unwrap()
     }
 
     pub(crate) fn from_arm_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        let mut solver = Self::restore_checkpoint(ctx, point, ReplayMode::ArmEntry);
+        Self::new(ctx).restore_arm_checkpoint(point, false).unwrap()
+    }
+
+    fn restore_arm_checkpoint(self, point: Checkpoint<B>, interruptible: bool) -> Result<Self, SmtError> {
+        let mut solver = self.restore_checkpoint(point, ReplayMode::ArmEntry, interruptible)?;
         solver.arm_entry_end = solver.next_var;
-        solver
+        Ok(solver)
     }
 
     fn restore_checkpoint(
-        ctx: &'ctx Context,
+        mut self,
         Checkpoint { num, next_var, trace, cycles }: Checkpoint<B>,
         replay_mode: ReplayMode,
-    ) -> Self {
-        let mut solver = Solver::new(ctx);
-        solver.replay_mode = replay_mode;
-        solver.replay(num, trace);
-        solver.replay_mode = ReplayMode::None;
-        solver.next_var = next_var;
-        solver.cycles = cycles;
-        solver
+        interruptible: bool,
+    ) -> Result<Self, SmtError> {
+        self.replay_mode = replay_mode;
+        self.replay(num, trace, interruptible)?;
+        self.replay_mode = ReplayMode::None;
+        self.next_var = next_var;
+        self.cycles = cycles;
+        Ok(self)
     }
 
     pub fn exploration_on_unknown(&self) -> Option<crate::config::PathFailureAction> {
-        (!self.ctx.validation).then_some(self.ctx.solver_options.on_unknown)
+        (!self.ctx.config.validation).then_some(self.ctx.config.solver_options.on_unknown)
     }
 
     pub fn branch_checks_skipped(&self) -> bool {
-        self.ctx.solver_options.skip_branch_checks || self.no_smt()
+        self.ctx.config.solver_options.skip_branch_checks || self.no_smt()
     }
 
     pub fn check_sat_with(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> SmtResult {
@@ -4441,7 +4482,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 布尔恒值及推演可行性证明：复杂目标按成本选择完整快照，其余复用原查询。
     pub(crate) fn check_sat_with_for_bool(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> SmtResult {
-        if self.ctx.solver_options.skip_bool_proofs || (self.no_smt() && !self.ctx.solver_options.keep_bool_proofs) {
+        if self.ctx.config.solver_options.skip_bool_proofs
+            || (self.no_smt() && !self.ctx.config.solver_options.keep_bool_proofs)
+        {
             return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" });
         }
         let previous = self.deferred_region_queries;
@@ -4654,7 +4697,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
 
         let prefix_search = if fresh_prefix_solver {
-            match query::PrefixSearch::acquire() {
+            match query::HEAVY_QUERIES.acquire() {
                 Ok(search) => Some(search),
                 Err(error) => return Error(error),
             }
