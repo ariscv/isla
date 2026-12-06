@@ -59,6 +59,7 @@ impl RunnerRegistry {
     fn with_builtins() -> Self {
         let mut registry = Self::default();
         registry.register::<runners::xiangshan::XiangShanRunner>();
+        registry.register::<runners::ara::AraRunner>();
         registry
     }
 }

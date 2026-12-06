@@ -1,0 +1,453 @@
+//! Ara 的单指令测试程序、ELF 布局与双侧退出协议。
+use super::process::run_command;
+use super::{command_line, BuiltArtifact, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner};
+use crate::isarch::fuzz::platform::{
+    CliOverrides, DifftestObservation, MismatchVerdict, PlatformConfig, SideObservation, SideStatus,
+};
+use crate::isarch::isa::{riscv::EntryMode, LoweredCase};
+use goblin::elf::{header, program_header as ph, Elf};
+use isla_lib::executor::samples::Sample;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{atomic::AtomicBool, Arc, LazyLock},
+    time::Duration,
+};
+
+const RETIRED: u64 = 64;
+const INIT_TRAP: u64 = 65;
+const OBSERVATION_TRAP: u64 = 66;
+const UNKNOWN_TRAP: u64 = 67;
+const TRAP_BASE: u64 = 128;
+const GCC_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic", "-march=rv64gc", "-mabi=lp64d"];
+
+#[derive(Deserialize)]
+struct Harness {
+    vlen_bits: u32,
+    elen_bits: u32,
+    reserved: [toml::Value; 2],
+    ram_size: u64,
+    exit_address: u64,
+    max_cycles: u64,
+    timeout_seconds: u64,
+    entry_mode: EntryMode,
+}
+
+pub struct AraRunner {
+    config: Arc<PlatformConfig>,
+    load_window: [u64; 2],
+    ram_size: u64,
+    exit_address: u64,
+    spike_isa: String,
+    max_cycles: u64,
+    timeout: Duration,
+}
+
+impl AraRunner {
+    pub fn new(config: Arc<PlatformConfig>, overrides: &CliOverrides) -> Result<Self, String> {
+        let harness: Harness =
+            config.harness.clone().try_into().map_err(|e| format!("Ara 的 [platform.harness]：{e}"))?;
+        if overrides.entry_mode.unwrap_or(harness.entry_mode) != EntryMode::Mprv {
+            return Err("Ara 标量测试程序仅支持 M 态入口".into());
+        }
+        let parse = |index: usize| {
+            isla_lib::config::parse_u64_value(&harness.reserved[index], &format!("platform.harness.reserved[{index}]"))
+        };
+        let load_window = [parse(0)?, parse(1)?];
+        let max_cycles = overrides.max_cycles.unwrap_or(harness.max_cycles);
+        let timeout = overrides.timeout.unwrap_or(harness.timeout_seconds);
+        if harness.elen_bits != 64 || harness.vlen_bits < 128 || !harness.vlen_bits.is_power_of_two() {
+            return Err("Ara 要求 ELEN 为 64，VLEN 为至少 128 的二次幂".into());
+        }
+        if load_window[0] % 16 != 0
+            || load_window[0] >= load_window[1]
+            || load_window[0].checked_add(harness.ram_size).is_none_or(|end| end < load_window[1])
+            || harness.exit_address % 8 != 0
+            || max_cycles == 0
+            || timeout == 0
+        {
+            return Err("Ara 的装载窗口、退出地址或运行限额无效".into());
+        }
+        Ok(Self {
+            config,
+            load_window,
+            ram_size: harness.ram_size,
+            exit_address: harness.exit_address,
+            spike_isa: format!("rv64gcv_zfh_zvfh_zvl{}b", harness.vlen_bits),
+            max_cycles,
+            timeout: Duration::from_secs(timeout),
+        })
+    }
+
+    fn elf_image(&self, artifact: &BuiltArtifact) -> Result<(Vec<u8>, usize), String> {
+        let symbol = |name: &str| artifact.symbols.get(name).copied().ok_or_else(|| format!("Ara ELF 缺少符号 {name}"));
+        let tohost = symbol("tohost")?;
+        let fromhost = symbol("fromhost")?;
+        let bytes = fs::read(&artifact.elf).map_err(|e| format!("读取 Ara ELF 失败：{e}"))?;
+        let elf = Elf::parse(&bytes).map_err(|e| format!("解析 Ara ELF 失败：{e}"))?;
+        let [base, end] = self.load_window;
+        if !elf.is_64
+            || !elf.little_endian
+            || elf.header.e_machine != header::EM_RISCV
+            || elf.header.e_type != header::ET_EXEC
+            || elf.entry != base
+            || symbol("_start")? != base
+            || elf.program_headers.iter().any(|segment| matches!(segment.p_type, ph::PT_DYNAMIC | ph::PT_INTERP))
+        {
+            return Err("Ara ELF 必须是入口位于装载窗口起点的静态小端 RISC-V ELF64".into());
+        }
+        let loads = elf.program_headers.iter().filter(|segment| segment.p_type == ph::PT_LOAD).collect::<Vec<_>>();
+        if loads.iter().filter(|segment| segment.p_filesz != 0).map(|segment| segment.p_paddr).min() != Some(base)
+            || loads.iter().any(|segment| {
+                segment.p_vaddr != segment.p_paddr
+                    || segment.p_paddr < base
+                    || segment.p_paddr.checked_add(segment.p_memsz).is_none_or(|limit| limit > end)
+                    || segment.p_filesz > segment.p_memsz
+                    || segment.p_offset.checked_add(segment.p_filesz).is_none_or(|limit| limit > bytes.len() as u64)
+            })
+        {
+            return Err("Ara ELF 的 PT_LOAD 段超出装载窗口或文件范围".into());
+        }
+        let file_offset = |address: u64, size: u64, flags: u32| {
+            let limit = address.checked_add(size)?;
+            loads.iter().find_map(|segment| {
+                (segment.p_flags & flags == flags
+                    && address >= segment.p_vaddr
+                    && limit <= segment.p_vaddr + segment.p_filesz)
+                    .then(|| (segment.p_offset + (address - segment.p_vaddr)) as usize)
+            })
+        };
+        let payload = symbol("payload_ins")?;
+        if payload.checked_add(4) != Some(symbol("after_test")?) {
+            return Err("Ara ELF 的 after_test 必须紧随被测指令".into());
+        }
+        for name in ["_start", "payload_ins", "after_test", "init_trap", "test_trap", "_exit"] {
+            let address = symbol(name)?;
+            if address % 4 != 0 || file_offset(address, 4, ph::PF_X).is_none() {
+                return Err(format!("Ara ELF 的 {name} 必须按 4 字节对齐并位于可执行装载段"));
+            }
+        }
+        let stack_bottom = symbol("_stack_bottom")?;
+        let stack_top = symbol("_stack_top")?;
+        if stack_bottom % 16 != 0
+            || stack_bottom.checked_add(4096) != Some(stack_top)
+            || stack_top > tohost
+            || !loads.iter().any(|segment| {
+                segment.is_write()
+                    && stack_bottom >= segment.p_vaddr + segment.p_filesz
+                    && stack_top <= segment.p_vaddr + segment.p_memsz
+            })
+        {
+            return Err("Ara ELF 的栈必须位于可写的 NOLOAD 区域".into());
+        }
+        let mailbox = file_offset(tohost, 16, ph::PF_W).ok_or("Ara ELF 的 tohost/fromhost 不在可写文件装载段")?;
+        if tohost % 16 != 0 || tohost.checked_add(8) != Some(fromhost) || bytes[mailbox..mailbox + 16] != [0; 16] {
+            return Err("Ara ELF 的 tohost/fromhost 对齐、间距或初值错误".into());
+        }
+        let target = symbol("exit_target")?;
+        let selector = file_offset(target, 1, ph::PF_W).ok_or("Ara ELF 的退出选择字节不在可写文件装载段")?;
+        if target >= stack_bottom || bytes[selector] != 0 {
+            return Err("Ara ELF 的退出选择字节位置或初值错误".into());
+        }
+        Ok((bytes, selector))
+    }
+}
+
+impl RegisteredRunner for AraRunner {
+    const KEY: &'static str = "ara";
+
+    fn from_config(config: Arc<PlatformConfig>, overrides: &CliOverrides) -> Result<Self, String> {
+        Self::new(config, overrides)
+    }
+}
+
+fn access_address(case: &LoweredCase) -> u64 {
+    let instruction = &case.riscv().instruction;
+    let base = if instruction.base == 0 { 0 } else { case.registers[&format!("x{}", instruction.base)] };
+    base.wrapping_add_signed(i64::from(instruction.offset))
+}
+
+impl PlatformRunner for AraRunner {
+    fn emit_case(&self, case: &LoweredCase) -> Result<PreparedCase, String> {
+        let riscv = case.riscv();
+        if riscv.satp != 0 || riscv.status & (1 << 17) != 0 || !riscv.pmp_entries.is_empty() {
+            return Err("Ara 标量回放要求 M 态、satp=0、MPRV=0 和零项 PMP".into());
+        }
+        let address = access_address(case);
+        if !riscv.replay.ram_range(address, riscv.instruction.width) {
+            return Err(format!("Ara 被测访存地址 {address:#x} 不在测试程序窗口之外的共同 RAM"));
+        }
+        let mut registers = String::new();
+        if !case.registers.contains_key("x2") {
+            registers.push_str("    la sp, _stack_top\n");
+        }
+        for (register, value) in &case.registers {
+            writeln!(registers, "    li {register}, {value:#x}").unwrap();
+        }
+        let mut memory = String::new();
+        for word in &case.memory_writes {
+            writeln!(memory, "    .dword {:#x}, {:#x}", word.address, word.value).unwrap();
+        }
+        let assembly = format!(
+            include_str!("ara.S"),
+            status = format_args!("{:#x}", riscv.status),
+            exit_address = format_args!("{:#x}", self.exit_address),
+            instruction =
+                format_args!("{:#010x}", u32::from_le_bytes(case.instruction_bytes.as_slice().try_into().unwrap())),
+            registers = registers,
+            memory = memory,
+            retired = RETIRED,
+            trap_base = TRAP_BASE,
+            init_trap = INIT_TRAP,
+            observation_trap = OBSERVATION_TRAP,
+            unknown_trap = UNKNOWN_TRAP,
+        );
+        let [base, end] = self.load_window;
+        let linker = format!(
+            "OUTPUT_ARCH(\"riscv\")
+ENTRY(_start)
+PHDRS {{
+  text PT_LOAD FLAGS(5);
+  data PT_LOAD FLAGS(6);
+  htif PT_LOAD FLAGS(6);
+}}
+SECTIONS {{
+  .text.init {base:#x} : {{ KEEP(*(.text.init)) }} :text
+  .text ALIGN(16) : {{ *(.text .text.*) }} :text
+  .data ALIGN(16) : {{ *(.data .data.* .sdata .sdata.*) }} :data
+  .bss (NOLOAD) : {{ *(.bss .bss.* COMMON) }} :data
+  .stack ALIGN(16) (NOLOAD) : {{ *(.stack) }} :data
+  .tohost ALIGN(16) : {{ *(.tohost) }} :htif
+  ASSERT(. <= {end:#x}, \"Ara ELF exceeds the RAM load window\")
+  /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}
+}}
+"
+        );
+        Ok(PreparedCase { assembly, linker, linker_name: "ara.ld", gcc_flags: GCC_FLAGS })
+    }
+
+    fn verify_elf(&self, artifact: &BuiltArtifact) -> Result<(), String> {
+        self.elf_image(artifact).map(|_| ())
+    }
+
+    fn execute(
+        &self,
+        sample: &Sample,
+        case: &LoweredCase,
+        artifact: &BuiltArtifact,
+        directory: &Path,
+        stop: &AtomicBool,
+    ) -> Result<ExecutionResult, String> {
+        let directory = directory.canonicalize().map_err(|e| e.to_string())?;
+        let ara_dir = directory.join("ara");
+        let spike_dir = directory.join("spike");
+        fs::create_dir(&ara_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
+        let elf = artifact.elf.canonicalize().map_err(|e| e.to_string())?;
+        let (mut image, selector) = self.elf_image(artifact)?;
+        let elf_sha256 = format!("{:x}", Sha256::digest(&image));
+        // Spike 只需要改变可加载的选择字节，指令、数据与所有符号地址保持一致。
+        image[selector] = 1;
+        let spike_elf = spike_dir.join("program.elf");
+        fs::write(&spike_elf, image).map_err(|e| e.to_string())?;
+        let mut ara = Command::new(&self.config.dut.executable);
+        ara.arg("-c").arg(self.max_cycles.to_string()).arg("-l").arg(format!("ram,{},elf", elf.display()));
+        let mut spike = Command::new(&self.config.reference.executable);
+        spike
+            .arg(format!("--isa={}", self.spike_isa))
+            .arg("--pmpregions=0")
+            .arg(format!("-m{:#x}:{:#x}", self.load_window[0], self.ram_size))
+            .arg(spike_elf);
+        let (dut, dut_evidence) = run_side(&mut ara, &ara_dir, stop, self.timeout, Backend::Ara)?;
+        let (reference, ref_evidence) = run_side(&mut spike, &spike_dir, stop, self.timeout, Backend::Spike)?;
+        let isla = if case.expected.cause == 0 { Outcome::Retired } else { Outcome::Trap(case.expected.cause) };
+        let side = match (dut == isla, reference == isla) {
+            (true, true) => SideStatus::Both,
+            (true, false) => SideStatus::Dut,
+            (false, true) => SideStatus::Ref,
+            (false, false) if dut.cause().is_some() && reference.cause().is_some() => SideStatus::Neither,
+            (false, false) => SideStatus::Unobserved,
+        };
+        let agree = matches!(side, SideStatus::Both);
+        let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
+        let bucket = match failure {
+            Some(Failure::Cancelled) => "cancelled",
+            Some(Failure::Timeout) => "timeout",
+            Some(Failure::CycleLimit) => "limit",
+            Some(Failure::Assertion) => "framework-abort",
+            Some(_) => "other-failure",
+            None if agree => "agree",
+            None if dut == reference => "dut!=expected",
+            None => "dut!=ref",
+        };
+        let instruction = &case.riscv().instruction;
+        let group_key = json!({
+            "direction": side, "family": instruction.access, "width": instruction.width,
+            "aligned": access_address(case) % instruction.width == 0, "pma": "ram", "rule_id": null,
+            "isla": isla.label(), "dut": dut.label(), "ref": reference.label(),
+        });
+        let mut observation = DifftestObservation::from_sides(
+            sample.sample_id,
+            bucket.into(),
+            isla.cause(),
+            SideObservation { name: self.config.dut.name.clone(), cause: dut.cause() },
+            SideObservation { name: self.config.reference.name.clone(), cause: reference.cause() },
+            side,
+            MismatchVerdict { group_key, ..MismatchVerdict::default() },
+        );
+        observation.agree = agree;
+        observation.evidence.extend([
+            ("phase".into(), json!("execute")),
+            ("elf_sha256".into(), json!(elf_sha256)),
+            ("reason".into(), json!(failure.map(Failure::label))),
+            ("dut".into(), dut_evidence),
+            ("reference".into(), ref_evidence),
+        ]);
+        Ok(ExecutionResult { observation })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Failure {
+    Cancelled,
+    Timeout,
+    CycleLimit,
+    Assertion,
+    Signal,
+    Spawn,
+    InvalidExit,
+    InitTrap,
+    ObservationTrap,
+    UnknownTrap,
+}
+
+impl Failure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::CycleLimit => "cycle-limit",
+            Self::Assertion => "assertion",
+            Self::Signal => "signal",
+            Self::Spawn => "spawn-error",
+            Self::InvalidExit => "invalid-exit",
+            Self::InitTrap => "init-trap",
+            Self::ObservationTrap => "observation-trap",
+            Self::UnknownTrap => "unknown-trap",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Retired,
+    Trap(u64),
+    Unobserved(Failure),
+}
+
+impl Outcome {
+    fn cause(self) -> Option<u64> {
+        match self {
+            Self::Retired => Some(0),
+            Self::Trap(cause) => Some(cause),
+            Self::Unobserved(_) => None,
+        }
+    }
+
+    fn failure(self) -> Option<Failure> {
+        match self {
+            Self::Unobserved(failure) => Some(failure),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Retired => "retired".into(),
+            Self::Trap(cause) => format!("trap:{cause}"),
+            Self::Unobserved(failure) => failure.label().into(),
+        }
+    }
+}
+
+enum Backend {
+    Ara,
+    Spike,
+}
+
+fn run_side(
+    command: &mut Command,
+    directory: &Path,
+    stop: &AtomicBool,
+    timeout: Duration,
+    backend: Backend,
+) -> Result<(Outcome, Value), String> {
+    let log_path: PathBuf = directory.join("run.log");
+    let log_file = File::create(&log_path).map_err(|e| e.to_string())?;
+    let error_log = log_file.try_clone().map_err(|e| e.to_string())?;
+    let arguments = command_line(command);
+    command.current_dir(directory).stdin(Stdio::null()).stdout(log_file).stderr(error_log);
+    let process = run_command(command, Some(stop), timeout);
+    let log = fs::read(&log_path).map_err(|e| e.to_string())?;
+    let log = String::from_utf8_lossy(&log);
+    let (observed, process) = match process {
+        Ok(process) => {
+            let observed = if process.cancelled {
+                Outcome::Unobserved(Failure::Cancelled)
+            } else if process.timed_out {
+                Outcome::Unobserved(Failure::Timeout)
+            } else {
+                decode_exit(&log, process.code().expect("已退出进程必须有退出状态"), backend)
+            };
+            (observed, process.evidence())
+        }
+        Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error})),
+    };
+    Ok((observed, json!({"command":arguments,"log":log_path,"process":process,"outcome":observed.label()})))
+}
+
+fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
+    static ARA_EXIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)Core Test \*\*\* (SUCCESS|FAILED) \*\*\* \(tohost =\s*(\d+)\)\r?$").unwrap());
+    static SPIKE_EXIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\*\*\* (FAILED) \*\*\* \(tohost = (\d+)\)\r?$").unwrap());
+    if matches!(backend, Backend::Ara)
+        && log.lines().any(|line| {
+            line.starts_with("Simulation timeout of ") && line.ends_with(" cycles reached, shutting down simulation.")
+        })
+    {
+        return Outcome::Unobserved(Failure::CycleLimit);
+    }
+    if log.contains("%Error") || log.contains("Assertion failed") {
+        return Outcome::Unobserved(Failure::Assertion);
+    }
+    if status < 0 {
+        return Outcome::Unobserved(Failure::Signal);
+    }
+    let marker = match backend {
+        Backend::Ara => &*ARA_EXIT,
+        Backend::Spike => &*SPIKE_EXIT,
+    };
+    let mut exits = marker.captures_iter(log);
+    let Some(exit) = exits.next() else { return Outcome::Unobserved(Failure::InvalidExit) };
+    let Ok(code) = exit[2].parse::<u64>() else { return Outcome::Unobserved(Failure::InvalidExit) };
+    if exits.next().is_some() || (code == 0) != (&exit[1] == "SUCCESS") || (code & 255) as i64 != status {
+        return Outcome::Unobserved(Failure::InvalidExit);
+    }
+    match code {
+        RETIRED => Outcome::Retired,
+        INIT_TRAP => Outcome::Unobserved(Failure::InitTrap),
+        OBSERVATION_TRAP => Outcome::Unobserved(Failure::ObservationTrap),
+        UNKNOWN_TRAP => Outcome::Unobserved(Failure::UnknownTrap),
+        TRAP_BASE..=191 => Outcome::Trap(code - TRAP_BASE),
+        _ => Outcome::Unobserved(Failure::InvalidExit),
+    }
+}
+
+#[cfg(test)]
+mod tests;

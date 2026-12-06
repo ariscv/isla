@@ -436,6 +436,7 @@ dependencies = [
  "bincode",
  "crossbeam",
  "getopts",
+ "goblin",
  "id-arena",
  "isla-axiomatic",
  "isla-cat",
