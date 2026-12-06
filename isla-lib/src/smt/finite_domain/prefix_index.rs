@@ -1018,7 +1018,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         self.translate_projection_suffix(solver, &mut cache);
         let ProjectionCache { assertions, visible_assertions, guards, ordinary, active, .. } = &mut *cache;
         let mut rebuilt = HashMap::new();
-        for (is_guard, layer, owners) in [(false, ordinary, &self.index.ordinary_asts), (true, active, asts)] {
+        for (is_guard, layer, owners) in [(true, active, asts), (false, ordinary, &self.index.ordinary_asts)] {
             let facts = layer.anchors.entry(owners.keep(anchor.clone())).or_default();
             let checked = match facts.candidates.get(&value.z3_ast) {
                 Some(BranchCheck::ExcludedAt(_)) => return true,
@@ -1054,7 +1054,14 @@ impl<'a, B: BV> PathConditions<'a, B> {
             let result = facts.related[checked..].iter().find_map(|&(index, key)| {
                 let fact =
                     self.index.rewrites.for_assertion(is_guard).single(anchor.z3_ast, value.z3_ast, key, || {
-                        facts.projection.project_assertion(asts, key, anchor, value, &mut rebuilt)
+                        facts.projection.project_assertion(
+                            asts,
+                            key,
+                            anchor,
+                            value,
+                            &mut rebuilt,
+                            projection::ProjectionPurpose::ExcludeCandidate,
+                        )
                     })?;
                 (!fact.unchanged && fact.truth == Some(false)).then_some(index)
             });

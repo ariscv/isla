@@ -116,6 +116,12 @@ pub(super) struct ProjectedFact {
     pub(super) unchanged: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProjectionPurpose {
+    Exact,
+    ExcludeCandidate,
+}
+
 impl AnchorProjection {
     pub(super) fn contains_anchor(
         &mut self,
@@ -216,10 +222,12 @@ impl AnchorProjection {
         anchor: &Ast<'ctx>,
         value: &Ast<'ctx>,
         rebuilt: &mut HashMap<Z3_ast, (Ast<'ctx>, Option<bool>)>,
+        purpose: ProjectionPurpose,
     ) -> Option<ProjectedFact> {
+        let evaluator = ground::AstEvaluator::new(asts.ctx);
         let replacement = [(anchor.z3_ast, value.z3_ast)];
         let replacements = if value.z3_ast == anchor.z3_ast { &replacement[..0] } else { &replacement };
-        if let Some((truth, changed)) = ground::AstEvaluator::new(asts.ctx).evaluate(root, replacements) {
+        if let Some((truth, changed)) = evaluator.evaluate(root, replacements) {
             return Some(ProjectedFact { truth: Some(truth), literal: None, unchanged: !changed });
         }
         let (mut residual, folded) = if value.z3_ast == anchor.z3_ast {
@@ -228,6 +236,14 @@ impl AnchorProjection {
             self.rebuild(root, anchor, value, rebuilt)?
         };
         let unchanged = residual.z3_ast == root;
+        if purpose == ProjectionPurpose::ExcludeCandidate
+            && folded.is_none()
+            && asts.ctx.has_unbounded_rewriting()
+            && evaluator.has_witness(residual.z3_ast, true)
+        {
+            // 见证只跳过本条断言的独立证假。共享缓存仍须留给精确投影记录完整结果。
+            return None;
+        }
         let truth = folded.or_else(|| residual.structural_bool());
         // DeclareConst 的布尔字面量只可能是零元应用或其否定。复杂残余
         // 只记“非字面量”，缓存不保活其表达式。字面量仍在每次调用按当前声明查找。
