@@ -6,6 +6,131 @@ use smtlib::Exp::*;
 
 #[cfg(not(feature = "smtperf"))]
 #[test]
+fn arm_replay_defers_join_metadata_until_read_and_rewinds_unread_entries() {
+    const DEPTH: usize = 1_024;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut parent = Solver::<B64>::new(&ctx);
+    let positive = parent.declare_const(Ty::Bool, info);
+    let other = parent.declare_const(Ty::Bool, info);
+    let bits = |n| smtlib::bits64(n, 8);
+    let left = parent.define_const(bits(7), info);
+    let guard =
+        parent.with_def_attrs(DefAttrs::default().join_choice(), |solver| solver.define_const(Var(positive), info));
+    let abbreviated_guard = parent.abbreviate_guard(And(Box::new(Var(guard)), Box::new(Var(other))), info);
+    let joined = parent.with_def_attrs(DefAttrs::default().join_choice(), |solver| {
+        solver.define_const(Ite(Box::new(Var(abbreviated_guard)), Box::new(Var(left)), Box::new(bits(9))), info)
+    });
+    let value = parent.abbreviate_value(joined, info).unwrap();
+    let mut last = guard;
+    for _ in 0..DEPTH {
+        last = parent.define_const(Not(Box::new(Var(last))), info);
+    }
+    let short = parent.arm_entry_checkpoint();
+    let mut dead = Vec::new();
+    for _ in 0..200 {
+        parent.with_def_attrs(DefAttrs::default().join_choice(), |solver| {
+            let combined = solver.define_const(Or(Box::new(Var(positive)), Box::new(Var(other))), info);
+            dead.push(solver.define_const(Var(combined), info));
+            dead.push(solver.define_const(Ite(Box::new(Var(combined)), Box::new(bits(1)), Box::new(bits(2))), info));
+        });
+    }
+    let long = parent.arm_entry_checkpoint();
+    let worker = Context::new(Config::new());
+    let eager_ctx = Context::new(Config::new());
+    let mut replay = ArmReplay::new(&worker);
+    let counts = || (ARM_ENTRY_CONST_TRANSLATIONS.get(), ARM_ENTRY_ASSERT_TRANSLATIONS.get());
+    let start = counts();
+    let translated = ARM_ENTRY_EXP_TRANSLATIONS.get();
+    let (solver, _) = replay.restore(long);
+    solver.with_deferred_region_queries(|solver| {
+        let tx = solver.start_transaction();
+        solver.rollback_transaction(tx);
+    });
+    assert_eq!(counts().0 - start.0, 0, "未读取汇合元数据的 B 臂入口不得翻译绑定");
+    assert_eq!(counts().1 - start.1, 0, "未查询的 B 臂入口不得翻译断言");
+    assert_eq!(ARM_ENTRY_EXP_TRANSLATIONS.get() - translated, 0, "未读取汇合元数据的 B 臂入口不得翻译表达式");
+    replay.finish();
+
+    let drops = ARM_ENTRY_UNTRANSLATED_DROPS.get();
+    let (solver, _) = replay.restore(short.clone());
+    assert_eq!(counts(), start, "回退不得翻译被撤销的定义");
+    assert!(dead.iter().all(|sym| !solver.decls.contains_key(sym)));
+    assert_eq!(ARM_ENTRY_UNTRANSLATED_DROPS.get() - drops, 600);
+    let mut eager = Solver::from_arm_checkpoint(&eager_ctx, short);
+    for current in [solver, &mut eager] {
+        let tx = current.start_transaction();
+        let target = current.translate_exp(&Var(joined));
+        assert_eq!(
+            current.entry_join_guard(&target).unwrap().z3_ast,
+            current.translate_exp(&Var(abbreviated_guard)).z3_ast
+        );
+        let selection = current.join_branch_selection(&Var(last), true).unwrap();
+        assert_eq!(current.selected_join_guard(guard, &selection), Some(true));
+        let mut selection = current.join_branch_selection(&Var(abbreviated_guard), true).unwrap();
+        assert_eq!(current.select_join_symbol(value, &mut selection), left);
+        current.assert(Var(abbreviated_guard));
+        assert_eq!(current.check_sat(info), Sat);
+        assert_eq!(current.check_sat_with(&Neq(Box::new(Var(value)), Box::new(bits(7))), info), Unsat);
+        current.rollback_transaction(tx);
+    }
+    replay.finish();
+}
+
+#[cfg(not(feature = "smtperf"))]
+#[test]
+fn arm_replay_freezes_join_metadata_before_rebinding_and_restores_abbreviations() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let bits = |n| smtlib::bits64(n, 8);
+    let mut parent = Solver::<B64>::new(&ctx);
+    let input = parent.declare_const(Ty::Bool, info);
+    let previous = parent.define_const(Var(input), info);
+    let function = parent.fresh();
+    parent.add(DeclareFun(function, vec![Ty::BitVec(8)], Ty::Bool));
+    let applied = parent.define_const(App(function, vec![bits(0)]), info);
+    let conjunction = And(Box::new(Var(input)), Box::new(Var(applied)));
+    let guard = parent.abbreviate_guard(conjunction.clone(), info);
+    let registered =
+        parent.with_def_attrs(DefAttrs::default().join_choice(), |solver| solver.define_const(Var(guard), info));
+    let left = parent.define_const(bits(7), info);
+    let joined = parent.with_def_attrs(DefAttrs::default().join_choice(), |solver| {
+        solver.define_const(Ite(Box::new(Var(guard)), Box::new(Var(left)), Box::new(bits(9))), info)
+    });
+    let value = parent.declare_const(Ty::BitVec(8), info);
+    let short = parent.arm_entry_checkpoint();
+    let equality = Eq(Box::new(Var(value)), Box::new(Var(joined)));
+    parent.add_event(Event::Smt(Assert(equality), DefAttrs { attrs: 32 }, info));
+    parent.add(DefineConst(input, Not(Box::new(Var(input)))));
+    parent.add(DeclareFun(function, vec![Ty::BitVec(8)], Ty::BitVec(8)));
+    parent.add(DefineConst(joined, bits(11)));
+    let long = parent.arm_entry_checkpoint();
+    let worker = Context::new(Config::new());
+    let eager_ctx = Context::new(Config::new());
+    let mut replay = ArmReplay::new(&worker);
+    let (solver, _) = replay.restore(long.clone());
+    let mut eager = Solver::from_arm_checkpoint(&eager_ctx, long);
+    for current in [solver, &mut eager] {
+        let frozen = And(Box::new(Var(previous)), Box::new(Var(applied)));
+        let mut selection = current.join_branch_selection(&frozen, true).unwrap();
+        assert_eq!(current.selected_join_guard(registered, &selection), Some(true));
+        assert_eq!(current.select_join_symbol(value, &mut selection), left);
+        assert_eq!(current.check_sat_with(&Var(guard), info), Sat);
+        assert_eq!(current.check_sat_with(&And(Box::new(Var(guard)), Box::new(Var(input))), info), Unsat);
+    }
+    replay.finish();
+    let (solver, _) = replay.restore(short);
+    let mut selection = solver.join_branch_selection(&conjunction, true).unwrap();
+    assert_eq!(solver.selected_join_guard(registered, &selection), Some(true));
+    assert_eq!(solver.select_join_symbol(value, &mut selection), value);
+    assert_eq!(solver.select_join_symbol(joined, &mut selection), left);
+    replay.finish();
+}
+
+#[cfg(not(feature = "smtperf"))]
+#[test]
 fn arm_replay_translates_only_consumed_entry_expressions() {
     const DEPTH: u64 = 2_048;
     configure_tastic(Tactic::Qfaufbv);

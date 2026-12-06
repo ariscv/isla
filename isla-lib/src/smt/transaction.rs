@@ -147,6 +147,7 @@ impl Drop for SavedModel<'_> {
 /// 保存点只记偏移；子层提交后，父层仍能撤销子层的声明变更。
 pub(super) enum DeclarationUndo<'ctx> {
     Constant(Sym, Option<ConstBinding<'ctx>>),
+    JoinMetadata(Sym, join_selection::JoinMetadata<'ctx>),
     Bitvector(Sym),
     ReplayEnum(Name),
     Function(Sym, Option<FuncDecl<'ctx>>),
@@ -373,6 +374,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         while self.declaration_undo.len() > len {
             match self.declaration_undo.pop().unwrap() {
                 DeclarationUndo::Constant(sym, previous) => restore_binding(&mut self.decls, sym, previous),
+                DeclarationUndo::JoinMetadata(sym, previous) => self.decls.get_mut(&sym).unwrap().join = previous,
                 DeclarationUndo::Bitvector(sym) => {
                     assert!(self.sail_bitvectors.remove(&sym), "撤销的位向量标记必须存在");
                 }
