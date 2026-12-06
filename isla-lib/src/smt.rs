@@ -2544,8 +2544,7 @@ pub struct Solver<'ctx, B> {
     declaration_undo: Vec<DeclarationUndo<'ctx>>,
     // 批量错误叶认证独占的翻译器。每条断言在当时的符号绑定下冻结。
     replay_assertions: Option<Vec<Ast<'ctx>>>,
-    // B 入口的可变断言后缀，在查询时与正文缓冲一起送入 Z3。
-    arm_entry_assumptions: Vec<Ast<'ctx>>,
+    arm_entry_z3: arm_replay::ArmEntryZ3Sync<'ctx>,
     /// 臂入口重放的符号范围为 0..arm_entry_end。该范围之外的绑定保留片内的消费次序。
     arm_entry_end: u32,
     replay_mode: ReplayMode,
@@ -3510,7 +3509,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 savepoints: Vec::new(),
                 declaration_undo: Vec::new(),
                 replay_assertions: None,
-                arm_entry_assumptions: Vec::new(),
+                arm_entry_z3: arm_replay::ArmEntryZ3Sync::default(),
                 arm_entry_end: 0,
                 replay_mode: ReplayMode::None,
                 arm_body_enums: None,
@@ -3826,6 +3825,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if let Some(assertions) = &mut self.replay_assertions {
             assertions.push(ast);
         } else {
+            self.sync_arm_entry_z3();
             unsafe { Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, ast.z3_ast) };
         }
     }
@@ -5073,6 +5073,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 输出当前求解器的声明与断言，供外部工具重放。
     pub fn write_smtlib(&self, mut output: impl Write) -> std::io::Result<()> {
+        self.sync_arm_entry_z3();
         unsafe {
             let text = Z3_solver_to_string(self.ctx.z3_ctx, self.z3_solver);
             output.write_all(CStr::from_ptr(text).to_bytes())
@@ -5086,12 +5087,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub fn dump_solver_with(&mut self, filename: &str, exp: &Exp<Sym>) {
         let mut file = std::fs::File::create(filename).expect("Failed to open solver dump file");
-        unsafe {
-            let s = Z3_solver_to_string(self.ctx.z3_ctx, self.z3_solver);
-            let cs = CStr::from_ptr(s);
-            file.write_all(cs.to_bytes()).expect("Failed to write solver dump");
-            writeln!(file, "{}", self.exp_to_str(exp)).expect("Failed to write exp");
-        }
+        self.write_smtlib(&mut file).expect("Failed to write solver dump");
+        writeln!(file, "{}", self.exp_to_str(exp)).expect("Failed to write exp");
     }
 
     pub fn exp_to_str(&mut self, exp: &Exp<Sym>) -> String {
