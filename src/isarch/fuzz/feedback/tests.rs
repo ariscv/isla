@@ -175,6 +175,30 @@ fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
     assert_eq!(ISA.pte_kind(&leaf, 2, 0), (true, false));
 }
 
+#[test]
+fn extract_accepts_load_width_serialized_as_bitvector() {
+    let identity = Feature::example("load-width-bits", "").identity;
+    let mut sample = sample(8, 0x8000_0000, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
+    sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"]["tuple#%bv12_%bv5_%bv5_%bool_%i644"] =
+        bits(4, 64);
+
+    let feature = extract(&sample, &identity);
+
+    assert_eq!(feature.potential, 71);
+    assert!(feature.buckets.contains(r#"[2,"V",1]"#));
+}
+
+#[test]
+fn extract_skips_reserved_satp_mode() {
+    let identity = Feature::example("reserved-satp", "").identity;
+    let sample = sample(1, 0x8000_0000, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
+
+    let feature = extract(&sample, &identity);
+
+    assert_eq!(feature.potential, 0);
+    assert!(feature.buckets.is_empty());
+}
+
 fn set_scalar_instruction(sample: &mut Sample, access: Access, width: u64) {
     let (ctor, fields) = match access {
         Access::Load => (

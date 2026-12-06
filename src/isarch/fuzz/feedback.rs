@@ -173,7 +173,8 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
         8 => 3,
         9 => 4,
         10 => 5,
-        mode => panic!("不支持的 satp.MODE：{mode}"),
+        // 保留编码不具备可归类的分页层级；样本仍由完整认证档判定，反馈仅不记覆盖桶。
+        _ => return feature,
     };
     let status = bits(&pre["mstatus"]["struct"]["bits"], 64).unwrap();
     let machine = if status & (1 << 17) != 0 {

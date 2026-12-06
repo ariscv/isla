@@ -156,6 +156,26 @@ fn pmp_setup_is_after_initialization_and_clears_both_cfg_groups_before_checks() 
 }
 
 #[test]
+fn exit_layout_accepts_empty_memory_check_block() {
+    let mut symbols =
+        BTreeMap::from([("check_memory".into(), 0x10), ("good_trap".into(), 0x10), ("good_trap_ins".into(), 0x14)]);
+    let mut disassembly = String::from(
+        "0000000c: 00000063 beq zero,zero,0\n00000010: 00000513 addi a0,zero,0\n00000014: 0005006b .word 0x0005006b\n",
+    );
+    for (index, reason) in FAILURE_REASONS.iter().enumerate() {
+        let address = 0x20 + index as u64 * 8;
+        symbols.insert(format!("fail_{reason}"), address);
+        symbols.insert(format!("fail_{reason}_trap"), address + 4);
+        disassembly.push_str(&format!(
+            "{address:08x}: 00100513 addi a0,zero,1\n{:08x}: 0005006b .word 0x0005006b\n",
+            address + 4
+        ));
+    }
+
+    assert!(check_exit_layout(&disassembly, &symbols).is_ok());
+}
+
+#[test]
 fn trap_handler_only_saves_load_rd_for_expected_load_exceptions() {
     let (mut sample, mut platform, _) = load("sv39-load-1");
     let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];

@@ -47,7 +47,7 @@ pub fn check_exit_layout(disassembly: &str, symbols: &BTreeMap<String, u64>) -> 
     let check = symbol("check_memory")?;
     let good = symbol("good_trap")?;
     let trap = symbol("good_trap_ins")?;
-    if check >= good
+    if check > good
         || trap != good + 4
         || words.get(&good) != Some(&0x00000513)
         || words.get(&trap) != Some(&0x0005006b)
