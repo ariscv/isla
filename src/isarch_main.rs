@@ -447,7 +447,11 @@ fn resolve_witness_randomization(cli: Option<&str>, config: Option<&toml::Value>
 fn resolve_fuzz_witness_randomization(cli: Option<&str>, fuzz_seed: Option<u64>) -> Result<Option<u64>, String> {
     match cli {
         None => Ok(None),
-        Some("auto") => Ok(Some(fuzz_seed.unwrap_or_else(rand::random))),
+        Some("auto") => {
+            let seed = fuzz_seed.unwrap_or_else(rand::random);
+            eprintln!("见证随机种子 {seed}");
+            Ok(Some(seed))
+        }
         _ => resolve_witness_randomization(cli, None),
     }
 }

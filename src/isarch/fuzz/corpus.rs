@@ -116,6 +116,13 @@ pub struct Directory {
     pub classes: BTreeMap<ClassIdentity, (usize, u64)>,
 }
 impl Directory {
+    pub fn local_class_id(&self, sample_id: u64) -> usize {
+        self.classes
+            .values()
+            .find_map(|(class_id, corpus_sample_id)| (*corpus_sample_id == sample_id).then_some(*class_id))
+            .expect("已认证初始样本必须属于本地守卫类")
+    }
+
     pub fn identity(&self, scenario: &str, row: &Value) -> ClassIdentity {
         ClassIdentity {
             scenario_config_id: scenario.into(),
@@ -131,6 +138,7 @@ impl Directory {
     ) -> Result<Self, String> {
         assert_eq!(corpus.len(), judged.len());
         let mut imported_classes = BTreeMap::new();
+        let mut source_classes = BTreeMap::new();
         let mut rows = Vec::new();
         for (input, row) in corpus.iter().zip(judged) {
             let invalid = |reason: &str| incompatible(format!("样本 {} {reason}", input.sample_id));
@@ -172,6 +180,9 @@ impl Directory {
                 guard_vector: row["guard_vector"].as_str().unwrap().into(),
             };
             let source_class_id = input.class_id.ok_or_else(|| invalid("缺少类号"))?;
+            if source_classes.insert((input.path_signature, source_class_id), input.sample_id).is_some() {
+                return Err(invalid("的源类号重复"));
+            }
             if imported_classes.insert(identity.clone(), (source_class_id, input.sample_id)).is_some() {
                 return Err(invalid("的类重复"));
             }

@@ -150,6 +150,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         let (samples, records, judged, timing) = run(
             &options,
             std::slice::from_ref(&sample),
+            std::slice::from_ref(&sample),
             &directory,
             std::slice::from_ref(&path),
             &[],
@@ -601,7 +602,8 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     let shared = SharedState::<B64>::empty(Symtab::new());
     let (samples, records, judged, timing) = run(
         &options,
-        &[parent],
+        std::slice::from_ref(&parent),
+        std::slice::from_ref(&parent),
         &directory,
         &[],
         &[],

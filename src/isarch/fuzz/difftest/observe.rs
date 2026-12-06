@@ -17,7 +17,7 @@ pub(super) fn known_bug_rules() -> Vec<Value> {
     ]
 }
 
-pub(super) fn mismatch_key(generated: &Generated, observation: &Value) -> Value {
+pub(super) fn mismatch_key(sample: &Sample, generated: &Generated, observation: &Value) -> Value {
     let ptes: Vec<_> = generated
         .pte_addresses
         .iter()
@@ -31,7 +31,10 @@ pub(super) fn mismatch_key(generated: &Generated, observation: &Value) -> Value 
     let mut key = json!({"ptes":ptes,"xs_cause":observation["xs_cause"],"nemu_cause":observation["nemu_cause"],"isla_consistent_side":observation["isla_consistent_side"]});
     if no_page_table_walk {
         key["instruction"] = json!(format!("0x{:08x}", generated.instruction.word));
-        key["effective_address"] = json!(format!("0x{:016x}", generated.expected.tval));
+        key["effective_address"] = json!(format!(
+            "0x{:016x}",
+            generated.instruction.effective_address(&sample.pre_registers).expect("样本缺少空 PTE 指令的有效地址")
+        ));
     }
     key
 }
@@ -213,7 +216,7 @@ impl MismatchTable {
         observation: &Value,
         sample_ref: &str,
     ) -> Value {
-        let key = mismatch_key(generated, observation);
+        let key = mismatch_key(sample, generated, observation);
         let identity = super::io::canonical_json(&key);
         let allowed_rule = (observation["suspected_fault_priority"] == true)
             .then_some(FAULT_PRIORITY_RULE)

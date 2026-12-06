@@ -355,6 +355,72 @@ fn reconfirm_导入子集时重排原始类号() {
 }
 
 #[test]
+fn reconfirm_拒绝同一路径复用源类号() {
+    let mut first = example_sample();
+    first.class_id = Some(3);
+    let mut second = first.clone();
+    second.sample_id = 11;
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm-source-class");
+    std::fs::create_dir_all(&output).unwrap();
+    let first_row =
+        json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":first});
+    let second_row =
+        json!({"path_signature":123,"guard_vector":"1","guard_unique":true,"post_unique":true,"sample":second});
+
+    let error =
+        super::corpus::Directory::reconfirm("场景", &[first, second], &[Some(first_row), Some(second_row)], &output)
+            .err()
+            .unwrap();
+
+    assert_eq!(error, "语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：样本 11 的源类号重复");
+}
+
+#[test]
+fn replay_按源类号定位父样本后记录本地类号() {
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/replay-local-class");
+    std::fs::create_dir_all(&output).unwrap();
+    let mutations = output.join("mutations.json");
+    let inputs = output.join("mutants.jsonl");
+    let record = json!({"sample_id":0,"operator":"M1","parent_path_signature":123,"parent_class_id":3,
+        "address":4096,"old_value":1,"new_value":129,"bits":[7]});
+    super::io::write_json(&mutations, &json!([record]));
+
+    let mut source = example_sample();
+    source.class_id = Some(3);
+    source.pre_registers.insert("fcsr".into(), json!({"bits":"0"}));
+    source.isa_state.insert("fcsr".into(), "0".into());
+    let mut local = source.clone();
+    local.class_id = Some(0);
+    let mut witness = local.clone();
+    witness.sample_id = 0;
+    witness.pre_memory[0].value = Some(129);
+    super::io::write_lines(&inputs, &[witness]);
+    let options = Options {
+        mode: Mode::ReplayLog,
+        scenario: "场景".into(),
+        corpus: Some("unused".into()),
+        inputs: Some(inputs),
+        mutations: Some(mutations),
+        output,
+        random_seed: 0,
+        budget: Some(1),
+        fuzz_producers: None,
+        class_limit: None,
+        control_percent: 0,
+        certify_all: false,
+        avoid_known_ppn_overflow: false,
+        feedback: false,
+        known_bug_policy: KnownBugPolicy::Filter,
+        difftest: None,
+    };
+
+    let (samples, records, _) = super::replay::prepare(&options, &[local], &[source]);
+
+    assert_eq!(samples.len(), 1);
+    assert_eq!(records[0]["parent_class_id"], 0);
+}
+
+#[test]
 fn corpus_rejects_changed_pma_count_and_record_fields() {
     use isla_lib::{
         bitvector::b64::B64,
