@@ -234,6 +234,7 @@ fn set_scalar_instruction(sample: &mut Sample, access: Access, width: u64) {
                 "tuple#%bv12_%bv5_%bv5_%i643":{"i64":width.to_string()},
             }),
         ),
+        Access::Vector => unreachable!("此夹具仅构造标量访存样本"),
     };
     sample.pre_registers.insert("$instruction".into(), json!({"ctor":ctor,"value":{"struct":fields}}));
 }

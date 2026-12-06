@@ -100,6 +100,9 @@ impl RegisteredRunner for XiangShanRunner {
 
 impl PlatformRunner for XiangShanRunner {
     fn emit_case(&self, case: &LoweredCase) -> Result<PreparedCase, String> {
+        if case.riscv().vector.is_some() {
+            return Err("香山执行器仅支持标量访存回放".into());
+        }
         Ok(emit_riscv_case(case, self.entry_mode))
     }
 
@@ -1166,6 +1169,7 @@ pub(in crate::isarch::fuzz) mod observe {
         let (af, pf) = match generated.riscv().instruction.access {
             Access::Load => (5, 13),
             Access::Store => (7, 15),
+            Access::Vector => unreachable!("香山差分规则仅处理标量访存"),
         };
         if observation["isla_consistent_side"] != "ref"
             || observation["dut_cause"] != af
@@ -1203,6 +1207,7 @@ pub(in crate::isarch::fuzz) mod observe {
             let permission = match generated.riscv().instruction.access {
                 Access::Load => pte.has_read() || (pte.has_execute() && status & (1 << 19) != 0),
                 Access::Store => pte.has_write(),
+                Access::Vector => unreachable!("香山差分规则仅处理标量访存"),
             };
             // 只接受访问权限或软件 A/D 引起的 PF。
             let hardware_ad = platform.isa.svadu && generated.riscv().menvcfg & (1 << 61) != 0;
@@ -1520,6 +1525,7 @@ pub(in crate::isarch::fuzz) mod observe {
             let (misaligned, access_fault) = match generated.riscv().instruction.access {
                 Access::Load => (4, 5),
                 Access::Store => (6, 7),
+                Access::Vector => unreachable!("香山差分规则仅处理标量访存"),
             };
             let xs = observation["dut_cause"].as_u64();
             let nemu = observation["ref_cause"].as_u64();

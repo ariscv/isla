@@ -30,7 +30,7 @@ _start:
     li t1, 0
     li t2, 0
     li t3, 0
-{registers}payload_ins:
+{vector_setup}{registers}payload_ins:
     .4byte {instruction}
 after_test:
 {post_checks}    li a0, {retired}
@@ -86,6 +86,8 @@ initial_memory:
 .balign 8
 expected_memory:
 {expected_memory}expected_memory_end:
+.balign 16
+{vector_data}
 
 .section .stack, "aw", @nobits
 .balign 16

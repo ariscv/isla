@@ -6,12 +6,13 @@ use super::{
 use isla_lib::executor::samples::Sample;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 mod coverage;
 pub mod pma;
 mod pte;
 pub(crate) mod sample;
+mod vector;
 pub use pte::RiscvPte;
 pub use sample::memory_cause;
 pub(in crate::isarch) use sample::PmpEntry;
@@ -29,6 +30,7 @@ pub enum EntryMode {
 pub enum Access {
     Load,
     Store,
+    Vector,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,6 +55,15 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiscvVectorState {
+    pub vstart: u64,
+    pub vtype: u64,
+    pub vl: u64,
+    /// 显式装载的向量寄存器，编号 0..=31，每项装有 VLEN / 8 个小端字节。
+    pub vregs: BTreeMap<u8, Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub struct RiscvSystemState {
     pub satp: u64,
@@ -60,6 +71,7 @@ pub struct RiscvSystemState {
     pub menvcfg: u64,
     pub(crate) pmp_entries: Vec<PmpEntry>,
     pub instruction: Instruction,
+    pub vector: Option<RiscvVectorState>,
     pub pte_addresses: Vec<u64>,
     pub pte_levels: Vec<usize>,
     pub replay: Arc<RiscvReplayConfig>,
@@ -83,6 +95,7 @@ impl Riscv64Isa {
         struct RiscvHarness {
             reserved: [toml::Value; 2],
             leaf_ppn_bits: u32,
+            vlen_bits: Option<u32>,
             pmp_address_bits: u8,
             entry_mode: EntryMode,
             paging: PagingIsa,
@@ -131,7 +144,7 @@ impl Riscv64Isa {
         Ok((
             RiscvReplayConfig {
                 regions,
-                harness: Harness { reserved, leaf_ppn_bits: Some(harness.leaf_ppn_bits) },
+                harness: Harness { reserved, leaf_ppn_bits: Some(harness.leaf_ppn_bits), vlen_bits: harness.vlen_bits },
                 pmp: Pmp { entries, address_bits: harness.pmp_address_bits, grain },
                 isa: harness.paging,
                 csr_init: harness.csr_init,

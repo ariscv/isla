@@ -55,6 +55,7 @@ pub struct Harness {
     pub reserved: [u64; 2],
     #[serde(alias = "xs_leaf_ppn_bits")]
     pub leaf_ppn_bits: Option<u32>,
+    pub vlen_bits: Option<u32>,
 }
 
 impl Harness {
@@ -263,12 +264,16 @@ fn pmp_allows_s_instruction_fetch(entries: &[PmpEntry], grain: u8, start: u64, e
     pmp_allows_s_access(entries, grain, start, end - start, 4)
 }
 
-pub(crate) fn bits(value: &Value, width: usize) -> Result<u64, String> {
+pub(super) fn bit_text(value: &Value, width: usize) -> Result<&str, String> {
     let text = value["bits"].as_str().ok_or("缺少具体位串")?;
     if text.len() != width || !text.bytes().all(|b| b == b'0' || b == b'1') {
         return Err(format!("要求 {width} 位具体位串"));
     }
-    Ok(u64::from_str_radix(text, 2).unwrap())
+    Ok(text)
+}
+
+pub(crate) fn bits(value: &Value, width: usize) -> Result<u64, String> {
+    Ok(u64::from_str_radix(bit_text(value, width)?, 2).unwrap())
 }
 
 fn integer(value: &Value) -> Result<u64, String> {
@@ -346,6 +351,7 @@ fn access_details(access: Access, width: u64, unsigned: bool) -> Result<(u32, &'
         (Access::Store, 8, false) => Ok((3, "sd")),
         (Access::Load, _, _) => Err("LOAD 仅支持 lb/lbu/lh/lhu/lw/lwu/ld".into()),
         (Access::Store, _, _) => Err("STORE 仅支持 sb/sh/sw/sd，且不允许无符号标记".into()),
+        (Access::Vector, _, _) => unreachable!("向量指令没有标量访存编码"),
     }
 }
 
@@ -360,6 +366,7 @@ pub(crate) fn instruction(sample: &Sample) -> Result<Instruction, String> {
         let prefix = match access {
             Access::Load => "tuple#%bv12_%bv5_%bv5_%bool_%i64",
             Access::Store => "tuple#%bv12_%bv5_%bv5_%i64",
+            Access::Vector => unreachable!("向量指令应走向量解析"),
         };
         let fields = ctor["value"]["struct"].as_object().ok_or("指令构造子必须含结构体")?;
         let field = |index| fields.get(&format!("{prefix}{index}")).ok_or("指令构造子缺少字段");
@@ -442,6 +449,7 @@ pub(crate) fn instruction(sample: &Sample) -> Result<Instruction, String> {
         | match access {
             Access::Load => (imm << 20) | (u32::from(register) << 7) | 3,
             Access::Store => ((imm >> 5) << 25) | (u32::from(register) << 20) | ((imm & 31) << 7) | 0x23,
+            Access::Vector => unreachable!("向量指令应走向量解析"),
         };
     Ok(Instruction {
         access,
@@ -517,7 +525,10 @@ pub(super) fn prepare(
         return Err("平台代码窗口必须按 4 字节对齐且位于 DRAM".into());
     }
     let leaf_ppn_bits = platform.harness.leaf_ppn_bits();
-    let instruction = instruction(sample)?;
+    let instruction = match vector::instruction(sample)? {
+        Some(instruction) => instruction,
+        None => instruction(sample)?,
+    };
     let pre = &sample.pre_registers;
     let pmp_entries = pmp_entries(pre, platform)?;
     let mut registers = BTreeMap::new();
@@ -526,10 +537,6 @@ pub(super) fn prepare(
         if let Some(value) = pre.get(&key) {
             registers.insert(key, bits(value, 64)?);
         }
-    }
-    let va = instruction.effective_address(pre)?;
-    if instruction.access == Access::Store {
-        register_value(pre, instruction.register)?;
     }
     let satp = bits(pre.get("satp").ok_or("缺少 satp")?, 64)?;
     let levels = match satp >> 60 {
@@ -631,6 +638,65 @@ pub(super) fn prepare(
             }
         }
     }
+    for (key, value) in [("satp_modes", satp >> 60), ("instructions", u64::from(instruction.word))] {
+        if let Some(values) = scenario.get(key) {
+            // `null` 与省略等价；其他显式指令列表必须是具体编码白名单。
+            if key == "instructions" && values.is_null() {
+                continue;
+            }
+            if !values
+                .as_array()
+                .ok_or("场景列表必须为数组")?
+                .iter()
+                .map(integer)
+                .collect::<Result<Vec<_>, _>>()?
+                .contains(&value)
+            {
+                return Err(format!("{key} 不满足场景约束").into());
+            }
+        }
+    }
+    if let Some(access) = scenario.get("access") {
+        if *access != serde_json::to_value(instruction.access).unwrap() {
+            return Err("指令不满足场景访问约束".into());
+        }
+    }
+    let cause = memory_cause(&sample.result).ok_or("不支持此样本结果")?;
+    if instruction.access == Access::Vector {
+        if mode != EntryMode::Mprv
+            || current_privilege != "Machine"
+            || satp != 0
+            || status & (1 << 17) != 0
+            || !pmp_entries.is_empty()
+        {
+            return Err("向量样本回放要求 M 态、satp=0、MPRV=0 和零项 PMP".into());
+        }
+        if cause != 0 || !sample.pre_memory.is_empty() || !sample.post_memory.is_empty() {
+            return Err("向量算术样本必须正常退休且无访存".into());
+        }
+        let vector = vector::prestate(pre, platform.harness.vlen_bits)?;
+        return Ok(LoweredCase {
+            registers,
+            memory_writes: Vec::new(),
+            instruction_bytes: instruction.word.to_le_bytes().to_vec(),
+            expected: ExpectedOutcome { cause, tval: 0, rd: None },
+            sys: IsaSystemState::Riscv(RiscvSystemState {
+                satp,
+                status: status & !(1 << 3),
+                menvcfg,
+                pmp_entries,
+                instruction,
+                vector: Some(vector),
+                pte_addresses: Vec::new(),
+                pte_levels: Vec::new(),
+                replay: Arc::clone(platform),
+            }),
+        });
+    }
+    let va = instruction.effective_address(pre)?;
+    if instruction.access == Access::Store {
+        register_value(pre, instruction.register)?;
+    }
     for key in ["va", "va_values"] {
         if let Some(value) = scenario.get(key) {
             let values = match value.as_array() {
@@ -665,31 +731,6 @@ pub(super) fn prepare(
             }
         }
     }
-    for (key, value) in [("satp_modes", satp >> 60), ("instructions", u64::from(instruction.word))] {
-        if let Some(values) = scenario.get(key) {
-            // `instructions` 未提供时，指令已由 `instruction()` 限定为受支持的标量访存编码。
-            // `null` 与省略等价；其他显式值仍必须是包含具体编码的白名单。
-            if key == "instructions" && values.is_null() {
-                continue;
-            }
-            if !values
-                .as_array()
-                .ok_or("场景列表必须为数组")?
-                .iter()
-                .map(integer)
-                .collect::<Result<Vec<_>, _>>()?
-                .contains(&value)
-            {
-                return Err(format!("{key} 不满足场景约束").into());
-            }
-        }
-    }
-    if let Some(access) = scenario.get("access") {
-        if *access != serde_json::to_value(instruction.access).unwrap() {
-            return Err("指令不满足场景访问约束".into());
-        }
-    }
-    let cause = memory_cause(&sample.result).ok_or("不支持此样本结果")?;
     let relevant_medeleg = if cause == 0 || current_privilege == "Machine" {
         0
     } else {
@@ -769,6 +810,7 @@ pub(super) fn prepare(
         let permission = match instruction.access {
             Access::Load => 1,
             Access::Store => 2,
+            Access::Vector => unreachable!("向量算术没有访存权限"),
         };
         if effective_privilege != "Machine"
             && !pmp_allows_s_access(&pmp_entries, platform.pmp.grain, va, instruction.width, permission)
@@ -950,6 +992,7 @@ pub(super) fn prepare(
             menvcfg,
             pmp_entries,
             instruction,
+            vector: None,
             pte_addresses,
             pte_levels,
             replay: Arc::clone(platform),
