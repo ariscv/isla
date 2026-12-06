@@ -318,7 +318,7 @@ mod error_snapshot;
 pub(crate) use error_snapshot::event_allocation_bytes;
 mod logical_arm;
 mod prefix_range;
-mod proof_budget;
+mod proof_profile;
 mod transaction;
 mod witness;
 mod witness_shadow;
@@ -2532,7 +2532,6 @@ pub struct Solver<'ctx, B> {
     /// 活动区域尚未在出口验证；内部查询只允许返回 Unknown。
     deferred_region_queries: bool,
     ordinary_region_resume_queries: bool,
-    boolean_proof_active: bool,
     deferred_assertions: Option<deferred_assertions::DeferredAssertions<B>>,
     /// 最近一次返回 Sat 的 check 所产生的模型（已 inc_ref）。断言集此后未变时
     /// 与当前状态一致，可直接取用而不必重解。注意 Z3 在后续 Unsat check 后会
@@ -3502,7 +3501,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 range_refutations: HashMap::new(),
                 deferred_region_queries: false,
                 ordinary_region_resume_queries: false,
-                boolean_proof_active: false,
                 deferred_assertions: None,
                 stashed_model: None,
                 shadow_witnesses: witness_shadow::Bank::new(ctx),
@@ -3517,11 +3515,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 transaction_events: Vec::new(),
                 transaction_footprint: crate::executor::stats::region_progress::enabled()
                     .then(transaction::TransactionFootprint::default),
-                finite_prefix: ctx
-                    .config
-                    .solver_options
-                    .finite_domain_enumeration
-                    .then(|| finite_domain::PrefixIndex::new(ctx)),
+                finite_prefix: Some(finite_domain::PrefixIndex::new(ctx)),
                 logical_arms: logical_arm::LogicalArms::default(),
                 transaction_event_guards: Vec::new(),
                 committed_transaction_events: transaction::CommittedEvents::default(),
@@ -3614,7 +3608,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Eq(_, _) => Ast::mk_eq(&operands[0], &operands[1]),
             Neq(_, _) => {
                 let equality = operands[0].mk_eq(&operands[1]);
-                rewrite::apply(equality, self.ctx.config.solver_options.bv_rewrite).mk_not()
+                rewrite::apply(equality, rewrite::BvRewrite::default()).mk_not()
             }
             And(..) => Ast::mk_and(&operands[0], &operands[1]),
             Or(..) => Ast::mk_or(&operands[0], &operands[1]),
@@ -3742,7 +3736,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 &operands[3],
             ),
         };
-        Ok::<_, std::convert::Infallible>(rewrite::apply(ast, self.ctx.config.solver_options.bv_rewrite))
+        Ok::<_, std::convert::Infallible>(rewrite::apply(ast, rewrite::BvRewrite::default()))
         }).unwrap()
     }
 
@@ -3783,7 +3777,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     self.translate_exp(exp)
                 };
                 let ast = self.translate_exp(guard).ite(&data(left), &data(right));
-                return rewrite::apply(ast, self.ctx.config.solver_options.bv_rewrite);
+                return rewrite::apply(ast, rewrite::BvRewrite::default());
             }
         }
         if let Exp::Extract(hi, lo, operand) = exp {
@@ -4463,10 +4457,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         (!self.ctx.config.validation).then_some(self.ctx.config.solver_options.on_unknown)
     }
 
-    pub fn branch_checks_skipped(&self) -> bool {
-        self.ctx.config.solver_options.skip_branch_checks || self.no_smt()
-    }
-
     pub fn check_sat_with(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> SmtResult {
         self.check_sat_with_strategy(exp, info, query::QueryPurpose::General)
     }
@@ -4474,12 +4464,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 已处理的范围条件无需立即发出反例查询。
     pub(crate) fn range_check_handled(&mut self, condition: &Exp<Sym>, info: SourceLoc) -> bool {
         matches!(condition, Exp::Bool(true))
-            || self.defer_safety_check(
-                condition,
-                crate::config::RegionOptions::current().defer_range_proofs,
-                "range_obligation",
-                info,
-            )
+            || self.defer_safety_check(condition, "range_obligation", info)
             || self.no_smt_safety(condition, info)
     }
 
@@ -4491,26 +4476,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 布尔恒值及推演可行性证明：复杂目标按成本选择完整快照，其余复用原查询。
     pub(crate) fn check_sat_with_for_bool(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> SmtResult {
-        if self.ctx.config.solver_options.skip_bool_proofs
-            || (self.no_smt() && !self.ctx.config.solver_options.keep_bool_proofs)
-        {
+        if self.no_smt() {
             return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" });
         }
-        let previous = self.deferred_region_queries;
-        let active = self.boolean_proof_active;
-        if self.no_smt() {
-            self.deferred_region_queries = false;
-            self.boolean_proof_active = true;
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.check_sat_with_strategy(exp, info, query::QueryPurpose::BooleanProof)
-        }));
-        self.deferred_region_queries = previous;
-        self.boolean_proof_active = active;
-        match result {
-            Ok(value) => value,
-            Err(error) => std::panic::resume_unwind(error),
-        }
+        self.check_sat_with_strategy(exp, info, query::QueryPurpose::BooleanProof)
     }
 
     fn check_sat_with_strategy(
@@ -4538,7 +4507,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             query::QueryPurpose::BooleanProof => "boolean_proof",
             query::QueryPurpose::BranchFeasibility => "branch_feasibility",
         };
-        if self.no_smt() && !matches!(purpose, query::QueryPurpose::BooleanProof) {
+        if self.no_smt() {
             return Error(self.no_smt_cannot_continue("mandatory_query", info));
         }
         if self.deferred_region_queries
@@ -4572,11 +4541,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return Error(z3_query_error(info, Duration::ZERO, None, reason.into(), false));
         }
 
-        let proof_limit = if matches!(&purpose, query::QueryPurpose::BooleanProof) && self.transaction_depth() > 0 {
-            proof_budget::limit()
-        } else {
-            None
-        };
         let started = Instant::now();
         self.performance_info.start();
 
@@ -4590,7 +4554,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return SmtResult::Error(SmtError::ProgramStopped);
         }
         drop(translation);
-        if let Some(value) = ast.get_bool_value().filter(|value| !*value || proof_limit.is_none()) {
+        if let Some(value) = ast.get_bool_value() {
             let result = if value {
                 self.check_sat(info)
             } else {
@@ -4657,7 +4621,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
-        if matches!(purpose, query::QueryPurpose::BooleanProof) && proof_limit.is_none() {
+        if matches!(purpose, query::QueryPurpose::BooleanProof) {
             if let Some(result) = self.boolean_target_witness(&ast, &assumptions, info) {
                 if result == Sat {
                     self.knowledge.literal = dedup::literal(exp);
@@ -4721,13 +4685,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let lowered = sat_query.is_some();
         let query = if let Some(query) = sat_query {
             query
-        } else if proof_limit.is_some() || fresh_prefix_solver {
-            if fresh_prefix_solver && crate::executor::stats::region_progress::needs_footprint() {
+        } else if fresh_prefix_solver {
+            if crate::executor::stats::region_progress::needs_footprint() {
                 self.profile_query_footprint(&assumptions);
             }
             // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
             let _setup = WorkTimer::start(WorkKind::QuerySetup);
-            self.independent_query(&assumptions, proof_limit)
+            self.independent_query(&assumptions)
         } else {
             self.query_solver(&assumptions, purpose.requests_snapshot(self, &ast))
         };
@@ -4737,13 +4701,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let diagnostic_before = diagnostic_pair.then(|| self.diagnostic_solver_stats(query.z3_solver));
         let shadow = if lowered { None } else { self.shadow_probe(query.z3_solver, query.assumptions(&assumptions)) };
         let budget_profile = if matches!(&purpose, query::QueryPurpose::BooleanProof) && self.transaction_depth() > 0 {
-            proof_budget::Token::begin(self.ctx, query.z3_solver, proof_limit)
+            proof_profile::Token::begin(self.ctx, query.z3_solver)
         } else {
             None
         };
         let diagnostic_started = diagnostic_dump.as_ref().map(|_| Instant::now());
         let slow_query = self.slow_query_begin(query.z3_solver);
-        let resource_budget = query.resource_budget(proof_limit);
+        let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSatAssuming);
         let selection = group_target
             .as_ref()
@@ -4813,13 +4777,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else if z3_result == Z3_L_FALSE {
             Unsat
         } else {
-            let error = query.failure(info, check_elapsed, resource_budget);
-            // 显式限额只约束可选折叠，耗尽时保留原布尔表达式。
-            if proof_limit.is_some() {
-                Unproven(error)
-            } else {
-                Error(error)
-            }
+            Error(query.failure(info, check_elapsed, resource_budget))
         };
 
         self.record_check_result(&result, query.z3_solver);
@@ -4850,7 +4808,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn check_sat_for_exit(&mut self, info: SourceLoc, partitioned_errors: bool, control: Option<Sym>) -> SmtResult {
-        if self.no_smt() && !self.boolean_proof_active {
+        if self.no_smt() {
             return Error(self.no_smt_cannot_continue("model_or_general_query", info));
         }
         if self.deferred_region_queries && !self.ordinary_region_resume_queries {
@@ -4890,14 +4848,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     self.profile_query_footprint(&assumptions);
                 }
                 let _setup = WorkTimer::start(WorkKind::QuerySetup);
-                self.independent_query(&assumptions, None)
+                self.independent_query(&assumptions)
             } else {
                 self.query_solver(&assumptions, false)
             }
         });
         let shadow = if lowered { None } else { self.shadow_probe(query.z3_solver, query.assumptions(&assumptions)) };
         let slow_query = self.slow_query_begin(query.z3_solver);
-        let resource_budget = query.resource_budget(None);
+        let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
         let native = timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, query.assumptions(&assumptions), info);
@@ -5015,7 +4973,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// feature 时无法中断 Z3，退化为普通 `check_sat`（deadline 不生效，
     /// 与 `--smt-timeout` 在该构建下的既有行为一致）。
     pub fn check_sat_deadline(&mut self, info: SourceLoc, deadline: Duration) -> SmtResult {
-        if self.no_smt() && !self.boolean_proof_active {
+        if self.no_smt() {
             return Error(self.no_smt_cannot_continue("model_query_deadline", info));
         }
         if self.deferred_region_queries && !self.ordinary_region_resume_queries {
@@ -5031,7 +4989,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let query = self.query_solver(&assumptions, false);
         let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
-        let resource_budget = query.resource_budget(None);
+        let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
         let native = timeout_Z3_solver_check_deadline(

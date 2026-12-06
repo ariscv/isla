@@ -97,7 +97,6 @@ fn loop_record_retention_counts_nested_early_returns() {
             )
         };
 
-        assert!(crate::config::RegionOptions::current().prefix_compact);
         let ordinary = run(false);
         // 每轮有一种命中路径和两种继续路径。三轮共有 1 + 2 + 4 次命中及 8 次全未命中。
         assert_eq!(ordinary.len(), 15);

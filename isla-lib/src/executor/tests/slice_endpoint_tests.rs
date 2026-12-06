@@ -16,7 +16,6 @@ fn region_slice_endpoints_keep_eight_inputs_in_one_path() {
     for no_smt in [true, false] {
         for strategy in [None, Some(MergeStrategy::Recursive), Some(MergeStrategy::Flat)] {
             let mut config = Config::new();
-            config.solver_options.finite_domain_enumeration = true;
             config.solver_options.no_smt = no_smt;
             let context = Context::new(config);
             let verification = Context::new(Config::new());
@@ -136,7 +135,7 @@ fn finite_domain_width_proved_safe_by_its_definition() {
     use smtlib::Exp::{Bvule, Ite, Var};
 
     for no_smt in [true, false] {
-        let (results, queries) = run_length_consumer(no_smt, true, B64::zeros, |solver, unrelated, variable| {
+        let (results, queries) = run_length_consumer(no_smt, B64::zeros, |solver, unrelated, variable| {
             let mode = solver.declare_const(smtlib::Ty::Bool, info());
             solver.assert(Bvule(Box::new(Var(unrelated)), Box::new(smtlib::bits64(100, 64))));
             let width = solver.define_const(

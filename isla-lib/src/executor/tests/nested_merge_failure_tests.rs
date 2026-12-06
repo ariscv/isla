@@ -90,10 +90,7 @@ pub(super) fn observe(
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let run = |code, limits| paths_with_state(code, &shared, inputs, limits, crate::memory::Memory::new(), |_| ());
     let forked = run(program.clone(), ExecutionLimits::default().with_path_merging(false));
-    // 保留字符串不兼容作为局部失败夹具，检查祖先合并和守卫不受影响。
-    let mut limits = strategy.limits();
-    limits.merge_concrete_values = false;
-    let merged = run(program, limits);
+    let merged = run(program, strategy.limits());
     let paths = equivalent_paths(&forked, &merged, inputs, true);
     Observation {
         paths,
@@ -127,18 +124,28 @@ pub(super) fn read_string(dest: Name, slot: Name) -> Instr<Name, B64> {
     )
 }
 
-fn string_arm(slot: Name, value: &str) -> Instr<Name, B64> {
-    Instr::Copy(Loc::Id(slot), Exp::String(value.into()), info())
+pub(super) fn vector_head(dest: Name, slot: Name) -> Instr<Name, B64> {
+    Instr::Copy(Loc::Id(dest), Exp::Call(Op::Bvaccess, vec![Exp::Id(slot), Exp::I128(0)]), info())
 }
 
-pub(super) fn string_region(pc: usize, condition: Exp<Name>, slot: Name, different: bool) -> Program {
+pub(super) fn vector_arm(slot: Name, len: i128, first: bool) -> Instr<Name, B64> {
+    Instr::PrimopBinary(
+        Loc::Id(slot),
+        primop::binary_primops()["vector_init"],
+        Exp::I128(len),
+        Exp::Bool(first),
+        info(),
+    )
+}
+
+pub(super) fn vector_region(pc: usize, condition: Exp<Name>, slot: Name, different: bool) -> Program {
     vec![
-        Instr::Decl(slot, Ty::String, info()),
+        Instr::Decl(slot, Ty::Vector(Box::new(Ty::Bool)), info()),
         Instr::Jump(condition, pc + 4, info()),
-        string_arm(slot, "a"),
+        vector_arm(slot, 1, true),
         Instr::Goto(pc + 5),
-        string_arm(slot, if different { "b" } else { "a" }),
-        read_string(RETURN, slot),
+        vector_arm(slot, if different { 2 } else { 1 }, !different),
+        vector_head(RETURN, slot),
     ]
 }
 
@@ -150,8 +157,8 @@ fn access(shared: &mut SharedState<'static, B64>, different: bool) -> Name {
     let first_guard = shared.symtab.intern("znested_first_guard");
     let second_guard = shared.symtab.intern("znested_second_guard");
     let string = shared.symtab.intern("znested_string");
-    let mut body = string_region(0, Exp::Id(first_guard), string, different);
-    // 首次使用字符串后，后续可正常合并的分支只读取布尔结果。
+    let mut body = vector_region(0, Exp::Id(first_guard), string, different);
+    // 首次读取向量后，后续可正常合并的分支只读取布尔结果。
     body.extend([
         Instr::Jump(Exp::Id(second_guard), 9, info()),
         copy_return(eq(Exp::Id(RETURN), eq(Exp::Id(width), Exp::I64(2)))),
@@ -232,7 +239,7 @@ fn check_three_levels(different: bool) {
             copy_return(input(3)),
             Instr::Goto(16),
         ];
-        program.extend(string_region(9, input(3), slot, different));
+        program.extend(vector_region(9, input(3), slot, different));
         program.extend([Instr::Goto(16), Instr::Goto(17), Instr::Goto(18), Instr::End]);
         let observed = observe(shared, program, 4, strategy);
         if different {
@@ -288,28 +295,25 @@ fn nested_callee_region_fails_caller_merges_control() {
 
 fn union_region(shared: &mut SharedState<'static, B64>, slot: Name, different: bool) -> Program {
     let definitions = crate::ir_parser::IrParser::new()
-        .parse(&mut shared.symtab, crate::ir_lexer::new_ir_lexer("union zNestedValue { zNestedBits: %bv }"))
+        .parse(&mut shared.symtab, crate::ir_lexer::new_ir_lexer("union zNestedValue { zNestedItems: %vec(%bool) }"))
         .unwrap();
     shared.type_info = IRTypeInfo::new::<B64>(&definitions);
     let union = shared.symtab.lookup("zNestedValue");
-    let ctor = shared.symtab.lookup("zNestedBits");
-    let length = shared.symtab.intern("znested_payload_length");
-    let arm = |bits| Instr::Call(Loc::Id(slot), false, ctor, vec![Exp::Bits(B64::new(1, bits))], info());
-    // 两个载荷均符合动态位向量类型。宽度不同只会在合并同标签载荷时被拒绝。
+    let ctor = shared.symtab.lookup("zNestedItems");
+    let items = shared.symtab.intern("znested_items");
+    let arm = || Instr::Call(Loc::Id(slot), false, ctor, vec![Exp::Id(items)], info());
     vec![
         Instr::Decl(slot, Ty::Union(union), info()),
-        Instr::Jump(input(1), 7, info()),
-        arm(8),
-        Instr::Goto(8),
-        arm(if different { 16 } else { 8 }),
-        Instr::Decl(length, Ty::I128, info()),
-        Instr::PrimopUnary(
-            Loc::Id(length),
-            primop::unary_primops()["length"],
-            Exp::Unwrap(ctor, Box::new(Exp::Id(slot))),
-            info(),
-        ),
-        copy_return(eq(Exp::Id(length), Exp::I128(8))),
+        Instr::Decl(items, Ty::Vector(Box::new(Ty::Bool)), info()),
+        Instr::Jump(input(1), 10, info()),
+        vector_arm(items, 1, true),
+        arm(),
+        vector_arm(items, 1, true),
+        Instr::Goto(13),
+        vector_arm(items, if different { 2 } else { 1 }, !different),
+        arm(),
+        vector_arm(items, 1, true),
+        copy_return(Exp::Call(Op::Bvaccess, vec![Exp::Unwrap(ctor, Box::new(Exp::Id(slot))), Exp::I128(0)])),
     ]
 }
 
@@ -323,19 +327,20 @@ fn check_failure_reasons(different: bool) {
                     let body = if union {
                         union_region(&mut shared, slot, different)
                     } else {
-                        string_region(3, input(1), slot, different)
+                        vector_region(3, input(1), slot, different)
                     };
                     let mut program =
                         vec![Instr::Jump(input(0), 3, info()), copy_return(input(1)), Instr::Goto(3 + body.len())];
                     program.extend(body);
                     program.push(Instr::End);
                     let observed = observe(shared, program, 2, strategy);
+                    let branch = if union { 5 } else { 4 };
                     if different {
-                        observed.assert_local_rejection(&observed.root_function, 4, reason);
+                        observed.assert_local_rejection(&observed.root_function, branch, reason);
                     } else {
                         assert_eq!(observed.rejections["total"], 0, "同形对照不得被拒绝");
                     }
-                    assert_eq!(observed.committed(TOP_LEVEL_LET, 4), !different, "内层汇合点的合并结果不符");
+                    assert_eq!(observed.committed(TOP_LEVEL_LET, branch), !different, "内层汇合点的合并结果不符");
                     (reason, observed)
                 });
         // 两种失配全部执行完再检查外层，第一种红灯也必须留下第二种的结果。
@@ -366,20 +371,20 @@ fn boundary_program(shared: &mut SharedState<'static, B64>, wrapped: bool, diffe
     } else {
         (0, Vec::new())
     };
-    // pc+2 的内层先合并，pc+1 的区域在自己的汇合点才遇到两个不同字符串。
+    // pc+2 的内层先合并，pc+1 的区域在自己的汇合点才遇到不同长度的向量。
     program.extend([
-        Instr::Decl(slot, Ty::String, info()),
+        Instr::Decl(slot, Ty::Vector(Box::new(Ty::Bool)), info()),
         Instr::Jump(input(1), pc + 8, info()),
         Instr::Jump(input(2), pc + 5, info()),
         copy_return(Exp::Bool(false)),
         Instr::Goto(pc + 6),
         copy_return(Exp::Bool(true)),
-        string_arm(slot, "a"),
+        vector_arm(slot, 1, true),
         Instr::Goto(pc + 10),
         copy_return(Exp::Bool(true)),
-        string_arm(slot, if different { "b" } else { "a" }),
+        vector_arm(slot, if different { 2 } else { 1 }, !different),
         Instr::Decl(compared, Ty::Bool, info()),
-        read_string(compared, slot),
+        vector_head(compared, slot),
         copy_return(Exp::Call(Op::And, vec![Exp::Id(RETURN), Exp::Id(compared)])),
         Instr::End,
     ]);
@@ -397,8 +402,8 @@ fn nested_failure_is_local_to_its_join_without_ancestor() {
     for strategy in strategies() {
         let observed = observe_boundary(strategy, false, true);
         observed.assert_local_rejection(&observed.root_function, 1, "SpeculativeRejectReason::IncompatibleState");
-        assert_eq!(observed.paths, (3, 1));
-        assert!(observed.committed(TOP_LEVEL_LET, 1), "{strategy:?}");
+        assert_eq!(observed.paths, (3, 2));
+        assert!(!observed.committed(TOP_LEVEL_LET, 1), "{strategy:?}");
         assert!(observed.committed(TOP_LEVEL_LET, 2), "正常的子区域必须仍能合并");
     }
 }
@@ -464,77 +469,6 @@ fn nested_failure_defer_and_immediate_control() {
 }
 
 #[test]
-fn unknown_z3_nested_arm_keeps_root_and_survivor() {
-    if !super::region_merge_tests::run_in_diagnostics_process(concat!(
-        module_path!(),
-        "::unknown_z3_nested_arm_keeps_root_and_survivor"
-    )) {
-        return;
-    }
-    RegionOptions { partial_commit_unknown_z3: false, ..Default::default() }.configure();
-    for strategy in strategies() {
-        let mut shared = empty_shared_state();
-        shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-        let program = vec![
-            Instr::Jump(input(0), 3, info()),
-            copy_return(Exp::Bool(false)),
-            Instr::Goto(7),
-            Instr::Jump(input(1), 6, info()),
-            copy_return(Exp::Bool(false)),
-            Instr::Goto(7),
-            copy_return(Exp::Bool(true)),
-            Instr::End,
-        ];
-        let paths = super::path_failure_policy_tests::with_solver_dead(|| {
-            crate::smt::test_queries::with_results([None, None, Some(z3_sys::Z3_L_UNDEF)], || {
-                paths_with_state(program, &shared, 2, strategy.limits(), crate::memory::Memory::new(), |_| ())
-            })
-        });
-        assert_eq!(paths.len(), 1);
-        assert!(matches!(paths[0].value, Val::Bool(false)));
-        assert!(paths[0]
-            .records
-            .iter()
-            .any(|record| record.branch_pc == 0 && record.outcome == RegionRecordOutcome::Merged));
-        let diagnostics = shared.execution_stats.merge_json();
-        assert_eq!(diagnostics["solver_timeout_dropped_paths"], 1);
-        assert_eq!(diagnostics["failures"], 0);
-    }
-}
-
-#[test]
-fn unknown_z3_nested_arm_panics_in_both_organizers() {
-    if !super::region_merge_tests::run_in_diagnostics_process(concat!(
-        module_path!(),
-        "::unknown_z3_nested_arm_panics_in_both_organizers"
-    )) {
-        return;
-    }
-    RegionOptions { partial_commit_unknown_z3: false, ..Default::default() }.configure();
-    for strategy in strategies() {
-        let mut shared = empty_shared_state();
-        shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-        let program = vec![
-            Instr::Jump(input(0), 3, info()),
-            copy_return(Exp::Bool(false)),
-            Instr::Goto(7),
-            Instr::Jump(input(1), 6, info()),
-            copy_return(Exp::Bool(false)),
-            Instr::Goto(7),
-            copy_return(Exp::Bool(true)),
-            Instr::End,
-        ];
-        let message = super::path_failure_policy_tests::panic_message(|| {
-            crate::smt::test_queries::with_results([None, None, Some(z3_sys::Z3_L_UNDEF)], || {
-                paths_with_state(program, &shared, 2, strategy.limits(), crate::memory::Memory::new(), |_| ())
-            });
-        });
-        assert!(message.contains("branch_feasibility"), "{message}");
-        assert_eq!(shared.execution_stats.solver_path_drop_count(), 0);
-    }
-}
-
-#[test]
 fn partial_commit_unknown_z3_keeps_outer_merge() {
     const TEST: &str = "executor::tests::nested_merge_failure_tests::partial_commit_unknown_z3_keeps_outer_merge";
     let args = ["--exact", TEST, "--nocapture", "--test-threads=1"];
@@ -548,7 +482,6 @@ fn partial_commit_unknown_z3_keeps_outer_merge() {
         );
         return;
     }
-    RegionOptions { partial_commit_unknown_z3: true, ..Default::default() }.configure();
     for strategy in strategies() {
         let program = vec![
             Instr::Jump(input(0), 3, info()),
@@ -647,32 +580,6 @@ fn unknown_z3_exit_obligation_replays_and_drops_per_path() {
 
 #[test]
 fn partial_commit_nested_retry_operand_keeps_root() {
-    const CHILD: &str = "ISLA_TEST_PARTIAL_COMMIT_RETRY_OPERAND";
-    let enabled = match std::env::var(CHILD).as_deref() {
-        Ok("true") => true,
-        Ok("false") => false,
-        Ok(value) => panic!("无效的测试开关 {value}"),
-        Err(_) => {
-            let name = concat!(module_path!(), "::partial_commit_nested_retry_operand_keeps_root");
-            let (_, name) = name.split_once("::").unwrap();
-            for setting in ["false", "true"] {
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", name, "--nocapture", "--test-threads=1"])
-                    .env(CHILD, setting)
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    output.status.success()
-                        && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed;")),
-                    "{setting}\n{stdout}{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            return;
-        }
-    };
-    RegionOptions { partial_commit_retry_operand: enabled, ..Default::default() }.configure();
     use smtlib::Exp::{Ite, Var};
     for strategy in strategies() {
         let mut shared = empty_shared_state();
@@ -714,14 +621,7 @@ fn partial_commit_nested_retry_operand_keeps_root() {
             Instr::End,
         ];
         let observation = observe(shared, program, 3, strategy);
-        let reason = SpeculativeRejectReason::RetryOperand.to_string();
-        if enabled {
-            observation.assert_root(4, 3);
-            observation.assert_local_rejection(&observation.root_function, 9, &reason);
-        } else {
-            assert_eq!(observation.paths, (4, 4));
-            assert!(!observation.committed(TOP_LEVEL_LET, 0));
-            observation.assert_local_rejection(&observation.root_function, 0, &reason);
-        }
+        observation.assert_root(4, 3);
+        assert!(observation.committed(TOP_LEVEL_LET, 3));
     }
 }

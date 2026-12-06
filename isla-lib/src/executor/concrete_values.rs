@@ -194,9 +194,7 @@ pub(super) fn retry<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         return Ok(true);
     }
     let resume = super::region_engine::prefix_resume::active(frame);
-    if frame.region_execution.is_some()
-        && (resume || crate::config::RegionOptions::current().partial_commit_retry_operand)
-    {
+    if frame.region_execution.is_some() {
         frame.pending_retry_operand.get_or_insert((frame.pc, Val::Unit));
         if resume {
             super::region_engine::prefix_resume::split_operand([positive, negative], frame, solver);

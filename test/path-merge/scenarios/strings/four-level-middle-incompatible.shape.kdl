@@ -64,16 +64,10 @@ mode merged {
                                 arm "(= path_c #b0)"
                                 arm "(= path_c #b1)"
                             }
+                            join resume-probe-join-after-c at="prop:58"
                         }
-                        arm "(= path_b #b1)" {
-                            leaf done at="prop:end" kind="normal" {
-                                guard "(and (= path_d #b0) (and (= path_a #b0) (= path_b #b1)))"
-                                return "true"
-                                reg out_value "#b101"
-                            }
-                        }
+                        arm "(= path_b #b1)"
                     }
-                    join resume-probe-join-after-c at="prop:58"
                 }
                 arm "(= path_a #b1)"
             }
@@ -81,68 +75,23 @@ mode merged {
         arm "(= path_d #b1)"
     }
     join resume-out-value-encode-label at="prop:72"
-    fork choose-d-b1 at="prop:74" {
-        arm "(= path_d #b0)" {
-            fork choose-a-b1 at="prop:75" {
-                arm "(= path_a #b0)" {
-                    fork choose-b-b0-3 at="prop:76" {
-                        arm "(= path_c #b0)"
-                        arm "(= path_c #b1)"
-                    }
-                }
-                arm "(= path_a #b1)"
-            }
-        }
-        arm "(= path_d #b1)"
+    fork choose-r-label at="encode_label:42" {
+        arm "(and (= path_d #b0) (and (= path_a #b0) (= path_b #b1)))"
+        arm "(or (and (= path_d #b0) (or (and (= path_a #b0) (= path_b #b0)) (= path_a #b1))) (= path_d #b1))"
     }
-    join resume-out-value-expected at="prop:78"
-    leaf done at="prop:end" kind="normal" {
-        guard "(or (and (= path_d #b0) (or (and (= path_a #b0) (= path_b #b0)) (= path_a #b1))) (= path_d #b1))"
-        return "true"
-        reg out_value "(ite (and (= path_d #b0) (and (= path_a #b0) (= path_c #b0))) #b000 (ite (and (= path_d #b0) (and (= path_a #b0) (= path_c #b1))) #b010 #b110))"
-    }
-}
-
-mode merged profile="long" {
-    fork choose-d-b0 at="prop:53" {
-        arm "(= path_d #b0)" {
-            fork choose-a-b0 at="prop:54" {
-                arm "(= path_a #b0)" {
-                    fork choose-b-b0 at="prop:55" {
-                        arm "(= path_b #b0)" {
-                            fork choose-c-b0 at="prop:57" {
-                                arm "(= path_c #b0)"
-                                arm "(= path_c #b1)"
-                            }
-                        }
-                        arm "(= path_b #b1)" {
-                            leaf done at="prop:end" kind="normal" {
-                                guard "(and (= path_d #b0) (and (= path_a #b0) (= path_b #b1)))"
-                                return "true"
-                                reg out_value "#b101"
-                            }
-                        }
-                    }
-                    join resume-probe-join-after-c at="prop:58"
-                }
-                arm "(= path_a #b1)"
-            }
-        }
-        arm "(= path_d #b1)"
-    }
-    join resume-out-value-encode-label at="prop:72"
+    join resume-r-label at="encode_label:42"
     fork choose-d-b1 at="prop:74" {
         arm "(= path_d #b0)" {
             fork choose-a-b1 at="prop:75" {
                 arm "(= path_a #b0)" {
                     fork choose-b-b0-2 at="prop:76" {
-                        arm "false"
-                        arm "true" {
+                        arm "(= path_b #b0)" {
                             fork choose-b-b0-3 at="prop:76" {
                                 arm "(= path_c #b0)"
                                 arm "(= path_c #b1)"
                             }
                         }
+                        arm "(= path_b #b1)"
                     }
                 }
                 arm "(= path_a #b1)"
@@ -152,8 +101,8 @@ mode merged profile="long" {
     }
     join resume-out-value-expected at="prop:78"
     leaf done at="prop:end" kind="normal" {
-        guard "(or (and (= path_d #b0) (or (and (= path_a #b0) (= path_b #b0)) (= path_a #b1))) (= path_d #b1))"
+        guard "true"
         return "true"
-        reg out_value "(ite (and (= path_d #b0) (and (= path_a #b0) (= path_c #b0))) #b000 (ite (and (= path_d #b0) (and (= path_a #b0) (= path_c #b1))) #b010 #b110))"
+        reg out_value "(ite (and (= path_d #b0) (and (= path_a #b0) (and (= path_b #b0) (= path_c #b0)))) #b000 (ite (and (= path_d #b0) (and (= path_a #b0) (and (= path_b #b0) (= path_c #b1)))) #b010 (ite (and (= path_d #b0) (and (= path_a #b0) (= path_b #b1))) #b101 #b110)))"
     }
 }

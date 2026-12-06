@@ -44,7 +44,6 @@ fn dedup_deferred_branch_discards_structurally_false_condition() {
     for no_smt in [false, true] {
         let mut config = Config::new();
         config.solver_options.no_smt = no_smt;
-        config.solver_options.finite_domain_enumeration = true;
         let context = Context::new(config);
         let mut solver = Solver::<B64>::new(&context);
         let address_matches = solver.declare_const(Ty::Bool, info);
@@ -94,8 +93,7 @@ fn deferred_boolean_proof_reuses_recomputed_alignment_guard() {
     };
     configure_tastic(Tactic::Qfaufbv);
     crate::config::RegionOptions { lazy_z3_scope, ..Default::default() }.configure();
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = false;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -124,14 +122,14 @@ fn deferred_boolean_proof_reuses_recomputed_alignment_guard() {
         for is_aligned in [true, false] {
             let guard = if is_aligned { Var(aligned) } else { Not(Box::new(Var(aligned))) };
             let arm = solver.start_transaction_with_guard(Some(guard));
-            check_alignment(solver, lazy_z3_scope.then_some(is_aligned));
+            check_alignment(solver, (lazy_z3_scope || is_aligned).then_some(is_aligned));
             solver.rollback_transaction(arm);
             check_alignment(solver, None);
         }
 
         solver.start_transaction_with_guard(Some(Var(aligned)));
         let inner = solver.start_transaction_with_guard(Some(Var(unrelated)));
-        check_alignment(solver, lazy_z3_scope.then_some(true));
+        check_alignment(solver, Some(true));
         solver.rollback_transaction(inner);
         solver.commit_transaction();
         check_alignment(solver, None);
@@ -442,7 +440,7 @@ fn structural_integer_narrowing_needs_no_query_or_obligation() {
 fn region_util_defer_range_obligation_preserves_error_domain() {
     const CHILD: &str = "REGION_UTIL_RANGE_TEST_CHILD";
     let Ok(mode) = std::env::var(CHILD) else {
-        for mode in ["disabled", "smt", "no_smt"] {
+        for mode in ["smt", "no_smt"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -461,11 +459,7 @@ fn region_util_defer_range_obligation_preserves_error_domain() {
         }
         return;
     };
-    let enabled = mode != "disabled";
     let no_smt = mode == "no_smt";
-    if !enabled {
-        crate::config::RegionOptions { defer_range_proofs: false, ..Default::default() }.configure();
-    }
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();
     config.solver_options.no_smt = no_smt;
@@ -481,17 +475,13 @@ fn region_util_defer_range_obligation_preserves_error_domain() {
         s.with_deferred_region_queries(|s| {
             reset_path_smt_stats();
             let result = narrow(Val::Symbolic(wide), s, info);
-            if enabled || safe {
-                assert!(matches!(result, Ok(Val::Symbolic(_))));
-            } else {
-                assert!(matches!(result, Err(ExecError::Unproven(SmtError::DeferredQuery { .. }))));
-            }
-            assert_eq!(s.deferred_assertions.as_ref().unwrap().arm.obligations.len(), usize::from(enabled && !safe));
+            assert!(matches!(result, Ok(Val::Symbolic(_))));
+            assert_eq!(s.deferred_assertions.as_ref().unwrap().arm.obligations.len(), usize::from(!safe));
             assert_eq!(path_smt_stats().calls, 0, "出口前不查 SMT");
             s.assert_region_exit(Bool(false));
             assert_eq!(
                 s.check_deferred_assertions(info),
-                if no_smt { None } else { Some(if enabled && !safe { Sat } else { Unsat }) },
+                if no_smt { None } else { Some(if !safe { Sat } else { Unsat }) },
                 "正常退出域不得掩盖越界输入"
             );
         });
@@ -504,54 +494,6 @@ fn region_util_defer_range_obligation_preserves_error_domain() {
             } else {
                 assert!(matches!(result, Err(ExecError::Overflow)));
             }
-        }
-    }
-}
-
-#[test]
-fn no_smt_stage1_switches_are_independent_and_never_certify_branches() {
-    configure_tastic(Tactic::Qfaufbv);
-    let info = SourceLoc::unknown();
-    for branches in [false, true] {
-        for booleans in [false, true] {
-            let mut cfg = Config::new();
-            cfg.solver_options =
-                SolverOptions { skip_branch_checks: branches, skip_bool_proofs: booleans, ..Default::default() };
-            let ctx = Context::new(cfg);
-            let mut s = Solver::<B64>::new(&ctx);
-            let x = s.declare_const(Ty::Bool, info);
-            s.assert(Var(x));
-            reset_path_smt_stats();
-            assert_eq!(
-                s.check_sat_with_for_branch(&Not(Box::new(Var(x))), info, false),
-                if branches { None } else { Some(Unsat) }
-            );
-            if branches {
-                assert_eq!(path_smt_stats().calls, 0);
-                s.note_jump_results(x, true, true);
-                assert!(s.knowledge.both.is_none());
-                assert!(!s.knowledge.sat);
-            }
-            reset_path_smt_stats();
-            assert_eq!(
-                s.check_sat_with_for_bool(&Not(Box::new(Var(x))), info),
-                if booleans {
-                    Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" })
-                } else {
-                    Unsat
-                }
-            );
-            if booleans {
-                assert_eq!(path_smt_stats().calls, 0);
-            }
-            assert_eq!(s.check_sat_with_for_range(&Not(Box::new(Var(x))), info), Unsat);
-            assert_eq!(s.check_sat_with(&Not(Box::new(Var(x))), info), Unsat);
-            s.with_deferred_region_queries(|s| {
-                assert_eq!(
-                    s.check_sat_with_for_range(&Var(x), info),
-                    Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "range_proof" })
-                );
-            });
         }
     }
 }
@@ -581,21 +523,21 @@ fn no_smt_global_zero_checks_and_explicit_safety_assumptions() {
 }
 
 #[test]
-fn no_smt_third_mode_only_permits_boolean_proofs_even_in_defer() {
+fn no_smt_deferred_queries_never_certify() {
     configure_tastic(Tactic::Qfaufbv);
     let info = SourceLoc::unknown();
     let mut cfg = Config::new();
     cfg.solver_options.no_smt = true;
-    cfg.solver_options.keep_bool_proofs = true;
     let ctx = Context::new(cfg);
     let mut s = Solver::<B64>::new(&ctx);
     let x = s.declare_const(Ty::Bool, info);
     s.assert(Var(x));
     s.with_deferred_region_queries(|s| {
         reset_path_smt_stats();
-        assert_eq!(s.check_sat_with_for_bool(&Not(Box::new(Var(x))), info), Unsat);
-        assert_eq!(path_smt_stats().calls, 1, "延后查询中的布尔证明调用次数");
-        reset_path_smt_stats();
+        assert!(matches!(
+            s.check_sat_with_for_bool(&Not(Box::new(Var(x))), info),
+            Unproven(SmtError::DeferredQuery { .. })
+        ));
         assert_eq!(s.check_sat_with_for_branch(&Var(x), info, true), None);
         assert!(matches!(s.check_sat(info), Error(SmtError::NoSmt { .. })));
         assert!(matches!(s.check_sat_with_for_range(&Var(x), info), Error(SmtError::NoSmt { .. })));
@@ -739,7 +681,7 @@ fn unify_optional_candidate_checks_keep_real_unknown_and_obligations() {
 fn atomic_jump_pair_skips_rewriting_open_boolean_and_preserves_branch_result() {
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();
-    config.solver_options.skip_branch_checks = true;
+    config.solver_options.no_smt = true;
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();

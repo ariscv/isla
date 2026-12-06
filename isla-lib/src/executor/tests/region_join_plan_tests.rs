@@ -60,7 +60,6 @@ fn check_arrival_permutations(shape: ValueShape, strategy: crate::config::MergeS
     });
     let mut limits = ExecutionLimits::default().with_path_merging(true);
     let strings = matches!(shape, ValueShape::Strings);
-    limits.merge_concrete_values = strings;
     limits.merge_strategy = strategy;
     let state = TaskState::new().with_execution_limits(limits);
     let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
@@ -88,8 +87,8 @@ fn check_arrival_permutations(shape: ValueShape, strategy: crate::config::MergeS
                         (ValueShape::Integer, 1) => Val::Symbolic(input),
                         (ValueShape::Integer, _) => Val::I64(3 + 2 * index as i64),
                         (ValueShape::Union, 1 | 3) => Val::Ctor(q, Box::new(Val::Unit)),
-                        (ValueShape::Union, 2) => Val::Ctor(p, Box::new(Val::String("c".into()))),
-                        (ValueShape::Union, _) => Val::Ctor(p, Box::new(Val::String("a".into()))),
+                        (ValueShape::Union, 2) => Val::Ctor(p, Box::new(Val::Vector(vec![Val::Bool(false); 2]))),
+                        (ValueShape::Union, _) => Val::Ctor(p, Box::new(Val::Vector(vec![Val::Bool(true)]))),
                         (ValueShape::Strings, _) => Val::String(["a", "b", "c", "a", "b"][index].into()),
                     };
                     leaf.vars_mut().insert(slot, UVal::Init(value));
@@ -216,8 +215,7 @@ impl<'ctx> PlanCase<'ctx> {
             kind: RegionKind::Reconvergent,
             local_variables: Default::default(),
         });
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_concrete_values = false;
+        let limits = ExecutionLimits::default().with_path_merging(true);
         let state = TaskState::new().with_execution_limits(limits);
         let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
         let mut solver = Solver::new(ctx);
@@ -487,7 +485,6 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
         let ordinary = run(ExecutionLimits::default().with_path_merging(false));
         for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
             let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_concrete_values = false;
             limits.merge_strategy = strategy;
             assert_eq!(equivalent_paths(&ordinary, &run(limits), 3, true), (4, 1));
         }
@@ -527,7 +524,6 @@ fn region_join_plan_struct_bridge_preserves_path_results() {
         let ordinary = run(ExecutionLimits::default().with_path_merging(false));
         for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
             let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_concrete_values = false;
             limits.merge_strategy = strategy;
             assert_eq!(equivalent_paths(&ordinary, &run(limits), 3, true), (3, 1));
         }

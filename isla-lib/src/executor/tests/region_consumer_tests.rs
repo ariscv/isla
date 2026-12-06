@@ -146,7 +146,6 @@ fn region_consumer_known_domain_joins_native_widths() {
                 code.push(Instr::End);
                 let mut config = Config::new();
                 config.solver_options.no_smt = no_smt;
-                config.solver_options.finite_domain_enumeration = true;
                 let context = Context::new(config);
                 let mut solver = Solver::<B64>::new(&context);
                 let sym = solver.declare_bitvector(64, info());
@@ -354,9 +353,6 @@ fn region_consumer_closes_widths_through_wrappers() {
     if !run_in_diagnostics_process(concat!(module_path!(), "::region_consumer_closes_widths_through_wrappers")) {
         return;
     }
-    // 关闭开关可重跑旧行为的红测，仍要求在纯包装后留下新的汇合记录。
-    let enabled = std::env::var_os("ISLA_TEST_DISABLE_WIDTH_CLOSED_CONTINUATION").is_none();
-    crate::config::RegionOptions { width_closed_continuation: enabled, ..Default::default() }.configure();
     crate::executor::stats::merge_diagnostics::configure("detail").unwrap();
     for writes_register in [false, true] {
         let mut shared = empty_shared_state();
@@ -592,7 +588,6 @@ fn region_consumer_carries_four_widths_across_return() {
     if !run_in_diagnostics_process(concat!(module_path!(), "::region_consumer_carries_four_widths_across_return")) {
         return;
     }
-    crate::config::RegionOptions { width_closed_continuation: true, ..Default::default() }.configure();
 
     let mut shared = empty_shared_state();
     let producer = shared.symtab.intern("zwidth_producer");

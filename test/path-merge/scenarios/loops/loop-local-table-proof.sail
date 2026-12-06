@@ -5,7 +5,7 @@
 // inputs = { path_t = 1, path_x = 4 }
 // must_merge = "两个计数片的正常返回在相同的尾段写回。"
 // must_not_merge = "循环体内分开保留 2 轮与 4 轮，按各轮读取对应字节。"
-// path_merge = { defer_exit_check = true, partial_commit_deferred_mode = true }
+// path_merge = { defer_exit_check = true }
 // assertion_inputs = []
 // join_probes = [
 //   { probe = "probe_join_after_loop", off = [[[0, 0], [0, 4], [0, 8], [0, 12]], [[0, 1], [0, 5], [0, 9], [0, 13]], [[0, 2], [0, 6], [0, 10], [0, 14]], [[0, 3], [0, 7], [0, 11], [0, 15]], [[1, 0]], [[1, 1]], [[1, 2]], [[1, 3]], [[1, 4]], [[1, 5]], [[1, 6]], [[1, 7]], [[1, 8]], [[1, 9]], [[1, 10]], [[1, 11]], [[1, 12]], [[1, 13]], [[1, 14]], [[1, 15]]], merged = [["*"]] },

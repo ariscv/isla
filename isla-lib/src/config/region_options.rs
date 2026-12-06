@@ -17,9 +17,6 @@ impl Default for RegionOptions {
 
 impl RegionOptions {
     pub fn validate(&self) -> Result<(), String> {
-        if self.no_smt_keep_bool_proofs && (!self.no_smt || self.skip_bool_proofs) {
-            return Err("no_smt_keep_bool_proofs 需要 no_smt=true 且 skip_bool_proofs=false".into());
-        }
         if self.same_context_sites.len() > 2 {
             return Err("same_context_sites 最多选择两个位置".into());
         }
@@ -40,14 +37,11 @@ impl RegionOptions {
     }
 
     /// 某一类别至少有一个原因允许局部恢复时，汇总显示为开启。
-    pub(crate) fn partial_commit_categories(&self) -> BTreeMap<ReasonCategory, bool> {
+    pub(crate) fn partial_commit_categories() -> BTreeMap<ReasonCategory, bool> {
         let mut categories = BTreeMap::from(ReasonCategory::ALL.map(|category| (category, false)));
         for &reason in SpeculativeRejectReason::ALL {
             // 操作数切分与求解拒绝有独立的局部恢复入口。
-            if reason.verified_prefix(self)
-                || reason.partial_commit(self)
-                || (reason == SpeculativeRejectReason::RetryOperand && self.partial_commit_retry_operand)
-            {
+            if reason.verified_prefix() || reason.partial_commit() {
                 categories.insert(reason.category(), true);
             }
         }
@@ -69,33 +63,20 @@ impl RegionOptions {
 mod tests {
     use super::*;
     #[test]
-    fn partial_commit_categories_report_effective_switches() {
+    fn partial_commit_categories_report_recovery_policy() {
         use serde_json::json;
-        let report = |options: &RegionOptions| serde_json::to_value(options.partial_commit_categories()).unwrap();
-        let mut options = RegionOptions::default();
         assert_eq!(
-            report(&options),
+            serde_json::to_value(RegionOptions::partial_commit_categories()).unwrap(),
             json!({
                 "Indeterminate": true, "Limit": true, "NeedsConcretization": true,
                 "StateIncompatible": false, "Unsupported": true, "SemanticPolicy": true, "ProgramStop": false
             })
         );
-        options.partial_commit_prefix = false;
-        assert_eq!(
-            report(&options),
-            json!({
-                "Indeterminate": true, "Limit": true, "NeedsConcretization": true,
-                "StateIncompatible": false, "Unsupported": false, "SemanticPolicy": false, "ProgramStop": false
-            })
-        );
-        options.partial_commit_prefix = true;
-        assert_eq!(report(&options), report(&RegionOptions::default()));
     }
 
     #[test]
     fn region_options_defaults_match_configuration() {
         assert_eq!(toml::from_str::<RegionOptions>("").unwrap(), RegionOptions::default());
         assert_eq!(RegionOptions::current(), &RegionOptions::default());
-        assert_eq!(RegionOptions::default().bool_proof_rlimit, 0);
     }
 }

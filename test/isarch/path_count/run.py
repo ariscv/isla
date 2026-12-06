@@ -113,10 +113,6 @@ def config(scene):
         text += "\n[const_primops]\n" + "".join(
             f"{json.dumps(k)} = {json.dumps(v)}\n" for k, v in scene["const_primops"].items())
     options = dict(scene.get("path_merge", {}))
-    # 沿用完整枚举确定固定期望时的配置。RISC-V 夹具单独覆盖缺省前缀压缩。
-    options["prefix_compact"] = False
-    if "merge_concrete_values" in scene:
-        options["merge_concrete_values"] = scene["merge_concrete_values"]
     if "assertion_inputs" in scene:
         options["arm_error_leaf"] = True
     text += "\n[execution_limits.path_merge]\n" + "".join(
@@ -229,7 +225,7 @@ def check_pmp(case, args):
                  'class_cap = 1\n')
         timeout = max(300, args.timeout)
         output = run(directory, args, (frozen / "rv64d.ir").resolve(), text, "LOAD", timeout + 30,
-                     ("--tastic", "default", "--solver-on-unknown", "panic", "--symbolic-scalar-resolver=true",
+                     ("--tastic", "default", "--solver-on-unknown", "panic",
                       "--program-timeout", str(timeout)), ("--instruction-bits=0x0000b103", f"--timeout={timeout}s"))
         counts = [item["merge_enumeration"] for item in output["gen"]]
         if any(count["path_truncated"] for count in counts):

@@ -227,14 +227,6 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         }
     }
 
-    fn frame(&self, node: usize) -> &LocalFrame<'ir, B> {
-        if let Some(fold) = node.checked_sub(self.arrivals.len()) {
-            &self.folds[fold].prepared.pair.state.frame
-        } else {
-            &self.arrivals[node].frame
-        }
-    }
-
     fn pair(&mut self, condition: Sym, left: usize, right: usize) -> Result<PreparedPair<'ir, B>, ExecError> {
         let mark = self.terms.mark();
         let frame = |node: usize| match node.checked_sub(self.arrivals.len()) {
@@ -341,41 +333,6 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         Ok(false)
     }
 
-    // 同一活跃变量在所有成员中都只有严格具体值时，组内必须相等。
-    // 被调函数的 End 只读取返回槽。顶层 End 也可能删除局部 I64。
-    fn strict_lower_bound(&self) -> usize {
-        let at_end = self.arrivals.iter().any(|a| matches!(a.frame.instrs.get(a.frame.pc), Some(Instr::End)));
-        let callee_end = self.arrivals.iter().any(|arrival| {
-            arrival.frame.stack_call.is_some() && matches!(arrival.frame.instrs.get(arrival.frame.pc), Some(Instr::End))
-        });
-        self.frame(0)
-            .vars()
-            .keys()
-            .filter_map(|name| {
-                if (callee_end && *name != RETURN)
-                    || (self.region.local_variables.contains(name) && !self.base.vars().contains_key(name))
-                {
-                    return None;
-                }
-                let mut distinct = Vec::new();
-                for arrival in self.arrivals {
-                    let frame = &arrival.frame;
-                    let UVal::Init(value) = frame.vars().get(name)? else { return None };
-                    match value {
-                        Val::String(_) => (),
-                        Val::I64(_) if *name == RETURN || !at_end => (),
-                        _ => return None,
-                    }
-                    if !distinct.contains(&value) {
-                        distinct.push(value);
-                    }
-                }
-                Some(distinct.len())
-            })
-            .max()
-            .unwrap_or(1)
-    }
-
     fn better_partition(
         &mut self,
         members: &mut [usize],
@@ -405,7 +362,6 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
 
     fn partition(&mut self) -> Result<(Vec<usize>, Option<ExecError>), ExecError> {
         let mut members: Vec<_> = (0..self.arrivals.len()).collect();
-        let strict = !self.state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values);
         let start = self.terms.mark();
         // 同侧循环出口若能全部配对，已达到一组的下界。让相邻来源逐层合并，
         // 避免每个新出口都在原返回值外面再包一层选择条件。
@@ -437,25 +393,6 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
                 return Ok((level, None));
             }
         }
-        if strict {
-            // 严格模式中，一个已有的 SMT 整数可承载多个具体值。优先用此表示，再按来源坐标排列。
-            members.sort_by_cached_key(|&node| {
-                let frame = self.frame(node);
-                let integers = [frame.vars(), frame.lets()]
-                    .into_iter()
-                    .flat_map(|bindings| bindings.values())
-                    .filter_map(|value| match value {
-                        UVal::Init(val) => Some(val.symbolic_variables()),
-                        _ => None,
-                    })
-                    .flatten()
-                    .filter(|sym| {
-                        !self.terms.is_sail_bitvector(*sym) && matches!(self.terms.length(*sym), Some(64 | 128))
-                    })
-                    .count();
-                (std::cmp::Reverse(integers), node)
-            });
-        }
         let mut groups = Vec::new();
         let mut first_rejection = None;
         let mut greedy = self.shared.execution_stats.measure_merge_scan(Kind::GreedyFolds);
@@ -480,13 +417,7 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
             }
         }
         drop(greedy);
-        let pruned = groups.len() > 1 && strict && {
-            let mut lower_bound = self.shared.execution_stats.measure_merge_scan(Kind::StrictLowerBound);
-            let pruned = groups.len() == self.strict_lower_bound();
-            lower_bound.items = usize::from(pruned);
-            pruned
-        };
-        if groups.len() > 1 && !pruned {
+        if groups.len() > 1 {
             if let Some(orders) = self.better_partition(&mut members, groups.len())? {
                 self.folds.clear();
                 self.terms.discard(start);

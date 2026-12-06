@@ -44,7 +44,6 @@ DEFAULTS = {
     "reverse_region_ready": False,
     "assertion_failures": [],
     "initialized_registers": [],
-    "merge_concrete_values": None,
     "expect_local_rejections": None,
     "expect_rejections": [],
     "expect_root_rejections": None,
@@ -324,8 +323,6 @@ def read_scene(path):
     require(isinstance(reads, dict) and all(NAME.fullmatch(name) and type(count) is int and count >= 0
                                             for name, count in reads.items()),
             "register_reads 须是寄存器名到非负读取次数的表")
-    merge_concrete = scene["merge_concrete_values"]
-    require(merge_concrete is None or type(merge_concrete) is bool, "merge_concrete_values 须是布尔值")
     inputs = scene["inputs"]
     require(isinstance(inputs, dict) and all(NAME.fullmatch(name) and type(width) is int and width > 0
                                              for name, width in inputs.items()), "inputs 须是寄存器名到正位宽的表")
@@ -876,8 +873,6 @@ def config_text(scene, profile, mode):
     if profile == "long":
         includes.append(str(HERE / "long.toml"))
     options = {"enabled": enabled, "strategy": mode if enabled else "recursive"}
-    if scene["merge_concrete_values"] is not None:
-        options["merge_concrete_values"] = scene["merge_concrete_values"]
     if scene["assertion_inputs"] is not None:
         options["arm_error_leaf"] = True
     diagnostics = {}

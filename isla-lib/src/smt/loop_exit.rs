@@ -22,7 +22,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         condition: &Exp<Sym>,
         info: SourceLoc,
     ) -> SmtResult {
-        let budget = query.resource_budget(None);
+        let budget = query.resource_budget();
         let slow = self.slow_query_begin(query.z3_solver);
         let start = Instant::now();
         match timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info) {

@@ -40,13 +40,7 @@ fn verified_prefix_rolls_back_only_the_rejected_instruction() {
     )) {
         return;
     }
-    crate::config::RegionOptions {
-        defer_exit_check: true,
-        partial_commit_deferred_mode: true,
-        partial_commit_prefix: true,
-        ..Default::default()
-    }
-    .configure();
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
 
     run_deep_region_test(|| {
         let mut shared = empty_shared_state();
@@ -179,7 +173,6 @@ fn verified_prefix_rolls_back_only_the_rejected_instruction() {
 
 #[derive(Clone, Copy)]
 enum CutCase {
-    Disabled,
     InfeasibleSibling,
     FailedObligation,
     PathTimeout,
@@ -304,13 +297,12 @@ fn check_direct_cut(case: CutCase) {
             assert!(queue.is_empty(), "{reason:?}");
             assert_eq!(reasons[reason.to_string()], 1, "{reason:?}");
         }
-        CutCase::Disabled | CutCase::FailedObligation | CutCase::PathTimeout => {
+        CutCase::FailedObligation | CutCase::PathTimeout => {
             assert!(matches!(result, region_merge::RegionResult::Rejected));
             assert_eq!(frame.pc, 0);
             assert!(frame.region_merge_records.is_empty());
             assert!(queue.is_empty());
             let reason = match case {
-                CutCase::Disabled => SpeculativeRejectReason::UnknownDeferredMode,
                 CutCase::FailedObligation => {
                     assert_eq!(reasons[SpeculativeRejectReason::UnknownDeferredMode.to_string()], 1);
                     SpeculativeRejectReason::SymbolicAssertion
@@ -401,68 +393,18 @@ fn prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary() {
         (Arbitrary, true),
         (Exit, true),
     ];
-    const CHILD: &str = "ISLA_TEST_PREFIX_REASON_ROUTING";
-    let (enabled, expect_enabled) = match std::env::var(CHILD).as_deref() {
-        Ok("off") => (false, false),
-        Ok("on") => (true, true),
-        // 定向红测保留开关开启时的预期，但关闭实际能力。
-        Ok("red") => (false, true),
-        Ok(_) => panic!("前缀路由夹具模式无效"),
-        Err(std::env::VarError::NotUnicode(_)) => panic!("前缀路由夹具模式必须是文本"),
-        Err(std::env::VarError::NotPresent) => {
-            let test = concat!(module_path!(), "::prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary");
-            let test = test.strip_prefix("isla_lib::").unwrap();
-            for mode in ["off", "on"] {
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", test, "--nocapture"])
-                    .env(CHILD, mode)
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-                    "前缀路由模式 {mode} 失败\n{stdout}{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                println!("前缀路由模式 {mode} 已验证 {} 种标签", ROUTES.len());
-            }
-            return;
-        }
-    };
-    crate::config::RegionOptions {
-        defer_exit_check: true,
-        partial_commit_prefix: enabled,
-        partial_commit_finite_domain: true,
-        partial_commit_unknown_z3: true,
-        partial_commit_z3_timeout: true,
-        partial_commit_z3_resource_exhausted: true,
-        partial_commit_deferred_mode: true,
-        partial_commit_retry_operand: true,
-        partial_commit_structure: true,
-        partial_commit_control: true,
-        ..Default::default()
-    }
-    .configure();
-    run_deep_region_test(move || {
-        for (reason, supported) in ROUTES {
-            check_direct_cut(CutCase::Injected { reason, expect_cut: expect_enabled && supported });
-        }
-    });
-}
-
-#[test]
-fn prefix_replays_the_root_when_disabled() {
-    if !run_in_diagnostics_process(concat!(module_path!(), "::prefix_replays_the_root_when_disabled")) {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary"
+    )) {
         return;
     }
-    crate::config::RegionOptions {
-        defer_exit_check: true,
-        partial_commit_deferred_mode: true,
-        partial_commit_prefix: false,
-        ..Default::default()
-    }
-    .configure();
-    run_deep_region_test(|| check_direct_cut(CutCase::Disabled));
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
+    run_deep_region_test(move || {
+        for (reason, supported) in ROUTES {
+            check_direct_cut(CutCase::Injected { reason, expect_cut: supported });
+        }
+    });
 }
 
 #[test]
@@ -470,14 +412,7 @@ fn prefix_checks_guards_obligations_and_buffered_errors() {
     if !run_in_diagnostics_process(concat!(module_path!(), "::prefix_checks_guards_obligations_and_buffered_errors")) {
         return;
     }
-    crate::config::RegionOptions {
-        defer_exit_check: true,
-        arm_error_leaf: true,
-        partial_commit_deferred_mode: true,
-        partial_commit_prefix: true,
-        ..Default::default()
-    }
-    .configure();
+    crate::config::RegionOptions { defer_exit_check: true, arm_error_leaf: true, ..Default::default() }.configure();
     run_deep_region_test(|| {
         for case in [
             CutCase::InfeasibleSibling,

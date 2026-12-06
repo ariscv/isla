@@ -203,10 +203,6 @@ define_path_merge_fields! {
                 "isarch 终值重解的单次时限（毫秒）。省略时沿用已有时限。";
         }
         region {
-            bool_proof_rlimit: u32 = 0, "可选布尔证明资源上限，0 不限。缺省 0"
-                => value("region-bool-proof-rlimit", "u32", None, |flag, text: &str| {
-                    text.parse().map_err(|_| format!("--{flag} 必须是非负32位整数"))
-                });
         }
         solver {
             on_unknown: PathFailureAction = PathFailureAction::Panic,
@@ -216,22 +212,9 @@ define_path_merge_fields! {
                 });
         }
         shared {
-            bv_rewrite as bv_rewrite: crate::smt::rewrite::BvRewrite = Default::default(),
-                "通用等价改写，缺省启用全部规则，false 关闭"
-                => value("bv-rewrite", "true|false|规则名列表", Some("true"),
-                    |_, text| crate::smt::rewrite::BvRewrite::parse(text));
-            skip_branch_checks as skip_branch_checks: bool = false,
-                "跳过分支可行性查询，保留完整候选守卫。裸 flag 等于 true，缺省关闭"
-                => boolean("skip-branch-checks", "true");
-            skip_bool_proofs as skip_bool_proofs: bool = false,
-                "跳过可选布尔恒值证明。裸 flag 等于 true，缺省关闭"
-                => boolean("skip-bool-proofs", "true");
             no_smt as no_smt: bool = false,
                 "不调用 SMT check，仅构造未认证候选。裸 flag 等于 true，缺省关闭"
                 => boolean("no-smt", "true");
-            no_smt_keep_bool_proofs as keep_bool_proofs: bool = false,
-                "无 SMT 模式下只恢复可选布尔恒值证明。裸 flag 等于 true，缺省关闭"
-                => boolean("no-smt-keep-bool-proofs", "true");
         }
     }
 
@@ -267,81 +250,28 @@ define_path_merge_fields! {
         shared {}
     }
 
-    PathMergeSolverConfig at (path_merge.solver) {
-        config {}
-        region {
-            arm_error_batch_size: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64).unwrap(),
-                "每个求解器最多认证的错误叶数，批满释放 Z3 内部状态。";
-        }
-        solver {}
-        shared {}
-    }
-
     PathMergeConfig at (path_merge) {
         config {
-            solver: PathMergeSolverConfig = Default::default(), "路径合并求解参数。";
             strategy: Option<super::MergeStrategy> = None, "区域组织者，缺省 recursive"
                 => value("merge-strategy", "recursive|flat", None, |_, text: &str| text.parse().map(Some));
             enabled: Option<bool> = None, "启用自适应区域路径合并（省略时沿用入口缺省）"
                 => toggle("path-merging", "no-path-merging", "关闭区域路径合并");
-            arms_as_tasks: bool = true, "区域臂和根错误叶认证可使用空闲线程，缺省开启。";
-            merge_poison_slots: bool = true, "只消除已证明不可观察的局部未初始化槽位或载荷。缺省开启"
-                => boolean("merge-poison-slots");
-            merge_concrete_values: bool = true, "用守卫保留不同的具体字符串和机器整数。缺省开启"
-                => boolean("merge-concrete-values");
-            defer_call_effect_checks: bool = true, "在实际到达指令时检查普通被调函数的传递效应。缺省开启"
-                => boolean("defer-call-effect-checks");
             diagnostics: PathMergeDiagnostics = Default::default(), "路径合并只读诊断。";
             regions: Option<Vec<PathMergeRegionConfig>> = None, "按源代码区域或函数指定的局部规则。";
             #[serde(deserialize_with = "deserialize_enumeration")]
             enumeration: Option<MergeEnumerationConfig> = None, "合并终态的枚举配置。";
         }
         region {
-            symbolic_scalar_resolver: bool = true, "按当前臂的定义和断言解析符号标量。缺省开启"
-                => boolean("symbolic-scalar-resolver");
-            defer_range_proofs: bool = true, "延后推演时，范围证明转为出口待证义务。缺省开启"
-                => boolean("region-defer-range-proofs");
-            defer_ctor_checks: bool = true, "延后推演时，构造子解包标签转为出口待证义务。缺省开启"
-                => boolean("region-defer-ctor-checks");
             defer_exit_check: bool = false, "延迟区域出口检查。缺省关闭"
                 => boolean("region-defer-exit-check");
-            partial_commit_finite_domain: bool = true, "嵌套区域遇到有限域推导不足时在外层保留两个片段。缺省开启"
-                => boolean("partial-commit-finite-domain");
-            partial_commit_unknown_z3: bool = true, "嵌套区域遇到 Z3 未判定时在外层保留两个片段。缺省开启"
-                => boolean("partial-commit-unknown-z3");
-            partial_commit_z3_timeout: bool = true, "嵌套区域遇到 Z3 超时时在外层保留两个片段。缺省开启"
-                => boolean("partial-commit-z3-timeout");
-            partial_commit_z3_resource_exhausted: bool = true, "嵌套区域遇到 Z3 资源耗尽时在外层保留两个片段。缺省开启"
-                => boolean("partial-commit-z3-resource-exhausted");
-            partial_commit_deferred_mode: bool = true, "嵌套区域遇到延后模式限制时在外层保留两个片段。缺省开启"
-                => boolean("partial-commit-deferred-mode");
-            partial_commit_retry_operand: bool = true, "操作数重试有互补守卫时在区域臂内分片。缺省开启"
-                => boolean("partial-commit-retry-operand");
-            partial_commit_prefix: bool = true, "在当前区域保留已经验证的执行前缀。缺省开启"
-                => boolean("partial-commit-prefix");
-            partial_commit_structure: bool = true, "在区域结构屏障处保存前缀。缺省开启"
-                => boolean("partial-commit-structure");
-            partial_commit_control: bool = true, "在可恢复的控制指令前保存前缀。缺省开启"
-                => boolean("partial-commit-control");
-            prune_constant_branches: bool = true, "分支入口识别布尔恒值。缺省开启"
-                => boolean("prune-constant-branches");
             arm_error_leaf: bool = false, "保留带到达条件的臂内执行错误。缺省关闭"
                 => boolean("arm-error-leaf");
             lazy_z3_scope: bool = false, "延迟 Z3 条件作用域。缺省关闭，仅在延迟出口检查内生效，可能增加内存占用"
                 => boolean("region-lazy-z3-scope");
             witness_eval: bool = false, "完整前提见证求值。缺省关闭"
                 => boolean("region-witness-eval");
-            prefix_compact: bool = true, "迭代边界前缀固化并压缩已完成轮次的记录和逻辑臂。缺省开启"
-                => boolean("region-prefix-compact");
-            loop_fold_shapes: bool = true, "扩展循环逐轮折叠形状。缺省开启"
-                => boolean("region-loop-fold-shapes");
-            width_closed_continuation: bool = true, "跨纯包装调用后恢复定长汇合。缺省开启"
-                => boolean("width-closed-continuation", "true");
         }
         solver {
-            finite_domain_enumeration: bool = true, "需要具体值时按精确有限域枚举。缺省开启"
-                => boolean("finite-domain-enumeration");
-            finite_domain_ground_eval: bool = true, "使用 Isla 求值检查全为具体值的有限域候选。缺省开启。";
         }
         shared {}
     }

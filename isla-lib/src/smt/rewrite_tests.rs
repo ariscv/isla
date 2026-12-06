@@ -158,8 +158,7 @@ fn definitions_published_buffered_guards_goals_and_no_smt_share_rewrite() {
 #[test]
 fn data_ite_equality_is_also_rewritten_inside_neq_translation() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut cfg = Config::new();
-    cfg.solver_options.bv_rewrite = BvRewrite::parse("data-ite-eq").unwrap();
+    let cfg = Config::new();
     let context = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();

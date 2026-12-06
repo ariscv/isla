@@ -43,7 +43,7 @@ impl<B: BV> Solver<'_, B> {
         speculative: bool,
     ) -> Option<SmtResult> {
         let deferred = self.deferred_region_queries && !self.ordinary_region_resume_queries;
-        let skip_query = deferred || self.branch_checks_skipped();
+        let skip_query = deferred || self.no_smt();
         // 延后或关闭查询时也要排除表达式恒假的分支。恒真只说明本条件，
         // 当前路径仍须由原有的出口检查或认证入口判定。
         if skip_query && self.branch_structural_bool(exp) == Some(false) {
@@ -55,7 +55,7 @@ impl<B: BV> Solver<'_, B> {
             None
         };
         let predicate = projected.as_ref().unwrap_or(exp);
-        if self.finite_domain_enabled() && self.finite_domain_bool(predicate) == Some(false) {
+        if self.finite_domain_bool(predicate) == Some(false) {
             self.note_finite_domain_use("finite_domain_dead_condition", info);
             return Some(Unsat);
         }
@@ -88,7 +88,7 @@ impl<B: BV> Solver<'_, B> {
         self.knowledge.both = both.then_some((sym, self.knowledge.version));
     }
     pub(crate) fn note_jump_results(&mut self, sym: Sym, a: bool, b: bool) {
-        if !self.deferred_region_queries && !self.branch_checks_skipped() && a && b {
+        if !self.deferred_region_queries && !self.no_smt() && a && b {
             self.knowledge.both = Some((sym, self.knowledge.version));
         }
     }

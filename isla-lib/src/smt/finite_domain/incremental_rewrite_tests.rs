@@ -12,9 +12,7 @@ fn allowed(sym: Sym) -> Exp<Sym> {
 
 fn native_config() -> Config {
     configure_tastic(Tactic::Qfaufbv);
-    let mut cfg = Config::new();
-    cfg.solver_options.finite_domain_ground_eval = false;
-    cfg
+    Config::new()
 }
 
 fn reference_narrow<'ctx>(original: &Ast<'ctx>, replacements: &[(Z3_ast, Z3_ast)]) -> (bool, Option<bool>, Ast<'ctx>) {

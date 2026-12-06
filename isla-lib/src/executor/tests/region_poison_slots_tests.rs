@@ -43,32 +43,15 @@ fn region_merge_poison_slots_local_overwrite_and_default() {
         Instr::End,
     ];
     let reference = paths(program.clone(), &shared, 1, false);
-    let defaults = crate::config::ExecutionLimitsConfig::default();
-    assert!(defaults.path_merge.merge_poison_slots);
-    let explicit_off = toml::from_str("[path_merge]\nmerge_poison_slots=false").unwrap();
-    for (config, enabled) in [(None, true), (Some(&defaults), true), (Some(&explicit_off), false)] {
-        let limits = ExecutionLimits::for_symbolic_dag(config, &shared.symtab);
-        assert!(limits.path_merging);
-        assert_eq!(limits.merge_poison_slots, enabled);
-    }
-
     for strategy in strategies() {
         let reason = SpeculativeRejectReason::IncompatibleState.to_string();
         let rejections = || shared.execution_stats.merge_json()["failure_reasons"][&reason].as_u64().unwrap_or(0);
         let run = |limits| paths_with_state(program.clone(), &shared, 1, limits, crate::memory::Memory::new(), |_| ());
-        let mut limits = strategy.limits();
         shared.execution_stats.reset();
-        let default = run(limits.clone());
+        let default = run(strategy.limits());
         assert_eq!(equivalent_paths(&reference, &default, 1, true), (2, 1), "{strategy:?}");
         assert_eq!(rejections(), 0, "{strategy:?}");
         assert!(default[0].records.iter().any(|record| record.branch_pc == 1), "{strategy:?}");
-
-        limits.merge_poison_slots = false;
-        shared.execution_stats.reset();
-        let disabled = run(limits);
-        assert_eq!(equivalent_paths(&reference, &disabled, 1, true), (2, 2), "{strategy:?}");
-        assert_eq!(rejections(), 1, "{strategy:?}");
-        assert_projected_fragments(&disabled, 1);
     }
 }
 
@@ -90,9 +73,8 @@ fn region_merge_poison_slots_live_local_rejects() {
     ];
     for strategy in strategies() {
         shared.execution_stats.reset();
-        let mut limits = strategy.limits();
-        limits.merge_poison_slots = true;
-        let results = paths_with_state(program.clone(), &shared, 1, limits, crate::memory::Memory::new(), |_| ());
+        let results =
+            paths_with_state(program.clone(), &shared, 1, strategy.limits(), crate::memory::Memory::new(), |_| ());
         assert_eq!(results.len(), 2, "{strategy:?}");
         assert_projected_fragments(&results, 1);
         let reason = SpeculativeRejectReason::IncompatibleState.to_string();
@@ -115,12 +97,7 @@ fn region_merge_poison_slots_live_local_rejects() {
     }
 }
 
-fn union_case(
-    strategy: Strategy,
-    nested: bool,
-    checked: bool,
-    enabled: bool,
-) -> (Vec<Path>, Vec<Path>, usize, usize, u64) {
+fn union_case(strategy: Strategy, nested: bool, checked: bool) -> (Vec<Path>, Vec<Path>, usize, usize, u64) {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let selected = shared.symtab.intern("zpoison_selected");
@@ -180,9 +157,7 @@ fn union_case(
         )
     };
     let (reference, reference_errors, _) = run(ExecutionLimits::default().with_path_merging(false));
-    let mut limits = strategy.limits();
-    limits.merge_poison_slots = enabled;
-    let (merged, merged_errors, _) = run(limits);
+    let (merged, merged_errors, _) = run(strategy.limits());
     (
         reference,
         merged,
@@ -198,7 +173,7 @@ fn union_case(
 fn region_merge_poison_slots_guarded_union_and_nested_union() {
     for strategy in strategies() {
         for nested in [false, true] {
-            let (reference, merged, errors_before, errors_after, rejections) = union_case(strategy, nested, true, true);
+            let (reference, merged, errors_before, errors_after, rejections) = union_case(strategy, nested, true);
             assert_eq!((errors_before, errors_after, rejections), (0, 0, 0), "{strategy:?}, nested={nested}");
             assert_eq!(equivalent_paths(&reference, &merged, 1, true), (2, 1), "{strategy:?}, nested={nested}");
             assert!(merged[0].records.iter().any(|record| record.branch_pc == 0), "{strategy:?}, nested={nested}");
@@ -209,12 +184,10 @@ fn region_merge_poison_slots_guarded_union_and_nested_union() {
 #[test]
 fn region_merge_poison_slots_unguarded_unwrap_and_default_reject() {
     for strategy in strategies() {
-        for (checked, enabled, errors) in [(false, true, 1), (true, false, 0)] {
-            let (reference, merged, before, after, rejections) = union_case(strategy, false, checked, enabled);
-            assert_eq!((before, after, rejections), (errors, errors, 1), "{strategy:?}, checked={checked}");
-            assert_eq!(equivalent_paths(&reference, &merged, 1, checked), (2 - errors, 2 - errors), "{strategy:?}");
-            assert_projected_fragments(&merged, 0);
-        }
+        let (reference, merged, before, after, rejections) = union_case(strategy, false, false);
+        assert_eq!((before, after, rejections), (1, 1, 1), "{strategy:?}");
+        assert_eq!(equivalent_paths(&reference, &merged, 1, false), (1, 1), "{strategy:?}");
+        assert_projected_fragments(&merged, 0);
     }
 }
 

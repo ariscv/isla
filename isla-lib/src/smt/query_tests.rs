@@ -1832,7 +1832,6 @@ fn entry_sat_lowering_eliminates_enum_term_ite() {
         let mut config = Config::new();
         config.set_param_value("timeout", "10000");
         // 保留枚举项 ITE，直接覆盖 SAT 流水线的消除阶段。
-        config.solver_options.bv_rewrite = rewrite::BvRewrite::parse("mask-and,sign-bound").unwrap();
         let ctx = Context::new(config);
         let mut solver = Solver::<B64>::new(&ctx);
         let info = SourceLoc::unknown();
@@ -2335,7 +2334,7 @@ fn certification_context_keeps_source_configuration() {
             let mut config = Config::new();
             config.set_param_value("timeout", "321");
             config.set_param_value("rlimit", "789");
-            config.solver_options.skip_branch_checks = true;
+            config.solver_options.on_unknown = crate::config::PathFailureAction::Dead;
             config.validation = true;
             let source = Context::new(config);
             assert_eq!((source.config.proof, source.config.unsat_core), (enabled, enabled));
@@ -2345,7 +2344,7 @@ fn certification_context_keeps_source_configuration() {
                 assert_eq!((ctx.config.proof, ctx.config.unsat_core), (enabled, enabled));
                 assert_eq!(ctx.config.native_timeout, Some(Duration::from_millis(321)));
                 assert_eq!(ctx.config.rlimit, Some(789));
-                assert!(ctx.config.solver_options.skip_branch_checks);
+                assert_eq!(ctx.config.solver_options.on_unknown, crate::config::PathFailureAction::Dead);
                 assert!(ctx.config.validation);
                 if enabled {
                     // 求解器初始化也读取全局 proof。恢复全局开关以检查 AST 上下文保留的证明能力。

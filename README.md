@@ -774,7 +774,7 @@ isarch 在执行前检查正常／压缩编码映射。只有当前配置、初�
 
 探索路径遇到 Z3 未判定、超时或资源耗尽时缺省立即 panic，isarch 返回非零。诊断列出 IR 函数、PC、Sail 位置、查询用途、耗时、限额和路径深度。可以用 `[execution_limits.solver] on_unknown = "dead"` 或 `--solver-on-unknown=dead` 显式丢弃受影响的路径并继续。`error` 已删除，原配置请改用 `panic`。
 
-逐路径 `--timeout` 缺省也在最终路径到限时 panic。需要保留旧的到限记录并继续探索时，设置 `[execution_limits] on_path_timeout = "dead"` 或 `--on-path-timeout=dead`。区域尝试到限或整体查询无法判定时，执行器撤销推演，让普通分叉重新判定。区域拒绝分别记录有限域推导不足、模式限制、路径超时，以及 `SpeculativeRejectReason::UnknownZ3`、`SpeculativeRejectReason::Z3Timeout`、`SpeculativeRejectReason::Z3ResourceExhausted` 三类 Z3 查询结果。嵌套区域可按原因保留外层两个片段，例如 `--partial-commit-z3-resource-exhausted=true` 仅处理 Z3 资源耗尽。[配置示例](specs/isarch-cli.md#探索路径的限时与求解失败)
+逐路径 `--timeout` 缺省也在最终路径到限时 panic。需要保留旧的到限记录并继续探索时，设置 `[execution_limits] on_path_timeout = "dead"` 或 `--on-path-timeout=dead`。区域尝试到限或整体查询无法判定时，执行器撤销推演，让普通分叉重新判定。区域拒绝分别记录有限域推导不足、模式限制、路径超时，以及 `SpeculativeRejectReason::UnknownZ3`、`SpeculativeRejectReason::Z3Timeout`、`SpeculativeRejectReason::Z3ResourceExhausted` 三类 Z3 查询结果。可恢复的嵌套区域拒绝会保留外层的两个片段。[处置规则](specs/isarch-cli.md#探索路径的限时与求解失败)
 
 显式丢弃真实求解失败的路径时，isarch 收尾报告首个 Sail 位置和用途，返回 **66**，在运行摘要和路径缓存 manifest 写入 `valid=false`、`invalid_reasons` 及丢弃记录。judge、`--check-samples` 和 fuzz 拒绝加载该缓存。程序外限、信号、资源失败及样本验收查询沿用各自处理。
 
@@ -834,52 +834,36 @@ witness_eval = true
 
 运行时加 `--region-progress=true` 可打开进度诊断，加 `--region-defer-exit-check=false` 可覆盖上述候选配置。完整字段、导出目录约束与 CLI 对照见 [isarch CLI](specs/isarch-cli.md#分段合并候选与诊断配置)。原分支新增的功能／诊断环境变量已移除。
 
-区域合并默认用守卫保留不同的具体字符串和机器整数。字符串相等比较直接生成符号布尔值，需要具体操作数的指令按守卫重试。可用 `--merge-concrete-values=false` 或在 `[execution_limits.path_merge]` 设置 `merge_concrete_values = false` 关闭。
+区域合并用守卫保留不同的具体字符串和机器整数。字符串相等比较直接生成符号布尔值，需要具体操作数的指令按守卫重试。
 
-精确有限域识别默认开启，只在长度、索引等消费者需要具体值时枚举。已确认的候选可以直接复用，有穷上界内的每个候选仍受完整路径约束。结构层不能确定上界时，有 SMT 的执行沿用模型枚举，无 SMT 的执行报告缺少具体值。候选数量没有隐式上限。可用 `--finite-domain-enumeration=false` 或在 `[execution_limits.path_merge]` 设置 `finite_domain_enumeration = false` 关闭。旧字段 `finite_domain_max` 会产生配置错误。
+长度和索引等消费者需要具体值时，执行器按精确有限域枚举。已确认的候选可以直接复用，有穷上界内的每个候选仍受完整路径约束。对可由候选赋值求出布尔常量的断言，Isla 直接求值，无法判定时用 Z3 化简。结构层不能确定有限域上界时，有 SMT 的执行使用模型枚举，无 SMT 的执行报告缺少具体值。候选数量没有隐式上限。
 
-对可由候选赋值求出布尔常量的断言，默认使用 Isla 直接求值。无法判定时沿用 Z3 化简。可在 `[execution_limits.path_merge]` 设置 `finite_domain_ground_eval = false` 关闭直接求值。
+循环逐轮折叠，在迭代边界固化前缀并释放已完成轮次的历史。延后区域复用共同前缀推导的标量候选上界，也可以把读长范围交给出口证明。 [标量具体化](specs/isarch-cli.md#区域合并具体值)
 
-在 `[execution_limits.path_merge]` 中，符号标量统一具体化（`symbolic_scalar_resolver`）、扩展循环逐轮折叠（`loop_fold_shapes`）和历史释放（`prefix_compact`）默认开启。各项可在 TOML 中独立设为 `false`，也可通过对应 CLI 参数关闭。符号标量统一具体化允许延后区域把读长范围交给出口证明。[循环配置](specs/isarch-cli.md#分段合并候选与诊断配置) · [标量具体化配置](specs/isarch-cli.md#区域合并具体值)
+在通过安全义务验证的切点，区域可以保留已认证的子合并，从拒绝指令继续执行。 [前缀固化](specs/isarch-cli.md#探索路径的限时与求解失败)
 
-延后区域复用在共同前缀得到的标量候选上界。 [标量具体化配置](specs/isarch-cli.md#区域合并具体值)
+区域 B 臂优先交给空闲线程，等待子臂的线程也可以协助执行。独立循环切片使用空闲线程，相关切片在同一组织者内推进。根错误叶按连续块分配给可用的认证线程，按原序交付结果，认证求解器每检查 64 叶即释放。执行线程共用 `-T` 上限。
 
-`partial_commit_prefix` 和九个部分提交原因开关默认开启。在允许的切点可保留已认证的子合并，从拒绝指令继续执行。可用 `--partial-commit-prefix=false` 关闭已认证前缀的恢复。[前缀固化配置](specs/isarch-cli.md#探索路径的限时与求解失败)
+跨纯包装调用时，执行器保留各臂位宽，在变长局部值用完或收束为定长后汇合。指令需要访问寄存器、内存，或生成模型事件时，延续在该指令前结束。
 
-在 `[execution_limits.path_merge]` 中，`arms_as_tasks` 缺省为 `true`。区域 B 臂可以使用空闲线程或等候子臂的协助线程；符合求解配置要求的根错误叶可以使用空闲线程认证。错误叶按连续块分配，结果按原序交付。设为 `false` 可关闭区域 B 臂派发和根错误叶并行认证。循环切片沿用独立的调度条件，执行线程共用 `-T` 上限。
+执行器在应用分支限制前从表达式结构与有限域前缀识别 Jump 的恒值条件。能判定时只执行可达侧。启用执行统计时，`folded_true_conditions` 和 `folded_false_conditions` 记录包括回滚尝试在内的折叠次数。
 
-纯包装调用后的定长汇合默认开启。使用 `--width-closed-continuation=false`，或在 `[execution_limits.path_merge]` 设置 `width_closed_continuation = false` 可关闭。执行器保留各臂位宽，在变长局部值用完或收束为定长后汇合。指令需要访问寄存器、内存，或生成模型事件时，延续在该指令前结束。
-
-Jump 的条件恒值折叠默认开启，可用 `--prune-constant-branches=false` 或在 `[execution_limits.path_merge]` 设置 `prune_constant_branches = false` 关闭。求值后，执行器先用表达式结构和已启用的有限域前缀识别恒真／恒假，再作分支限制决策。能判定时只执行可达侧，未知时沿用原规则。不查询 SMT、不取模型，也不重复求值 IR；普通执行、defer、跳过分支检查及无 SMT 均适用。启用执行统计时，`folded_true_conditions`／`folded_false_conditions` 记录包括回滚尝试在内的折叠次数。
-
-区域事务统一交付符号状态和带守卫的事件。宿主打印、任意配置回调在事务外执行。未实现的 extern 仍在实际到达时报错。缺省在实际到达宿主调用时检查这一边界。设置 `--defer-call-effect-checks=false` 或在 `[execution_limits.path_merge]` 中设置 `defer_call_effect_checks = false` 可在进入区域前检查被调函数的宿主调用。
+区域事务统一交付符号状态和带守卫的事件。宿主打印与任意配置回调在事务外执行。执行器在实际到达宿主调用时检查这一边界，未实现的 extern 也在实际到达时报错。
 
 延迟 Z3 作用域使用 `lazy_z3_scope = true` 或 `--region-lazy-z3-scope=true`，默认关闭；只有同时启用 `defer_exit_check` 且正在 defer 推演内才生效，未启用 defer 时静默无效。它延迟临时条件的 Z3 push/pop，实际查询仍使用完整条件，不再读取 `ISLA_REGION_LAZY_Z3_SCOPE`。开启后可能占用更多内存：历史 STORE 两分钟探针峰值约 10.4 GiB（关闭侧约 8.9 GiB），PMP=2 的有限 judge 曾达约 68.8 GiB，62 GiB 上限不足；这些是特定窗口的测量，不是内存上界。
 
 `--merge-diagnostics=summary|detail` 输出每次区域尝试的累计深度分布与最大深度，调用深度另计。
 
-`defer_range_proofs` 和 `defer_ctor_checks` 默认开启。进入延后推演时，仍需证明的范围和构造子标签条件登记为出口义务。比如五位符号值零扩展后减一，取值范围是 `[-1, 30]`，窄化到 i64 无需查询或登记义务。有 SMT 时，出口在原到达域下检查反例，未获 UNSAT 的区域会回滚。无 SMT 时沿用义务登记流程，候选仍未认证。可在 `[execution_limits.path_merge]` 中设为 `false`，也可用 `--region-defer-range-proofs=false` 或 `--region-defer-ctor-checks=false` 覆盖。
+进入延后推演时，仍需证明的范围和构造子标签条件登记为出口义务。比如五位符号值零扩展后减一，取值范围是 `[-1, 30]`，窄化到 i64 无需查询或登记义务。有 SMT 时，出口在原到达域下检查反例，未获 UNSAT 的区域会回滚。无 SMT 时沿用义务登记流程，候选仍未认证。
 
-局部未初始化槽位和 Poison 载荷的消除默认开启，可用 `--merge-poison-slots=false` 或在 `[execution_limits.path_merge]` 设置 `merge_poison_slots = false` 关闭。普通局部槽的默认初始化结果为 Poison，且静态证明旧内容不会被读取时，才跳过合并。可正常初始化的槽保留带守卫的值。联合载荷须先证明不活动，且后续读取必须受标签检查保护。返回值、地址被引用的槽位、全局状态和其余活跃槽沿用原合并规则。
-### 无 SMT 候选 DAG 实验
+普通局部槽的默认初始化结果为 Poison，且静态证明旧内容不会被读取时，才跳过合并。可正常初始化的槽保留带守卫的值。联合载荷须先证明不活动，且后续读取必须受标签检查保护。返回值、地址被引用的槽位、全局状态和其余活跃槽沿用原合并规则。
+### 无 SMT 候选 DAG
 
-以下开关默认关闭，供定位求解成本使用。
+`--no-smt` 仅用于 `solve-state --path-cache-only --path-cache-write <新目录>`，真实 SMT 检查次数为零。必需检查先做结构化推理，未证明时加入显式安全前提并计入 `assumed_safe_checks`。无法取得执行所需具体值的路径按原因及源码位置终止。
 
-- `--skip-branch-checks`：符号分支两臂都作为候选，保留完整守卫，不登记为已证明 SAT；其它查询照常。
-- `--skip-bool-proofs`：停止可选布尔恒值证明，保留符号表达式；必需安全查询照常。
-- `--no-smt`：仅支持 `solve-state --path-cache-only --path-cache-write <新目录>`，停止所有 check。必需检查先做结构化推理，未证明时加入显式安全前提并计入 `assumed_safe_checks`；无法取得执行所需具体值的路径按原因及源码位置终止。
-- `--no-smt --no-smt-keep-bool-proofs`：第三种实验，只恢复可选布尔恒值证明，包括 defer 内的该类查询。分支、区域臂／出口、断言、终态及必需 General／RangeProof 的真实查询仍关闭；不能再指定 `--skip-bool-proofs`。
+此模式仍使用 Z3 构造和化简 AST，并管理作用域。`--memory-stats` 输出 `no_smt_summary`，逐位置列出结构证明、假定安全和未验证断言计数。无法继续的路径另输出 `no_smt_terminated_path`。产物标记为 `uncertified`，探索摘要保持 partial，manifest 不写 complete。终态计数包括可行性未经认证的候选。
 
-全局模式仍使用 Z3 的 AST 构造、化简及作用域操作。`--memory-stats` 附带输出 `no_smt_summary`，逐位置列出结构证明、假定安全和未验证断言计数；无法继续的路径另输出 `no_smt_terminated_path`。这两种全局模式的产物都是 `uncertified`，探索摘要保持 partial，manifest 不写 complete，不能直接用普通缓存读回入口生成样例或开始 fuzz。终态计数包括不可行候选，不能作为已认证覆盖数。
-
-这些开关也可放在 `[execution_limits.solver]`：`skip_branch_checks`、`skip_bool_proofs`、`no_smt`、`no_smt_keep_bool_proofs`，默认均为 `false`。CLI 保留上述裸 flag，并支持 `--no-smt=false` 等显式布尔值覆盖 TOML。不读取对应环境变量。
-
-```toml
-[execution_limits.solver]
-no_smt = true
-# 可选第三种：no_smt_keep_bool_proofs = true
-```
-
+在 `[execution_limits.solver]` 配置 `no_smt`，缺省为 `false`。CLI 裸参数等同于 `--no-smt=true`，也支持 `--no-smt=false` 覆盖 TOML。
 
 ### 平铺合并实验策略
 
@@ -889,4 +873,4 @@ no_smt = true
 
 旧 `[execution_limits]` 下的策略字段和旧 `region_options` 配置位置报错。
 
-缺省启用三条通用等价改写 `data-ite-eq`、`mask-and` 和 `sign-bound`。可用 `--bv-rewrite=mask-and,sign-bound` 选择规则，或用 `--bv-rewrite=false` 关闭。TOML 在 `[execution_limits.solver]` 下接受 `bv_rewrite = true`、`false` 或规则名列表，空列表也可关闭。CLI 的显式值覆盖 TOML。加 `--memory-stats` 可查看进程累计命中次数。
+SMT 使用三条通用等价改写 `data-ite-eq`、`mask-and` 和 `sign-bound`。加 `--memory-stats` 可查看进程累计命中次数。

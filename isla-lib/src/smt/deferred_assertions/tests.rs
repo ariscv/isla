@@ -436,8 +436,7 @@ fn imported_deferred_prefix_includes_local_assertions_in_each_obligation() {
 #[test]
 fn imported_loop_obligation_projects_the_serial_slice_prefix() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();
@@ -762,8 +761,7 @@ fn savepoint_rollback_restores_imported_deferred_metadata() {
 #[test]
 fn loop_slice_prefix_omits_incompatible_history_and_preserves_certification() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();

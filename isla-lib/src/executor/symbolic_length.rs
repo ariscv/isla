@@ -195,31 +195,6 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             return Ok(true);
         }
     }
-    if consumer.is_some()
-        && !solver.finite_domain_enabled()
-        && task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
-        && super::region_merge::policy(frame, task_state, info) != crate::config::MergeMode::Off
-    {
-        return solver.with_finite_domain(|solver| {
-            retry_symbolic_length(
-                error,
-                operands,
-                consumer,
-                task_id,
-                task_fraction,
-                stop_conditions,
-                fork_sink,
-                frame,
-                task_state,
-                solver,
-                shared,
-            )
-        });
-    }
-    let finite_enabled = solver.finite_domain_enabled();
-    if !finite_enabled && solver.no_smt() {
-        return Err(ExecError::Smt(solver.no_smt_cannot_continue(op, info)));
-    }
     let operand = match op {
         "read_mem_address" | "write_mem_address" | "read_memt_address" | "write_memt_address" => {
             RetryOperandKind::Address
@@ -238,9 +213,6 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
     if let ExecError::SymbolicNatural { symbol, minimum, maximum, .. } = error {
         let range = i128::from(minimum)..=i128::from(maximum);
         let bounds = if op == primop::sym_bits::LENGTH_BOUNDARY {
-            if !finite_enabled && solver.check_sat(info).is_unsat()? {
-                return Ok(false);
-            }
             OperandBounds::Established(range)
         } else {
             OperandBounds::RequireWithin(range)
@@ -269,9 +241,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
     // 两个端点都可继续保持符号时，按两者的差拆分即可。只有原语已经
     // 检查过联合端点范围，才会以 subrange_internal 报告长度重试。
     if op == "subrange_internal"
-        && finite_enabled
         && consumer.is_some()
-        && task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
         && super::region_merge::policy(frame, task_state, info) != crate::config::MergeMode::Off
     {
         if let [bits, Val::Symbolic(high), Val::Symbolic(low)] = operands {
@@ -341,9 +311,6 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             _ => return Err(error),
         },
     };
-    if !finite_enabled && solver.check_sat(info).is_unsat()? {
-        return Ok(false);
-    }
 
     for &index in indices {
         let mut symbols = Vec::new();
@@ -621,52 +588,45 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             }
             // 扩展及切片会按选中的具体位宽执行。整组候选都满足原语边界时，
             // 允许上界集合参与拆分，保留原守卫和其余路径约束。
-            let bounds = if finite_enabled || consumer.is_some() {
-                use crate::primop_util::length_bits;
-                match (op, index, operands) {
-                    ("zeros" | "ones", _, _) => {
-                        // 延后区域的消费者按互补守卫拆分；RequireWithin 还会逐个检查
-                        // 所有候选的表示范围。其余执行方式维持定义级的范围证明。
-                        let width = solver.length(sym).expect("位宽参数必须为位向量");
-                        let max = if width > 32 { u64::from(u32::MAX) } else { (1u64 << (width - 1)) - 1 };
-                        let safe = Bvule(Box::new(Var(sym)), Box::new(smtlib::bits64(max, width)));
-                        let deferred_consumer = solver.region_queries_deferred()
-                            && frame.region_execution.is_some()
-                            && consumer.is_some()
-                            && task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values);
-                        (deferred_consumer || solver.structural_bool(&safe) == Some(true))
-                            .then_some(0..=i128::from(max))
-                    }
-                    ("slice_internal", _, _) => Some(0..=i128::from(u32::MAX)),
-                    ("vector_access" | "vector_update", 1, [Val::OverlayVector(vector), ..]) => {
-                        Some(0..=i128::try_from(vector.base.len()).unwrap() - 1)
-                    }
-                    ("vector_access" | "vector_update", 1, [Val::Vector(elements), ..]) => {
-                        Some(0..=i128::try_from(elements.len()).unwrap() - 1)
-                    }
-                    ("extension", 1, [bits, ..]) => {
-                        Some(i128::from(length_bits(bits, solver, info)?)..=i128::from(u32::MAX))
-                    }
-                    ("subrange_internal" | "vector_subrange", 1, [bits, _, Val::I128(low)]) if *low >= 0 => {
-                        Some(*low..=i128::from(length_bits(bits, solver, info)?) - 1)
-                    }
-                    ("subrange_internal" | "vector_subrange", 2, [bits, Val::I128(high), _])
-                        if *high < i128::from(length_bits(bits, solver, info)?) =>
-                    {
-                        Some(0..=*high)
-                    }
-                    _ => None,
+            use crate::primop_util::length_bits;
+            let bounds = match (op, index, operands) {
+                ("zeros" | "ones", _, _) => {
+                    // 延后区域的消费者按互补守卫拆分；RequireWithin 还会逐个检查
+                    // 所有候选的表示范围。其余执行方式维持定义级的范围证明。
+                    let width = solver.length(sym).expect("位宽参数必须为位向量");
+                    let max = if width > 32 { u64::from(u32::MAX) } else { (1u64 << (width - 1)) - 1 };
+                    let safe = Bvule(Box::new(Var(sym)), Box::new(smtlib::bits64(max, width)));
+                    let deferred_consumer =
+                        solver.region_queries_deferred() && frame.region_execution.is_some() && consumer.is_some();
+                    (deferred_consumer || solver.structural_bool(&safe) == Some(true)).then_some(0..=i128::from(max))
                 }
-                .map(|range| {
-                    if op == "subrange_internal" {
-                        OperandBounds::Established(range)
-                    } else {
-                        OperandBounds::RequireWithin(range)
-                    }
-                })
-            } else {
-                None
-            };
+                ("slice_internal", _, _) => Some(0..=i128::from(u32::MAX)),
+                ("vector_access" | "vector_update", 1, [Val::OverlayVector(vector), ..]) => {
+                    Some(0..=i128::try_from(vector.base.len()).unwrap() - 1)
+                }
+                ("vector_access" | "vector_update", 1, [Val::Vector(elements), ..]) => {
+                    Some(0..=i128::try_from(elements.len()).unwrap() - 1)
+                }
+                ("extension", 1, [bits, ..]) => {
+                    Some(i128::from(length_bits(bits, solver, info)?)..=i128::from(u32::MAX))
+                }
+                ("subrange_internal" | "vector_subrange", 1, [bits, _, Val::I128(low)]) if *low >= 0 => {
+                    Some(*low..=i128::from(length_bits(bits, solver, info)?) - 1)
+                }
+                ("subrange_internal" | "vector_subrange", 2, [bits, Val::I128(high), _])
+                    if *high < i128::from(length_bits(bits, solver, info)?) =>
+                {
+                    Some(0..=*high)
+                }
+                _ => None,
+            }
+            .map(|range| {
+                if op == "subrange_internal" {
+                    OperandBounds::Established(range)
+                } else {
+                    OperandBounds::RequireWithin(range)
+                }
+            });
             match fork_symbolic_value(
                 operand,
                 sym,
@@ -733,7 +693,7 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
     let bounded_consumer = consumer.filter(|_| matches!(bounds, Some(OperandBounds::Established(_))));
     let resolution = solver.resolve_scalar_choice(sym, bounds, consumer.is_some(), info);
     if let Ok(choice) = resolution {
-        let crate::smt::ScalarChoice { values, bounded, restricted, pass_bound, requires_checked_replay } = choice;
+        let crate::smt::ScalarChoice { values, bounded, restricted, requires_checked_replay } = choice;
         if requires_checked_replay {
             // 撤销本次推演及其范围假设。普通路径从原前缀按模型拆分候选和补集。
             return Err(super::region_merge::reject_with_detail(
@@ -754,20 +714,6 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
             return Ok(ValueRetry::Forked);
         }
         let in_region = frame.region_execution.is_some();
-        if !bounded
-            && in_region
-            && !super::region_engine::prefix_resume::active(frame)
-            && !crate::config::RegionOptions::current().partial_commit_retry_operand
-            && (consumer.is_none()
-                || !task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values))
-        {
-            // 事务只拥有当前推演臂，两边可行时交回区域外重放。
-            return Err(super::region_merge::reject_with_detail(
-                frame,
-                SpeculativeRejectReason::RetryOperand,
-                RejectionDetail::RetryOperand(operand),
-            ));
-        }
         let equal = Eq(Box::new(Var(sym)), Box::new(candidate.clone()));
         let remainder = Neq(Box::new(Var(sym)), Box::new(candidate.clone()));
         if bounded {
@@ -796,7 +742,7 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
             if retry_partition(
                 operand,
                 consumer,
-                (pass_bound && in_region && solver.region_queries_deferred()).then_some(values),
+                (in_region && solver.region_queries_deferred()).then_some(values),
                 sym,
                 equal,
                 remainder,
@@ -817,30 +763,28 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
             },
         );
     }
-    if solver.finite_domain_enabled() {
-        let missing_domain = || resolution.err().expect("未解析的标量必须携带拒绝原因");
-        let Some(result) = solver.check_candidate_sat(info) else {
-            crate::smt::no_smt::record(&SpeculativeRejectReason::UnknownFiniteDomain.to_string(), info);
-            return Err(ExecError::Smt(missing_domain()));
-        };
-        if result == crate::smt::SmtResult::Unsat {
-            return Ok(ValueRetry::Dead);
-        }
-        if frame.region_execution.is_some() {
-            match result {
-                crate::smt::SmtResult::Unproven(crate::error::SmtError::DeferredQuery { .. }) => {
-                    return Err(super::region_merge::reject_query(frame, missing_domain()))
-                }
-                crate::smt::SmtResult::Unproven(cause) => return Err(super::region_merge::reject_query(frame, cause)),
-                crate::smt::SmtResult::Error(cause) if cause.z3_query_failure().is_some() => {
-                    return Err(super::region_merge::reject_query(frame, cause))
-                }
-                _ => (),
+    let missing_domain = || resolution.err().expect("未解析的标量必须携带拒绝原因");
+    let Some(result) = solver.check_candidate_sat(info) else {
+        crate::smt::no_smt::record(&SpeculativeRejectReason::UnknownFiniteDomain.to_string(), info);
+        return Err(ExecError::Smt(missing_domain()));
+    };
+    if result == crate::smt::SmtResult::Unsat {
+        return Ok(ValueRetry::Dead);
+    }
+    if frame.region_execution.is_some() {
+        match result {
+            crate::smt::SmtResult::Unproven(crate::error::SmtError::DeferredQuery { .. }) => {
+                return Err(super::region_merge::reject_query(frame, missing_domain()))
             }
+            crate::smt::SmtResult::Unproven(cause) => return Err(super::region_merge::reject_query(frame, cause)),
+            crate::smt::SmtResult::Error(cause) if cause.z3_query_failure().is_some() => {
+                return Err(super::region_merge::reject_query(frame, cause))
+            }
+            _ => (),
         }
-        if !super::region_merge::path_is_feasible(result, frame, solver, shared)? {
-            return Err(ExecError::SolverDroppedPath);
-        }
+    }
+    if !super::region_merge::path_is_feasible(result, frame, solver, shared)? {
+        return Err(ExecError::SolverDroppedPath);
     }
     let candidate = {
         let mut model = Model::new(solver);
@@ -996,13 +940,6 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
                 cache_retry_operand(frame, operands);
                 super::region_engine::prefix_resume::split_operand([equal, remainder], frame, solver);
                 return Ok(true);
-            }
-            if !crate::config::RegionOptions::current().partial_commit_retry_operand {
-                return Err(super::region_merge::reject_with_detail(
-                    frame,
-                    SpeculativeRejectReason::RetryOperand,
-                    RejectionDetail::RetryOperand(operand),
-                ));
             }
             cache_retry_operand(frame, operands);
             super::region_merge::separate_nested_retry(operand, [equal, remainder], frame, task_state, shared, solver);

@@ -192,36 +192,33 @@ impl SpeculativeRejectReason {
         )
     }
 
-    pub(crate) fn partial_commit(self, options: &crate::config::RegionOptions) -> bool {
-        match self {
-            Self::UnknownFiniteDomain => options.partial_commit_finite_domain,
-            Self::UnknownZ3 => options.partial_commit_unknown_z3,
-            Self::Z3Timeout => options.partial_commit_z3_timeout,
-            Self::Z3ResourceExhausted => options.partial_commit_z3_resource_exhausted,
-            Self::UnknownDeferredMode => options.partial_commit_deferred_mode,
-            _ => false,
-        }
+    pub(crate) fn partial_commit(self) -> bool {
+        matches!(
+            self,
+            Self::UnknownFiniteDomain
+                | Self::UnknownZ3
+                | Self::Z3Timeout
+                | Self::Z3ResourceExhausted
+                | Self::UnknownDeferredMode
+        )
     }
 
-    pub(crate) fn verified_prefix(self, options: &crate::config::RegionOptions) -> bool {
-        self.prefix_recovery(options) != PrefixRecovery::Disabled
+    pub(crate) fn verified_prefix(self) -> bool {
+        self.prefix_recovery() != PrefixRecovery::Disabled
     }
 
-    pub(super) fn nested_verified_prefix(self, options: &crate::config::RegionOptions) -> bool {
-        self.prefix_recovery(options) == PrefixRecovery::Nested
+    pub(super) fn nested_verified_prefix(self) -> bool {
+        self.prefix_recovery() == PrefixRecovery::Nested
     }
 
-    fn prefix_recovery(self, options: &crate::config::RegionOptions) -> PrefixRecovery {
+    fn prefix_recovery(self) -> PrefixRecovery {
         use PrefixRecovery::{Disabled, Nested, Ordinary};
-        if !options.partial_commit_prefix {
-            return Disabled;
-        }
-        let (enabled, recovery) = match self {
+        match self {
             Self::UnknownFiniteDomain
             | Self::UnknownZ3
             | Self::Z3Timeout
             | Self::Z3ResourceExhausted
-            | Self::UnknownDeferredMode => (self.partial_commit(options), Nested),
+            | Self::UnknownDeferredMode => Nested,
             Self::Monomorphize
             | Self::ExpressionRetry
             | Self::UnaryRetry
@@ -231,16 +228,16 @@ impl SpeculativeRejectReason {
             | Self::IntegerConversion
             | Self::RetryCondition
             | Self::SymbolicValueEnumeration
-            | Self::RetryOperand => (options.partial_commit_retry_operand, Nested),
+            | Self::RetryOperand => Nested,
             // RegionEscaped 可在执行前检查被调函数时产生；已越界的帧没有指令保存点。
             Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::RegionEscaped
             | Self::HostIo | Self::UnknownExtern => {
-                (options.partial_commit_structure, Ordinary)
+                Ordinary
             }
-            Self::PolicyOff => (options.partial_commit_control, Nested),
+            Self::PolicyOff => Nested,
             // 这些指令在普通根前沿重试，保留原有控制、事件和终态处理。
             Self::Interrupt | Self::ZeroInstruction | Self::Assume | Self::Assert | Self::Arbitrary | Self::Exit => {
-                (options.partial_commit_control, Ordinary)
+                Ordinary
             }
             // 安全义务、预算、动态越界及汇合错误不等于某一条可重试指令。
             Self::ExitUnsat
@@ -258,24 +255,14 @@ impl SpeculativeRejectReason {
             | Self::SymbolicJump
             | Self::AnnouncePc
             | Self::LimitSampling
-            | Self::LimitTruncation => return Disabled,
-        };
-        if enabled {
-            recovery
-        } else {
-            Disabled
+            | Self::LimitTruncation => Disabled,
         }
     }
 
     /// 准入拒绝时尚在分叉指令，父区域仍有完整的臂与预算。
-    pub(super) fn split_admission(self, options: &crate::config::RegionOptions) -> bool {
-        match self {
-            // 同一标签也用于执行中越过区域边界。只有准入检查可直接拆分。
-            Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::RegionEscaped | Self::HostIo => {
-                self.verified_prefix(options)
-            }
-            _ => false,
-        }
+    pub(super) fn split_admission(self) -> bool {
+        // 同一标签也用于执行中越过区域边界。只有准入检查可直接拆分。
+        matches!(self, Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::RegionEscaped | Self::HostIo)
     }
 }
 
@@ -339,115 +326,39 @@ impl SpeculationStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RegionOptions;
     use serde_json::json;
 
     #[test]
-    fn verified_prefix_requires_master_and_the_specific_reason_category() {
+    fn verified_prefix_uses_the_rejection_reason_and_recovery_boundary() {
         use SpeculativeRejectReason::*;
-        type Enable = fn(&mut RegionOptions);
-        let categories: [(Enable, &[SpeculativeRejectReason]); 8] = [
-            (|options| options.partial_commit_finite_domain = true, &[UnknownFiniteDomain]),
-            (|options| options.partial_commit_unknown_z3 = true, &[UnknownZ3]),
-            (|options| options.partial_commit_z3_timeout = true, &[Z3Timeout]),
-            (|options| options.partial_commit_z3_resource_exhausted = true, &[Z3ResourceExhausted]),
-            (|options| options.partial_commit_deferred_mode = true, &[UnknownDeferredMode]),
-            (
-                |options| options.partial_commit_retry_operand = true,
-                &[
-                    Monomorphize,
-                    ExpressionRetry,
-                    UnaryRetry,
-                    BinaryRetry,
-                    VariadicRetry,
-                    SpecialCallRetry,
-                    IntegerConversion,
-                    RetryCondition,
-                    SymbolicValueEnumeration,
-                    RetryOperand,
-                ],
-            ),
-            (
-                |options| options.partial_commit_structure = true,
-                &[NoJoin, HasBackEdge, ExceptionCheck, RegionEscaped, HostIo, UnknownExtern],
-            ),
-            (
-                |options| options.partial_commit_control = true,
-                &[PolicyOff, Interrupt, ZeroInstruction, Assume, Assert, Arbitrary, Exit],
-            ),
+        let nested = [
+            UnknownFiniteDomain,
+            UnknownZ3,
+            Z3Timeout,
+            Z3ResourceExhausted,
+            UnknownDeferredMode,
+            Monomorphize,
+            ExpressionRetry,
+            UnaryRetry,
+            BinaryRetry,
+            VariadicRetry,
+            SpecialCallRetry,
+            IntegerConversion,
+            RetryCondition,
+            SymbolicValueEnumeration,
+            RetryOperand,
+            PolicyOff,
         ];
-        let excluded = [
-            ExitUnsat,
-            SymbolicAssertion,
-            PathTimeout,
-            ProgramStopped,
-            StackEscaped,
-            RecursiveEffect,
-            IncompatibleState,
-            UnionPayload,
-            DepthMismatch,
-            LoopHistoryMismatch,
-            SamplingState,
-            SymbolicJump,
-            AnnouncePc,
-            LimitSampling,
-            LimitTruncation,
-        ];
-        let reasons: Vec<_> =
-            categories.iter().flat_map(|(_, reasons)| reasons.iter()).chain(&excluded).copied().collect();
-        let disabled = RegionOptions {
-            partial_commit_prefix: false,
-            partial_commit_finite_domain: false,
-            partial_commit_unknown_z3: false,
-            partial_commit_z3_timeout: false,
-            partial_commit_z3_resource_exhausted: false,
-            partial_commit_deferred_mode: false,
-            partial_commit_retry_operand: false,
-            partial_commit_structure: false,
-            partial_commit_control: false,
-            ..Default::default()
-        };
-        let master = RegionOptions { partial_commit_prefix: true, ..disabled.clone() };
-        for reason in &reasons {
-            assert!(!reason.verified_prefix(&disabled), "{reason:?}");
-            assert!(!reason.verified_prefix(&master), "{reason:?}");
-            assert!(!reason.split_admission(&disabled), "{reason:?}");
-            assert!(!reason.split_admission(&master), "{reason:?}");
-        }
-        for (enable, accepted) in categories {
-            let mut options = disabled.clone();
-            enable(&mut options);
-            for reason in &reasons {
-                assert!(!reason.verified_prefix(&options), "{reason:?}");
-                assert!(!reason.nested_verified_prefix(&options), "{reason:?}");
-                assert!(!reason.split_admission(&options), "{reason:?}");
-            }
-            options.partial_commit_prefix = true;
-            for reason in &reasons {
-                assert_eq!(reason.verified_prefix(&options), accepted.contains(reason), "{reason:?}");
-                let nested = accepted.contains(reason)
-                    && (reason.is_indeterminate()
-                        || matches!(
-                            reason,
-                            Monomorphize
-                                | ExpressionRetry
-                                | UnaryRetry
-                                | BinaryRetry
-                                | VariadicRetry
-                                | SpecialCallRetry
-                                | IntegerConversion
-                                | RetryCondition
-                                | SymbolicValueEnumeration
-                                | RetryOperand
-                                | PolicyOff
-                        ));
-                assert_eq!(reason.nested_verified_prefix(&options), nested, "{reason:?}");
-                let admission = match reason {
-                    NoJoin | HasBackEdge | ExceptionCheck | RegionEscaped | HostIo => options.partial_commit_structure,
-                    _ => false,
-                };
-                assert_eq!(reason.split_admission(&options), admission, "{reason:?}");
-            }
+        let admission = [NoJoin, HasBackEdge, ExceptionCheck, RegionEscaped, HostIo];
+        let ordinary = [UnknownExtern, Interrupt, ZeroInstruction, Assume, Assert, Arbitrary, Exit];
+        for &reason in SpeculativeRejectReason::ALL {
+            assert_eq!(reason.nested_verified_prefix(), nested.contains(&reason), "{reason:?}");
+            assert_eq!(reason.split_admission(), admission.contains(&reason), "{reason:?}");
+            assert_eq!(
+                reason.verified_prefix(),
+                nested.contains(&reason) || admission.contains(&reason) || ordinary.contains(&reason),
+                "{reason:?}"
+            );
         }
     }
 

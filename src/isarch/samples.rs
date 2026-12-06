@@ -384,14 +384,12 @@ pub fn path<B: BV>(
         .flat_map(|record| record.memory_reads.iter().map(|(index, guard, _)| (*index, guard.clone())))
         .chain(frame.arm_error_memory_guards().iter().cloned())
         .collect();
-    if isla_lib::config::RegionOptions::current().partial_commit_prefix {
-        // 切点保留已有合并记录。补录来自主迹、尚未由记录覆盖的访存守卫。
-        for (index, (_, guard)) in
-            trace.events_with_guards_rev().filter(|(event, _)| event.is_memory_read_or_write()).enumerate()
-        {
-            if let Some(guard) = guard {
-                memory_guards.entry(memory.len() - 1 - index).or_insert_with(|| guard.clone());
-            }
+    // 切点保留已有合并记录。补录来自主迹、尚未由记录覆盖的访存守卫。
+    for (index, (_, guard)) in
+        trace.events_with_guards_rev().filter(|(event, _)| event.is_memory_read_or_write()).enumerate()
+    {
+        if let Some(guard) = guard {
+            memory_guards.entry(memory.len() - 1 - index).or_insert_with(|| guard.clone());
         }
     }
     SamplePath {

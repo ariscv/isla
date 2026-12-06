@@ -228,7 +228,7 @@ impl ExecutionStats {
     /// 正常收尾与 Force 强退共用，确保强退不依赖析构或 worker panic。
     pub fn print<B>(&self, shared: &crate::ir::SharedState<B>) {
         merge_diagnostics::print(self);
-        eprintln!("[PARTIAL_COMMIT_CATEGORIES] {}", json!(RegionOptions::current().partial_commit_categories()));
+        eprintln!("[PARTIAL_COMMIT_CATEGORIES] {}", json!(RegionOptions::partial_commit_categories()));
         if self.enabled {
             eprintln!("[MERGE_STATS] {}", self.merge_json());
             eprintln!("[FORK_STATS] {}", self.fork_json(&shared.symtab));
@@ -298,9 +298,7 @@ impl ExecutionStats {
             panic!("统计必须记录推演拒绝");
         };
         // 启用部分提交时，即使关闭性能统计，收尾仍须保留未判定的原因和位置。
-        if self.enabled
-            || (reason.is_indeterminate() && reason.verified_prefix(crate::config::RegionOptions::current()))
-        {
+        if self.enabled || (reason.is_indeterminate() && reason.verified_prefix()) {
             *self.merge.lock().unwrap().failure_reasons.entry(*reason).or_default() += 1;
             *self
                 .rejections

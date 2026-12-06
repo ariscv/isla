@@ -159,11 +159,7 @@ fn domain<B: BV>(
                     (domain, _) => domain,
                 }
             };
-            let resolved = if solver.finite_domain_enabled() {
-                resolve(solver)
-            } else {
-                solver.with_finite_domain(|s| resolve(s))
-            };
+            let resolved = resolve(solver);
             let (known, values) = match resolved {
                 FiniteDomain::Known(values) => (true, values),
                 FiniteDomain::Bounded(values) => (false, values),
@@ -888,7 +884,7 @@ pub(in crate::executor) fn abbreviate_back_edge<B: BV>(frame: &mut LocalFrame<B>
 }
 
 fn enabled<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) -> bool {
-    state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values && limits.region_loop_analysis)
+    state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis)
         && can_fold_iterations(state, policy(frame, state, info))
         && !frame.execution_limit_state.has_sampled_branch()
         && !super::super::region_engine::prefix_resume::active(frame)
@@ -1285,10 +1281,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
 ) -> Result<Option<bool>, ExecError> {
-    if !state
-        .execution_limits
-        .as_ref()
-        .is_some_and(|limits| limits.merge_concrete_values && limits.region_loop_analysis)
+    if !state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis)
         || frame.pending_retry_operand.is_some()
     {
         return Ok(None);

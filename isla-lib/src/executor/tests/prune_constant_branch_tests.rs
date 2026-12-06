@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn prune_constant_branches_modes() {
-    for case in ["defer", "no_smt", "ordinary", "skip_checks", "disabled"] {
+    for case in ["defer", "no_smt", "ordinary"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -22,19 +22,13 @@ fn prune_constant_branches_modes() {
     }
 }
 
-fn run_case(defer: bool, no_smt: bool, skip_checks: bool, enabled: bool) {
+fn run_case(defer: bool, no_smt: bool) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    crate::config::RegionOptions { defer_exit_check: defer, prune_constant_branches: enabled, ..Default::default() }
-        .configure();
-    crate::smt::configure_solver_options(crate::smt::SolverOptions {
-        no_smt,
-        skip_branch_checks: skip_checks,
-        ..Default::default()
-    });
+    crate::config::RegionOptions { defer_exit_check: defer, ..Default::default() }.configure();
+    crate::smt::configure_solver_options(crate::smt::SolverOptions { no_smt, ..Default::default() });
     for constant in [Some(false), Some(true), None] {
         let mut cfg = Config::new();
         cfg.solver_options.no_smt = no_smt;
-        cfg.solver_options.skip_branch_checks = skip_checks;
         let context = Context::new(cfg);
         let mut solver = Solver::<B64>::new(&context);
         let input_sym = solver.declare_const(smtlib::Ty::Bool, info());
@@ -94,19 +88,15 @@ fn run_case(defer: bool, no_smt: bool, skip_checks: bool, enabled: bool) {
         let report = shared.execution_stats.merge_json();
         let folded =
             report["folded_true_conditions"].as_u64().unwrap() + report["folded_false_conditions"].as_u64().unwrap();
-        if enabled && constant.is_some() {
+        if let Some(constant) = constant {
             assert_eq!(folded, if defer { 2 } else { 1 }, "{report}");
             assert_eq!(values.len(), 1);
-            assert_eq!(values[0], Val::Bool(constant.unwrap()));
+            assert_eq!(values[0], Val::Bool(constant));
             assert_eq!(report["attempts"], if defer { 1 } else { 0 });
             assert_eq!(report["failures"], 0);
         } else {
-            assert_eq!(folded, 0, "非恒值或关闭时不得折叠");
-            // 关闭预先折叠仍允许查询入口识别恒假的一侧，即使配置关闭 SMT。
-            assert_eq!(values.len(), if defer || constant.is_some() { 1 } else { 2 });
-            if let Some(value) = constant {
-                assert_eq!(values[0], Val::Bool(value));
-            }
+            assert_eq!(folded, 0, "条件是符号值");
+            assert_eq!(values.len(), if defer { 1 } else { 2 });
         }
     }
 }
@@ -114,27 +104,17 @@ fn run_case(defer: bool, no_smt: bool, skip_checks: bool, enabled: bool) {
 #[test]
 #[ignore = "由父测试在独立进程运行"]
 fn prune_constant_defer() {
-    run_case(true, false, false, true);
+    run_case(true, false);
 }
 #[test]
 #[ignore = "由父测试在独立进程运行"]
 fn prune_constant_no_smt() {
-    run_case(false, true, false, true);
+    run_case(false, true);
 }
 #[test]
 #[ignore = "由父测试在独立进程运行"]
 fn prune_constant_ordinary() {
-    run_case(false, false, false, true);
-}
-#[test]
-#[ignore = "由父测试在独立进程运行"]
-fn prune_constant_skip_checks() {
-    run_case(false, false, true, true);
-}
-#[test]
-#[ignore = "由父测试在独立进程运行"]
-fn prune_constant_disabled() {
-    run_case(false, true, false, false);
+    run_case(false, false);
 }
 
 #[test]
@@ -172,8 +152,7 @@ fn store_admission_uses_current_readonly_boolean_argument() {
     ];
     let template = make_frame(body);
     shared.functions.insert(function, (vec![(reservation, &Ty::Bool), (gate, &Ty::Bool)], &Ty::Bool, template.instrs));
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.defer_call_effect_checks = false;
+    let limits = ExecutionLimits::default().with_path_merging(true);
     let state = TaskState::new().with_execution_limits(limits);
     let queue = Worker::new_lifo();
     let sink = SingleForkSink { queue: &queue };

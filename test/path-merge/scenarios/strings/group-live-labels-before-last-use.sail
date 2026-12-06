@@ -1,10 +1,10 @@
 // --- TOML
-// title = "字符串最后一次使用后合并结果"
-// intent = "显式关闭不同具体值合并。同标签的片段共用一次 encode_label 调用。字符串在调用后失活，四个原始片段可以在函数出口交付一组。"
+// title = "合并仍需读取的字符串"
+// intent = "两侧子区域将不同标签传给外层。encode_label 按各输入的守卫读取相应字符串。"
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
-// merge_concrete_values = false # 非缺省配置
-// expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 28, reason = "IncompatibleState" }]
-// must_merge = "四条普通路径合成一个完整输入域，保留逐输入的两位输出。"
+// must_merge = "每个子区域共用自己的续接，外层 encode_label 覆盖全部输入。"
+// expect_local_rejections = []
+//
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [0, 0, 1], values = { out_value = "#b00" }, accesses = [] },
@@ -16,9 +16,9 @@
 //   { input = [1, 1, 1], values = { out_value = "#b01" }, accesses = [] },
 // ]
 // join_probes = [
-//   { probe = "probe_join_after_z", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]] },
-//   { probe = "probe_join_after_w", off = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]] },
-//   { probe = "encode_label", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1], [1, 0, 0], [1, 1, 0]], [[0, 1, 0], [0, 1, 1], [1, 0, 1], [1, 1, 1]]] },
+//   { probe = "probe_join_after_z", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]]] },
+//   { probe = "probe_join_after_w", off = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]] },
+//   { probe = "encode_label", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1], [1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]] },
 // ]
 // ---
 default Order dec
@@ -30,7 +30,7 @@ register path_w : bits(1)
 register out_value : bits(2)
 
 function encode_label(r : bits(1), label : string) -> bits(2) =
-  r @ (if label == "p" then 0b0 else 0b1)
+  r @ (if label == "p" then 0b0 else 0b1) // @fork choose-r-label @join resume-r-label
 
 function probe_join_after_z() -> unit = ()
 
@@ -44,10 +44,10 @@ function prop(a : bits(1), z : bits(1), w : bits(1)) -> bool = {
   var r : bits(1) = 0b0;
   if a == 0b0 then { // @fork choose-a-b0
     if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 }; // @fork choose-z-b0
-    probe_join_after_z()
+    probe_join_after_z() // @join resume-probe-join-after-z
   } else {
     if w == 0b0 then { label = "p"; r = 0b1 } else { label = "q"; r = 0b0 }; // @fork choose-w-b0
-    probe_join_after_w()
+    probe_join_after_w() // @join resume-probe-join-after-w
   };
   out_value = encode_label(r, label); // @join resume-out-value-encode-label @join resume-out-value-encode-label-2
   let expected : bits(2) =

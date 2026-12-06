@@ -607,10 +607,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    pub(crate) fn finite_domain_enabled(&self) -> bool {
-        self.finite_prefix.is_some()
-    }
-
     /// 一条路径可以复用其自身的标签约束。仅证明蕴含，路径可满足性另行判定。
     pub(crate) fn path_implies_tag(&self, tag: Sym, ctor: Name) -> bool {
         if self.transaction_invalid() {
@@ -638,29 +634,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         asserted.simplify();
         target.simplify();
         asserted.z3_ast == target.z3_ast
-    }
-
-    /// 指令级重试也能利用已有的穷尽约束。默认不维护全路径索引时，
-    /// 只在这次重试的作用域内建立索引，后续的保存点操作走同一入口。
-    pub(crate) fn with_finite_domain<T>(&mut self, use_domain: impl FnOnce(&mut Self) -> T) -> T {
-        assert!(self.finite_prefix.is_none(), "有限域索引必须只安装一次");
-        let trace_events = TraceEvents::new(&self.trace);
-        let mut segments: Vec<_> =
-            std::iter::successors(Some(&self.trace), |trace| trace.tail.as_ref().as_ref()).collect();
-        let mut index = PrefixIndex::new(self.ctx);
-        for trace in segments.drain(..).rev() {
-            for (offset, event) in trace.head_events().enumerate() {
-                index.push(trace.checkpoints, offset, event, &trace_events, &[]);
-            }
-        }
-        for (offset, event) in self.transaction_events.iter().enumerate() {
-            index.push(BUFFERED, offset, event, &trace_events, &self.transaction_events);
-        }
-        drop(trace_events);
-        self.finite_prefix = Some(index);
-        let result = use_domain(self);
-        self.finite_prefix = None;
-        result
     }
 
     pub(crate) fn arm_error_guard_is_dead(&self, reach: &Exp<Sym>) -> bool {
@@ -773,17 +746,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         arm.operand_bound = Some(Box::new(OperandBound { sym, site, values }));
     }
 
-    pub(crate) fn operand_bound(&self, sym: Sym, site: SourceLoc) -> Option<FiniteDomain> {
-        let bound = if scalar::enabled() {
-            self.savepoints
-                .iter()
-                .rev()
-                .filter_map(|arm| arm.operand_bound.as_deref())
-                .find(|bound| bound.sym == sym)?
-        } else {
-            let bound = self.savepoints.last()?.operand_bound.as_deref()?;
-            (bound.sym == sym && bound.site == site).then_some(bound)?
-        };
+    pub(crate) fn operand_bound(&self, sym: Sym) -> Option<FiniteDomain> {
+        let bound = self
+            .savepoints
+            .iter()
+            .rev()
+            .filter_map(|arm| arm.operand_bound.as_deref())
+            .find(|bound| bound.sym == sym)?;
         if !self.region_queries_deferred() {
             return None;
         }
@@ -791,12 +760,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Some(FiniteDomain::Bounded(bound.values.clone()))
     }
 
-    /// 调用处已确认结果为 128 位。符号扩展 64 位后窄回 i64，所有输入都可表示。
-    pub(crate) fn is_widened_i64(&self, sym: Sym) -> bool {
-        let Some(prefix) = PathConditions::new(self) else { return false };
-        matches!(resolve(&Exp::Var(sym), &prefix), Exp::SignExtend(64, _))
-    }
-
+    #[cfg(test)]
     pub(crate) fn finite_domain(&self, sym: Sym) -> FiniteDomain {
         let Some(prefix) = PathConditions::new(self) else { return FiniteDomain::Unknown };
         self.finite_domain_for(&prefix, sym, None)
@@ -1042,20 +1006,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 Ok::<_, std::convert::Infallible>(projected[input].clone().unwrap_or(Exp::Var(*input)))
                             })
                             .unwrap();
-                        let direct = self
-                            .ctx
-                            .config
-                            .solver_options
-                            .finite_domain_ground_eval
-                            .then(|| {
-                                let assigned = |sym: Sym| projected[&sym].as_ref();
-                                if self.ctx.has_unbounded_rewriting() {
-                                    ground::eval_projected(definition, assigned)
-                                } else {
-                                    ground::eval_assertion(definition, assigned, |_| None).map(Exp::Bool)
-                                }
-                            })
-                            .flatten();
+                        let assigned = |sym: Sym| projected[&sym].as_ref();
+                        let direct = if self.ctx.has_unbounded_rewriting() {
+                            ground::eval_projected(definition, assigned)
+                        } else {
+                            ground::eval_assertion(definition, assigned, |_| None).map(Exp::Bool)
+                        };
                         direct.or_else(|| {
                             let unbounded = self.ctx.has_unbounded_rewriting();
                             let cacheable = unbounded && self.replay_mode == ReplayMode::None;

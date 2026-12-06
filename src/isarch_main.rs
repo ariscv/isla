@@ -777,7 +777,7 @@ fn isla_main() -> i32 {
     }
     isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions::from_config(&limits));
     if solver_region_options.no_smt {
-        eprintln!("未认证候选构造：no_smt=true keep_bool_proofs={}", solver_region_options.no_smt_keep_bool_proofs);
+        eprintln!("未认证候选构造，no_smt=true");
     }
     if had_limits || limits != ExecutionLimitsConfig::default() {
         isa_config.execution_limits = Some(limits);

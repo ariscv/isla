@@ -574,7 +574,6 @@ fn check_sequential_diamonds_after_overwrite(through_call: bool, limit_backjumps
             visits.store(0, Relaxed);
             let mut limits = limits(true);
             limits.merge_strategy = strategy;
-            limits.merge_concrete_values = false;
             if limit_backjumps {
                 limits = limits.with_max_backjumps_per_loop(1);
             }

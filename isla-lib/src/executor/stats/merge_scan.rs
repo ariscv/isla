@@ -12,8 +12,8 @@ pub(crate) enum Kind {
     JoinLocalNames,
     GroupTrace,
     GreedyFolds,
-    StrictLowerBound,
-    PartitionSearch,
+    // 已移除的严格模式计数保留为空，供诊断消费者读取。
+    PartitionSearch = 7,
     FinalGroups,
 }
 

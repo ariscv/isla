@@ -20,8 +20,7 @@ fn values(solver: &Solver<'_, B64>, symbol: Sym, expected: &[u64]) {
 fn finite_domain_reuses_shared_value_arms() {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let location = SourceLoc::unknown();
@@ -64,8 +63,7 @@ fn finite_domain_reuses_shared_value_arms() {
 #[test]
 fn finite_domain_bool_rejects_the_fourth_loop_reentry_through_ite() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let limit = solver.declare_bitvector(8, SourceLoc::unknown());
@@ -96,8 +94,7 @@ fn finite_domain_bool_rejects_the_fourth_loop_reentry_through_ite() {
 #[test]
 fn finite_domain_bool_does_not_assume_an_ite_arm_comparison() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let x = solver.declare_bitvector(8, SourceLoc::unknown());
@@ -159,8 +156,7 @@ fn finite_domain_reads_frozen_definitions_across_sparse_blocks() {
 #[test]
 fn finite_domain_checkpoint_replay_indexes_frozen_blocks_once() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut source = Solver::<B64>::new(&context);
     let location = SourceLoc::unknown();
@@ -228,8 +224,7 @@ fn finite_domain_prefix_shares_fork_candidates_and_does_not_revisit_events() {
 #[test]
 fn finite_domain_prefix_tracks_guarded_commit_rebinding_and_rollback() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let x = solver.declare_bitvector(8, SourceLoc::unknown());
@@ -272,8 +267,7 @@ fn finite_domain_prefix_tracks_guarded_commit_rebinding_and_rollback() {
 #[test]
 fn finite_domain_prefix_follows_trace_compaction_and_group_selection() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let x = solver.declare_bitvector(8, SourceLoc::unknown());
@@ -1064,48 +1058,10 @@ fn slice_queries_mixed_single_and_joint_keep_the_previous_joint_results() {
 }
 
 #[test]
-fn finite_domain_operand_bound_is_local_to_the_retry_arm() {
-    if !resolver_test_options(
-        "finite_domain_operand_bound_is_local_to_the_retry_arm",
-        crate::config::RegionOptions { symbolic_scalar_resolver: false, ..Default::default() },
-    ) {
-        return;
-    }
-    configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
-    let context = Context::new(config);
-    let mut solver = Solver::<B64>::new(&context);
-    let site = SourceLoc::new(2, 1, 0, 1, 8);
-    let x = solver.declare_bitvector(8, site);
-    let y = solver.declare_bitvector(8, site);
-    solver.assert(Exp::Or(Box::new(equal(x, 1)), Box::new(Exp::Or(Box::new(equal(x, 2)), Box::new(equal(x, 3))))));
-    solver.with_deferred_region_queries(|solver| {
-        let root = solver.start_transaction();
-        let arm = solver.start_transaction_with_guard(Some(equal(x, 3)));
-        let singleton = vec![bits64(3, 8)];
-        solver.set_operand_bound(x, site, singleton.clone());
-        assert_eq!(solver.operand_bound(y, site), None);
-        assert_eq!(solver.operand_bound(x, SourceLoc::unknown()), None);
-        assert_eq!(solver.operand_bound(x, site), Some(FiniteDomain::Bounded(singleton)));
-        solver.add(Def::DefineConst(x, bits64(4, 8)));
-        assert_eq!(solver.operand_bound(x, site), None);
-        solver.rollback_transaction(arm);
-        solver.start_transaction_with_guard(Some(not(equal(x, 3))));
-        assert_eq!(solver.operand_bound(x, site), None);
-        solver.set_operand_bound(x, site, (1..3).map(|v| bits64(v, 8)).collect());
-        solver.commit_transaction();
-        assert_eq!(solver.operand_bound(x, site), None);
-        solver.rollback_transaction(root);
-    });
-}
-
-#[test]
 fn zero_extend_width_under_mask_choices_matches_eager_solver() {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let loc = SourceLoc::unknown();
@@ -1354,7 +1310,7 @@ fn joint_nested_anchors_match_reference_across_partial_assignments() {
 }
 
 fn resolver_test(name: &str) -> bool {
-    resolver_test_options(name, crate::config::RegionOptions { symbolic_scalar_resolver: true, ..Default::default() })
+    resolver_test_options(name, crate::config::RegionOptions::default())
 }
 
 fn resolver_test_options(name: &str, options: crate::config::RegionOptions) -> bool {
@@ -1395,7 +1351,6 @@ fn scalar_unique_width_skips_equal_output_combinations() {
                 let run = |enumerate| {
                     let mut config = Config::new();
                     config.solver_options.no_smt = no_smt;
-                    config.solver_options.finite_domain_enumeration = true;
                     let context = Context::new(config);
                     let mut solver = Solver::<B64>::new(&context);
                     let site = SourceLoc::unknown();
@@ -1533,7 +1488,6 @@ fn scalar_resolver_arm_scope() {
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
     let loc = SourceLoc::unknown();
-    let next = SourceLoc::new(2, 8, 0, 8, 1);
     let (level, width) = guarded_width(&mut solver, 8, 3, 253);
     let nested = solver.declare_const(Ty::Bool, loc);
     solver.with_deferred_region_queries(|s| {
@@ -1541,10 +1495,10 @@ fn scalar_resolver_arm_scope() {
         let valid = s.start_transaction_with_guard(Some(Exp::Var(level)));
         s.set_operand_bound(width, loc, vec![bits64(9, 8)]);
         let inner = s.start_transaction_with_guard(Some(Exp::Var(nested)));
-        assert_eq!(s.operand_bound(width, next), Some(FiniteDomain::Bounded(vec![bits64(9, 8)])));
+        assert_eq!(s.operand_bound(width), Some(FiniteDomain::Bounded(vec![bits64(9, 8)])));
         s.rollback_transaction(inner);
         s.rollback_transaction(valid);
-        assert!(s.operand_bound(width, next).is_none());
+        assert!(s.operand_bound(width).is_none());
         s.start_transaction_with_guard(Some(not(Exp::Var(level))));
         s.commit_dead_transaction();
         assert!(s.check_candidate_sat_with(&equal(width, 247), loc).is_some_and(|r| r != SmtResult::Sat));
@@ -1971,11 +1925,7 @@ fn two_round_range_scope(persist: bool) {
 #[test]
 fn scalar_resolver_replays_range_before_assuming_it() {
     let directory = std::env::temp_dir().join(format!("isla-scalar-range-{}", std::process::id()));
-    let options = crate::config::RegionOptions {
-        symbolic_scalar_resolver: true,
-        obligation_dump_dir: Some(directory.clone()),
-        ..Default::default()
-    };
+    let options = crate::config::RegionOptions { obligation_dump_dir: Some(directory.clone()), ..Default::default() };
     if !resolver_test_options("scalar_resolver_replays_range_before_assuming_it", options) {
         return;
     }
@@ -2186,8 +2136,7 @@ fn scalar_resolver_correlates_read_width_after_guard_abbreviation() {
 fn assert_read_width_for_loop_count(abbreviate: bool) {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let site = SourceLoc::unknown();
@@ -2402,8 +2351,7 @@ fn late_source_dependency_walk_skips_unrelated_definitions() {
 #[test]
 fn loop_domain_covers_a_widened_three_bit_field_without_an_equality_assertion() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -2419,8 +2367,7 @@ fn loop_domain_projects_guarded_equalities_through_sign_extension() {
     use Exp::*;
 
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -2449,8 +2396,7 @@ fn loop_domain_projects_a_signed_range_without_losing_negative_endpoints() {
     use Exp::*;
 
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -2475,8 +2421,7 @@ fn loop_domain_projects_a_negative_narrow_input_at_its_original_width() {
     use Exp::*;
 
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -2496,8 +2441,7 @@ fn loop_domain_projects_coexisting_bounds_through_signed_remainder() {
     use Exp::*;
 
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -2541,8 +2485,7 @@ fn loop_domain_projects_trailing_zeros_of_deep_address_selection() {
     use Exp::*;
 
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -2579,8 +2522,7 @@ fn loop_domain_projects_symbolic_width_and_trailing_zeros_together() {
     use Exp::*;
 
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();

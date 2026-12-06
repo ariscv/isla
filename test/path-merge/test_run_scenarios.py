@@ -873,13 +873,13 @@ class SceneConfiguration(unittest.TestCase):
             parse_scene(header.replace("R = false", "R = 0"))
 
     def test_long_profile_and_per_option_override(self):
-        scene = parse_scene('path_merge = { defer_exit_check = false, arms_as_tasks = false }\n'
+        scene = parse_scene('path_merge = { defer_exit_check = false }\n'
                             'const_primops = { "external.name" = "undefined : %bool" }')
         config = tomllib.loads(config_text(scene, "long", "flat"))
         self.assertEqual(Path(config["includes"][-1]).name, "long.toml")
         self.assertEqual(config["execution_limits"]["path_merge"], {
             "enabled": True, "strategy": "flat",
-            "defer_exit_check": False, "arms_as_tasks": False,
+            "defer_exit_check": False,
         })
         self.assertEqual(config["const_primops"], {"external.name": "undefined : %bool"})
         self.assertEqual(len(tomllib.loads(config_text(scene, "default", "off"))["includes"]), 1)

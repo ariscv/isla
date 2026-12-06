@@ -2453,25 +2453,67 @@ r0 = "0x0000000000000000"
     #[test]
     fn path_merge_keeps_defaults_for_execution_and_solver_options() {
         let limits = merge_config("[execution_limits.path_merge]").unwrap();
-        let path_merge = &limits.path_merge;
         let region = RegionOptions::from_config(&limits);
         assert_eq!(region, RegionOptions::default());
-        assert!(region.symbolic_scalar_resolver && region.defer_range_proofs && region.defer_ctor_checks);
-        assert!(region.prune_constant_branches && region.prefix_compact && region.loop_fold_shapes);
-        assert!(region.width_closed_continuation);
-        assert!(region.partial_commit_prefix && region.partial_commit_retry_operand && region.partial_commit_control);
-        assert!(region.partial_commit_structure);
-        assert!(region.partial_commit_finite_domain && region.partial_commit_deferred_mode);
-        assert!(region.partial_commit_unknown_z3 && region.partial_commit_z3_timeout);
-        assert!(region.partial_commit_z3_resource_exhausted);
-        assert!(
-            path_merge.merge_poison_slots && path_merge.merge_concrete_values && path_merge.defer_call_effect_checks
-        );
         assert!(!region.arm_error_leaf && !region.defer_exit_check && !region.lazy_z3_scope && !region.witness_eval);
-        assert!(path_merge.arms_as_tasks);
-        assert_eq!(region.arm_error_batch_size.get(), 64);
-        let solver = crate::smt::SolverOptions::default();
-        assert!(solver.finite_domain_enumeration && solver.finite_domain_ground_eval);
+        assert_eq!(crate::smt::SolverOptions::from_config(&limits), crate::smt::SolverOptions::default());
+    }
+
+    #[test]
+    fn path_merge_rejects_retired_toggles() {
+        let mut accepted = Vec::new();
+        for (section, fields, values) in [
+            (
+                "path_merge",
+                &[
+                    "arms_as_tasks",
+                    "partial_commit_finite_domain",
+                    "partial_commit_unknown_z3",
+                    "partial_commit_z3_timeout",
+                    "partial_commit_z3_resource_exhausted",
+                    "partial_commit_deferred_mode",
+                    "partial_commit_retry_operand",
+                    "partial_commit_prefix",
+                    "partial_commit_structure",
+                    "partial_commit_control",
+                    "merge_poison_slots",
+                    "merge_concrete_values",
+                    "defer_call_effect_checks",
+                    "symbolic_scalar_resolver",
+                    "defer_range_proofs",
+                    "defer_ctor_checks",
+                    "prune_constant_branches",
+                    "prefix_compact",
+                    "loop_fold_shapes",
+                    "width_closed_continuation",
+                    "finite_domain_enumeration",
+                    "finite_domain_ground_eval",
+                ][..],
+                &["true", "false"][..],
+            ),
+            ("path_merge.solver", &["arm_error_batch_size"][..], &["64"][..]),
+            ("solver", &["bool_proof_rlimit"][..], &["1"][..]),
+            (
+                "solver",
+                &["bv_rewrite", "skip_branch_checks", "skip_bool_proofs", "no_smt_keep_bool_proofs"][..],
+                &["true", "false"][..],
+            ),
+        ] {
+            for key in fields {
+                for value in values {
+                    let config = if section == "solver" { "no_smt=true\n" } else { "" };
+                    let input = format!("[execution_limits.{section}]\n{config}{key}={value}");
+                    match merge_config(&input) {
+                        Ok(_) => accepted.push(format!("{section}.{key}={value}")),
+                        Err(error) => {
+                            let rejected = if section == "path_merge.solver" { "solver" } else { key };
+                            assert!(error.contains(&format!("unknown field `{rejected}`")), "{error}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 
     #[test]
@@ -2503,58 +2545,6 @@ r0 = "0x0000000000000000"
     }
 
     #[test]
-    fn arm_error_batch_size_accepts_only_positive_integers() {
-        let table = "[execution_limits.path_merge.solver]";
-        for size in [1, 8, 16] {
-            assert!(merge_config(&format!("{table}\narm_error_batch_size={size}")).is_ok());
-        }
-        for size in ["0", "-1", "true", "1.5"] {
-            assert!(merge_config(&format!("{table}\narm_error_batch_size={size}")).is_err());
-        }
-    }
-
-    #[test]
-    fn merge_concrete_values_defaults_on_and_accepts_explicit_false() {
-        use crate::executor::ExecutionLimits;
-        let symtab = Symtab::new();
-        assert!(ExecutionLimits::default().merge_concrete_values);
-        for (text, expected) in [
-            ("[execution_limits]", true),
-            ("[execution_limits.path_merge]", true),
-            ("[execution_limits.path_merge]\nmerge_concrete_values=true", true),
-            ("[execution_limits.path_merge]\nmerge_concrete_values=false", false),
-        ] {
-            let config = merge_config(text).unwrap();
-            assert_eq!(config.path_merge.merge_concrete_values, expected);
-            assert_eq!(ExecutionLimits::default().with_config(&config, &symtab).merge_concrete_values, expected);
-        }
-    }
-
-    #[test]
-    fn prune_constant_branches_config_scope_and_type() {
-        let defaults = merge_config("[execution_limits.path_merge]").unwrap();
-        assert!(RegionOptions::from_config(&defaults).prune_constant_branches);
-        assert!(RegionOptions::default().prune_constant_branches);
-        for enabled in [false, true] {
-            let config =
-                merge_config(&format!("[execution_limits.path_merge]\nprune_constant_branches={enabled}")).unwrap();
-            assert_eq!(RegionOptions::from_config(&config).prune_constant_branches, enabled);
-        }
-        for section in [
-            "execution_limits",
-            "execution_limits.region_options",
-            "execution_limits.solver",
-            "execution_limits.path_merge.diagnostics",
-        ] {
-            assert!(merge_config(&format!("[{section}]\nprune_constant_branches=true")).is_err());
-        }
-        assert!(merge_config("[execution_limits.path_merge]\nfold_constant_conditions=true").is_err());
-        for value in ["1", "'true'", "[]"] {
-            assert!(merge_config(&format!("[execution_limits.path_merge]\nprune_constant_branches={value}")).is_err());
-        }
-    }
-
-    #[test]
     fn config_layout_new_sections_preserve_runtime_defaults_and_local_semantics() {
         use crate::executor::ExecutionLimits;
         let mut symtab = Symtab::new();
@@ -2572,7 +2562,6 @@ r0 = "0x0000000000000000"
 enabled = true
 defer_exit_check = true
 [execution_limits.solver]
-bool_proof_rlimit = 7
 [execution_limits.path_merge.diagnostics]
 progress = true
 [[execution_limits.path_merge.regions]]
@@ -2622,47 +2611,29 @@ end_column = 0
     fn no_smt_solver_config_defaults_switches_and_runtime_snapshot() {
         let defaults = merge_config("[execution_limits.solver]").unwrap();
         assert_eq!(RegionOptions::from_config(&defaults), RegionOptions::default());
-        for field in ["skip_branch_checks", "skip_bool_proofs", "no_smt", "no_smt_keep_bool_proofs"] {
-            let prefix = if field == "no_smt_keep_bool_proofs" { "no_smt=true\n" } else { "" };
-            let config = merge_config(&format!("[execution_limits.solver]\n{prefix}{field}=true")).unwrap();
-            let expected: RegionOptions = toml::from_str(&format!("{prefix}{field}=true")).unwrap();
-            assert_eq!(RegionOptions::from_config(&config), expected, "{field}");
-            assert_eq!(
-                merge_config(&format!("[execution_limits.solver]\n{field}=false")).unwrap(),
-                defaults,
-                "{field}"
+        let config = merge_config("[execution_limits.solver]\nno_smt=true").unwrap();
+        assert!(RegionOptions::from_config(&config).no_smt);
+        assert!(crate::smt::SolverOptions::from_config(&config).no_smt);
+        assert_eq!(merge_config("[execution_limits.solver]\nno_smt=false").unwrap(), defaults);
+        for value in ["1", "'true'", "[]"] {
+            assert!(merge_config(&format!("[execution_limits.solver]\nno_smt={value}")).is_err());
+        }
+    }
+
+    #[test]
+    fn no_smt_solver_config_rejects_misplaced_field() {
+        for section in [
+            "execution_limits.region_options",
+            "execution_limits",
+            "execution_limits.path_merge",
+            "execution_limits.path_merge.diagnostics",
+        ] {
+            let error = merge_config(&format!("[{section}]\nno_smt=true")).unwrap_err();
+            assert!(
+                error.contains(if section.ends_with("region_options") { "execution_limits.solver" } else { "no_smt" }),
+                "{section}: {error}"
             );
-            for value in ["1", "'true'", "[]"] {
-                assert!(merge_config(&format!("[execution_limits.solver]\n{field}={value}")).is_err());
-            }
         }
-    }
-
-    #[test]
-    fn no_smt_solver_config_rejects_old_and_misplaced_fields() {
-        for field in ["skip_branch_checks", "skip_bool_proofs", "no_smt", "no_smt_keep_bool_proofs"] {
-            for section in [
-                "execution_limits.region_options",
-                "execution_limits",
-                "execution_limits.path_merge",
-                "execution_limits.path_merge.diagnostics",
-            ] {
-                let error = merge_config(&format!("[{section}]\n{field}=true")).unwrap_err();
-                assert!(
-                    error.contains(if section.ends_with("region_options") { "execution_limits.solver" } else { field }),
-                    "{section}.{field}: {error}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn no_smt_solver_config_proof_dependency() {
-        for text in ["no_smt_keep_bool_proofs=true", "no_smt=true\nno_smt_keep_bool_proofs=true\nskip_bool_proofs=true"]
-        {
-            assert!(merge_config(&format!("[execution_limits.solver]\n{text}")).is_err());
-        }
-        merge_config("[execution_limits.solver]\nno_smt=true\nno_smt_keep_bool_proofs=true").unwrap();
     }
 
     #[test]
@@ -2678,27 +2649,6 @@ end_column = 0
         }
         for value in ["0", "-1", "true", "'32'", "1.5"] {
             assert!(merge_config(&format!("[execution_limits]\njudge_resident_batch_size={value}")).is_err());
-        }
-    }
-
-    #[test]
-    fn region_merge_finite_domain_config() {
-        let defaults = merge_config("[execution_limits.path_merge]").unwrap().path_merge;
-        assert!(defaults.finite_domain_enumeration);
-        assert!(defaults.finite_domain_ground_eval);
-        for enabled in [false, true] {
-            let config =
-                merge_config(&format!(
-                    "[execution_limits.path_merge]\nfinite_domain_enumeration={enabled}\nfinite_domain_ground_eval={enabled}"
-                )).unwrap();
-            assert_eq!(config.path_merge.finite_domain_enumeration, enabled);
-            assert_eq!(config.path_merge.finite_domain_ground_eval, enabled);
-        }
-        for section in ["execution_limits", "execution_limits.path_merge", "execution_limits.solver"] {
-            assert!(merge_config(&format!("[{section}]\nfinite_domain_max=64")).is_err());
-        }
-        for section in ["execution_limits", "execution_limits.solver"] {
-            assert!(merge_config(&format!("[{section}]\nfinite_domain_enumeration=true")).is_err());
         }
     }
 
@@ -2720,89 +2670,6 @@ end_column = 0
     }
 
     #[test]
-    fn region_newbase_path_merge_fields_and_defaults() {
-        let defaults = RegionOptions::from_config(&merge_config("[execution_limits.path_merge]").unwrap());
-        assert!(defaults.defer_range_proofs && defaults.defer_ctor_checks);
-        let disabled =
-            merge_config("[execution_limits.path_merge]\ndefer_range_proofs=false\ndefer_ctor_checks=false").unwrap();
-        let disabled = RegionOptions::from_config(&disabled);
-        assert!(!disabled.defer_range_proofs && !disabled.defer_ctor_checks);
-        let limits = merge_config("[execution_limits.path_merge]\ndefer_range_proofs=true\ndefer_ctor_checks=true\n[execution_limits.solver]\nno_smt=true").unwrap();
-        let options = RegionOptions::from_config(&limits);
-        assert!(options.defer_range_proofs && options.defer_ctor_checks && options.no_smt);
-        for field in ["defer_range_proofs=1", "defer_ctor_checks=1"] {
-            assert!(merge_config(&format!("[execution_limits.path_merge]\n{field}")).is_err(), "{field}");
-        }
-        for field in ["defer_range_proofs=true", "defer_ctor_checks=true"] {
-            assert!(merge_config(&format!("[execution_limits]\n{field}")).is_err());
-            assert!(merge_config(&format!("[execution_limits.region_options]\n{field}")).is_err());
-        }
-    }
-
-    #[test]
-    fn unknown_taxonomy_rejects_removed_combined_switch() {
-        assert!(merge_config("[execution_limits.path_merge]\npartial_commit_solver=true").is_err());
-        assert!(merge_config("[execution_limits.path_merge]\npartial_commit_solver_unknown=true").is_err());
-        use crate::executor::SpeculativeRejectReason::*;
-        let switches = [
-            ("partial_commit_finite_domain", UnknownFiniteDomain),
-            ("partial_commit_unknown_z3", UnknownZ3),
-            ("partial_commit_z3_timeout", Z3Timeout),
-            ("partial_commit_z3_resource_exhausted", Z3ResourceExhausted),
-            ("partial_commit_deferred_mode", UnknownDeferredMode),
-        ];
-        let defaults = RegionOptions::default();
-        for (_, reason) in switches {
-            assert!(reason.partial_commit(&defaults), "{reason:?}");
-        }
-        for (field, enabled) in switches {
-            let mut toml = String::from("[execution_limits.path_merge]\n");
-            for (switch, _) in switches {
-                toml.push_str(&format!("{switch}={}\n", switch == field));
-            }
-            let config = merge_config(&toml).unwrap();
-            let options = RegionOptions::from_config(&config);
-            for (_, reason) in switches {
-                assert_eq!(reason.partial_commit(&options), reason == enabled);
-            }
-            assert!(!PathTimeout.partial_commit(&options));
-            assert!(!ExitUnsat.partial_commit(&options));
-        }
-    }
-
-    #[test]
-    fn region_options_toml_accepts_switches_and_limits() {
-        assert!(RegionOptions::default().partial_commit_retry_operand);
-        assert!(RegionOptions::default().partial_commit_prefix);
-        assert!(RegionOptions::default().partial_commit_structure);
-        assert!(RegionOptions::default().partial_commit_control);
-        let retry = merge_config("[execution_limits.path_merge]\npartial_commit_retry_operand=false").unwrap();
-        assert!(!RegionOptions::from_config(&retry).partial_commit_retry_operand);
-        assert!(merge_config(
-            "[execution_limits.path_merge]\ndefer_exit_check=true\npartial_commit_unknown_z3=true\nwitness_eval=true\n[execution_limits.solver]\nbool_proof_rlimit=1"
-        )
-        .is_ok());
-        assert!(merge_config("[execution_limits.path_merge.diagnostics]\nquery_dump_sites=['f@1']\nquery_dump_dir='queries'\nsame_context_sites=['f@1']").is_ok());
-    }
-
-    #[test]
-    fn region_options_toml_scalar_and_loop_defaults() {
-        let config = merge_config("[execution_limits.path_merge]").unwrap();
-        assert_eq!(config.path_merge, PathMergeConfig::default());
-        assert!(config.path_merge.symbolic_scalar_resolver);
-        assert!(config.path_merge.loop_fold_shapes);
-        assert!(config.path_merge.prefix_compact);
-        assert!(config.path_merge.partial_commit_prefix);
-        assert!(config.path_merge.arms_as_tasks);
-
-        let options = RegionOptions::from_config(&config);
-        assert!(options.symbolic_scalar_resolver);
-        assert!(options.loop_fold_shapes);
-        assert!(options.prefix_compact);
-        assert!(options.partial_commit_prefix);
-    }
-
-    #[test]
     fn region_options_lazy_scope_toml_defaults_and_dependency() {
         let defaults = merge_config("[execution_limits.path_merge]\n").unwrap().path_merge;
         assert!(!defaults.lazy_z3_scope);
@@ -2820,8 +2687,6 @@ end_column = 0
     fn region_options_toml_rejects_invalid_values() {
         for (section, fields) in [
             ("path_merge", "defer_exit_check=1"),
-            ("solver", "bool_proof_rlimit=-1"),
-            ("solver", "bool_proof_rlimit=4294967296"),
             ("path_merge.diagnostics", "query_dump_sites='f@1'"),
             ("path_merge", "unknown=true"),
             ("path_merge.diagnostics", "same_context_sites=['a','b','c']"),
@@ -2833,49 +2698,15 @@ end_column = 0
     }
 
     #[test]
-    fn bv_rewrite_config_bool_lists_and_strict_location() {
-        use crate::smt::rewrite::BvRewrite;
-
-        let all = BvRewrite::parse("true").unwrap();
-        for text in ["[execution_limits]\n", "[execution_limits.solver]\n"] {
-            let config = merge_config(text).unwrap();
-            assert_eq!(config.solver.bv_rewrite, all);
-            assert_eq!(RegionOptions::from_config(&config).bv_rewrite, all);
-        }
-        for (value, rules) in [
-            ("true", "true"),
-            ("false", "false"),
-            ("[]", "false"),
-            ("[\"mask-and\"]", "mask-and"),
-            ("[\"data-ite-eq\",\"sign-bound\"]", "data-ite-eq,sign-bound"),
-        ] {
-            let config = merge_config(&format!("[execution_limits.solver]\nbv_rewrite={value}")).unwrap();
-            let expected = BvRewrite::parse(rules).unwrap();
-            assert_eq!(config.solver.bv_rewrite, expected);
-            assert_eq!(RegionOptions::from_config(&config).bv_rewrite, expected);
-        }
-        for text in
-            ["[execution_limits.solver]\nbv_rewrite=[\"oops\"]", "[execution_limits.path_merge]\nbv_rewrite=true"]
-        {
-            assert!(merge_config(text).is_err());
-        }
-    }
-
-    #[test]
-    fn config_layout_freeze_snapshot_preserves_all_twenty_options() {
+    fn config_layout_freeze_snapshot_preserves_region_options() {
         let config = merge_config(
             r#"
 [execution_limits.solver]
-bool_proof_rlimit = 17
-skip_branch_checks = true
-skip_bool_proofs = true
 no_smt = true
-no_smt_keep_bool_proofs = false
 [execution_limits.path_merge]
 defer_exit_check = true
 lazy_z3_scope = true
 witness_eval = true
-prefix_compact = true
 [execution_limits.path_merge.diagnostics]
 witness_shadow = true
 witness_local_shadow = true
@@ -2896,32 +2727,11 @@ obligation_dump_dir = "obligations"
         assert_eq!(
             options,
             RegionOptions {
-                bv_rewrite: Default::default(),
-                symbolic_scalar_resolver: true,
-                width_closed_continuation: true,
-                defer_range_proofs: true,
-                defer_ctor_checks: true,
-                prune_constant_branches: true,
                 arm_error_leaf: false,
-                arm_error_batch_size: PathMergeConfig::default().solver.arm_error_batch_size,
-                skip_branch_checks: true,
-                skip_bool_proofs: true,
                 no_smt: true,
-                no_smt_keep_bool_proofs: false,
                 defer_exit_check: true,
-                partial_commit_finite_domain: true,
-                partial_commit_unknown_z3: true,
-                partial_commit_z3_timeout: true,
-                partial_commit_z3_resource_exhausted: true,
-                partial_commit_deferred_mode: true,
-                partial_commit_retry_operand: true,
-                partial_commit_prefix: true,
-                partial_commit_structure: true,
-                partial_commit_control: true,
                 lazy_z3_scope: true,
                 witness_eval: true,
-                prefix_compact: true,
-                loop_fold_shapes: true,
                 witness_shadow: true,
                 witness_local_shadow: true,
                 bool_proof_profile: true,
@@ -2930,7 +2740,6 @@ obligation_dump_dir = "obligations"
                 call_census: true,
                 probe_round_cost: true,
                 probe_query_timings: true,
-                bool_proof_rlimit: 17,
                 query_dump_sites: vec!["f@1".into()],
                 same_context_sites: vec!["g@2".into()],
                 query_dump_dir: Some("queries".into()),

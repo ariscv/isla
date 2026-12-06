@@ -1,6 +1,7 @@
-//! 验证顶层续行交付后仍会执行的直接 CFG，含每一条可能的普通分支。
+//! 验证顶层续行中每条可能的普通分支均不触及执行限制。
 use super::*;
 use crate::primop_util::merge_terms::MergeTerms;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scalar {
@@ -12,7 +13,7 @@ enum Scalar {
 }
 
 impl Scalar {
-    fn of_value<B: BV>(value: &Val<B>, solver: &dyn MergeTerms<B>, allow_guarded: bool) -> Option<Self> {
+    fn of_value<B: BV>(value: &Val<B>, solver: &dyn MergeTerms<B>) -> Option<Self> {
         match value {
             Val::Bool(_) => Some(Self::Bool),
             Val::Symbolic(sym) if solver.sort(*sym) == Some(smtlib::Ty::Bool) => Some(Self::Bool),
@@ -20,10 +21,6 @@ impl Scalar {
                 crate::primop_util::merge_bit_width(value, solver, SourceLoc::unknown()).ok().flatten().map(Self::Bits)
             }
             Val::String(_) => Some(Self::String),
-            Val::Guarded(_, values) if allow_guarded => {
-                let left = Self::of_value(&values.0, solver, allow_guarded)?;
-                (Some(left) == Self::of_value(&values.1, solver, allow_guarded)).then_some(left)
-            }
             Val::I64(_) => Some(Self::MachineInt),
             Val::Unit => Some(Self::Unit),
             _ => None,
@@ -35,7 +32,6 @@ impl Scalar {
 struct Facts {
     locals: HashMap<Name, Option<Scalar>>,
     registers: HashMap<Name, (Scalar, bool)>,
-    accesses: Vec<usize>,
     jumps: u64,
     steps: u64,
 }
@@ -58,7 +54,7 @@ impl Facts {
         });
     }
 
-    fn expression(&self, exp: &Exp<Name>, register_access: &mut bool) -> Option<Scalar> {
+    fn expression(&self, exp: &Exp<Name>) -> Option<Scalar> {
         use Scalar::*;
         match exp {
             Exp::Id(name) => {
@@ -66,7 +62,6 @@ impl Facts {
                     *kind
                 } else {
                     let (kind, initialized) = self.registers.get(name).copied()?;
-                    *register_access = initialized;
                     initialized.then_some(kind)
                 }
             }
@@ -74,12 +69,10 @@ impl Facts {
             Exp::Bits(bits) => Some(Bits(bits.len())),
             Exp::String(_) => Some(String),
             Exp::Unit => Some(Unit),
-            Exp::Call(Op::Not, args) if args.len() == 1 => {
-                (self.expression(&args[0], register_access)? == Bool).then_some(Bool)
-            }
+            Exp::Call(Op::Not, args) if args.len() == 1 => (self.expression(&args[0])? == Bool).then_some(Bool),
             Exp::Call(Op::And | Op::Or | Op::Eq | Op::Neq, args) if args.len() == 2 => {
-                let a = self.expression(&args[0], register_access)?;
-                let b = self.expression(&args[1], register_access)?;
+                let a = self.expression(&args[0])?;
+                let b = self.expression(&args[1])?;
                 (a == Bool && b == Bool).then_some(Bool)
             }
             _ => None,
@@ -100,18 +93,6 @@ fn binary<B: BV>(f: primop::Binary<B>, left: Scalar, right: Scalar) -> Option<Sc
     }
 }
 
-/// 从真实到达值构建类型事实。限于本动态调用的单一栈底帧，
-/// 直接遍历 IR 的所有前向分支，避免采用区域删除的异常边或路径假设。
-pub(super) fn certified<B: BV>(
-    arrivals: &[LocalFrame<B>],
-    solver: &Solver<B>,
-    shared: &SharedState<B>,
-    limits: &ExecutionLimits,
-    timeout: PathTimeout,
-) -> Option<()> {
-    check(arrivals, solver, shared, limits, Some(timeout))
-}
-
 /// 对每个到达成员及构造出的帧分别检查。未知宽度、按守卫选值、隐式重试、
 /// 被调函数以及回跳均需原成员历史；直接前向标量运算只有 Jump 可能 fork。
 pub(in crate::executor) fn limits_unreachable<B: BV>(
@@ -123,27 +104,24 @@ pub(in crate::executor) fn limits_unreachable<B: BV>(
     frame.stack_call.is_none()
         && frame.backtrace.is_empty()
         && !frame.has_sampled_branch()
-        && check(std::slice::from_ref(frame), solver, shared, limits, None).is_some()
+        && check(frame, solver, shared, limits).is_some()
 }
 
 fn check<B: BV>(
-    arrivals: &[LocalFrame<B>],
+    first: &LocalFrame<B>,
     solver: &dyn MergeTerms<B>,
     shared: &SharedState<B>,
     limits: &ExecutionLimits,
-    projection_timeout: Option<PathTimeout>,
 ) -> Option<()> {
-    let projection = projection_timeout.is_some();
-    let Some(first) = arrivals.first() else { return Some(()) };
     let instrs = first.instrs;
     let function = first.function_name;
-    let facts_for = |part: &LocalFrame<B>| Facts {
-        locals: part
+    let facts = Facts {
+        locals: first
             .vars()
             .iter()
             .map(|(&name, slot)| {
                 let kind = match slot {
-                    UVal::Init(value) => Scalar::of_value(value, solver, projection),
+                    UVal::Init(value) => Scalar::of_value(value, solver),
                     UVal::Uninit(_) => None,
                 };
                 (name, kind)
@@ -153,7 +131,9 @@ fn check<B: BV>(
             .registers
             .iter()
             .filter(|(name, _)| {
-                part.regs().contains_key(**name) && !part.lets().contains_key(name) && !part.regs().is_relaxed(**name)
+                first.regs().contains_key(**name)
+                    && !first.lets().contains_key(name)
+                    && !first.regs().is_relaxed(**name)
             })
             .filter_map(|(&name, ty)| {
                 let kind = match ty {
@@ -161,30 +141,17 @@ fn check<B: BV>(
                     Ty::Bits(width) => Scalar::Bits(*width),
                     _ => return None,
                 };
-                let initialized = part
-                    .regs()
-                    .get_last_if_initialized(name)
-                    .and_then(|value| Scalar::of_value(value, solver, projection))
-                    == Some(kind);
+                let initialized =
+                    first.regs().get_last_if_initialized(name).and_then(|value| Scalar::of_value(value, solver))
+                        == Some(kind);
                 Some((name, (kind, initialized)))
             })
             .collect(),
         ..Facts::default()
     };
-    let mut facts = facts_for(first);
-    // 某个名字可能有局部槽遮蔽同名寄存器，且该槽仅在某些路径建立。
-    let locals = arrivals.iter().flat_map(|part| part.vars().keys().copied()).collect::<HashSet<_>>();
-    facts.registers.retain(|name, _| !locals.contains(name));
-    for part in &arrivals[1..] {
-        facts.retain_common(&facts_for(part));
-    }
     let mut pending = BTreeMap::from([(first.pc, facts)]);
-    let mut terminal_accesses = None;
+    let mut reached_end = false;
     while let Some((pc, mut facts)) = pending.pop_first() {
-        if projection_timeout.is_some_and(|t| t.timed_out_with(|| first.path_timing.snapshot())) {
-            return None;
-        }
-        let mut access = false;
         let mut successors = [Some(pc + 1), None];
         let assignment = match instrs.get(pc)? {
             Instr::Decl(name, ..) => {
@@ -193,15 +160,13 @@ fn check<B: BV>(
                 None
             }
             Instr::Init(name, _, exp, _) => {
-                let kind = facts.expression(exp, &mut access)?;
+                let kind = facts.expression(exp)?;
                 facts.registers.remove(name);
                 facts.locals.insert(*name, Some(kind));
                 None
             }
-            Instr::Copy(Loc::Id(name), Exp::Call(Op::Signed(64) | Op::Unsigned(64), args), info)
-                if !projection && args.len() == 1 =>
-            {
-                let Scalar::Bits(width) = facts.expression(&args[0], &mut access)? else { return None };
+            Instr::Copy(Loc::Id(name), Exp::Call(Op::Signed(64) | Op::Unsigned(64), args), info) if args.len() == 1 => {
+                let Scalar::Bits(width) = facts.expression(&args[0])? else { return None };
                 if width == 0 {
                     return None;
                 }
@@ -214,19 +179,19 @@ fn check<B: BV>(
                 }
                 Some((*name, Scalar::MachineInt))
             }
-            Instr::Copy(Loc::Id(name), exp, _) => Some((*name, facts.expression(exp, &mut access)?)),
+            Instr::Copy(Loc::Id(name), exp, _) => Some((*name, facts.expression(exp)?)),
             Instr::PrimopUnary(Loc::Id(name), f, a, _)
-                if !projection && std::ptr::fn_addr_eq(*f, primop::not_bits::<B> as primop::Unary<B>) =>
+                if std::ptr::fn_addr_eq(*f, primop::not_bits::<B> as primop::Unary<B>) =>
             {
-                let kind = facts.expression(a, &mut access)?;
+                let kind = facts.expression(a)?;
                 if !matches!(kind, Scalar::Bits(_)) {
                     return None;
                 }
                 Some((*name, kind))
             }
             Instr::PrimopBinary(Loc::Id(name), f, a, b, _) => {
-                let a = facts.expression(a, &mut access)?;
-                let b = facts.expression(b, &mut access)?;
+                let a = facts.expression(a)?;
+                let b = facts.expression(b)?;
                 Some((*name, binary(*f, a, b)?))
             }
             Instr::Goto(target) => {
@@ -234,14 +199,12 @@ fn check<B: BV>(
                 successors = [Some(*target), None];
                 None
             }
-            Instr::Jump(exp, target, info)
-                if !projection || limits.merge_mode(function, *info, None) == MergeMode::Adaptive =>
-            {
-                if facts.expression(exp, &mut access)? != Scalar::Bool {
+            Instr::Jump(exp, target, info) => {
+                if facts.expression(exp)? != Scalar::Bool {
                     return None;
                 }
                 facts.steps += 1;
-                if !projection && !matches!(exp, Exp::Bool(_)) {
+                if !matches!(exp, Exp::Bool(_)) {
                     facts.jumps += 1;
                     if !limits.permits_forward_jump(&first.execution_limit_state, function, pc, *info) {
                         return None;
@@ -255,23 +218,18 @@ fn check<B: BV>(
                 None
             }
             Instr::End => {
-                if !projection {
-                    let path = &first.execution_limit_state;
-                    if limits
-                        .max_forks_per_path
-                        .is_some_and(|n| path.total_forks().checked_add(facts.jumps).is_none_or(|v| v > u64::from(n)))
-                        || limits
-                            .max_path_depth
-                            .is_some_and(|n| path.control_flow_steps().checked_add(facts.steps).is_none_or(|v| v > n))
-                    {
-                        return None;
-                    }
-                }
-                facts.locals.get(&RETURN).copied().flatten()?;
-                if terminal_accesses.as_ref().is_some_and(|other| other != &facts.accesses) {
+                let path = &first.execution_limit_state;
+                if limits
+                    .max_forks_per_path
+                    .is_some_and(|n| path.total_forks().checked_add(facts.jumps).is_none_or(|v| v > u64::from(n)))
+                    || limits
+                        .max_path_depth
+                        .is_some_and(|n| path.control_flow_steps().checked_add(facts.steps).is_none_or(|v| v > n))
+                {
                     return None;
                 }
-                terminal_accesses = Some(facts.accesses);
+                facts.locals.get(&RETURN).copied().flatten()?;
+                reached_end = true;
                 continue;
             }
             _ => return None,
@@ -285,11 +243,7 @@ fn check<B: BV>(
                     return None;
                 }
                 *initialized = true;
-                access = true;
             }
-        }
-        if projection && access {
-            facts.accesses.push(pc);
         }
         let mut propagate = |target, facts: Facts| {
             if target <= pc {
@@ -302,9 +256,6 @@ fn check<B: BV>(
                 }
                 Occupied(mut slot) => {
                     let prior = slot.get_mut();
-                    if prior.accesses != facts.accesses {
-                        return None;
-                    }
                     // 后续直接使用某槽时，所有来路须同时建立该槽。
                     prior.retain_common(&facts);
                 }
@@ -316,6 +267,5 @@ fn check<B: BV>(
         }
         propagate(successors[0].unwrap(), facts)?;
     }
-    terminal_accesses?;
-    Some(())
+    reached_end.then_some(())
 }

@@ -10,9 +10,7 @@ enum Shape {
     Read,
 }
 
-fn compare(shape: Shape, compact: bool, expanded: bool) {
-    crate::config::RegionOptions { prefix_compact: compact, loop_fold_shapes: expanded, ..Default::default() }
-        .configure();
+fn compare(shape: Shape) {
     for n in [4, 16] {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zround");
@@ -159,42 +157,34 @@ fn compare(shape: Shape, compact: bool, expanded: bool) {
         }
         let samples = region_merge::FOLD_SAMPLES.take().unwrap();
         for (round, values) in samples.iter().enumerate() {
-            eprintln!("pf_round {shape:?} {n} {compact} {expanded} {} {values:?}", round + 1);
+            eprintln!("pf_round {shape:?} {n} {} {values:?}", round + 1);
         }
         let rounds = samples.len();
-        eprintln!("{shape:?} n={n} compact={compact} expanded={expanded} rounds={rounds}");
-        if expanded || shape == Shape::Register {
-            assert_eq!(rounds, n - 1, "每次再次遇到循环入口都应折叠");
-            assert_eq!(merged.len(), 1);
-            if shape == Shape::Read {
-                check_read_guard(&merged[0], n, reg);
-                {
-                    let expected: &[usize] = match (n, compact) {
-                        (4, true) => &[1, 2, 2],
-                        (16, true) => &[1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
-                        (4, false) => &[1, 3, 4],
-                        (16, false) => &[1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-                        _ => unreachable!("读取夹具只覆盖 4 轮和 16 轮"),
-                    };
-                    assert_eq!(
-                        samples.iter().map(|s| s[2]).collect::<Vec<_>>(),
-                        expected,
-                        "受守卫保护的逐轮读取数，N={n}、压缩={compact}"
-                    );
+        eprintln!("{shape:?} n={n} rounds={rounds}");
+        assert_eq!(rounds, n - 1, "每次再次遇到循环入口都应折叠");
+        assert_eq!(merged.len(), 1);
+        if shape == Shape::Read {
+            check_read_guard(&merged[0], n, reg);
+            {
+                let expected: &[usize] = match n {
+                    4 => &[1, 2, 2],
+                    16 => &[1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+                    _ => unreachable!("读取夹具只覆盖 4 轮和 16 轮"),
                 };
+                assert_eq!(samples.iter().map(|s| s[2]).collect::<Vec<_>>(), expected, "受守卫保护的逐轮读取数，N={n}");
+            };
+        }
+        if n == 16 {
+            // 前沿、读取载荷、逻辑臂和事务层在折叠稳定后保持定量。
+            for index in [0, 2, 4, 5] {
+                assert_eq!(samples[3][index], samples.last().unwrap()[index], "指标 {index} 随轮数增长");
             }
-            if compact && n == 16 {
-                // 前沿、读取载荷、逻辑臂和事务层在折叠稳定后保持定量。
-                for index in [0, 2, 4, 5] {
-                    assert_eq!(samples[3][index], samples.last().unwrap()[index], "指标 {index} 随轮数增长");
-                }
-                let guards_per_round = if shape == Shape::Nested { 2 } else { 1 };
-                for (index, sample) in samples.iter().enumerate() {
-                    let round = index + 1;
-                    // 各退出上下文保留此前轮次的守卫，首个到达组没有折叠根。
-                    let exit_records = guards_per_round * round * (round + 1) / 2 - 1;
-                    assert_eq!(sample[3], exit_records, "累计出口 ID 必须覆盖各轮记录");
-                }
+            let guards_per_round = if shape == Shape::Nested { 2 } else { 1 };
+            for (index, sample) in samples.iter().enumerate() {
+                let round = index + 1;
+                // 各退出上下文保留此前轮次的守卫，首个到达组没有折叠根。
+                let exit_records = guards_per_round * round * (round + 1) / 2 - 1;
+                assert_eq!(sample[3], exit_records, "累计出口 ID 必须覆盖各轮记录");
             }
         }
     }
@@ -259,36 +249,28 @@ fn check_ram(paths: &[Path], n: usize, ram: Name) {
 }
 
 macro_rules! case {
-    ($name:ident,$shape:ident,$compact:literal,$expanded:literal) => {
+    ($name:ident,$shape:ident) => {
         #[test]
         fn $name() {
             if run_in_diagnostics_process(concat!(module_path!(), "::", stringify!($name))) {
-                run_deep_region_test(|| compare(Shape::$shape, $compact, $expanded));
+                run_deep_region_test(|| compare(Shape::$shape));
             }
         }
     };
 }
-case!(reverse, Reverse, true, true);
-case!(nested, Nested, true, true);
-case!(register, Register, true, true);
-case!(ram, Ram, true, true);
-case!(reverse_full, Reverse, false, true);
-case!(nested_full, Nested, false, true);
-case!(register_full, Register, false, true);
-case!(ram_full, Ram, false, true);
-case!(baseline_ram, Ram, false, false);
-case!(register_independent, Register, true, false);
+case!(reverse, Reverse);
+case!(nested, Nested);
+case!(register, Register);
+case!(ram, Ram);
 
 #[test]
 fn incompatible_exits_preserve_disjoint_groups() {
     if run_in_diagnostics_process(concat!(module_path!(), "::incompatible_exits_preserve_disjoint_groups")) {
-        crate::config::RegionOptions { prefix_compact: true, loop_fold_shapes: true, ..Default::default() }.configure();
         run_deep_region_test(super::loop_incompatible_exits_preserve_disjoint_guards);
     }
 }
 
-case!(read, Read, true, true);
-case!(read_full, Read, false, true);
+case!(read, Read);
 
 #[test]
 fn compact_single_root_and_verify_parent_metadata() {

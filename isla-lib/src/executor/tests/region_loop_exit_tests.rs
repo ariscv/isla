@@ -25,7 +25,6 @@ fn region_loop_exit_merges_early_returns_and_memory_reads() {
     {
         return;
     }
-    crate::config::RegionOptions { loop_fold_shapes: false, ..Default::default() }.configure();
     use super::loop_segment_tests::segment_paths;
 
     let mut shared = empty_shared_state();
@@ -126,7 +125,6 @@ fn region_loop_exit_nested_merges_returns_and_preserves_memory_events() {
     )) {
         return;
     }
-    crate::config::RegionOptions { loop_fold_shapes: false, ..Default::default() }.configure();
     use super::loop_segment_tests::{equivalent_scalar_paths_for_inputs, segment_paths_with_solver};
     let [a, b, pick_a, pick_b, ignored, wrote] = [1881, 1882, 1883, 1884, 1885, 1887].map(test_name);
     for depth in [3, 4] {
@@ -390,7 +388,6 @@ fn region_loop_exit_keeps_original_members_until_exact_partition() {
         let run = |merge, strategy| {
             let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
             limits.merge_strategy = strategy;
-            limits.merge_concrete_values = false;
             segment_paths(program.clone(), &shared, 3, limits, crate::memory::Memory::new(), |frame| {
                 let inputs = (0..3)
                     .map(|i| match &frame.vars()[&test_name(900 + i)] {
@@ -400,7 +397,7 @@ fn region_loop_exit_keeps_original_members_until_exact_partition() {
                     .collect();
                 frame.vars_mut().insert(choices, UVal::Init(Val::Vector(inputs)));
                 frame.vars_mut().insert(hit, UVal::Uninit(&Ty::Bool));
-                // 每个槽用同一标签下的不同字符串表示一条冲突边。
+                // 每个槽用同一标签下的不同向量长度表示一条冲突边。
                 let values = (0..4)
                     .map(|i| {
                         Val::Vector(
@@ -408,7 +405,10 @@ fn region_loop_exit_keeps_original_members_until_exact_partition() {
                                 .into_iter()
                                 .map(|(a, b)| {
                                     if i == a || i == b {
-                                        Val::Ctor(p, Box::new(Val::String(if i == a { "p" } else { "q" }.into())))
+                                        Val::Ctor(
+                                            p,
+                                            Box::new(Val::Vector(vec![Val::Bool(i == a); if i == a { 1 } else { 2 }])),
+                                        )
                                     } else {
                                         Val::Ctor(q, Box::new(Val::Unit))
                                     }
@@ -462,7 +462,7 @@ fn region_loop_exit_keeps_original_members_until_exact_partition() {
             for mask in 0..8 {
                 let expected = labels_for(&ordinary, mask);
                 assert_eq!(expected.len(), 1);
-                assert_eq!(labels_for(&merged, mask), expected, "每个输入的联合标签与字符串载荷必须保留");
+                assert_eq!(labels_for(&merged, mask), expected, "每个输入的联合标签与向量载荷必须保留");
             }
         }
     });

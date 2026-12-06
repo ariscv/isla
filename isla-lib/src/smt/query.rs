@@ -291,11 +291,12 @@ pub(super) struct QuerySolver<'ctx> {
     independent: bool,
 }
 
+const ARM_ERROR_BATCH_SIZE: usize = 64;
+
 pub(crate) struct ArmErrorQueries<'ctx, B> {
     replay: arm_error_replay::ArmErrorReplay<'ctx, B>,
     ctx: &'ctx Context,
     active: Option<QuerySolver<'ctx>>,
-    batch_size: usize,
     checked: usize,
 }
 
@@ -317,7 +318,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             replay: arm_error_replay::ArmErrorReplay::new(self.ctx),
             ctx: self.ctx,
             active: None,
-            batch_size: crate::config::RegionOptions::current().arm_error_batch_size.get(),
             checked: 0,
         })
     }
@@ -378,7 +378,7 @@ impl<B: BV> ArmErrorQueries<'_, B> {
         });
         let result = active.check_arm_error(verifier, target, info);
         self.checked += 1;
-        if self.checked == self.batch_size {
+        if self.checked == ARM_ERROR_BATCH_SIZE {
             self.active = None;
             self.checked = 0;
         }
@@ -412,9 +412,9 @@ impl<'ctx> QuerySolver<'ctx> {
         }
     }
 
-    pub(super) fn resource_budget(&self, override_limit: Option<u32>) -> Option<ResourceBudget> {
-        let limit = override_limit.or(self.ctx.config.rlimit)?;
-        let before = unsafe { proof_budget::resource_count(self.ctx, self.z3_solver).unwrap_or(0) };
+    pub(super) fn resource_budget(&self) -> Option<ResourceBudget> {
+        let limit = self.ctx.config.rlimit?;
+        let before = unsafe { proof_profile::resource_count(self.ctx, self.z3_solver).unwrap_or(0) };
         Some(ResourceBudget { limit, before })
     }
 
@@ -426,7 +426,7 @@ impl<'ctx> QuerySolver<'ctx> {
         // 策略型查询耗尽 rlimit 时也可能只返回 canceled。只有计数触及限额才归到资源耗尽。
         let rlimit_exhausted = matches!(reason.trim(), "canceled" | "sat.canceled")
             && budget.is_some_and(|budget| unsafe {
-                proof_budget::resource_count(self.ctx, self.z3_solver)
+                proof_profile::resource_count(self.ctx, self.z3_solver)
                     .is_some_and(|after| after.saturating_sub(budget.before) >= u64::from(budget.limit))
             });
         z3_query_error(info, elapsed, self.ctx.config.native_timeout, reason, rlimit_exhausted)
@@ -487,7 +487,7 @@ impl<'ctx> QuerySolver<'ctx> {
         let _scope = crate::executor::stats::region_progress::QueryScope::fallback("arm_error");
         let (selector, _formula) = self.assert_arm_error(verifier, target);
         let slow = verifier.slow_query_begin(native);
-        let resource_budget = self.resource_budget(None);
+        let resource_budget = self.resource_budget();
         let started = Instant::now();
         let result = match timeout_Z3_solver_check_assumptions(ctx.z3_ctx, native, &[selector.z3_ast], info) {
             Ok(result) => result,
@@ -556,7 +556,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 只复用原来会新建快照的查询；主solver全部断言（含活动臂）＋全部缓冲断言及本次条件。
             // 不做切片、不删约束；目标条件也是可撤销的最后一层，不能泄漏到下次查询。
             unsafe {
-                let (complete, _) = self.region_query_complete(assumptions, prefix_compaction_enabled());
+                let (complete, _) = self.region_query_complete(assumptions, true);
                 let reusable = self.region_query.get_or_insert_with(|| RegionQuery {
                     ctx: self.ctx,
                     z3_solver: new_z3_solver(
@@ -617,7 +617,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 drop(setup);
                 return QuerySolver { ctx: self.ctx, z3_solver: self.z3_solver, independent };
             }
-            let query = self.independent_query(assumptions, None);
+            let query = self.independent_query(assumptions);
             drop(setup);
             query
         }
@@ -675,8 +675,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         })
     }
 
-    /// 同Context、同配置／种子，复制完整逻辑式。资源上限只存在此独立查询中。
-    pub(super) fn independent_query(&self, assumptions: &[Z3_ast], limit: Option<u32>) -> QuerySolver<'ctx> {
+    /// 同 Context、同配置和种子，复制完整逻辑式。
+    pub(super) fn independent_query(&self, assumptions: &[Z3_ast]) -> QuerySolver<'ctx> {
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
         self.with_witness_terms(self.z3_solver, assumptions, |assertions| unsafe {
             let z3_solver = new_z3_solver(
@@ -684,20 +684,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 config.tactic.as_c_str(),
                 self.seed.value().map(|seed| (config.seed_param, seed)),
             );
-            let query = QuerySolver::with_assertions(self.ctx, z3_solver, assertions);
-            if let Some(limit) = limit {
-                let params = Z3_mk_params(self.ctx.z3_ctx);
-                Z3_params_inc_ref(self.ctx.z3_ctx, params);
-                Z3_params_set_uint(
-                    self.ctx.z3_ctx,
-                    params,
-                    Z3_mk_string_symbol(self.ctx.z3_ctx, b"rlimit\0".as_ptr().cast()),
-                    limit,
-                );
-                Z3_solver_set_params(self.ctx.z3_ctx, z3_solver, params);
-                Z3_params_dec_ref(self.ctx.z3_ctx, params);
-            }
-            query
+            QuerySolver::with_assertions(self.ctx, z3_solver, assertions)
         })
     }
 
@@ -886,72 +873,6 @@ mod tests {
     }
 
     #[test]
-    fn boolean_proof_rlimit_unknown_does_not_limit_range_branch_or_terminal() {
-        if !default_tactic_child(
-            "smt::query::tests::boolean_proof_rlimit_unknown_does_not_limit_range_branch_or_terminal",
-        ) {
-            return;
-        }
-        crate::config::RegionOptions { bool_proof_rlimit: 1, ..Default::default() }.configure();
-        configure_tastic(Tactic::Default);
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let info = SourceLoc::unknown();
-        let x = solver.declare_const(Ty::BitVec(64), info);
-        let goal = Exp::Eq(
-            Box::new(Exp::Bvmul(Box::new(Exp::Var(x)), Box::new(Exp::Var(x)))),
-            Box::new(Exp::Bits64(B64::new(9, 64))),
-        );
-        let tx = solver.start_transaction();
-        assert!(
-            matches!(solver.check_sat_with_for_bool(&goal, info), Unproven(SmtError::Z3ResourceExhausted(query)) if !query.reason.is_empty()),
-            "只限制可选的布尔证明"
-        );
-        assert!(
-            solver.check_sat_with_for_branch(&goal, info, true).unwrap().is_sat().unwrap(),
-            "区域分支不是可选布尔化简，不能继承预算"
-        );
-        solver.clear_stashed_model();
-        assert!(solver.check_sat_with_for_range(&goal, info).is_sat().unwrap(), "范围证明不受限");
-        solver.clear_stashed_model();
-        assert!(solver.check_sat_with(&goal, info).is_sat().unwrap(), "普通分支查询不受限");
-        solver.assert(goal.clone());
-        assert!(solver.check_sat_deadline(info, Duration::from_secs(5)).is_sat().unwrap(), "终态求解不继承rlimit");
-        solver.rollback_transaction(tx);
-        solver.clear_stashed_model();
-        assert!(solver.check_sat_with_for_bool(&goal, info).is_sat().unwrap(), "事务外不受此区域上限影响");
-    }
-    #[test]
-    fn boolean_proof_rlimit_unknown_keeps_exact_symbolic_relation() {
-        if !default_tactic_child("smt::query::tests::boolean_proof_rlimit_unknown_keeps_exact_symbolic_relation") {
-            return;
-        }
-        crate::config::RegionOptions { bool_proof_rlimit: 1, ..Default::default() }.configure();
-        configure_tastic(Tactic::Default);
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let info = SourceLoc::unknown();
-        let x = solver.declare_const(Ty::BitVec(64), info);
-        solver.assert(Exp::Eq(Box::new(Exp::Var(x)), Box::new(Exp::Bits64(B64::new(0, 64)))));
-        let tx = solver.start_transaction();
-        let result = crate::primop::lt_bits_u(
-            crate::ir::Val::Symbolic(x),
-            crate::ir::Val::Bits(B64::new(8, 64)),
-            &mut solver,
-            info,
-        )
-        .unwrap();
-        let crate::ir::Val::Symbolic(value) = result else {
-            panic!("资源耗尽必须保留布尔符号，不冒充已证明常量");
-        };
-        assert!(solver.check_sat_with(&Exp::Var(value), info).is_sat().unwrap());
-        assert!(
-            solver.check_sat_with(&Exp::Not(Box::new(Exp::Var(value))), info).is_unsat().unwrap(),
-            "定义必须保留原表达式的精确关系"
-        );
-        solver.rollback_transaction(tx);
-    }
-    #[test]
     fn witness_native_sat_refreshes_pool_after_fast_miss() {
         if !default_tactic_child("smt::query::tests::witness_native_sat_refreshes_pool_after_fast_miss") {
             return;
@@ -1047,7 +968,6 @@ mod tests {
         if !default_tactic_child("smt::query::tests::region_prefix_compaction_keeps_full_model_and_bounds_scopes") {
             return;
         }
-        crate::config::RegionOptions { prefix_compact: true, ..Default::default() }.configure();
         configure_tastic(Tactic::Default);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
@@ -1095,7 +1015,6 @@ mod tests {
         ) {
             return;
         }
-        crate::config::RegionOptions { prefix_compact: true, ..Default::default() }.configure();
         configure_tastic(Tactic::Default);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
@@ -1224,12 +1143,8 @@ mod tests {
     }
 }
 
-fn prefix_compaction_enabled() -> bool {
-    crate::config::RegionOptions::current().prefix_compact
-}
-
 impl<'ctx, B: BV> Solver<'ctx, B> {
-    /// 辅助查询的完整前提；实验开启时先放稳定断言，再放当前臂和目标。
+    /// 辅助查询的完整前提。按稳定前缀排序时，先放稳定断言，再放当前臂和目标。
     /// 活动guard必须留在可撤销后缀，不能被固化成跨臂事实。
     pub(super) fn region_query_complete(&self, assumptions: &[Z3_ast], stable_order: bool) -> (Vec<Z3_ast>, usize) {
         unsafe {
@@ -1269,7 +1184,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 只在成功提交的迭代合并边界调用；辅助solver的逻辑前提不变，执行solver/trace不变。
     pub(crate) fn compact_region_query_prefix(&mut self) {
-        if !prefix_compaction_enabled() || self.region_query.is_none() {
+        if self.region_query.is_none() {
             return;
         }
         assert!(self.transaction_depth() > 0, "前缀固化只用于活动区域");

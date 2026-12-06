@@ -140,7 +140,6 @@ fn finite_domain_arithmetic_correlates_slice_endpoints() {
     configure_tastic(Tactic::Qfaufbv);
     for no_smt in [true, false] {
         let mut config = Config::new();
-        config.solver_options.finite_domain_enumeration = true;
         config.solver_options.no_smt = no_smt;
         let context = Context::new(config);
         let mut solver = Solver::<B64>::new(&context);
@@ -190,8 +189,7 @@ fn finite_domain_arithmetic_correlates_slice_endpoints() {
 #[test]
 fn deferred_boolean_proof_skips_narrowing_false_combinations() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -233,8 +231,7 @@ fn deferred_boolean_proof_skips_narrowing_false_combinations() {
 #[test]
 fn numeric_projection_uses_active_guards_for_carried_read_equalities() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -279,7 +276,6 @@ fn numeric_projection_uses_active_guards_for_carried_read_equalities() {
 fn finite_domain_arithmetic_keeps_all_combinations_and_folds_comparisons() {
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
     config.solver_options.no_smt = true;
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
@@ -315,8 +311,7 @@ fn i128_to_i64_roundtrip_skips_finite_search() {
     use crate::{ir::Val, primop::unary_primops};
 
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -346,8 +341,7 @@ fn i128_to_i64_roundtrip_skips_finite_search() {
 #[test]
 fn segment_carry_excludes_previous_bitvector_slice() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -394,8 +388,7 @@ fn segment_carry_alias(solver: &mut Solver<'_, B64>, guard: Exp<Sym>, info: Sour
 #[test]
 fn segment_carry_alias_preserves_pte_facts_and_certification() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -425,8 +418,7 @@ fn segment_carry_alias_preserves_pte_facts_and_certification() {
 #[test]
 fn segment_carry_alias_ancestor_rollback_restores_scope() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -453,8 +445,7 @@ fn segment_carry_alias_ancestor_rollback_restores_scope() {
 #[test]
 fn boolean_refutation_checks_active_guard_before_old_assertions() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -571,8 +562,7 @@ fn joint_refutation_uses_the_current_compound_guard_after_rebinding() {
 #[test]
 fn boolean_refutation_keeps_joint_residual_check() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
@@ -616,8 +606,7 @@ fn boolean_refutation_keeps_candidates_when_only_the_guard_range_decides() {
 #[test]
 fn loop_guard_refutation_visits_only_this_iterations_assertions() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();

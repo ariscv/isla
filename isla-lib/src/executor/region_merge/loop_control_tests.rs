@@ -362,8 +362,7 @@ fn loop_back_edge_abbreviates_written_register_values() {
     use smtlib::Exp::{Bvadd, Neq};
 
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();
@@ -658,8 +657,7 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         let mut solver = Solver::new(&ctx);
         let bits = if width == 2 { 1 } else { 2 };
         let input = solver.declare_bitvector(bits, loc);
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_concrete_values = true;
+        let limits = ExecutionLimits::default().with_path_merging(true);
         let mut state = TaskState::new().with_execution_limits(limits);
         let gate = (Mutex::new(std::collections::HashSet::<String>::new()), std::sync::Condvar::new());
         let imports = Arc::new(Mutex::new(Vec::new()));

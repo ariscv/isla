@@ -555,12 +555,6 @@ fn test_name(index: u32) -> Name {
     Name::from_u32(1000 + index)
 }
 
-fn retry_test_limits(merge: bool) -> ExecutionLimits {
-    let mut limits = ExecutionLimits::default().with_path_merging(merge);
-    limits.merge_concrete_values = false;
-    limits
-}
-
 fn model_primitives() -> HashMap<String, Variadic<B64>> {
     vector_primops().map(|(name, definition)| (name, definition.implementation)).collect()
 }
@@ -573,6 +567,7 @@ fn retry_test_config(symtab: &Symtab, type_info: &IRTypeInfo) -> ISAConfig<B64> 
 }
 
 fn run_all_with_bindings(
+    branch: Name,
     body: Vec<Instr<Name, B64>>,
     ret_ty: IrTy<Name>,
     limits: ExecutionLimits,
@@ -581,7 +576,7 @@ fn run_all_with_bindings(
     let mut symtab = Symtab::new();
     symtab.intern("zpc");
     let entry = symtab.intern("zentry");
-    let mut defs = vec![IrDef::Val(entry, vec![], ret_ty), IrDef::Fn(entry, vec![], body)];
+    let mut defs = vec![IrDef::Val(entry, vec![IrTy::Bool], ret_ty), IrDef::Fn(entry, vec![branch], body)];
     let type_info = IRTypeInfo::new(&defs);
     let config = retry_test_config(&symtab, &type_info);
     let arch = isla_lib::init::initialize_architecture(
@@ -594,21 +589,44 @@ fn run_all_with_bindings(
     );
     let collected = Mutex::new(Vec::new());
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    execute_ir_function_with_limits(
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let condition = solver.declare_const(Ty::Bool, info());
+    execute_ir_function_with_checkpoint_and_limits(
         "zentry",
-        &[],
+        &[Val::Symbolic(condition)],
         &arch.shared_state,
         &arch.regs,
         &lets,
         &collected,
-        &|_, _, result, _, _, collected| match result {
-            Ok((Run::Finished(value), _)) => collected.lock().unwrap().push(value),
-            Err((error, _)) => panic!("原语重试失败：{error}"),
-            _ => panic!("原语重试路径没有正常返回"),
+        &|_, _, result, _, mut solver, collected| {
+            let value = match result {
+                Ok((Run::Finished(value), _)) => value,
+                Err((error, _)) => panic!("原语重试失败：{error}"),
+                _ => panic!("原语重试路径没有正常返回"),
+            };
+            let point = isla_lib::smt::checkpoint(&mut solver);
+            let verify = Context::new(Config::new());
+            for direction in [false, true] {
+                let mut solver = Solver::from_checkpoint(&verify, point.clone());
+                solver.assert_eq(Exp::Var(condition), Exp::Bool(direction));
+                if solver.check_sat(info()).is_sat().unwrap() {
+                    let concrete = Model::new(&solver).get_val(&value).unwrap();
+                    collected.lock().unwrap().push((direction, concrete));
+                }
+            }
         },
+        isla_lib::smt::checkpoint(&mut solver),
+        None,
         TaskState::new().with_execution_limits(limits),
     );
-    collected.into_inner().unwrap()
+    let mut results = collected.into_inner().unwrap();
+    results.sort_by_key(|(direction, _)| *direction);
+    let results: [(bool, Val<B64>); 2] = results.try_into().unwrap();
+    let [(false, no), (true, yes)] = results else {
+        panic!("两个输入必须各完成一次");
+    };
+    vec![no, yes]
 }
 
 #[test]
@@ -641,8 +659,9 @@ fn read_vreg_retries_merged_vrid() {
         args.push(IrExp::Bits(B64::new(0x1234, 64)));
         args.extend((1..8).map(|_| IrExp::Bits(B64::zeros(64))));
         let results = run_all_with_bindings(
+            branch,
             vec![
-                Instr::Decl(branch, IrTy::Bool, info()),
+                Instr::Goto(1),
                 Instr::Decl(data, IrTy::Bits(8), info()),
                 Instr::Decl(vrid, IrTy::I128, info()),
                 Instr::Jump(IrExp::Id(branch), 6, info()),
@@ -654,7 +673,7 @@ fn read_vreg_retries_merged_vrid() {
                 Instr::End,
             ],
             IrTy::Vector(Box::new(IrTy::Bits(8))),
-            retry_test_limits(enabled),
+            ExecutionLimits::default().with_path_merging(enabled),
             HashMap::default(),
         );
         assert_eq!(results, vec![Val::Vector(vec![Val::Bits(B64::new(0x34, 8))]); 2]);
@@ -671,8 +690,9 @@ fn pack_vreg_symbolic_sew_preserves_legal_paths() {
         let mut lets = HashMap::default();
         lets.insert(vector, UVal::Init(Val::Vector(vec![])));
         let results = run_all_with_bindings(
+            branch,
             vec![
-                Instr::Decl(branch, IrTy::Bool, info()),
+                Instr::Goto(1),
                 Instr::Decl(data, IrTy::Bits(8), info()),
                 Instr::Decl(sew, IrTy::I128, info()),
                 Instr::Jump(IrExp::Id(branch), 6, info()),
@@ -689,7 +709,7 @@ fn pack_vreg_symbolic_sew_preserves_legal_paths() {
                 Instr::End,
             ],
             IrTy::Vector(Box::new(IrTy::Bits(64))),
-            retry_test_limits(enabled),
+            ExecutionLimits::default().with_path_merging(enabled),
             lets,
         );
         assert_eq!(results, vec![Val::Vector(vec![Val::Bits(B64::zeros(64)); 8]); 2]);
@@ -707,8 +727,9 @@ fn read_vreg_symbolic_sew_preserves_legal_paths() {
         args.push(IrExp::Bits(B64::new(0xab34, 64)));
         args.extend((1..8).map(|_| IrExp::Bits(B64::zeros(64))));
         let results = run_all_with_bindings(
+            branch,
             vec![
-                Instr::Decl(branch, IrTy::Bool, info()),
+                Instr::Goto(1),
                 Instr::Decl(data, IrTy::Bits(8), info()),
                 Instr::Decl(sew, IrTy::I128, info()),
                 Instr::Decl(vector, IrTy::Vector(Box::new(IrTy::AnyBits)), info()),
@@ -722,12 +743,13 @@ fn read_vreg_symbolic_sew_preserves_legal_paths() {
                 Instr::End,
             ],
             IrTy::Vector(Box::new(IrTy::AnyBits)),
-            retry_test_limits(enabled),
+            ExecutionLimits::default().with_path_merging(enabled),
             HashMap::default(),
         );
-        assert_eq!(results.len(), 2);
-        assert!(results.contains(&Val::Vector(vec![Val::Bits(B64::new(0x34, 8))])));
-        assert!(results.contains(&Val::Vector(vec![Val::Bits(B64::new(0xab34, 16))])));
+        assert_eq!(
+            results,
+            [Val::Vector(vec![Val::Bits(B64::new(0x34, 8))]), Val::Vector(vec![Val::Bits(B64::new(0xab34, 16))])]
+        );
     }
 }
 
@@ -743,8 +765,9 @@ fn read_vreg_length_after_merge() {
         let mut args = vec![IrExp::Id(length), IrExp::I128(32), IrExp::I128(0)];
         args.extend((0..8).map(|_| IrExp::Bits(B64::new(0, 64))));
         let results = run_all_with_bindings(
+            branch,
             vec![
-                Instr::Decl(branch, IrTy::Bool, info()),
+                Instr::Goto(1),
                 Instr::Decl(data, IrTy::Bits(8), info()),
                 Instr::Decl(length, IrTy::I128, info()),
                 Instr::Decl(vector, IrTy::Vector(Box::new(IrTy::Bits(32))), info()),

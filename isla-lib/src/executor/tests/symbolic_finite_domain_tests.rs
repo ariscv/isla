@@ -8,10 +8,9 @@ fn equal(symbol: Sym, value: u64) -> Formula<Sym> {
 
 fn lengths(
     no_smt: bool,
-    enabled: bool,
     assertions: impl FnOnce(&mut Solver<B64>, Sym),
 ) -> (Vec<Result<(u32, Vec<u64>), ExecError>>, usize) {
-    run_length_consumer(no_smt, enabled, B64::zeros, |solver, symbol, variable| {
+    run_length_consumer(no_smt, B64::zeros, |solver, symbol, variable| {
         assertions(solver, symbol);
         (symbol, Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["zeros"], Exp::Id(variable), info()))
     })
@@ -19,14 +18,12 @@ fn lengths(
 
 pub(super) fn run_length_consumer(
     no_smt: bool,
-    enabled: bool,
     expected_bits: impl Fn(u32) -> B64,
     consumer: impl FnOnce(&mut Solver<B64>, Sym, Name) -> (Sym, Instr<Name, B64>),
 ) -> (Vec<Result<(u32, Vec<u64>), ExecError>>, usize) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut cfg = Config::new();
     cfg.solver_options.no_smt = no_smt;
-    cfg.solver_options.finite_domain_enumeration = enabled;
     let context = Context::new(cfg);
     let verification = Context::new(Config::new());
     let mut solver = Solver::new(&context);
@@ -104,7 +101,7 @@ fn four_lengths(solver: &mut Solver<B64>, symbol: Sym) {
 
 #[test]
 fn symbolic_finite_domain_enumerates_length_without_smt() {
-    let (results, queries) = lengths(true, true, four_lengths);
+    let (results, queries) = lengths(true, four_lengths);
     let mut concrete: Vec<_> = results.into_iter().collect::<Result<_, _>>().unwrap();
     concrete.sort();
     assert_eq!(concrete, [(1, vec![1]), (2, vec![2]), (4, vec![4]), (8, vec![8])]);
@@ -116,7 +113,6 @@ fn symbolic_finite_domain_keeps_every_explicit_candidate_above_the_old_limit() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut cfg = Config::new();
     cfg.solver_options.no_smt = true;
-    cfg.solver_options.finite_domain_enumeration = true;
     let context = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&context);
     let symbol = solver.declare_bitvector(64, info());
@@ -133,24 +129,21 @@ fn symbolic_finite_domain_keeps_every_explicit_candidate_above_the_old_limit() {
 }
 
 #[test]
-fn symbolic_finite_domain_matches_smt_enumeration() {
-    if !run_in_diagnostics_process(concat!(module_path!(), "::symbolic_finite_domain_matches_smt_enumeration")) {
+fn symbolic_finite_domain_returns_exact_lengths() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::symbolic_finite_domain_returns_exact_lengths")) {
         return;
     }
-    crate::config::RegionOptions { symbolic_scalar_resolver: false, ..Default::default() }.configure();
     let expected = vec![(1, vec![1]), (2, vec![2]), (4, vec![4]), (8, vec![8])];
-    for enabled in [false, true] {
-        let (results, queries) = lengths(false, enabled, four_lengths);
-        let mut concrete: Vec<_> = results.into_iter().collect::<Result<_, _>>().unwrap();
-        concrete.sort();
-        assert_eq!(concrete, expected);
-        assert_eq!(queries == 0, enabled, "启用状态 {enabled}，查询次数 {queries}");
-    }
+    let (results, queries) = lengths(true, four_lengths);
+    let mut concrete: Vec<_> = results.into_iter().collect::<Result<_, _>>().unwrap();
+    concrete.sort();
+    assert_eq!(concrete, expected);
+    assert_eq!(queries, 0);
 }
 
 #[test]
 fn symbolic_finite_domain_handles_ite_intersection_and_exclusions() {
-    let (results, queries) = lengths(true, true, |solver, symbol| {
+    let (results, queries) = lengths(true, |solver, symbol| {
         four_lengths(solver, symbol);
         let selector = solver.declare_const(smtlib::Ty::Bool, info());
         let ite = Formula::Ite(
@@ -168,20 +161,11 @@ fn symbolic_finite_domain_handles_ite_intersection_and_exclusions() {
 
 #[test]
 fn symbolic_finite_domain_unknown_reports_error_and_does_not_certify() {
-    for (enabled, constrained) in [(false, true), (true, false)] {
-        let (results, queries) = lengths(true, enabled, |solver, symbol| {
-            if constrained {
-                four_lengths(solver, symbol);
-            }
-        });
-        assert!(matches!(results.as_slice(), [Err(ExecError::Smt(cause))] if cause.reject_reason() == if enabled {
-            SpeculativeRejectReason::UnknownFiniteDomain
-        } else { SpeculativeRejectReason::UnknownDeferredMode }));
-        let label = if enabled { "SmtError::FiniteDomain:" } else { "SmtError::NoSmt:" };
-        assert!(results[0].as_ref().unwrap_err().to_string().starts_with(label));
-        assert_eq!(queries, 0);
-    }
-    let (results, queries) = lengths(true, true, |solver, symbol| {
+    let (results, queries) = lengths(true, |_, _| ());
+    assert!(matches!(results.as_slice(), [Err(ExecError::Smt(cause))]
+        if cause.reject_reason() == SpeculativeRejectReason::UnknownFiniteDomain));
+    assert_eq!(queries, 0);
+    let (results, queries) = lengths(true, |solver, symbol| {
         four_lengths(solver, symbol);
         let dependent = solver.declare_bitvector(64, info());
         let expr = Formula::Bvadd(Box::new(Formula::Var(symbol)), Box::new(Formula::Var(dependent)));
@@ -197,34 +181,17 @@ fn symbolic_finite_domain_region_preserves_retry_and_rollback() {
         module_path!(),
         "::symbolic_finite_domain_region_preserves_retry_and_rollback"
     )) {
-        check_region_retry_and_rollback(true);
+        check_region_retry_and_rollback();
     }
 }
 
-#[test]
-fn symbolic_finite_domain_region_rejects_retry_when_partial_commit_is_disabled() {
-    if run_in_diagnostics_process(concat!(
-        module_path!(),
-        "::symbolic_finite_domain_region_rejects_retry_when_partial_commit_is_disabled"
-    )) {
-        check_region_retry_and_rollback(false);
-    }
-}
-
-fn check_region_retry_and_rollback(partial_commit: bool) {
-    use crate::config::{MergeMode, RegionOptions};
+fn check_region_retry_and_rollback() {
+    use crate::config::MergeMode;
     use crate::smt::FiniteDomain;
     use symbolic_length::ValueRetry;
-    let mut options = RegionOptions { symbolic_scalar_resolver: false, ..Default::default() };
-    if !partial_commit {
-        options.partial_commit_retry_operand = false;
-    }
-    options.configure();
-
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut cfg = Config::new();
     cfg.solver_options.no_smt = true;
-    cfg.solver_options.finite_domain_enumeration = true;
     let context = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&context);
     let symbol = solver.declare_bitvector(64, info());
@@ -248,7 +215,7 @@ fn check_region_retry_and_rollback(partial_commit: bool) {
         symbolic_length::fork_symbolic_value(
             RetryOperandKind::Scalar,
             symbol,
-            None,
+            Some(crate::smt::OperandBounds::Established(0..=i128::from(u32::MAX))),
             None,
             &[Val::Symbolic(symbol)],
             info(),
@@ -264,8 +231,7 @@ fn check_region_retry_and_rollback(partial_commit: bool) {
     };
 
     // 与实际区域一致，各求解器在根事务内分配逻辑臂，并在带守卫的臂保存点内运行。
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let query_context = Context::new(config);
     let mut query_solver = Solver::<B64>::new(&query_context);
     assert_eq!(query_solver.declare_bitvector(64, info()), symbol);
@@ -298,25 +264,17 @@ fn check_region_retry_and_rollback(partial_commit: bool) {
         let tx = solver.start_transaction();
         four_lengths(solver, symbol);
         let result = retry(solver, &mut arm);
-        if partial_commit {
-            assert!(matches!(result, Ok(ValueRetry::Forked)));
-            let arrivals = std::mem::take(&mut arm.region_arrivals);
-            let [selected, remaining] = arrivals.as_slice() else { panic!("重试必须保存两个互补片段") };
-            let selected_guard = equal(symbol, 1);
-            let remaining_guard = Formula::Neq(Box::new(Formula::Var(symbol)), Box::new(smtlib::bits64(1, 64)));
-            assert_ne!(selected.region_arm.unwrap(), remaining.region_arm.unwrap());
-            for (part, branch_guard) in [(selected, selected_guard), (remaining, remaining_guard)] {
-                assert_ne!(part.region_arm.unwrap(), owner);
-                assert_eq!(part.pc, arm.pc);
-                let access = part.local_state.speculative_access.as_ref().unwrap();
-                assert_eq!(access.guard, Some(Formula::And(Box::new(guard.clone()), Box::new(branch_guard))));
-            }
-        } else {
-            assert!(matches!(
-                result,
-                Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::RetryOperand, .. })
-            ));
-            assert!(arm.region_arrivals.is_empty());
+        assert!(matches!(result, Ok(ValueRetry::Forked)));
+        let arrivals = std::mem::take(&mut arm.region_arrivals);
+        let [selected, remaining] = arrivals.as_slice() else { panic!("重试必须保存两个互补片段") };
+        let selected_guard = equal(symbol, 1);
+        let remaining_guard = Formula::Neq(Box::new(Formula::Var(symbol)), Box::new(smtlib::bits64(1, 64)));
+        assert_ne!(selected.region_arm.unwrap(), remaining.region_arm.unwrap());
+        for (part, branch_guard) in [(selected, selected_guard), (remaining, remaining_guard)] {
+            assert_ne!(part.region_arm.unwrap(), owner);
+            assert_eq!(part.pc, arm.pc);
+            let access = part.local_state.speculative_access.as_ref().unwrap();
+            assert_eq!(access.guard, Some(Formula::And(Box::new(guard.clone()), Box::new(branch_guard))));
         }
         let inner = solver.start_transaction_with_guard(Some(equal(symbol, 4)));
         assert!(matches!(retry(solver, &mut arm), Ok(ValueRetry::Unique)));
@@ -340,8 +298,7 @@ fn check_region_retry_and_rollback(partial_commit: bool) {
 #[test]
 fn symbolic_finite_domain_does_not_reinterpret_published_assertions_after_rebinding() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let mut cfg = Config::new();
-    cfg.solver_options.finite_domain_enumeration = true;
+    let cfg = Config::new();
     let context = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&context);
     let symbol = solver.declare_bitvector(64, info());
@@ -363,7 +320,6 @@ fn symbolic_finite_domain_prunes_exhaustive_match_default_with_active_guards() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut cfg = Config::new();
     cfg.solver_options.no_smt = true;
-    cfg.solver_options.finite_domain_enumeration = true;
     let context = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&context);
     let state = solver.declare_bitvector(64, info());
@@ -403,7 +359,6 @@ fn symbolic_finite_domain_concretizes_scaled_length_and_range() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut cfg = Config::new();
     cfg.solver_options.no_smt = true;
-    cfg.solver_options.finite_domain_enumeration = true;
     let context = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&context);
     let width = solver.declare_bitvector(64, info());
@@ -448,7 +403,7 @@ fn symbolic_finite_domain_zero_extend_with_bounded_width() {
         (false, true, 1, Some(vec![(32, vec![4])])),
         (true, true, 40, None),
     ] {
-        let (results, queries) = run_length_consumer(no_smt, true, one, |solver, bytes, variable| {
+        let (results, queries) = run_length_consumer(no_smt, one, |solver, bytes, variable| {
             let address = solver.declare_bitvector(64, info());
             let is_device = equal(address, 4096);
             // 设备臂的短路条件确保访问宽度是 4 或 8 字节。
@@ -510,7 +465,7 @@ fn symbolic_finite_domain_zero_extend_with_bounded_width() {
 #[test]
 fn symbolic_finite_domain_subrange_with_guarded_high_bound() {
     for (no_smt, source_width) in [(true, 64), (false, 64), (true, 48), (false, 48)] {
-        let (results, queries) = run_length_consumer(no_smt, true, B64::ones, |solver, mode, high| {
+        let (results, queries) = run_length_consumer(no_smt, B64::ones, |solver, mode, high| {
             let is_short = equal(mode, 1);
             solver.assert(Formula::Or(Box::new(is_short.clone()), Box::new(equal(mode, 2))));
             let other = solver.declare_bitvector(64, info());
@@ -570,7 +525,7 @@ fn symbolic_finite_domain_subrange_with_guarded_high_bound() {
 #[test]
 fn symbolic_finite_domain_projects_through_integer_conversions() {
     let one = |width| B64::new(1, width);
-    let (results, queries) = run_length_consumer(true, true, one, |solver, bytes, variable| {
+    let (results, queries) = run_length_consumer(true, one, |solver, bytes, variable| {
         let wide = solver.define_const(Formula::SignExtend(64, Box::new(Formula::Var(bytes))), info());
         let four_or_eight = [4, 8]
             .into_iter()
@@ -615,7 +570,6 @@ fn symbolic_finite_domain_projects_masked_slices_through_ite() {
     for no_smt in [false, true] {
         let mut cfg = Config::new();
         cfg.solver_options.no_smt = no_smt;
-        cfg.solver_options.finite_domain_enumeration = true;
         let context = Context::new(cfg);
         let mut solver = Solver::<B64>::new(&context);
         let a = solver.declare_bitvector(64, info());

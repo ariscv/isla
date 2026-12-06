@@ -779,7 +779,7 @@ fn read_symbolic_layout<B: BV>(
         return Err(ExecError::Type("isla_read_vreg invalid vector layout".to_string(), info));
     };
     let valid_id = Exp::Bvult(Box::new(vrid_exp), Box::new(smt_i128(32)));
-    assert!(solver.defer_safety_check(&Exp::And(Box::new(valid_id), Box::new(valid)), true, "vreg_layout", info));
+    assert!(solver.defer_safety_check(&Exp::And(Box::new(valid_id), Box::new(valid)), "vreg_layout", info));
 
     let mut capacity = layouts[0].3;
     if let Some(n) = known_count {
