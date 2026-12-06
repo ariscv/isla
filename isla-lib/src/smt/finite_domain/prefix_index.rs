@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 pub(in crate::smt) const BUFFERED: usize = usize::MAX;
+pub(super) const ORDINARY_PROJECTION_AST_WATERMARK: usize = 32_768;
 
 // 已发布的段号在建检查点后保持不变；缓冲区使用单独的段号。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,7 +95,7 @@ struct ScalarUpperBound {
 }
 
 type DefinitionProjection = (Exp<Sym>, Option<Exp<Sym>>);
-type AffectedDefinitions = (Vec<Sym>, Arc<ahash::AHashSet<Sym>>);
+type AffectedDefinitions = (Box<[Sym]>, Arc<ahash::AHashSet<Sym>>);
 
 pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
@@ -623,9 +624,10 @@ impl<'ctx> PrefixIndex<'ctx> {
         let cache = self.projection.get_mut();
         cache.active = ProjectionLayer::default();
         // 与普通纯改写用相同数量级的软水位，释放缓存中跨臂累积的锚点和候选。
-        const ORDINARY_PROJECTION_AST_WATERMARK: usize = 32_768;
         if self.ordinary_asts.retained_count() > ORDINARY_PROJECTION_AST_WATERMARK {
             cache.ordinary = ProjectionLayer::default();
+            let mut graph = cache.ordinary.anchors.graph.borrow_mut();
+            graph.add_roots(cache.visible_assertions.iter().map(|&i| cache.assertions[i].unwrap()));
             self.ordinary_asts.release_all();
         }
         cache.guards.clear();
@@ -738,7 +740,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             + map_bytes::<Sym, Vec<Sym>>(self.definition_users.capacity())
             + self.definition_users.values().map(|users| users.capacity() * size_of::<Sym>()).sum::<usize>()
             + self.affected_definitions.borrow().as_ref().map_or(0, |(inputs, affected)| {
-                inputs.capacity() * size_of::<Sym>() + map_bytes::<Sym, ()>(affected.capacity())
+                std::mem::size_of_val(&**inputs) + map_bytes::<Sym, ()>(affected.capacity())
             })
             + map_bytes::<Sym, Box<[Sym]>>(self.definition_inputs.capacity())
             + self.definition_inputs.values().map(|inputs| std::mem::size_of_val(&**inputs)).sum::<usize>()
@@ -903,7 +905,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         inputs.sort_unstable_by_key(|sym| sym.as_u32());
         inputs.dedup();
         let mut cached = self.index.affected_definitions.borrow_mut();
-        if let Some((_, affected)) = cached.as_ref().filter(|(known, _)| *known == inputs) {
+        if let Some((_, affected)) = cached.as_ref().filter(|(known, _)| known.as_ref() == inputs.as_slice()) {
             return affected.clone();
         }
         let mut affected: ahash::AHashSet<_> = inputs.iter().copied().collect();
@@ -918,7 +920,8 @@ impl<'a, B: BV> PathConditions<'a, B> {
         let affected = Arc::new(affected);
         // 缓存一个输入集合，定义图改变时清除。大集合只在调用方的证明期间保留。
         const AFFECTED_DEFINITION_WATERMARK: usize = 32_768;
-        *cached = (affected.len() <= AFFECTED_DEFINITION_WATERMARK).then(|| (inputs, affected.clone()));
+        *cached =
+            (affected.len() <= AFFECTED_DEFINITION_WATERMARK).then(|| (inputs.into_boxed_slice(), affected.clone()));
         affected
     }
 

@@ -273,13 +273,7 @@ impl AnchorProjection {
         self.affected.contains(&root)
     }
 
-    pub(super) fn contains_anchor(
-        &mut self,
-        root: Z3_ast,
-        anchor: &Ast,
-        probe: &Ast,
-        _: &mut HashSet<Z3_ast>,
-    ) -> Option<bool> {
+    pub(super) fn contains_anchor(&mut self, root: Z3_ast, anchor: &Ast, probe: &Ast) -> Option<bool> {
         self.index_dependencies(anchor, probe)?;
         Some(self.contains_indexed_anchor(root))
     }
