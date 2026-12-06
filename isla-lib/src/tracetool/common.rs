@@ -18,7 +18,7 @@ pub(crate) struct TracePerPath {
     pub(super) branch_edges: SharedSequence<BranchEdge>,
     pub(crate) instruction_count: usize,
     pub(super) executed_functions: BTreeSet<Name>,
-    pub(super) function_trace: Vec<(Name, bool)>,
+    pub(super) function_trace: Vec<(Name, bool, Option<smtlib::Exp<Sym>>)>,
 }
 
 #[derive(Clone)]

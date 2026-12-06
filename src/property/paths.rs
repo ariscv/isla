@@ -1,5 +1,5 @@
 //! property 的路径计数与诊断。性质判定沿用执行器的原收集器。
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use isla_lib::bitvector::BV;
 use isla_lib::error::ExecError;
 use isla_lib::executor::{self, LocalFrame, Run, Task, TaskId, TaskState};
-use isla_lib::ir::{SharedState, Val, READ_REGISTER_FROM_VECTOR, WRITE_REGISTER_FROM_VECTOR};
+use isla_lib::ir::{SharedState, Val, READ_REGISTER_FROM_VECTOR};
 use isla_lib::primop_util::{guarded_integer_expr, length_bits, replace_mixed_bits, smt_value};
 use isla_lib::smt::{
-    checkpoint, enable_scenario_access_events, enable_scenario_join_probes,
+    checkpoint, enable_scenario_join_probes,
     smtlib::{Def, Exp, Ty},
     Config, Context, Event, SmtResult, Solver, Sym,
 };
@@ -153,9 +153,6 @@ impl PathOptions {
             executor::start_multi(threads, None, vec![task], shared, result.clone(), &executor::all_unsat_collector);
             (result.load(Ordering::Acquire), 0)
         } else {
-            if self.scenario_observations {
-                enable_scenario_access_events();
-            }
             let collected = Arc::new(PathResults {
                 passed: AtomicBool::new(true),
                 incomplete: AtomicBool::new(false),
@@ -321,6 +318,7 @@ struct RegisterRead {
 struct RegisterWrite {
     trace_index: usize,
     register: String,
+    accessors: Vec<String>,
     data: String,
     guard_smtlib: String,
 }
@@ -408,11 +406,11 @@ fn path_summary<B: BV>(
     scenario_observations: bool,
 ) -> PathSummary {
     let mut observed = scenario_observations.then(HashMap::new);
-    let events = solver.trace().to_vec();
-    let writes: Vec<_> = events
-        .iter()
+    let writes: BTreeSet<_> = solver
+        .trace()
+        .events_with_guards_rev()
         .filter_map(|event| match event {
-            Event::WriteReg(reg, accessors, value) if accessors.is_empty() => Some((*reg, value.clone())),
+            (Event::WriteReg(reg, ..), _) => Some(*reg),
             _ => None,
         })
         .collect();
@@ -434,7 +432,7 @@ fn path_summary<B: BV>(
                     || matches!(
                         event,
                         Event::ReadReg(..)
-                            | Event::ScenarioWriteReg { .. }
+                            | Event::WriteReg(..)
                             | Event::Abstract { primitive: true, .. }
                             | Event::ScenarioJoinProbe { .. }
                             | Event::Branch { .. }
@@ -444,19 +442,10 @@ fn path_summary<B: BV>(
             .map(|(event, guard)| (event.clone(), guard.cloned()))
             .collect();
         for (trace_index, (event, guard)) in event_trace.iter().rev().enumerate() {
-            let selected = match event {
-                Event::ScenarioWriteReg { selected, .. } => selected.map(Exp::Var),
-                _ => None,
-            };
-            let guard = match (guard, selected) {
-                (Some(guard), Some(selected)) => Some(Exp::And(Box::new(guard.clone()), Box::new(selected))),
-                (Some(guard), None) => Some(guard.clone()),
-                (None, selected) => selected,
-            };
             let guard_smtlib = if let Some(guard) = guard {
                 // 别名的等式让 Z3 在守卫文本中保留事件条件所需的全部符号。
                 let alias = solver.declare_const(Ty::Bool, SourceLoc::unknown());
-                solver.add(Def::Assert(Exp::Eq(Box::new(Exp::Var(alias)), Box::new(guard))));
+                solver.add(Def::Assert(Exp::Eq(Box::new(Exp::Var(alias)), Box::new(guard.clone()))));
                 solver.exp_to_str(&Exp::Var(alias))
             } else {
                 "true".to_string()
@@ -469,10 +458,11 @@ fn path_summary<B: BV>(
                     data: value_expression(value, solver, shared, &mut observed),
                     guard_smtlib,
                 }),
-                Event::ScenarioWriteReg { register, data, .. } => {
+                Event::WriteReg(register, accessors, data) => {
                     register_write_events.as_mut().unwrap().push(RegisterWrite {
                         trace_index,
                         register: zencode::decode(shared.symtab.to_str(*register)),
+                        accessors: accessors.iter().map(|accessor| accessor.to_string(&shared.symtab)).collect(),
                         data: value_expression(data, solver, shared, &mut observed),
                         guard_smtlib,
                     })
@@ -500,8 +490,6 @@ fn path_summary<B: BV>(
                         });
                     }
                 }
-                // 符号写已生成逐槽带守卫的 ScenarioWriteReg，摘要和这些事件描述同一次写。
-                Event::Abstract { name: WRITE_REGISTER_FROM_VECTOR, primitive: true, .. } => (),
                 Event::Abstract { name, primitive: true, args, .. } => {
                     abstract_calls.as_mut().unwrap().push(AbstractCall {
                         trace_index,
@@ -554,9 +542,10 @@ fn path_summary<B: BV>(
         }
     }
     let mut register_writes = BTreeMap::new();
-    for (reg, value) in writes {
+    for reg in writes {
         let name = zencode::decode(shared.symtab.to_str(reg));
-        register_writes.entry(name).or_insert_with(|| value_expression(&value, solver, shared, &mut observed));
+        let value = frame.regs().get_last_if_initialized(reg).expect("记录过写入的寄存器必须有后态");
+        register_writes.insert(name, value_expression(value, solver, shared, &mut observed));
     }
     let register_values = scenario_observations.then(|| {
         let initialized: BTreeMap<_, _> = frame

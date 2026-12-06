@@ -44,6 +44,26 @@ use crate::smt::{Accessor, Event, Sym};
 use crate::source_loc::SourceLoc;
 use crate::zencode;
 
+/// 文本执行迹保留事件守卫，或者用该次输出已有的见证投影成具体事件。
+pub fn text_events_rev<B: BV>(
+    trace: &crate::smt::Trace<B>,
+    mut model: Option<&mut crate::smt::Model<B>>,
+) -> Result<Vec<Event<B>>, crate::error::ExecError> {
+    let mut events = Vec::new();
+    for (event, guard) in trace.events_with_guards_rev() {
+        match (guard, model.as_deref_mut()) {
+            (Some(guard), Some(model)) => {
+                if model.concretize_guard(guard)? {
+                    events.push(event.clone());
+                }
+            }
+            (Some(guard), None) => events.push(Event::Guarded(guard.clone(), Box::new(event.clone()))),
+            (None, _) => events.push(event.clone()),
+        }
+    }
+    Ok(events)
+}
+
 /// `renumber_event` Renumbers all the symbolic variables in an event such that multiple event
 /// sequences can have disjoint variable identifiers. It takes two `u32` arguments `i` and `total`,
 /// such that `i` is the index of our event sequence in the range `0..(total - 1)` inclusive where
@@ -55,6 +75,10 @@ where
 {
     use Event::*;
     match event {
+        Guarded(guard, event) => {
+            renumber_exp(guard, f);
+            renumber_event(event, f);
+        }
         Smt(def, _, _) => renumber_def(def, f),
         Fork(_, v, _, _) => *v = Sym { id: f(v.id) },
         Merge(_, _, _) => (),
@@ -71,12 +95,6 @@ where
             renumber_val(return_value, f)
         }
         ReadReg(_, _, value) | WriteReg(_, _, value) | Instr(value) | AssumeReg(_, _, value) => renumber_val(value, f),
-        ScenarioWriteReg { data, selected, .. } => {
-            renumber_val(data, f);
-            if let Some(selected) = selected {
-                *selected = Sym { id: f(selected.id) };
-            }
-        }
         AddressAnnounce { address } => renumber_val(address, f),
         Branch { address } => renumber_val(address, f),
         ReadMem { value, read_kind, address, bytes: _, tag_value, opts: _, region: _ } => {
@@ -106,7 +124,7 @@ where
 {
     exp.modify(
         &mut (|exp| {
-            if let Exp::Var(v) = exp {
+            if let Exp::Var(v) | Exp::App(v, _) = exp {
                 *v = Sym { id: f(v.id) }
             }
         }),
@@ -361,6 +379,10 @@ fn calculate_more_uses<B, E: Borrow<Event<B>>>(events: &[E], uses: &mut HashMap<
     for event in events.iter().rev() {
         use Event::*;
         match event.borrow() {
+            Guarded(guard, event) => {
+                uses_in_exp(uses, guard);
+                calculate_more_uses(std::slice::from_ref(event.as_ref()), uses);
+            }
             Smt(Def::DeclareConst(_, _), _, _) => (),
             Smt(Def::DeclareFun(_, _, _), _, _) => (),
             Smt(Def::DefineConst(_, exp), _, _) => uses_in_exp(uses, exp),
@@ -380,12 +402,6 @@ fn calculate_more_uses<B, E: Borrow<Event<B>>>(events: &[E], uses: &mut HashMap<
             }
             ReadReg(_, _, val) => uses_in_value(uses, val),
             WriteReg(_, _, val) => uses_in_value(uses, val),
-            ScenarioWriteReg { data, selected, .. } => {
-                uses_in_value(uses, data);
-                if let Some(selected) = selected {
-                    *uses.entry(*selected).or_default() += 1;
-                }
-            }
             ReadMem { value: val, read_kind, address, bytes: _, tag_value, opts: _, region: _ } => {
                 uses_in_value(uses, val);
                 uses_in_value(uses, read_kind);
@@ -446,6 +462,10 @@ fn calculate_required_uses<B, E: Borrow<Event<B>>>(events: &[E]) -> HashMap<Sym,
     for event in events.iter().rev() {
         use Event::*;
         match event.borrow() {
+            Guarded(guard, event) => {
+                uses_in_exp(&mut uses, guard);
+                calculate_more_uses(std::slice::from_ref(event.as_ref()), &mut uses);
+            }
             Smt(Def::DeclareConst(sym, _), _, _) => {
                 uses.insert(*sym, uses.get(sym).unwrap_or(&0) + 1);
             }
@@ -467,12 +487,6 @@ fn calculate_required_uses<B, E: Borrow<Event<B>>>(events: &[E]) -> HashMap<Sym,
             }
             ReadReg(_, _, val) => uses_in_value(&mut uses, val),
             WriteReg(_, _, val) => uses_in_value(&mut uses, val),
-            ScenarioWriteReg { data, selected, .. } => {
-                uses_in_value(&mut uses, data);
-                if let Some(selected) = selected {
-                    *uses.entry(*selected).or_default() += 1;
-                }
-            }
             ReadMem { value: val, read_kind, address, bytes: _, tag_value, opts: _, region: _ } => {
                 uses_in_value(&mut uses, val);
                 uses_in_value(&mut uses, read_kind);
@@ -622,6 +636,10 @@ fn restrict_to_accessor<B: BV>(val: &mut Val<B>, accessor: &[Accessor]) {
 /// Reduces the value to just the parts reachable from the accessor.
 pub fn remove_extra_register_fields<B: BV>(events: &mut Vec<Event<B>>) {
     for event in events.iter_mut() {
+        let event = match event {
+            Event::Guarded(_, event) => event.as_mut(),
+            event => event,
+        };
         match event {
             WriteReg(_n, acc, v) => restrict_to_accessor(v, acc),
             ReadReg(_n, acc, v) => restrict_to_accessor(v, acc),
@@ -672,62 +690,43 @@ fn drop_shadowed_register_parts<V: Eq + std::hash::Hash + Copy>(
     }
 }
 
-pub fn remove_repeated_register_reads<B: BV>(events: &mut Vec<Event<B>>) {
-    let mut recent_reads: HashMap<Name, HashMap<Vec<Accessor>, Val<B>>> = HashMap::new();
-    // Some contortions because the trace is in reverse order when simplifications are performed.
-    let mut keep = vec![true; events.len()];
-    for (i, event) in events.iter().enumerate().rev() {
-        match event {
-            ReadReg(name, acc, v) => {
-                if let Some(regmap) = recent_reads.get(name) {
-                    if let Some(last_value) = regmap.get(acc) {
-                        if *v == *last_value {
-                            keep[i] = false;
-                            continue;
-                        }
-                    }
-                };
-                remove_affected_register_parts(&mut recent_reads, *name, acc);
-                let regmap = recent_reads.entry(*name).or_default();
-                regmap.insert(acc.clone(), v.clone());
+fn keep_register_read<B: BV>(
+    recent_reads: &mut HashMap<Name, HashMap<Vec<Accessor>, Val<B>>>,
+    event: &Event<B>,
+) -> bool {
+    match event {
+        Event::Guarded(_, event) => {
+            if let WriteReg(name, accessor, _) = event.as_ref() {
+                remove_affected_register_parts(recent_reads, *name, accessor);
             }
-            WriteReg(name, acc, _v) => {
-                remove_affected_register_parts(&mut recent_reads, *name, acc);
-            }
-            _ => (),
         }
+        ReadReg(name, accessor, value) => {
+            if recent_reads.get(name).and_then(|reads| reads.get(accessor)) == Some(value) {
+                return false;
+            }
+            remove_affected_register_parts(recent_reads, *name, accessor);
+            recent_reads.entry(*name).or_default().insert(accessor.clone(), value.clone());
+        }
+        WriteReg(name, accessor, _) => {
+            remove_affected_register_parts(recent_reads, *name, accessor);
+        }
+        _ => (),
     }
-    let mut i = 0;
-    events.retain(|_| {
-        i += 1;
-        keep[i - 1]
-    })
+    true
+}
+
+pub fn remove_repeated_register_reads<B: BV>(events: &mut Vec<Event<B>>) {
+    let mut recent_reads = HashMap::new();
+    // 线性迹以逆序存储，按执行顺序计算保留标记。
+    let mut keep: Vec<_> = events.iter().rev().map(|event| keep_register_read(&mut recent_reads, event)).collect();
+    events.retain(|_| keep.pop().unwrap())
 }
 
 fn remove_repeated_register_reads_core<B: BV>(
     recent_reads: &mut HashMap<Name, HashMap<Vec<Accessor>, Val<B>>>,
     events: &mut EventTree<B>,
 ) {
-    events.prefix.retain(|event| match event {
-        ReadReg(name, acc, v) => {
-            if let Some(regmap) = recent_reads.get(name) {
-                if let Some(last_value) = regmap.get(acc) {
-                    if *v == *last_value {
-                        return false;
-                    }
-                }
-            };
-            remove_affected_register_parts(recent_reads, *name, acc);
-            let regmap = recent_reads.entry(*name).or_default();
-            regmap.insert(acc.clone(), v.clone());
-            true
-        }
-        WriteReg(name, acc, _v) => {
-            remove_affected_register_parts(recent_reads, *name, acc);
-            true
-        }
-        _ => true,
-    });
+    events.prefix.retain(|event| keep_register_read(recent_reads, event));
     for fork in &mut events.forks {
         remove_repeated_register_reads_core(&mut recent_reads.clone(), fork);
     }
@@ -752,6 +751,11 @@ fn unused_register_assumptions<B: BV>(
             }
             ReadReg(name, accessor, _v) => {
                 record_affected_register_parts(&mut live_assumptions, used_assumptions, *name, accessor)
+            }
+            Event::Guarded(_, event) => {
+                if let ReadReg(name, accessor, _) = event.as_ref() {
+                    record_affected_register_parts(&mut live_assumptions, used_assumptions, *name, accessor);
+                }
             }
             WriteReg(name, accessor, _v) => {
                 // Note that we only remove assumptions when a single write completely shadows them.
@@ -1545,12 +1549,31 @@ pub fn write_events_in_context<B: BV>(
     let symtab = &shared_state.symtab;
     let indent = " ".repeat(opts.indent);
     let mut require_newline = false;
+    let guarded_indent = format!("{indent}  ");
 
     if !opts.just_smt {
         write!(buf, "{}(trace", indent).unwrap();
     }
     for event in events.iter().filter(|ev| !opts.just_smt || ev.is_smt()) {
+        let (event, guard) = match event {
+            Guarded(guard, event) => (event.as_ref(), Some(guard)),
+            event => (event, None),
+        };
         match event {
+            ScenarioJoinProbe { .. } => continue,
+            ReadReg(name, ..) if *name == HAVE_EXCEPTION => continue,
+            MarkReg { regs, .. } if regs.is_empty() => continue,
+            _ => (),
+        }
+        let indent = if let Some(guard) = guard {
+            write!(buf, "\n{}  (when ", indent)?;
+            write_exp(buf, guard, shared_state, opts)?;
+            &guarded_indent
+        } else {
+            &indent
+        };
+        match event {
+            Guarded(..) => unreachable!("文本事件只包装一层守卫"),
             Fork(n, _, _, loc) => {
                 write!(buf, "\n{}  (branch {} \"{}\")", indent, n, loc.location_string(symtab.files()))
             }
@@ -1774,8 +1797,7 @@ pub fn write_events_in_context<B: BV>(
                 write!(buf, ")")
             }
 
-            ScenarioWriteReg { .. } | ScenarioJoinProbe { .. } => continue,
-            ReadReg(n, ..) if *n == HAVE_EXCEPTION => continue,
+            ScenarioJoinProbe { .. } => unreachable!("场景探针已过滤"),
             ReadReg(n, acc, v) => {
                 write!(
                     buf,
@@ -1788,7 +1810,6 @@ pub fn write_events_in_context<B: BV>(
                 write!(buf, ")")
             }
 
-            MarkReg { regs, .. } if regs.is_empty() => continue,
             MarkReg { regs, mark } => {
                 for reg in regs {
                     write!(buf, "\n{}  (mark-reg |{}| \"{}\")", indent, zencode::decode(symtab.to_str(*reg)), mark)?
@@ -1818,6 +1839,9 @@ pub fn write_events_in_context<B: BV>(
                 )
             }
         }?;
+        if guard.is_some() {
+            write!(buf, ")")?;
+        }
         require_newline = false;
     }
     if require_newline {
@@ -1902,6 +1926,65 @@ mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::source_loc::SourceLoc;
+
+    #[test]
+    fn guarded_text_keeps_guard_definitions_through_simplification_and_renumbering() {
+        use crate::{
+            bitvector::b64::B64,
+            ir::Symtab,
+            smt::{Config, Context, Model, SmtResult, Solver},
+        };
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let function = symtab.intern("zcallee");
+        let shared = SharedState::<B64>::empty(symtab);
+        let info = SourceLoc::unknown();
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        solver.declare_const(Ty::Bool, info);
+        let input = solver.declare_const(Ty::Bool, info);
+        let guard = solver.define_const(Exp::Not(Box::new(Exp::Var(input))), info);
+        solver.start_transaction_with_guard(Some(Exp::Var(guard)));
+        solver.trace_call(function);
+        solver.trace_return(function);
+        solver.commit_transaction();
+
+        let mut events = text_events_rev(solver.trace(), None).unwrap();
+        remove_unused(&mut events);
+        propagate_forwards_used_once(&mut events);
+        events.reverse();
+        let mut tree = EventTree::from_events(&events);
+        tree.renumber();
+        remove_unused_tree(&mut tree);
+        propagate_forwards_used_once_tree(&mut tree);
+        let mut buf = Vec::new();
+        write_event_tree(&mut buf, &tree, &shared, &WriteOpts { locations: false, ..Default::default() });
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            concat!(
+                "(trace\n  (declare-const v0 Bool)\n  (define-const v1 (not v0))",
+                "\n  (when v1\n    (call |callee|))\n  (when v1\n    (return |callee|)))",
+            )
+        );
+
+        let checkpoint = crate::smt::checkpoint(&mut solver);
+        for side in [false, true] {
+            let mut witness = Solver::from_checkpoint(&context, checkpoint.clone());
+            witness.assert_eq(Exp::Var(input), Exp::Bool(side));
+            assert_eq!(witness.check_sat(info), SmtResult::Sat);
+            let events = text_events_rev(witness.trace(), Some(&mut Model::new(&witness))).unwrap();
+            let calls: Vec<_> = events
+                .iter()
+                .rev()
+                .filter_map(|event| match event {
+                    Event::Function { name, call } => Some((*name, *call)),
+                    _ => None,
+                })
+                .collect();
+            let expected = if side { vec![] } else { vec![(function, true), (function, false)] };
+            assert_eq!(calls, expected);
+        }
+    }
 
     #[test]
     fn trace_ends_after_assert_location_comment() {

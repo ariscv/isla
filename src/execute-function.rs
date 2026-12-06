@@ -377,38 +377,50 @@ fn model_collector<'ir, B: BV>(
     mut solver: Solver<B>,
     (collected, trace, models, state): &(AllTraceValueQueue<B>, bool, bool, Arc<TaskState<B>>),
 ) {
-    let events: Vec<Event<B>> = if *trace { solver.trace().to_vec().drain(..).cloned().collect() } else { vec![] };
+    let symbolic_events = |solver: &Solver<B>| {
+        if *trace {
+            simplify::text_events_rev(solver.trace(), None).unwrap()
+        } else {
+            vec![]
+        }
+    };
     match result {
         Ok((Run::Finished(val), frame)) => match solver.check_sat(SourceLoc::unknown()) {
             SmtResult::Sat => {
                 let enumeration = match frame.enumerate_merges(&mut solver, state, shared_state, &val) {
                     Ok(value) => value,
                     Err(error) => {
-                        collected.push(Err((error.to_string(), events)));
+                        collected.push(Err((error.to_string(), symbolic_events(&solver))));
                         return;
                     }
                 };
-                let val = if *models {
+                let (val, events) = if *models {
                     let mut model = Model::new(&solver);
-                    match concrete_value(&mut model, &val) {
-                        Ok(value) => value,
+                    let output = concrete_value(&mut model, &val).and_then(|value| {
+                        let events =
+                            if *trace { simplify::text_events_rev(solver.trace(), Some(&mut model))? } else { vec![] };
+                        Ok((value, events))
+                    });
+                    match output {
+                        Ok(output) => output,
                         Err(error) => {
-                            collected.push(Err((error.to_string(), events)));
+                            collected.push(Err((error.to_string(), symbolic_events(&solver))));
                             return;
                         }
                     }
                 } else {
-                    val
+                    (val, symbolic_events(&solver))
                 };
                 collected.push(Ok((task_id, val, events, enumeration)))
             }
-            SmtResult::Unproven(error) | SmtResult::Error(error) => collected.push(Err((error.to_string(), events))),
-            SmtResult::Unsat => {
-                collected.push(Err((format!("Got value {} but unsat?", val.to_string(shared_state)), events)))
+            SmtResult::Unproven(error) | SmtResult::Error(error) => {
+                collected.push(Err((error.to_string(), symbolic_events(&solver))))
             }
+            SmtResult::Unsat => collected
+                .push(Err((format!("Got value {} but unsat?", val.to_string(shared_state)), symbolic_events(&solver)))),
         },
-        Ok((Run::Exit, _)) => collected.push(Err(("Exit".to_string(), events))),
-        Ok((Run::Suspended { .. }, _)) => collected.push(Err(("Suspended".to_string(), events))),
+        Ok((Run::Exit, _)) => collected.push(Err(("Exit".to_string(), symbolic_events(&solver)))),
+        Ok((Run::Suspended { .. }, _)) => collected.push(Err(("Suspended".to_string(), symbolic_events(&solver)))),
         Ok((Run::Dead, _)) => (),
         Err((err, frame)) => {
             log_from!(tid, log::VERBOSE, format!("Error {:?}", err));
@@ -417,13 +429,22 @@ fn model_collector<'ir, B: BV>(
             }
             match solver.check_sat(SourceLoc::unknown()) {
                 SmtResult::Sat => {
-                    let model = Model::new(&solver);
-                    collected.push(Err((format!("Error {:?}\n{:?}", err, model), events)))
+                    let mut model = Model::new(&solver);
+                    let events =
+                        if *trace { simplify::text_events_rev(solver.trace(), Some(&mut model)) } else { Ok(vec![]) };
+                    match events {
+                        Ok(events) => collected.push(Err((format!("Error {:?}\n{:?}", err, model), events))),
+                        Err(error) => {
+                            collected.push(Err((format!("Error {:?}\n{}", err, error), symbolic_events(&solver))))
+                        }
+                    }
                 }
                 SmtResult::Unproven(error) | SmtResult::Error(error) => {
-                    collected.push(Err((format!("Error {:?}\n{}", err, error), events)))
+                    collected.push(Err((format!("Error {:?}\n{}", err, error), symbolic_events(&solver))))
                 }
-                SmtResult::Unsat => collected.push(Err((format!("Error {:?}\nno model", err), events))),
+                SmtResult::Unsat => {
+                    collected.push(Err((format!("Error {:?}\nno model", err), symbolic_events(&solver))))
+                }
             }
         }
     }

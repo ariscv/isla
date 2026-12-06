@@ -619,12 +619,9 @@ fn write_register_from_vector<'ir, B: BV>(
         ConcreteIndex(i) => {
             // This unwrap should be same as all register references must point to value registers
             region_merge::record_write(local_state, regs[i], true);
-            if local_state.speculative_access.is_none() {
+            if !shared_state.untraced_registers.contains(&regs[i]) {
                 crate::primop_util::prepare_register_event(&mut value, solver, info)?;
                 solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
-            }
-            if crate::smt::scenario_access_events_enabled() && !shared_state.untraced_registers.contains(&regs[i]) {
-                solver.add_event(Event::ScenarioWriteReg { register: regs[i], data: value.clone(), selected: None });
             }
             local_state.regs.assign(regs[i], value, shared_state);
         }
@@ -645,9 +642,8 @@ fn write_register_from_vector<'ir, B: BV>(
                     None => Err(ExecError::SymbolicLength("write_register_from_vector", info)),
                 };
             }
-            let mut reg_values = Vec::new();
             let mut updates: HashMap<Name, Val<B>> = HashMap::new();
-            let mut observed = Vec::new();
+            let mut writes = Vec::new();
             for (j, reg) in regs.iter().enumerate() {
                 let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
                     solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new(j as u64, rib)))), info)
@@ -690,26 +686,24 @@ fn write_register_from_vector<'ir, B: BV>(
                     }
                     Err(error) => return Err(error),
                 };
-                if crate::smt::scenario_access_events_enabled() && !shared_state.untraced_registers.contains(reg) {
-                    observed.push((*reg, choice));
+                if !shared_state.untraced_registers.contains(reg) {
+                    writes.push((*reg, choice));
                 }
                 updates.insert(*reg, updated);
-                reg_values.push(current_value);
+            }
+            // 候选更新全部准备成功后，逐槽发布同一次赋值的互斥事件。
+            if !writes.is_empty() {
+                crate::primop_util::prepare_register_event(&mut value, solver, info)?;
+                for (register, selected) in writes {
+                    solver.add_event_with_guard(
+                        Event::WriteReg(register, Vec::new(), value.clone()),
+                        Some(Var(selected)),
+                    );
+                }
             }
             for (reg, updated) in updates {
                 region_merge::record_write(local_state, reg, true);
                 local_state.regs.assign(reg, updated, shared_state);
-            }
-            for (register, selected) in observed {
-                solver.add_event(Event::ScenarioWriteReg { register, data: value.clone(), selected: Some(selected) });
-            }
-            if local_state.speculative_access.is_none() {
-                solver.add_event(Event::Abstract {
-                    name: WRITE_REGISTER_FROM_VECTOR,
-                    primitive: true,
-                    args: vec![n, value, regs_vector, Val::Vector(reg_values)],
-                    return_value: Val::Unit,
-                });
             }
         }
     }
@@ -1029,13 +1023,8 @@ fn assign_with_accessor<'ir, B: BV>(
                 cost::make_mut(&mut local_state.lets).insert(*id, UVal::Init(v));
             } else {
                 if !shared_state.untraced_registers.contains(id) {
-                    if local_state.speculative_access.is_none() {
-                        crate::primop_util::prepare_register_event(&mut v, solver, info)?;
-                        solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()));
-                    }
-                    if crate::smt::scenario_access_events_enabled() {
-                        solver.add_event(Event::ScenarioWriteReg { register: *id, data: v.clone(), selected: None });
-                    }
+                    crate::primop_util::prepare_register_event(&mut v, solver, info)?;
+                    solver.add_event(Event::WriteReg(*id, accessor.iter().rev().cloned().collect(), v.clone()));
                 }
                 local_state.regs.assign(*id, v, shared_state);
             }
@@ -3332,7 +3321,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         stop_conditions,
                         fork_sink,
                         task_state,
-                        shared_state,
                         solver,
                         *info,
                     )?),
@@ -5208,9 +5196,9 @@ mod tests {
                 observed.push((enabled, filtered, out.into_inner().unwrap()));
             }
             eprintln!("特殊寄存器写轨迹：{observed:?}");
-            assert!(observed
+            assert!(observed.iter().all(|(merged, filtered, paths)| paths
                 .iter()
-                .all(|(_, filtered, paths)| paths.iter().all(|(writes, _)| *writes == usize::from(!filtered))));
+                .all(|(writes, _)| { *writes == usize::from(!filtered) * (1 + usize::from(*merged)) })));
         }
 
         #[test]
@@ -11346,7 +11334,7 @@ mod tests {
         }
 
         #[test]
-        fn region_publishes_read_and_final_register_write() {
+        fn region_publishes_each_register_write_before_the_arm_read() {
             let mut shared = empty_shared_state();
             let written = shared.symtab.intern("zinterleaved_write");
             let read = shared.symtab.intern("zinterleaved_read");
@@ -11378,7 +11366,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(events, vec![("read", read), ("write", written)]);
+            assert_eq!(events, [("write", written), ("read", read), ("write", written), ("read", read)]);
         }
 
         #[test]
@@ -13449,7 +13437,7 @@ fn zcaller(za, zb) {
             Vec::new(),
         );
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-        let ir_path = PathBuf::from(manifest_dir).join("tests/fixtures/ir_cache_assumption.ir");
+        let ir_path = std::path::PathBuf::from(manifest_dir).join("tests/fixtures/ir_cache_assumption.ir");
         shared_state.trace.configure("itrace test title", ir_path, None, &shared_state.symtab);
         shared_state
     }

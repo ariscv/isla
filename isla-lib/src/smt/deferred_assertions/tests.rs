@@ -493,7 +493,13 @@ fn full_obligation_replay(solver: &Solver<B64>, info: SourceLoc) -> SmtResult {
     head.extend(
         state.arm.input_facts.iter().cloned().map(|fact| Event::Smt(Def::Assert(fact), DefAttrs::default(), info)),
     );
-    let trace = Arc::new(Some(Trace::from_path_cache_parts(state.entry.num, head, None, state.entry.trace.clone())));
+    let trace = Arc::new(Some(Trace::from_path_cache_parts(
+        state.entry.num,
+        head,
+        Vec::new(),
+        None,
+        state.entry.trace.clone(),
+    )));
     let point = Checkpoint { num: state.entry.num + 1, next_var: solver.next_var, trace, cycles: 0 };
     Solver::<B64>::from_checkpoint(solver.ctx, point).check_sat_with(&bad, info)
 }
@@ -934,8 +940,13 @@ fn exit_obligations_refute_guarded_choice_and_keep_a_real_violation() {
                 let entry = &mut solver.deferred_assertions.as_mut().unwrap().entry;
                 let assertions =
                     vec![Event::Smt(Def::Assert(Exp::Bool(true)), DefAttrs::default(), info); entry_assertions];
-                entry.trace =
-                    Arc::new(Some(Trace::from_path_cache_parts(entry.num, assertions, None, entry.trace.clone())));
+                entry.trace = Arc::new(Some(Trace::from_path_cache_parts(
+                    entry.num,
+                    assertions,
+                    Vec::new(),
+                    None,
+                    entry.trace.clone(),
+                )));
                 entry.num += 1;
             }
             let root = solver.start_transaction();

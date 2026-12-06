@@ -1,12 +1,6 @@
 //! 在同一事务内推进未能汇合的到达组，直到冲突槽位在后续控制流中失活。
 use super::*;
-use crate::ir::regions::{indirect_destination, instruction_operands};
 use std::collections::BTreeSet;
-
-pub(super) enum Outcome<T> {
-    PreserveGroups,
-    Continued(T),
-}
 
 fn same_call<B: BV>(base: &LocalFrame<B>, part: &LocalFrame<B>) -> bool {
     base.function_name == part.function_name
@@ -32,7 +26,7 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
-) -> Result<Option<Outcome<RegionResult>>, ExecError> {
+) -> Result<Option<RegionResult>, ExecError> {
     let execution = base.region_execution.as_ref().unwrap();
     if frame.region_execution.is_some()
         || !unrestricted_adaptive(state, execution.mode)
@@ -116,29 +110,6 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         return Ok(None);
     };
 
-    let pending_writes: HashSet<_> = arrivals
-        .iter()
-        .flat_map(|part| &part.local_state.speculative_access.as_ref().unwrap().writes.modified_regs)
-        .copied()
-        .filter(|reg| !shared.untraced_registers.contains(reg))
-        .collect();
-    if !pending_writes.is_empty()
-        && suffix.iter().any(|&pc| {
-            let instr = &frame.instrs[pc];
-            let (_, dest, _) = instruction_operands(instr);
-            let effect = match instr {
-                Instr::Call(_, _, callee, ..) if summaries.contains_key(callee) => summaries[callee].effect,
-                _ => crate::executor::region_summary::direct_effect(instr, shared),
-            };
-            dest.is_some_and(|loc| indirect_destination(loc) || pending_writes.contains(&loc.id()))
-                || effect >= primop::Effect::WritesState
-                || effect == primop::Effect::Unknown
-        })
-    {
-        // 覆写已有待发布值会吞掉原区域的写入事件。
-        return Ok(Some(Outcome::PreserveGroups));
-    }
-
     let mut extended = (*execution.region).clone();
     extended.join = RegionPoint::Instruction(join);
     extended.nodes.extend(suffix);
@@ -162,9 +133,6 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             part.region_execution = Some(execution.clone());
             part.speculation_mode = SpeculationMode::On;
-            // 暂存原出口的待发布次序。保留 modified_regs，以便读取仍使用本臂的最新状态。
-            let access = cost::make_mut(&mut part.local_state).speculative_access.as_mut().unwrap();
-            let pending = std::mem::take(&mut access.writes.register_write_order);
             let owner = part.region_arm.expect("未发布的汇合组必须拥有逻辑臂");
             let guard = part.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
             let part_tx = solver.start_transaction_with_guard(Some(guard));
@@ -192,45 +160,13 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             let mut fragments =
                 if part.region_arrivals.is_empty() { vec![part] } else { std::mem::take(&mut part.region_arrivals) };
-            for fragment in &mut fragments {
-                let access = cost::make_mut(&mut fragment.local_state).speculative_access.as_mut().unwrap();
-                let order = &mut access.writes.register_write_order;
-                // 区域出口只补发最终值。续行内的可见写入需留在各组的原执行顺序中。
-                if order.iter().any(|reg| !shared.untraced_registers.contains(reg)) {
-                    return Ok(Some(Outcome::PreserveGroups));
-                }
-                order.retain(|reg| !pending.contains(reg));
-                order.splice(..0, pending.iter().copied());
+            for fragment in &fragments {
                 promote_initials(&mut base, fragment, solver);
             }
             reached.append(&mut fragments);
         }
-        // 此出口还服务于直接消费事件序列的调用者。仅有事务守卫不足以保持逐组事件次序。
-        if solver.transaction_has_visible_events() {
-            return Ok(Some(Outcome::PreserveGroups));
-        }
         if reached.iter().any(|part| part.pc != join || !same_call(&base, part) || prefix_commit::is_cut(part)) {
             return Ok(None);
-        }
-        // 普通区域出口按寄存器身份发布合并写入。只有每个输入都有同一写入次序才可共用该出口。
-        let traced_writes = |part: &LocalFrame<B>| {
-            part.local_state
-                .speculative_access
-                .as_ref()
-                .unwrap()
-                .writes
-                .register_write_order
-                .iter()
-                .copied()
-                .filter(|reg| !shared.untraced_registers.contains(reg))
-                .collect::<Vec<_>>()
-        };
-        let order = traced_writes(&reached[0]);
-        if !order.is_sorted()
-            || reached[1..].iter().any(|part| traced_writes(part) != order)
-            || frame.region_arrivals.iter().any(|part| !order.starts_with(&traced_writes(part)))
-        {
-            return Ok(Some(Outcome::PreserveGroups));
         }
         // 旧冲突槽和后续区域创建的临时槽只在到达后修剪。活跃槽继续参与普通分组。
         let dead = with_function_regions(frame, shared, summaries, true, |analysis| {
@@ -264,17 +200,13 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             info,
         )?;
         Ok(matches!(result, RegionResult::Merged | RegionResult::Separate { merged_groups: true, .. })
-            .then_some(Outcome::Continued((result, candidate))))
+            .then_some((result, candidate)))
     })();
     match result {
-        Ok(Some(Outcome::Continued((result, candidate)))) => {
+        Ok(Some((result, candidate))) => {
             solver.commit_transaction();
             *frame = candidate;
-            Ok(Some(Outcome::Continued(result)))
-        }
-        Ok(Some(Outcome::PreserveGroups)) => {
-            solver.rollback_transaction(tx);
-            Ok(Some(Outcome::PreserveGroups))
+            Ok(Some(result))
         }
         Ok(None) | Err(ExecError::SpeculativeReject { .. }) => {
             solver.rollback_transaction(tx);

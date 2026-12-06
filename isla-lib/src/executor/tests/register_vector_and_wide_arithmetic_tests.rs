@@ -154,6 +154,63 @@ fn vector_register_access_must_filter_tlb() {
 }
 
 #[test]
+fn two_slot_vector_writes_keep_the_per_input_sequence_after_cache_roundtrip() {
+    use crate::executor::path_cache::{LinkedSegment, TracePlan, TraceReader};
+    use smtlib::Exp::{Var, ZeroExtend};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = empty_shared_state();
+    let mut frame = make_frame(vec![Instr::End]);
+    let [left, right] = [900, 901].map(test_name);
+    let bits = |value| B64::new(value, 8);
+    for reg in [left, right] {
+        frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(bits(0))));
+    }
+    let input = solver.declare_bitvector(1, info());
+    let index = solver.define_const(ZeroExtend(127, Box::new(Var(input))), info());
+    for value in [7, 9] {
+        write_register_from_vector(
+            Val::Symbolic(index),
+            Val::Bits(bits(value)),
+            Val::Vector(vec![Val::Ref(left), Val::Ref(right)]),
+            Arc::make_mut(&mut frame.local_state),
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .unwrap();
+    }
+    let point = checkpoint(&mut solver);
+    let mut plan = TracePlan::default();
+    let leaf = plan.capture(&point);
+    let segments: Vec<_> = plan.segments().collect();
+    let json: Vec<LinkedSegment<B64>> = serde_json::from_slice(&serde_json::to_vec(&segments).unwrap()).unwrap();
+    let bin: Vec<LinkedSegment<B64>> = bincode::deserialize(&bincode::serialize(&segments).unwrap()).unwrap();
+    for point in [point, TraceReader::from_linked(&json).restore(&leaf), TraceReader::from_linked(&bin).restore(&leaf)]
+    {
+        for (input_value, register) in [(0, left), (1, right)] {
+            let mut witness = Solver::from_checkpoint(&context, point.clone());
+            witness.assert_eq(Var(input), smtlib::bits64(input_value, 1));
+            assert_eq!(witness.check_sat(info()), SmtResult::Sat);
+            let mut model = Model::new(&witness);
+            let mut sequence = Vec::new();
+            for (event, guard) in witness.trace().events_with_guards_rev() {
+                if let Event::WriteReg(name, accessor, Val::Bits(value)) = event {
+                    assert!(accessor.is_empty());
+                    if model.concretize_guard(guard.expect("符号下标写必须带槽位守卫")).unwrap() {
+                        sequence.push((*name, *value));
+                    }
+                }
+            }
+            sequence.reverse();
+            assert_eq!(sequence, [(register, bits(7)), (register, bits(9))]);
+        }
+    }
+}
+
+#[test]
 fn concrete_vector_indices_must_not_truncate() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

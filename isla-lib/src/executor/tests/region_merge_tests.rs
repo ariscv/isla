@@ -494,7 +494,7 @@ fn region_merge_grouped_arrivals_keep_guards_and_register_traces() {
                             })
                             .collect();
                         assert_eq!(path.records.len(), 1, "分组到达后当前路径的合并记录数");
-                        assert_eq!(writes.len(), 1, "每组只发布自身的寄存器写入");
+                        assert_eq!(writes, [writes[0], writes[0]], "每组保留两个来源的寄存器写入");
                         writes[0]
                     })
                     .collect();
@@ -6506,7 +6506,7 @@ mod region_union_width_tests;
 #[path = "region_prefix_commit_tests.rs"]
 mod region_prefix_commit_tests;
 
-// 错误臂保留完整后态和写入顺序，先认证其可达性才能展开写日志。
+// 错误臂在赋值点展开写事件；只有可达错误叶能交付该事件。
 #[test]
 fn overlay_error_snapshot_only_publishes_reachable_writes() {
     if !run_in_diagnostics_process(concat!(module_path!(), "::overlay_error_snapshot_only_publishes_reachable_writes"))
@@ -6552,7 +6552,6 @@ fn overlay_error_snapshot_only_publishes_reachable_writes() {
         let limits = ExecutionLimits::default().with_path_merging(true);
         let state = TaskState::new().with_execution_limits(limits);
         let queue = Worker::new_lifo();
-        crate::register::EXPANDED_REGISTER_WRITES.set(0);
         let result = region_merge::try_region(
             branch,
             3,
@@ -6570,22 +6569,23 @@ fn overlay_error_snapshot_only_publishes_reachable_writes() {
         )
         .unwrap();
         assert!(matches!(result, region_merge::RegionResult::Merged));
-        assert_eq!(crate::register::EXPANDED_REGISTER_WRITES.get(), usize::from(live));
+        assert!(!solver.trace().events_with_guards_rev().any(|(event, _)| matches!(event, Event::WriteReg(..))));
         if live {
             let task = queue.pop().expect("可达错误叶必须提交");
-            let val = unfreeze_frame(&task.frame).regs().get_last_if_initialized(reg).unwrap().clone();
-            let Val::Vector(ref slots) = val else { panic!("已发布寄存器必须使用普通向量") };
+            let mut failed = unfreeze_frame(&task.frame);
             let trace = task.checkpoint.trace().as_ref().unwrap().to_vec();
             let writes: Vec<_> = trace
                 .iter()
                 .filter_map(|ev| match ev {
-                    Event::WriteReg(id, _, v) if *id == reg => Some(v),
+                    Event::WriteReg(id, _, v) if *id == reg => Some(v.clone()),
                     _ => None,
                 })
                 .collect();
-            assert_eq!(writes, vec![&val]);
+            let [Val::Vector(slots)] = writes.as_slice() else { panic!("写事件必须保存一条普通向量") };
             let mut restored = Solver::from_checkpoint(&ctx, task.checkpoint);
-            assert_eq!(restored.get_cycle_count(), 1, "重新发布错误叶须保留入口周期");
+            failed.regs_mut().materialize_post_state(&mut restored, info());
+            assert_eq!(failed.regs().get_last_if_initialized(reg).unwrap(), &writes[0]);
+            assert_eq!(restored.get_cycle_count(), 1, "错误叶须保留入口周期");
             for (i, slot) in slots.iter().enumerate() {
                 let expected =
                     smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(i as u64, 64)));

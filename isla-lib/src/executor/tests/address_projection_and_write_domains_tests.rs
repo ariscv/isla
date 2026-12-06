@@ -329,26 +329,41 @@ fn 混合特殊寄存器读取与普通写入不得改变轨迹() {
             frame.regs_mut().insert(dest, false, UVal::Init(Val::Bits(B64::new(0, 8))));
             let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
             let out = Mutex::new(Vec::new());
-            start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
+            start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, mut solver, out| {
                 let Ok((Run::Finished(_), frame)) = result else { panic!("混合寄存器读写必须完成") };
                 assert_eq!(frame.regs().get_last_if_initialized(dest), Some(&Val::Bits(B64::new(17, 8))));
-                let events: Vec<_> = solver
-                    .trace()
-                    .to_vec()
-                    .into_iter()
-                    .rev()
-                    .filter_map(|event| match event {
-                        Event::ReadReg(id, _, _) => Some((false, *id)),
-                        Event::WriteReg(id, _, _) => Some((true, *id)),
-                        _ => None,
-                    })
-                    .collect();
                 let mut expected = Vec::new();
                 if name != "_TLB" {
                     expected.push((false, source));
                 }
                 expected.push((true, dest));
-                assert_eq!(events, expected);
+                use smtlib::Exp::{And, Bool, Eq, Var};
+                let trace = solver.trace().clone();
+                let mut covered = 0;
+                for branch in [false, true] {
+                    let input = Eq(Box::new(Var(Sym::from_u32(0))), Box::new(Bool(branch)));
+                    if solver.check_sat_with(&input, info()).is_unsat().unwrap() {
+                        continue;
+                    }
+                    covered += 1;
+                    let mut events = Vec::new();
+                    for (event, guard) in trace.events_with_guards_rev() {
+                        let entry = match event {
+                            Event::ReadReg(id, _, _) => (false, *id),
+                            Event::WriteReg(id, _, _) => (true, *id),
+                            _ => continue,
+                        };
+                        if guard.is_none_or(|guard| {
+                            let query = And(Box::new(input.clone()), Box::new(guard.clone()));
+                            solver.check_sat_with(&query, info()).is_sat().unwrap()
+                        }) {
+                            events.push(entry);
+                        }
+                    }
+                    events.reverse();
+                    assert_eq!(events, expected);
+                }
+                assert_eq!(covered, if enabled { 2 } else { 1 });
                 out.lock().unwrap().push(());
             });
             assert_eq!(out.into_inner().unwrap().len(), if enabled { 1 } else { 2 });

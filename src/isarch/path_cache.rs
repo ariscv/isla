@@ -511,7 +511,22 @@ mod tests {
         fs::write(directory.join("manifest.json"), duplicate_key).unwrap();
         reject();
 
+        let current_json = fs::read(directory.join("segments.json")).unwrap();
+        let current_bin = fs::read(directory.join("segments.bin")).unwrap();
+        // 写出两种真实旧版布局，验证按清单版本选择二进制解码。
+        let legacy_segments: Envelope<LegacyLinkedSegment<B64>> = serde_json::from_slice(&current_json).unwrap();
+        fs::write(directory.join("segments.json"), serde_json::to_vec(&legacy_segments).unwrap()).unwrap();
+        fs::write(directory.join("segments.bin"), bincode::serialize(&legacy_segments).unwrap()).unwrap();
         let mut legacy = original;
+        legacy["schema_version"] = json!(11);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        for encoding in [Encoding::Json, Encoding::Bin] {
+            let loaded =
+                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            assert_eq!(loaded.manifest.schema_version, 11);
+            assert_eq!(loaded.manifest.model_bindings, json.manifest.model_bindings);
+            assert_eq!(loaded.path_signatures, vec![42]);
+        }
         legacy["schema_version"] = json!(10);
         legacy.as_object_mut().unwrap().remove("model_bindings").unwrap();
         legacy["pma_sizes"] = json!([["ram.first", symbol.as_u32()]]);
@@ -535,6 +550,8 @@ mod tests {
             restore_target(&loaded.manifest, &mut rv);
             assert_eq!(rv.model_bindings(), &[("pma_regions.ram.first.size".into(), symbol)]);
         }
+        fs::write(directory.join("segments.json"), current_json).unwrap();
+        fs::write(directory.join("segments.bin"), current_bin).unwrap();
         let mut changed: Value = serde_json::from_slice(&manifest).unwrap();
         changed["schema_version"] = json!(1);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
@@ -617,7 +634,8 @@ use isla_lib::{
     bitvector::BV,
     executor::{
         path_cache::{
-            self as dto, CachedPath, Facts, LinkedSegment, NameEnvironment, PathValidator, TracePlan, TraceReader,
+            self as dto, CachedPath, Facts, LegacyLinkedSegment, LinkedSegment, NameEnvironment, PathValidator,
+            TracePlan, TraceReader,
         },
         samples::fast::FastFacts,
     },
@@ -666,7 +684,7 @@ impl Stages {
 }
 
 // schema 10 移除模型异常过滤统计，分片格式沿用既有布局。
-pub(super) const CACHE_SCHEMA_VERSION: u32 = 11;
+pub(super) const CACHE_SCHEMA_VERSION: u32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -993,7 +1011,7 @@ fn load_inner<B: BV>(
     (started, mut raw): (Instant, Value),
 ) -> Loaded<B> {
     match raw["schema_version"].as_u64() {
-        Some(version) if version == u64::from(CACHE_SCHEMA_VERSION) => (),
+        Some(version) if version == u64::from(CACHE_SCHEMA_VERSION) || version == 11 => (),
         Some(10) => {
             let manifest = raw.as_object_mut().expect("缓存清单应为对象");
             let bindings = super::target::riscv::legacy_cache_bindings(manifest);
@@ -1029,7 +1047,17 @@ fn load_inner<B: BV>(
     let manifest_seconds = started.elapsed().as_secs_f64();
     stages.record("cache_manifest", manifest_seconds, json!({}));
     let parsing = Instant::now();
-    let segments: Vec<LinkedSegment<B>> = read_data(dir, &manifest.segments, encoding, &manifest.batch_id);
+    let read_segments = |encoding| -> Vec<LinkedSegment<B>> {
+        if manifest.schema_version == CACHE_SCHEMA_VERSION {
+            read_data(dir, &manifest.segments, encoding, &manifest.batch_id)
+        } else {
+            read_data::<LegacyLinkedSegment<B>>(dir, &manifest.segments, encoding, &manifest.batch_id)
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        }
+    };
+    let segments = read_segments(encoding);
     let paths: Vec<CachedPath<B>> = read_data(dir, &manifest.paths, encoding, &manifest.batch_id);
     let exception_count = paths
         .iter()
@@ -1055,7 +1083,7 @@ fn load_inner<B: BV>(
             Encoding::Json => Encoding::Bin,
             Encoding::Bin => Encoding::Json,
         };
-        let other_segments = read_data(dir, &manifest.segments, other, &manifest.batch_id);
+        let other_segments = read_segments(other);
         let other_paths = read_data(dir, &manifest.paths, other, &manifest.batch_id);
         stages.record(
             &format!("cache_read_{}", extension(other)),

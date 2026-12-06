@@ -656,15 +656,9 @@ fn published_overlay_register_read_in_callee() {
         matches!(&execution, Val::OverlayVector(v) if v.uniform_base && v.writes.len() == 1),
         "区域发布后应保留一笔带守卫的写日志"
     );
-    let dense = solver
-        .trace()
-        .to_vec()
-        .into_iter()
-        .find_map(|e| match e {
-            Event::WriteReg(id, _, v @ Val::Vector(_)) if *id == reg => Some(v.clone()),
-            _ => None,
-        })
-        .unwrap();
+    let mut dense = execution.clone();
+    crate::primop_util::materialize_overlays(&mut dense, &mut solver, info()).unwrap();
+    assert!(matches!(dense, Val::Vector(_)));
 
     // 放弃第二笔同下标写入及其事件，再用原帧执行读取。
     let tx = solver.start_transaction_with_guard(Some(S::Bool(true)));

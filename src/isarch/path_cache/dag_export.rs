@@ -95,6 +95,7 @@ fn export<B: BV>(
 
 fn event_site<B>(event: &Event<B>) -> (&'static str, Option<isla_lib::source_loc::SourceLoc>) {
     match event {
+        Event::Guarded(..) => unreachable!("缓存导出只处理求解器主迹"),
         Event::Smt(def, _, loc) => (
             match def {
                 Def::DeclareConst(..) => "declare_const",
@@ -113,7 +114,6 @@ fn event_site<B>(event: &Event<B>) -> (&'static str, Option<isla_lib::source_loc
         Event::ReadReg(..) => ("read_reg", None),
         Event::WriteReg(..) => ("write_reg", None),
         Event::ScenarioJoinProbe { .. } => ("scenario_join_probe", None),
-        Event::ScenarioWriteReg { .. } => ("scenario_write_reg", None),
         Event::AssumeReg(..) => ("assume_reg", None),
         Event::ReadMem { .. } => ("read_mem", None),
         Event::WriteMem { .. } => ("write_mem", None),

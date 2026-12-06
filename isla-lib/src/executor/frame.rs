@@ -687,6 +687,11 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         &mut cost::make_mut(&mut self.local_state).regs
     }
 
+    #[cfg(feature = "tracetool")]
+    pub fn concretize_function_trace(&mut self, model: &mut crate::smt::Model<B>) -> Result<(), ExecError> {
+        cost::make_mut(&mut self.trace_path).concretize_functions(model)
+    }
+
     pub fn regs(&self) -> &RegisterBindings<'ir, B> {
         &self.local_state.regs
     }

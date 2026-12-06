@@ -2,7 +2,7 @@
 use super::concrete_values::ConsumerRetry;
 use super::region_engine::{
     advance_arm, append_loop_exit, branch_arm, charge_fragment_growth, finish_arrivals, finish_prepared_region,
-    finish_region, loop_exit_guard, publish_committed_records, publish_region_records, publish_register_writes,
+    finish_region, finish_register_state, loop_exit_guard, publish_committed_records, publish_region_records,
     record_projected_arrival, LoopDependencies, ReadyFragments, WaveOrder,
 };
 use super::region_summary::{function_effect_summaries, instruction_effect, CachedReject, FunctionEffect};
@@ -485,10 +485,7 @@ pub(super) fn record_write<B: BV>(state: &mut LocalState<B>, id: Name, register:
     let _ = &cost_scope;
     if let Some(log) = &mut state.speculative_access {
         if register {
-            let first = log.writes.modified_regs.insert(id);
-            if first || !log.writes.register_write_order.contains(&id) {
-                log.writes.register_write_order.push(id);
-            }
+            log.writes.modified_regs.insert(id);
         } else {
             log.writes.modified_vars.insert(id);
         }
@@ -1593,14 +1590,6 @@ pub(super) fn publish_arm_errors<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
                 return;
             }
         }
-        if task.frame.local_state.speculative_access.is_some() {
-            let mut failed = unfreeze_frame(&task.frame);
-            task.checkpoint.finish_error_writes(solver.context(), |leaf_solver| {
-                publish_register_writes(&mut failed, shared, leaf_solver);
-                failed.regs_mut().materialize_post_state(leaf_solver, SourceLoc::unknown());
-            });
-            task.frame.local_state = failed.local_state;
-        }
         task.frame.arm_error.as_mut().unwrap().1 = matches!(checked, Some(SmtResult::Sat));
         *id = cost::make_mut(&mut frame.execution_limit_state).record_fork();
         task.frame.execution_limit_state = frame.execution_limit_state.clone();
@@ -2443,13 +2432,10 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     if consumer.is_none()
         && matches!(result, RegionResult::Separate { reason: SpeculativeRejectReason::IncompatibleState, .. })
     {
-        if let Some(outcome) = sequential_continuation::try_join(
+        if let Some(continued) = sequential_continuation::try_join(
             condition, &base, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,
         )? {
-            return Ok(match outcome {
-                sequential_continuation::Outcome::PreserveGroups => result,
-                sequential_continuation::Outcome::Continued(continued) => continued,
-            });
+            return Ok(continued);
         }
         if let Some(continued) = top_level_continuation::try_join(
             &region, condition, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,

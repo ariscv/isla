@@ -67,6 +67,7 @@ pub enum Event<B> {
 impl<B> From<crate::smt::Event<B>> for Event<B> {
     fn from(value: crate::smt::Event<B>) -> Self {
         match value {
+            crate::smt::Event::Guarded(..) => panic!("文本执行迹的守卫包装不能写入缓存"),
             crate::smt::Event::Smt(field0, field1, field2) => Event::Smt((field0).into(), (field1).into(), field2),
             crate::smt::Event::Fork(field0, field1, field2, field3) => Event::Fork(field0, field1.id, field2, field3),
             crate::smt::Event::Merge(field0, field1, field2) => {
@@ -79,7 +80,7 @@ impl<B> From<crate::smt::Event<B>> for Event<B> {
                 args: args.into_iter().map(|item| (item).into()).collect(),
                 return_value: (return_value).into(),
             },
-            crate::smt::Event::ScenarioWriteReg { .. } | crate::smt::Event::ScenarioJoinProbe { .. } => {
+            crate::smt::Event::ScenarioJoinProbe { .. } => {
                 unreachable!("场景观测事件不进入执行路径缓存")
             }
             crate::smt::Event::ReadReg(field0, field1, field2) => {

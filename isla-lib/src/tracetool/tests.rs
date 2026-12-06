@@ -81,13 +81,61 @@ fn ftrace_projects_existing_events_in_execution_order_across_forks() {
     solver.trace_return(caller);
     let mut path = TracePerPath::default();
     path.capture_function_trace(solver.trace());
-    assert_eq!(path.function_trace, vec![(caller, true), (callee, true), (callee, false), (caller, false)]);
+    assert_eq!(
+        path.function_trace,
+        vec![(caller, true, None), (callee, true, None), (callee, false, None), (caller, false, None)]
+    );
     let mut child = Solver::<B64>::from_checkpoint(&context, checkpoint);
     child.trace_return(caller);
     let mut child_path = path.clone();
     child_path.capture_function_trace(child.trace());
-    assert_eq!(child_path.function_trace, vec![(caller, true), (caller, false)]);
+    assert_eq!(child_path.function_trace, vec![(caller, true, None), (caller, false, None)]);
     assert_eq!(path.function_trace.len(), 4);
+}
+
+#[test]
+fn ftrace_preserves_guards_and_projects_the_same_witness() {
+    use crate::smt::{
+        smtlib::{Exp, Ty},
+        Config, Context, Model, SmtResult, Solver,
+    };
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_const(Ty::Bool, info);
+    let left = Name::from_u32(10);
+    let right = Name::from_u32(11);
+    let yes = Exp::Var(input);
+    let no = Exp::Not(Box::new(yes.clone()));
+    solver.start_transaction();
+    for (guard, function) in [(&yes, left), (&no, right)] {
+        solver.start_transaction_with_guard(Some(guard.clone()));
+        solver.trace_call(function);
+        solver.trace_return(function);
+        solver.commit_transaction();
+    }
+    solver.commit_transaction();
+    let mut path = TracePerPath::default();
+    path.capture_function_trace(solver.trace());
+    assert_eq!(
+        path.function_trace,
+        [
+            (left, true, Some(yes.clone())),
+            (left, false, Some(yes)),
+            (right, true, Some(no.clone())),
+            (right, false, Some(no)),
+        ]
+    );
+    let checkpoint = crate::smt::checkpoint(&mut solver);
+    for (side, expected) in [(true, left), (false, right)] {
+        let mut witness = Solver::from_checkpoint(&context, checkpoint.clone());
+        witness.assert_eq(Exp::Var(input), Exp::Bool(side));
+        assert_eq!(witness.check_sat(info), SmtResult::Sat);
+        let mut projected = path.clone();
+        projected.concretize_functions(&mut Model::new(&witness)).unwrap();
+        assert_eq!(projected.function_trace, [(expected, true, None), (expected, false, None)]);
+    }
 }
 
 #[test]
@@ -114,7 +162,7 @@ fn trace_kinds_compose_without_losing_branch_evidence() {
     let mut path = TracePerPath::default();
     path.record_instruction(function, Vec::new(), 99, &instruction, &handler);
     path.record_jump(function, Vec::new(), 99, 7, true, &instruction);
-    path.function_trace = vec![(function, true), (function, false)];
+    path.function_trace = vec![(function, true, None), (function, false, None)];
     let mut completed = TraceCompletedPath::without_diagnostics(path);
     completed.set_path_signature(42);
     for instructions in [false, true] {

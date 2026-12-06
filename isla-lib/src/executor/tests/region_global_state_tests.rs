@@ -586,7 +586,7 @@ fn global_state_repeated_write_and_internal_read() {
     );
     let paths = check(program, &shared, 2);
     assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 1);
-    assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::WriteReg(..))).count(), 1);
+    assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::WriteReg(..))).count(), 2);
 }
 
 #[test]
@@ -621,7 +621,7 @@ fn global_state_unrelated_read_after_write_and_first_write_order() {
             _ => None,
         })
         .collect();
-    assert_eq!(writes, vec![a, b]);
+    assert_eq!(writes, [a, b, a]);
 }
 
 #[test]
@@ -1025,14 +1025,18 @@ fn global_state_status_callback_with_conditional_and_repeated_struct_writes() {
         .events
         .iter()
         .filter_map(|event| match event {
-            Event::WriteReg(reg, accessor, _) => {
-                assert!(accessor.is_empty());
-                Some(*reg)
-            }
+            Event::WriteReg(reg, accessor, _) => Some((*reg, accessor.clone())),
             _ => None,
         })
         .collect();
-    assert_eq!(writes, vec![status, context_reg]);
+    assert_eq!(
+        writes,
+        [
+            (status, vec![Accessor::Field(x)]),
+            (context_reg, vec![Accessor::Field(x)]),
+            (context_reg, vec![Accessor::Field(y)]),
+        ]
+    );
 }
 
 #[test]

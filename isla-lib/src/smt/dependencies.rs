@@ -122,8 +122,8 @@ impl<B: BV> Checkpoint<B> {
         });
         let tail = smt_dependencies(entry_events(), &mut needed, false);
         let tail_count = tail.len();
-        let tail = Arc::new(Some(Trace::from_path_cache_parts(0, tail, None, Arc::new(None))));
-        let mut body = Trace::from_path_cache_parts(1, head, None, tail);
+        let tail = Arc::new(Some(Trace::from_path_cache_parts(0, tail, Vec::new(), None, Arc::new(None))));
+        let mut body = Trace::from_path_cache_parts(1, head, Vec::new(), None, tail);
         body.projected = projected;
         let counts = [body.local_len(), tail_count];
         let trace = Arc::new(Some(body));

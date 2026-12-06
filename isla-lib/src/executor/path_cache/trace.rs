@@ -1,7 +1,7 @@
 //! 按真实 Arc 节点去重，保留空段及检查点计数。
-use super::event::Event;
+use super::{event::Event, expr::Exp};
 use crate::bitvector::BV;
-use crate::smt::{Checkpoint, Trace, TraceHead};
+use crate::smt::{smtlib, Checkpoint, Sym, Trace, TraceHead};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,6 +29,39 @@ pub struct LinkedSegment<B> {
     pub event_count: u64,
     pub head_prefix: Option<HeadPrefix<B>>,
     pub events: Vec<Event<B>>,
+    pub guards: SegmentGuards,
+}
+
+/// 版本 12 将守卫与事件标签分开，索引分别相对于局部段和首次定义的共享前缀。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SegmentGuards {
+    pub local: Vec<(u64, Exp)>,
+    pub prefix: Vec<(u64, Exp)>,
+}
+
+/// 版本 10 与 11 共用此布局。由清单版本决定如何读取二进制记录。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LegacyLinkedSegment<B> {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub checkpoints: u64,
+    pub event_count: u64,
+    pub head_prefix: Option<HeadPrefix<B>>,
+    pub events: Vec<Event<B>>,
+}
+
+impl<B> From<LegacyLinkedSegment<B>> for LinkedSegment<B> {
+    fn from(segment: LegacyLinkedSegment<B>) -> Self {
+        Self {
+            id: segment.id,
+            parent: segment.parent,
+            checkpoints: segment.checkpoints,
+            event_count: segment.event_count,
+            head_prefix: segment.head_prefix,
+            events: segment.events,
+            guards: SegmentGuards::default(),
+        }
+    }
 }
 
 impl<B> From<Segment<B>> for LinkedSegment<B> {
@@ -40,6 +73,7 @@ impl<B> From<Segment<B>> for LinkedSegment<B> {
             event_count: segment.events.len() as u64,
             head_prefix: None,
             events: segment.events,
+            guards: SegmentGuards::default(),
         }
     }
 }
@@ -108,9 +142,18 @@ impl<B: BV> TracePlan<B> {
         let segment = &self.segments[index];
         let id = index as u64;
         let (_, events, prefix) = segment.source.as_ref().as_ref().unwrap().path_cache_head();
+        let encode = |guards: &[(usize, smtlib::Exp<Sym>)]| {
+            guards.iter().map(|(index, guard)| (*index as u64, guard.into())).collect()
+        };
+        let mut guards = SegmentGuards {
+            local: encode(segment.source.as_ref().as_ref().unwrap().local_event_guards()),
+            ..Default::default()
+        };
         let head_prefix = segment.prefix_owner.map(|owner| {
             if owner == id {
-                HeadPrefix::Define(prefix.unwrap().events.iter().map(Into::into).collect())
+                let prefix = prefix.unwrap();
+                guards.prefix = encode(&prefix.event_guards);
+                HeadPrefix::Define(prefix.events.iter().map(Into::into).collect())
             } else {
                 HeadPrefix::Reference(owner)
             }
@@ -122,6 +165,7 @@ impl<B: BV> TracePlan<B> {
             event_count: segment.event_count,
             head_prefix,
             events: events.map(Into::into).collect(),
+            guards,
         }
     }
 
@@ -156,6 +200,10 @@ impl<B: BV> TraceWriter<B> {
     }
 }
 
+fn decode_guards(guards: &[(u64, Exp)]) -> Vec<(usize, smtlib::Exp<Sym>)> {
+    guards.iter().map(|(index, guard)| (usize::try_from(*index).unwrap(), guard.into())).collect()
+}
+
 pub struct TraceReader<B> {
     nodes: Vec<Arc<Option<Trace<B>>>>,
     depths: Vec<u64>,
@@ -165,7 +213,7 @@ impl<B: BV> TraceReader<B> {
     pub fn new(segments: &[Segment<B>]) -> Self {
         let mut reader = Self::empty();
         for segment in segments {
-            reader.push(segment.id, segment.parent, segment.checkpoints, &segment.events, None);
+            reader.push(segment.id, segment.parent, segment.checkpoints, &segment.events, &[], None);
         }
         reader
     }
@@ -177,14 +225,24 @@ impl<B: BV> TraceReader<B> {
         for segment in segments {
             let prefix = match &segment.head_prefix {
                 Some(HeadPrefix::Define(events)) => {
-                    let prefix = Trace::path_cache_prefix(events.iter().map(Into::into).collect());
+                    let prefix = Trace::path_cache_prefix(
+                        events.iter().map(Into::into).collect(),
+                        decode_guards(&segment.guards.prefix),
+                    );
                     assert!(prefixes.insert(segment.id, prefix.clone()).is_none());
                     Some(prefix)
                 }
                 Some(HeadPrefix::Reference(id)) => Some(prefixes.get(id).expect("缓存共享前缀不存在").clone()),
                 None => None,
             };
-            reader.push(segment.id, segment.parent, segment.checkpoints, &segment.events, prefix);
+            reader.push(
+                segment.id,
+                segment.parent,
+                segment.checkpoints,
+                &segment.events,
+                &segment.guards.local,
+                prefix,
+            );
         }
         reader
     }
@@ -199,6 +257,7 @@ impl<B: BV> TraceReader<B> {
         parent: Option<u64>,
         checkpoints: u64,
         events: &[Event<B>],
+        guards: &[(u64, Exp)],
         prefix: Option<Arc<TraceHead<B>>>,
     ) {
         assert_eq!(id, self.nodes.len() as u64, "缓存段编号不连续");
@@ -214,6 +273,7 @@ impl<B: BV> TraceReader<B> {
         self.nodes.push(Arc::new(Some(Trace::from_path_cache_parts(
             depth.try_into().unwrap(),
             events,
+            decode_guards(guards),
             prefix,
             parent,
         ))));

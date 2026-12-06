@@ -307,12 +307,12 @@ fn 高位非零的宽地址不能因合并改变内存分派() {
 #[test]
 fn 合并写事件必须与普通赋值的过滤规则一致() {
     let mut observations = Vec::new();
-    for name in ["_TLB", "core_TLB", "_TLB_cache", "ordinary_reg"] {
+    for (name, untraced) in [("filtered_reg", true), ("filtered_reg_shadow", false), ("ordinary_reg", false)] {
         for enabled in [false, true] {
             let mut shared = empty_shared_state();
             let encoded = zencode::encode(name);
             let reg = shared.symtab.intern(&encoded);
-            if name == "_TLB" {
+            if untraced {
                 shared.untraced_registers.insert(reg);
             }
             let cond = test_name(650);
@@ -339,14 +339,14 @@ fn 合并写事件必须与普通赋值的过滤规则一致() {
             let paths = out.into_inner().unwrap();
             assert_eq!(paths.len(), if enabled { 1 } else { 2 });
             assert!(paths.iter().all(|(_, merges)| *merges == usize::from(enabled)));
-            observations.push((name, enabled, paths));
+            observations.push((name, untraced, enabled, paths));
         }
     }
     eprintln!("普通和合并后的写事件：{observations:?}");
     assert!(
-        observations
+        observations.iter().all(|(_, untraced, merged, paths)| paths
             .iter()
-            .all(|(name, _, paths)| { paths.iter().all(|(writes, _)| *writes == usize::from(*name != "_TLB")) }),
+            .all(|(writes, _)| { *writes == usize::from(!*untraced) * (1 + usize::from(*merged)) })),
         "路径合并不得改变普通赋值的写事件过滤规则：{observations:?}"
     );
 }
