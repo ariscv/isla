@@ -72,11 +72,14 @@ impl QueryPurpose<'_> {
 }
 
 pub(super) fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool {
-    if SMT_CONFIG.get().unwrap().tactic != Tactic::Default || solver.incremental_checks {
-        return false;
-    }
+    SMT_CONFIG.get().unwrap().tactic == Tactic::Default
+        && !solver.incremental_checks
+        && large_query_dag(solver.ctx.z3_ctx, &[ast.z3_ast])
+}
+
+fn large_query_dag(ctx: Z3_context, roots: &[Z3_ast]) -> bool {
     // 统计翻译后 DAG 的节点和边，沿内联定义识别大型目标。
-    let mut pending = vec![ast.z3_ast];
+    let mut pending = roots.to_vec();
     let mut visited = HashSet::new();
     let mut work = 0;
     while let Some(node) = pending.pop() {
@@ -88,14 +91,14 @@ pub(super) fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool 
             return true;
         }
         unsafe {
-            if Z3_get_ast_kind(solver.ctx.z3_ctx, node) == AstKind::App {
-                let app = Z3_to_app(solver.ctx.z3_ctx, node);
-                for index in 0..Z3_get_app_num_args(solver.ctx.z3_ctx, app) {
+            if Z3_get_ast_kind(ctx, node) == AstKind::App {
+                let app = Z3_to_app(ctx, node);
+                for index in 0..Z3_get_app_num_args(ctx, app) {
                     work += 1;
                     if work >= 256 {
                         return true;
                     }
-                    pending.push(Z3_get_app_arg(solver.ctx.z3_ctx, app, index));
+                    pending.push(Z3_get_app_arg(ctx, app, index));
                 }
             }
         }
@@ -597,8 +600,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    pub(super) fn entry_sat_query(&self, target: &Ast, assumptions: &[Z3_ast]) -> Option<QuerySolver<'ctx>> {
-        if self.ctx.proof || self.ctx.unsat_core || !large_default_query(self, target) {
+    pub(super) fn sat_lowering_query(&self, target: Option<&Ast>, assumptions: &[Z3_ast]) -> Option<QuerySolver<'ctx>> {
+        let config = SMT_CONFIG.get().unwrap();
+        let ctx = self.ctx.z3_ctx;
+        if config.tactic != Tactic::Default
+            || self.incremental_checks
+            || self.ctx.proof
+            || self.ctx.unsat_core
+            || target.is_some_and(|ast| !large_query_dag(ctx, &[ast.z3_ast]))
+        {
             return None;
         }
         {
@@ -609,11 +619,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
-        let ctx = self.ctx.z3_ctx;
         self.with_witness_terms(self.z3_solver, assumptions, |assertions| unsafe {
+            // 无额外目标的完整检查，按全部断言的共享 DAG 判断规模。
+            if target.is_none() && !large_query_dag(ctx, assertions) {
+                return None;
+            }
             let enum_ite = sat_lowering_fragment(self.ctx, assertions)?;
             let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
-            let config = SMT_CONFIG.get().unwrap();
             set_z3_solver_seed(ctx, z3_solver, self.seed.map(|seed| (config.seed_param, seed)));
             Some(QuerySolver::with_assertions(self.ctx, z3_solver, assertions))
         })

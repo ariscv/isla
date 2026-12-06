@@ -1670,6 +1670,121 @@ fn entry_check(solver: &mut Solver<B64>, target: &Exp<Sym>, info: SourceLoc) -> 
 }
 
 #[test]
+fn region_exit_sat_lowering_restores_the_complete_model() {
+    in_default_process("region_exit_sat_lowering_restores_the_complete_model", || {
+        let mut config = Config::new();
+        // 通过现有配置跳过见证试值，直接检验完整查询分派。
+        config.set_param_value("timeout", "10000");
+        let ctx = Context::new(config);
+        let info = SourceLoc::unknown();
+        for buffered in [false, true] {
+            let mut solver = Solver::<B64>::new_seeded(&ctx, 117);
+            let control = solver.declare_const(Ty::Bool, info);
+            let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+            let xor = entry_xor(&mut solver, info);
+            let enum_id = solver.get_enum(Name::from_u32(4), 3);
+            let tag = solver.declare_const(Ty::Enum(enum_id), info);
+            let label = |member| Enum(EnumMember { enum_id, member });
+            let byte = |value| smtlib::bits64(value, 8);
+            let read = |index| Select(Box::new(Var(array)), Box::new(index));
+            let returned = solver.define_const(read(xor.clone()), info);
+            solver.assert(entry_eq(Var(tag), Ite(Box::new(Var(control)), Box::new(label(1)), Box::new(label(2)))));
+            solver.assert(entry_eq(xor.clone(), byte(129)));
+            solver.assert(entry_eq(read(byte(129)), byte(9)));
+            let tx = if buffered {
+                Some(solver.start_transaction_with_guard(Some(Var(control))))
+            } else {
+                solver.assert(Var(control));
+                None
+            };
+            solver.assert(entry_eq(read(Bvadd(Box::new(xor.clone()), Box::new(byte(1)))), byte(7)));
+
+            let main = solver.z3_solver;
+            let native = || unsafe { CStr::from_ptr(Z3_solver_to_string(ctx.z3_ctx, main)).to_owned() };
+            let assertions = native();
+            let pending = solver.transaction_assertions();
+            let trace = solver.trace().to_vec().len();
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_region_exit(info, false, control), Some(Sat));
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+            let (checked, assumptions) = z3_timeout::last_solver_query();
+            assert_ne!(checked, main as usize, "大型正常出口应使用独立的 SAT 降低求解器");
+            assert_eq!(assumptions, 0);
+            assert_eq!(native(), assertions);
+            assert_eq!(unsafe { Z3_solver_get_num_scopes(ctx.z3_ctx, main) }, if buffered { 1 } else { 0 });
+            assert_eq!(solver.trace().to_vec().len(), trace);
+            assert!(solver
+                .transaction_assertions()
+                .iter()
+                .map(|ast| ast.z3_ast)
+                .eq(pending.iter().map(|ast| ast.z3_ast)));
+
+            let mut model = solver.take_stashed_model().unwrap();
+            assert_eq!(model.get_var(control).unwrap().unwrap_exp(), Bool(true));
+            assert_eq!(model.get_var(tag).unwrap().unwrap_exp(), label(1));
+            assert_eq!(model.get_exp(&xor).unwrap().unwrap_exp(), byte(129));
+            assert_eq!(model.get_exp(&read(byte(130))).unwrap().unwrap_exp(), byte(7));
+            assert_eq!(model.get_val(&Val::Symbolic(returned)).unwrap(), Val::Bits(B64::new(9, 8)));
+            drop(model);
+            if let Some(tx) = tx {
+                solver.rollback_transaction(tx);
+            }
+        }
+    });
+}
+
+#[test]
+fn region_exit_sat_lowering_keeps_ineligible_queries_native() {
+    in_default_process("region_exit_sat_lowering_keeps_ineligible_queries_native", || {
+        let info = SourceLoc::unknown();
+        let byte = |value| smtlib::bits64(value, 8);
+        for premise in ["显式增量", "写数组", "浮点", "proof", "unsat_core"] {
+            let mut config = Config::new();
+            config.set_param_value("timeout", "10000");
+            match premise {
+                "proof" => config.set_param_value("PROOF", "true"),
+                "unsat_core" => config.set_param_value("UNSAT-CORE", "true"),
+                _ => (),
+            }
+            let ctx = Context::new(config);
+            let mut solver = Solver::<B64>::new(&ctx);
+            let control = solver.declare_const(Ty::Bool, info);
+            let xor = entry_xor(&mut solver, info);
+            solver.assert(entry_and(Var(control), entry_eq(xor, byte(129))));
+            if premise == "写数组" {
+                let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+                let left = solver.declare_bitvector(8, info);
+                let right = solver.declare_bitvector(8, info);
+                let store = Store(Box::new(Var(array)), Box::new(Var(left)), Box::new(byte(7)));
+                solver.assert(entry_eq(Select(Box::new(store), Box::new(Var(right))), byte(9)));
+            }
+            if premise == "浮点" {
+                // 直接装入原生公式，单独检验类型判定，避免浮点标记也选择独立求解器。
+                let mut floating = Solver::<B64>::new(&ctx);
+                floating_prefix(&mut floating);
+                floating.with_witness_terms(floating.z3_solver, &[], |terms| unsafe {
+                    let [term] = terms else { panic!("浮点前提必须恰有一条断言") };
+                    Z3_solver_assert(ctx.z3_ctx, solver.z3_solver, *term);
+                });
+            }
+            let check = |solver: &mut Solver<B64>| {
+                let before = z3_timeout::test_query_count();
+                assert_eq!(solver.check_region_exit(info, false, control), Some(Sat), "{premise}");
+                assert_eq!(z3_timeout::test_query_count() - before, 1);
+                assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 0), "{premise}");
+            };
+            if premise == "显式增量" {
+                let tx = solver.start_transaction();
+                solver.with_incremental_checks(check);
+                solver.rollback_transaction(tx);
+            } else {
+                check(&mut solver);
+            }
+        }
+    });
+}
+
+#[test]
 fn entry_sat_lowering_restores_both_polarities_and_enum_model() {
     in_default_process("entry_sat_lowering_restores_both_polarities_and_enum_model", || {
         let ctx = Context::new(Config::new());
