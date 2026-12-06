@@ -1383,6 +1383,148 @@ fn guarded_width(solver: &mut Solver<B64>, ty_width: u32, yes: u64, no: u64) -> 
 }
 
 #[test]
+fn scalar_unique_width_skips_equal_output_combinations() {
+    if !resolver_test("scalar_unique_width_skips_equal_output_combinations") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        for deferred in [false, true] {
+            for (exclude_other, empty) in [(true, true), (true, false), (false, false)] {
+                let run = |enumerate| {
+                    let mut config = Config::new();
+                    config.solver_options.no_smt = no_smt;
+                    config.solver_options.finite_domain_enumeration = true;
+                    let context = Context::new(config);
+                    let mut solver = Solver::<B64>::new(&context);
+                    let site = SourceLoc::unknown();
+                    let lhs = solver.declare_bitvector(32, site);
+                    let rhs = solver.declare_bitvector(32, site);
+                    let literal = |value| bits64(value, 32);
+                    let eq = |sym, value| Eq(Box::new(Var(sym)), Box::new(literal(value)));
+                    for (sym, values) in [(lhs, [1, 2, 4, 8]), (rhs, [16, 32, 64, 8])] {
+                        solver.assert(
+                            values
+                                .into_iter()
+                                .map(|value| eq(sym, value))
+                                .reduce(|a, b| Or(Box::new(a), Box::new(b)))
+                                .unwrap(),
+                        );
+                    }
+                    let width = solver.define_bitvector(
+                        Bvadd(Box::new(literal(6)), Box::new(Bvand(Box::new(Var(lhs)), Box::new(Var(rhs))))),
+                        site,
+                    );
+                    // 任一输入组合都能与这个未解释谓词同真。全量枚举仍会为每组输入化简它。
+                    let predicate = solver.fresh();
+                    solver.add(Def::DeclareFun(predicate, vec![Ty::BitVec(32), Ty::BitVec(32)], Ty::Bool));
+                    solver.assert(App(predicate, vec![Var(lhs), Var(rhs)]));
+                    if exclude_other {
+                        solver.assert(not(And(Box::new(eq(lhs, 8)), Box::new(eq(rhs, 8)))));
+                    }
+                    if empty {
+                        solver.assert(Eq(
+                            Box::new(Bvadd(Box::new(Var(lhs)), Box::new(Var(rhs)))),
+                            Box::new(literal(255)),
+                        ));
+                    }
+                    let check = |solver: &mut Solver<B64>| {
+                        STRUCTURAL_BOOLS.set(0);
+                        AST_SIMPLIFY_CALLS.set(0);
+                        NARROW_CALLS.set(0);
+                        if enumerate {
+                            assert_eq!(solver.resolve_scalar(width, site), FiniteDomain::Bounded(vec![literal(6)]));
+                        } else {
+                            let value = crate::primop::proven_symbolic_i128(width, solver, site).unwrap();
+                            let expected = (exclude_other && (!empty || (deferred && !no_smt))).then_some(6);
+                            assert_eq!(value, expected, "no_smt={no_smt}, deferred={deferred}, empty={empty}");
+                            if empty && deferred && !no_smt {
+                                let control = solver.define_const(Bool(true), site);
+                                let result =
+                                    solver.with_region_resume_queries(|s| s.check_region_exit(site, false, control));
+                                assert_eq!(result, Some(SmtResult::Unsat));
+                            }
+                        }
+                        (NARROW_CALLS.get(), STRUCTURAL_BOOLS.get(), AST_SIMPLIFY_CALLS.get())
+                    };
+                    if deferred {
+                        solver.with_deferred_region_queries(check)
+                    } else {
+                        check(&mut solver)
+                    }
+                };
+                let counts = run(false);
+                if exclude_other && !empty && deferred && !no_smt {
+                    // 分别固定断言收窄、结构布尔判定和原生化简的次数。
+                    assert_eq!(run(true), (61, 64, 52));
+                    assert_eq!(counts, (0, 4, 23));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_unique_width_arm_rollback_keeps_both_values() {
+    if !resolver_test("scalar_unique_width_arm_rollback_keeps_both_values") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let first = solver.declare_const(Ty::Bool, loc);
+    let second = solver.declare_const(Ty::Bool, loc);
+    let choose = |guard, yes, no| Ite(Box::new(Var(guard)), Box::new(yes), Box::new(no));
+    // 算术值臂使直接候选投影无法给出上界，实际消费方须走联合求值。
+    let twice = |value| Bvadd(Box::new(bits64(value, 8)), Box::new(bits64(value, 8)));
+    let selected = bits64(6, 8);
+    let width = solver.define_bitvector(choose(first, twice(3), choose(second, twice(3), twice(7))), loc);
+    solver.with_deferred_region_queries(|s| {
+        let arm = s.start_transaction_with_guard(Some(Or(Box::new(Var(first)), Box::new(Var(second)))));
+        let prefix = PathConditions::new(s).unwrap();
+        // 先只求上界，预热构图会读取的守卫。随后让两个输出都进入候选，验证反证的化简次数。
+        assert_eq!(
+            s.combined_unique_scalar(&prefix, width, |value| value == &selected),
+            Some(FiniteDomain::Bounded(vec![selected.clone()]))
+        );
+        AST_SIMPLIFY_CALLS.set(0);
+        assert_eq!(s.combined_unique_scalar(&prefix, width, |_| true), Some(FiniteDomain::Bounded(vec![selected])));
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同值组合无需原生化简");
+        assert_eq!(crate::primop::proven_symbolic_i128(width, s, loc).unwrap(), Some(6));
+        s.rollback_transaction(arm);
+        assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8), bits64(14, 8)]));
+    });
+    for value in [6, 14] {
+        assert_eq!(solver.check_sat_with(&equal(width, value), loc), SmtResult::Sat);
+    }
+}
+
+#[test]
+fn scalar_unique_width_stops_before_building_the_graph() {
+    if !resolver_test("scalar_unique_width_stops_before_building_the_graph") {
+        return;
+    }
+    use super::arithmetic::GUARD_DECLARATION_VISITS;
+    use crate::executor::program_control::{interrupted, CheckScope, ProgramControl};
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let (_, width) = guarded_width(&mut solver, 8, 2, 4);
+    let prefix = PathConditions::new(&solver).unwrap();
+    let _control = ProgramControl::install();
+    let _checks = CheckScope::enter(true);
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    GUARD_DECLARATION_VISITS.set(0);
+    assert_eq!(solver.combined_unique_scalar(&prefix, width, |_| true), None);
+    assert!(interrupted());
+    assert_eq!(GUARD_DECLARATION_VISITS.get(), 0, "收到停止请求后不再构图");
+}
+
+#[test]
 fn scalar_resolver_arm_scope() {
     if !resolver_test("scalar_resolver_arm_scope") {
         return;

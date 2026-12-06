@@ -1,6 +1,7 @@
 //! 从当前路径提取位向量的有限值域。只化简表达式，不做 SMT 查询。
 use super::*;
 use crate::executor::program_control::{checks_enabled, stopping};
+use std::ops::RangeInclusive;
 
 mod arithmetic;
 mod batch;
@@ -798,11 +799,37 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub(crate) fn finite_domain(&self, sym: Sym) -> FiniteDomain {
         let Some(prefix) = PathConditions::new(self) else { return FiniteDomain::Unknown };
+        self.finite_domain_for(&prefix, sym, None)
+    }
+
+    fn finite_domain_for(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        sym: Sym,
+        unique_range: Option<&RangeInclusive<i128>>,
+    ) -> FiniteDomain {
         let key = (sym, self.has_stashed_model(), self.region_queries_deferred());
         if let Some(answer) = prefix.index.domains.borrow().get(&key) {
             return answer.clone();
         }
-        let answer = self.compute_finite_domain(&prefix, sym);
+        let mut answer = self.projected_finite_domain(prefix, sym);
+        if matches!(answer, FiniteDomain::Unknown) {
+            if let Some(range) = unique_range {
+                if stopping() {
+                    return FiniteDomain::Unknown;
+                }
+                if let Some(domain) =
+                    self.combined_unique_scalar(prefix, sym, |v| scalar::signed(v).is_none_or(|v| range.contains(&v)))
+                {
+                    // 仅用于唯一值消费方，完整域查询不复用这条上界。
+                    return domain;
+                }
+            }
+            if stopping() {
+                return FiniteDomain::Unknown;
+            }
+            answer = self.combined_finite_domain(prefix, sym);
+        }
         if stopping() {
             return FiniteDomain::Unknown;
         }
@@ -894,7 +921,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         SPLIT_RECOMPUTATIONS.get()
     }
 
-    fn compute_finite_domain(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> FiniteDomain {
+    fn projected_finite_domain(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> FiniteDomain {
         #[cfg(test)]
         if self.region_queries_deferred()
             && matches!(self.transaction_conditions.last(), Some(Exp::Eq(a, b) | Exp::Neq(a, b)) if **a == Exp::Var(sym) && constant(b).is_some())
@@ -935,9 +962,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 FiniteDomain::Unknown => (),
             }
         }
-        if !matches!(best, FiniteDomain::Unknown) {
-            return best;
-        }
+        best
+    }
+
+    fn combined_finite_domain(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> FiniteDomain {
         let mut exact = true;
         let mut values = Vec::new();
         let mut seen = HashMap::new();

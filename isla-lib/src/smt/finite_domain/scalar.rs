@@ -1,7 +1,6 @@
 //! 具体整数消费者共用的结构证明和随臂事实。所有域都是当前前缀下的结论。
 use super::*;
 use std::borrow::Cow;
-use std::ops::RangeInclusive;
 
 pub(super) fn enabled() -> bool {
     crate::config::RegionOptions::current().symbolic_scalar_resolver
@@ -20,7 +19,7 @@ struct Facts {
     ranges: HashMap<Sym, RangeInclusive<i128>>,
 }
 
-fn signed(value: &Exp<Sym>) -> Option<i128> {
+pub(super) fn signed(value: &Exp<Sym>) -> Option<i128> {
     match value {
         Exp::Bits64(bits) => Some(bits.signed()),
         Exp::Bits(bits) => crate::primop::i128_from_model_bits(bits),
@@ -767,6 +766,14 @@ impl<B: BV> Solver<'_, B> {
     }
 
     pub(crate) fn resolve_scalar_in_scope(&self, sym: Sym, site: SourceLoc, persist: bool) -> FiniteDomain {
+        self.resolve_scalar_domain(sym, site, persist, false)
+    }
+
+    pub(crate) fn resolve_unique_scalar(&self, sym: Sym, site: SourceLoc, persist: bool) -> FiniteDomain {
+        self.resolve_scalar_domain(sym, site, persist, true)
+    }
+
+    fn resolve_scalar_domain(&self, sym: Sym, site: SourceLoc, persist: bool, unique: bool) -> FiniteDomain {
         if !enabled() {
             return self.operand_bound(sym, site).unwrap_or_else(|| self.finite_domain(sym));
         }
@@ -780,6 +787,7 @@ impl<B: BV> Solver<'_, B> {
         }
         let range = facts.signed_range(sym);
         drop(facts);
+        let domain = || self.finite_domain_for(&prefix, sym, unique.then_some(&range));
         let inherited = self.operand_bound(sym, site);
         // 同条重试的子域由互补守卫保证穷尽；其它位置还需与当前前缀取交。
         let own = self
@@ -789,7 +797,7 @@ impl<B: BV> Solver<'_, B> {
             .is_some_and(|b| b.sym == sym && b.site == site);
         let domain = match inherited {
             Some(domain) if own => domain,
-            Some(FiniteDomain::Bounded(mut values)) => match self.finite_domain(sym) {
+            Some(FiniteDomain::Bounded(mut values)) => match domain() {
                 FiniteDomain::Known(mut exact) => {
                     exact.retain(|v| values.contains(v));
                     FiniteDomain::Known(exact)
@@ -808,7 +816,7 @@ impl<B: BV> Solver<'_, B> {
                 } else if let Some(values) = prefix.scalar_upper(self, sym) {
                     FiniteDomain::Bounded(values)
                 } else {
-                    let domain = self.finite_domain(sym);
+                    let domain = domain();
                     if matches!(domain, FiniteDomain::Bounded(_)) {
                         if let Some(count) = self
                             .savepoints
@@ -823,7 +831,7 @@ impl<B: BV> Solver<'_, B> {
                     domain
                 }
             }
-            _ => self.finite_domain(sym),
+            _ => domain(),
         };
         match domain {
             FiniteDomain::Bounded(mut values) => {
