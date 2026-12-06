@@ -8,6 +8,7 @@ thread_local! {
     static TEST_RETAINED_OBLIGATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_OBLIGATION_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_MANDATORY_QUERY_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_CERTIFICATION_SEEDS: RefCell<Option<Vec<Option<u32>>>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -886,12 +887,22 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 .with_certification_context(self.ctx, events, |ctx| {
                     let replay_started = Instant::now();
                     // 沿用臂入口重放的延后化简及原始绑定。
-                    let verifier = Solver::<B>::restore_arm_checkpoint(ctx, checkpoint, true);
+                    let verifier = match self.seed {
+                        SolverSeed::Explicit(seed) => Solver::<B>::new_seeded(ctx, seed),
+                        SolverSeed::Automatic(_) | SolverSeed::Unspecified => Solver::<B>::new(ctx),
+                    };
+                    let verifier = verifier.restore_arm_checkpoint(checkpoint, true);
                     replay_seconds += replay_started.elapsed().as_secs_f64();
                     let mut verifier = match verifier {
                         Ok(verifier) => verifier,
                         Err(error) => return Error(error),
                     };
+                    #[cfg(test)]
+                    TEST_CERTIFICATION_SEEDS.with_borrow_mut(|seeds| {
+                        if let Some(seeds) = seeds {
+                            seeds.push(verifier.seed.value());
+                        }
+                    });
                     let check_started = Instant::now();
                     let result = verifier.check_obligation_groups(obligations, prove_local_reach, info);
                     check_seconds += check_started.elapsed().as_secs_f64();

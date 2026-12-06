@@ -582,7 +582,7 @@ fn frozen_nested_obligations_release_certification_contexts() {
             let mut config = Config::new();
             config.solver_options.no_smt = no_smt;
             let ctx = Context::new(config);
-            let mut solver = Solver::<B64>::new(&ctx);
+            let mut solver = Solver::<B64>::new_seeded(&ctx, 117);
             let required = solver.declare_const(Ty::Bool, info);
             let unrelated = solver.declare_const(Ty::Bool, info);
             solver.with_deferred_region_queries(|solver| {
@@ -617,7 +617,15 @@ fn frozen_nested_obligations_release_certification_contexts() {
                     with_result(&mut || solver.validates_candidates().then(|| full_obligation_replay(solver, info)));
                 let before = TEST_CONTEXT_LIFETIMES.get();
                 let checks = z3_timeout::test_query_count();
+                TEST_CERTIFICATION_SEEDS.set(Some(Vec::new()));
                 let actual = with_result(&mut || solver.check_deferred_assertions(info));
+                let seeds = TEST_CERTIFICATION_SEEDS.take().unwrap();
+                let expected_seeds = match (no_smt, disjoint_contradiction) {
+                    (true, _) => &[][..],
+                    (false, true) => &[Some(117), Some(117)],
+                    (false, false) => &[Some(117)],
+                };
+                assert_eq!(seeds, expected_seeds);
                 if no_smt {
                     assert_eq!((reference, actual), (None, None));
                     assert_eq!(z3_timeout::test_query_count() - checks, 0);

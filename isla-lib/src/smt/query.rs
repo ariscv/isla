@@ -5,6 +5,7 @@ use std::sync::Condvar;
 #[cfg(test)]
 thread_local! {
     static TEST_OBLIGATION_SELECTORS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(super) static TEST_ADMISSION_WAITING: Cell<Option<std::sync::mpsc::Sender<()>>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -43,6 +44,10 @@ impl QueryAdmission {
                 return Ok(QueryPermit(self));
             }
             // 整场限时与信号沿用执行线程的停止协议。等待时释放准入锁。
+            #[cfg(test)]
+            if let Some(waiting) = TEST_ADMISSION_WAITING.take() {
+                let _ = waiting.send(());
+            }
             (active, _) = self.changed.wait_timeout(active, Duration::from_millis(20)).unwrap();
         }
     }
@@ -58,7 +63,7 @@ impl QueryAdmission {
         }
         let _permit = if replay_events >= Self::HEAVY_REPLAY_EVENTS { Some(self.acquire()?) } else { None };
         // 认证器及其 Context 先销毁，随后才归还额度。结果不得借用该 Context。
-        let context = Context::new(source.query_config()());
+        let context = Context::from_config(Rc::clone(&source.config));
         Ok(run(&context))
     }
 
@@ -78,8 +83,8 @@ impl Drop for QueryPermit<'_> {
 
 impl Context {
     fn query_config(&self) -> impl Fn() -> Config + 'static {
-        let (options, validation) = (self.solver_options, self.validation);
-        let params = self.native_params.clone();
+        let (options, validation) = (self.config.solver_options, self.config.validation);
+        let params = self.config.native_params.clone();
         move || {
             let mut config = Config::new();
             (config.solver_options, config.validation) = (options, validation);
@@ -408,7 +413,7 @@ impl<'ctx> QuerySolver<'ctx> {
     }
 
     pub(super) fn resource_budget(&self, override_limit: Option<u32>) -> Option<ResourceBudget> {
-        let limit = override_limit.or(self.ctx.rlimit)?;
+        let limit = override_limit.or(self.ctx.config.rlimit)?;
         let before = unsafe { proof_budget::resource_count(self.ctx, self.z3_solver).unwrap_or(0) };
         Some(ResourceBudget { limit, before })
     }
@@ -424,7 +429,7 @@ impl<'ctx> QuerySolver<'ctx> {
                 proof_budget::resource_count(self.ctx, self.z3_solver)
                     .is_some_and(|after| after.saturating_sub(budget.before) >= u64::from(budget.limit))
             });
-        z3_query_error(info, elapsed, self.ctx.native_timeout, reason, rlimit_exhausted)
+        z3_query_error(info, elapsed, self.ctx.config.native_timeout, reason, rlimit_exhausted)
     }
 
     /// 公式持有重放当时的 AST，后续恢复其它叶的常量绑定不影响此项。
@@ -557,7 +562,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     z3_solver: new_z3_solver(
                         self.ctx.z3_ctx,
                         config.tactic.as_c_str(),
-                        self.seed.map(|seed| (config.seed_param, seed)),
+                        self.seed.value().map(|seed| (config.seed_param, seed)),
                     ),
                     prefix: Vec::new(),
                     base_len: 0,
@@ -570,7 +575,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let fresh = new_z3_solver(
                         self.ctx.z3_ctx,
                         config.tactic.as_c_str(),
-                        self.seed.map(|seed| (config.seed_param, seed)),
+                        self.seed.value().map(|seed| (config.seed_param, seed)),
                     );
                     Z3_solver_dec_ref(self.ctx.z3_ctx, reusable.z3_solver);
                     reusable.z3_solver = fresh;
@@ -630,8 +635,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
         unsafe {
-            let z3_solver =
-                new_z3_solver(ctx.z3_ctx, config.tactic.as_c_str(), self.seed.map(|seed| (config.seed_param, seed)));
+            let z3_solver = new_z3_solver(
+                ctx.z3_ctx,
+                config.tactic.as_c_str(),
+                self.seed.value().map(|seed| (config.seed_param, seed)),
+            );
             QuerySolver::with_assertions(ctx, z3_solver, assertions)
         }
     }
@@ -641,8 +649,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let ctx = self.ctx.z3_ctx;
         if config.tactic != Tactic::Default
             || self.incremental_checks
-            || self.ctx.proof
-            || self.ctx.unsat_core
+            || self.ctx.config.proof
+            || self.ctx.config.unsat_core
             || target.is_some_and(|ast| !large_query_dag(ctx, &[ast.z3_ast]))
         {
             return None;
@@ -662,7 +670,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             let enum_ite = sat_lowering_fragment(self.ctx, assertions)?;
             let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
-            set_z3_solver_seed(ctx, z3_solver, self.seed.map(|seed| (config.seed_param, seed)));
+            set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
             Some(QuerySolver::with_assertions(self.ctx, z3_solver, assertions))
         })
     }
@@ -674,7 +682,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let z3_solver = new_z3_solver(
                 self.ctx.z3_ctx,
                 config.tactic.as_c_str(),
-                self.seed.map(|seed| (config.seed_param, seed)),
+                self.seed.value().map(|seed| (config.seed_param, seed)),
             );
             let query = QuerySolver::with_assertions(self.ctx, z3_solver, assertions);
             if let Some(limit) = limit {
@@ -1275,7 +1283,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let fresh = new_z3_solver(
                 self.ctx.z3_ctx,
                 config.tactic.as_c_str(),
-                self.seed.map(|seed| (config.seed_param, seed)),
+                self.seed.value().map(|seed| (config.seed_param, seed)),
             );
             if stable_len > 0 {
                 let base =

@@ -152,7 +152,7 @@ fn default_snapshot_keeps_context_configuration_and_explicit_seed() {
         let info = SourceLoc::unknown();
         let mut seeded = Solver::<B64>::new_seeded(&context, 117);
         floating_prefix(&mut seeded);
-        assert_eq!(seeded.seed, Some(117));
+        assert_eq!(seeded.seed.value(), Some(117));
         let byte = seeded.declare_bitvector(8, info);
         seeded.assert(Neq(Box::new(Var(byte)), Box::new(smtlib::bits64(0, 8))));
         let mut values = Vec::new();
@@ -280,7 +280,7 @@ fn default_integer_range_proof_preserves_incremental_scope_and_limits() {
             assert_eq!(z3_timeout::last_solver_query().0, original, "显式增量范围保持学习状态");
         });
         solver.rollback_transaction(tx);
-        assert_eq!(solver.seed, Some(117));
+        assert_eq!(solver.seed.value(), Some(117));
         let mut config = Config::new();
         config.set_param_value("rlimit", "1");
         let limited = Context::new(config);
@@ -329,7 +329,7 @@ fn default_range_snapshot_keeps_all_conditions_and_sat_model() {
             assert_eq!(Model::new(&solver).get_var(symbol).unwrap().unwrap_exp(), Bool(false));
         }
         assert_eq!(solver.check_sat_with_for_range(&Not(Box::new(Var(fixed))), info), Unsat);
-        assert_eq!(solver.seed, Some(117));
+        assert_eq!(solver.seed.value(), Some(117));
         assert_eq!(solver.transaction_depth(), 0);
     });
 }
@@ -492,7 +492,7 @@ fn default_vector_bounds_use_fresh_snapshot_and_preserve_values() {
                 );
                 solver.rollback_transaction(tx);
                 assert_eq!(solver.trace().to_vec().len(), before);
-                assert_eq!(solver.seed, Some(117));
+                assert_eq!(solver.seed.value(), Some(117));
                 assert_eq!(
                     solver.check_sat_with(
                         &Eq(
@@ -616,7 +616,7 @@ fn default_slice_bounds_keep_partial_range_and_rollback_model() {
                 assert!(matches!(update(&mut solver), Err(ExecError::OutOfBounds("vector_update"))));
                 solver.rollback_transaction(tx);
             }
-            assert_eq!(solver.seed, Some(117));
+            assert_eq!(solver.seed.value(), Some(117));
             assert_eq!(solver.transaction_depth(), 0);
         }
     });
@@ -677,7 +677,7 @@ fn default_complex_boolean_proofs_keep_truth_and_complete_state() {
             eq(Val::Symbolic(pending_value), Val::I128(23), &mut solver, info).unwrap(),
             Val::Symbolic(_)
         ));
-        assert_eq!(solver.seed, Some(117));
+        assert_eq!(solver.seed.value(), Some(117));
     });
 }
 
@@ -768,7 +768,7 @@ fn default_region_queries_reuse_complete_prefix_without_leaking_assumptions() {
         solver.rollback_transaction(next);
         solver.assert(Not(Box::new(Var(fixed))));
         assert_eq!(solver.check_sat(info), Unsat);
-        assert_eq!(solver.seed, Some(117));
+        assert_eq!(solver.seed.value(), Some(117));
     });
 }
 
@@ -2324,11 +2324,82 @@ fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
 }
 
 #[test]
+fn certification_context_keeps_source_configuration() {
+    in_default_process("certification_context_keeps_source_configuration", || {
+        let gate = query::QueryAdmission::new(1);
+        for enabled in [true, false] {
+            let value = if enabled { "true" } else { "false" };
+            let changed = if enabled { "false" } else { "true" };
+            global_set_param_value("proof", value);
+            global_set_param_value("unsat_core", value);
+            let mut config = Config::new();
+            config.set_param_value("timeout", "321");
+            config.set_param_value("rlimit", "789");
+            config.solver_options.skip_branch_checks = true;
+            config.validation = true;
+            let source = Context::new(config);
+            assert_eq!((source.config.proof, source.config.unsat_core), (enabled, enabled));
+            global_set_param_value("proof", changed);
+            global_set_param_value("unsat_core", changed);
+            gate.with_certification_context(&source, 0, |ctx| {
+                assert_eq!((ctx.config.proof, ctx.config.unsat_core), (enabled, enabled));
+                assert_eq!(ctx.config.native_timeout, Some(Duration::from_millis(321)));
+                assert_eq!(ctx.config.rlimit, Some(789));
+                assert!(ctx.config.solver_options.skip_branch_checks);
+                assert!(ctx.config.validation);
+                if enabled {
+                    // 求解器初始化也读取全局 proof。恢复全局开关以检查 AST 上下文保留的证明能力。
+                    global_set_param_value("proof", "true");
+                    let mut solver = Solver::<B64>::new(ctx);
+                    solver.assert(Bool(false));
+                    assert_eq!(solver.check_sat(SourceLoc::unknown()), Unsat);
+                    assert!(!unsafe { Z3_solver_get_proof(ctx.z3_ctx, solver.z3_solver) }.is_null());
+                }
+            })
+            .unwrap();
+        }
+    });
+}
+
+#[test]
+fn certification_admission_keeps_capacity_and_event_boundary() {
+    in_default_process("certification_admission_keeps_capacity_and_event_boundary", || {
+        use std::sync::mpsc;
+
+        assert_eq!(query::HEAVY_QUERY_CAPACITY, 8);
+        let gate = &query::HEAVY_QUERIES;
+        let wait = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let mut permits: Vec<_> = (0..8).map(|_| gate.acquire().unwrap()).collect();
+            let (finished, observed_finished) = mpsc::channel();
+            scope.spawn(move || {
+                let source = Context::new(Config::new());
+                finished.send(gate.with_certification_context(&source, 4_095, |_| gate.active())).unwrap();
+            });
+            assert_eq!(observed_finished.recv_timeout(wait).unwrap(), Ok(8));
+
+            let (waiting, observed_waiting) = mpsc::channel();
+            let task = scope.spawn(move || {
+                let source = Context::new(Config::new());
+                query::TEST_ADMISSION_WAITING.set(Some(waiting));
+                gate.with_certification_context(&source, 4_096, |_| gate.active())
+            });
+            observed_waiting.recv_timeout(wait).unwrap();
+            // 通知发出时仍持有锁，重新取得锁后才能确认等待者已让出锁。
+            assert_eq!(gate.active(), 8);
+            drop(permits.pop().unwrap());
+            assert_eq!(task.join().unwrap(), Ok(8));
+        });
+        assert_eq!(gate.active(), 0);
+    });
+}
+
+#[test]
 fn certification_admission_releases_running_and_waiting_queries() {
     in_default_process("certification_admission_releases_running_and_waiting_queries", || {
         use crate::executor::program_control::{self, CheckScope, ProgramControl};
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        use std::sync::{mpsc, Barrier};
+        use std::sync::mpsc;
 
         let gate = query::QueryAdmission::new(2);
         let active = AtomicUsize::new(0);
@@ -2336,32 +2407,26 @@ fn certification_admission_releases_running_and_waiting_queries() {
         let resident_bytes = AtomicUsize::new(0);
         let peak_bytes = AtomicUsize::new(0);
         let entered = AtomicUsize::new(0);
-        let complete = Barrier::new(2);
-        let release = Barrier::new(3);
         let wait = Duration::from_secs(10);
         let mut control = ProgramControl::install();
         control.set_timeout(Instant::now(), Duration::ZERO);
         let (running, observed_running) = mpsc::channel();
-        let (queued, observed_queued) = mpsc::channel();
         let (finished, observed_finished) = mpsc::channel();
         let mut outcomes = [const { None }; 16];
-        let outcome = std::thread::scope(|scope| {
-            let launch = |id| {
+        std::thread::scope(|scope| {
+            let launch = |id, waiting| {
                 let running = running.clone();
-                let queued = queued.clone();
                 let finished = finished.clone();
-                let (gate, active, peak, entered, complete, release) =
-                    (&gate, &active, &peak, &entered, &complete, &release);
+                let (gate, active, peak, entered) = (&gate, &active, &peak, &entered);
                 let (resident_bytes, peak_bytes) = (&resident_bytes, &peak_bytes);
+                let (release, released) = mpsc::channel::<()>();
                 scope.spawn(move || {
                     let _checks = CheckScope::enter(true);
                     let source = Context::new(Config::new());
                     let before = TEST_CONTEXT_LIFETIMES.get();
-                    if id >= 6 {
-                        queued.send(id).unwrap();
-                    }
+                    query::TEST_ADMISSION_WAITING.set(waiting);
                     let result = gate
-                        .with_certification_context(&source, usize::MAX, |ctx| {
+                        .with_certification_context(&source, 4_096, |ctx| {
                             let concurrent = active.fetch_add(1, Relaxed) + 1;
                             peak.fetch_max(concurrent, Relaxed);
                             let payload = std::hint::black_box(vec![0u8; 64 * 1024]);
@@ -2371,7 +2436,8 @@ fn certification_admission_releases_running_and_waiting_queries() {
                             let result = match id {
                                 0..=3 => {
                                     // 每对同时驻留，其中一项返回失败。
-                                    complete.wait();
+                                    running.send(id).unwrap();
+                                    let _ = released.recv();
                                     let mut solver = Solver::<B64>::new(ctx);
                                     if id == 1 {
                                         test_queries::with_results([Some(Z3_L_UNDEF)], || {
@@ -2385,7 +2451,7 @@ fn certification_admission_releases_running_and_waiting_queries() {
                                     // 用现有的原生中断登记包住可控工作，同步后始终仍在运行。
                                     let call = z3_timeout::program_call(ctx.z3_ctx, || {
                                         running.send(id).unwrap();
-                                        release.wait();
+                                        let _ = released.recv();
                                     });
                                     assert!(call.is_none());
                                     Error(SmtError::ProgramStopped)
@@ -2405,44 +2471,56 @@ fn certification_admission_releases_running_and_waiting_queries() {
                     assert_eq!(program_control::interrupted(), id >= 4);
                     finished.send((id, result)).unwrap();
                 });
+                release
             };
             let mut record = |(id, result): (usize, SmtResult)| {
                 assert!(outcomes[id].replace(result).is_none(), "每个任务只能交付一次");
             };
-            for id in 0..4 {
-                launch(id);
+            let launch_pair = |first| {
+                // 释放发送端即唤醒工作线程，断言失败时也能退出作用域。
+                let release = [launch(first, None), launch(first + 1, None)];
+                let mut entered =
+                    [observed_running.recv_timeout(wait).unwrap(), observed_running.recv_timeout(wait).unwrap()];
+                entered.sort_unstable();
+                assert_eq!(entered, [first, first + 1]);
+                release
+            };
+            for first in [0, 2] {
+                drop(launch_pair(first));
+                for _ in 0..2 {
+                    record(observed_finished.recv_timeout(wait).unwrap());
+                }
             }
-            for _ in 0..4 {
-                record(observed_finished.recv_timeout(wait).unwrap());
+            let release = launch_pair(4);
+            let waiting: Vec<_> = (6..16)
+                .map(|id| {
+                    let (waiting, observed_waiting) = mpsc::channel();
+                    drop(launch(id, Some(waiting)));
+                    observed_waiting
+                })
+                .collect();
+            for observed_waiting in waiting {
+                observed_waiting.recv_timeout(wait).unwrap();
             }
-            launch(4);
-            launch(5);
-            let mut running_ids =
-                [observed_running.recv_timeout(wait).unwrap(), observed_running.recv_timeout(wait).unwrap()];
-            running_ids.sort_unstable();
-            for id in 6..16 {
-                launch(id);
-            }
-            let mut queued_ids: Vec<_> = (6..16).map(|_| observed_queued.recv_timeout(wait).unwrap()).collect();
-            queued_ids.sort_unstable();
-            let source = Context::new(Config::new());
-            let ordinary = gate
-                .with_certification_context(&source, 0, |ctx| Solver::<B64>::new(ctx).check_sat(SourceLoc::unknown()));
-            let early = observed_finished.recv_timeout(Duration::from_millis(50));
+            assert_eq!(gate.active(), 2);
             assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
             z3_timeout::interrupt_program_checks();
             // 运行中的两个 Context 仍持有额度时，十个排队任务都必须响应取消。
-            let waiting: Vec<_> = (6..16).map(|_| observed_finished.recv_timeout(wait)).collect();
-            release.wait();
-            for result in waiting {
-                record(result.unwrap());
+            let mut waiting_ids = Vec::new();
+            for _ in 6..16 {
+                let (id, result) = observed_finished.recv_timeout(wait).unwrap();
+                assert_eq!(result, Error(SmtError::ProgramStopped));
+                waiting_ids.push(id);
+                record((id, result));
             }
+            waiting_ids.sort_unstable();
+            assert_eq!(waiting_ids, (6..16).collect::<Vec<_>>());
+            assert_eq!(gate.active(), 2);
+            drop(release);
             for _ in 4..6 {
                 record(observed_finished.recv_timeout(wait).unwrap());
             }
-            (running_ids, queued_ids, ordinary, early)
         });
-        assert_eq!(outcome, ([4, 5], (6..16).collect::<Vec<_>>(), Ok(Sat), Err(mpsc::RecvTimeoutError::Timeout)));
         assert_eq!(peak.load(Relaxed), 2);
         assert_eq!(peak_bytes.load(Relaxed), 131_072);
         assert_eq!(resident_bytes.load(Relaxed), 0);

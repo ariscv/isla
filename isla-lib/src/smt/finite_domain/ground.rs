@@ -374,7 +374,7 @@ impl<'a> AstEvaluator<'a> {
     /// 原定义已经展开在 AST 中。按与 Z3 代入相同的节点身份匹配锚点。
     /// 第二个返回值表示是否命中了与原节点不同的替换值。
     pub(super) fn evaluate(&self, root: Z3_ast, replacements: &[(Z3_ast, Z3_ast)]) -> Option<(bool, bool)> {
-        if !self.ctx.solver_options.finite_domain_ground_eval {
+        if !self.ctx.config.solver_options.finite_domain_ground_eval {
             return None;
         }
         for (i, (anchor, _)) in replacements.iter().enumerate() {

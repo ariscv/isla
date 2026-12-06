@@ -424,7 +424,7 @@ impl ArmFacts {
                 | Bvuge(..) | Bvslt(..) | Bvsle(..) | Bvsgt(..) | Bvsge(..) => {
                     let value = current.map_var(&mut |s| known(s))?;
                     let concrete = if solver.ctx.has_unbounded_rewriting()
-                        && solver.ctx.solver_options.finite_domain_ground_eval
+                        && solver.ctx.config.solver_options.finite_domain_ground_eval
                     {
                         ground::eval_projected(&value, |_| None)
                     } else {

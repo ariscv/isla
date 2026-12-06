@@ -407,6 +407,7 @@ fn replay_按源类号定位父样本后记录本地类号() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        avoid_known_ppn_overflow: false,
         feedback: false,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
