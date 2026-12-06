@@ -103,7 +103,8 @@ pub(super) fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool 
     false
 }
 
-unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast]) -> bool {
+/// 识别可降低的完整公式，并记录是否需要消除枚举值 ITE。
+unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast]) -> Option<bool> {
     let ctx = context.z3_ctx;
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let boolean_ops = DeclKind::TRUE as u32..=DeclKind::IMPLIES as u32;
@@ -112,41 +113,39 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast]) -> boo
     let mut pending = assertions.to_vec();
     let mut visited = HashSet::new();
     let mut enums = HashSet::new();
+    let mut enum_ite = false;
     while let Some(node) = pending.pop() {
         if !visited.insert(node) {
             continue;
         }
-        let Some((app, kind)) = rewrite::application(ctx, node) else {
-            return false;
-        };
+        let (app, kind) = rewrite::application(ctx, node)?;
         let sort = Z3_get_sort(ctx, node);
         match rewrite::sort_kind_raw(ctx, sort) {
             kind if kind == SortKind::Bool as u32 || kind == SortKind::BV as u32 => (),
-            kind if kind == SortKind::Datatype as u32 => {
+            sort_kind if sort_kind == SortKind::Datatype as u32 => {
                 if enums.insert(sort)
                     && !(0..Z3_get_datatype_sort_num_constructors(ctx, sort))
                         .all(|i| Z3_get_domain_size(ctx, Z3_get_datatype_sort_constructor(ctx, sort, i)) == 0)
                 {
-                    return false;
+                    return None;
                 }
+                enum_ite |= kind == DeclKind::ITE as u32;
             }
-            _ => return false,
+            _ => return None,
         }
         let arity = Z3_get_app_num_args(ctx, app);
         match kind {
             kind if kind == DeclKind::SELECT as u32 && arity == 2 => {
                 // bvarray2uf 可直接转换对自由位向量数组的读取。其它位置的数组类型由常规遍历排除。
                 let array = Z3_get_app_arg(ctx, app, 0);
-                let Some((array_app, array_kind)) = rewrite::application(ctx, array) else {
-                    return false;
-                };
+                let (array_app, array_kind) = rewrite::application(ctx, array)?;
                 let array_sort = Z3_get_sort(ctx, array);
                 if array_kind != free
                     || Z3_get_app_num_args(ctx, array_app) != 0
                     || rewrite::sort_kind_raw(ctx, Z3_get_array_sort_domain(ctx, array_sort)) != SortKind::BV as u32
                     || rewrite::sort_kind_raw(ctx, Z3_get_array_sort_range(ctx, array_sort)) != SortKind::BV as u32
                 {
-                    return false;
+                    return None;
                 }
                 pending.push(Z3_get_app_arg(ctx, app, 1));
             }
@@ -154,18 +153,19 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast]) -> boo
             kind if boolean_ops.contains(&kind) || bitvector_ops.contains(&kind) || enum_ops.contains(&kind) => {
                 pending.extend((0..arity).map(|i| Z3_get_app_arg(ctx, app, i)));
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    true
+    Some(enum_ite)
 }
 
-unsafe fn new_sat_lowering_solver(ctx: Z3_context) -> Z3_solver {
+unsafe fn new_sat_lowering_solver(ctx: Z3_context, enum_ite: bool) -> Z3_solver {
     let mut pipeline = Z3_mk_tactic(ctx, c"simplify".as_ptr());
     Z3_tactic_inc_ref(ctx, pipeline);
     for name in [
         c"propagate-values",
         c"solve-eqs",
+        c"elim-term-ite",
         c"dt2bv",
         c"bvarray2uf",
         c"ackermannize_bv",
@@ -174,9 +174,23 @@ unsafe fn new_sat_lowering_solver(ctx: Z3_context) -> Z3_solver {
         c"bit-blast",
         c"aig",
         c"sat",
-    ] {
-        let step = Z3_mk_tactic(ctx, name.as_ptr());
+    ]
+    .into_iter()
+    // 全量消除会同时改写位向量 ITE，并显著增加 SAT 搜索开销。
+    .filter(|&name| enum_ite || name != c"elim-term-ite")
+    {
+        let mut step = Z3_mk_tactic(ctx, name.as_ptr());
         Z3_tactic_inc_ref(ctx, step);
+        if name == c"simplify" {
+            let params = Z3_mk_params(ctx);
+            Z3_params_inc_ref(ctx, params);
+            Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, c"blast_distinct".as_ptr()), true);
+            let configured = Z3_tactic_using_params(ctx, step, params);
+            Z3_tactic_inc_ref(ctx, configured);
+            Z3_params_dec_ref(ctx, params);
+            Z3_tactic_dec_ref(ctx, step);
+            step = configured;
+        }
         let combined = Z3_tactic_and_then(ctx, pipeline, step);
         Z3_tactic_inc_ref(ctx, combined);
         Z3_tactic_dec_ref(ctx, step);
@@ -579,19 +593,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(super) fn entry_sat_query(&self, target: &Ast, assumptions: &[Z3_ast]) -> Option<QuerySolver<'ctx>> {
-        if !large_default_query(self, target) {
+        if self.ctx.proof || self.ctx.unsat_core || !large_default_query(self, target) {
             return None;
+        }
+        {
+            // Z3 的 tactic 求解器还会读取当前全局不可满足核配置。
+            let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
+            if unsafe { z3_global_bool(c"unsat_core") } {
+                return None;
+            }
         }
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
         let ctx = self.ctx.z3_ctx;
         self.with_witness_terms(self.z3_solver, assumptions, |assertions| unsafe {
-            if !sat_lowering_fragment(self.ctx, assertions) {
-                return None;
-            }
-            if crate::executor::stats::region_progress::needs_footprint() {
-                self.profile_query_footprint(assumptions);
-            }
-            let z3_solver = new_sat_lowering_solver(ctx);
+            let enum_ite = sat_lowering_fragment(self.ctx, assertions)?;
+            let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
             let config = SMT_CONFIG.get().unwrap();
             set_z3_solver_seed(ctx, z3_solver, self.seed.map(|seed| (config.seed_param, seed)));
             Some(QuerySolver::with_assertions(self.ctx, z3_solver, assertions))

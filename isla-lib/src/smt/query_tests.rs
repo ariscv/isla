@@ -1712,6 +1712,69 @@ fn entry_sat_lowering_restores_both_polarities_and_enum_model() {
 }
 
 #[test]
+fn entry_sat_lowering_eliminates_enum_term_ite() {
+    in_default_process("entry_sat_lowering_eliminates_enum_term_ite", || {
+        let mut config = Config::new();
+        config.set_param_value("timeout", "10000");
+        // 保留枚举项 ITE，直接覆盖 SAT 流水线的消除阶段。
+        config.solver_options.bv_rewrite = rewrite::BvRewrite::parse("mask-and,sign-bound").unwrap();
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let choose = solver.declare_const(Ty::Bool, info);
+        let enum_id = solver.get_enum(Name::from_u32(4), 3);
+        let label = |member| Enum(EnumMember { enum_id, member });
+        let left = solver.declare_const(Ty::Enum(enum_id), info);
+        let right = solver.declare_const(Ty::Enum(enum_id), info);
+        let select = |yes, no| Ite(Box::new(Var(choose)), Box::new(Var(yes)), Box::new(Var(no)));
+        let selected = select(left, right);
+        let other = select(right, left);
+        for (term, member) in [(&selected, 0), (&selected, 2), (&other, 1), (&other, 2)] {
+            solver.assert(Not(Box::new(entry_eq(term.clone(), label(member)))));
+        }
+        let xor = entry_xor(&mut solver, info);
+        let target = entry_eq(xor, smtlib::bits64(129, 8));
+        assert_eq!(entry_check(&mut solver, &target, info), Sat);
+        let mut model = Model::new(&solver);
+        assert_eq!(model.get_exp(&selected).unwrap().unwrap_exp(), label(1));
+        assert_eq!(model.get_exp(&other).unwrap().unwrap_exp(), label(0));
+        drop(model);
+        let impossible = entry_and(target, Not(Box::new(entry_eq(selected, label(1)))));
+        assert_eq!(entry_check(&mut solver, &impossible, info), Unsat);
+    });
+}
+
+#[test]
+fn entry_sat_lowering_expands_multi_operand_distinct() {
+    in_default_process("entry_sat_lowering_expands_multi_operand_distinct", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (highest, expected) in [(2, Sat), (1, Unsat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let x = solver.declare_bitvector(2, info);
+            let y = solver.declare_bitvector(2, info);
+            let z = solver.declare_bitvector(2, info);
+            let bits = |value| smtlib::bits64(value, 2);
+            for (value, bound) in [(x, 1), (y, 1), (z, highest)] {
+                solver.assert(Bvule(Box::new(Var(value)), Box::new(bits(bound))));
+            }
+            solver.assert(Bvult(Box::new(Var(x)), Box::new(Var(y))));
+            let xor = entry_xor(&mut solver, info);
+            let distinct = Distinct(vec![Var(x), Var(y), Var(z)]);
+            let target = entry_and(entry_eq(xor, smtlib::bits64(129, 8)), distinct.clone());
+            assert_eq!(entry_check(&mut solver, &target, info), expected);
+            if expected == Sat {
+                let mut model = Model::new(&solver);
+                assert_eq!(model.get_exp(&distinct).unwrap().unwrap_exp(), Bool(true));
+                for (var, value) in [(x, 0), (y, 1), (z, 2)] {
+                    assert_eq!(model.get_var(var).unwrap().unwrap_exp(), bits(value));
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn entry_sat_lowering_preserves_array_aliases_and_restores_reads() {
     in_default_process("entry_sat_lowering_preserves_array_aliases_and_restores_reads", || {
         let ctx = Context::new(Config::new());
@@ -1938,6 +2001,52 @@ fn entry_sat_lowering_keeps_explicit_tactic() {
         assert_eq!(z3_timeout::test_query_count() - before, 1);
         assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1));
     });
+}
+
+fn entry_check_with_z3_mode(parameter: &str) {
+    let info = SourceLoc::unknown();
+    let check = |config, native| {
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let xor = entry_xor(&mut solver, info);
+        let target = entry_eq(xor, smtlib::bits64(129, 8));
+        if native {
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(Sat));
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+            assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1));
+        } else {
+            assert_eq!(entry_check(&mut solver, &target, info), Sat);
+        }
+    };
+
+    let local_key = if parameter == "unsat_core" { "UNSAT-CORE" } else { "PROOF" };
+    let mut local = Config::new();
+    local.set_param_value(local_key, "true");
+    check(local, true);
+
+    let earlier = Config::new();
+    global_set_param_value(parameter, "true");
+    check(earlier, parameter == "unsat_core");
+    check(Config::new(), true);
+    let inherited = Config::new();
+    let mut local = Config::new();
+    local.set_param_value(parameter, "false");
+    check(local, parameter == "unsat_core");
+
+    global_set_param_value(parameter, "false");
+    check(inherited, true);
+    check(Config::new(), false);
+}
+
+#[test]
+fn entry_sat_lowering_keeps_proof_queries_native() {
+    in_default_process("entry_sat_lowering_keeps_proof_queries_native", || entry_check_with_z3_mode("proof"));
+}
+
+#[test]
+fn entry_sat_lowering_keeps_unsat_core_queries_native() {
+    in_default_process("entry_sat_lowering_keeps_unsat_core_queries_native", || entry_check_with_z3_mode("unsat_core"));
 }
 
 #[test]
