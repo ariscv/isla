@@ -952,14 +952,15 @@ fn parse_derive_bit(
     Ok(Some(DerivedBitConfig { bit, groups }))
 }
 
-struct Toolchain {
-    assembler: Tool,
-    objdump: Tool,
-    nm: Tool,
-    linker: Tool,
+#[derive(Debug)]
+pub struct Toolchain {
+    pub assembler: Tool,
+    pub objdump: Tool,
+    pub nm: Tool,
+    pub linker: Tool,
 }
 
-fn get_toolchain(config: &Value, chosen: Option<&str>) -> Result<Toolchain, String> {
+pub fn get_toolchain(config: &Value, chosen: Option<&str>) -> Result<Toolchain, String> {
     use std::env::consts::*;
 
     // if we don't have a [[toolchain]] array just try to get values from the toplevel
@@ -2283,6 +2284,10 @@ impl<B: BV> ISAConfig<B> {
             .map_err(|msg| format!("{}: {}", path.as_ref().display(), msg))?;
         Ok(LoadedConfig { isa, merged })
     }
+}
+
+pub fn read_merged_config(path: &Path) -> Result<Value, String> {
+    Ok(read_config_contents(path, &mut Vec::new())?.parse().expect("已加载配置必须是有效 TOML"))
 }
 
 /// 按 includes 数组顺序加载，再覆盖本文件；相对路径以声明文件的目录为基准。

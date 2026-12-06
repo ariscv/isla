@@ -79,6 +79,10 @@ where
     Self: Sync,
 {
     fn arch_name(&self) -> &'static str;
+
+    fn sample_isa(&self) -> Option<&dyn super::isa::Isa> {
+        None
+    }
     fn xlen_name(&self) -> &'static str;
     fn xlen(&self) -> &'static str;
 

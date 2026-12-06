@@ -54,46 +54,7 @@ fn vector_register_width<B: BV>(name: &str, lets: &Bindings<B>, symtab: &Symtab)
         .then(|| u32::try_from(integer_let_from_lets(lets, symtab, "vlen")).expect("let vlen 必须是有效的位向量宽度"))
 }
 
-const PPN_MASK: u64 = 0xFFF_FFFF_FFF;
-
-#[derive(Debug)]
-pub struct RiscvPte {
-    pub bits: u64,
-}
-
-impl RiscvPte {
-    pub fn new(ppn: u64, flags: u64) -> Self {
-        Self { bits: ((ppn & PPN_MASK) << 10) | (flags & 0xFF) }
-    }
-
-    pub fn ppn(&self) -> u64 {
-        (self.bits >> 10) & PPN_MASK
-    }
-
-    pub fn flags(&self) -> u64 {
-        self.bits & 0xFF
-    }
-
-    pub fn is_valid(&self) -> bool {
-        self.bits & 1 != 0
-    }
-
-    pub fn has_read(&self) -> bool {
-        self.bits & 2 != 0
-    }
-
-    pub fn has_write(&self) -> bool {
-        self.bits & 4 != 0
-    }
-
-    pub fn has_execute(&self) -> bool {
-        self.bits & 8 != 0
-    }
-
-    pub fn to_bytes(&self) -> [u8; 8] {
-        self.bits.to_le_bytes()
-    }
-}
+pub use super::super::isa::riscv::RiscvPte;
 
 fn encode_napot(base: u64, size: u64) -> u64 {
     (base >> 2) | ((size >> 3) - 1)
@@ -540,6 +501,12 @@ impl<B: BV> Default for RV64<B> {
 }
 
 impl<B: BV> Target<B> for RV64<B> {
+    fn sample_isa(&self) -> Option<&dyn crate::isarch::isa::Isa> {
+        use crate::isarch::isa::riscv::Riscv64Isa;
+        static ISA: Riscv64Isa = Riscv64Isa::new();
+        Some(&ISA)
+    }
+
     fn instruction_union(&self) -> &'static str {
         "zinstruction"
     }
