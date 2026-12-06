@@ -111,6 +111,48 @@ fn finite_domain_bool_does_not_assume_an_ite_arm_comparison() {
 }
 
 #[test]
+fn finite_domain_reads_frozen_definitions_across_sparse_blocks() {
+    configure_tastic(Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let context = Context::new(config);
+        let mut source = Solver::<B64>::new(&context);
+        let location = SourceLoc::unknown();
+        let input = source.declare_bitvector(8, location);
+        let entry = checkpoint(&mut source);
+        source.start_transaction();
+        let symbols: Vec<_> = (0..=256).map(|value| source.define_bitvector(bits64(value, 16), location)).collect();
+        let selected: Vec<_> = (0..=256).map(|i| i % 64 == 0 || i == 193).collect();
+        let projected = error_snapshot::SnapshotBlocks::default().project(&source.transaction_events, &selected);
+        let point = Checkpoint {
+            num: entry.num + 1,
+            next_var: source.next_var,
+            trace: Arc::new(Some(Trace { checkpoints: entry.num, projected, tail: entry.trace, ..Trace::new() })),
+            cycles: 0,
+        };
+        let mut replayed = Solver::<B64>::from_checkpoint(&context, point);
+        let current = replayed.define_bitvector(bits64(42, 16), location);
+        let savepoint = replayed.start_transaction();
+        let buffered = replayed.define_bitvector(bits64(84, 16), location);
+        let prefix = PathConditions::new(&replayed).unwrap();
+        error_snapshot::PROJECTED_BLOCK_VISITS.set(0);
+        for _ in 0..32 {
+            for i in [0, 256, 192, 64, 193, 128] {
+                assert_eq!(prefix.definition(symbols[i]), Some(&bits64(i as u64, 16)));
+            }
+            assert_eq!(prefix.definition(symbols[65]), None);
+            assert_eq!(prefix.definition(input), None);
+            assert_eq!(prefix.definition(current), Some(&bits64(42, 16)));
+            assert_eq!(prefix.definition(buffered), Some(&bits64(84, 16)));
+        }
+        assert_eq!(error_snapshot::PROJECTED_BLOCK_VISITS.get(), 5, "每个冻结块只沿链读取一次");
+        replayed.rollback_transaction(savepoint);
+        assert_eq!(PathConditions::new(&replayed).unwrap().definition(buffered), None);
+    }
+}
+
+#[test]
 fn finite_domain_prefix_shares_fork_candidates_and_does_not_revisit_events() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

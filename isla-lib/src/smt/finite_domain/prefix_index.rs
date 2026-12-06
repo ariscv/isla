@@ -373,7 +373,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 self.bool_symbols.push((position, sym));
             }
         } else if let Event::Smt(Def::Assert(exp), attrs, _) = event {
-            let view = PathConditions { index: self, trace, buffered, guards: &[], published: OnceCell::new() };
+            let view = PathConditions::from_parts(self, trace, buffered, &[]);
             let shape = if attrs.is_value_abbreviation() {
                 // 两侧值解析到相同的右式。只有常量右式可能限制被比项。
                 let rhs = resolve(abbreviation_parts(exp).1, &view);
@@ -534,7 +534,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         let retained = self.assertions.partition_point(|p| *p < Position(BUFFERED, offset));
         self.bound_index.truncate(retained);
         for i in retained..self.assertions.len() {
-            let view = PathConditions { index: self, trace, buffered, guards: &[], published: OnceCell::new() };
+            let view = PathConditions::from_parts(self, trace, buffered, &[]);
             let shape = bound_index::classify(view.ordinary_assertion(i), &view, false);
             self.bound_index.push(shape);
         }
@@ -732,40 +732,59 @@ impl<'ctx> PrefixIndex<'ctx> {
 
 pub(super) struct PathConditions<'a, B> {
     pub(super) index: &'a PrefixIndex<'a>,
-    trace: &'a Trace<B>,
+    current: SegmentEvents<'a, B>,
     buffered: &'a [Arc<Event<B>>],
     guards: &'a [Exp<Sym>],
-    published: OnceCell<Vec<&'a Trace<B>>>,
+    published: OnceCell<Vec<SegmentEvents<'a, B>>>,
+}
+
+struct SegmentEvents<'a, B> {
+    trace: &'a Trace<B>,
+    // 只在当前前缀视图实际读取冻结投影时登记块引用。
+    projected: OnceCell<Vec<&'a error_snapshot::Segment<B>>>,
+}
+
+impl<'a, B> SegmentEvents<'a, B> {
+    fn new(trace: &'a Trace<B>) -> Self {
+        Self { trace, projected: OnceCell::new() }
+    }
+
+    fn event(&self, offset: usize) -> &'a Event<B> {
+        self.trace.head_event(offset, &self.projected)
+    }
 }
 
 impl<'a, B: BV> PathConditions<'a, B> {
+    fn from_parts(
+        index: &'a PrefixIndex<'a>,
+        trace: &'a Trace<B>,
+        buffered: &'a [Arc<Event<B>>],
+        guards: &'a [Exp<Sym>],
+    ) -> Self {
+        Self { index, current: SegmentEvents::new(trace), buffered, guards, published: OnceCell::new() }
+    }
+
     pub(super) fn new(solver: &'a Solver<'_, B>) -> Option<Self> {
         let index = solver.finite_prefix.as_ref()?;
         // 已发布断言保留发布时的绑定，不能用重绑后的符号表解释。
-        (index.rebindings == 0).then(|| Self {
-            index,
-            trace: &solver.trace,
-            buffered: &solver.transaction_events,
-            guards: &solver.transaction_conditions,
-            published: OnceCell::new(),
-        })
+        (index.rebindings == 0)
+            .then(|| Self::from_parts(index, &solver.trace, &solver.transaction_events, &solver.transaction_conditions))
     }
 
     fn event(&self, position: Position) -> &'a Event<B> {
         let Position(segment, offset) = position;
         if segment == BUFFERED {
             &self.buffered[offset]
-        } else if segment == self.trace.checkpoints {
-            self.trace.head_event(offset)
+        } else if segment == self.current.trace.checkpoints {
+            self.current.event(offset)
         } else {
+            let trace = self.current.trace;
             self.published.get_or_init(|| {
-                let mut segments: Vec<_> =
-                    std::iter::successors(self.trace.tail.as_ref().as_ref(), |trace| trace.tail.as_ref().as_ref())
-                        .collect();
-                segments.reverse();
-                segments
-            })[segment]
-                .head_event(offset)
+                std::iter::successors(trace.tail.as_ref().as_ref(), |trace| trace.tail.as_ref().as_ref())
+                    .map(SegmentEvents::new)
+                    .collect()
+            })[trace.checkpoints - 1 - segment]
+                .event(offset)
         }
     }
 

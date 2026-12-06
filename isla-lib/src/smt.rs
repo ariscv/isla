@@ -1066,7 +1066,11 @@ impl<B> Trace<B> {
         self.head_prefix.as_ref().into_iter().flat_map(|prefix| &prefix.events).chain(self.local_events())
     }
 
-    fn head_event(&self, mut index: usize) -> &Event<B> {
+    fn head_event<'a>(
+        &'a self,
+        mut index: usize,
+        projected_blocks: &std::cell::OnceCell<Vec<&'a error_snapshot::Segment<B>>>,
+    ) -> &'a Event<B> {
         if let Some(prefix) = &self.head_prefix {
             if index < prefix.events.len() {
                 return &prefix.events[index];
@@ -1075,7 +1079,7 @@ impl<B> Trace<B> {
         }
         if let Some(s) = &self.projected {
             if index < s.len {
-                return s.event(index);
+                return s.event(index, projected_blocks);
             }
             index -= s.len;
         }

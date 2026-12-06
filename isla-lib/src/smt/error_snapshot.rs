@@ -4,6 +4,11 @@ use std::sync::{Arc, Weak};
 
 const BLOCK: usize = u64::BITS as usize;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PROJECTED_BLOCK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug)]
 pub(super) struct Segment<B> {
     previous: Option<Arc<Self>>,
@@ -27,8 +32,12 @@ impl<B> Segment<B> {
         (0..self.events.len()).filter(|i| self.selected & (1 << i) != 0)
     }
 
+    pub(super) fn blocks(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |s| s.previous.as_deref())
+    }
+
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
-        let chunks: Vec<_> = std::iter::successors(Some(self), |s| s.previous.as_deref()).collect();
+        let chunks: Vec<_> = self.blocks().collect();
         chunks.into_iter().rev().flat_map(|s| s.indices().map(|i| s.events[i].as_ref()))
     }
 
@@ -54,16 +63,26 @@ impl<B> Segment<B> {
         tip
     }
 
-    pub(super) fn event(&self, index: usize) -> &Event<B> {
-        let mut s = self;
-        while let Some(prev) = s.previous.as_deref() {
-            if prev.len <= index {
-                break;
-            }
-            s = prev;
+    pub(super) fn event<'a>(&'a self, index: usize, blocks: &std::cell::OnceCell<Vec<&'a Self>>) -> &'a Event<B> {
+        let blocks = blocks.get_or_init(|| {
+            #[cfg(test)]
+            let blocks: Vec<_> =
+                self.blocks().inspect(|_| PROJECTED_BLOCK_VISITS.set(PROJECTED_BLOCK_VISITS.get() + 1)).collect();
+            #[cfg(not(test))]
+            let blocks = self.blocks().collect();
+            blocks
+        });
+        // 累计长度按新块到旧块递减。取最后一个仍包含该偏移的块。
+        let block = blocks[blocks.partition_point(|block| block.len > index) - 1];
+        let offset = index - block.previous.as_ref().map_or(0, |parent| parent.len);
+        if block.selected == u64::MAX {
+            return block.events[offset].as_ref();
         }
-        let offset = index - s.previous.as_ref().map_or(0, |p| p.len);
-        s.events[s.indices().nth(offset).expect("事件偏移必须在投影段内")].as_ref()
+        let mut selected = block.selected;
+        for _ in 0..offset {
+            selected &= selected - 1;
+        }
+        block.events[selected.trailing_zeros() as usize].as_ref()
     }
 }
 
