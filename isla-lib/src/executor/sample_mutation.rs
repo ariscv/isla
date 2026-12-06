@@ -4,7 +4,6 @@ use crate::executor::merge_record::{context, guard_order, model_guards, Atoms, S
 use crate::smt::smtlib::{bits64, Def, Ty};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ops::Range;
 use std::time::Instant;
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -35,20 +34,8 @@ pub struct Mutation {
     pub changes: Vec<Value>,
 }
 
-/// 在 `when` 成立的活动读取上，优先把 `bits`（低位起点、高位开区间）设为 `value`。
-pub struct ReadPreference {
-    pub when: Exp<Sym>,
-    pub bits: Range<u32>,
-    pub value: Exp<Sym>,
-}
-
-/// 接收影响守卫的位向量读取及其位宽。
-pub type ReadPreferencePolicy = fn(&Exp<Sym>, u32) -> Option<ReadPreference>;
-
 pub struct PathMutator<B: BV> {
     pub profile: MutationProfile,
-    pub read_preference: Option<ReadPreferencePolicy>,
-    pub read_preference_conflicts_with_class: bool,
     fields: Vec<Field>,
     guards: Vec<Exp<Sym>>,
     guard_atoms: Vec<Atoms>,
@@ -208,8 +195,6 @@ impl<B: BV> PathMutator<B> {
             .collect();
         Self {
             profile: MutationProfile::default(),
-            read_preference: None,
-            read_preference_conflicts_with_class: false,
             fields,
             guards,
             guard_atoms,
@@ -230,7 +215,6 @@ impl<B: BV> PathMutator<B> {
         neighbor: bool,
         random: &mut impl FnMut() -> u64,
     ) -> Result<Option<Mutation>, ExecError> {
-        self.read_preference_conflicts_with_class = false;
         QUERY_PROFILE.with(|p| *p.borrow_mut() = MutationProfile::default());
         let started = Instant::now();
         let result = self.generate_inner(path, solver, shared, parent, target, neighbor, random);
@@ -283,38 +267,6 @@ impl<B: BV> PathMutator<B> {
         }));
         let previous = self.history.get(target).cloned().unwrap_or_default();
         let mut common = vec![class.clone()];
-        let mut read_preferences = Vec::new();
-        if let Some(prefer_read) = self.read_preference {
-            let mut preferred = vec![class.clone()];
-            for (i, field) in self.fields.iter().enumerate().filter(|(_, f)| f.name.starts_with("read.")) {
-                let Some(width) = field.width else { continue };
-                if !field.atoms.iter().any(|atoms| self.guard_atoms.iter().any(|guard| !atoms.is_disjoint(guard))) {
-                    continue;
-                }
-                let Some(ReadPreference { when, bits, value }) = prefer_read(&field.expression, width) else {
-                    continue;
-                };
-                assert!(bits.start < bits.end && bits.end <= width, "读取偏好的位段超出字段范围");
-                let applies = conjunction([field.active.clone(), when]);
-                let slice = Exp::Extract(bits.end - 1, bits.start, Box::new(field.expression.clone()));
-                preferred.push(Exp::Or(
-                    Box::new(Exp::Not(Box::new(applies.clone()))),
-                    Box::new(Exp::Eq(Box::new(slice), Box::new(value))),
-                ));
-                read_preferences.push((i, applies, bits));
-            }
-            if !read_preferences.is_empty() {
-                let preferred = conjunction(preferred);
-                if query(solver, &preferred)? {
-                    common.push(preferred);
-                } else {
-                    // 只用目标类判定，不把父值绑定或排重导致的失败记成类要求。
-                    assert!(query(solver, &class)?, "目标类必须可满足");
-                    self.read_preference_conflicts_with_class = true;
-                    read_preferences.clear();
-                }
-            }
-        }
         // 整解排重只计活动字段；未活动读取不是输入。
         for solution in &previous {
             let same = conjunction(self.fields.iter().zip(solution).filter(|(f, _)| f.mutable).map(|(f, value)| {
@@ -395,7 +347,7 @@ impl<B: BV> PathMutator<B> {
                         masks[i][lo as usize..hi as usize].fill(true);
                         candidates.push((Some(i), masks));
                     }
-                } else if matches!(baseline[i], Exp::Enum(_)) {
+                } else if matches!(baseline[i], Exp::Bool(_) | Exp::Enum(_)) {
                     let mut masks = self.fields.iter().map(|f| vec![false; f.atoms.len()]).collect::<Vec<_>>();
                     masks[i][0] = true;
                     candidates.push((Some(i), masks));
@@ -406,27 +358,8 @@ impl<B: BV> PathMutator<B> {
                 candidates.swap(i, j);
             }
         }
-        for (selected, mut masks) in candidates {
+        for (selected, masks) in candidates {
             let mut conditions = common.clone();
-            for (i, applies, range) in &read_preferences {
-                // 条件成立时放开父输入对应的位段，其他读取仍遵守原来的父值绑定。
-                for bit in range.clone().map(|bit| bit as usize) {
-                    if active[*i] && !masks[*i][bit] {
-                        conditions.push(Exp::Or(
-                            Box::new(applies.clone()),
-                            Box::new(Exp::Eq(
-                                Box::new(Exp::Extract(
-                                    bit as u32,
-                                    bit as u32,
-                                    Box::new(self.fields[*i].expression.clone()),
-                                )),
-                                Box::new(bits64(bits(&baseline[*i])[bit] as u64, 1)),
-                            )),
-                        ));
-                    }
-                    masks[*i][bit] = true;
-                }
-            }
             if let Some(i) = selected {
                 conditions.push(different(self.fields[i].expression.clone(), baseline[i].clone()));
                 for solution in &previous {

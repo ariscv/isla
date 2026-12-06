@@ -2,7 +2,7 @@
 use super::corpus::ClassIdentity;
 use super::testcase::{
     memory_cause, pte_ppn,
-    sample::{bits, instruction, is_canonical, memory, pte_address, read_word},
+    sample::{bits, instruction, is_canonical, memory, pte_address, read_word, Platform},
     Access, PagingExtension, PagingIsa,
 };
 use super::Feedback;
@@ -134,16 +134,53 @@ impl CoverageFeedback {
     }
 }
 
-pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
-    // 字段桶采用标准分页配置；PBMTE 是否生效由样本实际 menvcfg 决定。
-    const ISA: PagingIsa = PagingIsa {
+fn default_isa() -> PagingIsa {
+    PagingIsa {
         standard_paging: true,
         svrsw60t59b: false,
         nonleaf_reserved: None,
         svnapot: None,
         svpbmt: Some(PagingExtension { platform: true, model: true }),
         svadu: false,
-    };
+    }
+}
+
+fn ppn_bucket(entries: &[(usize, u64, u64, u64)], root: u64, ppn: u64, platform: Option<&Platform>) -> &'static str {
+    let address = ppn << 12;
+    if let Some(platform) = platform {
+        if address >= 1 << (12 + platform.harness.xs_leaf_ppn_bits()) {
+            "ge_xs_leaf_ppn"
+        } else if address == root {
+            "root_table"
+        } else if entries.iter().any(|&(_, table, _, _)| table == address) {
+            "page_tables"
+        } else if (platform.harness.reserved[0]..platform.harness.reserved[1]).contains(&address) {
+            "harness"
+        } else if platform.regions.iter().any(|region| {
+            region.kind == "ram"
+                && region.base <= address
+                && u128::from(address) < u128::from(region.base) + u128::from(region.size)
+        }) {
+            "ram"
+        } else {
+            "outside_ram"
+        }
+    } else {
+        match address {
+            a if a >= 1 << 48 => "ge_2p48",
+            a if a >= 1 << 43 => "ge_2p43",
+            a if a == root => "root_table",
+            a if entries.iter().any(|&(_, table, _, _)| table == a) => "page_tables",
+            0..0x80000000 => "below_dram",
+            0x80000000..0x80100000 => "harness",
+            a if a >= (1 << 43) - (1 << 20) => "dram_top",
+            a if a < 1 << 32 => "dram_low",
+            _ => "dram_middle",
+        }
+    }
+}
+
+pub fn extract(sample: &Sample, identity: &ClassIdentity, platform: Option<&Platform>) -> Feature {
     const FIELDS: [(&str, u32, u32); 13] = [
         ("V", 0, 1),
         ("R", 1, 1),
@@ -160,6 +197,8 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
         ("N", 63, 1),
     ];
     let mut feature = Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None };
+    let fallback_isa = default_isa();
+    let isa = platform.map_or(&fallback_isa, |platform| &platform.isa);
     let pre = &sample.pre_registers;
     let menvcfg = match pre.get("menvcfg") {
         Some(menvcfg) => bits(&menvcfg["struct"]["bits"], 64).expect("menvcfg 必须为具体 64 位值"),
@@ -195,53 +234,67 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
     }
 
     let root = (satp & ((1 << 44) - 1)) << 12;
-    let mut table = root;
     let memory = memory(&sample.pre_memory).unwrap();
     let regions = pre.get("pma_regions").map(|pma| pma["list"].as_array().expect("PMA 区域必须为列表"));
     let access_fault = match instruction.access {
         Access::Load => 5,
         Access::Store => 7,
     };
-    let mut entries = Vec::with_capacity(levels);
-    for level in (0..levels).rev() {
-        let address = pte_address(table, va, level);
-        let readable = regions.is_none_or(|regions| {
-            regions
-                .iter()
-                .find_map(|value| {
-                    let region = &value["struct"];
-                    let base = bits(&region["base"], 64).unwrap();
-                    let end = u128::from(base) + u128::from(bits(&region["size"], 64).unwrap());
-                    (base <= address && u128::from(address) + 8 <= end && end <= 1 << 64).then(|| {
-                        region["attributes"]["struct"]["readable"]["bool"].as_bool().expect("PMA readable 必须为布尔值")
-                    })
-                })
-                .unwrap_or(false)
-        });
-        let no_bytes = || (0..8).all(|offset| !memory.contains_key(&(address + offset)));
-        if !readable {
-            assert!(no_bytes(), "PMA 拒绝读取的 PTE 地址出现在 pre_memory：{address:#x}");
-            break;
+    let mut entries = Vec::with_capacity(levels * 2);
+    let mut page_vas = vec![va];
+    if (va & 0xfff) + instruction.width > 4096 {
+        page_vas.push(va.checked_add(4096 - (va & 0xfff)).expect("跨页访问的尾页地址溢出"));
+    }
+    for page_va in page_vas {
+        if !is_canonical(page_va, 12 + 9 * levels) {
+            continue;
         }
-        let value = match read_word(&memory, address) {
-            Ok(value) => value,
-            // 访问异常可以在实际读取之前结束遍历，例如 PTE 位于不能用于页表的设备区域。
-            Err(_)
-                if no_bytes()
-                    && matches!(memory_cause(&sample.result), Some(cause) if cause == access_fault || cause == 4 || cause == 6) =>
-            {
-                break
+        let mut table = root;
+        for level in (0..levels).rev() {
+            let address = pte_address(table, page_va, level);
+            let no_bytes = || (0..8).all(|offset| !memory.contains_key(&(address + offset)));
+            let readable = regions.map_or_else(
+                || !no_bytes(),
+                |regions| {
+                    regions
+                        .iter()
+                        .find_map(|value| {
+                            let region = &value["struct"];
+                            let base = bits(&region["base"], 64).unwrap();
+                            let end = u128::from(base) + u128::from(bits(&region["size"], 64).unwrap());
+                            (base <= address && u128::from(address) + 8 <= end && end <= 1 << 64).then(|| {
+                                region["attributes"]["struct"]["readable"]["bool"]
+                                    .as_bool()
+                                    .expect("PMA readable 必须为布尔值")
+                            })
+                        })
+                        .unwrap_or(false)
+                },
+            );
+            if !readable {
+                assert!(no_bytes(), "PMA 拒绝读取的 PTE 地址出现在 pre_memory：{address:#x}");
+                break;
             }
-            Err(error) => panic!("无法读取 {level} 级 PTE：{error}"),
-        };
-        let pte = RiscvPte { bits: value };
-        let (invalid, nonleaf) = ISA.pte_kind(&pte, level, menvcfg);
-        let ppn = pte_ppn(&pte);
-        entries.push((level, table, value, ppn));
-        if invalid || !nonleaf {
-            break;
+            let value = match read_word(&memory, address) {
+                Ok(value) => value,
+                // 访问异常可以在实际读取之前结束遍历，例如 PTE 位于不能用于页表的设备区域。
+                Err(_)
+                    if no_bytes()
+                        && matches!(memory_cause(&sample.result), Some(cause) if cause == access_fault || cause == 4 || cause == 6) =>
+                {
+                    break
+                }
+                Err(error) => panic!("无法读取 {level} 级 PTE：{error}"),
+            };
+            let pte = RiscvPte { bits: value };
+            let (invalid, nonleaf) = isa.pte_kind(&pte, level, menvcfg);
+            let ppn = pte_ppn(&pte);
+            entries.push((level, table, value, ppn));
+            if invalid || !nonleaf {
+                break;
+            }
+            table = ppn << 12;
         }
-        table = ppn << 12;
     }
 
     for &(level, _, value, ppn) in &entries {
@@ -250,18 +303,7 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
             feature.buckets.insert(format!(r#"[{level},"{field}",{bucket}]"#));
             feature.potential += 1 << width;
         }
-        let address = ppn << 12;
-        let bucket = match address {
-            a if a >= 1 << 48 => "ge_2p48",
-            a if a >= 1 << 43 => "ge_2p43",
-            a if a == root => "root_table",
-            a if entries.iter().any(|&(_, table, _, _)| table == a) => "page_tables",
-            0..0x80000000 => "below_dram",
-            0x80000000..0x80100000 => "harness",
-            a if a >= (1 << 43) - (1 << 20) => "dram_top",
-            a if a < 1 << 32 => "dram_low",
-            _ => "dram_middle",
-        };
+        let bucket = ppn_bucket(&entries, root, ppn, platform);
         feature.buckets.insert(format!(r#"[{level},"PPN","{bucket}"]"#));
         feature.potential += 9;
     }

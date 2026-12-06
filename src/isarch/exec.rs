@@ -3508,7 +3508,6 @@ mod tests {
                 class_limit: None,
                 control_percent: 0,
                 certify_all: true,
-                avoid_known_ppn_overflow: false,
                 feedback: true,
                 known_bug_policy: fuzz::KnownBugPolicy::Filter,
                 difftest: None,
