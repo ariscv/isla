@@ -172,11 +172,72 @@ impl<'ctx> Ast<'ctx> {
         }
     }
 
+    fn signed_division_by_power_of_two(&self, divisor: &Self, width: u32) -> Option<Self> {
+        let bv = |value| Self::mk_bv_u64(self.ctx, width, value);
+        let (shift, sign_bit_index) = match divisor.rewrite_decl_kind()? {
+            kind if kind == DeclKind::BNUM as u32 => {
+                // 正除数为 2 的幂时只有一个置位，且该位低于符号位。
+                let bits = unsafe {
+                    CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(self.ctx.z3_ctx, divisor.z3_ast)).to_bytes()
+                };
+                if bits.len() >= width as usize || bits[0] != b'1' || !bits[1..].iter().all(|&bit| bit == b'0') {
+                    return None;
+                }
+                if bits.len() == 1 {
+                    return Some(self.clone());
+                }
+                (bv((bits.len() - 1) as u64), None)
+            }
+            kind if kind == DeclKind::BSHL as u32 => {
+                let [base, shift]: [Self; 2] = divisor.rewrite_args().try_into().ok().expect("左移应有两个操作数");
+                if base.z3_ast != bv(1).z3_ast {
+                    return None;
+                }
+                (shift, Some(bv(u64::from(width - 1))))
+            }
+            _ => return None,
+        };
+
+        let zero = bv(0);
+        let mut sign = self.extract(width - 1, width - 1);
+        sign.simplify_small();
+        let nonnegative = sign.z3_ast == Self::mk_bv_u64(self.ctx, 1, 0).z3_ast;
+        let negative = self.mk_bvslt(&zero);
+        let logical = self.mk_bvlshr(&shift);
+        // 绝对值按无符号位向量右移。INT_MIN 取负后位模式不变，仍表示正确的无符号幅值。
+        // 移位量为零时，两个符号分支都返回原值。
+        let quotient =
+            if nonnegative { logical } else { negative.ite(&self.mk_bvneg().mk_bvlshr(&shift).mk_bvneg(), &logical) };
+
+        let Some(sign_bit_index) = sign_bit_index else { return Some(quotient) };
+        let mut positive_divisor = shift.mk_bvult(&sign_bit_index);
+        positive_divisor.simplify_small();
+        if positive_divisor.get_bool_value() == Some(true) {
+            return Some(quotient);
+        }
+        let one = bv(1);
+        let by_minimum = if nonnegative {
+            zero
+        } else {
+            let minimum = one.mk_bvshl(&sign_bit_index);
+            self.mk_eq(&minimum).ite(&one, &zero)
+        };
+        // 最高位移位产生 INT_MIN，继续移位得到零。SMT-LIB 的除零结果按被除数符号为 ±1。
+        let minus_one = one.mk_bvneg();
+        let by_zero = if nonnegative { minus_one } else { negative.ite(&one, &minus_one) };
+        Some(positive_divisor.ite(&quotient, &shift.mk_eq(&sign_bit_index).ite(&by_minimum, &by_zero)))
+    }
+
     pub(super) fn mk_bvsdiv(&self, rhs: &Self) -> Self {
         assert_eq!(self.ctx.z3_ctx, rhs.ctx.z3_ctx, "有符号除法操作数必须属于同一上下文");
         let width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, self.z3_ast)) };
         let rhs_width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, rhs.z3_ast)) };
         assert_eq!(width, rhs_width, "有符号除法操作数位宽必须一致");
+        // 在 Z3 构造并化简原生 bvsdiv 之前改写，避免同一节点后来变成 bvsdiv_i。
+        if let Some(quotient) = self.signed_division_by_power_of_two(rhs, width) {
+            rewrite::record_sdiv_pow2();
+            return quotient;
+        }
         let (Some(left_source), Some(right_source)) =
             (self.extended_source_width(true), rhs.extended_source_width(true))
         else {
