@@ -245,13 +245,50 @@ fn validate_static_let_assumes<B: BV>(
 ) -> Result<(), String> {
     let symtab = &shared_state.symtab;
     let decode = |name| zencode::decode(symtab.to_str(name));
+    let mut written_lets = HashSet::new();
+    for def in arch {
+        let (body, own_bindings) = match def {
+            Def::Fn(_, _, body) => (body, &[][..]),
+            Def::Let(bindings, body) => (body, bindings.as_slice()),
+            _ => continue,
+        };
+        for instr in body {
+            let id = match instr {
+                Instr::Init(id, ..) | Instr::Monomorphize(id, ..) => *id,
+                Instr::Copy(loc, ..)
+                | Instr::Call(loc, ..)
+                | Instr::PrimopUnary(loc, ..)
+                | Instr::PrimopBinary(loc, ..)
+                | Instr::PrimopVariadic(loc, ..)
+                | Instr::PrimopReset(loc, ..) => loc.id(),
+                _ => continue,
+            };
+            if lets.contains_key(&id) && !own_bindings.iter().any(|(name, _)| *name == id) {
+                written_lets.insert(id);
+            }
+        }
+    }
+
     for def in arch {
         let body = match def {
             Def::Fn(_, _, body) | Def::Let(_, body) => body,
             _ => continue,
         };
+        // 回跳也可能将入口前缀中的指令变成跳转目标。
+        let first_target = body
+            .iter()
+            .filter_map(|instr| match instr {
+                Instr::Jump(_, target, _) | Instr::Goto(target) => Some(*target),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(body.len());
         let mut assumes = body
             .iter()
+            .take(first_target)
+            .take_while(|instr| {
+                !matches!(instr, Instr::Jump(..) | Instr::Goto(_) | Instr::End | Instr::Exit(..) | Instr::Arbitrary)
+            })
             .filter_map(|instr| match instr {
                 Instr::PrimopUnary(_, f, exp, info)
                     if shared_state.primop_names.get(&std::ptr::from_ref(instr).addr()).map_or_else(
@@ -279,7 +316,7 @@ fn validate_static_let_assumes<B: BV>(
             _ => None,
         }));
         let resolve = |id| {
-            if locals.contains(&id) || shared_state.registers.contains_key(&id) {
+            if locals.contains(&id) || shared_state.registers.contains_key(&id) || written_lets.contains(&id) {
                 return None;
             }
             match lets.get(&id) {
@@ -300,16 +337,17 @@ fn validate_static_let_assumes<B: BV>(
             }
         };
         for (exp, info) in assumes {
-            if eval_static_let_exp(exp, &resolve) != Some(Val::Bool(false)) {
+            let mut ids = HashSet::new();
+            exp.collect_ids(&mut ids);
+            ids.retain(|id| lets.contains_key(id));
+            if ids.is_empty() || eval_static_let_exp(exp, &resolve) != Some(Val::Bool(false)) {
                 continue;
             }
 
-            let mut ids = HashSet::new();
-            exp.collect_ids(&mut ids);
             let mut values: Vec<_> = ids
-                .iter()
-                .filter_map(|id| {
-                    let UVal::Init(value) = lets.get(id)? else {
+                .into_iter()
+                .map(|id| {
+                    let UVal::Init(value) = &lets[&id] else {
                         unreachable!("静态求值已检查 let 初始化状态")
                     };
                     let value = match value {
@@ -317,12 +355,11 @@ fn validate_static_let_assumes<B: BV>(
                         Val::I128(value) => value.to_string(),
                         _ => value.to_string(shared_state),
                     };
-                    Some(format!("{} = {value}", decode(*id)))
+                    format!("{} = {value}", decode(id))
                 })
                 .collect();
             values.sort_unstable();
-            let values =
-                if values.is_empty() { "无（表达式仅含字面量）".into() } else { values.join("，") };
+            let values = values.join("，");
             let context = match def {
                 Def::Fn(name, ..) => format!("IR 函数 {}", decode(*name)),
                 Def::Let(bindings, _) => {
@@ -481,6 +518,7 @@ mod tests {
     use std::sync::Arc;
 
     fn initialize_demo_lanes(lanes: i64, params: &str, condition: &str, extra_ir: &str) -> Result<(), String> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let model = format!(
             r#"
             register zPC : %i64
@@ -546,6 +584,82 @@ demo_lanes = "{lanes} : %i64"
     #[test]
     fn static_let_assume_accepts_valid_config() {
         assert_eq!(initialize_demo_lanes(8, "zarg", "@or(@eq(zdemo_lanes, 2), @eq(zdemo_lanes, 8))", ""), Ok(()));
+    }
+
+    #[test]
+    fn static_let_assume_skips_literal_false() {
+        assert_eq!(initialize_demo_lanes(4, "zarg", "false", ""), Ok(()));
+    }
+
+    #[test]
+    fn static_let_assume_skips_runtime_branch() {
+        let extra_ir = r#"
+            val zcheck_branch : (%bool) -> %unit
+            fn zcheck_branch(zcond) {
+                jump zcond goto 2;
+                goto 3;
+                return = $zisla_type_assume(false);
+                return = ();
+                end;
+            }
+        "#;
+        assert_eq!(initialize_demo_lanes(4, "zarg", "true", extra_ir), Ok(()));
+    }
+
+    #[test]
+    fn static_let_assume_skips_unreachable_branch() {
+        let extra_ir = r#"
+            val zcheck_unreachable : (%unit) -> %unit
+            fn zcheck_unreachable(zarg) {
+                jump false goto 2;
+                goto 3;
+                return = $zisla_type_assume(@eq(zdemo_lanes, 8));
+                return = ();
+                end;
+            }
+        "#;
+        assert_eq!(initialize_demo_lanes(4, "zarg", "true", extra_ir), Ok(()));
+    }
+
+    #[test]
+    fn static_let_assume_skips_jump_target_in_entry() {
+        let extra_ir = r#"
+            val zcheck_loop : (%bool) -> %unit
+            fn zcheck_loop(zcond) {
+                return = $zisla_type_assume(@eq(zdemo_lanes, 8));
+                jump zcond goto 0;
+                end;
+            }
+        "#;
+        assert_eq!(initialize_demo_lanes(4, "zarg", "true", extra_ir), Ok(()));
+    }
+
+    #[test]
+    fn static_let_assume_skips_written_global() {
+        let extra_ir = r#"
+            let (zglobal: %i64) { zglobal = 4; end; }
+            val zwrite_then_check : (%unit) -> %unit
+            fn zwrite_then_check(zarg) {
+                zglobal = 8;
+                return = $zisla_type_assume(@eq(zglobal, 8));
+                end;
+            }
+        "#;
+        assert_eq!(initialize_demo_lanes(4, "zarg", "true", extra_ir), Ok(()));
+    }
+
+    #[test]
+    fn static_let_assume_skips_global_written_in_other_initializer() {
+        let extra_ir = r#"
+            val zeight : (%unit) -> %i64
+            fn zeight(zarg) { return = 8; end; }
+            let (zother: %unit) {
+                zdemo_lanes = zeight(());
+                zother = ();
+                end;
+            }
+        "#;
+        assert_eq!(initialize_demo_lanes(4, "zarg", "@eq(zdemo_lanes, 8)", extra_ir), Ok(()));
     }
 
     #[test]
