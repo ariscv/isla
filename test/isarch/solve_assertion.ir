@@ -1,0 +1,68 @@
+val zint = "%i64->%i" : (%i64) -> %i
+val zeq_bits = "eq_bits" : (%bv, %bv) -> %bool
+val zappend = "append" : (%bv, %bv) -> %bv
+val zslice = "vector_subrange" : (%bv, %i, %i) -> %bv
+val zformat = "decimal_string_of_bits" : (%bv2) -> %string
+
+union zinstruction {
+  zASSERTION: %bv1
+}
+
+register zPC : %bv64
+
+let (zxlen: %i64) {
+  zxlen = 64;
+}
+
+val zassembly_forwards : (%union zinstruction) -> %string
+fn zassembly_forwards(zarg) {
+  return = "assertion";
+  end;
+}
+
+val zencdec_forwards : (%union zinstruction) -> %bv32
+fn zencdec_forwards(zarg) {
+  zbit : %bv1;
+  zbit = zarg as zASSERTION;
+  zlow : %bv;
+  zlow = zappend(zbit, 0b11);
+  return = zappend(0b00000000000000000000000000000, zlow);
+  end;
+}
+
+val zencdec_compressed_forwards : (%union zinstruction) -> %bv16
+fn zencdec_compressed_forwards(zarg) {
+  return = 0x0000;
+  end;
+}
+
+val zext_decode : (%bv32) -> %union zinstruction
+fn zext_decode(zword) {
+  zindex : %i;
+  zindex = zint(2);
+  zbit : %bv1;
+  zbit = zslice(zword, zindex, zindex);
+  return = zASSERTION(zbit);
+  end;
+}
+
+val zext_decode_compressed : (%bv16) -> %union zinstruction
+fn zext_decode_compressed(zword) {
+  return = zext_decode(0x00000003);
+  end;
+}
+
+val zexecute : (%union zinstruction) -> %bool
+fn zexecute(zarg) {
+  zbit : %bv1;
+  zbit = zarg as zASSERTION;
+  zcondition : %bool;
+  zcondition = zeq_bits(zbit, 0b1);
+  zformat_input : %bv2;
+  zmessage : %string;
+  zmessage = zformat(zformat_input);
+  zchecked : %unit;
+  zchecked = $zsail_assert(zcondition, zmessage);
+  return = true;
+  end;
+}

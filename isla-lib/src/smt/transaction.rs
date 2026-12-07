@@ -1162,6 +1162,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 查询入口后缀、正文缓冲和活动臂条件。AST 必须存活到 Z3 check 返回，不能只收集裸指针。
     pub(super) fn transaction_assertions(&self) -> Vec<Ast<'ctx>> {
+        self.transaction_assertions_where(|_, _| true)
+    }
+
+    fn transaction_assertions_where(&self, include: impl Fn(usize, DefAttrs) -> bool) -> Vec<Ast<'ctx>> {
         self.sync_arm_entry_z3();
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::ReplayAssert,
@@ -1169,8 +1173,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _ = &cost_scope;
         let timer = WorkTimer::start(WorkKind::BufferTranslate);
         assert_eq!(self.transaction_conditions.len(), self.transaction_condition_scopes.len(), "条件作用域必须对齐");
-        let buffered = self.transaction_events.iter().map(Arc::as_ref).filter_map(|event| match event {
-            Event::Smt(Def::Assert(exp), ..) => Some(self.translate_exp(exp)),
+        let buffered = self.transaction_events.iter().enumerate().filter_map(|(index, event)| match event.as_ref() {
+            Event::Smt(Def::Assert(exp), attrs, _) if include(index, *attrs) => Some(self.translate_exp(exp)),
             _ => None,
         });
         let assertions = self
@@ -1181,6 +1185,39 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .collect();
         drop(timer);
         assertions
+    }
+
+    /// 出口已经证实不可满足。只移除本区域新增的 Sail 断言，检查其余出口约束能否成立。
+    pub(crate) fn sail_assertions_exhaust_region(
+        &self,
+        tx: SolverTransaction,
+        slices: &[LoopExitSlice<'ctx>],
+        info: SourceLoc,
+    ) -> bool {
+        let savepoint = self.savepoints.last().expect("出口认证必须位于区域事务中");
+        assert_eq!(savepoint.token, tx, "出口认证必须对应当前区域事务");
+        let start = savepoint.events_len;
+        if !self.transaction_events[start..]
+            .iter()
+            .any(|event| matches!(event.as_ref(), Event::Smt(Def::Assert(_), attrs, _) if attrs.is_sail_assertion()))
+        {
+            return false;
+        }
+        let _scope = crate::executor::stats::region_progress::QueryScope::enter("region_exit_without_sail_assertions");
+        let mut pending = self.transaction_assertions_where(|index, attrs| index < start || !attrs.is_sail_assertion());
+        if !slices.is_empty() {
+            let reach = slices
+                .iter()
+                .filter_map(|slice| slice.reach.as_ref().map(|reach| (slice, reach)))
+                .fold(Ast::mk_bool(self.ctx, false), |domain, (slice, reach)| {
+                    domain.mk_or(&slice.guard.mk_and(&self.translate_exp(reach)))
+                });
+            pending.push(reach);
+        }
+        let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
+        let query = self.independent_query(&assumptions);
+        // 见证只适用于放宽后的公式，不能进入原执行求解器的模型缓存。
+        matches!(timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, &[], info), Ok(Z3_L_TRUE))
     }
 
     /// 内层整理请求无副作用：只追加事件，不修改父层偏移，也不提前跨臂移动读取。

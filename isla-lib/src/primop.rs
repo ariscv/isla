@@ -369,7 +369,7 @@ pub(crate) fn optimistic_assert<B: BV>(
                     return Err(ExecError::SolverDroppedPath);
                 }
             }
-            solver.assert(condition);
+            solver.assert_sail_condition(condition);
             Ok(Val::Unit)
         }
         _ => Err(ExecError::Type(format!("assert {:?}", &x), info)),

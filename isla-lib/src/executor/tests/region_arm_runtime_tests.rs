@@ -337,6 +337,102 @@ fn wait_for_arm_claim() -> impl Fn(&str) {
     }
 }
 
+#[test]
+fn deferred_sail_assertions_drop_the_root_exit() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::deferred_sail_assertions_drop_the_root_exit")) {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    crate::config::RegionOptions { defer_exit_check: true, lazy_z3_scope: true, ..Default::default() }.configure();
+    use smtlib::Exp::{Not, Or, Var};
+    let config = toml::from_str(
+        r#"
+        [[path_merge.regions]]
+        kind = "merge_policy"
+        function = "assertion_root"
+        mode = "force"
+        "#,
+    )
+    .unwrap();
+
+    for (workers, force) in [(1, false), (2, false), (1, true)] {
+        let mut shared = empty_shared_state();
+        let function = shared.symtab.intern("zassertion_root");
+        shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let branch = solver.declare_const(smtlib::Ty::Bool, info());
+        let required_a = solver.declare_const(smtlib::Ty::Bool, info());
+        let required_b = solver.declare_const(smtlib::Ty::Bool, info());
+        solver.assert(Or(Box::new(Not(Box::new(Var(branch)))), Box::new(Not(Box::new(Var(required_a))))));
+        solver.assert(Or(Box::new(Var(branch)), Box::new(Not(Box::new(Var(required_b))))));
+        assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+        let required = [test_name(9001), test_name(9002)];
+        let checked = test_name(9003);
+        let assertion = |name| {
+            Instr::PrimopBinary(
+                Loc::Id(checked),
+                primop::optimistic_assert::<B64>,
+                Exp::Id(name),
+                Exp::String("判死当前臂".into()),
+                info(),
+            )
+        };
+        let mut frame = make_frame(vec![
+            Instr::Jump(Exp::Id(test_name(9000)), 3, info()),
+            assertion(required[1]),
+            Instr::Goto(4),
+            assertion(required[0]),
+            Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
+            Instr::End,
+        ]);
+        frame.function_name = function;
+        frame.vars_mut().extend([
+            (test_name(9000), UVal::Init(Val::Symbolic(branch))),
+            (required[0], UVal::Init(Val::Symbolic(required_a))),
+            (required[1], UVal::Init(Val::Symbolic(required_b))),
+            (checked, UVal::Init(Val::Unit)),
+        ]);
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        if force {
+            limits = limits.with_config(&config, &shared.symtab);
+            assert_eq!(limits.merge_mode(function, info(), None), crate::config::MergeMode::Force);
+        }
+        let mut state = TaskState::new().with_execution_limits(limits);
+        let imports = Arc::new(AtomicUsize::new(0));
+        if workers > 1 {
+            let observe = wait_for_arm_claim();
+            let imports = Arc::clone(&imports);
+            state.arm_test_hook = Some(Arc::new(move |point| {
+                observe(point);
+                if point == "imported" {
+                    imports.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }));
+        }
+        let dead = Arc::new(AtomicUsize::new(0));
+        start_multi(
+            workers,
+            None,
+            vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
+            &shared,
+            Arc::clone(&dead),
+            &|_, _, result, _, _, dead| {
+                assert!(matches!(result, Ok((Run::Dead, _))), "根区域必须交付判死终态");
+                dead.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(imports.load(Ordering::Relaxed), usize::from(workers > 1), "并行运行必须导入远端臂");
+        assert_eq!(dead.load(Ordering::Relaxed), 1, "整片汇合域只交付一个判死终态");
+        assert_eq!(
+            shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::ExitUnsat"].as_u64(),
+            None
+        );
+        assert_eq!(shared.execution_stats.fork_json(&shared.symtab)["total"], 0);
+    }
+}
+
 const EFFECT_REG: u32 = 9300;
 const EFFECT_TMP: u32 = 9301;
 const RETRY_LEN: u32 = 9302;

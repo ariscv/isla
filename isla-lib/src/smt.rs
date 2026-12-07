@@ -694,12 +694,19 @@ pub struct DefAttrs {
 impl fmt::Debug for DefAttrs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // DAG 导出沿用路径缓存可持久化的属性，不包括执行器内部的汇合来源。
-        f.debug_struct("DefAttrs").field("attrs", &(self.attrs & !(24 | Self::DEFERRED_PREFIX))).finish()
+        f.debug_struct("DefAttrs")
+            .field("attrs", &(self.attrs & !(24 | Self::DEFERRED_PREFIX | Self::SAIL_ASSERTION)))
+            .finish()
     }
 }
 
 impl DefAttrs {
     const DEFERRED_PREFIX: u8 = 64;
+    const SAIL_ASSERTION: u8 = 128;
+
+    fn is_sail_assertion(self) -> bool {
+        self.attrs & Self::SAIL_ASSERTION != 0
+    }
 
     /// An 'uninteresting' definition in the trace is one that is
     /// entirely determined by some other construct. For example, the
@@ -4280,6 +4287,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub fn assert(&mut self, exp: Exp<Sym>) {
         self.add(Def::Assert(exp))
+    }
+
+    pub(crate) fn assert_sail_condition(&mut self, exp: Exp<Sym>) {
+        let mut attrs = self.def_attrs;
+        if self.region_queries_deferred() {
+            attrs.attrs |= DefAttrs::SAIL_ASSERTION;
+        }
+        self.add_event(Event::Smt(Def::Assert(exp), attrs, SourceLoc::unknown()));
     }
 
     pub fn cycle_count(&mut self) {

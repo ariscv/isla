@@ -140,7 +140,8 @@ pub(crate) fn concrete_function_result<'ir, B: BV + Send + Sync>(
                     .expect("decode outcomes mutex poisoned")
                     .push(Err(format!("{} SMT 未得到 Sat/Unsat: {:?}", function, other))),
             },
-            Ok((_, _)) => {
+            Ok((Run::Dead, _)) => (),
+            Ok((Run::Exit | Run::Suspended { .. }, _)) => {
                 outcomes.lock().expect("decode outcomes mutex poisoned").push(Err(format!("{} 未完成", function)))
             }
             Err((error, _)) => outcomes
@@ -3633,6 +3634,36 @@ mod tests {
         let outcome =
             concrete_function_result("zdecode_probe", Val::Unit, &shared_state, &regs, &Bindings::default()).unwrap();
         assert_eq!(outcome, Val::Bool(false), "0x600 != 0x600 为假");
+    }
+
+    #[test]
+    fn concrete_function_result跳过断言判死路径() {
+        use isla_lib::ir::Exp;
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let function = symtab.intern("zdecode_with_assertion");
+        let condition = symtab.intern("zcondition");
+        let arg = symtab.intern("zarg");
+        let mut shared = SharedState::<B64>::empty(symtab);
+        let loc = SourceLoc::unknown();
+        let instructions = [
+            Instr::Decl(condition, Ty::Bool, loc),
+            Instr::Jump(Exp::Id(condition), 3, loc),
+            Instr::Exit(isla_lib::ir::ExitCause::AssertionFailure, loc),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), loc),
+            Instr::End,
+        ];
+        shared.functions.insert(function, (vec![(arg, &Ty::Unit)], &Ty::Bool, &instructions));
+        assert_eq!(
+            concrete_function_result(
+                "zdecode_with_assertion",
+                Val::Unit,
+                &shared,
+                &RegisterBindings::new(),
+                &Bindings::default(),
+            ),
+            Ok(Val::Bool(true))
+        );
     }
 
     /// --instruction-bits 的译码环境构造：初始寄存器表 + --prestate 钉值覆盖。

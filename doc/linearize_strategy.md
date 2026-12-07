@@ -29,7 +29,7 @@ strategy = "none"
 
 成本根据改写前的 CFG 计算。每条条件跳转计一个分支。指令数包含声明、计算和显式终结指令，略过 CFG 添加的块间继续边。
 
-TOML 配置选中的函数使用 `partial_linearize` 改写。TOML 目标先做安全资格检查，再处理 `--fork-assertions`。显式的 `-P/--partial-linearize` 或 `-L/--linearize` 覆盖同名 TOML 目标，继续使用各自已有的改写方式。
+TOML 配置选中的函数先经过安全资格检查，再使用 `partial_linearize` 改写。显式的 `-P/--partial-linearize` 或 `-L/--linearize` 覆盖同名 TOML 目标，继续使用各自已有的改写方式。
 
 `verify` 默认为 `true`。设置为 `false` 会关闭 TOML 目标的自动等价验证，`--test-linearize` 可强制验证。验证须至少有一条可满足且正常完成的路径。正常结果必须为布尔真，或符号布尔结果的否定经 SMT 证明不可满足。全死路径、退出、挂起、非预期结果、反例及 SMT 错误或未知结果都不能通过验证。等价验证失败会立即结束加载。
 
