@@ -3,7 +3,7 @@ use super::*;
 use crate::executor::region_arm::{
     self, ArmJob, ArmPath, Delivery, ErrorLeaf, JoinCell, QueuedArm, RegionId, RemoteArrival, Scheduler, ThreadSlot,
 };
-use crate::smt::{ArmReplay, ArmSuffixEvent, SymRemap};
+use crate::smt::{ArmEntry, ArmReplay, ArmSuffixEvent, SymRemap};
 
 pub(super) use region_arm::ArmCell;
 pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
@@ -11,8 +11,9 @@ pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
     frame: &LocalFrame<'ir, B>,
     state: &TaskState<B>,
     region: &Region,
+    condition: Sym,
     solver: &mut Solver<B>,
-) -> Option<(Option<ThreadSlot<'a>>, Checkpoint<B>)> {
+) -> Option<(Option<ThreadSlot<'a>>, ArmEntry<B>)> {
     let limits = state.execution_limits.as_ref()?;
     if !limits.can_schedule_slices()
         || !region_arm::transferable_entry(frame)
@@ -32,7 +33,7 @@ pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
         region_arm::observe(state, "no_slot").expect("名额观察点不可失败");
         return None;
     }
-    Some((slot, region_arm::capture_arm_entry_checkpoint(solver)))
+    Some((slot, solver.complementary_arm_entry(condition)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -50,15 +51,15 @@ fn run_b<'ir, B: BV>(
     if state.stopping() {
         return Err(ExecError::ProgramStopped);
     }
-    let ArmJob { slice, checkpoint, options, mut base, pc, guard, task, mut fraction, timeout, info } = job;
+    let ArmJob { slice, entry, options, mut base, pc, guard, task, mut fraction, timeout, info } = job;
     let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.as_usize()));
     let _ = &memory_task;
     base.path_timing.start_active();
     assert_eq!(replay.options(), options);
     region_arm::observe(state, "context")?;
-    let prefix = Arc::clone(checkpoint.path_cache_parts().2);
+    let prefix = Arc::clone(entry.checkpoint().path_cache_parts().2);
     let entry_address = Arc::as_ptr(&prefix);
-    let (solver, visited) = replay.restore(checkpoint);
+    let (solver, visited) = replay.restore_entry(entry);
     if let Some((index, _)) = slice.filter(|_| diagnostics::detail_enabled()) {
         let memory = solver.memory_stats();
         eprintln!(

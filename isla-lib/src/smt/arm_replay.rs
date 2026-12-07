@@ -177,6 +177,33 @@ struct Mark {
     floating_point: bool,
 }
 
+pub(crate) struct ArmEntry<B> {
+    checkpoint: Checkpoint<B>,
+    proven_complement: Option<Sym>,
+}
+
+impl<B> ArmEntry<B> {
+    pub(crate) fn checkpoint(&self) -> &Checkpoint<B> {
+        &self.checkpoint
+    }
+}
+
+impl<B> From<Checkpoint<B>> for ArmEntry<B> {
+    fn from(checkpoint: Checkpoint<B>) -> Self {
+        Self { checkpoint, proven_complement: None }
+    }
+}
+
+impl<B: BV> Solver<'_, B> {
+    pub(crate) fn complementary_arm_entry(&mut self, condition: Sym) -> ArmEntry<B> {
+        // 在冻结入口时核对证明版本。远端重放的前缀冻结在第一臂执行之前。
+        let proven = self.validates_candidates()
+            && !self.region_queries_deferred()
+            && self.knowledge.both == Some((condition, self.knowledge.version));
+        ArmEntry { checkpoint: self.arm_entry_checkpoint(), proven_complement: proven.then_some(condition) }
+    }
+}
+
 pub(crate) struct ArmReplay<'ctx, B> {
     solver: Solver<'ctx, B>,
     marks: Vec<Mark>,
@@ -404,6 +431,22 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
 
     pub(crate) fn options(&self) -> (SolverOptions, bool) {
         self.solver.arm_context_options()
+    }
+
+    pub(crate) fn restore_entry(&mut self, entry: ArmEntry<B>) -> (&mut Solver<'ctx, B>, usize) {
+        let (_, visited) = self.restore(entry.checkpoint);
+        if let Some(condition) = entry.proven_complement {
+            // 已安装的断言和仍缓冲的断言在改绑时可能采用不同绑定。
+            // 撤销日志覆盖复用前缀和本轮重放新增的事件。
+            let rebindings = self.undo.iter().any(|item| {
+                matches!(item, DeclarationUndo::Constant(_, Some(_)) | DeclarationUndo::Function(_, Some(_)))
+            });
+            if !rebindings {
+                assert!(self.solver.validates_candidates(), "可满足性证明需要使用 SMT 的工作线程");
+                self.solver.knowledge.literal = Some((condition, false));
+            }
+        }
+        (&mut self.solver, visited)
     }
 
     pub(crate) fn restore(&mut self, point: Checkpoint<B>) -> (&mut Solver<'ctx, B>, usize) {

@@ -569,14 +569,13 @@ pub(super) fn slice_jobs<'a, 'ir: 'a, 'task, B: BV>(
         let mut base = selected;
         base.region_execution.as_mut().unwrap().verified_prefix = None;
         base.path_timing = super::super::path_timing::PathTiming::from_snapshot(arm.path_timing.fork_snapshot());
-        let checkpoint = checkpoint
-            .get_or_insert_with(|| solver.with_logical_arm(*parent, region_arm::capture_arm_entry_checkpoint))
-            .clone();
+        let checkpoint =
+            checkpoint.get_or_insert_with(|| solver.with_logical_arm(*parent, Solver::arm_entry_checkpoint)).clone();
         let job = region_arm::ArmJob {
             slice: Some((index, solver.region_queries_deferred())),
             pc: base.pc,
             base,
-            checkpoint,
+            entry: checkpoint.into(),
             options: solver.arm_context_options(),
             guard,
             task,

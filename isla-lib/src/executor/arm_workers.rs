@@ -75,7 +75,7 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
             .max_by_key(|(index, worker)| {
                 let score = match (&job, &worker.affinity) {
                     (WorkerJob::Arm(arm), Some((task, checkpoint))) if *task == arm.work.job.task => {
-                        (2, checkpoint.shared_arm_depth(&arm.work.job.checkpoint))
+                        (2, checkpoint.shared_arm_depth(arm.work.job.entry.checkpoint()))
                     }
                     // 普通任务和无公共前缀的臂优先使用尚未缓存入口的线程。
                     _ => (usize::from(worker.affinity.is_none()), 0),
@@ -189,8 +189,9 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
                 .enumerate()
                 .filter_map(|(index, job)| {
                     let WorkerJob::Arm(arm) = job else { return None };
-                    (arm.work.job.task == task)
-                        .then(|| (checkpoint.shared_arm_depth(&arm.work.job.checkpoint), std::cmp::Reverse(index)))
+                    (arm.work.job.task == task).then(|| {
+                        (checkpoint.shared_arm_depth(arm.work.job.entry.checkpoint()), std::cmp::Reverse(index))
+                    })
                 })
                 .max();
             if let Some((_, std::cmp::Reverse(index))) = best {
@@ -303,7 +304,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                             let finish = FinishGuard { cell: Arc::clone(&arm.work.cell) };
                             let failure = arm.work.failure.clone();
                             let task = arm.work.job.task;
-                            let checkpoint = arm.work.job.checkpoint.clone();
+                            let checkpoint = arm.work.job.entry.checkpoint().clone();
                             let sink = MultiForkSink {
                                 runtime: Arc::clone(self),
                                 arms: Some(arm.queue),
@@ -398,7 +399,7 @@ mod tests {
                 work: region_arm::QueuedArm {
                     job: region_arm::ArmJob {
                         slice: None,
-                        checkpoint,
+                        entry: checkpoint.into(),
                         options: (Default::default(), false),
                         base: frame.clone(),
                         pc,

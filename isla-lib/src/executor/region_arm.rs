@@ -7,7 +7,7 @@ use crate::bitvector::BV;
 use crate::error::ExecError;
 use crate::executor::frame::LocalFrame;
 use crate::smt::smtlib::Exp;
-use crate::smt::{Checkpoint, DeferredArmAssertions, Event, SliceSuffix, Solver, Sym, SymRemap};
+use crate::smt::{ArmEntry, Checkpoint, DeferredArmAssertions, Event, SliceSuffix, Solver, Sym, SymRemap};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -73,7 +73,7 @@ pub(super) struct Scheduler<'a, 'ir, B: BV> {
 pub(super) struct ArmJob<'ir, B: BV> {
     /// 已选定的循环片使用预先分支的帧和实际消费者查询模式。
     pub slice: Option<(usize, bool)>,
-    pub checkpoint: Checkpoint<B>,
+    pub entry: ArmEntry<B>,
     pub options: (crate::smt::SolverOptions, bool),
     pub base: LocalFrame<'ir, B>,
     pub pc: usize,
@@ -397,14 +397,6 @@ pub(crate) fn reserve_arm_symbols<B: BV>(
     (count != 0 && start != symbols.start).then(|| {
         SymRemap::for_region_arms(Sym::from_u32(start), vec![(region, arm, symbols.map(Sym::from_u32).collect())])
     })
-}
-
-/// 冻结远端臂的重放入口。活动父臂使用带完整到达条件的快照。
-pub(crate) fn capture_arm_entry_checkpoint<B: BV>(solver: &mut Solver<B>) -> Checkpoint<B> {
-    match solver.current_logical_arm() {
-        Some(arm) => solver.arm_error_snapshot(arm).0,
-        None => solver.arm_entry_checkpoint(),
-    }
 }
 
 /// B worker 交付给固定 A 汇合者的纯 Rust 数据。它不携带 Z3 AST、Solver 或 Context。
