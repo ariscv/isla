@@ -1,5 +1,6 @@
 //! 普通向量与带守卫写日志向量的下标语义。日志按写入时序保存。
 use super::*;
+use crate::error::LengthRetry;
 use crate::ir::{OverlayVector, VectorIndex, VectorWrite};
 use crate::primop::{bitvec_value_count, proven_symbolic_i128, smt_u64_width};
 use std::sync::Arc;
@@ -19,14 +20,15 @@ fn checked_width<B: BV>(
     n: Sym,
     len: usize,
     op: &'static str,
+    retry: LengthRetry,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<u32, ExecError> {
-    if len == 0 && op == "vector_access" {
+    if len == 0 && retry == LengthRetry::VectorAccess {
         return Err(ExecError::OutOfBounds(op));
     }
     let width = solver.length(n).expect("向量索引必须具有位宽");
-    if op == "vector_update" {
+    if retry == LengthRetry::VectorUpdate {
         assert!(matches!(width, 64 | 128), "向量写索引必须是 64 位或 128 位整数");
     }
     if len == 0 {
@@ -44,7 +46,7 @@ fn checked_width<B: BV>(
         if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
             return Err(ExecError::OutOfBounds(op));
         }
-        return Err(ExecError::SymbolicLength(op, info));
+        return Err(ExecError::SymbolicLength(op, info, retry));
     }
     Ok(width)
 }
@@ -239,7 +241,7 @@ pub(crate) fn read<B: BV>(
             VectorIndex::Concrete(i)
         }
         Val::Symbolic(n) => {
-            let width = checked_width(n, base.len(), "vector_access", solver, info)?;
+            let width = checked_width(n, base.len(), "vector_access", LengthRetry::VectorAccess, solver, info)?;
             let count = bitvec_value_count(width).map_or(base.len(), |count| count.min(base.len()));
             if let Val::OverlayVector(v) = &v {
                 // 追加或汇合时已检查过整组载荷；后续符号读只投影基值与日志。
@@ -272,8 +274,11 @@ pub(crate) fn read<B: BV>(
                 } else {
                     n
                 };
-                let i = proven_symbolic_i128(unsigned, solver, info)?
-                    .ok_or(ExecError::SymbolicLength("vector_access", info))?;
+                let i = proven_symbolic_i128(unsigned, solver, info)?.ok_or(ExecError::SymbolicLength(
+                    "vector_access",
+                    info,
+                    LengthRetry::VectorAccess,
+                ))?;
                 let i = usize::try_from(i)
                     .ok()
                     .filter(|i| *i < base.len())
@@ -305,7 +310,7 @@ pub(crate) fn update<B: BV>(
             VectorIndex::Concrete(i)
         }
         Val::Symbolic(n) => {
-            checked_width(n, base.len(), "vector_update", solver, info)?;
+            checked_width(n, base.len(), "vector_update", LengthRetry::VectorUpdate, solver, info)?;
             VectorIndex::Symbolic(n)
         }
         _ => return Err(ExecError::Type(format!("vector_update (index) {:?}", n), info)),
@@ -346,8 +351,11 @@ pub(crate) fn update<B: BV>(
                 }
             }
             VectorIndex::Symbolic(n) => {
-                let i =
-                    proven_symbolic_i128(n, solver, info)?.ok_or(ExecError::SymbolicLength("vector_update", info))?;
+                let i = proven_symbolic_i128(n, solver, info)?.ok_or(ExecError::SymbolicLength(
+                    "vector_update",
+                    info,
+                    LengthRetry::VectorUpdate,
+                ))?;
                 dense[usize::try_from(i).unwrap()] = value;
             }
         }

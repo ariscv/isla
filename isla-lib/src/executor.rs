@@ -31,6 +31,7 @@
 
 //! This module implements the core of the symbolic execution engine.
 
+use crate::error::LengthRetry;
 use crate::executor::stats::region_cost as cost;
 use crossbeam::deque::{Injector, Steal, Stealer, Worker};
 use crossbeam::queue::SegQueue;
@@ -315,6 +316,7 @@ fn check_register_index<B: BV>(
     width: u32,
     count: usize,
     operation: &'static str,
+    registers: usize,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<(), ExecError> {
@@ -335,7 +337,7 @@ fn check_register_index<B: BV>(
     let out_of_bounds_sat =
         !solver.no_smt_safety(&in_bounds, info) && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
     if in_bounds_sat && out_of_bounds_sat {
-        return Err(ExecError::SymbolicLength(operation, info));
+        return Err(ExecError::SymbolicLength(operation, info, LengthRetry::RegisterIndex { registers }));
     }
     if !in_bounds_sat {
         return Err(ExecError::Type(format!("{operation} invalid index"), info));
@@ -404,7 +406,7 @@ fn read_register_from_vector<'ir, B: BV>(
         }
         Val::Symbolic(v) => {
             if let Some(len) = solver.length(v) {
-                check_register_index(v, len, regs.len(), "read_register_from_vector", solver, info)?;
+                check_register_index(v, len, regs.len(), "read_register_from_vector", 1, solver, info)?;
                 if regs.len() == 1 {
                     ConcreteIndex(0)
                 } else {
@@ -507,7 +509,11 @@ fn read_register_from_vector<'ir, B: BV>(
                                 solver,
                                 info,
                             ),
-                            None => Err(ExecError::SymbolicLength("read_register_from_vector", info)),
+                            None => Err(ExecError::SymbolicLength(
+                                "read_register_from_vector",
+                                info,
+                                LengthRetry::RegisterIndex { registers: 1 },
+                            )),
                         };
                     }
                     Err(error) => return Err(error),
@@ -594,7 +600,7 @@ fn write_register_from_vector<'ir, B: BV>(
         }
         Val::Symbolic(v) => {
             if let Some(len) = solver.length(v) {
-                check_register_index(v, len, regs.len(), "write_register_from_vector", solver, info)?;
+                check_register_index(v, len, regs.len(), "write_register_from_vector", 2, solver, info)?;
                 if regs.len() == 1 {
                     ConcreteIndex(0)
                 } else {
@@ -615,99 +621,95 @@ fn write_register_from_vector<'ir, B: BV>(
 
     primop::sym_bits::concretize(&mut value, solver, info)?;
 
-    match index {
-        ConcreteIndex(i) => {
-            // This unwrap should be same as all register references must point to value registers
-            region_merge::record_write(local_state, regs[i], true);
-            if !shared_state.untraced_registers.contains(&regs[i]) {
-                crate::primop_util::prepare_register_event(&mut value, solver, info)?;
-                solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
-            }
-            local_state.regs.assign(regs[i], value, shared_state);
-        }
+    let mut updates: HashMap<Name, Val<B>> = HashMap::new();
+    let mut writes = Vec::new();
+    let mut initials = HashMap::new();
+    let concrete_index = match index {
+        ConcreteIndex(i) => Some(i),
         SymbolicIndex(i) => {
-            if regs.iter().any(|reg| local_state.regs.is_relaxed(*reg) || local_state.regs.has_old_writes(*reg)) {
-                // 直接拆分索引，避免读取 relaxed 历史值后将其写成未选中寄存器的最新值。
-                let index = fix_index_length(i, rib, 128, solver, info);
-                return match primop::proven_symbolic_i128(index, solver, info)? {
-                    Some(index) => write_register_from_vector(
-                        Val::I128(index),
-                        value,
-                        regs_vector,
-                        local_state,
-                        shared_state,
-                        solver,
-                        info,
-                    ),
-                    None => Err(ExecError::SymbolicLength("write_register_from_vector", info)),
-                };
-            }
-            let mut updates: HashMap<Name, Val<B>> = HashMap::new();
-            let mut writes = Vec::new();
-            for (j, reg) in regs.iter().enumerate() {
-                let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
-                    solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new(j as u64, rib)))), info)
-                });
-                let current_value = match updates.get(reg) {
-                    Some(value) => value.clone(),
-                    None => read_register(
-                        &mut local_state.regs,
-                        local_state.speculative_access.as_ref(),
-                        *reg,
-                        shared_state,
-                        solver,
-                        info,
-                    )?
-                    .unwrap()
-                    .clone(),
-                };
-                if let Some(access) = &mut local_state.speculative_access {
-                    access.initial_registers.entry(*reg).or_insert_with(|| current_value.clone());
-                }
-                let updated = match solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
-                    build_vector_ite(choice, &value, &current_value, solver, info)
-                }) {
-                    Ok(updated) => updated,
-                    Err(ExecError::NoSymbolicType | ExecError::IncompatibleMerge) => {
-                        // 所有候选准备成功后才写回，防止重试继承部分更新的寄存器。
-                        let index = fix_index_length(i, rib, 128, solver, info);
-                        return match primop::proven_symbolic_i128(index, solver, info)? {
-                            Some(index) => write_register_from_vector(
-                                Val::I128(index),
-                                value,
-                                regs_vector,
-                                local_state,
-                                shared_state,
-                                solver,
-                                info,
-                            ),
-                            None => Err(ExecError::SymbolicLength("write_register_from_vector", info)),
+            // 历史写入属于真实选中的槽位，不能作为未选中槽位的新写入交付。
+            let can_join = regs.iter().all(|reg| local_state.regs.can_join_conditional_write(*reg));
+            let prepared = if can_join {
+                (|| {
+                    for (j, &reg) in regs.iter().enumerate() {
+                        let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
+                            solver.define_const(Eq(Box::new(Var(i)), Box::new(smtlib::bits64(j as u64, rib))), info)
+                        });
+                        let current = match updates.get(&reg) {
+                            Some(value) => value.clone(),
+                            None => {
+                                let value = read_register(
+                                    &mut local_state.regs,
+                                    local_state.speculative_access.as_ref(),
+                                    reg,
+                                    shared_state,
+                                    solver,
+                                    info,
+                                )?
+                                .expect("寄存器引用必须指向已声明的寄存器")
+                                .clone();
+                                if local_state.speculative_access.is_some() {
+                                    initials.insert(reg, value.clone());
+                                }
+                                value
+                            }
                         };
+                        let updated = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
+                            build_vector_ite(choice, &value, &current, solver, info)
+                        })?;
+                        writes.push((reg, Some(Var(choice))));
+                        updates.insert(reg, updated);
                     }
-                    Err(error) => return Err(error),
-                };
-                if !shared_state.untraced_registers.contains(reg) {
-                    writes.push((*reg, choice));
+                    Ok(())
+                })()
+            } else {
+                Err(ExecError::IncompatibleMerge)
+            };
+            match prepared {
+                Ok(()) => None,
+                Err(ExecError::NoSymbolicType | ExecError::IncompatibleMerge) => {
+                    updates.clear();
+                    writes.clear();
+                    initials.clear();
+                    let index = fix_index_length(i, rib, 128, solver, info);
+                    let Some(index) = primop::proven_symbolic_i128(index, solver, info)? else {
+                        return Err(ExecError::SymbolicLength(
+                            "write_register_from_vector",
+                            info,
+                            LengthRetry::RegisterIndex { registers: 2 },
+                        ));
+                    };
+                    Some(usize::try_from(index).expect("已检查范围的寄存器索引必须可表示"))
                 }
-                updates.insert(*reg, updated);
-            }
-            // 候选更新全部准备成功后，逐槽发布同一次赋值的互斥事件。
-            if !writes.is_empty() {
-                crate::primop_util::prepare_register_event(&mut value, solver, info)?;
-                for (register, selected) in writes {
-                    solver.add_event_with_guard(
-                        Event::WriteReg(register, Vec::new(), value.clone()),
-                        Some(Var(selected)),
-                    );
-                }
-            }
-            for (reg, updated) in updates {
-                region_merge::record_write(local_state, reg, true);
-                local_state.regs.assign(reg, updated, shared_state);
+                Err(error) => return Err(error),
             }
         }
+    };
+    if let Some(i) = concrete_index {
+        let reg = regs[i];
+        writes.push((reg, None));
     }
 
+    // 同一提交点交付寄存器后态和逐槽事件，两个结果使用各自的值及守卫。
+    writes.retain(|(name, _)| !shared_state.untraced_registers.contains(name));
+    if !writes.is_empty() {
+        crate::primop_util::prepare_register_event(&mut value, solver, info)?;
+        for (reg, guard) in writes {
+            solver.add_event_with_guard(Event::WriteReg(reg, Vec::new(), value.clone()), guard);
+        }
+    }
+    if let Some(i) = concrete_index {
+        updates.insert(regs[i], value);
+    }
+    if let Some(access) = &mut local_state.speculative_access {
+        for (reg, initial) in initials {
+            access.initial_registers.entry(reg).or_insert(initial);
+        }
+    }
+    for (reg, updated) in updates {
+        region_merge::record_write(local_state, reg, true);
+        local_state.regs.assign(reg, updated, shared_state);
+    }
     Ok(())
 }
 
@@ -1831,7 +1833,9 @@ fn run_special_primop<'ir, B: BV>(
         let arg = match arg {
             Val::Symbolic(sym) => match primop::proven_symbolic_i128(sym, solver, info)? {
                 Some(len) => Val::I64(i64::try_from(len).map_err(|_| ExecError::Overflow)?),
-                None => return Err(ExecError::SymbolicLength("internal_vector_init", info)),
+                None => {
+                    return Err(ExecError::SymbolicLength("internal_vector_init", info, LengthRetry::Operands(&[0])))
+                }
             },
             value => value,
         };
@@ -2514,8 +2518,7 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 solver,
             )
         } else {
-            let width_boundary =
-                matches!(&error, ExecError::SymbolicNatural { operation: primop::sym_bits::LENGTH_BOUNDARY, .. });
+            let width_boundary = matches!(&error, ExecError::SymbolicNatural { range_established: true, .. });
             let operands = frame.local_state.expression_retry_operands.clone();
             let boundary = width_boundary || operands.is_none() && matches!(&error, ExecError::RetryCondition(..));
             let operands = if boundary { Some(Vec::new()) } else { operands };
@@ -5273,7 +5276,7 @@ mod tests {
                 memory.read(Val::Unit, merged, Val::I128(1), &mut solver, false, crate::smt::ReadOpts::default());
             eprintln!("宽地址读取：{result:?}");
             assert!(
-                matches!(result, Err(ExecError::SymbolicLength("read_mem_address", _))),
+                matches!(result, Err(ExecError::SymbolicLength("read_mem_address", _, _))),
                 "应进入地址谓词拆分而不是丢弃合法读：{result:?}"
             );
         }
@@ -5458,7 +5461,12 @@ mod tests {
 
         #[test]
         fn 地址重试必须先拆分未固定的符号长度() {
-            for op in ["read_mem_address", "write_mem_address", "read_memt_address", "write_memt_address"] {
+            for (write, tagged, op) in [
+                (false, false, "read_mem_address"),
+                (true, false, "write_mem_address"),
+                (false, true, "read_memt_address"),
+                (true, true, "write_memt_address"),
+            ] {
                 crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                 let ctx = Context::new(Config::new());
                 let mut solver = Solver::<B64>::new(&ctx);
@@ -5473,7 +5481,7 @@ mod tests {
                     ),
                     info(),
                 );
-                let index = if matches!(op, "read_memt_address" | "write_memt_address") { 1 } else { 2 };
+                let index = if tagged { 1 } else { 2 };
                 let mut operands = vec![Val::Unit; index + 2];
                 operands[index] = Val::Symbolic(address);
                 operands[index + 1] = Val::Symbolic(bytes);
@@ -5483,7 +5491,7 @@ mod tests {
                 let queue = Worker::new_lifo();
                 let mut fraction = Fraction::one();
                 assert!(symbolic_length::retry_symbolic_length(
-                    ExecError::SymbolicLength(op, info()),
+                    ExecError::memory_address_retry(write, tagged, info()),
                     &operands,
                     None,
                     TaskId::fresh(),
@@ -5529,7 +5537,7 @@ mod tests {
             let queue = Worker::new_lifo();
             let mut fraction = Fraction::one();
             symbolic_length::retry_symbolic_length(
-                ExecError::SymbolicLength("read_mem_address", info()),
+                ExecError::memory_address_retry(false, false, info()),
                 &operands,
                 None,
                 TaskId::fresh(),
@@ -5560,7 +5568,7 @@ mod tests {
                 false,
                 crate::smt::ReadOpts::default(),
             );
-            assert!(matches!(result, Err(ExecError::SymbolicLength("read_mem_address", _))));
+            assert!(matches!(result, Err(ExecError::SymbolicLength("read_mem_address", _, _))));
         }
 
         #[test]
@@ -5711,7 +5719,12 @@ mod tests {
 
         #[test]
         fn 排除区间拆分必须保留完整合法地址域() {
-            for op in ["read_mem_address", "write_mem_address", "read_memt_address", "write_memt_address"] {
+            for (write, tagged, op) in [
+                (false, false, "read_mem_address"),
+                (true, false, "write_mem_address"),
+                (false, true, "read_memt_address"),
+                (true, true, "write_memt_address"),
+            ] {
                 for bytes in [Val::I128(4), Val::I64(4), Val::Bits(B64::new(4, 8))] {
                     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                     let ctx = Context::new(Config::new());
@@ -5723,7 +5736,7 @@ mod tests {
                     )));
                     let mut frame = make_frame(vec![Instr::End]);
                     frame.memory_mut().add_excluded_region(8..16);
-                    let index = if matches!(op, "read_memt_address" | "write_memt_address") { 1 } else { 2 };
+                    let index = if tagged { 1 } else { 2 };
                     let mut operands = vec![Val::Unit; index + 2];
                     operands[index] = Val::Symbolic(address);
                     operands[index + 1] = bytes.clone();
@@ -5732,7 +5745,7 @@ mod tests {
                     let queue = Worker::new_lifo();
                     let mut fraction = Fraction::one();
                     assert!(symbolic_length::retry_symbolic_length(
-                        ExecError::SymbolicLength(op, info()),
+                        ExecError::memory_address_retry(write, tagged, info()),
                         &operands,
                         None,
                         TaskId::fresh(),
@@ -5774,14 +5787,16 @@ mod tests {
 
         #[test]
         fn 窄地址重试必须用扩展位宽比较区域上界() {
-            for op in ["read_mem_address", "write_mem_address", "read_memt_address", "write_memt_address"] {
+            for (write, tagged) in [(false, false), (true, false), (false, true), (true, true)] {
                 crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                 let ctx = Context::new(Config::new());
                 let mut solver = Solver::<B64>::new(&ctx);
-                let address = solver.declare_const(smtlib::Ty::BitVec(8), info());
+                let address = solver.declare_const(smtlib::Ty::BitVec(9), info());
+                solver.assert_eq(smtlib::Exp::Extract(8, 8, Box::new(smtlib::Exp::Var(address))), smtlib::bits64(1, 1));
                 let mut frame = make_frame(vec![Instr::End]);
+                frame.memory_mut().set_address_layout(8, crate::memory::MemoryByteOrder::Little);
                 frame.memory_mut().add_concrete_region(1..256, HashMap::new());
-                let index = if matches!(op, "read_memt_address" | "write_memt_address") { 1 } else { 2 };
+                let index = if tagged { 1 } else { 2 };
                 let mut operands = vec![Val::Unit; index + 2];
                 operands[index] = Val::Symbolic(address);
                 operands[index + 1] = Val::I128(1);
@@ -5789,7 +5804,7 @@ mod tests {
                 let queue = Worker::new_lifo();
                 let mut fraction = Fraction::one();
                 assert!(symbolic_length::retry_symbolic_length(
-                    ExecError::SymbolicLength(op, info()),
+                    ExecError::memory_address_retry(write, tagged, info()),
                     &operands,
                     None,
                     TaskId::fresh(),
@@ -5810,8 +5825,10 @@ mod tests {
                 let mut replay = Solver::from_checkpoint(&ctx, child.checkpoint);
                 replay.add(Def::Assert(outside));
                 for candidate in 0..256 {
-                    let equal =
-                        smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(address)), Box::new(smtlib::bits64(candidate, 8)));
+                    let equal = smtlib::Exp::Eq(
+                        Box::new(smtlib::Exp::Var(address)),
+                        Box::new(smtlib::bits64(256 + candidate, 9)),
+                    );
                     assert_eq!(solver.check_sat_with(&equal, info()).is_sat().unwrap(), candidate != 0);
                     assert_eq!(replay.check_sat_with(&equal, info()).is_sat().unwrap(), candidate == 0);
                 }
@@ -6003,7 +6020,12 @@ mod tests {
                 Region::SymbolicCode(0..1),
                 Region::Symbolic(0..1),
             ];
-            for op in ["read_mem_address", "write_mem_address", "read_memt_address", "write_memt_address"] {
+            for (write, tagged, op) in [
+                (false, false, "read_mem_address"),
+                (true, false, "write_mem_address"),
+                (false, true, "read_memt_address"),
+                (true, true, "write_memt_address"),
+            ] {
                 for region in &regions {
                     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                     let ctx = Context::new(Config::new());
@@ -6011,7 +6033,7 @@ mod tests {
                     let address = solver.declare_const(smtlib::Ty::BitVec(64), info());
                     let mut frame = make_frame(vec![Instr::End]);
                     frame.memory_mut().add_region(region.clone());
-                    let index = if matches!(op, "read_memt_address" | "write_memt_address") { 1 } else { 2 };
+                    let index = if tagged { 1 } else { 2 };
                     let mut operands = vec![Val::Unit; index + 2];
                     operands[index] = Val::Symbolic(address);
                     operands[index + 1] = Val::I128(1);
@@ -6020,7 +6042,7 @@ mod tests {
                     let queue = Worker::new_lifo();
                     let mut fraction = Fraction::one();
                     assert!(symbolic_length::retry_symbolic_length(
-                        ExecError::SymbolicLength(op, info()),
+                        ExecError::memory_address_retry(write, tagged, info()),
                         &operands,
                         None,
                         TaskId::fresh(),
@@ -6085,7 +6107,7 @@ mod tests {
             let queue = Worker::new_lifo();
             let mut fraction = Fraction::one();
             let result = symbolic_length::retry_symbolic_length(
-                ExecError::SymbolicLength("read_mem_address", info()),
+                ExecError::memory_address_retry(false, false, info()),
                 &[Val::Unit, Val::I128(64), Val::Symbolic(address), Val::I128(1)],
                 None,
                 TaskId::fresh(),
@@ -6097,7 +6119,7 @@ mod tests {
                 &mut solver,
                 &empty_shared_state(),
             );
-            assert!(matches!(result, Err(ExecError::SymbolicLength("read_mem_address", _))));
+            assert!(matches!(result, Err(ExecError::SymbolicLength("read_mem_address", _, _))));
             assert!(queue.is_empty(), "不支持的符号区域内部访问不得启动单点枚举");
         }
 
@@ -6420,7 +6442,7 @@ mod tests {
                 vec![Exp::Id(reg), Exp::Call(Op::Bvaccess, vec![Exp::Id(test_name(552)), Exp::Id(test_name(553))])];
             assert!(matches!(
                 symbolic_length::eval_operands(&operands, &mut frame, &shared, &mut solver, info()),
-                Err(ExecError::SymbolicLength("vector_access", _))
+                Err(ExecError::SymbolicLength("vector_access", _, _))
             ));
             solver
                 .add(Def::Assert(smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(0, 128)))));
@@ -7540,7 +7562,7 @@ mod tests {
             );
             eprintln!("索引仍可为 0，读取结果：{result:?}");
             assert!(
-                matches!(result, Err(ExecError::SymbolicLength("read_register_from_vector", location)) if location == info()),
+                matches!(result, Err(ExecError::SymbolicLength("read_register_from_vector", location, _)) if location == info()),
                 "混合索引必须触发自适应分叉，保留索引 0 的合法路径"
             );
         }
@@ -7574,7 +7596,7 @@ mod tests {
             );
             eprintln!("索引仍可为 0，写入结果：{result:?}");
             assert!(
-                matches!(result, Err(ExecError::SymbolicLength("write_register_from_vector", location)) if location == info()),
+                matches!(result, Err(ExecError::SymbolicLength("write_register_from_vector", location, _)) if location == info()),
                 "混合索引必须触发自适应分叉，保留索引 0 的合法路径"
             );
             assert_eq!(
@@ -9486,7 +9508,7 @@ mod tests {
             let drop = primop::binary_primops()["string_drop"];
             assert!(matches!(
                 drop(Val::String("abc".into()), Val::Symbolic(n), &mut solver, info()),
-                Err(ExecError::SymbolicLength("string_drop", _))
+                Err(ExecError::SymbolicLength("string_drop", _, _))
             ));
             solver.assert_eq(smtlib::Exp::Var(n), crate::primop_util::smt_i128(1));
             assert_eq!(
@@ -11889,7 +11911,7 @@ mod tests {
             assert!(access(vec.clone(), Val::I128(2), &mut solver, info()).is_err());
             assert!(matches!(
                 access(vec, index, &mut solver, info()),
-                Err(ExecError::SymbolicLength("vector_access", _))
+                Err(ExecError::SymbolicLength("vector_access", _, _))
             ));
             assert_eq!(
                 solver.check_sat_with(&smtlib::Exp::Not(Box::new(smtlib::Exp::Var(cond))), info()),
@@ -12535,7 +12557,7 @@ mod tests {
                     &mut frame,
                     info(),
                 );
-                assert!(matches!(mixed, Err(ExecError::SymbolicLength("vector_update", _))));
+                assert!(matches!(mixed, Err(ExecError::SymbolicLength("vector_update", _, _))));
                 assert!(solver
                     .check_sat_with(
                         &smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(2, index_width))),
@@ -13351,7 +13373,7 @@ fn zcaller(za, zb) {
             match primop::concretize_proven_i128(args[1].clone(), solver, info)? {
                 Val::I128(8) => Ok(Val::Bits(B64::new(0x35, 8))),
                 Val::I128(16) => Ok(Val::Bits(B64::new(0x2a, 8))),
-                Val::Symbolic(_) => Err(ExecError::SymbolicLength("custom_choice", info)),
+                Val::Symbolic(_) => Err(ExecError::SymbolicLength("zeros", info, LengthRetry::Registered)),
                 value => panic!("意外的选择值 {value:?}"),
             }
         }

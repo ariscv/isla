@@ -78,6 +78,35 @@ pub(super) fn sample_frontiers<'ir, B: BV>(
 
 type ScalarSort = (smtlib::Ty, bool);
 
+#[cfg(test)]
+#[test]
+fn loop_exit_closes_over_global_scalar_binding() {
+    use crate::bitvector::b64::B64;
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let solver = Solver::<B64>::new(&context);
+    let binding = Name::from_u32(1800);
+    let instructions = [
+        Instr::Jump(Exp::Id(binding), 3, SourceLoc::unknown()),
+        Instr::Copy(Loc::Id(binding), Exp::Bool(true), SourceLoc::unknown()),
+        Instr::Goto(0),
+        Instr::End,
+    ];
+    let mut frame = LocalFrame::new(TOP_LEVEL_LET, &[], &Ty::Unit, None, &instructions);
+    frame.lets_mut().insert(binding, UVal::Init(Val::Bool(false)));
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        join: RegionPoint::Instruction(3),
+        has_back_edge: true,
+        nodes: [1, 2].into_iter().collect(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let base = prepare_region_base(&frame, &region, 0, MergeMode::Adaptive, SourceLoc::unknown());
+    assert!(exits_always_compatible(&base, &region, &solver));
+}
+
 fn expr_sort(exp: &Exp<Name>, id_sort: &impl Fn(Name) -> Option<ScalarSort>) -> Option<ScalarSort> {
     use smtlib::Ty as Sort;
     let boolean = (Sort::Bool, false);
@@ -133,7 +162,7 @@ pub(super) fn exits_always_compatible<B: BV>(base: &LocalFrame<B>, region: &Regi
     // 已有状态可能来自外层推演。读、写寄存器必须拥有定长且非 relaxed 的基态。
     let reg_sort = |name: Name| {
         let regs = base.regs();
-        if regs.contains_key(name) && !regs.is_relaxed(name) && !regs.has_old_writes(name) {
+        if regs.contains_key(name) && regs.can_join_conditional_write(name) {
             value_sort(regs.get_last_if_initialized(name)?)
         } else {
             None
@@ -151,6 +180,10 @@ pub(super) fn exits_always_compatible<B: BV>(base: &LocalFrame<B>, region: &Regi
         } else {
             base.lets().get(&name).and_then(slot_sort)
         }
+    };
+    let destination_sort = |name| match base.vars().get(&name).or_else(|| base.lets().get(&name)) {
+        Some(slot) => slot_sort(slot),
+        None => reg_sort(name),
     };
     let expression_sort = |exp: &Exp<Name>| expr_sort(exp, &id_sort);
 
@@ -196,7 +229,7 @@ pub(super) fn exits_always_compatible<B: BV>(base: &LocalFrame<B>, region: &Regi
                 return false;
             }
             return_sort = Some(sort);
-        } else if base.lets().contains_key(&slot) || id_sort(slot) != Some(sort) {
+        } else if destination_sort(slot) != Some(sort) {
             return false;
         }
     }

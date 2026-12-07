@@ -80,14 +80,16 @@ fn continuation_contract_forwards_exception_through_local_dataflow() {
     let mut shared = empty_shared_state();
     let throwing = throwing_callee(&mut shared);
     let wrapper = shared.symtab.intern("zforward_exception");
-    let [parameter, result, flag] = [985, 986, 987].map(test_name);
+    let [parameter, result, flag, cycles] = [985, 986, 987, 988].map(test_name);
     let copy = |id, value| Instr::Copy(Loc::Id(id), value, info());
     let call = |id, function, args| Instr::Call(Loc::Id(id), false, function, args, info());
     let body = Box::leak(Box::new([
         Instr::Decl(result, Ty::Bool, info()),
         call(result, throwing, vec![Exp::Id(parameter)]),
         Instr::Init(flag, Ty::Bool, Exp::Id(HAVE_EXCEPTION), info()),
-        Instr::Jump(Exp::Id(flag), 6, info()),
+        Instr::Decl(cycles, Ty::I128, info()),
+        Instr::PrimopUnary(Loc::Id(cycles), primop::unary_primops()["get_cycle_count"], Exp::Unit, info()),
+        Instr::Jump(Exp::Id(flag), 8, info()),
         copy(RETURN, Exp::Id(result)),
         Instr::End,
         Instr::Arbitrary,

@@ -36,6 +36,7 @@
 //! so the bevhaior can be imposed later as part of the concurrency
 //! model.
 
+use crate::error::LengthRetry;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::convert::TryFrom;
@@ -447,13 +448,13 @@ impl<B: BV> Memory<B> {
         u64::MAX >> (64 - self.address_width.unwrap_or(64).min(64))
     }
 
-    fn symbolic_region_address(&self, address: Sym, solver: &Solver<B>) -> (Exp<Sym>, u32) {
+    pub(crate) fn symbolic_region_address(&self, address: Sym, solver: &Solver<B>) -> (Exp<Sym>, u32) {
         let width = solver.length(address).expect("地址必须是位向量");
-        let projected = width.min(self.address_width.unwrap_or(64)).min(64);
-        (project_address(project_address(Exp::Var(address), width, projected), projected, 64), projected)
+        let projected = width.min(self.address_width.unwrap_or(Address::BITS)).min(Address::BITS);
+        (project_address(Exp::Var(address), width, projected), projected)
     }
 
-    fn address_exp(&self, address: &Val<B>, solver: &mut Solver<B>) -> Result<Exp<Sym>, ExecError> {
+    pub(crate) fn address_exp(&self, address: &Val<B>, solver: &mut Solver<B>) -> Result<Exp<Sym>, ExecError> {
         let loc = SourceLoc::unknown();
         let exp = smt_value(address, loc)?;
         match self.address_width {
@@ -635,13 +636,13 @@ impl<B: BV> Memory<B> {
                 return Ok(Overlap::Unique(address));
             }
         }
-        self.check_region_overlap(address, addr_exp, bytes, error, regions, check_excluded, solver)
+        self.check_region_overlap(address, (addr_exp, width), bytes, error, regions, check_excluded, solver)
     }
 
     fn check_region_overlap(
         &self,
         address: Sym,
-        addr_exp: Exp<Sym>,
+        (addr_exp, width): (Exp<Sym>, u32),
         bytes: u32,
         error: ExecError,
         mut region_constraints: Vec<Exp<Sym>>,
@@ -680,7 +681,7 @@ impl<B: BV> Memory<B> {
                         let mut model = Model::new(solver);
                         model.set_complete_model(true);
                         let ModelVal::Exp(Bits64(sat_address)) = model.get_exp(&addr_exp)? else {
-                            panic!("64 位地址投影的模型值必须是 Bits64");
+                            panic!("区域地址的模型值必须可由 Address 表示");
                         };
                         sat_address.lower_u64()
                     };
@@ -688,7 +689,7 @@ impl<B: BV> Memory<B> {
                     // concrete region is actually unique, in which
                     // case the caller could choose to treat it as a
                     // concrete value.
-                    let uniqueness_constraint = Neq(Box::new(addr_exp), Box::new(bits64(sat_address, 64)));
+                    let uniqueness_constraint = Neq(Box::new(addr_exp), Box::new(bits64(sat_address, width)));
                     match solver.check_sat_with(&uniqueness_constraint, SourceLoc::unknown()) {
                         Unsat => Ok(Overlap::Unique(sat_address)),
                         Unproven(error) => Err(ExecError::Unproven(error)),
@@ -729,8 +730,7 @@ impl<B: BV> Memory<B> {
                 // 用目标地址解析区域，后端和读事件仍收到原始地址。
                 let (addr_exp, width) = self.symbolic_region_address(*address, solver);
                 let selected: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp, width).collect();
-                let split =
-                    || ExecError::SymbolicLength(if tag { "read_memt_address" } else { "read_mem_address" }, info);
+                let split = || ExecError::memory_address_retry(false, tag, info);
                 let needs_address = |region: &Region<B>| match region {
                     Region::Custom(..) => true,
                     Region::Constrained(..) => !callback_constrains || !array_reads,
@@ -747,7 +747,7 @@ impl<B: BV> Memory<B> {
                     !callback_constrains && self.regions.iter().any(|region| matches!(region, Region::Excluded(_)));
                 match self.check_region_overlap(
                     *address,
-                    addr_exp.clone(),
+                    (addr_exp.clone(), width),
                     bytes,
                     split(),
                     addressed_regions,
@@ -761,7 +761,7 @@ impl<B: BV> Memory<B> {
                             if let Region::Constrained(range, _) = region {
                                 let valid = Exp::And(
                                     Box::new(Exp::Bool(u64::from(bytes) == range.end - range.start)),
-                                    Box::new(Exp::Eq(Box::new(addr_exp.clone()), Box::new(bits64(range.start, 64)))),
+                                    Box::new(Exp::Eq(Box::new(addr_exp.clone()), Box::new(bits64(range.start, width)))),
                                 );
                                 let invalid = Exp::And(Box::new(choice.clone()), Box::new(Exp::Not(Box::new(valid))));
                                 if solver.check_sat_with(&invalid, info).is_sat()? {
@@ -790,7 +790,7 @@ impl<B: BV> Memory<B> {
                             .collect();
                         match self.check_region_overlap(
                             *address,
-                            addr_exp,
+                            (addr_exp, width),
                             bytes,
                             split(),
                             regions,
@@ -853,7 +853,7 @@ impl<B: BV> Memory<B> {
         log!(log::MEMORY, &format!("Read: {:?} {:?} {:?} {:?}", read_kind, address, bytes, tag));
         let address = replace_mixed_bits(address, solver, SourceLoc::unknown())?;
         let Val::I128(bytes) = bytes.widen_int() else {
-            return Err(ExecError::SymbolicLength("read_symbolic", SourceLoc::unknown()));
+            return Err(ExecError::SymbolicLength("read_symbolic", SourceLoc::unknown(), LengthRetry::Operands(&[])));
         };
         let bytes = u32::try_from(bytes).expect("Bytes did not fit in u32 in memory read");
         if matches!(address, Val::Bits(_) | Val::Symbolic(_)) && bytes == 0 && !tag && !opts.is_ifetch {
@@ -952,10 +952,7 @@ impl<B: BV> Memory<B> {
             Val::Symbolic(symbol) => {
                 let callback_writes =
                     self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_writes());
-                let split = ExecError::SymbolicLength(
-                    if tag.is_some() { "write_memt_address" } else { "write_mem_address" },
-                    info,
-                );
+                let split = ExecError::memory_address_retry(true, tag.is_some(), info);
                 match self.check_concrete_overlap(
                     *symbol,
                     access_bytes,
@@ -1157,32 +1154,40 @@ fn project_address(address: Exp<Sym>, width: u32, target_width: u32) -> Exp<Sym>
     }
 }
 
+/// 将半开区间裁到地址域。区间覆盖域末端时，上界无需编码为位向量。
+fn region_range_constraint(range: &Range<Address>, address: &Exp<Sym>, width: u32) -> Option<Exp<Sym>> {
+    use Exp::*;
+    let domain_end = 1u128 << width;
+    let start = u128::from(range.start);
+    let end = u128::from(range.end);
+    if start >= end || start >= domain_end {
+        return None;
+    }
+    let lower = Bvule(Box::new(bits64(range.start, width)), Box::new(address.clone()));
+    Some(if end >= domain_end {
+        lower
+    } else {
+        let upper = Bvult(Box::new(address.clone()), Box::new(bits64(range.end, width)));
+        And(Box::new(lower), Box::new(upper))
+    })
+}
+
 /// 访问起点的首个命中区域。判死区域按整个访问范围独立判断。
-fn symbolic_region_matches<'a, B>(
+pub(crate) fn symbolic_region_matches<'a, B>(
     regions: &'a [Region<B>],
     address: &'a Exp<Sym>,
     width: u32,
 ) -> impl Iterator<Item = (usize, &'a Region<B>, Exp<Sym>)> + 'a {
     let mut unmatched = Exp::Bool(true);
-    let domain_end = 1u128 << width.min(64);
-    regions
-        .iter()
-        .enumerate()
-        .filter(move |(_, region)| {
-            let range = region.region_range();
-            !matches!(region, Region::Excluded(_)) && range.start < range.end && u128::from(range.start) < domain_end
-        })
-        .map(move |(index, region)| {
-            let range = region.region_range();
-            let in_region = Exp::And(
-                Box::new(Exp::Bvule(Box::new(bits64(range.start, 64)), Box::new(address.clone()))),
-                Box::new(Exp::Bvult(Box::new(address.clone()), Box::new(bits64(range.end, 64)))),
-            );
-            let previous = std::mem::replace(&mut unmatched, Exp::Bool(true));
-            let selected = Exp::And(Box::new(previous.clone()), Box::new(in_region.clone()));
-            unmatched = Exp::And(Box::new(previous), Box::new(Exp::Not(Box::new(in_region))));
-            (index, region, selected)
-        })
+    regions.iter().enumerate().filter_map(move |(index, region)| {
+        if matches!(region, Region::Excluded(_)) {
+            return None;
+        }
+        let in_region = region_range_constraint(region.region_range(), address, width)?;
+        let selected = Exp::And(Box::new(unmatched.clone()), Box::new(in_region.clone()));
+        unmatched = Exp::And(Box::new(unmatched.clone()), Box::new(Exp::Not(Box::new(in_region))));
+        Some((index, region, selected))
+    })
 }
 
 /// 访问起点已在区域内，或沿模地址空间到区域起点的距离小于访问长度，即触碰区域。
@@ -1309,27 +1314,19 @@ fn smt_disjoint_ranges<'a, B: BV>(
     };
     let addr_size = solver.length(addr_var).expect("排除检查地址必须是位向量");
     assert!(addr_size > 0, "排除检查地址位宽必须为正");
-    let cmp_size = addr_size.min(64);
-    let addr_exp = if addr_size > 64 { Extract(63, 0, Box::new(Var(addr_var))) } else { Var(addr_var) };
-    let region_addr =
-        if cmp_size < 64 { ZeroExtend(64 - cmp_size, Box::new(addr_exp.clone())) } else { addr_exp.clone() };
-    let domain_end = 1u128 << cmp_size;
+    let cmp_size = addr_size.min(Address::BITS);
+    let addr_exp = project_address(Var(addr_var), addr_size, cmp_size);
     let mut allowed = Bool(true);
     for range in ranges {
-        // 窄地址空间无法命中域外区域，跨越域末端的区域只保留域内部分。
-        let end = u128::from(range.end).min(domain_end);
-        if u128::from(range.start) >= end {
-            continue;
-        }
-        let in_range = And(
-            Box::new(Bvule(Box::new(bits64(range.start, 64)), Box::new(region_addr.clone()))),
-            Box::new(Bvult(Box::new(region_addr.clone()), Box::new(bits64(u64::try_from(end).unwrap(), 64)))),
-        );
+        let Some(in_range) = region_range_constraint(range, &addr_exp, cmp_size) else { continue };
         let distance = Bvsub(Box::new(bits64(range.start, cmp_size)), Box::new(addr_exp.clone()));
-        let distance = if cmp_size < 64 { ZeroExtend(64 - cmp_size, Box::new(distance)) } else { distance };
         // 起点在区域内，或某个字节回绕后首先触到区域起点。
-        let overlap =
-            Or(Box::new(in_range), Box::new(Bvult(Box::new(distance), Box::new(bits64(u64::from(bytes), 64)))));
+        let close = if u128::from(bytes) >= (1u128 << cmp_size) {
+            Bool(true)
+        } else {
+            Bvult(Box::new(distance), Box::new(bits64(u64::from(bytes), cmp_size)))
+        };
+        let overlap = Or(Box::new(in_range), Box::new(close));
         allowed = And(Box::new(allowed), Box::new(Not(Box::new(overlap))));
     }
     Some(allowed)
@@ -1970,6 +1967,28 @@ mod tests {
         assert!(matches!(result, Err(ExecError::BadRead("symbolic address falls in excluded memory region"))));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(!solver.trace().to_vec().iter().any(|event| matches!(event, Event::ReadMem { .. })));
+    }
+
+    #[test]
+    fn symbolic_region_coordinates_follow_address_layout() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let mut memory = Memory::new();
+        memory.set_address_layout(12, MemoryByteOrder::Little);
+        memory.add_zero_region(0x0ff0..0x1010);
+        memory.write_byte(0x0fff, 0xa5);
+        let address = solver.declare_bitvector(20, loc);
+        solver.assert_eq(Exp::Var(address), bits64(0xabfff, 20));
+
+        let (coordinates, width) = memory.symbolic_region_address(address, &solver);
+        assert_eq!(width, 12);
+        assert_eq!(coordinates, Exp::Extract(11, 0, Box::new(Exp::Var(address))));
+        assert!(matches!(
+            memory.read(Val::Unit, Val::Symbolic(address), Val::I128(1), &mut solver, false, ReadOpts::default()),
+            Ok(Val::Bits(bits)) if bits == B64::new(0xa5, 8)
+        ));
     }
 
     #[test]

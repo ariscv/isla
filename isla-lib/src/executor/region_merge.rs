@@ -29,6 +29,16 @@ pub(super) mod specialize;
 mod suffix_limits;
 pub(super) use suffix_limits::limits_unreachable;
 
+fn continuation_destination<'a, B: BV>(
+    instr: &Instr<Name, B>,
+    dest: Option<&'a Loc<Name>>,
+    shared: &SharedState<B>,
+) -> Option<&'a Name> {
+    let Loc::Id(name) = dest? else { return None };
+    // 沿用执行器的事务边界。缺少实现的 extern 由真实执行报告。
+    (super::region_summary::direct_effect(instr, shared) != primop::Effect::HostIo).then_some(name)
+}
+
 /// 任一祖先区域拒绝时，随该次推演撤销失败任务的发布。
 pub(super) struct ArmErrorSink<'ir, 'task, B: BV> {
     tasks: Mutex<Vec<Task<'ir, 'task, B>>>,

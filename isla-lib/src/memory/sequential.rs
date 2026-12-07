@@ -212,15 +212,22 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                     Exp::Bvadd(Box::new(array_addr.clone()), Box::new(bits64(u64::from(i), self.addr_size))),
                     SourceLoc::unknown(),
                 );
-                let region_addr = project_address(Exp::Var(byte_addr), self.addr_size, 64);
-                for (region_index, region, selected) in symbolic_region_matches(regions, &region_addr, self.addr_size) {
+                let region_width = self.addr_size.min(super::Address::BITS);
+                let region_addr = project_address(Exp::Var(byte_addr), self.addr_size, region_width);
+                for (region_index, region, selected) in symbolic_region_matches(regions, &region_addr, region_width) {
                     let initial_byte = if let Region::Concrete(_, contents) = region {
                         let mut initial_byte = bits64(0, 8);
                         let mut entries: Vec<_> = contents.iter().collect();
                         entries.sort_unstable_by_key(|(address, _)| **address);
                         for (&address, &value) in entries {
+                            if u128::from(address) >= (1u128 << region_width) {
+                                continue;
+                            }
                             initial_byte = Exp::Ite(
-                                Box::new(Exp::Eq(Box::new(region_addr.clone()), Box::new(bits64(address, 64)))),
+                                Box::new(Exp::Eq(
+                                    Box::new(region_addr.clone()),
+                                    Box::new(bits64(address, region_width)),
+                                )),
                                 Box::new(bits64(u64::from(value), 8)),
                                 Box::new(initial_byte),
                             );
@@ -248,17 +255,12 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                                 value
                             });
                             // 生成器位向量的字节位置沿用目标字节序。
-                            let offset = Exp::Bvmul(
-                                Box::new(Exp::Bvsub(Box::new(region_addr.clone()), Box::new(bits64(range.start, 64)))),
-                                Box::new(bits64(8, 64)),
+                            let offset =
+                                Exp::Bvsub(Box::new(region_addr.clone()), Box::new(bits64(range.start, region_width)));
+                            let shift = Exp::Bvmul(
+                                Box::new(project_address(offset, region_width, width)),
+                                Box::new(bits64(8, width)),
                             );
-                            let shift = if width > 64 {
-                                Exp::ZeroExtend(width - 64, Box::new(offset))
-                            } else if width < 64 {
-                                Exp::Extract(width - 1, 0, Box::new(offset))
-                            } else {
-                                offset
-                            };
                             let shift = match self.byte_order {
                                 MemoryByteOrder::Little => shift,
                                 MemoryByteOrder::Big => {

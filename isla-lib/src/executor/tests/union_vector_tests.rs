@@ -154,7 +154,7 @@ fn union_vector_unsupported_payload_uses_original_index_retry() {
     let mut frame = make_frame(vec![Instr::End]);
     assert!(matches!(
         primop::vector_access(initial.clone(), Val::Symbolic(index), &mut solver, info()),
-        Err(ExecError::SymbolicLength("vector_access", _))
+        Err(ExecError::SymbolicLength("vector_access", _, _))
     ));
     assert!(matches!(
         primop::vector_update(
@@ -163,7 +163,7 @@ fn union_vector_unsupported_payload_uses_original_index_retry() {
             &mut frame,
             info()
         ),
-        Err(ExecError::SymbolicLength("vector_update", _))
+        Err(ExecError::SymbolicLength("vector_update", _, _))
     ));
     solver.assert_eq(S::Var(index), smt_i128(1));
     assert_eq!(
@@ -436,11 +436,11 @@ fn union_vector_bounds_keep_old_errors_for_all_index_widths() {
         solver.assert(S::Bvule(Box::new(S::Var(n)), Box::new(if width == 64 { smt_i64(2) } else { smt_i128(2) })));
         assert!(matches!(
             primop::vector_access(initial.clone(), Val::Symbolic(n), &mut solver, info()),
-            Err(ExecError::SymbolicLength("vector_access", _))
+            Err(ExecError::SymbolicLength("vector_access", _, _))
         ));
         assert!(matches!(
             primop::vector_update(vec![initial, Val::Symbolic(n), empty()], &mut solver, &mut frame, info()),
-            Err(ExecError::SymbolicLength("vector_update", _))
+            Err(ExecError::SymbolicLength("vector_update", _, _))
         ));
         for value in 0..3 {
             assert!(solver

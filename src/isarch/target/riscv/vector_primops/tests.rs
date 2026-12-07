@@ -194,7 +194,7 @@ fn isla_read_vreg_requires_unique_symbolic_num_elem() -> Result<(), ExecError> {
 
     assert!(matches!(
         isla_read_vreg_internal(args.clone(), &mut solver, SourceLoc::unknown()),
-        Err(ExecError::SymbolicLength("isla_read_vreg", _))
+        Err(ExecError::SymbolicLength("isla_read_vreg", _, _))
     ));
     solver.assert_eq(Exp::Var(num_elem), smt_i128(2));
     match isla_read_vreg_internal(args, &mut solver, SourceLoc::unknown())? {
@@ -381,7 +381,7 @@ fn isla_mask_from_low_bits_requires_unique_len_without_template() -> Result<(), 
         vec![Val::Symbolic(num_elem), Val::Symbolic(vm), Val::Bits(B64::BIT_ONE), Val::Bits(B64::new(0b10101, 8))];
     assert!(matches!(
         isla_mask_from_low_bits_internal(args.clone(), &mut solver, SourceLoc::unknown()),
-        Err(ExecError::SymbolicLength("isla_mask_from_low_bits", _))
+        Err(ExecError::SymbolicLength("isla_mask_from_low_bits", _, _))
     ));
     solver.assert_eq(Exp::Var(num_elem), smt_i128(3));
     match isla_mask_from_low_bits_internal(args, &mut solver, SourceLoc::unknown())? {

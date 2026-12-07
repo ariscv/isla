@@ -1,5 +1,6 @@
 //! 有限全域查表和 exclusive 前缀计数。接口只描述数学运算，表由调用者提供。
 use super::*;
+use crate::error::LengthRetry;
 
 /// K位无符号索引选择2^K项中的一项，vector下标0对应索引0。
 /// 要求K>0、表长恰为2^K、表项为同一正位宽；域不匹配直接报类型错误。
@@ -76,7 +77,7 @@ pub(super) fn prefix_popcount<B: BV>(
         Val::Symbolic(_) => {
             let width = int_exp_128(&output_width, solver, "prefix_popcount output width", info)?;
             let Some(cap) = sym_bits::output_width_cap(&width, 1, "prefix_popcount", solver, info)? else {
-                return Err(ExecError::SymbolicLength("prefix_popcount", info));
+                return Err(ExecError::SymbolicLength("prefix_popcount", info, LengthRetry::Operands(&[1])));
             };
             (cap, Some(width))
         }

@@ -523,7 +523,7 @@ fn default_vector_bounds_keep_errors_limits_and_incremental_scope() {
         let values = Val::Vector(vec![Val::I128(10), Val::I128(20)]);
         assert!(matches!(
             crate::primop::vector_access(values.clone(), Val::Symbolic(index), &mut solver, info),
-            Err(ExecError::SymbolicLength("vector_access", _))
+            Err(ExecError::SymbolicLength("vector_access", _, _))
         ));
         let tx = solver.start_transaction();
         solver.assert(Eq(Box::new(Var(index)), Box::new(crate::primop_util::smt_i128(-1))));

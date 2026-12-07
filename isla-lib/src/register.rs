@@ -652,6 +652,10 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         matches!(self.map.get(&id).expect("register must exist").read_old_if_initialized(), Some(writes) if !writes.is_empty())
     }
 
+    pub(crate) fn can_join_conditional_write(&self, id: Name) -> bool {
+        !self.is_relaxed(id) && !self.has_old_writes(id)
+    }
+
     pub fn assign(&mut self, id: Name, v: Val<B>, shared_state: &SharedState<'ir, B>) {
         if let Some(reg) = cost::make_mut(&mut self.map).get_mut(&id) {
             reg.write(v)

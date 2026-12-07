@@ -1,7 +1,6 @@
 //! 沿控制流和调用栈追踪各臂的变长值，直到活跃值恢复定宽。
 use super::*;
 use crate::ir::regions::{expression_reads_values, instruction_operands, RegionCfg, RegionOptions};
-use crate::primop::Effect;
 use std::collections::BTreeSet;
 
 struct Join<'ir, B> {
@@ -58,18 +57,19 @@ struct Scan<'a, 'ir, B> {
     shared: &'a SharedState<'ir, B>,
     summaries: &'a HashMap<Name, FunctionEffect>,
     assumptions: &'a HashMap<Name, Vec<(Vec<Val<B>>, Val<B>)>>,
+    globals: HashSet<Name>,
     wrappers: HashMap<Name, bool>,
 }
 
 impl<'ir, B: BV> Scan<'_, 'ir, B> {
-    fn pure_wrapper(&mut self, name: Name) -> bool {
-        if let Some(pure) = self.wrappers.get(&name) {
-            return *pure;
+    fn reachable_wrapper(&mut self, name: Name) -> bool {
+        if let Some(reachable) = self.wrappers.get(&name) {
+            return *reachable;
         }
         if self.shared.trace_functions.contains(&name)
             || self.shared.probes.contains(&name)
             || self.assumptions.contains_key(&name)
-            || !self.summaries.get(&name).is_some_and(|s| s.effect == Effect::Pure && !s.non_returning)
+            || !self.summaries.get(&name).is_some_and(|s| !s.non_returning)
         {
             return false;
         }
@@ -77,10 +77,11 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
         // 在遍历子调用前标记；遇到递归边时不能证明包装有限。
         self.wrappers.insert(name, false);
         let mut locals = HashSet::from([RETURN]);
-        let initialized: HashSet<_> = params.iter().map(|(name, _)| *name).collect();
-        locals.extend(initialized.iter().copied());
+        let params: HashSet<_> = params.iter().map(|(name, _)| *name).collect();
+        locals.extend(params.iter().copied());
+        let initialized = params.into_iter().chain(self.globals.iter().copied()).collect();
         let cfg = RegionCfg::new(body, RegionOptions::default());
-        let pure = cfg.topological_order(&cfg.reachable_instructions()).is_some_and(|order| {
+        let reachable = cfg.topological_order(&cfg.reachable_instructions()).is_some_and(|order| {
             let mut states = HashMap::from([(0, WidthValues { locals, initialized, ..Default::default() })]);
             let mut returned = false;
             for pc in order {
@@ -102,12 +103,11 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
             }
             returned
         });
-        self.wrappers.insert(name, pure);
-        pure
+        self.wrappers.insert(name, reachable);
+        reachable
     }
 
-    /// 仅接受确定执行的局部计算。普通推演允许的内存读、断言与寄存器访问
-    /// 禁止进入这个延续，因为原定出口后只应重复执行纯计算。
+    /// 追踪目的槽的数据依赖。符号状态和事件随实际执行的臂交给区域事务。
     fn step(
         &mut self,
         instr: &Instr<Name, B>,
@@ -129,26 +129,13 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                 *name
             }
             _ => {
-                let Loc::Id(name) = dest? else { return None };
-                if !locals.contains(name) {
-                    return None;
-                }
-                match instr {
-                    Instr::Copy(..) => (),
-                    Instr::PrimopUnary(_, f, ..) if primop::unary_effect(*f) == Some(Effect::Pure) => (),
-                    Instr::PrimopBinary(_, f, ..) if primop::binary_effect(*f) == Some(Effect::Pure) => (),
-                    Instr::PrimopVariadic(_, f, ..) if self.shared.variadic_effect(*f) == Some(Effect::Pure) => (),
-                    Instr::Call(_, _, callee, args, ..)
-                        if !self.shared.functions.contains_key(callee)
-                            && self.shared.type_info.union_ctors.contains(callee)
-                            && args.len() == 1 =>
-                    {
-                        ()
+                let name = *continuation_destination(instr, dest, self.shared)?;
+                if let Instr::Call(_, _, callee, ..) = instr {
+                    if self.shared.functions.contains_key(callee) && !self.reachable_wrapper(*callee) {
+                        return None;
                     }
-                    Instr::Call(_, _, callee, ..) if self.pure_wrapper(*callee) => (),
-                    _ => return None,
                 }
-                *name
+                name
             }
         };
         let mut inputs = HashSet::new();
@@ -191,7 +178,14 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
         } else {
             values.depends_on_width.remove(&name);
         }
-        if depends && !values.fixed.contains(&name) {
+        let fixed = values.fixed.contains(&name)
+            || (!values.locals.contains(&name)
+                && self
+                    .shared
+                    .registers
+                    .get(&name)
+                    .is_some_and(|ty| fixed_width(ty, &self.shared.type_info, &mut HashSet::new())));
+        if depends && !fixed {
             values.tainted.insert(name);
             values.dirty.insert(name);
         } else {
@@ -218,6 +212,7 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                 .iter()
                 .filter_map(|(name, val)| matches!(val, UVal::Init(_)).then_some(*name))
                 .chain(tainted.iter().copied())
+                .chain(self.globals.iter().filter(|name| !site.vars().contains_key(name)).copied())
                 .collect();
             // 返回目的槽在快照里仍是调用前的内容；实际返回会初始化它。
             let types = self
@@ -251,10 +246,16 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                 };
                 loop {
                     let instr = site.instrs.get(pc)?;
-                    values.depends_on_width.retain(|name| !analysis.slot_unused_at(pc, *name));
-                    values.tainted.retain(|name| !analysis.slot_unused_at(pc, *name));
+                    values
+                        .depends_on_width
+                        .retain(|name| !values.locals.contains(name) || !analysis.slot_unused_at(pc, *name));
+                    values.tainted.retain(|name| !values.locals.contains(name) || !analysis.slot_unused_at(pc, *name));
                     if values.tainted.is_empty() {
-                        let dead = values.dirty.into_iter().filter(|name| analysis.slot_unused_at(pc, *name)).collect();
+                        let dead = values
+                            .dirty
+                            .into_iter()
+                            .filter(|name| values.locals.contains(name) && analysis.slot_unused_at(pc, *name))
+                            .collect();
                         return Some(Ok((pc, nodes, dead)));
                     }
                     if !inside_parent(pc) || !nodes.insert(pc) {
@@ -408,7 +409,9 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
     }
 
     let summaries = state.effect_summaries(shared);
-    let mut scan = Scan { shared, summaries, assumptions: &frame.function_assumptions, wrappers: HashMap::new() };
+    let globals = frame.lets().keys().copied().chain(frame.regs().iter().map(|(name, _)| *name)).collect();
+    let mut scan =
+        Scan { shared, summaries, assumptions: &frame.function_assumptions, globals, wrappers: HashMap::new() };
     let mut scan_origin = frame.clone();
     if same_producer {
         // 同一指令继续枚举剩余长度，由最外层一次性推进全部具体宽度。

@@ -600,7 +600,7 @@ fn fill_uses_arm_length_bounds_without_selecting_a_width() -> Result<(), ExecErr
         solver.rollback_transaction(check);
     }
     solver.rollback_transaction(branch);
-    assert!(matches!(zeros(Val::Symbolic(len), &mut solver, info), Err(ExecError::SymbolicLength("zeros", _))));
+    assert!(matches!(zeros(Val::Symbolic(len), &mut solver, info), Err(ExecError::SymbolicLength("zeros", _, _))));
     Ok(())
 }
 
