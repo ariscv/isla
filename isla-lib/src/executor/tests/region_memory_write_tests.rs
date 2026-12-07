@@ -1506,6 +1506,12 @@ fn add_symbolic_device(frame: &mut LocalFrame<'_, B64>, solver: &mut Solver<B64>
         .add_region(crate::memory::Region::Custom(BASE..BASE + 1, Box::new(symbolic_device(solver, None))));
 }
 
+pub(super) fn add_symbolic_device_with_invalid_sort(frame: &mut LocalFrame<'_, B64>, symbol: Sym) {
+    let slot = crate::memory::SymbolicMemorySlot::new("ordinary", smtlib::Ty::BitVec(8), symbol);
+    let device = SymbolicWriteDevice(vec![slot], None);
+    frame.memory_mut().add_region(crate::memory::Region::Custom(BASE..BASE + 1, Box::new(device)));
+}
+
 fn symbolic_device(solver: &mut Solver<B64>, change: Option<LayoutChange>) -> SymbolicWriteDevice {
     let slots = [("ordinary", 0x11), ("exclusive", 0x22)]
         .into_iter()

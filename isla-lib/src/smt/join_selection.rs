@@ -1291,6 +1291,48 @@ mod tests {
 
     #[cfg(not(feature = "smtperf"))]
     #[test]
+    fn arm_entry_releases_lazy_choice_registration_after_rebinding_and_prefix_rollback() {
+        configure_tastic(Tactic::Qfaufbv);
+        let parent_ctx = Context::new(Config::new());
+        let ctx = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&parent_ctx);
+        let guard = parent.declare_const(Ty::Bool, loc);
+        let prefix = parent.arm_entry_checkpoint();
+        let left = parent.declare_const(Ty::BitVec(8), loc);
+        let right = parent.declare_const(Ty::BitVec(8), loc);
+        let joined = entry_join(&mut parent, guard, left, right);
+
+        let observer = Solver::<B64>::new(&ctx);
+        let mut replay = ArmReplay::new(&ctx);
+        let (solver, _) = replay.restore(parent.arm_entry_checkpoint());
+        let guard_ast = solver.decls[&guard].raw_ast();
+        let mut selection = solver.live_branch_selection(&Exp::Var(guard), true);
+        assert_eq!(solver.select_join_symbol(joined, &mut selection), left);
+        let selector = solver.decls[&joined].join.selector.as_ref().unwrap();
+        assert!(selector.value.get().is_some_and(Option::is_some));
+        assert!(matches!(&selector.guard, SelectorGuard::Entry { activated, .. } if !activated.get()));
+        assert_eq!(solver.arm_entry_z3.join_selectors.registered.get(), 0);
+        assert!(observer.entry_join_guard(&guard_ast).is_none());
+
+        solver.add(Def::DefineConst(left, smtlib::bits64(42, 8)));
+        let selector = solver.decls[&joined].join.selector.as_ref().unwrap();
+        assert!(matches!(&selector.guard, SelectorGuard::Entry { activated, .. } if activated.get()));
+        assert_eq!(solver.arm_entry_z3.join_selectors.registered.get(), 0);
+        assert_eq!(observer.entry_join_guard(&guard_ast).map(|ast| ast.z3_ast), Some(guard_ast.z3_ast));
+        drop(selection);
+        replay.finish();
+
+        let (solver, _) = replay.restore(prefix);
+        assert!(!solver.decls.contains_key(&joined));
+        assert_eq!(solver.decls[&guard].raw_ast().z3_ast, guard_ast.z3_ast);
+        assert!(observer.entry_join_guard(&guard_ast).is_none());
+        assert!(ctx.join_selectors.borrow().is_empty());
+        replay.finish();
+    }
+
+    #[cfg(not(feature = "smtperf"))]
+    #[test]
     fn arm_entry_distinguishes_replaced_guard_relations_on_the_same_binding() {
         configure_tastic(Tactic::Qfaufbv);
         let parent_ctx = Context::new(Config::new());

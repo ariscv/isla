@@ -24,9 +24,10 @@ fn arm_entry_specialize_branch_skips_dead_historical_entry_guards() {
     let history: Vec<_> = (0..20).map(|_| join(&mut parent).0).collect();
     let (live_guard, live) = join(&mut parent);
     let unrelated = parent.declare_const(smtlib::Ty::Bool, info());
+    let mut frame = make_frame(vec![Instr::End]);
+    install_seq_memory(frame.memory_mut(), 64, &mut parent, false);
     let mut replay = ArmReplay::new(&worker);
     let (solver, _) = replay.restore(parent.arm_entry_checkpoint());
-    let mut frame = make_frame(vec![Instr::End]);
     let name = test_name(950);
     frame.vars_mut().insert(name, UVal::Init(Val::Symbolic(live)));
     Arc::make_mut(&mut frame.local_state).regs.insert(name, false, UVal::Init(Val::Symbolic(left)));
@@ -51,6 +52,31 @@ fn arm_entry_specialize_branch_skips_dead_historical_entry_guards() {
     assert!(solver.test_is_entry_join_guard(history[0]));
     assert_eq!(solver.test_entry_selector_counts(), (21, before + 21));
     replay.finish();
+}
+
+#[test]
+fn specialize_branch_validates_memory_before_selecting_local_value() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let guard = solver.declare_const(smtlib::Ty::Bool, info());
+    let invalid_byte = solver.declare_const(smtlib::Ty::Bool, info());
+    let left = solver.declare_const(smtlib::Ty::BitVec(8), info());
+    let right = solver.declare_const(smtlib::Ty::BitVec(8), info());
+    let join = solver.fresh();
+    let term = Term::Ite(Box::new(Term::Var(guard)), Box::new(Term::Var(left)), Box::new(Term::Var(right)));
+    solver.add_join_definition(smtlib::Def::DefineConst(join, term), false, info());
+
+    let mut frame = make_frame(vec![Instr::End]);
+    super::region_memory_write_tests::add_symbolic_device_with_invalid_sort(&mut frame, invalid_byte);
+    frame.vars_mut().insert(test_name(950), UVal::Init(Val::Symbolic(join)));
+    let local = Arc::clone(&frame.local_state);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        region_merge::specialize::branch(&mut frame, &mut solver, &Term::Var(guard), true);
+    }))
+    .expect_err("特化局部变量前必须校验符号内存槽位");
+    assert!(panic.downcast_ref::<String>().unwrap().contains("内存槽位 ordinary 的 SMT 类型与注册类型不符"));
+    assert!(Arc::ptr_eq(&local, &frame.local_state));
 }
 
 #[test]

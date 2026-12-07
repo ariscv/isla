@@ -38,13 +38,8 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
     }
 
     let mut selection = solver.live_branch_selection(guard, truth);
-    if frame.memory.any_symbolic_state(|slot| solver.choice_matches_selection(slot.symbol, &selection)) {
-        frame.memory.validate_symbolic_state(solver);
-        crate::memory::Memory::map_symbolic_state(&mut frame.memory, |slot| {
-            solver.select_join_symbol(slot.symbol, &mut selection)
-        });
-    }
-
+    let memory_matches =
+        frame.memory.any_symbolic_state(|slot| solver.choice_matches_selection(slot.symbol, &selection));
     let matches = |value: &Val<B>| val_matches(value, solver, &selection);
     let cycles_match = local.cycles.as_ref().is_some_and(matches);
     let vars_match = binding_values(&local.vars).any(matches);
@@ -52,7 +47,20 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
     let regs_match = local.regs.any_value(matches);
     let expressions_match =
         local.expression_values.values().chain(local.expression_retry_operands.iter().flatten()).any(matches);
-    if cycles_match || vars_match || lets_match || regs_match || expressions_match {
+    let local_matches = cycles_match || vars_match || lets_match || regs_match || expressions_match;
+    let stack_matches = frame.stack_vars.iter().any(|bindings| binding_values(bindings).any(matches));
+    let pending_matches = frame.pending_retry_operand.as_ref().is_some_and(|(_, value)| matches(value));
+    if !(memory_matches || local_matches || stack_matches || pending_matches) {
+        return;
+    }
+
+    frame.memory.validate_symbolic_state(solver);
+    if memory_matches {
+        crate::memory::Memory::map_symbolic_state(&mut frame.memory, |slot| {
+            solver.select_join_symbol(slot.symbol, &mut selection)
+        });
+    }
+    if local_matches {
         let local = cost::make_mut(&mut frame.local_state);
         if cycles_match {
             select_value(local.cycles.as_mut().unwrap(), solver, &mut selection);
@@ -94,8 +102,7 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
         }
     }
 
-    if frame.stack_vars.iter().any(|bindings| binding_values(bindings).any(|val| val_matches(val, solver, &selection)))
-    {
+    if stack_matches {
         for bindings in Arc::make_mut(&mut frame.stack_vars) {
             if binding_values(bindings).any(|val| val_matches(val, solver, &selection)) {
                 for slot in Arc::make_mut(bindings).values_mut() {
@@ -106,10 +113,9 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
             }
         }
     }
-    if let Some((_, value)) = &mut frame.pending_retry_operand {
-        if val_matches(value, solver, &selection) {
-            select_value(value, solver, &mut selection);
-        }
+    if pending_matches {
+        let (_, value) = frame.pending_retry_operand.as_mut().unwrap();
+        select_value(value, solver, &mut selection);
     }
 }
 
