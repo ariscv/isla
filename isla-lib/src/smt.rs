@@ -4785,7 +4785,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             purpose,
             query::QueryPurpose::EntryBranchFeasibility(_) | query::QueryPurpose::PrefixGroupFeasibility
         ) {
-            if let Some(result) = self.repeated_field_witness(Some(&ast), &assumptions, info) {
+            if let Some(result) = self.repeated_field_witness(Some(&ast), &assumptions, started, info) {
                 if result == Sat {
                     self.knowledge.literal = dedup::literal(exp);
                 }
@@ -4968,7 +4968,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         if self.transaction_depth() == 0 {
-            if let Some(result) = self.repeated_field_witness(None, &assumptions, info) {
+            if let Some(result) = self.repeated_field_witness(None, &assumptions, started, info) {
                 return result;
             }
         }

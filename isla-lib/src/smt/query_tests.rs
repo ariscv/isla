@@ -1342,9 +1342,12 @@ fn repeated_field_constraints_supply_a_verified_reachability_witness() {
                 solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(word)))), Box::new(smtlib::bits64(2, 2))));
             }
             let eq = |word, n| Eq(Box::new(Var(word)), Box::new(smtlib::bits64(n, 12)));
-            let guard = words.iter().map(|&word| eq(word, 1)).reduce(|a, b| Or(Box::new(a), Box::new(b))).unwrap();
+            let other = solver.declare_bitvector(12, info);
+            let guard = words.iter().fold(eq(other, 1), |guard, &word| Or(Box::new(guard), Box::new(eq(word, 1))));
             let main = solver.z3_solver as usize;
+            let before = z3_timeout::test_query_count();
             assert_eq!(solver.check_sat_with_strategy(&guard, info, purpose), Sat);
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
             assert_ne!(z3_timeout::last_solver_query().0, main, "在独立子问题中求见证");
             assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(true));
             let required = eq(words[7], 3);
@@ -1419,6 +1422,135 @@ fn repeated_fields_include_the_first_inputs_in_a_verified_group_witness() {
             solver.rollback_transaction(tx);
         });
         assert_eq!(solver.check_sat_with(&eq(words[0], 0), info), Sat);
+    });
+}
+
+#[test]
+fn repeated_field_witness_miss_runs_the_complete_query_once() {
+    in_default_process("repeated_field_witness_miss_runs_the_complete_query_once", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for required in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let words: Vec<_> = (0..8).map(|_| solver.declare_bitvector(12, info)).collect();
+            for &word in &words {
+                solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(word)))), Box::new(smtlib::bits64(2, 2))));
+            }
+            let eq = |sym, n| Eq(Box::new(Var(sym)), Box::new(smtlib::bits64(n, 12)));
+            let guard = Or(Box::new(eq(words[0], 0)), Box::new(eq(words[7], 0)));
+            let nonzero = eq(words[0], 1);
+            let transaction = required.then(|| solver.start_transaction_with_guard(Some(nonzero.clone())));
+            let before = z3_timeout::test_query_count();
+            let result = if required {
+                solver.check_region_prefix_candidate(&guard, info)
+            } else {
+                test_queries::with_results([Some(Z3_L_UNDEF)], || solver.check_region_prefix_candidate(&guard, info))
+            };
+            assert_eq!(result, Sat);
+            assert_eq!(z3_timeout::test_query_count() - before, if required { 1 } else { 2 });
+            assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1));
+            assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(true));
+            if let Some(transaction) = transaction {
+                assert_eq!(solver.cached_bool_value(&nonzero).unwrap(), Some(true));
+                solver.rollback_transaction(transaction);
+            }
+        }
+    });
+}
+
+#[test]
+fn repeated_field_witness_skips_an_expired_caller_budget() {
+    in_default_process("repeated_field_witness_skips_an_expired_caller_budget", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let fields: Vec<_> = (0..8).map(|_| solver.declare_bitvector(12, info)).collect();
+        for &field in &fields {
+            solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(field)))), Box::new(smtlib::bits64(2, 2))));
+        }
+        let goal = solver.translate_exp(&Eq(Box::new(Var(fields[0])), Box::new(smtlib::bits64(0, 12))));
+        let before = z3_timeout::test_query_count();
+        let expired = Instant::now() - Duration::from_secs(2);
+        assert_eq!(solver.repeated_field_witness(Some(&goal), &[goal.z3_ast], expired, info), None);
+        assert_eq!(z3_timeout::test_query_count(), before);
+        assert!(!solver.has_stashed_model());
+        assert_eq!(solver.repeated_field_witness(Some(&goal), &[goal.z3_ast], Instant::now(), info), Some(Sat));
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+    });
+}
+
+#[test]
+fn repeated_field_witness_stops_before_a_native_query() {
+    in_default_process("repeated_field_witness_stops_before_a_native_query", || {
+        use crate::executor::program_control::{CheckScope, ProgramControl};
+
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let fields: Vec<_> = (0..8).map(|_| solver.declare_bitvector(12, info)).collect();
+        for &field in &fields {
+            solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(field)))), Box::new(smtlib::bits64(2, 2))));
+        }
+        let guard = solver.declare_const(smtlib::Ty::Bool, info);
+        let goal = solver.translate_exp(&Exp::Var(guard));
+        let before = z3_timeout::test_query_count();
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert_eq!(
+            solver.repeated_field_witness(Some(&goal), &[goal.z3_ast], Instant::now(), info),
+            Some(Error(SmtError::ProgramStopped))
+        );
+        assert_eq!(z3_timeout::test_query_count(), before);
+        assert!(!solver.has_stashed_model());
+        drop(checks);
+        drop(control);
+    });
+}
+
+#[test]
+fn repeated_field_witness_stops_during_a_native_query() {
+    in_default_process("repeated_field_witness_stops_during_a_native_query", || {
+        use crate::executor::program_control::{CheckScope, ProgramControl};
+
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let fields: Vec<_> = (0..8).map(|_| solver.declare_bitvector(12, info)).collect();
+        for &field in &fields {
+            solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(field)))), Box::new(smtlib::bits64(2, 2))));
+        }
+        let zero = Eq(Box::new(Var(fields[0])), Box::new(smtlib::bits64(0, 12)));
+        let hard = entry_hard_target(&mut solver, info);
+        let guard = And(Box::new(zero), Box::new(hard));
+        let mut control = ProgramControl::install();
+        control.set_timeout(Instant::now(), Duration::ZERO);
+        let checks = CheckScope::enter(true);
+        enable_native_check_count();
+        let before = z3_timeout::test_query_count();
+        std::thread::scope(|scope| {
+            let (finished, done) = std::sync::mpsc::channel();
+            let waiter = scope.spawn(move || {
+                while native_check_count() == 0 {
+                    if done.recv_timeout(Duration::from_millis(1)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                }
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            });
+            let result = solver.check_region_prefix_candidate(&guard, info);
+            finished.send(()).ok();
+            waiter.join().unwrap();
+            assert_eq!(result, Error(SmtError::ProgramStopped));
+        });
+        assert_eq!(native_check_count(), 1);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        let (checked, assumptions) = z3_timeout::last_solver_query();
+        assert_ne!(checked, solver.z3_solver as usize);
+        assert_eq!(assumptions, 0);
+        assert!(!solver.has_stashed_model());
+        drop(checks);
+        drop(control);
     });
 }
 
@@ -1573,7 +1705,7 @@ fn repeated_fields_use_a_divisor_from_small_premises() {
             let tx = solver.start_transaction_with_guard(Some(choice(7)));
             let before = z3_timeout::test_query_count();
             assert_eq!(solver.check_region_prefix_candidate(&goal, info), Sat);
-            assert_eq!(z3_timeout::test_query_count() - before, 2, "先求小前提试值，再核验完整原式");
+            assert_eq!(z3_timeout::test_query_count() - before, 1, "种子模型已满足完整公式，直接交付");
             assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
             assert_eq!(solver.cached_bool_value(&choice(7)).unwrap(), Some(true));
             assert_eq!(solver.check_region_prefix_candidate(&choice(3), info), Unsat);
@@ -1582,12 +1714,19 @@ fn repeated_fields_use_a_divisor_from_small_premises() {
         assert_eq!(solver.check_sat_with(&choice(3), info), Sat);
         let mut path = Solver::from_checkpoint(&ctx, checkpoint(&mut solver));
         path.assert(choice(7));
-        path.assert(goal.clone());
+        let extra = path.declare_bitvector(12, info);
+        let sum = (0..160).fold(Var(extra), |sum, _| {
+            let input = path.declare_bitvector(12, info);
+            Bvadd(Box::new(sum), Box::new(Var(input)))
+        });
+        let payload = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 12)));
+        path.assert(And(Box::new(goal.clone()), Box::new(payload.clone())));
         let before = z3_timeout::test_query_count();
         assert_eq!(path.check_sat(info), Sat);
         assert_eq!(z3_timeout::test_query_count() - before, 2, "普通路径也从小前提取得除数，然后验真完整模型");
         assert_eq!(path.cached_bool_value(&choice(7)).unwrap(), Some(true));
         assert_eq!(path.cached_bool_value(&goal).unwrap(), Some(true));
+        assert_eq!(path.cached_bool_value(&payload).unwrap(), Some(true));
     });
 }
 
