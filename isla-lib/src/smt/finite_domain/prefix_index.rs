@@ -11,6 +11,9 @@ pub(super) const ORDINARY_PROJECTION_AST_WATERMARK: usize = 32_768;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Position(usize, usize);
 
+// 即使是缓冲段，偏移也必须能索引事件，因此最大偏移可以标记空槽。
+const UNBOUND: Position = Position(BUFFERED, usize::MAX);
+
 type GuardBounds = HashMap<Sym, Option<Arc<Vec<Exp<Sym>>>>>;
 
 pub(in crate::smt) enum DefinitionInputs {
@@ -113,12 +116,12 @@ type AffectedDefinitions = (Box<[Sym]>, Arc<ahash::AHashSet<Sym>>);
 
 pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
-    pub(super) layouts: HashMap<Sym, ScalarLayout>,
-    symbols: ahash::AHashMap<Sym, Position>,
-    definition_inputs: ahash::AHashMap<Sym, DefinitionInputs>,
-    definition_users: ahash::AHashMap<Sym, Vec<Sym>>,
+    pub(super) layouts: ahash::AHashMap<Sym, ScalarLayout>,
+    symbols: Vec<Position>,
+    definition_inputs: Vec<Option<DefinitionInputs>>,
+    definition_users: Vec<Vec<Sym>>,
     affected_definitions: RefCell<Option<AffectedDefinitions>>,
-    abbreviations: HashMap<Sym, Position>,
+    abbreviations: ahash::AHashMap<Sym, Position>,
     symbol_upper_bounds: RefCell<HashMap<Sym, ScalarUpperBound>>,
     rebindings: usize,
     // 守卫和断言不改变定义。符号绑定回退或重绑时统一清空。
@@ -354,7 +357,19 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 
     pub(super) fn has_binding(&self, sym: Sym) -> bool {
-        self.symbols.contains_key(&sym)
+        self.symbol_position(sym).is_some()
+    }
+
+    fn symbol_position(&self, sym: Sym) -> Option<Position> {
+        self.symbols.get(sym.id as usize).copied().filter(|&position| position != UNBOUND)
+    }
+
+    fn definition_inputs(&self, output: Sym) -> Option<&[Sym]> {
+        self.definition_inputs.get(output.id as usize)?.as_ref().map(DefinitionInputs::as_ref)
+    }
+
+    fn definition_users(&self, input: Sym) -> &[Sym] {
+        self.definition_users.get(input.id as usize).map_or(&[], Vec::as_slice)
     }
 
     /// 收集具有相同切片排除条件的输入，按声明顺序供独立见证查询试值。
@@ -365,8 +380,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         }
         let mut groups = std::collections::BTreeMap::<_, Vec<Sym>>::new();
         for (slice, exclusions) in &self.slice_exclusions {
-            if self.definition_inputs.contains_key(&slice.source) || exclusions.iter().any(|(_, v)| v.lower_u64() == 0)
-            {
+            if self.definition_inputs(slice.source).is_some() || exclusions.iter().any(|(_, v)| v.lower_u64() == 0) {
                 continue;
             }
             let excluded = exclusions.iter().map(|(_, v)| v.lower_u64()).min().unwrap();
@@ -411,31 +425,36 @@ impl<'ctx> PrefixIndex<'ctx> {
     fn record_inputs(&mut self, output: Sym, inputs: DefinitionInputs) {
         self.affected_definitions.get_mut().take();
         for &input in inputs.as_ref() {
-            self.definition_users.entry(input).or_default().push(output);
+            let id = input.id as usize;
+            if id >= self.definition_users.len() {
+                self.definition_users.resize_with(id + 1, Vec::new);
+            }
+            self.definition_users[id].push(output);
         }
-        assert!(self.definition_inputs.insert(output, inputs).is_none());
+        let id = output.id as usize;
+        if id >= self.definition_inputs.len() {
+            self.definition_inputs.resize_with(id + 1, || None);
+        }
+        assert!(self.definition_inputs[id].replace(inputs).is_none());
     }
 
     fn remove_inputs(&mut self, output: Sym) {
         self.affected_definitions.get_mut().take();
-        let inputs = self.definition_inputs.remove(&output).expect("定义必须已登记直接输入");
+        let inputs = self.definition_inputs[output.id as usize].take().expect("定义必须已登记直接输入");
         for input in inputs.as_ref() {
-            let users = self.definition_users.get_mut(input).unwrap();
-            assert_eq!(users.pop(), Some(output), "定义须按相反顺序撤销");
-            if users.is_empty() {
-                self.definition_users.remove(input);
-            }
+            // 相邻臂会重新登记同一输入，最后一个用户撤销后仍保留容量。
+            assert_eq!(self.definition_users[input.id as usize].pop(), Some(output), "定义须按相反顺序撤销");
         }
     }
 
     #[cfg(test)]
     pub(in crate::smt) fn test_inputs(&self, output: Sym) -> Option<&[Sym]> {
-        self.definition_inputs.get(&output).map(DefinitionInputs::as_ref)
+        self.definition_inputs(output)
     }
 
     #[cfg(test)]
     pub(in crate::smt) fn test_users(&self, input: Sym) -> &[Sym] {
-        self.definition_users.get(&input).map_or(&[], Vec::as_slice)
+        self.definition_users(input)
     }
 
     pub(in crate::smt) fn push<B: BV>(
@@ -451,8 +470,12 @@ impl<'ctx> PrefixIndex<'ctx> {
         PREFIX_EVENT_VISITS.set(PREFIX_EVENT_VISITS.get() + 1);
         let position = Position(segment, offset);
         if let Some((sym, boolean)) = binding(event) {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.symbols.entry(sym) {
-                entry.insert(position);
+            let id = sym.id as usize;
+            if id >= self.symbols.len() {
+                self.symbols.resize(id + 1, UNBOUND);
+            }
+            if self.symbols[id] == UNBOUND {
+                self.symbols[id] = position;
                 if let Event::Smt(Def::DefineConst(_, exp), ..) = event {
                     self.record_inputs(sym, inputs.unwrap_or_else(|| DefinitionInputs::Local(direct_inputs(exp))));
                 }
@@ -495,7 +518,10 @@ impl<'ctx> PrefixIndex<'ctx> {
             };
             if attrs.is_abbreviation() {
                 let (symbol, value) = abbreviation_parts(exp);
-                if self.assertions.last().is_some_and(|last| self.symbols.get(&symbol).is_some_and(|decl| decl < last))
+                if self
+                    .assertions
+                    .last()
+                    .is_some_and(|&last| self.symbol_position(symbol).is_some_and(|decl| decl < last))
                 {
                     self.bound_index.changed_binding();
                     self.guard_shapes.clear();
@@ -564,14 +590,18 @@ impl<'ctx> PrefixIndex<'ctx> {
                     if self
                         .assertions
                         .last()
-                        .is_some_and(|last| self.symbols.get(&symbol).is_some_and(|decl| decl < last))
+                        .is_some_and(|&last| self.symbol_position(symbol).is_some_and(|decl| decl < last))
                     {
                         self.bound_index.changed_binding();
                         self.guard_shapes.clear();
                         self.guard_bounds.get_mut().clear();
                     }
-                    self.abbreviations.remove(&symbol);
-                    self.guard_shapes.remove(&symbol);
+                    if !self.abbreviations.is_empty() {
+                        self.abbreviations.remove(&symbol);
+                    }
+                    if attrs.is_guard_abbreviation() && !self.guard_shapes.is_empty() {
+                        self.guard_shapes.remove(&symbol);
+                    }
                     if attrs.is_value_abbreviation() {
                         self.remove_inputs(symbol);
                         removed_binding = true;
@@ -580,13 +610,16 @@ impl<'ctx> PrefixIndex<'ctx> {
             }
             if let Some((sym, _)) = binding(event) {
                 removed_binding = true;
-                let first = self.symbols[&sym];
-                if first == Position(segment, index) {
-                    self.symbols.remove(&sym);
+                let slot = &mut self.symbols[sym.id as usize];
+                assert!(*slot != UNBOUND, "撤销前必须已登记绑定");
+                if *slot == Position(segment, index) {
+                    *slot = UNBOUND;
                     if matches!(event, Event::Smt(Def::DefineConst(..), ..)) {
                         self.remove_inputs(sym);
                     }
-                    self.layouts.remove(&sym);
+                    if !self.layouts.is_empty() {
+                        self.layouts.remove(&sym);
+                    }
                     for layer in self.guard_bounds.get_mut() {
                         layer.remove(&sym);
                     }
@@ -805,16 +838,17 @@ impl<'ctx> PrefixIndex<'ctx> {
                     FiniteDomain::Unknown => 0,
                 })
                 .sum::<usize>()
-            + map_bytes::<Sym, Position>(self.symbols.capacity())
-            + map_bytes::<Sym, Vec<Sym>>(self.definition_users.capacity())
-            + self.definition_users.values().map(|users| users.capacity() * size_of::<Sym>()).sum::<usize>()
+            + self.symbols.capacity() * size_of::<Position>()
+            + self.definition_users.capacity() * size_of::<Vec<Sym>>()
+            + self.definition_users.iter().map(|users| users.capacity() * size_of::<Sym>()).sum::<usize>()
             + self.affected_definitions.borrow().as_ref().map_or(0, |(inputs, affected)| {
                 std::mem::size_of_val(&**inputs) + map_bytes::<Sym, ()>(affected.capacity())
             })
-            + map_bytes::<Sym, DefinitionInputs>(self.definition_inputs.capacity())
+            + self.definition_inputs.capacity() * size_of::<Option<DefinitionInputs>>()
             + self
                 .definition_inputs
-                .values()
+                .iter()
+                .flatten()
                 .map(|inputs| match inputs {
                     DefinitionInputs::Local(inputs) => std::mem::size_of_val(&**inputs),
                     DefinitionInputs::Replay { .. } => 0,
@@ -927,7 +961,7 @@ impl<'a, B: BV, E: TraceEventLookup<'a, B>> PathConditions<'a, B, E> {
     }
 
     pub(super) fn definition(&self, sym: Sym) -> Option<&'a Exp<Sym>> {
-        match self.event(*self.index.symbols.get(&sym)?) {
+        match self.event(self.index.symbol_position(sym)?) {
             Event::Smt(Def::DefineConst(_, exp), ..) => Some(exp),
             _ => self.abbreviation(sym, DefAttrs::is_value_abbreviation),
         }
@@ -989,9 +1023,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         while let Some(sym) = pending.pop() {
             #[cfg(test)]
             DEFINITION_DEPENDENCY_VISITS.set(DEFINITION_DEPENDENCY_VISITS.get() + 1);
-            if let Some(users) = self.index.definition_users.get(&sym) {
-                pending.extend(users.iter().copied().filter(|&user| affected.insert(user)));
-            }
+            pending.extend(self.index.definition_users(sym).iter().copied().filter(|&user| affected.insert(user)));
         }
         let affected = Arc::new(affected);
         // 缓存一个输入集合，定义图改变时清除。大集合只在调用方的证明期间保留。
@@ -1002,7 +1034,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     pub(super) fn definition_inputs(&self, sym: Sym) -> Option<&'a [Sym]> {
-        self.index.definition_inputs.get(&sym).map(DefinitionInputs::as_ref)
+        self.index.definition_inputs(sym)
     }
 
     pub(super) fn assertions(&self) -> impl Iterator<Item = &'a Exp<Sym>> + '_ {
@@ -1021,7 +1053,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
     // 保留第一个给出有限集合的断言所规定的候选顺序。守卫与普通断言分别索引。
     pub(super) fn assertion_bound(&self, input: &Exp<Sym>, subject: &Exp<Sym>) -> Bound {
         let symbol = match input {
-            Exp::Var(s) if self.index.symbols.contains_key(s) => Some(*s),
+            Exp::Var(s) if self.index.has_binding(*s) => Some(*s),
             _ => None,
         };
         let count = self.index.assertions.len();
@@ -1116,7 +1148,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     pub(super) fn scalar_proof_prefix(&self, sym: Sym, savepoint: usize) -> Option<usize> {
-        let position = *self.index.symbols.get(&sym)?;
+        let position = self.index.symbol_position(sym)?;
         (position < Position(BUFFERED, savepoint)).then(|| self.index.assertions.partition_point(|p| *p < position))
     }
 
@@ -1126,7 +1158,11 @@ impl<'a, B: BV> PathConditions<'a, B> {
         if bounds.len() < 64 {
             bounds.insert(
                 sym,
-                ScalarUpperBound { definition: self.index.symbols[&sym], proof_assertions: count, candidates: values },
+                ScalarUpperBound {
+                    definition: self.index.symbol_position(sym).expect("标量上界必须对应已有绑定"),
+                    proof_assertions: count,
+                    candidates: values,
+                },
             );
         }
     }
@@ -1238,8 +1274,100 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     pub(super) fn declares_bool(&self, sym: Sym) -> bool {
-        self.index.symbols.get(&sym).is_some_and(|position| {
-            self.index.bool_symbols.binary_search_by_key(position, |(position, _)| *position).is_ok()
+        self.index.symbol_position(sym).is_some_and(|position| {
+            self.index.bool_symbols.binary_search_by_key(&position, |(position, _)| *position).is_ok()
         })
+    }
+}
+
+#[cfg(all(test, not(feature = "smtperf")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_rewind_reuses_users_and_restores_bindings() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let fields: Vec<_> = (0..9).map(|_| solver.declare_const(Ty::BitVec(8), info)).collect();
+        for &field in &fields[..8] {
+            solver.assert(Exp::Neq(Box::new(Exp::Extract(2, 0, Box::new(Exp::Var(field)))), Box::new(bits64(3, 3))));
+        }
+        let output = solver.fresh();
+        let next = solver.fresh();
+        let inputs = [fields[0], fields[8]];
+        let mut storage = [None; 2];
+        let unbound = Sym::from_u32(u32::MAX);
+
+        for arm in [0, 1, 0] {
+            let [input, other] = [inputs[arm], inputs[1 - arm]];
+            let tx = solver.start_transaction();
+            solver.add(Def::DefineConst(output, Exp::Var(input)));
+            solver.add(Def::DefineConst(next, Exp::Bvadd(Box::new(Exp::Var(output)), Box::new(Exp::Var(input)))));
+
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(index.test_inputs(output), Some(&[input][..]));
+            assert_eq!(index.test_inputs(next), Some(&[output, input][..]));
+            assert_eq!(index.test_users(input), [output, next]);
+            assert_eq!(index.test_users(output), [next]);
+            assert!(index.test_users(other).is_empty());
+            assert!(index.has_binding(output) && index.has_binding(next));
+            assert!(!index.has_binding(unbound));
+            assert_eq!(index.test_inputs(unbound), None);
+            assert!(index.test_users(unbound).is_empty());
+            assert_eq!(index.repeated_field_inputs(), fields[..8]);
+            assert_eq!(index.rebindings, 0);
+            let users = index.test_users(input).as_ptr();
+            assert_eq!(*storage[arm].get_or_insert(users), users, "重放须复用原用户列表");
+            let prefix = PathConditions::new(&solver).unwrap();
+            assert_eq!(*prefix.affected_definitions([input]), [input, output, next].into_iter().collect());
+            assert_eq!(*prefix.affected_definitions([other]), [other].into_iter().collect());
+
+            let rebound = solver.start_transaction();
+            solver.add(Def::DefineConst(output, Exp::Var(other)));
+            solver.add(Def::DefineConst(output, Exp::Var(next)));
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(index.rebindings, 2);
+            assert!(index.repeated_field_inputs().is_empty());
+            assert!(index.has_binding(output));
+            assert_eq!(index.test_inputs(output), Some(&[input][..]));
+            assert!(PathConditions::new(&solver).is_none());
+
+            solver.rollback_transaction(rebound);
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(index.rebindings, 0);
+            assert_eq!(index.repeated_field_inputs(), fields[..8]);
+            assert_eq!(index.test_users(input), [output, next]);
+            let prefix = PathConditions::new(&solver).unwrap();
+            assert_eq!(*prefix.affected_definitions([input]), [input, output, next].into_iter().collect());
+
+            solver.rollback_transaction(tx);
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(index.rebindings, 0);
+            assert_eq!(index.repeated_field_inputs(), fields[..8]);
+            for sym in [output, next] {
+                assert!(!index.has_binding(sym));
+                assert_eq!(index.test_inputs(sym), None);
+            }
+            assert!(index.has_binding(input));
+            assert!(index.test_users(input).is_empty());
+            assert!(index.test_users(output).is_empty());
+            let prefix = PathConditions::new(&solver).unwrap();
+            assert_eq!(*prefix.affected_definitions([input]), [input].into_iter().collect());
+            assert_eq!(index.test_users(input).as_ptr(), users, "撤销须保留空用户列表的容量");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "定义须按相反顺序撤销")]
+    fn prefix_rewind_rejects_out_of_order_users() {
+        let ctx = Context::new(Config::new());
+        let mut index = PrefixIndex::new(&ctx);
+        let [input, first, second] = [0, 1, 2].map(Sym::from_u32);
+        for output in [first, second] {
+            index.record_inputs(output, DefinitionInputs::Local(Box::new([input])));
+        }
+        index.remove_inputs(first);
     }
 }

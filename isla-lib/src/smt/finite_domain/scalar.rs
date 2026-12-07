@@ -829,7 +829,7 @@ impl ScalarLayout {
         Self { width, signed_bits: width }
     }
 
-    pub(super) fn definition(exp: &Exp<Sym>, known: &HashMap<Sym, Self>) -> Option<Self> {
+    pub(super) fn definition(exp: &Exp<Sym>, known: &ahash::AHashMap<Sym, Self>) -> Option<Self> {
         use Exp::*;
         let child = |e| Self::definition(e, known);
         match exp {
