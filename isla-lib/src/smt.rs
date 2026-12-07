@@ -1071,12 +1071,23 @@ impl<B> Drop for Trace<B> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct TraceHead<B> {
     pub(crate) events: Vec<Event<B>>,
     pub(crate) event_guards: Vec<(usize, Exp<Sym>)>,
     memory_events_before_arm: usize,
     replay_cache: OnceLock<arm_replay::TraceHeadReplayCache>,
+}
+
+impl<B: Clone> Clone for TraceHead<B> {
+    fn clone(&self) -> Self {
+        Self {
+            events: self.events.clone(),
+            event_guards: self.event_guards.clone(),
+            memory_events_before_arm: self.memory_events_before_arm,
+            replay_cache: OnceLock::new(),
+        }
+    }
 }
 
 impl<B> Trace<B> {

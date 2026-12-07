@@ -91,9 +91,10 @@ fn resolve_guard<'a, 'prefix: 'a, B: BV>(
 }
 
 fn direct_inputs(exp: &Exp<Sym>) -> Box<[Sym]> {
+    let mut seen = ahash::AHashSet::new();
     exp.subexpressions()
         .filter_map(|exp| match exp {
-            Exp::Var(sym) => Some(*sym),
+            Exp::Var(sym) if seen.insert(*sym) => Some(*sym),
             _ => None,
         })
         .collect()

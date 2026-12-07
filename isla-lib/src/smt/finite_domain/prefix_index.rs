@@ -15,14 +15,14 @@ type GuardBounds = HashMap<Sym, Option<Arc<Vec<Exp<Sym>>>>>;
 
 pub(in crate::smt) enum DefinitionInputs {
     Local(Box<[Sym]>),
-    Replay { symbols: Rc<Arc<[Sym]>>, range: std::ops::Range<u32> },
+    Replay { symbols: Rc<Arc<[Sym]>>, range: std::ops::Range<usize> },
 }
 
 impl AsRef<[Sym]> for DefinitionInputs {
     fn as_ref(&self) -> &[Sym] {
         match self {
             Self::Local(inputs) => inputs,
-            Self::Replay { symbols, range } => &symbols[range.start as usize..range.end as usize],
+            Self::Replay { symbols, range } => &symbols[range.clone()],
         }
     }
 }
