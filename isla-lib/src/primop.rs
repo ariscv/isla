@@ -1303,7 +1303,6 @@ fn add_bits_int<B: BV>(bits: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: So
     match (bits, n) {
         (Val::Bits(bits), Val::I128(n)) => Ok(Val::Bits(bits.add_i128(n))),
         (Val::Symbolic(bits), Val::I128(n)) => {
-            let result = solver.fresh();
             let len = match solver.length(bits) {
                 Some(len) => len,
                 None => {
@@ -1313,24 +1312,20 @@ fn add_bits_int<B: BV>(bits: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: So
                     ))
                 }
             };
-            solver.add(Def::DefineConst(
-                result,
+            let result = solver.define_bitvector(
                 Exp::Bvadd(Box::new(Exp::Var(bits)), Box::new(smt_int_to_bits(smt_i128(n), len))),
-            ));
-            solver.mark_bitvector(result);
+                SourceLoc::unknown(),
+            );
             Ok(Val::Symbolic(result))
         }
         (Val::Bits(bits), Val::Symbolic(n)) => {
-            let result = solver.fresh();
-            solver.add(Def::DefineConst(
-                result,
+            let result = solver.define_bitvector(
                 Exp::Bvadd(Box::new(smt_sbits(bits)), Box::new(smt_int_to_bits(Exp::Var(n), bits.len()))),
-            ));
-            solver.mark_bitvector(result);
+                SourceLoc::unknown(),
+            );
             Ok(Val::Symbolic(result))
         }
         (Val::Symbolic(bits), Val::Symbolic(n)) => {
-            let result = solver.fresh();
             let len = match solver.length(bits) {
                 Some(len) => len,
                 None => {
@@ -1340,11 +1335,10 @@ fn add_bits_int<B: BV>(bits: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: So
                     ))
                 }
             };
-            solver.add(Def::DefineConst(
-                result,
+            let result = solver.define_bitvector(
                 Exp::Bvadd(Box::new(Exp::Var(bits)), Box::new(smt_int_to_bits(Exp::Var(n), len))),
-            ));
-            solver.mark_bitvector(result);
+                SourceLoc::unknown(),
+            );
             Ok(Val::Symbolic(result))
         }
         (bits, n) => Err(ExecError::Type(format!("add_bits_int {:?} {:?}", &bits, &n), info)),
@@ -1362,7 +1356,6 @@ fn sub_bits_int<B: BV>(bits: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: So
     match (bits, n) {
         (Val::Bits(bits), Val::I128(n)) => Ok(Val::Bits(bits.sub_i128(n))),
         (Val::Symbolic(bits), Val::I128(n)) => {
-            let result = solver.fresh();
             let len = match solver.length(bits) {
                 Some(len) => len,
                 None => {
@@ -1372,24 +1365,20 @@ fn sub_bits_int<B: BV>(bits: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: So
                     ))
                 }
             };
-            solver.add(Def::DefineConst(
-                result,
+            let result = solver.define_bitvector(
                 Exp::Bvsub(Box::new(Exp::Var(bits)), Box::new(smt_int_to_bits(smt_i128(n), len))),
-            ));
-            solver.mark_bitvector(result);
+                SourceLoc::unknown(),
+            );
             Ok(Val::Symbolic(result))
         }
         (Val::Bits(bits), Val::Symbolic(n)) => {
-            let result = solver.fresh();
-            solver.add(Def::DefineConst(
-                result,
+            let result = solver.define_bitvector(
                 Exp::Bvsub(Box::new(smt_sbits(bits)), Box::new(smt_int_to_bits(Exp::Var(n), bits.len()))),
-            ));
-            solver.mark_bitvector(result);
+                SourceLoc::unknown(),
+            );
             Ok(Val::Symbolic(result))
         }
         (Val::Symbolic(bits), Val::Symbolic(n)) => {
-            let result = solver.fresh();
             let len = match solver.length(bits) {
                 Some(len) => len,
                 None => {
@@ -1399,11 +1388,10 @@ fn sub_bits_int<B: BV>(bits: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: So
                     ))
                 }
             };
-            solver.add(Def::DefineConst(
-                result,
+            let result = solver.define_bitvector(
                 Exp::Bvsub(Box::new(Exp::Var(bits)), Box::new(smt_int_to_bits(Exp::Var(n), len))),
-            ));
-            solver.mark_bitvector(result);
+                SourceLoc::unknown(),
+            );
             Ok(Val::Symbolic(result))
         }
         (bits, n) => Err(ExecError::Type(format!("sub_bits_int {:?} {:?}", &bits, &n), info)),
@@ -1717,7 +1705,6 @@ macro_rules! slice {
             _ if length == 0 || $bits_length == 0 => Ok(Val::Bits(B::zeros(length))),
 
             Val::Symbolic(from) => {
-                let sliced = $solver.fresh();
                 // As from is symbolic we need to use bvlshr to do a
                 // left shift before extracting between length - 1 to
                 // 0. We therefore need to make from the correct
@@ -1739,9 +1726,7 @@ macro_rules! slice {
                 } else {
                     extracted
                 };
-                $solver.add(Def::DefineConst(sliced, result));
-                $solver.mark_bitvector(sliced);
-                Ok(Val::Symbolic(sliced))
+                $solver.define_bitvector(result, SourceLoc::unknown()).into()
             }
 
             from @ (Val::I128(_) | Val::I64(_)) => {
@@ -2804,20 +2789,14 @@ fn check_vector_range<B: BV>(
 /// function it implements, plus the solver as a final argument.
 macro_rules! set_slice {
     ($bits_length: expr, $update_length: ident, $bits: expr, $n: expr, $update: expr, $solver: ident, $info: ident) => {
-        set_slice!($bits_length, $update_length, $bits, $n, $update, $solver, $info, true)
+        set_slice!($bits_length, $update_length, $bits, $n, $update, $solver, $info, define_bitvector)
     };
-    ($bits_length: expr, $update_length: ident, $bits: expr, $n: expr, $update: expr, $solver: ident, $info: ident, $mark:expr) => {{
+    ($bits_length: expr, $update_length: ident, $bits: expr, $n: expr, $update: expr, $solver: ident, $info: ident, $define:ident) => {{
         check_slice_update_bounds($bits_length, $update_length, $n, $solver, $info)?;
         if $bits_length == 0 {
             Ok(Val::Bits(B::zeros(0)))
         } else if $update_length == 0 {
-            {
-                let result = $solver.define_const($bits, $info);
-                if $mark {
-                    $solver.mark_bitvector(result);
-                }
-                Ok(Val::Symbolic(result))
-            }
+            $solver.$define($bits, $info).into()
         } else {
             let mask_lower = smt_mask_lower($bits_length as usize, $update_length as usize);
             let update = if $bits_length == $update_length {
@@ -2843,18 +2822,15 @@ macro_rules! set_slice {
             );
             let shifted_update =
                 smt_shift(update, $bits_length, index, index_width, Exp::Bvshl, smt_zeros(i128::from($bits_length)));
-            let sliced = $solver.fresh();
-            $solver.add(Def::DefineConst(
-                sliced,
-                Exp::Bvor(
-                    Box::new(Exp::Bvand(Box::new($bits), Box::new(Exp::Bvnot(Box::new(shifted_mask))))),
-                    Box::new(shifted_update),
-                ),
-            ));
-            if $mark {
-                $solver.mark_bitvector(sliced);
-            }
-            Ok(Val::Symbolic(sliced))
+            $solver
+                .$define(
+                    Exp::Bvor(
+                        Box::new(Exp::Bvand(Box::new($bits), Box::new(Exp::Bvnot(Box::new(shifted_mask))))),
+                        Box::new(shifted_update),
+                    ),
+                    SourceLoc::unknown(),
+                )
+                .into()
         }
     }};
 }
@@ -2862,20 +2838,14 @@ macro_rules! set_slice {
 /// A special case of set_slice! for when $n == 0, and therefore no shift needs to be applied.
 macro_rules! set_slice_n0 {
     ($bits_length: expr, $update_length: ident, $bits: expr, $update: expr, $solver: ident, $info: ident) => {
-        set_slice_n0!($bits_length, $update_length, $bits, $update, $solver, $info, true)
+        set_slice_n0!($bits_length, $update_length, $bits, $update, $solver, $info, define_bitvector)
     };
-    ($bits_length: expr, $update_length: ident, $bits: expr, $update: expr, $solver: ident, $info: ident, $mark:expr) => {{
+    ($bits_length: expr, $update_length: ident, $bits: expr, $update: expr, $solver: ident, $info: ident, $define:ident) => {{
         check_slice_update_bounds($bits_length, $update_length, smt_i128(0), $solver, $info)?;
         if $bits_length == 0 {
             Ok(Val::Bits(B::zeros(0)))
         } else if $update_length == 0 {
-            {
-                let result = $solver.define_const($bits, $info);
-                if $mark {
-                    $solver.mark_bitvector(result);
-                }
-                Ok(Val::Symbolic(result))
-            }
+            $solver.$define($bits, $info).into()
         } else {
             let mask_lower = smt_mask_lower($bits_length as usize, $update_length as usize);
             let update = if $bits_length == $update_length {
@@ -2883,18 +2853,15 @@ macro_rules! set_slice_n0 {
             } else {
                 Exp::ZeroExtend($bits_length - $update_length, Box::new($update))
             };
-            let sliced = $solver.fresh();
-            $solver.add(Def::DefineConst(
-                sliced,
-                Exp::Bvor(
-                    Box::new(Exp::Bvand(Box::new($bits), Box::new(Exp::Bvnot(Box::new(mask_lower))))),
-                    Box::new(update),
-                ),
-            ));
-            if $mark {
-                $solver.mark_bitvector(sliced);
-            }
-            Ok(Val::Symbolic(sliced))
+            $solver
+                .$define(
+                    Exp::Bvor(
+                        Box::new(Exp::Bvand(Box::new($bits), Box::new(Exp::Bvnot(Box::new(mask_lower))))),
+                        Box::new(update),
+                    ),
+                    SourceLoc::unknown(),
+                )
+                .into()
         }
     }};
 }
@@ -2983,36 +2950,45 @@ fn set_slice_int_internal<B: BV>(
     let update_length = length_bits(&update, solver, info)?;
     match (int, n, update) {
         (Val::Symbolic(int), Val::Symbolic(n), Val::Symbolic(update)) => {
-            set_slice!(128, update_length, Exp::Var(int), Exp::Var(n), Exp::Var(update), solver, info, false)
+            set_slice!(128, update_length, Exp::Var(int), Exp::Var(n), Exp::Var(update), solver, info, define_const)
         }
         (Val::Symbolic(int), Val::Symbolic(n), Val::Bits(update)) => {
-            set_slice!(128, update_length, Exp::Var(int), Exp::Var(n), smt_sbits(update), solver, info, false)
+            set_slice!(128, update_length, Exp::Var(int), Exp::Var(n), smt_sbits(update), solver, info, define_const)
         }
         (Val::Symbolic(int), Val::I128(n), Val::Symbolic(update)) => {
             if n == 0 {
-                set_slice_n0!(128, update_length, Exp::Var(int), Exp::Var(update), solver, info, false)
+                set_slice_n0!(128, update_length, Exp::Var(int), Exp::Var(update), solver, info, define_const)
             } else {
-                set_slice!(128, update_length, Exp::Var(int), smt_i128(n), Exp::Var(update), solver, info, false)
+                set_slice!(128, update_length, Exp::Var(int), smt_i128(n), Exp::Var(update), solver, info, define_const)
             }
         }
         (Val::Symbolic(int), Val::I128(n), Val::Bits(update)) => {
             if n == 0 {
-                set_slice_n0!(128, update_length, Exp::Var(int), smt_sbits(update), solver, info, false)
+                set_slice_n0!(128, update_length, Exp::Var(int), smt_sbits(update), solver, info, define_const)
             } else {
-                set_slice!(128, update_length, Exp::Var(int), smt_i128(n), smt_sbits(update), solver, info, false)
+                set_slice!(
+                    128,
+                    update_length,
+                    Exp::Var(int),
+                    smt_i128(n),
+                    smt_sbits(update),
+                    solver,
+                    info,
+                    define_const
+                )
             }
         }
         (Val::I128(int), Val::Symbolic(n), Val::Symbolic(update)) => {
-            set_slice!(128, update_length, smt_i128(int), Exp::Var(n), Exp::Var(update), solver, info, false)
+            set_slice!(128, update_length, smt_i128(int), Exp::Var(n), Exp::Var(update), solver, info, define_const)
         }
         (Val::I128(int), Val::Symbolic(n), Val::Bits(update)) => {
-            set_slice!(128, update_length, smt_i128(int), Exp::Var(n), smt_sbits(update), solver, info, false)
+            set_slice!(128, update_length, smt_i128(int), Exp::Var(n), smt_sbits(update), solver, info, define_const)
         }
         (Val::I128(int), Val::I128(n), Val::Symbolic(update)) => {
             if n == 0 {
-                set_slice_n0!(128, update_length, smt_i128(int), Exp::Var(update), solver, info, false)
+                set_slice_n0!(128, update_length, smt_i128(int), Exp::Var(update), solver, info, define_const)
             } else {
-                set_slice!(128, update_length, smt_i128(int), smt_i128(n), Exp::Var(update), solver, info, false)
+                set_slice!(128, update_length, smt_i128(int), smt_i128(n), Exp::Var(update), solver, info, define_const)
             }
         }
         (Val::I128(int), Val::I128(n), Val::Bits(update)) => {

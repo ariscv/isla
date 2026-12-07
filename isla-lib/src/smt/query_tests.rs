@@ -2448,6 +2448,34 @@ fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
 }
 
 #[test]
+fn boolean_proof_checks_complete_context_once_after_witness_conflict() {
+    in_default_process("boolean_proof_checks_complete_context_once_after_witness_conflict", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let counter = boolean_proof_counter(&mut solver);
+        solver.assert(Bvult(Box::new(Var(counter)), Box::new(smtlib::bits64(127, 128))));
+        let x = solver.declare_bitvector(8, info);
+        let y = solver.declare_bitvector(8, info);
+        let is_zero = |sym| Eq(Box::new(Var(sym)), Box::new(smtlib::bits64(0, 8)));
+        assert_eq!(solver.check_sat_with(&And(Box::new(is_zero(x)), Box::new(is_zero(y))), info), Sat);
+
+        let tx = solver.start_transaction();
+        let premise = Eq(Box::new(Var(x)), Box::new(Var(y)));
+        solver.assert(premise.clone());
+        let goal = Bvugt(Box::new(Var(x)), Box::new(smtlib::bits64(3, 8)));
+        // 旧见证固定 y 为零，但完整查询可以同时修改 x 和 y。
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        for condition in [&premise, &goal] {
+            assert_eq!(solver.cached_bool_value(condition).unwrap(), Some(true));
+        }
+        solver.rollback_transaction(tx);
+    });
+}
+
+#[test]
 fn certification_context_keeps_source_configuration() {
     in_default_process("certification_context_keeps_source_configuration", || {
         let gate = query::QueryAdmission::new(1);
