@@ -253,7 +253,7 @@ fn diamond_case(
             Err((ExecError::Type(..), frame))
                 if matches!(body, Body::ErrorLeaf | Body::ErrorInB | Body::WriteThenError) =>
             {
-                assert!(frame.arm_error_certified());
+                assert!(frame.arm_error().is_none());
                 if body == Body::WriteThenError {
                     assert_eq!(solver.trace().events_with_guards_rev().filter(|(e, _)| e.is_memory_write()).count(), 1);
                 }
@@ -337,6 +337,102 @@ fn wait_for_arm_claim() -> impl Fn(&str) {
     }
 }
 
+#[test]
+fn deferred_sail_assertions_drop_the_root_exit() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::deferred_sail_assertions_drop_the_root_exit")) {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    crate::config::RegionOptions { defer_exit_check: true, lazy_z3_scope: true, ..Default::default() }.configure();
+    use smtlib::Exp::{Not, Or, Var};
+    let config = toml::from_str(
+        r#"
+        [[path_merge.regions]]
+        kind = "merge_policy"
+        function = "assertion_root"
+        mode = "force"
+        "#,
+    )
+    .unwrap();
+
+    for (workers, force) in [(1, false), (2, false), (1, true)] {
+        let mut shared = empty_shared_state();
+        let function = shared.symtab.intern("zassertion_root");
+        shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let branch = solver.declare_const(smtlib::Ty::Bool, info());
+        let required_a = solver.declare_const(smtlib::Ty::Bool, info());
+        let required_b = solver.declare_const(smtlib::Ty::Bool, info());
+        solver.assert(Or(Box::new(Not(Box::new(Var(branch)))), Box::new(Not(Box::new(Var(required_a))))));
+        solver.assert(Or(Box::new(Var(branch)), Box::new(Not(Box::new(Var(required_b))))));
+        assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+        let required = [test_name(9001), test_name(9002)];
+        let checked = test_name(9003);
+        let assertion = |name| {
+            Instr::PrimopBinary(
+                Loc::Id(checked),
+                primop::optimistic_assert::<B64>,
+                Exp::Id(name),
+                Exp::String("判死当前臂".into()),
+                info(),
+            )
+        };
+        let mut frame = make_frame(vec![
+            Instr::Jump(Exp::Id(test_name(9000)), 3, info()),
+            assertion(required[1]),
+            Instr::Goto(4),
+            assertion(required[0]),
+            Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
+            Instr::End,
+        ]);
+        frame.function_name = function;
+        frame.vars_mut().extend([
+            (test_name(9000), UVal::Init(Val::Symbolic(branch))),
+            (required[0], UVal::Init(Val::Symbolic(required_a))),
+            (required[1], UVal::Init(Val::Symbolic(required_b))),
+            (checked, UVal::Init(Val::Unit)),
+        ]);
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        if force {
+            limits = limits.with_config(&config, &shared.symtab);
+            assert_eq!(limits.merge_mode(function, info(), None), crate::config::MergeMode::Force);
+        }
+        let mut state = TaskState::new().with_execution_limits(limits);
+        let imports = Arc::new(AtomicUsize::new(0));
+        if workers > 1 {
+            let observe = wait_for_arm_claim();
+            let imports = Arc::clone(&imports);
+            state.arm_test_hook = Some(Arc::new(move |point| {
+                observe(point);
+                if point == "imported" {
+                    imports.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }));
+        }
+        let dead = Arc::new(AtomicUsize::new(0));
+        start_multi(
+            workers,
+            None,
+            vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
+            &shared,
+            Arc::clone(&dead),
+            &|_, _, result, _, _, dead| {
+                assert!(matches!(result, Ok((Run::Dead, _))), "根区域必须交付判死终态");
+                dead.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(imports.load(Ordering::Relaxed), usize::from(workers > 1), "并行运行必须导入远端臂");
+        assert_eq!(dead.load(Ordering::Relaxed), 1, "整片汇合域只交付一个判死终态");
+        assert_eq!(
+            shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::ExitUnsat"].as_u64(),
+            None
+        );
+        assert_eq!(shared.execution_stats.fork_json(&shared.symtab)["total"], 0);
+    }
+}
+
 const EFFECT_REG: u32 = 9300;
 const EFFECT_TMP: u32 = 9301;
 const RETRY_LEN: u32 = 9302;
@@ -412,11 +508,7 @@ fn run_arm_effects(
     let output = Arc::new(Mutex::new(Vec::new()));
     start_multi(workers, None, vec![task], &shared, output.clone(), &|_, _, result, _, mut solver, output| {
         let (returned, frame) = match result {
-            Ok((Run::Finished(value), frame)) => (Some(value), frame),
-            Err((ExecError::AssertionFailure(..), frame)) => {
-                assert!(frame.arm_error_certified());
-                (None, frame)
-            }
+            Ok((Run::Finished(value), frame)) => (value, frame),
             Ok((Run::Dead, _)) => return,
             Err((error, _)) => panic!("意外的执行错误：{error:?}"),
             Ok(_) => panic!("意外的终态"),
@@ -444,7 +536,6 @@ fn run_arm_effects(
         events.reverse();
         let equals = |term, value| Eq(Box::new(term), Box::new(Bool(value)));
         let and = |a, b| And(Box::new(a), Box::new(b));
-        let mut covered = 0;
         for a in [false, true] {
             for b in [false, true] {
                 let input = and(equals(Var(branch), a), equals(Var(choice), b));
@@ -454,13 +545,12 @@ fn run_arm_effects(
                 if !sat(&mut solver, Bool(true)) {
                     continue;
                 }
-                covered += 1;
                 let mut concrete_bool = |term: smtlib::Exp<Sym>| {
                     let value = sat(&mut solver, term.clone());
                     assert_ne!(value, sat(&mut solver, Not(Box::new(term))));
                     value
                 };
-                let returned = returned.as_ref().map(|value| match value {
+                let returned = Some(match &returned {
                     Val::String(text) => ArmReturn::Text(text.clone()),
                     value => ArmReturn::Bool(concrete_bool(smt_value(value, info()).unwrap())),
                 });
@@ -472,9 +562,6 @@ fn run_arm_effects(
                     .collect();
                 output.lock().unwrap().push(ArmEffects { input: (a, b), returned, register, writes });
             }
-        }
-        if returned.is_none() {
-            assert_eq!(covered, 1, "每个交付的错误叶恰好覆盖一个输入");
         }
     });
     let mut output = std::mem::take(&mut *output.lock().unwrap());
@@ -568,7 +655,7 @@ fn serial_retry_paths_zero_duplicate_effects() {
     if !crate::run_in_test_process(concat!(module_path!(), "::serial_retry_paths_zero_duplicate_effects")) {
         return;
     }
-    crate::config::RegionOptions { arm_error_leaf: true, defer_exit_check: true, ..Default::default() }.configure();
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
     use region_merge_tests::input;
     let set_ret = |value| Instr::Copy(Loc::Id(RETURN), Exp::Bool(value), info());
     for (case, a, remote_retry, merge_concrete_values) in [
@@ -641,16 +728,14 @@ fn serial_retry_paths_zero_duplicate_effects() {
         }
         assert_eq!(
             observed,
-            [(false, false), (false, true), (true, false), (true, true)].map(|(a, b)| ArmEffects {
+            [(false, false), (true, false), (true, true)].map(|(a, b)| ArmEffects {
                 input: (a, b),
-                returned: (a || !b).then(|| {
-                    if merge_concrete_values {
-                        ArmReturn::Bool(a)
-                    } else if a && b {
-                        ArmReturn::Text("true".to_owned())
-                    } else {
-                        ArmReturn::Bool(false)
-                    }
+                returned: Some(if merge_concrete_values {
+                    ArmReturn::Bool(a)
+                } else if a && b {
+                    ArmReturn::Text("true".to_owned())
+                } else {
+                    ArmReturn::Bool(false)
                 }),
                 register: false,
                 writes: vec![VisibleWrite::Memory(0x1000, if a { 0xa2 } else { 0xb2 })],
@@ -966,9 +1051,6 @@ fn ordered(
             "three" => Body::ThreeLevels,
             "three_assert" => Body::ThreeLevelsAssert,
             "ordered_reads" => Body::OrderedReads,
-            "error_leaf" => Body::ErrorLeaf,
-            "write_error" => Body::WriteThenError,
-            "error_in_b" => Body::ErrorInB,
             _ => Body::Inline,
         },
         None,
@@ -1498,41 +1580,21 @@ fn region_arm_nested_foreach_early_exit() {
 }
 
 #[test]
-fn region_arm_nested_error_leaf_delivered_once() {
-    const CHILD: &str = "ISLA_NESTED_ARM_ERROR_LEAF";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "executor::tests::region_arm_runtime_tests::region_arm_nested_error_leaf_delivered_once"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+fn region_arm_nested_execution_errors_reach_the_caller() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::region_arm_nested_execution_errors_reach_the_caller")) {
         return;
     }
-    crate::config::RegionOptions { arm_error_leaf: true, defer_exit_check: true, ..Default::default() }.configure();
-    let mut baseline = diamond_case(1, None, Body::ErrorLeaf, None).0;
-    let (mut output, log, _) = ordered(2, "worker_claimed", "a_join", "error_leaf");
-    assert_eq!(log.iter().filter(|(p, _)| p == "imported_error").count(), 1, "{log:?}");
-    assert!(log.iter().any(|(point, _)| point == "imported"));
-    assert_eq!(output.len(), 2, "须各交付一次正常终态和错误叶");
-    baseline.sort_by_key(|o| o.results.len());
-    output.sort_by_key(|o| o.results.len());
-    assert_eq!(output[0].results, BTreeSet::from([(false, true, true)]));
-    assert_eq!(baseline, output);
-    let mut expected = diamond_case(1, None, Body::WriteThenError, None).0;
-    let (mut actual, hooks, _) = ordered(2, "worker_claimed", "a_join", "write_error");
-    assert!(hooks.iter().any(|(point, _)| point == "imported_error"), "{hooks:?}");
-    actual.sort_by_key(|o| o.results.len());
-    expected.sort_by_key(|o| o.results.len());
-    assert_eq!(actual.len(), 2);
-    assert_eq!(actual[0].results, BTreeSet::from([(false, false, true)]));
-    assert_eq!(actual, expected);
-    let mut expected = diamond_case(1, None, Body::ErrorInB, None).0;
-    let (mut output, log, _) = ordered(4, "worker_claimed", "a_join", "error_in_b");
-    assert_eq!(log.iter().filter(|(p, _)| p == "imported_error").count(), 2, "错误叶须穿过内外两个出口");
-    expected.sort_by_key(|o| o.results.len());
-    output.sort_by_key(|o| o.results.len());
-    assert_eq!(expected, output);
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
+    for (body, error_input) in [
+        (Body::ErrorLeaf, (false, true, true)),
+        (Body::WriteThenError, (false, false, true)),
+        (Body::ErrorInB, (false, false, true)),
+    ] {
+        let (output, _) = diamond_case(2, None, body, None);
+        let error = output.iter().filter(|row| row.results == BTreeSet::from([error_input])).count();
+        assert_eq!(error, 1, "{output:?}");
+        assert_eq!(output.iter().map(|row| row.results.len()).sum::<usize>(), 4, "{output:?}");
+    }
 }
 
 #[test]

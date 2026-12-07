@@ -1281,20 +1281,18 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                 failure_phase = FailurePhase::ExitCertification;
                 log_phase("exit_check_start", None);
                 let _scope = stats::region_progress::QueryScope::enter("region_exit");
-                let partitioned_errors = pending_errors
-                    .tasks
-                    .get_mut()
-                    .unwrap()
-                    .iter()
-                    .any(|task| task.frame.arm_error_slice.and_then(|slice| slice.key()).is_some());
+                let errors = pending_errors.tasks.get_mut().unwrap();
+                let partitioned_errors =
+                    errors.iter().any(|task| task.frame.arm_error_slice.and_then(|slice| slice.key()).is_some());
                 let checked = solver.check_region_exit(info, partitioned_errors, condition);
                 log_phase("exit_check_end", checked.as_ref());
                 match checked {
                     None | Some(SmtResult::Sat) => result,
                     // 分段可能还有继续前沿；退出前沿为空不代表整次调用为空。
+                    // 待交付错误叶仍由交付层处理；其余情况需确认 Sail 断言剪空了正常域。
                     Some(SmtResult::Unsat)
                         if !matches!(result, Ok(RegionResult::GuardedExits))
-                            && !pending_errors.tasks.get_mut().unwrap().is_empty() =>
+                            && (!errors.is_empty() || solver.sail_assertions_exhaust_region(tx, &[], info)) =>
                     {
                         Ok(RegionResult::Dead)
                     }
@@ -3221,6 +3219,13 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
             };
             match checked {
                 None | Some(SmtResult::Sat) => Ok(output),
+                Some(SmtResult::Unsat)
+                    if !matches!(output, RegionResult::GuardedExits)
+                        && pending_errors.tasks.get_mut().unwrap().is_empty()
+                        && solver.sail_assertions_exhaust_region(tx, if multi_slice { &slices } else { &[] }, info) =>
+                {
+                    Ok(RegionResult::Dead)
+                }
                 Some(SmtResult::Unsat) => Err(reject(frame, SpeculativeRejectReason::ExitUnsat)),
                 Some(SmtResult::Unproven(cause)) => Err(reject_query(frame, cause)),
                 Some(SmtResult::Error(cause))

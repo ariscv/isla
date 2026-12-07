@@ -842,7 +842,7 @@ witness_eval = true
 
 在通过安全义务验证的切点，区域可以保留已认证的子合并，从拒绝指令继续执行。 [前缀固化](specs/isarch-cli.md#探索路径的限时与求解失败)
 
-区域 B 臂优先交给空闲线程，等待子臂的线程也可以协助执行。独立循环切片使用空闲线程，相关切片在同一组织者内推进。根错误叶按连续块分配给可用的认证线程，按原序交付结果，认证求解器每检查 64 叶即释放。执行线程共用 `-T` 上限。
+区域 B 臂优先交给空闲线程，等待子臂的线程也可以协助执行。独立循环切片使用空闲线程，相关切片在同一组织者内推进。Sail 断言直接约束输入域，条件恒假时判死当前路径。值消费者交付的根错误叶按连续块分配给可用的认证线程，按原序交付结果，认证求解器每检查 64 叶即释放。执行线程共用 `-T` 上限。
 
 跨纯包装调用时，执行器保留各臂位宽，在变长局部值用完或收束为定长后汇合。指令需要访问寄存器、内存，或生成模型事件时，延续在该指令前结束。
 
@@ -865,7 +865,7 @@ witness_eval = true
 
 `--no-smt` 仅用于 `solve-state --path-cache-only --path-cache-write <新目录>`，真实 SMT 检查次数为零。必需检查先做结构化推理，未证明时加入显式安全前提并计入 `assumed_safe_checks`。无法取得执行所需具体值的路径按原因及源码位置终止。
 
-此模式仍使用 Z3 构造和化简 AST，并管理作用域。`--memory-stats` 输出 `no_smt_summary`，逐位置列出结构证明、假定安全和未验证断言计数。无法继续的路径另输出 `no_smt_terminated_path`。产物标记为 `uncertified`，探索摘要保持 partial，manifest 不写 complete。终态计数包括可行性未经认证的候选。
+此模式仍使用 Z3 构造和化简 AST，并管理作用域。`--memory-stats` 输出 `no_smt_summary`，逐位置列出结构证明和假定安全计数。无法继续的路径另输出 `no_smt_terminated_path`。产物标记为 `uncertified`，探索摘要保持 partial，manifest 不写 complete。终态计数包括可行性未经认证的候选。
 
 在 `[execution_limits.solver]` 配置 `no_smt`，缺省为 `false`。CLI 裸参数等同于 `--no-smt=true`，也支持 `--no-smt=false` 覆盖 TOML。
 

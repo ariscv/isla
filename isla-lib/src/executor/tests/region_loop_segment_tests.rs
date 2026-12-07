@@ -60,7 +60,7 @@ pub(super) fn segment_paths_with_solver(
                 SmtResult::Unsat => (),
                 result => panic!("完成路径的可满足性查询失败：{result:?}"),
             },
-            Ok((Run::Dead, _)) | Err((ExecError::AssertionFailure(..), _)) => (),
+            Ok((Run::Dead, _)) => (),
             Err((ExecError::Type(..), _)) if solver.check_sat(info()).is_unsat().unwrap() => (),
             Err((error, _)) => panic!("差分执行失败：{error:?}"),
             _ => panic!("差分执行未正常返回"),

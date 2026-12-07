@@ -1,7 +1,7 @@
-//! 删除断言转跳转后不再被读取的、在合法输入类型上全定义的字符串格式化。
+//! 删除无消费者且在合法输入类型上全定义的字符串格式化，包括只供 Sail 断言消息使用的格式化。
 //! 不删除其他纯运算：它们可能有除零、越界或外部状态等可观察行为。
 
-use super::{label_instrs, unlabel_instrs, Def, Exp, Instr, Loc, Name, Ty, RETURN};
+use super::{label_instrs, unlabel_instrs, Def, Exp, Instr, Loc, Name, Ty, RETURN, SAIL_ASSERT};
 use crate::bitvector::BV;
 use std::collections::{HashMap, HashSet};
 
@@ -64,7 +64,13 @@ pub(super) fn remove_dead_formatting<B: BV>(defs: &mut [Def<Name, B>]) {
         let mut candidates = HashMap::new();
         let mut dependencies = vec![HashSet::new(); body.len()];
         let mut live = HashSet::from([RETURN]);
-        for (pc, instr) in body.iter().enumerate() {
+        for (pc, instr) in body.iter_mut().enumerate() {
+            if let Instr::Call(_, _, function, args, _) = instr {
+                if *function == SAIL_ASSERT {
+                    let [_, message] = args.as_mut_slice() else { panic!("Sail 断言必须接收条件和消息") };
+                    *message = Exp::String(String::new());
+                }
+            }
             // 只删除同一基本块内已有字符串槽位的赋值，不能误删全局写入，
             // 也不能假定跳转绕过的声明已执行。
             if targets.contains(&pc) {

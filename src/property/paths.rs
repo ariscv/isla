@@ -29,9 +29,13 @@ pub fn add_options(opts: &mut getopts::Options) {
     opts.optflag("", "print-paths", "打印完成路径数、守卫与返回值");
     opts.optopt("", "dump-paths", "将完成路径的守卫、返回值和合并记录数写入 JSON", "<文件>");
     opts.optflag("", "dump-paths-jsonl", "以 JSONL 导出场景路径和控制边");
-    opts.optopt("", "dump-assertions", "将失败断言的守卫和观测寄存器写入 JSON", "<文件>");
+    opts.optopt("", "dump-assertions", "将收到的 AssertionFailure 错误守卫和观测寄存器写入 JSON", "<文件>");
     opts.optflag("", "reverse-region-ready", "逆转同一分叉片段的就绪顺序");
-    opts.optflag("", "observe-assertion-failures", "将可达断言失败导出为独立场景终态");
+    opts.optflag(
+        "",
+        "observe-assertion-failures",
+        "兼容场景脚本，导出收到的 AssertionFailure 错误；Sail 断言失败直接判死",
+    );
     opts.optflag("", "observe-uncaught-exceptions", "将未捕获的 Sail 异常导出为独立场景终态");
     opts.optflag("", "sequential-ram", "用顺序字节数组建模 RAM 读写");
     opts.optflag("", "scenario-observations", "在路径 JSON 中保留场景观测及有序读写和抽象原语事件");
@@ -686,6 +690,7 @@ fn collect_path<'ir, B: BV>(
         },
         Ok((Run::Dead, _)) => (),
         Ok((Run::Exit | Run::Suspended { .. }, _)) => collected.incomplete.store(true, Ordering::Release),
+        // Sail 断言失败按 Run::Dead 处理。这里保留收到显式错误时的场景导出格式。
         Err((ExecError::AssertionFailure(..), frame))
             if collected.observe_assertion_failures || collected.assertions.is_some() =>
         {

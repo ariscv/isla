@@ -45,7 +45,7 @@ fn engine_close_preserves_earlier_obligation_after_later_exit() {
 }
 
 #[test]
-fn engine_close_rejects_non_assertion_failure_without_dropping_arm() {
+fn engine_close_rejects_execution_error_without_dropping_arm() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
@@ -53,17 +53,11 @@ fn engine_close_rejects_non_assertion_failure_without_dropping_arm() {
     let mut frame = make_frame(vec![Instr::End]);
     solver.start_transaction();
     let tx = solver.start_transaction_with_guard(Some(smtlib::Exp::Bool(true)));
-    let result = region_engine::close_arm(
-        Err(ExecError::AssertionFailure(None, info())),
-        tx,
-        &mut frame,
-        &shared,
-        &mut solver,
-        info(),
-    );
+    let result =
+        region_engine::close_arm(Err(ExecError::BadRead("测试读取错误")), tx, &mut frame, &shared, &mut solver, info());
     assert!(matches!(
         result,
-        Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::SymbolicAssertion, .. })
+        Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::IncompatibleState, .. })
     ));
     assert_eq!(solver.transaction_depth(), 1);
 }

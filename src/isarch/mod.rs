@@ -153,6 +153,7 @@ struct MappingCollector<B: BV> {
     values: Vec<Val<B>>,
     first_error: Option<ExecError>,
     rejected: usize,
+    dead: bool,
 }
 
 impl<B: BV> MappingCollector<B> {
@@ -170,7 +171,8 @@ fn run_mapping<B: BV>(
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> Result<Option<Val<B>>, ExecError> {
-    let collected = Arc::new(Mutex::new(MappingCollector { values: Vec::new(), first_error: None, rejected: 0 }));
+    let collected =
+        Arc::new(Mutex::new(MappingCollector { values: Vec::new(), first_error: None, rejected: 0, dead: false }));
     execute_ir_function_with_limits(
         function_name,
         &[arg],
@@ -203,7 +205,10 @@ fn run_mapping<B: BV>(
                         print_frame_args(function_name, &frame, shared_state, solver).map(|()| Some(value))
                     })
                 }
-                Ok((Run::Dead, _)) => Err(ExecError::NoModel),
+                Ok((Run::Dead, _)) => {
+                    collected.lock().expect("mapping collector mutex poisoned").dead = true;
+                    return;
+                }
                 Ok((Run::Exit, _)) => Err(ExecError::Unreachable(format!("{} exited", function_name))),
                 Ok((Run::Suspended, _)) => Err(ExecError::Unreachable(format!("{} suspended", function_name))),
                 Err((error, frame)) => {
@@ -239,6 +244,9 @@ fn run_mapping<B: BV>(
         .expect("mapping collector mutex poisoned");
     if let Some(error) = state.first_error {
         return Err(error);
+    }
+    if state.values.is_empty() && state.dead {
+        return Err(ExecError::NoModel);
     }
     if state.values.len() > 1 || (state.values.len() == 1 && state.rejected != 0) {
         return Err(ExecError::Unreachable("mapping 有多个互斥结果，不能任取一个".to_string()));
@@ -1235,47 +1243,62 @@ mod tests {
     }
 
     #[test]
-    fn assembly_mapping_success_cannot_hide_an_error_branch() {
+    fn assembly_mapping_discards_dead_branches_and_propagates_errors() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        let mut symtab = Symtab::new();
-        let function = symtab.intern(target::RV64::<B64>::default().assembly_function());
-        let argument = symtab.intern("zargument");
-        let condition = symtab.intern("zcondition");
-        let source = SourceLoc::unknown();
-        let defs: Vec<Def<Name, B64>> = vec![
-            Def::Val(function, vec![Ty::Unit], Ty::String),
-            Def::Fn(
-                function,
-                vec![argument],
-                vec![
-                    Instr::Init(condition, Ty::Bool, Exp::Undefined(Ty::Bool), source),
-                    Instr::Jump(Exp::Id(condition), 3, source),
-                    Instr::Exit(ExitCause::AssertionFailure, source),
-                    Instr::Copy(Loc::Id(RETURN), Exp::String("ok".to_string()), source),
-                    Instr::End,
-                ],
-            ),
-        ];
-        let type_info = IRTypeInfo::new(&defs);
-        let shared_state = SharedState::new(
-            symtab,
-            &defs,
-            type_info,
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-        let result = try_get_assembly_name(
-            &target::RV64::default(),
-            Val::Unit,
-            &shared_state,
-            &RegisterBindings::new(),
-            &Bindings::default(),
-        );
-        assert!(matches!(result, Err(ExecError::AssertionFailure(_, _))));
+        for assertion in [false, true] {
+            let mut symtab = Symtab::new();
+            let function = symtab.intern(target::RV64::<B64>::default().assembly_function());
+            let argument = symtab.intern("zargument");
+            let condition = symtab.intern("zcondition");
+            let source = SourceLoc::unknown();
+            let defs: Vec<Def<Name, B64>> = vec![
+                Def::Val(function, vec![Ty::Unit], Ty::String),
+                Def::Fn(
+                    function,
+                    vec![argument],
+                    vec![
+                        Instr::Init(condition, Ty::Bool, Exp::Undefined(Ty::Bool), source),
+                        Instr::Jump(Exp::Id(condition), 3, source),
+                        if assertion {
+                            Instr::Exit(ExitCause::AssertionFailure, source)
+                        } else {
+                            Instr::PrimopUnary(
+                                Loc::Id(RETURN),
+                                isla_lib::primop::unary_primops::<B64>()["not"],
+                                Exp::I128(1),
+                                source,
+                            )
+                        },
+                        Instr::Copy(Loc::Id(RETURN), Exp::String("ok".to_string()), source),
+                        Instr::End,
+                    ],
+                ),
+            ];
+            let type_info = IRTypeInfo::new(&defs);
+            let shared_state = SharedState::new(
+                symtab,
+                &defs,
+                type_info,
+                HashSet::new(),
+                HashSet::new(),
+                HashSet::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let result = try_get_assembly_name(
+                &target::RV64::default(),
+                Val::Unit,
+                &shared_state,
+                &RegisterBindings::new(),
+                &Bindings::default(),
+            );
+            if assertion {
+                assert_eq!(result.unwrap(), Some("ok".to_string()));
+            } else {
+                assert!(matches!(result, Err(ExecError::Type(..))));
+            }
+        }
     }
 
     #[test]
@@ -1428,7 +1451,7 @@ mod tests {
         );
     }
     #[test]
-    fn failed_encoder_assertion_is_not_default_rejection() {
+    fn failed_encoder_assertion_leaves_no_model() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
         let normal = symtab.intern("zencdec_forwards");
@@ -1481,7 +1504,7 @@ mod tests {
             &Bindings::default(),
         );
         println!("带断言的编码拒绝: {result:?}");
-        assert!(matches!(result, Err(ExecError::AssertionFailure(_, _))), "失败的编码断言必须传播: {result:?}");
+        assert!(matches!(result, Err(ExecError::NoModel)), "{result:?}");
     }
 }
 

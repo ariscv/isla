@@ -307,8 +307,6 @@ define_path_merge_fields! {
         region {
             defer_exit_check: bool = false, "延迟区域出口检查。缺省关闭"
                 => boolean("region-defer-exit-check");
-            arm_error_leaf: bool = false, "保留带到达条件的臂内执行错误。缺省关闭"
-                => boolean("arm-error-leaf");
             lazy_z3_scope: bool = false, "延迟 Z3 条件作用域。缺省关闭，仅在延迟出口检查内生效，可能增加内存占用"
                 => boolean("region-lazy-z3-scope");
             witness_eval: bool = false, "完整前提见证求值。缺省关闭"

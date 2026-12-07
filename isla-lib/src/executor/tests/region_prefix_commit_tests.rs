@@ -176,8 +176,6 @@ enum CutCase {
     InfeasibleSibling,
     FailedObligation,
     PathTimeout,
-    BufferedError,
-    BufferedErrorOnly,
     Injected { reason: SpeculativeRejectReason, expect_cut: bool },
 }
 
@@ -193,24 +191,10 @@ fn check_direct_cut(case: CutCase) {
     let set_clock = clock.clone();
     if matches!(case, CutCase::InfeasibleSibling | CutCase::Injected { .. }) {
         solver.assert(Formula::Var(root));
-    } else if matches!(case, CutCase::BufferedErrorOnly) {
-        solver.assert(Formula::Not(Box::new(Formula::Var(root))));
     }
     let mut frame = make_frame(vec![
         Instr::Jump(input(0), 3, info()),
-        Instr::PrimopReset(
-            Loc::Id(RETURN),
-            Arc::new(move |_, _, _| {
-                if matches!(case, CutCase::BufferedError | CutCase::BufferedErrorOnly) {
-                    Err(ExecError::Type("prefix test arm error".into(), info()))
-                } else {
-                    Ok(Val::Bool(false))
-                }
-            }),
-            primop::Effect::Pure,
-            None,
-            info(),
-        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
         Instr::Goto(9),
         Instr::Jump(input(1), 6, info()),
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
@@ -262,7 +246,6 @@ fn check_direct_cut(case: CutCase) {
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(root)));
     frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(nested)));
     let mut state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
-    state.reverse_region_ready = matches!(case, CutCase::BufferedError | CutCase::BufferedErrorOnly);
     state.speculation_stats = speculation::SpeculationStats::new(true);
     let queue = Worker::new_lifo();
     let result = region_merge::try_region(
@@ -320,26 +303,6 @@ fn check_direct_cut(case: CutCase) {
             assert_eq!(frame.region_merge_records.len(), 1);
             assert!(queue.is_empty(), "整根可满足也不能发布守卫不可满足的兄弟臂");
             assert_eq!(solver.check_sat(info()), SmtResult::Sat);
-        }
-        CutCase::BufferedError | CutCase::BufferedErrorOnly => {
-            if matches!(case, CutCase::BufferedErrorOnly) {
-                assert!(matches!(result, region_merge::RegionResult::Dead), "正常组为空但仍须发布错误叶");
-                assert_eq!(solver.check_sat(info()), SmtResult::Unsat);
-            } else {
-                assert!(matches!(result, region_merge::RegionResult::Merged));
-                assert_eq!(frame.pc, failure_pc);
-                assert_eq!(solver.check_sat(info()), SmtResult::Sat);
-            }
-            let task = queue.pop().expect("失败指令前已缓冲的错误叶必须被发布");
-            assert!(queue.is_empty(), "错误叶只发布一次");
-            assert!(matches!(task.frame.arm_error, Some((ExecError::Type(..), true))));
-            let mut replay = Solver::from_checkpoint(&context, task.checkpoint);
-            let Some((Def::Assert(error_guard), _)) = task.fork_cond else {
-                panic!("错误叶必须保留完整守卫")
-            };
-            replay.assert(error_guard);
-            assert_eq!(replay.check_sat(info()), SmtResult::Sat);
-            assert_eq!(replay.check_sat_with(&Formula::Var(root), info()), SmtResult::Unsat);
         }
     }
 }
@@ -408,19 +371,13 @@ fn prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary() {
 }
 
 #[test]
-fn prefix_checks_guards_obligations_and_buffered_errors() {
-    if !run_in_diagnostics_process(concat!(module_path!(), "::prefix_checks_guards_obligations_and_buffered_errors")) {
+fn prefix_checks_guards_obligations_and_timeout() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::prefix_checks_guards_obligations_and_timeout")) {
         return;
     }
-    crate::config::RegionOptions { defer_exit_check: true, arm_error_leaf: true, ..Default::default() }.configure();
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
     run_deep_region_test(|| {
-        for case in [
-            CutCase::InfeasibleSibling,
-            CutCase::FailedObligation,
-            CutCase::PathTimeout,
-            CutCase::BufferedError,
-            CutCase::BufferedErrorOnly,
-        ] {
+        for case in [CutCase::InfeasibleSibling, CutCase::FailedObligation, CutCase::PathTimeout] {
             check_direct_cut(case);
         }
     });

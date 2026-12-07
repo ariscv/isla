@@ -133,7 +133,6 @@ pub fn common_opts() -> Options {
     opts.optmulti("", "abstract", "make function abstract", "<id>");
     opts.optmulti("", "debug-id", "print the name of an interned identifier (for debugging)", "<name id>");
     opts.optmulti("", "reset-constraint", "property to enforce at the reset_registers builtin", "<constraint>");
-    opts.optflag("", "fork-assertions", "change assertions into explicit control flow");
     opts.optmulti("", "fun-assumption", "add an assumption about the behaviour of a Sail function", "<assumption>");
     opts.optflag("", "no-model-reg-init", "don't use register initializers from the model");
     opts.optopt("", "tastic", "指定 Z3 tactic：default、qfaufbv、qffp、smt（默认 default）", "<name>");
@@ -446,10 +445,6 @@ pub fn parse_with_arch_config<'ir, B: BV>(
             eprintln!("{error}");
             exit(1);
         }
-    }
-
-    if matches.opt_present("fork-assertions") {
-        ir::assertions_to_jumps(&mut arch)
     }
 
     #[rustfmt::skip]

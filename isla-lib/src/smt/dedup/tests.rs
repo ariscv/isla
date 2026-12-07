@@ -558,7 +558,7 @@ fn no_smt_structural_ranges_respect_wraparound() {
     assert_ne!(s.structural_bool(&Bvult(Box::new(Var(wrapped)), Box::new(bits64(8, 8)))), Some(true));
 }
 
-// 两种断言策略在未知符号条件上都保留成功条件；无SMT还必须留下未验义务。
+// 两种断言入口均添加正向约束，延后推演保持零安全义务和零查询。
 #[test]
 fn unify_characterization_assertions_and_mandatory_queries() {
     configure_tastic(Tactic::Qfaufbv);
@@ -580,7 +580,10 @@ fn unify_characterization_assertions_and_mandatory_queries() {
                     crate::primop::pessimistic_assert(value, Val::Unit, s, info)
                 };
                 assert!(matches!(result, Ok(Val::Unit)));
-                assert_eq!(s.deferred_assertions.as_ref().unwrap().arm.obligations.len(), 1);
+                assert!(s.deferred_assertions.as_ref().unwrap().arm.obligations.is_empty());
+                let before_exit = crate::smt::test_query_count();
+                assert_eq!(s.check_deferred_assertions(info), if no_smt { None } else { Some(Unsat) });
+                assert_eq!(crate::smt::test_query_count(), before_exit);
                 assert_eq!(s.check_sat_with_for_branch(&Var(x), info, true), None);
                 assert_eq!(
                     s.check_sat_with_for_bool(&Var(x), info),

@@ -113,8 +113,6 @@ def config(scene):
         text += "\n[const_primops]\n" + "".join(
             f"{json.dumps(k)} = {json.dumps(v)}\n" for k, v in scene["const_primops"].items())
     options = dict(scene.get("path_merge", {}))
-    if "assertion_inputs" in scene:
-        options["arm_error_leaf"] = True
     text += "\n[execution_limits.path_merge]\n" + "".join(
         f"{k} = {json.dumps(v)}\n" for k, v in options.items())
     return text + '\n[execution_limits.path_merge.enumeration]\nenabled = true\nmode = "bound"\n'
@@ -166,7 +164,7 @@ def run(directory, args, ir, config_text, clause, seconds, options=(), encoding=
         raise Unsupported(f"isarch 退出码 {code}，见 {log}")
     output = json.loads(result.read_text(encoding="utf-8"))
     summary = output["summary"]
-    # exit、异常和断言失败是计数内的终态；超时和中止会丢路径。
+    # 显式退出和未捕获异常计入终态，失败断言直接删去路径。
     lost = {key: summary[key] for key in (
         "execution-timeouts", "smt-timeouts", "model-query-timeouts", "pending-batches", "stop_reason",
         "solver_timeout_dropped_paths") if summary.get(key)}

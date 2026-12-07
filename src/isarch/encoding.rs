@@ -335,15 +335,8 @@ mod tests {
                 &Bindings::default(),
                 checkpoint(&mut solver),
             );
-            if mode != 0 {
-                if mode == 3 {
-                    assert!(matches!(result, Err(ExecError::AssertionFailure(..))));
-                } else {
-                    assert!(
-                        matches!(result, Err(ExecError::MatchFailure(..))),
-                        "普通函数／缺少生成配对证据的错误必须传播"
-                    );
-                }
+            if !matches!(mode, 0 | 3) {
+                assert!(matches!(result, Err(ExecError::MatchFailure(..))), "普通函数／缺少生成配对证据的错误必须传播");
                 continue;
             }
             let paths = result.expect("嵌套Sail mapping的默认拒绝不得抹掉合法编码");

@@ -381,13 +381,12 @@ fn 独占数据写保留前缀和逐输入访存顺序() {
 }
 
 #[test]
-fn 独占数据写交付可达的访存错误叶() {
+fn 独占数据写报告可达的访存错误() {
     use Access::{Exclusive, Read, Tagged};
 
-    if !crate::run_in_test_process(concat!(module_path!(), "::独占数据写交付可达的访存错误叶")) {
+    if !crate::run_in_test_process(concat!(module_path!(), "::独占数据写报告可达的访存错误")) {
         return;
     }
-    crate::config::RegionOptions { arm_error_leaf: true, ..Default::default() }.configure();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
@@ -438,7 +437,7 @@ fn 独占数据写交付可达的访存错误叶() {
                     outcomes.lock().unwrap().push(false);
                 }
                 Err((ExecError::BadWrite("excluded memory region"), frame)) => {
-                    assert!(frame.arm_error_certified(), "可达错误须由区域交付为已认证的错误叶");
+                    assert!(frame.arm_error().is_none());
                     assert_eq!(frame.pc, 4);
                     assert_memory_events(&mut solver, trace, &[(Tagged, 0x1000, 1, 0xA0)], None);
                     assert_equivalent(&mut solver, Formula::Var(fault), Formula::Bool(true));
@@ -469,7 +468,6 @@ fn loop_exits_deliver_tagged_and_conditional_writes_before_read() {
     )) {
         return;
     }
-    crate::config::RegionOptions { arm_error_leaf: true, ..Default::default() }.configure();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
@@ -521,13 +519,10 @@ fn loop_exits_deliver_tagged_and_conditional_writes_before_read() {
         &output,
         &|_, _, result, _, mut solver, output| {
             let (value, frame) = match result {
-                Ok((Run::Finished(value), frame)) => {
-                    assert!(!frame.region_merge_records().is_empty());
-                    (Some(value), frame)
-                }
+                Ok((Run::Finished(value), frame)) => (Some(value), frame),
                 Err((ExecError::BadWrite("excluded memory region"), frame)) => {
                     assert_eq!(frame.pc, 9);
-                    assert!(frame.arm_error_certified());
+                    assert!(frame.arm_error().is_none());
                     (None, frame)
                 }
                 _ => panic!("须交付循环正常出口或判死区域的错误叶"),
@@ -539,8 +534,8 @@ fn loop_exits_deliver_tagged_and_conditional_writes_before_read() {
     );
     let mut output = output.into_inner().unwrap();
     output.sort_by_key(|(value, ..)| value.is_some());
-    let [(None, error_write, error_version, error_point), (Some(value), wrote, _, point)] = output.as_slice() else {
-        panic!("循环须保留一个汇合的正常出口和一个错误叶");
+    let [(None, error_write, error_version, error_point), normal @ ..] = output.as_slice() else {
+        panic!("循环须报告一次执行错误");
     };
     for (success, byte) in [(false, 0xA0), (true, 0xB2)] {
         let mut verify = Solver::from_checkpoint(&context, error_point.clone());
@@ -557,25 +552,33 @@ fn loop_exits_deliver_tagged_and_conditional_writes_before_read() {
         let data = Formula::Select(Box::new(Formula::Var(*error_version)), Box::new(bits64(BASE, 64)));
         assert_equivalent(&mut verify, data, bits64(byte, 8));
     }
-    let wrote = smt_value(wrote, info()).unwrap();
     for (early, success, byte) in [(true, false, 0x11), (false, false, 0xA0), (false, true, 0xB2)] {
-        let mut verify = Solver::from_checkpoint(&context, point.clone());
-        verify.assert(Formula::Eq(Box::new(Formula::Var(exit)), Box::new(Formula::Bool(early))));
-        if early {
-            assert_equivalent(&mut verify, wrote.clone(), Formula::Bool(false));
-            assert_eq!(verify.check_sat_with(&Formula::Var(fault), info()), SmtResult::Sat);
-            assert_eq!(verify.check_sat_with(&Formula::Not(Box::new(Formula::Var(fault))), info()), SmtResult::Sat);
-        } else {
-            assert_equivalent(&mut verify, Formula::Var(fault), Formula::Bool(false));
+        let mut reachable = 0;
+        for (value, wrote, _, point) in normal {
+            let wrote = smt_value(wrote, info()).unwrap();
+            let mut verify = Solver::from_checkpoint(&context, point.clone());
+            verify.assert(Formula::Eq(Box::new(Formula::Var(exit)), Box::new(Formula::Bool(early))));
+            verify.assert(Formula::Eq(Box::new(wrote.clone()), Box::new(Formula::Bool(success))));
+            if verify.check_sat(info()) == SmtResult::Unsat {
+                continue;
+            }
+            reachable += 1;
+            if early {
+                assert_equivalent(&mut verify, wrote.clone(), Formula::Bool(false));
+                assert_eq!(verify.check_sat_with(&Formula::Var(fault), info()), SmtResult::Sat);
+                assert_eq!(verify.check_sat_with(&Formula::Not(Box::new(Formula::Var(fault))), info()), SmtResult::Sat);
+            } else {
+                assert_equivalent(&mut verify, Formula::Var(fault), Formula::Bool(false));
+            }
+            let mut expected = Vec::new();
+            if !early {
+                expected.extend([(Tagged, BASE, 1, 0xA0), (Exclusive, BASE, 1, 0xB2)]);
+            }
+            expected.push((Read, BASE, 1, byte));
+            assert_memory_events(&mut verify, point.trace().as_ref().unwrap(), &expected, Some(&wrote));
+            assert_equivalent(&mut verify, smt_value(value.as_ref().unwrap(), info()).unwrap(), bits64(byte, 8));
         }
-        verify.assert(Formula::Eq(Box::new(wrote.clone()), Box::new(Formula::Bool(success))));
-        let mut expected = Vec::new();
-        if !early {
-            expected.extend([(Tagged, BASE, 1, 0xA0), (Exclusive, BASE, 1, 0xB2)]);
-        }
-        expected.push((Read, BASE, 1, byte));
-        assert_memory_events(&mut verify, point.trace().as_ref().unwrap(), &expected, Some(&wrote));
-        assert_equivalent(&mut verify, smt_value(value, info()).unwrap(), bits64(byte, 8));
+        assert_eq!(reachable, 1);
     }
 }
 
@@ -1401,14 +1404,11 @@ fn effects155_empty_tagged_data_dispatches_to_device() {
 }
 
 #[test]
-fn effects155_no_smt_excluded_writes_deliver_ordered_error_and_normal_leaves() {
-    if !crate::run_in_test_process(concat!(
-        module_path!(),
-        "::effects155_no_smt_excluded_writes_deliver_ordered_error_and_normal_leaves"
-    )) {
+fn effects155_no_smt_excluded_writes_report_ordered_events() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::effects155_no_smt_excluded_writes_report_ordered_events"))
+    {
         return;
     }
-    crate::config::RegionOptions { arm_error_leaf: true, ..Default::default() }.configure();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     for sequential in [false, true] {
         let mut config = Config::new();
@@ -1452,7 +1452,7 @@ fn effects155_no_smt_excluded_writes_deliver_ordered_error_and_normal_leaves() {
                         (false, &[(Access::Write, BASE, 1, 0xA0), (Access::Write, BASE, 1, 0xB0)])
                     }
                     Err((ExecError::BadWrite(_), frame)) => {
-                        assert!(frame.arm_error.is_some(), "须交付区域错误叶");
+                        assert!(frame.arm_error().is_none());
                         assert_eq!(frame.pc, 5);
                         (true, &[(Access::Write, BASE, 1, 0xC0)])
                     }

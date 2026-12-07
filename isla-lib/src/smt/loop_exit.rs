@@ -2,7 +2,7 @@
 use super::*;
 
 pub(crate) struct LoopExitSlice<'ctx> {
-    guard: Ast<'ctx>,
+    pub(super) guard: Ast<'ctx>,
     condition: Exp<Sym>,
     pub(crate) reach: Option<Exp<Sym>>,
     equalities: Vec<(Ast<'ctx>, Ast<'ctx>)>,

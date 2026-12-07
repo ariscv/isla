@@ -33,7 +33,6 @@ fn outcomes(
                 Ok((Run::Finished(Val::Bool(true)), _)) => "return",
                 Ok((Run::Exit, _)) => "explicit_exit",
                 Err((ExecError::MatchFailure(_), _)) => "match_failure",
-                Err((ExecError::AssertionFailure(..), _)) => "assertion_failure",
                 _ => panic!("fixture 返回意外结果"),
             };
             output.lock().unwrap().push(label);
@@ -72,8 +71,7 @@ fn region_filtered_match_plain_and_opt_out() {
             .count(),
         0
     );
-    for (cause, outcome) in [(ExitCause::Explicit, "explicit_exit"), (ExitCause::AssertionFailure, "assertion_failure")]
-    {
+    for (cause, outcome) in [(ExitCause::Explicit, "explicit_exit"), (ExitCause::AssertionFailure, "dead")] {
         assert_eq!(outcomes(vec![Instr::Exit(cause, info())], &shared, false, true), [outcome]);
     }
 }

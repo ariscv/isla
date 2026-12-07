@@ -1,13 +1,12 @@
 // --- TOML
-// title = "三类错误终态与两个正常分支共用入口"
-// intent = "退出、断言和未捕获异常分别只接受一个输入。两种正常结果在写回处汇合，所有输入都经历分流前的公共调用。"
+// title = "显式退出、异常和正常分支共用入口"
+// intent = "显式退出和未捕获异常各接受一个输入，断言排除一个输入，两种正常结果在写回处汇合。"
 // inputs = { path_x = 3 }
-// assertion_failures = [[3]]
+// excluded_inputs = [[3]]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1], values = { out_value = "#xb2" }, accesses = [] },
 //   { input = [2], values = { out_value = "#x55" }, accesses = [], terminal = "exit" },
-//   { input = [3], values = { out_value = "#x55" }, accesses = [], terminal = "assertion_failure" },
 //   { input = [4], values = { out_value = "#x55" }, accesses = [], exception = { constructor = "E", payload = "#xe4" } },
 //   { input = [5], values = { out_value = "#xb2" }, accesses = [] },
 //   { input = [6], values = { out_value = "#xb2" }, accesses = [] },
@@ -33,7 +32,7 @@ function prop(x : bits(3)) -> bool = {
   out_value = 0x55;
   enter_dispatch();
   if x == 0b010 then exit(); // @fork choose-x-b010 @leaf finish-x-b010
-  if x == 0b011 then assert(false); // @fork choose-x-b011 @leaf finish-x-b011
+  if x == 0b011 then assert(false); // @fork choose-x-b011
   if x == 0b100 then throw(E(0xE4)); // @fork choose-x-b100 @leaf finish-x-b100
   let value = if x == 0b000 then 0xA1 else 0xB2; // @fork choose-value-x
   finish(value) // @join resume-finish-value

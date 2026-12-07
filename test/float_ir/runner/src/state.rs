@@ -178,7 +178,7 @@ fn main() {
                     &state.lets,
                     &results,
                     &|_, _, result, _, _, results| {
-                        let pass = matches!(result, Err((isla_lib::error::ExecError::AssertionFailure(..), _)));
+                        let pass = matches!(result, Ok((Run::Dead, _)));
                         println!("{} guard {function} fast={fast}", if pass { "PASS" } else { "FAIL" });
                         results.lock().unwrap().push(pass);
                     },

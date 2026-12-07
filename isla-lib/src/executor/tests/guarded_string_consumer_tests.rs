@@ -74,9 +74,9 @@ fn guarded_string_consumer(in_caller: bool, strategy: Option<crate::config::Merg
         &observed,
         &move |_, _, outcome, _, mut solver, observed| {
             let value = match outcome {
-                Ok((Run::Finished(value), _)) => Some(value),
-                Err((ExecError::AssertionFailure(..), _)) => None,
-                _ => panic!("应正常完成或报告原断言失败"),
+                Ok((Run::Finished(value), _)) => value,
+                Ok((Run::Dead, _)) => return,
+                _ => panic!("应正常完成或判死"),
             };
             let point = checkpoint(&mut solver);
             let context = Context::new(Config::new());
@@ -87,14 +87,14 @@ fn guarded_string_consumer(in_caller: bool, strategy: Option<crate::config::Merg
                     continue;
                 }
                 let mut model = Model::new(&model_solver);
-                let result = value.as_ref().map(|value| model.get_val(value).unwrap());
+                let result = model.get_val(&value).unwrap();
                 observed.lock().unwrap().push((input, result));
             }
         },
     );
     let mut rows = observed.into_inner().unwrap();
     rows.sort_by_key(|(input, ..)| *input);
-    let expected = [(false, Some(Val::Bool(true))), (true, None)];
+    let expected = [(false, Val::Bool(true))];
     assert_eq!(rows, expected, "caller={in_caller}, {strategy:?}");
 }
 

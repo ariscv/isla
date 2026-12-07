@@ -1,6 +1,5 @@
 # 2026-11-26 STORE 长跑的模型无关路径合并策略。
 [execution_limits.path_merge]
-arm_error_leaf = true
 defer_exit_check = true
 lazy_z3_scope = true
 witness_eval = true

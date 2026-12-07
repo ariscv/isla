@@ -392,7 +392,7 @@ pub enum ExecError {
     NoModel,
     Z3Error(String),
     Unproven(SmtError),
-    /// 候选与剩余约束均不可继续，由探索循环转为 Run::Dead。
+    /// 执行循环据此丢弃当前路径并返回 Run::Dead。
     SolverDroppedPath,
     /// Execution stopped because this function is in the stop_functions set
     Stopped(String),

@@ -1714,12 +1714,7 @@ fn insert_instr_primops<B: BV>(
     }
 }
 
-/// There are two ways to handle assertions in the Sail code, the
-/// first being to assume that they succeed (essentially treating them
-/// like assumptions in the SMT) - this is the optimistic mode. The
-/// other way is to assume that they might fail, and check each
-/// assertion to ensure that it can never fail - this is the
-/// pessimistic mode.
+/// 两种原语绑定均将 Sail 断言解释为正向路径约束。
 pub enum AssertionMode {
     Pessimistic,
     Optimistic,
@@ -1747,6 +1742,7 @@ pub(crate) fn insert_primops<B: BV>(
     mode: AssertionMode,
     isa_config: &ISAConfig<B>,
 ) -> HashMap<usize, Arc<str>> {
+    dead_formatting::remove_dead_formatting(defs);
     let mut primops = Primops::default();
     for (name, definition) in &isa_config.model_primops {
         assert!(

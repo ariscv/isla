@@ -3352,7 +3352,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         .into_iter()
                         .any(|comparison| std::ptr::fn_addr_eq(*f, comparison));
                 let compares_strings = std::ptr::fn_addr_eq(*f, primop::eq_string::<B> as primop::Binary<B>);
-                let mut args = if compares_bits || compares_strings {
+                let mut args = if is_assertion {
+                    symbolic_length::eval_operands([arg1, &Exp::Unit], frame, shared_state, solver, *info)?
+                } else if compares_bits || compares_strings {
                     symbolic_length::eval_operands_before_concrete_choice(
                         [arg1, arg2],
                         frame,
@@ -3387,21 +3389,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 assert_eq!(args.len(), 2, "二元算子必须有两个操作数");
                 let arg2 = args.pop().unwrap();
                 let arg1 = args.pop().unwrap();
-                let arg1 = match arg1 {
-                    Val::Symbolic(condition) if is_assertion => Val::Bool(region_engine::split_assertion(
-                        condition,
-                        &arg2,
-                        frame,
-                        task_id,
-                        task_fraction,
-                        stop_conditions,
-                        fork_sink,
-                        task_state,
-                        solver,
-                        *info,
-                    )?),
-                    value => value,
-                };
                 let deferred_jump = if (bits_equal || bits_unequal)
                     && matches!(arg1, Val::Symbolic(_))
                     && matches!(arg2, Val::Symbolic(_))
@@ -3432,21 +3419,8 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 ) {
                     Ok(value) => value,
                     Err(error) => {
-                        if frame.region_execution.is_some() && matches!(&error, ExecError::AssertionFailure(..)) {
-                            let false_for_arm = match &arg1 {
-                                Val::Bool(value) => !value,
-                                Val::Symbolic(symbol) => !region_merge::feasible(
-                                    frame,
-                                    solver,
-                                    &smtlib::Exp::Var(*symbol),
-                                    *info,
-                                    shared_state,
-                                )?,
-                                _ => false,
-                            };
-                            if !false_for_arm {
-                                return Err(region_merge::reject(frame, SpeculativeRejectReason::SymbolicAssertion));
-                            }
+                        if matches!(error, ExecError::SolverDroppedPath) {
+                            return Ok(Run::Dead);
                         }
                         if matches!(
                             &error,
@@ -4345,13 +4319,13 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         Some(region_merge::ordinary_effect::Frontier::Terminal);
                     return Ok(Run::Suspended);
                 }
-                // 区域推演把断言失败交给臂事务处理；普通推演与其他终止仍须拒绝。
-                if !matches!(cause, ExitCause::AssertionFailure) || frame.region_execution.is_none() {
-                    branch_decision(frame, task_state, SpeculativeRejectReason::Exit)?;
+                if matches!(cause, ExitCause::AssertionFailure) {
+                    return Ok(Run::Dead);
                 }
+                branch_decision(frame, task_state, SpeculativeRejectReason::Exit)?;
                 return match cause {
                     ExitCause::MatchFailure => Err(ExecError::MatchFailure(*info)),
-                    ExitCause::AssertionFailure => Err(ExecError::AssertionFailure(None, *info)),
+                    ExitCause::AssertionFailure => unreachable!(),
                     ExitCause::Explicit => Ok(Run::Exit),
                 };
             }
@@ -14619,12 +14593,12 @@ fn zcaller(za, zb) {
                             &empty_shared_state(),
                             &mut solver,
                         );
-                        if mode == SpeculationMode::On {
+                        if mode == SpeculationMode::On && operation != "assertion_failure" {
                             let reason = match operation {
                                 "assume" => SpeculativeRejectReason::Assume,
                                 "optimistic_assert" | "pessimistic_assert" => SpeculativeRejectReason::Assert,
                                 "arbitrary" => SpeculativeRejectReason::Arbitrary,
-                                "exit" | "match_failure" | "assertion_failure" => SpeculativeRejectReason::Exit,
+                                "exit" | "match_failure" => SpeculativeRejectReason::Exit,
                                 _ => unreachable!(),
                             };
                             assert_rejected(result, reason, &sink, &fraction, &solver);
@@ -14645,7 +14619,7 @@ fn zcaller(za, zb) {
                                 }
                                 "optimistic_assert" | "pessimistic_assert" if condition != Some(false) => {
                                     assert!(matches!(result, Ok(Run::Finished(_))));
-                                    assert_eq!(sink.0.load(Ordering::Relaxed), usize::from(condition.is_none()));
+                                    assert_eq!(sink.0.load(Ordering::Relaxed), 0);
                                     if condition.is_none() {
                                         assert!(solver
                                             .check_sat_with(&smtlib::Exp::Not(Box::new(smtlib::Exp::Var(sym))), info())
@@ -14654,7 +14628,7 @@ fn zcaller(za, zb) {
                                     }
                                 }
                                 "optimistic_assert" | "pessimistic_assert" | "assertion_failure" => {
-                                    assert!(matches!(result, Err(ExecError::AssertionFailure(..))))
+                                    assert!(matches!(result, Ok(Run::Dead)))
                                 }
                                 "match_failure" => assert!(matches!(result, Err(ExecError::MatchFailure(..)))),
                                 "arbitrary" => assert!(matches!(result, Ok(Run::Finished(Val::Poison)))),
@@ -15271,10 +15245,7 @@ fn zcaller(za, zb) {
                     assert!(results.iter().any(|result| matches!(result, Ok(Run::Finished(Val::Bool(false))))));
                 }
             } else {
-                assert!(
-                    results.iter().all(|result| matches!(result, Err(ExecError::AssertionFailure(..)))),
-                    "断言失败路径必须保留"
-                );
+                assert!(results.iter().all(|result| matches!(result, Ok(Run::Dead))), "断言失败路径必须判死");
             }
         }
     }

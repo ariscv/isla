@@ -46,7 +46,7 @@ class LinearizePipeline(unittest.TestCase):
 
     def test_full_fail_fast_and_bounded_preserves_ir(self):
         for function in ("impure", "loop", "assertion"):
-            result = self.run_target(function, "full", flags=("--fork-assertions",))
+            result = self.run_target(function, "full")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("安全资格检查失败", result.stderr)
             result = self.run_target(function, "bounded", "max_branches=100\nmax_instructions=100\n")
