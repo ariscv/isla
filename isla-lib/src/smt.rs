@@ -5783,13 +5783,18 @@ mod tests {
         let scopes = |solver: &Solver<B64>| unsafe { Z3_solver_get_num_scopes(ctx.z3_ctx, solver.z3_solver) };
         let before = AST_SIMPLIFY_CALLS.get();
         let (solver, _) = replay.restore(prefix);
-        let prefix_scopes = scopes(solver);
-        assert_eq!(prefix_scopes, 0, "可变的断言后缀应留在查询假设中");
+        assert_eq!(solver.transaction_assertions().len(), 0);
+        assert_eq!(scopes(solver), 0);
+        assert_eq!(solver.native_assertion_asts().count(), 1);
+        let native = solver.z3_solver;
         let initial_simplifications = AST_SIMPLIFY_CALLS.get() - before;
         replay.finish();
         let before = AST_SIMPLIFY_CALLS.get();
         let (solver, _) = replay.restore(left);
-        let append_scopes = scopes(solver);
+        assert_eq!(solver.transaction_assertions().len(), 0);
+        assert_eq!(scopes(solver), 0);
+        assert_eq!(solver.native_assertion_asts().count(), 2);
+        assert_eq!(solver.z3_solver, native, "追加入口断言时应复用原生求解器");
         let append_simplifications = AST_SIMPLIFY_CALLS.get() - before;
         assert_eq!(solver.check_sat_with(&Not(Box::new(Var(input))), info), Sat);
         replay.finish();
@@ -5798,7 +5803,6 @@ mod tests {
         assert_eq!(solver.check_sat_with(&Var(input), info), Sat);
         replay.finish();
 
-        assert_eq!(append_scopes, prefix_scopes, "短后缀应追加到当前原生作用域");
         assert_eq!(initial_simplifications + append_simplifications, 0, "入口只构造断言，交由求解器处理");
     }
 

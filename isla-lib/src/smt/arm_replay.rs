@@ -1,10 +1,6 @@
 //! B 臂的私有求解器复用不可变入口，正文仍由既有事务处理。
 use super::*;
 
-const ASSERTIONS_PER_SCOPE: usize = 128;
-// 迟滞保留 16–32 条查询假设，避免每次追加或回滚一条断言就修改原生作用域。
-const RETAINED_ASSUMPTIONS: usize = 16;
-
 #[derive(Clone, Copy, Default)]
 struct Mark {
     declarations: usize,
@@ -25,8 +21,6 @@ pub(super) struct ArmEntryZ3Sync<'ctx> {
     desired: Vec<EntryAssertion<'ctx>>,
     pub(super) join_selectors: join_selection::EntrySelectorGuards<'ctx>,
     pub(super) replaying: bool,
-    /// 每个原生作用域的起始断言偏移。回滚最多重装一个保留片段的 AST。
-    scopes: RefCell<Vec<usize>>,
     installed: Cell<usize>,
     /// 自上次同步以来，各次重放仍共同保留的断言数。
     common_prefix: Cell<usize>,
@@ -67,13 +61,7 @@ impl Drop for EntryAssertion<'_> {
 impl<'ctx> ArmEntryZ3Sync<'ctx> {
     pub(super) fn installed_assertions(&self) -> impl Iterator<Item = Z3_ast> + '_ {
         assert!(!self.dirty.get(), "必须同步入口断言后再读取已安装断言");
-        self.desired[..self.installed.get()].iter().map(|entry| entry.ast.get())
-    }
-
-    /// 入口假设直接借用当前快照的后缀，重放后必须重新同步才能读取。
-    pub(super) fn assumptions(&self) -> impl ExactSizeIterator<Item = Ast<'ctx>> + '_ {
-        assert!(!self.dirty.get(), "必须同步入口断言后再收集查询假设");
-        self.desired[self.installed.get()..].iter().map(EntryAssertion::cached_ast)
+        self.desired.iter().map(|entry| entry.ast.get())
     }
 }
 
@@ -154,51 +142,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         let ctx = self.ctx.z3_ctx;
         let native = self.z3_solver;
-        let mut installed = entry.installed.get();
-        let common_prefix = entry.common_prefix.get();
-        let mut scopes = entry.scopes.borrow_mut();
+        let installed = entry.installed.get();
+        assert!(installed <= entry.common_prefix.get(), "回退已安装的入口断言后必须重建求解器");
         let total = entry.desired.len();
         unsafe {
-            let old_scopes = scopes.len();
-            assert_eq!(Z3_solver_get_num_scopes(ctx, native) as usize, old_scopes);
-            if SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
-                // 入口是整个臂共用的路径前提。放在基础层，使增量核心在进入
-                // 正文作用域前就能预处理它。回退已安装断言时由 restore 换掉求解器。
-                assert!(installed <= common_prefix, "回退默认求解器的入口前提后必须更换求解器");
-                for assertion in &entry.desired[installed..] {
-                    Z3_solver_assert(ctx, native, self.translate_entry_assertion(assertion));
-                }
-                installed = total;
-            } else {
-                while installed > common_prefix {
-                    installed = scopes.pop().expect("回滚入口断言必须有原生作用域");
-                }
-                let pop = old_scopes - scopes.len();
-                if pop > 0 {
-                    Z3_solver_pop(ctx, native, pop.try_into().unwrap());
-                }
-            }
-            if total - installed > 2 * RETAINED_ASSUMPTIONS {
-                let stable_end = total - RETAINED_ASSUMPTIONS;
-                while installed < stable_end {
-                    if scopes.last().is_none_or(|start| installed - start == ASSERTIONS_PER_SCOPE) {
-                        scopes.push(installed);
-                        Z3_solver_push(ctx, native);
-                    }
-                    let end = (scopes.last().unwrap() + ASSERTIONS_PER_SCOPE).min(stable_end);
-                    for assertion in &entry.desired[installed..end] {
-                        let ast = self.translate_entry_assertion(assertion);
-                        Z3_solver_assert(ctx, native, ast);
-                    }
-                    installed = end;
-                }
+            assert_eq!(Z3_solver_get_num_scopes(ctx, native), 0);
+            for assertion in &entry.desired[installed..] {
+                Z3_solver_assert(ctx, native, self.translate_entry_assertion(assertion));
             }
         }
-        for assertion in &entry.desired[installed..] {
-            self.translate_entry_assertion(assertion);
-        }
-        entry.installed.set(installed);
-        entry.common_prefix.set(installed);
+        entry.installed.set(total);
+        entry.common_prefix.set(total);
         entry.dirty.set(false);
     }
 }
@@ -358,9 +312,9 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         let entry = &mut solver.arm_entry_z3;
         entry.replaying = false;
         entry.common_prefix.set(entry.common_prefix.get().min(mark.assertions));
-        let config = SMT_CONFIG.get().unwrap();
-        if config.tactic == Tactic::Default && entry.installed.get() > entry.common_prefix.get() {
-            assert!(entry.scopes.borrow().is_empty() && solver.native_assertions.is_empty());
+        if entry.installed.get() > entry.common_prefix.get() {
+            assert!(solver.native_assertions.is_empty());
+            let config = SMT_CONFIG.get().unwrap();
             let ctx = solver.ctx.z3_ctx;
             // Z3_solver_reset 会无锁改写进程级配置。换掉求解器，仍在首次同步时安装入口 AST。
             unsafe {
