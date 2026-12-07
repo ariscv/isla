@@ -4781,26 +4781,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        if matches!(
+        use witness_shadow::WitnessOutcome::{Expired, Hit, Missed};
+        let witness = if matches!(
             purpose,
             query::QueryPurpose::EntryBranchFeasibility(_) | query::QueryPurpose::PrefixGroupFeasibility
         ) {
-            if let Some(result) = self.repeated_field_witness(Some(&ast), &assumptions, started, info) {
-                if result == Sat {
-                    self.knowledge.literal = dedup::literal(exp);
-                }
-                self.performance_info.assign_cost(exp);
-                return result;
+            self.repeated_field_witness(Some(&ast), &assumptions, started, info)
+        } else {
+            Missed
+        };
+        let result = match (witness, &purpose) {
+            (Hit(result), _) => Some(result),
+            (Missed, query::QueryPurpose::EntryBranchFeasibility(original)) => {
+                self.entry_branch_witness(&ast, &assumptions[..pending.len()], *original, info)
             }
-        }
-        if let query::QueryPurpose::EntryBranchFeasibility(original) = purpose {
-            if let Some(result) = self.entry_branch_witness(&ast, &assumptions[..pending.len()], original, info) {
-                if result == Sat {
-                    self.knowledge.literal = dedup::literal(exp);
-                }
-                self.performance_info.assign_cost(exp);
-                return result;
+            (Missed | Expired, _) => None,
+        };
+        if let Some(result) = result {
+            if result == Sat {
+                self.knowledge.literal = dedup::literal(exp);
             }
+            self.performance_info.assign_cost(exp);
+            return result;
         }
 
         let prefix_search = if fresh_prefix_solver {
@@ -4968,7 +4970,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         if self.transaction_depth() == 0 {
-            if let Some(result) = self.repeated_field_witness(None, &assumptions, started, info) {
+            if let witness_shadow::WitnessOutcome::Hit(result) =
+                self.repeated_field_witness(None, &assumptions, started, info)
+            {
                 return result;
             }
         }

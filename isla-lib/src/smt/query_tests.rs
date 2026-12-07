@@ -1471,10 +1471,16 @@ fn repeated_field_witness_skips_an_expired_caller_budget() {
         let goal = solver.translate_exp(&Eq(Box::new(Var(fields[0])), Box::new(smtlib::bits64(0, 12))));
         let before = z3_timeout::test_query_count();
         let expired = Instant::now() - Duration::from_secs(2);
-        assert_eq!(solver.repeated_field_witness(Some(&goal), &[goal.z3_ast], expired, info), None);
+        assert_eq!(
+            solver.repeated_field_witness(Some(&goal), &[goal.z3_ast], expired, info),
+            witness_shadow::WitnessOutcome::Expired
+        );
         assert_eq!(z3_timeout::test_query_count(), before);
         assert!(!solver.has_stashed_model());
-        assert_eq!(solver.repeated_field_witness(Some(&goal), &[goal.z3_ast], Instant::now(), info), Some(Sat));
+        assert_eq!(
+            solver.repeated_field_witness(Some(&goal), &[goal.z3_ast], Instant::now(), info),
+            witness_shadow::WitnessOutcome::Hit(Sat)
+        );
         assert_eq!(z3_timeout::test_query_count() - before, 1);
     });
 }
@@ -1499,7 +1505,7 @@ fn repeated_field_witness_stops_before_a_native_query() {
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         assert_eq!(
             solver.repeated_field_witness(Some(&goal), &[goal.z3_ast], Instant::now(), info),
-            Some(Error(SmtError::ProgramStopped))
+            witness_shadow::WitnessOutcome::Hit(Error(SmtError::ProgramStopped))
         );
         assert_eq!(z3_timeout::test_query_count(), before);
         assert!(!solver.has_stashed_model());
@@ -1727,6 +1733,51 @@ fn repeated_fields_use_a_divisor_from_small_premises() {
         assert_eq!(path.cached_bool_value(&choice(7)).unwrap(), Some(true));
         assert_eq!(path.cached_bool_value(&goal).unwrap(), Some(true));
         assert_eq!(path.cached_bool_value(&payload).unwrap(), Some(true));
+    });
+}
+
+#[test]
+fn repeated_field_witness_expires_between_seed_and_completion() {
+    in_default_process("repeated_field_witness_expires_between_seed_and_completion", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for requires_completion in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let fields: Vec<_> = (0..8).map(|_| solver.declare_bitvector(12, info)).collect();
+            for &field in &fields {
+                solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(field)))), Box::new(smtlib::bits64(2, 2))));
+            }
+            let control = solver.declare_bitvector(12, info);
+            let choice = |value| entry_eq(Var(control), smtlib::bits64(value, 12));
+            solver.assert(Or(Box::new(choice(3)), Box::new(choice(7))));
+            let sum = (0..160).fold(Var(fields[7]), |sum, _| {
+                let input = solver.declare_bitvector(12, info);
+                Bvadd(Box::new(sum), Box::new(Var(input)))
+            });
+            if requires_completion {
+                solver.assert(entry_eq(sum.clone(), smtlib::bits64(21, 12)));
+            }
+            solver.assert(entry_eq(Bvurem(Box::new(sum), Box::new(Var(control))), smtlib::bits64(0, 12)));
+            let guard = entry_eq(Var(fields[0]), smtlib::bits64(0, 12));
+            let purpose = || query::QueryPurpose::EntryBranchFeasibility(Some(&guard));
+            let mut reference = Solver::<B64>::from_checkpoint(&ctx, checkpoint(&mut solver));
+            let before = z3_timeout::test_query_count();
+            assert_eq!(reference.check_sat_with_strategy(&guard, info, purpose()), Sat);
+            assert_eq!(z3_timeout::test_query_count() - before, if requires_completion { 2 } else { 1 });
+            assert_eq!(z3_timeout::last_solver_query().1, 0, "预算充足时由独立试证交付");
+
+            let before = z3_timeout::test_query_count();
+            // 只让种子真实求解。若经过完整查询，第二次调用会收到注入的未决结果。
+            witness_shadow::EXPIRE_AFTER_QUERY.set(Some(before + 1));
+            let result = test_queries::with_results([None, Some(Z3_L_UNDEF)], || {
+                solver.check_sat_with_strategy(&guard, info, purpose())
+            });
+            witness_shadow::EXPIRE_AFTER_QUERY.set(None);
+            assert!(matches!(result, Error(SmtError::Z3Unknown(_))), "{result:?}");
+            assert_eq!(z3_timeout::test_query_count() - before, 2);
+            assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1), "第二次必须求解完整分支");
+            assert!(!solver.has_stashed_model());
+        }
     });
 }
 
