@@ -5,6 +5,119 @@ use smtlib::Def::*;
 use smtlib::Exp::*;
 
 #[test]
+fn compact_declaration_undo_replays_shared_prefix() {
+    assert_eq!(std::mem::size_of::<DeclarationUndoOp>(), 8);
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let bits = |n| Bits64(B64::new(n, 8));
+    let mut parent = Solver::<B64>::new(&ctx);
+    let first = parent.define_const(bits(1), info);
+    let second = parent.define_const(bits(2), info);
+    let shared = parent.arm_entry_checkpoint();
+    let suffix = parent.define_const(bits(3), info);
+    let left = parent.arm_entry_checkpoint();
+    let mut sibling = Solver::<B64>::from_checkpoint(&ctx, shared);
+    assert_eq!(sibling.define_const(bits(4), info), suffix);
+    let right = sibling.arm_entry_checkpoint();
+
+    let mut replay = ArmReplay::new(&ctx);
+    let counts = [(left.clone(), 3), (right, 4), (left.clone(), 3), (left, 3)].map(|(point, expected)| {
+        let (solver, visited) = replay.restore(point);
+        assert_eq!(solver.structural_i128(first), Some(1));
+        assert_eq!(solver.structural_i128(second), Some(2));
+        assert_eq!(solver.structural_i128(suffix), Some(expected));
+        replay.finish();
+        visited
+    });
+    assert_eq!(counts, [3, 1, 1, 0]);
+}
+
+#[test]
+fn compact_declaration_undo_restores_nested_commit_and_enum_visibility() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let bits = |n| Bits64(B64::new(n, 8));
+    let mut parent = Solver::<B64>::new(&ctx);
+    let guard = parent.declare_const(Ty::Bool, info);
+    let original = parent.define_const(bits(1), info);
+    let alternative = parent.define_const(bits(2), info);
+    let chosen = parent.with_def_attrs(DefAttrs::default().join_choice(), |solver| {
+        solver.define_const(Ite(Box::new(Var(guard)), Box::new(Var(original)), Box::new(Var(alternative))), info)
+    });
+    let target = parent.declare_const(Ty::BitVec(8), info);
+    let function = parent.fresh();
+    parent.add(DeclareFun(function, vec![Ty::Bool], Ty::Bool));
+    let prefix = parent.arm_entry_checkpoint();
+    let entry_enum = Name::from_u32(5);
+    let body_enum = Name::from_u32(6);
+    parent.get_enum(entry_enum, 2);
+    let entry = parent.arm_entry_checkpoint();
+
+    let mut replay = ArmReplay::new(&ctx);
+    let (solver, _) = replay.restore(entry.clone());
+    let original_target = solver.decls[&target].ast().z3_ast;
+    let original_function = solver.func_decls[&function].z3_func_decl;
+    assert_eq!(solver.enums.enums[&entry_enum].consts.len(), 2);
+    assert!(!solver.enums.enums.contains_key(&body_enum));
+
+    let outer = solver.start_transaction();
+    solver.add(DefineConst(alternative, bits(4)));
+    solver.start_transaction();
+    solver.add(DefineConst(alternative, bits(5)));
+    solver.mark_bitvector(alternative);
+    solver.add_event(Event::Smt(
+        Assert(Eq(Box::new(Var(target)), Box::new(Var(chosen)))),
+        DefAttrs { attrs: 32 },
+        info,
+    ));
+    solver.add(DeclareFun(function, vec![Ty::Bool], Ty::BitVec(8)));
+    let added = solver.define_bitvector(bits(6), info);
+    let added_function = solver.fresh();
+    solver.add(DeclareFun(added_function, vec![], Ty::Bool));
+    solver.get_enum(body_enum, 3);
+    solver.commit_transaction();
+
+    let mut selection = solver.join_branch_selection(&Var(guard), true).unwrap();
+    assert_eq!(solver.select_join_symbol(target, &mut selection), original);
+    assert_eq!(solver.structural_i128(alternative), Some(5));
+    assert_eq!(solver.structural_i128(added), Some(6));
+    assert!(solver.is_sail_bitvector(added));
+    assert_ne!(solver.func_decls[&function].z3_func_decl, original_function);
+    assert!(solver.func_decls.contains_key(&added_function));
+    assert!(solver.is_sail_bitvector(alternative));
+    assert_eq!(solver.enums.enums[&body_enum].consts.len(), 3);
+
+    solver.rollback_transaction(outer);
+    let mut selection = solver.join_branch_selection(&Var(guard), true).unwrap();
+    assert_eq!(solver.select_join_symbol(target, &mut selection), target);
+    assert_eq!(solver.select_join_symbol(chosen, &mut selection), original);
+    assert_eq!(solver.structural_i128(alternative), Some(2));
+    assert_eq!(solver.decls[&target].ast().z3_ast, original_target);
+    assert_eq!(solver.func_decls[&function].z3_func_decl, original_function);
+    assert!(!solver.func_decls.contains_key(&added_function));
+    assert!(!solver.is_sail_bitvector(alternative));
+    assert!(!solver.decls.contains_key(&added));
+    assert!(!solver.is_sail_bitvector(added));
+    assert_eq!(solver.enums.enums[&entry_enum].consts.len(), 2);
+    assert_eq!(solver.enums.enums[&body_enum].consts.len(), 3, "正文枚举在臂结束前仍可重放");
+    replay.finish();
+
+    let (solver, visited) = replay.restore(entry);
+    assert_eq!(visited, 0);
+    assert_eq!(solver.enums.enums[&entry_enum].consts.len(), 2);
+    assert!(!solver.enums.enums.contains_key(&body_enum));
+    replay.finish();
+
+    let (solver, visited) = replay.restore(prefix);
+    assert_eq!(visited, 0);
+    assert!(!solver.enums.enums.contains_key(&entry_enum));
+    assert!(!solver.enums.enums.contains_key(&body_enum));
+    replay.finish();
+}
+
+#[test]
 fn arm_replay_defers_join_metadata_until_read_and_rewinds_unread_entries() {
     const DEPTH: usize = 1_024;
     configure_tastic(Tactic::Qfaufbv);

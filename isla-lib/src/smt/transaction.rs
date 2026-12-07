@@ -149,13 +149,50 @@ impl Drop for SavedModel<'_> {
     }
 }
 
-/// 保存点只记偏移；子层提交后，父层仍能撤销子层的声明变更。
-pub(super) enum DeclarationUndo<'ctx> {
-    Constant(Sym, Option<ConstBinding<'ctx>>),
-    JoinMetadata(Sym, join_selection::JoinMetadata<'ctx>),
-    Bitvector(Sym),
-    ReplayEnum(Name),
-    Function(Sym, Option<FuncDecl<'ctx>>),
+pub(super) enum DeclarationUndoOp {
+    RemoveConstant(Sym),
+    RestoreConstant(Sym),
+    RemoveFunction(Sym),
+    RestoreFunction(Sym),
+    RestoreJoinMetadata(Sym),
+    ClearBitvector(Sym),
+    RemoveEnum(Name),
+}
+
+const _: () = assert!(std::mem::size_of::<DeclarationUndoOp>() == 8);
+
+/// 保存点只记操作偏移；旧值按类型保留，子层提交后仍由父层撤销。
+#[derive(Default)]
+pub(super) struct DeclarationUndoLog<'ctx> {
+    pub(super) ops: Vec<DeclarationUndoOp>,
+    pub(super) constants: Vec<ConstBinding<'ctx>>,
+    pub(super) functions: Vec<FuncDecl<'ctx>>,
+    pub(super) join_metadata: Vec<join_selection::JoinMetadata<'ctx>>,
+}
+
+impl DeclarationUndoLog<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.ops.clear();
+        self.constants.clear();
+        self.functions.clear();
+        self.join_metadata.clear();
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.ops.capacity() * size_of::<DeclarationUndoOp>()
+            + self.constants.capacity() * size_of::<ConstBinding>()
+            + self.functions.capacity() * size_of::<FuncDecl>()
+            + self.join_metadata.capacity() * size_of::<join_selection::JoinMetadata>()
+    }
 }
 
 pub(super) struct SolverSavepoint<'ctx, B> {
@@ -211,8 +248,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         serde_json::json!({"savepoint_count":self.savepoints.len(),
             "native_condition_scopes":unsafe { Z3_solver_get_num_scopes(self.ctx.z3_ctx, self.z3_solver) },
-            "saved_decl_entries":self.declaration_undo.iter().filter(|entry| matches!(entry, DeclarationUndo::Constant(_, Some(_)))).count(),
-            "saved_function_entries":self.declaration_undo.iter().filter(|entry| matches!(entry, DeclarationUndo::Function(_, Some(_)))).count(),
+            "saved_decl_entries":self.declaration_undo.constants.len(),
+            "saved_function_entries":self.declaration_undo.functions.len(),
             "declaration_undo_entries":self.declaration_undo.len(),
             "saved_assert_counters":self.savepoints.iter().map(|s|s.asserts_since_check).sum::<usize>(),
             "buffered_event_count":self.transaction_events.len(),"buffered_assertion_count":count,
@@ -373,15 +410,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(super) fn rewind_declarations(&mut self, len: usize) {
-        while self.declaration_undo.len() > len {
-            match self.declaration_undo.pop().unwrap() {
-                DeclarationUndo::Constant(sym, previous) => restore_binding(&mut self.decls, sym, previous),
-                DeclarationUndo::JoinMetadata(sym, previous) => self.decls.get_mut(&sym).unwrap().join = previous,
-                DeclarationUndo::Bitvector(sym) => {
+        let undo = &mut self.declaration_undo;
+        while undo.len() > len {
+            match undo.ops.pop().unwrap() {
+                DeclarationUndoOp::RemoveConstant(sym) => restore_binding(&mut self.decls, sym, None),
+                DeclarationUndoOp::RestoreConstant(sym) => {
+                    restore_binding(&mut self.decls, sym, Some(undo.constants.pop().unwrap()));
+                }
+                DeclarationUndoOp::RemoveFunction(sym) => restore_binding(&mut self.func_decls, sym, None),
+                DeclarationUndoOp::RestoreFunction(sym) => {
+                    restore_binding(&mut self.func_decls, sym, Some(undo.functions.pop().unwrap()));
+                }
+                DeclarationUndoOp::RestoreJoinMetadata(sym) => {
+                    self.decls.get_mut(&sym).unwrap().join = undo.join_metadata.pop().unwrap();
+                }
+                DeclarationUndoOp::ClearBitvector(sym) => {
                     assert!(self.sail_bitvectors.remove(&sym), "撤销的位向量标记必须存在");
                 }
-                DeclarationUndo::ReplayEnum(name) => self.enums.enums.remove(&name).unwrap().dec_refs(self.ctx.z3_ctx),
-                DeclarationUndo::Function(sym, previous) => restore_binding(&mut self.func_decls, sym, previous),
+                DeclarationUndoOp::RemoveEnum(name) => {
+                    self.enums.enums.remove(&name).unwrap().dec_refs(self.ctx.z3_ctx)
+                }
             }
         }
     }
@@ -1363,8 +1411,7 @@ impl<B: BV> Solver<'_, B> {
             + self.sail_bitvectors.capacity() * size_of::<Sym>()
             + map_bytes::<Sym, FuncDecl>(self.func_decls.capacity());
         let mut models = usize::from(self.stashed_model.is_some());
-        bytes += self.savepoints.capacity() * size_of::<SolverSavepoint<B>>()
-            + self.declaration_undo.capacity() * size_of::<DeclarationUndo>();
+        bytes += self.savepoints.capacity() * size_of::<SolverSavepoint<B>>() + self.declaration_undo.heap_bytes();
         for (index, point) in self.savepoints.iter().enumerate() {
             let end =
                 self.savepoints.get(index + 1).map_or(self.declaration_undo.len(), |child| child.declaration_undo_len);

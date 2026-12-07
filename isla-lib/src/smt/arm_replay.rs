@@ -212,7 +212,7 @@ impl<B: BV> Solver<'_, B> {
 pub(crate) struct ArmReplay<'ctx, B> {
     solver: Solver<'ctx, B>,
     marks: Vec<Mark>,
-    undo: Vec<DeclarationUndo<'ctx>>,
+    undo: DeclarationUndoLog<'ctx>,
     #[cfg(feature = "smtperf")]
     performance_undo: Vec<PerformanceUndo>,
 }
@@ -428,7 +428,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         Self {
             solver: Solver::new(ctx),
             marks: Vec::new(),
-            undo: Vec::new(),
+            undo: DeclarationUndoLog::default(),
             #[cfg(feature = "smtperf")]
             performance_undo: Vec::new(),
         }
@@ -444,9 +444,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         if let Some(condition) = entry.proven_complement {
             // 已安装的断言和仍缓冲的断言在改绑时可能采用不同绑定。
             // 撤销日志覆盖复用前缀和本轮重放新增的事件。
-            let rebindings = self.undo.iter().any(|item| {
-                matches!(item, DeclarationUndo::Constant(_, Some(_)) | DeclarationUndo::Function(_, Some(_)))
-            });
+            let rebindings = !self.undo.constants.is_empty() || !self.undo.functions.is_empty();
             if !rebindings {
                 assert!(self.solver.validates_candidates(), "可满足性证明需要使用 SMT 的工作线程");
                 self.solver.knowledge.literal = Some((condition, false));
