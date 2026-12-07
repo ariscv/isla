@@ -1174,12 +1174,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let guards = self.transaction_condition_scopes.iter().filter(|scope| scope.is_none()).count();
         assert!(self.native_assertions.len() >= guards, "每个原生臂条件必须对应一个主求解器断言");
-        let buffered = self.arm_entry_z3.assumptions().len()
-            + self
-                .transaction_events
-                .iter()
-                .filter(|event| matches!(event.as_ref(), Event::Smt(Def::Assert(_), ..)))
-                .count();
+        let buffered = self
+            .transaction_events
+            .iter()
+            .filter(|event| matches!(event.as_ref(), Event::Smt(Def::Assert(_), ..)))
+            .count();
         assert!(assumptions.len() >= buffered, "区域查询不能缺缓冲断言");
         let parent = complete.len() - guards;
         complete.splice(parent..parent, assumptions[..buffered].iter().copied());

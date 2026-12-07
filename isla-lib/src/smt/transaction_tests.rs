@@ -249,23 +249,30 @@ fn arm_replay_freezes_entry_expressions_before_rebinding() {
 
 #[cfg(not(feature = "smtperf"))]
 #[test]
-fn arm_replay_defers_native_entry_scopes_until_needed() {
+fn arm_replay_installs_all_entry_assertions_at_base_scope() {
     const CHILD: &str = "ISLA_ARM_REPLAY_SYNC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "smt::transaction_tests::arm_replay_defers_native_entry_scopes_until_needed"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-    configure_tastic(Tactic::Qfaufbv);
+    let tactic = match std::env::var(CHILD).as_deref() {
+        Ok("default") => Tactic::Default,
+        Ok("qfaufbv") => Tactic::Qfaufbv,
+        Err(std::env::VarError::NotPresent) => {
+            for tactic in ["qfaufbv", "default"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "smt::transaction_tests::arm_replay_installs_all_entry_assertions_at_base_scope"])
+                    .env(CHILD, tactic)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{tactic}\n{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+        value => panic!("无效的入口重放测试策略 {value:?}"),
+    };
+    configure_tastic(tactic);
     crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
     let ctx = Context::new(Config::new());
     let worker = Context::new(Config::new());
@@ -313,17 +320,30 @@ fn arm_replay_defers_native_entry_scopes_until_needed() {
     assert_eq!(z3_timeout::test_query_count(), queries);
 
     let (solver, _) = replay.restore(left);
+    assert_eq!(solver.transaction_assertions().len(), 0);
+    assert_eq!(native(solver), (0, 265));
     assert_eq!(solver.check_sat(info), Sat);
-    assert_eq!(native(solver), (2, 249));
+    assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 0));
+    // 持有旧求解器的引用，排除分配器复用地址。
+    let previous = solver.query_solver(&[], 0, false);
+    let translations = ARM_ENTRY_ASSERT_TRANSLATIONS.get();
     replay.finish();
-    // 回退后连续前进两次。最后一次的共享前缀已足够长，仍须撤掉原来左臂的断言。
-    for point in [short, right] {
-        let (solver, _) = replay.restore(point);
-        assert_eq!(native(solver), (2, 249), "未查询的切换应保留原生作用域");
-        replay.finish();
-    }
+    let (solver, _) = replay.restore(short);
+    assert_ne!(solver.z3_solver, previous.z3_solver, "撤销已安装的入口断言时必须立即重建求解器");
+    assert_eq!(native(solver), (0, 0));
+    let rebuilt = solver.z3_solver;
+    replay.finish();
+    let (solver, _) = replay.restore(right);
+    assert_eq!(solver.z3_solver, rebuilt);
+    assert_eq!(native(solver), (0, 0));
+    replay.finish();
+
     let (solver, _) = replay.restore(extended.clone());
     let dirty_atoms = solver.observe_path_assertions(std::iter::empty()).unwrap()["atoms"].clone();
+    assert_eq!(solver.z3_solver, rebuilt);
+    assert_eq!(ARM_ENTRY_ASSERT_TRANSLATIONS.get() - translations, 202, "重建应复用 64 条共享入口断言的 AST");
+    assert_eq!(solver.transaction_assertions().len(), 0);
+    assert_eq!(native(solver), (0, 266));
     assert_eq!(solver.check_sat(info), Sat);
     let clean_atoms = solver.observe_path_assertions(std::iter::empty()).unwrap()["atoms"].clone();
     assert_eq!(dirty_atoms, clean_atoms, "同步前后必须读到同一组入口断言");
@@ -334,10 +354,11 @@ fn arm_replay_defers_native_entry_scopes_until_needed() {
     let mut replay = ArmReplay::new(&worker);
     let (solver, _) = replay.restore(extended);
     let tx = solver.start_transaction_with_guard(Some(Var(selector)));
-    assert_eq!(native(solver), (3, 251), "入口作用域必须先于原生事务作用域安装");
+    assert_eq!(native(solver), (1, 267), "只有事务守卫进入原生事务作用域");
+    assert_eq!(solver.transaction_assertions().len(), 0);
     assert_eq!(solver.check_sat(info), Unsat);
     solver.rollback_transaction(tx);
-    assert_eq!(native(solver), (2, 250));
+    assert_eq!(native(solver), (0, 266));
     assert_eq!(solver.check_sat(info), Sat);
     replay.finish();
 }

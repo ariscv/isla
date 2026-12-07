@@ -1161,7 +1161,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    /// 查询入口后缀、正文缓冲和活动臂条件。AST 必须存活到 Z3 check 返回，不能只收集裸指针。
+    /// 同步入口断言，收集正文缓冲和活动臂条件，并让 AST 存活到 Z3 检查返回。
     pub(super) fn transaction_assertions(&self) -> Vec<Ast<'ctx>> {
         self.transaction_assertions_where(|_, _| true)
     }
@@ -1178,12 +1178,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Event::Smt(Def::Assert(exp), attrs, _) if include(index, *attrs) => Some(self.translate_exp(exp)),
             _ => None,
         });
-        let assertions = self
-            .arm_entry_z3
-            .assumptions()
-            .chain(buffered)
-            .chain(self.transaction_condition_scopes.iter().flatten().cloned())
-            .collect();
+        let assertions = buffered.chain(self.transaction_condition_scopes.iter().flatten().cloned()).collect();
         drop(timer);
         assertions
     }

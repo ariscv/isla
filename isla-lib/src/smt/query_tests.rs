@@ -105,7 +105,7 @@ fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
         let branch = parent.declare_const(Ty::Bool, info);
         let base = parent.arm_entry_checkpoint();
         parent.assert(Var(branch));
-        // 构造超过旧入口保留窗口的约束，各除法共享同一个符号除数。
+        // 各除法共享同一个符号除数。
         for i in 0..48 {
             let sum = Bvadd(Box::new(Var(input)), Box::new(word(i)));
             parent.assert_eq(Bvsdiv(Box::new(sum), Box::new(Var(divisor))), word((100 + i) / 2));
@@ -118,6 +118,7 @@ fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
             let pending = solver.transaction_assertions();
             assert!(pending.is_empty(), "入口的路径前提必须在检查前成为基础断言");
             assert_eq!(unsafe { Z3_solver_get_num_scopes(ctx.z3_ctx, solver.z3_solver) }, 0);
+            assert_eq!(solver.diagnostic_solver_stats(solver.z3_solver)["assertions"], 51);
             let tx =
                 solver.start_transaction_with_guard(Some(if side { Var(guard) } else { Not(Box::new(Var(guard))) }));
             assert_eq!(solver.check_sat(info), Sat);
