@@ -3364,6 +3364,27 @@ fn compare_guarded<B: BV>(
     }
 }
 
+/// 无需求解器即可比较的具体标量。
+pub(crate) fn concrete_scalar_eq<B: BV>(lhs: &Val<B>, rhs: &Val<B>) -> Option<bool> {
+    Some(match (lhs, rhs) {
+        (Val::Bits(lhs), Val::Bits(rhs)) => lhs == rhs,
+        (Val::Enum(lhs), Val::Enum(rhs)) => lhs == rhs,
+        (Val::Bool(lhs), Val::Bool(rhs)) => lhs == rhs,
+        (Val::I128(lhs), Val::I128(rhs)) => lhs == rhs,
+        (Val::I64(lhs), Val::I64(rhs)) => lhs == rhs,
+        (Val::I64(_), Val::I128(_)) | (Val::I128(_), Val::I64(_)) => false,
+        // 整数具体化可能保留同宽的位向量表示。
+        (Val::Bits(bits), Val::I64(integer)) | (Val::I64(integer), Val::Bits(bits)) => {
+            bits.len() == 64 && bits.signed() == i128::from(*integer)
+        }
+        (Val::Bits(bits), Val::I128(integer)) | (Val::I128(integer), Val::Bits(bits)) => {
+            bits.len() == 128 && bits.signed() == *integer
+        }
+        (Val::Unit, Val::Unit) => true,
+        _ => return None,
+    })
+}
+
 pub fn eq_anything<B: BV>(
     lhs: Val<B>,
     rhs: Val<B>,
@@ -3394,7 +3415,12 @@ pub fn eq_anything<B: BV>(
             return Ok(Val::Bool(false));
         }
     }
-    match (replace_mixed_bits(lhs, solver, info)?, replace_mixed_bits(rhs, solver, info)?) {
+    let lhs = replace_mixed_bits(lhs, solver, info)?;
+    let rhs = replace_mixed_bits(rhs, solver, info)?;
+    if let Some(equal) = concrete_scalar_eq(&lhs, &rhs) {
+        return Ok(Val::Bool(equal));
+    }
+    match (lhs, rhs) {
         (Val::Symbolic(lhs), Val::Symbolic(rhs)) => {
             solver.define_const(Exp::Eq(Box::new(Exp::Var(lhs)), Box::new(Exp::Var(rhs))), info).into()
         }
@@ -3405,18 +3431,6 @@ pub fn eq_anything<B: BV>(
             solver.define_const(Exp::Eq(Box::new(Exp::Var(lhs)), Box::new(smt_value(&rhs, info)?)), info).into()
         }
 
-        (Val::Bits(lhs), Val::Bits(rhs)) => Ok(Val::Bool(lhs == rhs)),
-        (Val::Enum(lhs), Val::Enum(rhs)) => Ok(Val::Bool(lhs == rhs)),
-        (Val::Bool(lhs), Val::Bool(rhs)) => Ok(Val::Bool(lhs == rhs)),
-        (Val::I128(lhs), Val::I128(rhs)) => Ok(Val::Bool(lhs == rhs)),
-        (Val::I64(lhs), Val::I64(rhs)) => Ok(Val::Bool(lhs == rhs)),
-        // 整数具体化可能保留同宽 BV 表示，须与上面的符号等式保持一致。
-        (Val::Bits(bits), Val::I64(integer)) | (Val::I64(integer), Val::Bits(bits)) if bits.len() == 64 => {
-            Ok(Val::Bool(bits.signed() == i128::from(integer)))
-        }
-        (Val::Bits(bits), Val::I128(integer)) | (Val::I128(integer), Val::Bits(bits)) if bits.len() == 128 => {
-            Ok(Val::Bool(bits.signed() == integer))
-        }
         (Val::Struct(lhs), Val::Struct(rhs)) => {
             let mut vars = vec![];
             for (k, lhs_v) in lhs {
@@ -3539,8 +3553,6 @@ pub fn eq_anything<B: BV>(
                 value => panic!("载荷相等比较必须返回布尔值：{value:?}"),
             }
         }
-        (Val::Unit, Val::Unit) => Ok(Val::Bool(true)),
-
         // TODO: hack because C backend uses null for nil
         (Val::List(lhs), Val::Poison) => Ok(Val::Bool(lhs.is_empty())),
         (Val::Poison, Val::List(rhs)) => Ok(Val::Bool(rhs.is_empty())),

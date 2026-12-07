@@ -60,7 +60,9 @@ use crate::executor::start_single;
 use crate::executor::{LocalFrame, TaskId, TaskState};
 use crate::ir::*;
 use crate::log;
+use crate::primop;
 use crate::register::RegisterBindings;
+use crate::smt::EnumMember;
 use crate::zencode;
 
 fn initialize_letbinding<'ir, B: BV>(
@@ -202,6 +204,143 @@ pub struct Initialized<'ir, B> {
     pub shared_state: SharedState<'ir, B>,
 }
 
+fn eval_static_let_exp<B: BV>(exp: &Exp<Name>, resolve: &impl Fn(Name) -> Option<Val<B>>) -> Option<Val<B>> {
+    Some(match exp {
+        Exp::Id(id) => resolve(*id)?,
+        Exp::Bool(value) => Val::Bool(*value),
+        Exp::I64(value) => Val::I64(*value),
+        Exp::I128(value) => Val::I128(*value),
+        Exp::Bits(bits) => Val::Bits(B::new(bits.lower_u64(), bits.len())),
+        Exp::Unit => Val::Unit,
+        Exp::Call(op, args) => Val::Bool(match (op, args.as_slice()) {
+            (Op::Not, [arg]) => match eval_static_let_exp(arg, resolve)? {
+                Val::Bool(value) => !value,
+                _ => return None,
+            },
+            (Op::And | Op::Or | Op::Eq | Op::Neq | Op::Lt | Op::Lteq | Op::Gt | Op::Gteq, [lhs, rhs]) => {
+                // 两侧都须能静态求值，即使其中一侧已足以决定布尔结果。
+                let (lhs, rhs) = (eval_static_let_exp(lhs, resolve)?, eval_static_let_exp(rhs, resolve)?);
+                match (op, lhs, rhs) {
+                    (Op::And, Val::Bool(lhs), Val::Bool(rhs)) => lhs && rhs,
+                    (Op::Or, Val::Bool(lhs), Val::Bool(rhs)) => lhs || rhs,
+                    (Op::Eq, lhs, rhs) => primop::concrete_scalar_eq(&lhs, &rhs)?,
+                    (Op::Neq, lhs, rhs) => !primop::concrete_scalar_eq(&lhs, &rhs)?,
+                    (Op::Lt, Val::I64(lhs), Val::I64(rhs)) => lhs < rhs,
+                    (Op::Lteq, Val::I64(lhs), Val::I64(rhs)) => lhs <= rhs,
+                    (Op::Gt, Val::I64(lhs), Val::I64(rhs)) => lhs > rhs,
+                    (Op::Gteq, Val::I64(lhs), Val::I64(rhs)) => lhs >= rhs,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }),
+        _ => return None,
+    })
+}
+
+fn validate_static_let_assumes<B: BV>(
+    arch: &[Def<Name, B>],
+    lets: &Bindings<'_, B>,
+    shared_state: &SharedState<'_, B>,
+) -> Result<(), String> {
+    let symtab = &shared_state.symtab;
+    let decode = |name| zencode::decode(symtab.to_str(name));
+    for def in arch {
+        let body = match def {
+            Def::Fn(_, _, body) | Def::Let(_, body) => body,
+            _ => continue,
+        };
+        let mut assumes = body
+            .iter()
+            .filter_map(|instr| match instr {
+                Instr::PrimopUnary(_, f, exp, info)
+                    if shared_state.primop_names.get(&std::ptr::from_ref(instr).addr()).map_or_else(
+                        || std::ptr::fn_addr_eq(*f, primop::assume::<B> as primop::Unary<B>),
+                        |name| name.as_ref() == "assume",
+                    ) =>
+                {
+                    Some((exp, info))
+                }
+                _ => None,
+            })
+            .peekable();
+        if assumes.peek().is_none() {
+            continue;
+        }
+
+        let mut locals = HashSet::from([RETURN, HAVE_EXCEPTION, CURRENT_EXCEPTION, THROW_LOCATION, NULL]);
+        match def {
+            Def::Fn(_, args, _) => locals.extend(args.iter().copied()),
+            Def::Let(bindings, _) => locals.extend(bindings.iter().map(|(name, _)| *name)),
+            _ => unreachable!("只扫描函数体和顶层 let 初始化体"),
+        }
+        locals.extend(body.iter().filter_map(|instr| match instr {
+            Instr::Decl(name, ..) | Instr::Init(name, ..) => Some(*name),
+            _ => None,
+        }));
+        let resolve = |id| {
+            if locals.contains(&id) || shared_state.registers.contains_key(&id) {
+                return None;
+            }
+            match lets.get(&id) {
+                Some(UVal::Init(
+                    value @ (Val::Bool(_) | Val::I64(_) | Val::I128(_) | Val::Bits(_) | Val::Enum(_) | Val::Unit),
+                )) => Some(value.clone()),
+                Some(UVal::Init(value @ Val::MixedBits(_))) => {
+                    match crate::primop_util::flatten_mixed_bits(value.clone()) {
+                        value @ Val::Bits(_) => Some(value),
+                        _ => None,
+                    }
+                }
+                // IR 中枚举字面量也用 Id 表示，查类型表即可得到具体值。
+                None if shared_state.type_info.enum_members.contains_key(&id) => {
+                    Some(Val::Enum(EnumMember::from_name(id, shared_state)))
+                }
+                _ => None,
+            }
+        };
+        for (exp, info) in assumes {
+            if eval_static_let_exp(exp, &resolve) != Some(Val::Bool(false)) {
+                continue;
+            }
+
+            let mut ids = HashSet::new();
+            exp.collect_ids(&mut ids);
+            let mut values: Vec<_> = ids
+                .iter()
+                .filter_map(|id| {
+                    let UVal::Init(value) = lets.get(id)? else {
+                        unreachable!("静态求值已检查 let 初始化状态")
+                    };
+                    let value = match value {
+                        Val::I64(value) => value.to_string(),
+                        Val::I128(value) => value.to_string(),
+                        _ => value.to_string(shared_state),
+                    };
+                    Some(format!("{} = {value}", decode(*id)))
+                })
+                .collect();
+            values.sort_unstable();
+            let values =
+                if values.is_empty() { "无（表达式仅含字面量）".into() } else { values.join("，") };
+            let context = match def {
+                Def::Fn(name, ..) => format!("IR 函数 {}", decode(*name)),
+                Def::Let(bindings, _) => {
+                    let names: Vec<_> = bindings.iter().map(|(name, _)| decode(*name)).collect();
+                    format!("IR 顶层 let 初始化体（{}）", names.join("，"))
+                }
+                _ => unreachable!("只扫描函数体和顶层 let 初始化体"),
+            };
+            let location =
+                if info.is_unknown() { "源码位置未知".into() } else { info.location_string(symtab.files()) };
+            return Err(format!(
+                "全局 let 配置值不满足 IR 类型/前置 assume 约束，已禁止进入执行。{context}（{location}），全局 let 取值：{values}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Initialize an architecture for symbolic execution, producing an
 /// `Initialized` struct containing a `SharedState` for symbolic
 /// execution threads, and initial values for registers and global
@@ -231,6 +370,19 @@ pub fn initialize_architecture<'ir, B: BV>(
     mode: AssertionMode,
     use_model_register_init: bool,
 ) -> Initialized<'ir, B> {
+    try_initialize_architecture(arch, symtab, type_info, isa_config, mode, use_model_register_init)
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// 初始化架构。全局 let 的静态 `assume` 约束为假时返回错误。
+pub fn try_initialize_architecture<'ir, B: BV>(
+    arch: &'ir mut [Def<Name, B>],
+    symtab: Symtab<'ir>,
+    type_info: IRTypeInfo,
+    isa_config: &ISAConfig<B>,
+    mode: AssertionMode,
+    use_model_register_init: bool,
+) -> Result<Initialized<'ir, B>, String> {
     if let Some(limits) = &isa_config.execution_limits {
         let options = crate::config::RegionOptions::from_config(limits);
         if options != crate::config::RegionOptions::default() {
@@ -295,7 +447,9 @@ pub fn initialize_architecture<'ir, B: BV>(
         }
     }
 
-    Initialized { regs: regs.into_inner().unwrap(), lets: lets.into_inner().unwrap(), shared_state }
+    let lets = lets.into_inner().unwrap();
+    validate_static_let_assumes(arch, &lets, &shared_state)?;
+    Ok(Initialized { regs: regs.into_inner().unwrap(), lets, shared_state })
 }
 
 #[derive(Clone)]
@@ -325,6 +479,107 @@ mod tests {
     use crate::executor::Run;
     use crate::source_loc::SourceLoc;
     use std::sync::Arc;
+
+    fn initialize_demo_lanes(lanes: i64, params: &str, condition: &str, extra_ir: &str) -> Result<(), String> {
+        let model = format!(
+            r#"
+            register zPC : %i64
+            val zisla_type_assume = "assume" : (%bool) -> %unit
+            let (zdemo_lanes: %i64) {{
+                zdemo_lanes = 2;
+                end;
+            }}
+            val zcheck_lanes : (%i64) -> %unit
+            fn zcheck_lanes({params}) {{
+                return = $zisla_type_assume({condition}) `0 12:4-12:20;
+                end;
+            }}
+            {extra_ir}
+            files "demo.sail"
+            "#
+        );
+        let mut symtab = Symtab::new();
+        let mut defs =
+            crate::ir_parser::IrParser::new().parse(&mut symtab, crate::ir_lexer::new_ir_lexer(&model)).unwrap();
+        let type_info = IRTypeInfo::new(&defs);
+        let config = ISAConfig::<B64>::parse(
+            &format!(
+                r#"pc = "PC"
+assembler = "as"
+objdump = "objdump"
+nm = "nm"
+linker = "ld"
+[mmu]
+page_table_base = "0"
+page_size = "4096"
+s2_page_table_base = "0"
+s2_page_size = "4096"
+[threads]
+base = "0"
+top = "4096"
+stride = "4096"
+[symbolic_addrs]
+base = "4096"
+top = "8192"
+stride = "16"
+[const_primops]
+demo_lanes = "{lanes} : %i64"
+"#
+            ),
+            None,
+            &symtab,
+            &type_info,
+        )
+        .unwrap();
+        try_initialize_architecture(&mut defs, symtab, type_info, &config, AssertionMode::Pessimistic, false)
+            .map(|_| ())
+    }
+
+    #[test]
+    fn static_let_assume_rejects_invalid_config() {
+        let error = initialize_demo_lanes(4, "zarg", "@or(@eq(zdemo_lanes, 2), @eq(zdemo_lanes, 8))", "").unwrap_err();
+        for expected in ["demo_lanes = 4", "check_lanes", "demo.sail 12:4", "已禁止进入执行"] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn static_let_assume_accepts_valid_config() {
+        assert_eq!(initialize_demo_lanes(8, "zarg", "@or(@eq(zdemo_lanes, 2), @eq(zdemo_lanes, 8))", ""), Ok(()));
+    }
+
+    #[test]
+    fn static_let_assume_skips_runtime_values_and_unsupported_ops() {
+        for dynamic in ["@eq(zarg, 2)", "@eq(zPC, 2)", "@eq(zsymbolic, 2)", "@eq(@iadd(zdemo_lanes, 1), 2)"] {
+            assert_eq!(
+                initialize_demo_lanes(
+                    4,
+                    "zarg",
+                    &format!("@and(@eq(zdemo_lanes, 8), {dynamic})"),
+                    "let (zsymbolic: %i64) { zsymbolic = undefined : %i64; end; }",
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(initialize_demo_lanes(4, "zdemo_lanes", "@eq(zdemo_lanes, 8)", ""), Ok(()));
+    }
+
+    #[test]
+    fn static_let_assume_checks_let_initializers_and_scalar_operators() {
+        let extra_ir = r#"
+            enum zMode { zOn, zOff }
+            let (zmode: %enum zMode) { zmode = zOn; end; }
+            let (zchecked: %unit) {
+                zchecked = $zisla_type_assume(@and(@eq(zmode, zOn), @and(@not(@eq(0xff, 0x00)), @and(@neq(1 : %i128, 2 : %i128), @lteq(zdemo_lanes, 8)))));
+                end;
+            }
+        "#;
+        assert_eq!(initialize_demo_lanes(8, "zarg", "true", extra_ir), Ok(()));
+        let error = initialize_demo_lanes(9, "zarg", "true", extra_ir).unwrap_err();
+        for expected in ["demo_lanes = 9", "mode = |On|", "IR 顶层 let 初始化体（checked）"] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 
     #[test]
     fn const_primop_can_override_sail_function_calls() {

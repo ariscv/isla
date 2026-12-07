@@ -42,7 +42,7 @@ use std::time::Duration;
 use isla_lib::bitvector::b129::B129;
 use isla_lib::bitvector::BV;
 use isla_lib::config::ExecutionLimitsConfig;
-use isla_lib::init::{initialize_architecture, InitArchWithConfig};
+use isla_lib::init::{try_initialize_architecture, InitArchWithConfig};
 use isla_lib::ir::{set_global_shared_state, AssertionMode, Bindings, SharedState};
 use isla_lib::log;
 mod opts;
@@ -804,7 +804,20 @@ fn isla_main() -> i32 {
         }
     }
 
-    let iarch = initialize_architecture(&mut arch, symtab, type_info, &isa_config, assertion_mode, use_model_reg_init);
+    let iarch = match try_initialize_architecture(
+        &mut arch,
+        symtab,
+        type_info,
+        &isa_config,
+        assertion_mode,
+        use_model_reg_init,
+    ) {
+        Ok(initialized) => initialized,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
     let iarch_config = InitArchWithConfig::from_initialized(&iarch, &isa_config);
     let regs = &iarch.regs;
     let lets = &iarch.lets;

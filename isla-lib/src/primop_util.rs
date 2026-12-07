@@ -115,7 +115,7 @@ pub fn length_bits<B: BV>(bits: &Val<B>, solver: &mut Solver<B>, info: SourceLoc
 // If the argument is a mixed bitvector, concatenate neighbouring concrete
 // sections, and if the result is a single concrete bitvector then return
 // it as a normal bitvector.
-fn flatten_mixed_bits<B: BV>(value: Val<B>) -> Val<B> {
+pub(crate) fn flatten_mixed_bits<B: BV>(value: Val<B>) -> Val<B> {
     match value {
         Val::MixedBits(mut segments) => {
             let mut new_segments: Vec<BitsSegment<B>> = vec![];
