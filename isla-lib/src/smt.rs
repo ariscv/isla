@@ -4007,7 +4007,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let previous = self.decls.contains_key(v)
                         && exp.subexpressions().any(|term| matches!(term, Exp::Var(dep) if dep == v));
                     let frozen = previous.then(|| self.frozen_choice_operand(*v));
-                    let rebinding = previous.then(|| arm_replay::EntryRebinding::Constant(*v, self.decls[v].raw_ast()));
+                    let rebinding =
+                        frozen.as_ref().map(|operand| arm_replay::EntryRebinding::Constant(*v, operand.native.clone()));
                     let exp = std::rc::Rc::new(exp.clone());
                     let mut binding = ConstBinding::deferred(self.ctx, std::rc::Rc::clone(&exp), rebinding);
                     binding.join = self.defer_join_metadata(*v, &exp, join, frozen);

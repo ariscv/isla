@@ -23,8 +23,7 @@ pub(crate) struct ArmReplay<'ctx, B> {
 #[derive(Default)]
 pub(super) struct ArmEntryZ3Sync<'ctx> {
     desired: Vec<EntryAssertion<'ctx>>,
-    pub(super) join_selectors: Vec<std::rc::Weak<join_selection::Selector<'ctx>>>,
-    pub(super) registered_selectors: Cell<usize>,
+    pub(super) join_selectors: join_selection::EntrySelectorGuards<'ctx>,
     pub(super) replaying: bool,
     /// 每个原生作用域的起始断言偏移。回滚最多重装一个保留片段的 AST。
     scopes: RefCell<Vec<usize>>,
@@ -313,10 +312,6 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         self.marks.truncate(common);
         solver.arm_entry_z3.desired.truncate(mark.assertions);
         solver.arm_entry_z3.join_selectors.truncate(mark.join_selectors);
-        solver
-            .arm_entry_z3
-            .registered_selectors
-            .set(solver.arm_entry_z3.registered_selectors.get().min(mark.join_selectors));
         solver.asserts_since_check = mark.assertions;
         solver.floating_point_seen.set(mark.floating_point);
         solver.next_var = mark.enum_next;
