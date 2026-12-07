@@ -351,6 +351,14 @@ fn binding<B>(event: &Event<B>) -> Option<(Sym, bool)> {
     }
 }
 
+fn trim_dense_tail<T>(slots: &mut Vec<T>, retained: impl FnMut(&T) -> bool) {
+    let len = slots.iter().rposition(retained).map_or(0, |last| last + 1);
+    if len < slots.len() {
+        slots.truncate(len);
+        slots.shrink_to_fit();
+    }
+}
+
 impl<'ctx> PrefixIndex<'ctx> {
     pub(super) fn abbreviation_shape(&self, sym: Sym, negated: bool) -> Option<&bound_index::Shape> {
         self.guard_shapes.get(&sym).map(|pair| &pair[usize::from(negated)])
@@ -617,6 +625,10 @@ impl<'ctx> PrefixIndex<'ctx> {
                     if matches!(event, Event::Smt(Def::DefineConst(..), ..)) {
                         self.remove_inputs(sym);
                     }
+                    if let Some(users) = self.definition_users.get_mut(sym.id as usize) {
+                        assert!(users.is_empty(), "撤销首次绑定前必须已撤销其全部用户");
+                        *users = Vec::new();
+                    }
                     if !self.layouts.is_empty() {
                         self.layouts.remove(&sym);
                     }
@@ -629,6 +641,10 @@ impl<'ctx> PrefixIndex<'ctx> {
             }
         }
         if removed_binding {
+            trim_dense_tail(&mut self.symbols, |&position| position != UNBOUND);
+            trim_dense_tail(&mut self.definition_inputs, Option::is_some);
+            // 存活的输入即使暂时没有用户，其缓冲区也要留给下一臂。
+            trim_dense_tail(&mut self.definition_users, |users| users.capacity() != 0);
             self.projection.get_mut().projected.retain_prefix(0);
             self.definitions.get_mut().clear();
         }
@@ -1318,8 +1334,9 @@ mod tests {
             assert!(index.test_users(unbound).is_empty());
             assert_eq!(index.repeated_field_inputs(), fields[..8]);
             assert_eq!(index.rebindings, 0);
-            let users = index.test_users(input).as_ptr();
-            assert_eq!(*storage[arm].get_or_insert(users), users, "重放须复用原用户列表");
+            let users = &index.definition_users[input.id as usize];
+            let live_storage = (users.as_ptr(), users.capacity());
+            assert_eq!(*storage[arm].get_or_insert(live_storage), live_storage, "重放须复用原用户列表");
             let prefix = PathConditions::new(&solver).unwrap();
             assert_eq!(*prefix.affected_definitions([input]), [input, output, next].into_iter().collect());
             assert_eq!(*prefix.affected_definitions([other]), [other].into_iter().collect());
@@ -1355,8 +1372,86 @@ mod tests {
             assert!(index.test_users(output).is_empty());
             let prefix = PathConditions::new(&solver).unwrap();
             assert_eq!(*prefix.affected_definitions([input]), [input].into_iter().collect());
-            assert_eq!(index.test_users(input).as_ptr(), users, "撤销须保留空用户列表的容量");
+            let users = &index.definition_users[input.id as usize];
+            assert_eq!((users.as_ptr(), users.capacity()), live_storage, "撤销须保留空用户列表的容量");
         }
+    }
+
+    #[test]
+    fn prefix_rewind_reclaims_dead_tables_and_retains_live_users() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        solver.define_const(Exp::Bool(true), info);
+        solver.declare_const(Ty::Bool, info);
+        let hole = solver.fresh();
+        let input = solver.declare_const(Ty::Bool, info);
+        for _ in 0..3 {
+            solver.define_const(Exp::Bool(true), info);
+        }
+        let retained = solver.define_const(Exp::Var(input), info);
+        let index = solver.finite_prefix.as_ref().unwrap();
+        let users = &index.definition_users[input.id as usize];
+        let live_storage = (users.as_ptr(), users.capacity());
+        let baseline = index.heap_bytes();
+
+        for count in [8, 32, 128] {
+            let tx = solver.start_transaction();
+            solver.add(Def::DefineConst(hole, Exp::Var(input)));
+            let first = solver.define_const(Exp::Var(hole), info);
+            let mut last = first;
+            for _ in 1..count {
+                last = solver.define_const(Exp::Var(last), info);
+            }
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(index.test_users(input), [retained, hole]);
+            assert!(index.has_binding(last));
+            assert_eq!(index.test_users(hole), &[first]);
+            let users = &index.definition_users[input.id as usize];
+            assert_eq!((users.as_ptr(), users.capacity()), live_storage);
+
+            solver.rollback_transaction(tx);
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!((index.symbols.len(), index.definition_inputs.len(), index.definition_users.len()), (8, 8, 4));
+            assert_eq!(index.definition_users[hole.id as usize].capacity(), 0);
+            assert_eq!(index.heap_bytes(), baseline);
+            assert!(!index.has_binding(last));
+            assert_eq!(index.test_users(input), [retained]);
+            let users = &index.definition_users[input.id as usize];
+            assert_eq!((users.as_ptr(), users.capacity()), live_storage);
+        }
+    }
+
+    #[test]
+    fn prefix_rewind_preserves_sparse_and_zero_input_semantics() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let high = Sym::from_u32(10_000);
+        let output = Sym::from_u32(10_001);
+        let gap = Sym::from_u32(5_000);
+        let tx = solver.start_transaction();
+        solver.add(Def::DefineConst(high, Exp::Bool(true)));
+        solver.add(Def::DefineConst(output, Exp::Var(high)));
+
+        let index = solver.finite_prefix.as_ref().unwrap();
+        assert_eq!(
+            (index.symbols.len(), index.definition_inputs.len(), index.definition_users.len()),
+            (10_002, 10_002, 10_001)
+        );
+        assert!(!index.has_binding(gap));
+        assert_eq!(index.test_inputs(gap), None);
+        assert_eq!(index.test_users(gap), &[]);
+        assert!(index.has_binding(high));
+        assert_eq!(index.test_inputs(high), Some(&[][..]));
+        assert_eq!(index.test_users(high), &[output]);
+
+        solver.rollback_transaction(tx);
+        let index = solver.finite_prefix.as_ref().unwrap();
+        assert!(!index.has_binding(high));
+        assert_eq!(index.test_inputs(high), None);
+        assert_eq!(index.test_users(high), &[]);
     }
 
     #[test]
