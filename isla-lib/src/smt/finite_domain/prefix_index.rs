@@ -145,8 +145,50 @@ pub(super) struct ProjectedAssertion {
 }
 
 #[derive(Default)]
+pub(super) struct ProjectedAssertions {
+    entries: HashMap<usize, Vec<ProjectedAssertion>>,
+    insertion_order: VecDeque<usize>,
+}
+
+impl ProjectedAssertions {
+    pub(super) fn get(&self, index: usize) -> Option<&[ProjectedAssertion]> {
+        self.entries.get(&index).map(Vec::as_slice)
+    }
+
+    pub(super) fn insert(&mut self, index: usize, projection: ProjectedAssertion) {
+        const MAX_POSITIONS: usize = 4_096;
+        match self.entries.entry(index) {
+            Entry::Occupied(mut entry) => {
+                // 位置内保留最近八种赋值，写入已有位置时沿用其插入顺序。
+                let entries = entry.get_mut();
+                if entries.len() == 8 {
+                    entries.remove(0);
+                }
+                entries.push(projection);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(vec![projection]);
+                if self.entries.len() > MAX_POSITIONS {
+                    let oldest = self.insertion_order.pop_front().unwrap();
+                    self.entries.remove(&oldest).unwrap();
+                }
+                self.insertion_order.push_back(index);
+            }
+        }
+    }
+
+    pub(super) fn retain_prefix(&mut self, preserve: usize) {
+        let before = self.entries.len();
+        self.entries.retain(|&index, _| index < preserve);
+        if self.entries.len() != before {
+            self.insertion_order.retain(|&index| index < preserve);
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct ProjectionCache {
-    pub(super) projected: HashMap<usize, Vec<ProjectedAssertion>>,
+    pub(super) projected: ProjectedAssertions,
     pub(super) assertions: Vec<Option<Z3_ast>>,
     complete_assertions: usize,
     loop_slice: Option<SolverTransaction>,
@@ -554,7 +596,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             }
         }
         if removed_binding {
-            self.projection.get_mut().projected.clear();
+            self.projection.get_mut().projected.retain_prefix(0);
             self.definitions.get_mut().clear();
         }
         if has_suffix {
@@ -606,7 +648,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     fn clear_candidate_caches(&mut self, preserve: usize) {
         self.bounds.get_mut().clear();
         let cache = self.projection.get_mut();
-        cache.projected.retain(|&index, _| index < preserve);
+        cache.projected.retain_prefix(preserve);
         let preserve = preserve.min(cache.assertions.len());
         cache.complete_assertions = cache.complete_assertions.min(preserve);
         cache.visible_assertions.truncate(cache.visible_assertions.partition_point(|&index| index < preserve));
@@ -695,9 +737,11 @@ impl<'ctx> PrefixIndex<'ctx> {
                             .sum::<usize>()
                 })
                 .sum::<usize>();
-        let projected_bytes = map_bytes::<usize, Vec<ProjectedAssertion>>(cache.projected.capacity())
+        let projected_bytes = cache.projected.insertion_order.capacity() * size_of::<usize>()
+            + map_bytes::<usize, Vec<ProjectedAssertion>>(cache.projected.entries.capacity())
             + cache
                 .projected
+                .entries
                 .values()
                 .map(|entries| {
                     entries.capacity() * size_of::<ProjectedAssertion>()
