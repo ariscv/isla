@@ -925,33 +925,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    /// 尽量沿用上游见证。固定与目标兼容的解释后，只给剩余输入重新选值。
-    pub(super) fn boolean_target_witness(
-        &mut self,
-        target: &Ast<'ctx>,
-        assumptions: &[Z3_ast],
-        info: SourceLoc,
-    ) -> Option<SmtResult> {
+    /// 局部修补已有见证，并验证完整的布尔证明前提。
+    pub(super) fn repair_boolean_target_witness(&mut self, target: &Ast<'ctx>, assumptions: &[Z3_ast]) -> bool {
         if !self.allows_witness_search() || (self.stashed_model.is_none() && self.shadow_witnesses.models.is_empty()) {
-            return None;
+            return false;
         }
         let original = self.witness_formula(assumptions);
-        if self.repair_target_witness(&original, target) {
-            return Some(Sat);
-        }
-        if !query::large_default_query(self, &original) {
-            return None;
-        }
-        let Some((_, inputs)) = self.shadow_witnesses.compatible_inputs(target, self.stashed_model) else {
-            return Some(Error(SmtError::ProgramStopped));
-        };
-        if inputs.is_empty() {
-            return None;
-        }
-        let Some(reduced) = original.substitute_and_simplify(&inputs) else {
-            return Some(Error(SmtError::ProgramStopped));
-        };
-        self.check_field_witness(&inputs, &reduced, &original, 250, "boolean_proof", info)
+        self.repair_target_witness(&original, target)
     }
 
     /// 标签投影及汇合守卫只提供试值。交付的模型必须满足原始分支极性和完整前提。

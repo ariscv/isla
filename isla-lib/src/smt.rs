@@ -4741,14 +4741,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
-        if matches!(purpose, query::QueryPurpose::BooleanProof) {
-            if let Some(result) = self.boolean_target_witness(&ast, &assumptions, info) {
-                if result == Sat {
-                    self.knowledge.literal = dedup::literal(exp);
-                }
-                self.performance_info.assign_cost(exp);
-                return result;
-            }
+        if matches!(purpose, query::QueryPurpose::BooleanProof)
+            && self.repair_boolean_target_witness(&ast, &assumptions)
+        {
+            self.knowledge.literal = dedup::literal(exp);
+            self.performance_info.assign_cost(exp);
+            return Sat;
         }
         let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
         if fresh_prefix_solver {
