@@ -2536,6 +2536,8 @@ pub struct Solver<'ctx, B> {
     func_decls: HashMap<Sym, FuncDecl<'ctx>>,
     enums: Enums<'ctx>,
     z3_solver: Z3_solver,
+    /// 原生求解器接收的原始断言。入口另有缓存，活动原生臂条件位于此列表的末尾。
+    native_assertions: Vec<Ast<'ctx>>,
     seed: SolverSeed,
     incremental_checks: bool,
     region_query: Option<query::RegionQuery<'ctx>>,
@@ -3534,6 +3536,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Solver {
                 ctx,
                 z3_solver,
+                native_assertions: Vec::new(),
                 seed,
                 incremental_checks: false,
                 region_query: None,
@@ -3898,8 +3901,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             assertions.push(ast);
         } else {
             self.sync_arm_entry_z3();
-            unsafe { Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, ast.z3_ast) };
+            self.assert_native(ast);
         }
+    }
+
+    fn assert_native(&mut self, ast: Ast<'ctx>) {
+        unsafe { Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, ast.z3_ast) };
+        self.native_assertions.push(ast);
     }
 
     pub fn get_enum(&mut self, id: Name, size: usize) -> EnumId {
@@ -4721,7 +4729,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let pending = self.transaction_assertions();
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         if matches!(purpose, query::QueryPurpose::PrefixGroupFeasibility)
-            && self.with_witness_terms(self.z3_solver, &assumptions, |terms| {
+            && self.with_witness_terms(&assumptions, |terms| {
                 let premises: Vec<_> =
                     terms.iter().map(|&term| unsafe { witness_shadow::owned_ast(self.ctx, term) }).collect();
                 arm_error_proof::proves_dead(&ast, &premises)
@@ -4823,7 +4831,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 已降低的完整查询只运行一次，诊断也不再补做同上下文对照或局部求解。
         let diagnostic_pair = !lowered && diagnostic_dump.as_ref().is_some_and(dump::wants_same_context_pair);
         let diagnostic_before = diagnostic_pair.then(|| self.diagnostic_solver_stats(query.z3_solver));
-        let shadow = if lowered { None } else { self.shadow_probe(query.z3_solver, query.assumptions(&assumptions)) };
+        let diagnostic_formula = diagnostic_pair.then(|| self.region_query_complete(&assumptions, false).0);
+        let shadow = if lowered { None } else { self.shadow_probe(&assumptions) };
         let budget_profile = if matches!(&purpose, query::QueryPurpose::BooleanProof) && self.transaction_depth() > 0 {
             proof_profile::Token::begin(self.ctx, query.z3_solver)
         } else {
@@ -4887,12 +4896,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             } else {
                 "unknown"
             });
-            if diagnostic_pair {
+            if let Some(assertions) = diagnostic_formula {
                 point["original_statistics_before"] = diagnostic_before.unwrap();
                 point["original_statistics_after"] = self.diagnostic_solver_stats(query.z3_solver);
                 point["original_uses_main_solver"] = serde_json::json!(query.z3_solver == self.z3_solver);
-                point["fresh_same_context"] =
-                    self.diagnostic_fresh_query(query.z3_solver, query.assumptions(&assumptions), 1000);
+                point["fresh_same_context"] = self.diagnostic_fresh_query(&assertions, 1000);
             }
             eprintln!("{point}");
         }
@@ -4977,7 +4985,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.query_solver(&assumptions, pending.len(), false)
             }
         });
-        let shadow = if lowered { None } else { self.shadow_probe(query.z3_solver, query.assumptions(&assumptions)) };
+        let shadow = if lowered { None } else { self.shadow_probe(&assumptions) };
         let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
@@ -5112,7 +5120,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return Sat;
         }
         let query = self.query_solver(&assumptions, pending.len(), false);
-        let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
+        let shadow = self.shadow_probe(&assumptions);
         let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
@@ -5156,8 +5164,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 输出当前求解器的声明与断言，供外部工具重放。
     pub fn write_smtlib(&self, mut output: impl Write) -> std::io::Result<()> {
         self.sync_arm_entry_z3();
+        let assertions: Vec<_> = self.native_assertion_asts().collect();
+        let snapshot = self.query_from_assertions(&assertions);
         unsafe {
-            let text = Z3_solver_to_string(self.ctx.z3_ctx, self.z3_solver);
+            let text = Z3_solver_to_string(self.ctx.z3_ctx, snapshot.z3_solver);
             output.write_all(CStr::from_ptr(text).to_bytes())
         }
     }
@@ -5880,19 +5890,18 @@ mod tests {
             Z3_ast_vector_inc_ref(ctx, before);
             let after = Z3_solver_get_assertions(ctx, replayed.z3_solver);
             Z3_ast_vector_inc_ref(ctx, after);
-            let proof = new_z3_solver(ctx, Tactic::Default.as_c_str(), None);
             assert_eq!(Z3_ast_vector_size(ctx, before), 4);
             assert_eq!(Z3_ast_vector_size(ctx, after), 4);
             for index in 0..4 {
+                let proof = new_z3_solver(ctx, Tactic::Default.as_c_str(), None);
                 let lhs = Z3_ast_vector_get(ctx, before, index);
                 let rhs = Z3_ast_vector_get(ctx, after, index);
                 let equality = Z3_mk_eq(ctx, lhs, rhs);
                 let difference = Z3_mk_not(ctx, equality);
                 Z3_solver_assert(ctx, proof, difference);
                 assert_eq!(Z3_solver_check(ctx, proof), Z3_L_FALSE, "第 {index} 条断言必须双向蕴含");
-                Z3_solver_reset(ctx, proof);
+                Z3_solver_dec_ref(ctx, proof);
             }
-            Z3_solver_dec_ref(ctx, proof);
             Z3_ast_vector_dec_ref(ctx, after);
             Z3_ast_vector_dec_ref(ctx, before);
         }
