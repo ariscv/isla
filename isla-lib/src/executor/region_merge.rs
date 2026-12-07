@@ -706,15 +706,7 @@ fn unrestricted_adaptive<B: BV>(state: &TaskState<B>, mode: MergeMode) -> bool {
     if mode != MergeMode::Adaptive {
         return false;
     }
-    state.execution_limits.as_ref().is_some_and(|limits| {
-        limits.max_forks_per_branch.is_none()
-            && limits.max_forks_per_path.is_none()
-            && limits.max_backjumps_per_loop.is_none()
-            && limits.max_path_depth.is_none()
-            && limits.max_fork_pct_per_branch.is_none()
-            && limits.branch_region_limits.is_empty()
-            && limits.region_fork_limits.is_empty()
-    })
+    state.execution_limits.as_ref().is_some_and(|limits| !limits.has_control_flow_budget())
 }
 
 /// 用父组织者运行普通分支时，不能绕过使用普通 fork 计数的配置。
@@ -3114,15 +3106,14 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
             Instr::Jump(..) => {
                 let summaries = state.effect_summaries(shared);
                 let candidate = match region(frame, shared, summaries, false) {
-                    Ok(candidate) if !candidate.has_back_edge => candidate,
-                    Ok(_) if nested && !local_retry => return Err(reject(frame, SpeculativeRejectReason::HasBackEdge)),
+                    Ok(candidate) => candidate,
                     Err(error) if local_retry => {
                         // 调用方仍持有这条指令已求值的操作数和完整守卫。
                         record_local_rejection(frame, state, shared, &error);
                         return Ok(None);
                     }
                     Err(error) if nested => return Err(error),
-                    _ => return Ok(None),
+                    Err(_) => return Ok(None),
                 };
                 let mut candidate = (*candidate).clone();
                 candidate.nodes.insert(pc);

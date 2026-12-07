@@ -1771,9 +1771,16 @@ pub mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
 
-static PUSH_ITE_BV: &[u8] = b"push_ite_bv\0";
-static BV_LE_EXTRA: &[u8] = b"bv_le_extra\0";
-static BV_SORT_AC: &[u8] = b"bv_sort_ac\0";
+/// 为非默认 tactic 构造化简参数。调用方持有一个原生引用。
+unsafe fn bv_simplify_params(z3: Z3_context) -> Z3_params {
+    let params = Z3_mk_params(z3);
+    Z3_params_inc_ref(z3, params);
+    for name in [b"push_ite_bv\0".as_slice(), b"bv_le_extra\0", b"bv_sort_ac\0"] {
+        let symbol = Z3_mk_string_symbol(z3, name.as_ptr().cast());
+        Z3_params_set_bool(z3, params, symbol, true);
+    }
+    params
+}
 
 thread_local! {
     pub(crate) static AST_SIMPLIFY_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -1805,18 +1812,7 @@ impl<'ctx> Ast<'ctx> {
             let result = if default {
                 z3_timeout::program_call(z3, || Z3_simplify(z3, self.z3_ast))
             } else {
-                let z3_params = Z3_mk_params(self.ctx.z3_ctx);
-                let push_ite_bv =
-                    Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(PUSH_ITE_BV).as_ptr());
-                let bv_le_extra =
-                    Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(BV_LE_EXTRA).as_ptr());
-                let bv_sort_ac =
-                    Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(BV_SORT_AC).as_ptr());
-                Z3_params_inc_ref(self.ctx.z3_ctx, z3_params);
-                Z3_params_set_bool(self.ctx.z3_ctx, z3_params, push_ite_bv, true);
-                Z3_params_set_bool(self.ctx.z3_ctx, z3_params, bv_le_extra, true);
-                Z3_params_set_bool(self.ctx.z3_ctx, z3_params, bv_sort_ac, true);
-
+                let z3_params = bv_simplify_params(z3);
                 let result = z3_timeout::program_call(z3, || Z3_simplify_ex(z3, self.z3_ast, z3_params));
                 Z3_params_dec_ref(z3, z3_params);
                 result
@@ -5201,7 +5197,7 @@ pub fn restore_path_smt_stats(stats: crate::timeout::SmtCallStats) {
     z3_timeout::restore_path_smt_stats(stats)
 }
 
-/// 单次 SMT 调用的实际限时。线程中断构建缺省 60 秒，直接调用构建无单次限时。
+/// 单次 SMT 调用的实际限时。启用线程中断且显式配置正值时才有限时。
 pub fn configured_smt_operation_timeout() -> Option<std::time::Duration> {
     z3_timeout::configured_operation_timeout()
 }

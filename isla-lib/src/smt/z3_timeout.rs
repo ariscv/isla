@@ -171,12 +171,11 @@ pub fn native_check_count() -> u64 {
 
 static OPERATION_TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();
 
-/// 单次 SMT 调用的实际限时。直接调用构建无单次限时。
+/// 单次 SMT 调用的实际限时。启用线程中断且显式配置正值时才有限时。
 pub fn configured_operation_timeout() -> Option<Duration> {
     #[cfg(feature = "smt-thread-interrupt")]
     {
-        // 非 isarch 入口未调用配置接口时沿用原线程中断策略。
-        OPERATION_TIMEOUT.get().copied().unwrap_or(Some(Duration::from_secs(60)))
+        OPERATION_TIMEOUT.get().copied().flatten()
     }
     #[cfg(not(feature = "smt-thread-interrupt"))]
     {

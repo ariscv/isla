@@ -27,6 +27,52 @@ fn numeric(domain: FiniteDomain) -> Vec<u64> {
 }
 
 #[test]
+fn scalar_upper_accepts_exactly_512_combinations() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for (count, accepted) in [(511u64, true), (512, true), (513, false)] {
+        let mut solver = Solver::<B64>::new(&context);
+        let mut expression = None;
+        let mut offset = 0;
+        for width in (0..=9).rev() {
+            if count & (1 << width) == 0 {
+                continue;
+            }
+            let value = if width == 0 {
+                bits64(offset, 10)
+            } else {
+                let input = solver.declare_bitvector(width, info);
+                Bvadd(Box::new(bits64(offset, 10)), Box::new(ZeroExtend(10 - width, Box::new(Var(input)))))
+            };
+            expression = Some(match expression {
+                Some(previous) => {
+                    let guard = solver.declare_const(Ty::Bool, info);
+                    Ite(Box::new(Var(guard)), Box::new(previous), Box::new(value))
+                }
+                None => value,
+            });
+            offset += 1 << width;
+        }
+        let target = solver.define_bitvector(expression.unwrap(), info);
+        // 每个取值臂的范围互不重叠，恰好覆盖 count 个组合和取值。
+        let expected = accepted.then(|| (0..count).collect::<Vec<_>>());
+        let actual = solver.bit_length_candidates(target).map(|values| {
+            let mut values: Vec<_> = values
+                .into_iter()
+                .map(|value| match value {
+                    Bits64(value) => value.lower_u64(),
+                    _ => panic!("应为 10 位常量"),
+                })
+                .collect();
+            values.sort_unstable();
+            values
+        });
+        assert_eq!(actual, expected, "组合数 {count}");
+    }
+}
+
+#[test]
 fn choice_guard_does_not_scan_earlier_boolean_declarations() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

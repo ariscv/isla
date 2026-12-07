@@ -2649,7 +2649,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
     solver: &mut Solver<B>,
     instruction: &mut Option<Box<region_merge::prefix_commit::Instruction<'ir, 'task, B>>>,
 ) -> Result<Run<B>, ExecError> {
-    let mut last_z3_reset = Instant::now();
     let limit_handler = task_state.execution_limits.as_ref().map(ExecutionLimitHandler::new);
     let mut comparison_jump = None;
     let tracks_policy_forks = task_state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks);
@@ -2760,13 +2759,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             restore_entry_tasks(frame, solver, fork_sink, task_id, task_fraction, task_state, stop_conditions);
         }
         path_account::step();
-
-        if last_z3_reset.elapsed() > Duration::from_millis(500) {
-            //let mut vars = HashSet::default();
-            //frame.collect_symbolic_variables(&mut vars);
-            //solver.reset(vars);
-            last_z3_reset = Instant::now()
-        };
 
         #[cfg(feature = "tracetool")]
         cost::make_mut(&mut frame.trace_path).record_instruction(

@@ -26,6 +26,33 @@ fn in_default_process(name: &str, test: impl FnOnce()) {
     in_tactic_process(name, Tactic::Default, test);
 }
 
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_is_unlimited_without_configuration() {
+    in_default_process("z3_timeout_is_unlimited_without_configuration", || {
+        assert_eq!(configured_smt_operation_timeout(), None);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_is_unlimited_with_explicit_none() {
+    in_default_process("z3_timeout_is_unlimited_with_explicit_none", || {
+        configure_z3_timeout(None);
+        assert_eq!(configured_smt_operation_timeout(), None);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_honors_explicit_positive_limit() {
+    in_default_process("z3_timeout_honors_explicit_positive_limit", || {
+        let limit = Duration::from_millis(123);
+        configure_z3_timeout(Some(limit));
+        assert_eq!(configured_smt_operation_timeout(), Some(limit));
+    });
+}
+
 fn floating_prefix(solver: &mut Solver<B64>) {
     let value = solver.declare_bitvector(32, SourceLoc::unknown());
     let float = FPUnary(smtlib::FPUnary::FromIEEE(8, 24), Box::new(Var(value)));

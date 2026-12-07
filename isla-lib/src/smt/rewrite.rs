@@ -309,18 +309,7 @@ unsafe fn sign_bound(ctx: &Context, value: Z3_ast, constant: Z3_ast) -> Option<A
 unsafe fn matches_concat_sign(ctx: &Context, base: Z3_ast, top: u32, prefix: Z3_ast) -> bool {
     let z3 = ctx.z3_ctx;
     let default = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
-    let params = if default {
-        None
-    } else {
-        // 与 Ast::simplify_native 使用同一组 Z3 参数。
-        let params = Z3_mk_params(z3);
-        Z3_params_inc_ref(z3, params);
-        for name in [PUSH_ITE_BV, BV_LE_EXTRA, BV_SORT_AC] {
-            let symbol = Z3_mk_string_symbol(z3, name.as_ptr().cast());
-            Z3_params_set_bool(z3, params, symbol, true);
-        }
-        Some(params)
-    };
+    let params = (!default).then(|| bv_simplify_params(z3));
     let raw = Z3_mk_extract(z3, top, top, base);
     let raw_matches = raw == prefix;
     let verified =

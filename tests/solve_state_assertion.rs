@@ -4,6 +4,28 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
+#[cfg(not(feature = "smt-thread-interrupt"))]
+#[test]
+fn direct_构建拒绝显式终值限时() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("isla-direct-model-timeout-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let config = include_str!("../test/linearize/base.toml").replace("pc = \"pc\"", "pc = \"PC\"");
+    fs::write(dir.join("config.toml"), format!("{config}\n[execution_limits.solver]\nmodel_timeout_ms = 5000\n"))
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_isarch"))
+        .current_dir(&dir)
+        .arg("-A")
+        .arg(root.join("test/isarch/solve_assertion.ir"))
+        .args(["-C", "config.toml", "-T", "1", "--no-model-reg-init", "solve-state", "--clause=ASSERTION"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("model_timeout_ms") && stderr.contains("--features smt-thread-interrupt"), "{stderr}");
+}
+
 #[test]
 fn solve_state符号断言只保留正向约束且零分叉() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

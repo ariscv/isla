@@ -433,7 +433,7 @@ impl<'a> AstEvaluator<'a> {
                     changed |= value != node;
                     return self.constant(value).map(Term::Constant);
                 }
-                self.term(node)
+                self.term(node, u32::MAX)
             },
         )?;
         Some((value.boolean()?, changed))
@@ -485,7 +485,7 @@ impl<'a> AstEvaluator<'a> {
         }
     }
 
-    unsafe fn term(&self, node: Z3_ast) -> Option<Term<Z3_ast>> {
+    unsafe fn term(&self, node: Z3_ast, max_arity: u32) -> Option<Term<Z3_ast>> {
         let z3 = self.ctx.z3_ctx;
         let (app, kind) = rewrite::application(z3, node)?;
         if kind == DeclKind::BNUM as u32 || kind == DeclKind::TRUE as u32 || kind == DeclKind::FALSE as u32 {
@@ -493,7 +493,7 @@ impl<'a> AstEvaluator<'a> {
         }
         let op = Op::from_application(z3, app, kind)?;
         let arity = Z3_get_app_num_args(z3, app);
-        if !op.accepts_arity(arity) {
+        if arity > max_arity || !op.accepts_arity(arity) {
             return None;
         }
         let arg = |i| Z3_get_app_arg(z3, app, i);
@@ -519,7 +519,7 @@ impl AstEvaluator<'_> {
             if !seen.insert(node) {
                 continue;
             }
-            match unsafe { self.term(node) } {
+            match unsafe { self.term(node, u32::MAX) } {
                 Some(Term::Constant(_)) => (),
                 Some(Term::Alias(value) | Term::Unary(_, value)) => pending.push(value),
                 Some(Term::Binary(_, a, b) | Term::Ternary(Op::Ite, _, a, b)) => pending.extend([a, b]),
@@ -555,7 +555,7 @@ impl AstEvaluator<'_> {
     fn project_value(&self, root: Z3_ast, fill: Option<bool>, remaining: &mut usize) -> Option<Value> {
         *remaining = remaining.checked_sub(1)?;
         let z3 = self.ctx.z3_ctx;
-        let term = unsafe { self.term(root) };
+        let term = unsafe { self.term(root, 64) };
         let mut value = |node| self.project_value(node, fill, remaining);
         let Some(term) = term else {
             let fill = fill?;
@@ -602,9 +602,6 @@ impl AstEvaluator<'_> {
             }
             Term::Binary(op, a, b) => op.apply(&[value(a)?, value(b)?]),
             Term::Many(op, nodes) => {
-                if nodes.len() > 64 {
-                    return None;
-                }
                 let args: Vec<_> = nodes.into_iter().map(value).collect::<Option<_>>()?;
                 op.apply(&args)
             }

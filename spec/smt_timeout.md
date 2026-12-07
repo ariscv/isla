@@ -8,10 +8,16 @@ direct wrapper 保持 commit `2b90ece465874524e4b60c639efbf90b976add69` 的 SMT 
 
 | 构建 | feature | 行为 |
 | --- | --- | --- |
-| direct | 默认 | 直接调用 Z3；timeout 配置不会改变直接调用行为 |
-| thread-interrupt | `smt-thread-interrupt` | 对 CheckSat、CheckSatAssuming 和 ModelEval 的 Z3 调用安装 watchdog；deadline 后调用 `Z3_interrupt` 并等待该调用自行返回 |
+| direct | 默认 | 直接调用 Z3。`solve-state` 若收到显式的 `execution_limits.solver.model_timeout_ms`，会报错并提示使用 `--features smt-thread-interrupt`。 |
+| thread-interrupt | `smt-thread-interrupt` | 对有时限的 CheckSat、CheckSatAssuming 和 ModelEval 调用安装 watchdog。到期后调用 `Z3_interrupt` 并等待该调用自行返回。 |
 
 不再提供 `--z3-interrupt-grace`。thread-interrupt 是软中断：若 Z3 不响应 `Z3_interrupt`，调用线程仍会等待。
+
+库入口从未调用 `configure_z3_timeout` 或显式传入 `None` 时，单次调用不限时。启用
+`smt-thread-interrupt` 后可以传入正值，作为单次调用限时。
+
+`solve-state` 会复用已有的终值求解模型。需要重新求解时，在已配置的终值限时、路径剩余时间
+和单次调用限时中取最短时间。
 
 ## 调用边界
 
@@ -44,7 +50,7 @@ timeout 返回结构化的 `ExecError::Smt(SmtError::Timeout)`，其中包含 so
 | `SlowSmtSolving` | SMT 累计耗时 ≥ active_wall 的 70% | 时间由正常求解累积而成，确实需要更多路径预算 |
 | `ExecutorWork` | 其余 | 瓶颈在 executor 解释执行，不在求解器 |
 
-`--smt-timeout` 未配置（direct 构建）时不会有调用被中断，判定只会落在后两类。
+direct 构建的调用没有软中断限时，判定只会落在后两类。
 
 ## CLI 与验证
 
