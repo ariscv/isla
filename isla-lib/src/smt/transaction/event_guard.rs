@@ -1,38 +1,43 @@
 //! 缓冲事件以共享节点保留各层守卫，在需要 SMT 表达式的边界展开。
 use crate::executor::stats::memory_stats::exp_heap_bytes;
 use crate::executor::stats::region_cost::{Category, Scope};
-use crate::smt::{smtlib::Exp, Sym, SymRemap};
-use std::borrow::Cow;
+use crate::smt::{dependencies, smtlib::Exp, Sym, SymRemap};
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-pub(in crate::smt) enum EventGuard {
+pub(crate) enum EventGuard {
     Expression(Exp<Sym>),
     // 左侧是本次提交的表达式节点，右侧是事件原有的守卫。
     // 析构时取走右侧引用，沿独占的链迭代释放。
-    And(Arc<Self>, Option<Arc<Self>>),
+    And(Arc<Self>, Option<Arc<Self>>, OnceLock<Box<Exp<Sym>>>),
+}
+
+impl std::fmt::Debug for EventGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.layers()).finish()
+    }
 }
 
 impl Drop for EventGuard {
     fn drop(&mut self) {
-        let Self::And(_, inner) = self else { return };
+        let Self::And(_, inner, _) = self else { return };
         let mut next = inner.take();
         while let Some(inner) = next {
             let Some(mut guard) = Arc::into_inner(inner) else { break };
-            let Self::And(_, inner) = &mut guard else { break };
+            let Self::And(_, inner, _) = &mut guard else { break };
             next = inner.take();
         }
     }
 }
 
 impl EventGuard {
-    pub(in crate::smt) fn new(exp: Exp<Sym>) -> Arc<Self> {
+    pub(crate) fn new(exp: Exp<Sym>) -> Arc<Self> {
         Arc::new(Self::Expression(exp))
     }
 
     pub(super) fn and(outer: Arc<Self>, inner: Arc<Self>) -> Arc<Self> {
-        Arc::new(Self::And(outer, Some(inner)))
+        Arc::new(Self::And(outer, Some(inner), OnceLock::new()))
     }
 
     pub(super) fn layer(&self) -> &Exp<Sym> {
@@ -44,25 +49,32 @@ impl EventGuard {
         let mut current = Some(self);
         std::iter::from_fn(move || match current.take()? {
             Self::Expression(exp) => Some(exp),
-            Self::And(outer, inner) => {
+            Self::And(outer, inner, _) => {
                 current = Some(inner.as_deref().unwrap());
                 Some(outer.layer())
             }
         })
     }
 
-    pub(in crate::smt) fn expression(&self) -> Cow<'_, Exp<Sym>> {
-        if let Self::Expression(exp) = self {
-            return Cow::Borrowed(exp);
+    pub(crate) fn expression(&self) -> &Exp<Sym> {
+        match self {
+            Self::Expression(exp) => exp,
+            Self::And(.., cache) => cache.get_or_init(|| {
+                let layers = self.layers().collect::<Vec<_>>();
+                let (last, outer) = layers.split_last().unwrap();
+                outer
+                    .iter()
+                    .rev()
+                    .fold(Box::new((*last).clone()), |inner, exp| Box::new(Exp::And(Box::new((*exp).clone()), inner)))
+            }),
         }
-        let layers = self.layers().collect::<Vec<_>>();
-        let (last, outer) = layers.split_last().unwrap();
-        Cow::Owned(
-            outer.iter().rev().fold((*last).clone(), |inner, exp| Exp::And(Box::new((*exp).clone()), Box::new(inner))),
-        )
     }
 
-    pub(super) fn collect_variables(&self, variables: &mut HashSet<Sym, ahash::RandomState>) {
+    pub(crate) fn support(&self) -> impl Iterator<Item = Sym> + '_ {
+        self.layers().flat_map(dependencies::support)
+    }
+
+    pub(in crate::smt) fn collect_variables(&self, variables: &mut HashSet<Sym, ahash::RandomState>) {
         let scope = Scope::enter(Category::Traverse);
         let _ = &scope;
         for exp in self.layers() {
@@ -70,7 +82,7 @@ impl EventGuard {
         }
     }
 
-    pub(in crate::smt) fn remap(&self, remap: &SymRemap, mapped: &mut HashMap<*const Self, Arc<Self>>) -> Arc<Self> {
+    pub(crate) fn remap(&self, remap: &SymRemap, mapped: &mut HashMap<*const Self, Arc<Self>>) -> Arc<Self> {
         let mut pending = Vec::new();
         let mut current = self;
         let mut result = loop {
@@ -83,7 +95,7 @@ impl EventGuard {
                     mapped.insert(current, guard.clone());
                     break guard;
                 }
-                Self::And(outer, inner) => {
+                Self::And(outer, inner, _) => {
                     pending.push((current, outer));
                     current = inner.as_deref().unwrap();
                 }
@@ -97,15 +109,18 @@ impl EventGuard {
         result
     }
 
-    pub(super) fn heap_bytes(&self, seen: &mut HashSet<*const Self>) -> usize {
+    pub(crate) fn heap_bytes(&self, seen: &mut HashSet<usize>) -> usize {
         let mut bytes = 0;
         let mut current = self;
-        while seen.insert(current) {
+        while seen.insert(std::ptr::from_ref(current) as usize) {
             bytes += 2 * size_of::<usize>() + size_of::<Self>();
             match current {
                 Self::Expression(exp) => return bytes + exp_heap_bytes(exp),
-                Self::And(outer, inner) => {
+                Self::And(outer, inner, cache) => {
                     bytes += outer.heap_bytes(seen);
+                    if let Some(exp) = cache.get() {
+                        bytes += size_of::<Exp<Sym>>() + exp_heap_bytes(exp);
+                    }
                     current = inner.as_deref().unwrap();
                 }
             }

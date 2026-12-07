@@ -1941,10 +1941,11 @@ fn scalar_resolver_remapped_arrival_rebuilds_guarded_facts() {
     assert_eq!(local, remote);
     let target = main.fresh();
     let remap = SymRemap::from_pairs([(remote, target)]);
+    let mut mapped_guards = HashMap::new();
     let suffix: Vec<_> = suffix
         .into_iter()
         .map(|item| ArmSuffixEvent {
-            guard: item.guard.as_ref().map(|g| remap.exp(g)),
+            guard: item.guard.as_ref().map(|guard| guard.remap(&remap, &mut mapped_guards)),
             event: Arc::new(remap.event(&item.event)),
             ..item
         })

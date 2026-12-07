@@ -1,6 +1,6 @@
 //! 显式开启的 Rust 容器内存估算；不查询 Z3，也不代表 RSS。
 use crate::executor::{
-    frame::{Frame, LocalFrame, LocalState},
+    frame::{ArmErrorMemoryGuards, Frame, LocalFrame, LocalState},
     samples::SamplePath,
     RegionMergeRecord,
 };
@@ -94,7 +94,7 @@ pub fn poll<B: BV>(frame: &LocalFrame<B>, solver: &Solver<B>) {
         let mut seen = HashSet::new();
         let frame_bytes = local_frame_bytes(frame, &mut seen);
         let checkpoint_bytes = solver.estimated_trace_bytes(&mut seen);
-        let tables = solver.memory_stats();
+        let tables = solver.memory_stats_with_seen(&mut seen);
         STATE.get().unwrap().lock().unwrap().active.get_mut(&id).unwrap().1 =
             Some((Instant::now(), frame_bytes, checkpoint_bytes, tables, super::merge_timing::live_attempt()));
     }
@@ -354,6 +354,7 @@ fn frame_bytes<B: BV>(frame: &Frame<B>, seen: &mut HashSet<usize>) -> usize {
     size_of_val(frame)
         + shared_bytes(&frame.local_state, &frame.stack_vars, seen)
         + records_bytes(&frame.region_merge_records)
+        + frame.arm_error_memory_guards.as_ref().map_or(0, |guards| ArmErrorMemoryGuards::estimated_bytes(guards, seen))
         + if seen.insert(std::sync::Arc::as_ptr(&frame.memory) as usize) {
             frame.memory.estimated_bytes(seen)
         } else {
@@ -369,6 +370,7 @@ fn local_frame_bytes<B: BV>(frame: &LocalFrame<B>, seen: &mut HashSet<usize>) ->
     size_of_val(frame)
         + shared_bytes(&frame.local_state, &frame.stack_vars, seen)
         + records_bytes(&frame.region_merge_records)
+        + frame.arm_error_memory_guards.as_ref().map_or(0, |guards| ArmErrorMemoryGuards::estimated_bytes(guards, seen))
         + if seen.insert(std::sync::Arc::as_ptr(&frame.memory) as usize) {
             frame.memory.estimated_bytes(seen)
         } else {

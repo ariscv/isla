@@ -323,8 +323,9 @@ mod transaction;
 mod witness;
 mod witness_shadow;
 pub(crate) use logical_arm::{LogicalArm, SliceSuffix};
+pub(crate) use transaction::EventGuard;
 pub use transaction::SolverTransaction;
-use transaction::{DeclarationUndo, EventGuard, SolverSavepoint};
+use transaction::{DeclarationUndo, SolverSavepoint};
 pub use witness::{sample_witness_seed, WitnessRandomization};
 mod dependencies;
 pub mod smtlib;
@@ -394,7 +395,7 @@ impl<B: BV> Checkpoint<B> {
         let mut events = Vec::new();
         let mut event_guards = Vec::new();
         if let Some(trace) = self.trace.as_ref().as_ref() {
-            let events_with_guards: Vec<_> = trace.events_with_guards_rev().collect();
+            let events_with_guards: Vec<_> = trace.events_with_guard_nodes_rev().collect();
             for (event, guard) in events_with_guards.into_iter().rev() {
                 let mut event = event.clone();
                 let keep = match &mut event {
@@ -456,7 +457,7 @@ impl<B: BV> Checkpoint<B> {
         let mut aliased = HashSet::default();
         let mut free = std::collections::HashSet::new();
         if let Some(trace) = self.trace() {
-            for (event, guard) in trace.events_with_guards_rev() {
+            for (event, guard) in trace.events_with_guard_nodes_rev() {
                 if let Some(guard) = guard {
                     guard.collect_variables(&mut needed);
                 }
@@ -854,7 +855,7 @@ pub enum Event<B> {
 /// 因而必须与事件一同移交，不能在 A 侧按到达顺序重新猜测。
 #[derive(Clone, Debug)]
 pub(crate) struct ArmSuffixEvent<B> {
-    pub(crate) guard: Option<Exp<Sym>>,
+    pub(crate) guard: Option<Arc<EventGuard>>,
     pub(crate) event: Arc<Event<B>>,
     pub(crate) register_read_occurrence: Option<usize>,
     pub(crate) cycle: bool,
@@ -1048,7 +1049,7 @@ pub struct Trace<B> {
     checkpoints: usize,
     head: Vec<Event<B>>,
     // 按本段局部事件的位置排序，包含投影内事件的位置。
-    event_guards: Vec<(usize, Exp<Sym>)>,
+    event_guards: Vec<(usize, Arc<EventGuard>)>,
     // 封存时迁移局部事件和守卫，保留投影与共享前缀的原有边界。
     sealed_head: Option<Arc<TraceHead<B>>>,
     // 同一逻辑段可由根事务共享的已发布事件和本叶事件组成。
@@ -1074,7 +1075,7 @@ impl<B> Drop for Trace<B> {
 #[derive(Debug)]
 pub(crate) struct TraceHead<B> {
     pub(crate) events: Vec<Event<B>>,
-    pub(crate) event_guards: Vec<(usize, Exp<Sym>)>,
+    pub(crate) event_guards: Vec<(usize, Arc<EventGuard>)>,
     memory_events_before_arm: usize,
     replay_cache: OnceLock<arm_replay::TraceHeadReplayCache>,
 }
@@ -1228,13 +1229,13 @@ impl<B: BV> Trace<B> {
     fn record_event_guards<'a>(
         &mut self,
         offset: usize,
-        events: impl Iterator<Item = (Option<&'a EventGuard>, &'a Event<B>)>,
+        events: impl Iterator<Item = (Option<&'a Arc<EventGuard>>, &'a Event<B>)>,
     ) where
         B: 'a,
     {
         self.event_guards.extend(events.enumerate().filter_map(|(index, (guard, event))| {
             if event.has_trace_guard() {
-                guard.map(|guard| (offset + index, guard.expression().into_owned()))
+                guard.map(|guard| (offset + index, guard.clone()))
             } else {
                 None
             }
@@ -1243,11 +1244,15 @@ impl<B: BV> Trace<B> {
 
     /// 返回逆时间顺序的主迹及已记录的事件条件。
     pub fn events_with_guards_rev(&self) -> impl Iterator<Item = (&Event<B>, Option<&Exp<Sym>>)> {
+        self.events_with_guard_nodes_rev().map(|(event, guard)| (event, guard.map(|guard| guard.expression())))
+    }
+
+    pub(crate) fn events_with_guard_nodes_rev(&self) -> impl Iterator<Item = (&Event<B>, Option<&Arc<EventGuard>>)> {
         fn guarded_rev<'a, B: 'a>(
             len: usize,
             events: impl DoubleEndedIterator<Item = &'a Event<B>> + 'a,
-            guards: &'a [(usize, Exp<Sym>)],
-        ) -> impl Iterator<Item = (&'a Event<B>, Option<&'a Exp<Sym>>)> {
+            guards: &'a [(usize, Arc<EventGuard>)],
+        ) -> impl Iterator<Item = (&'a Event<B>, Option<&'a Arc<EventGuard>>)> {
             let mut guards = guards.iter().rev().peekable();
             (0..len).rev().zip(events.rev()).map(move |(index, event)| {
                 let guard = if guards.peek().is_some_and(|(position, _)| *position == index) {
@@ -1270,7 +1275,7 @@ impl<B: BV> Trace<B> {
         })
     }
 
-    pub(crate) fn local_event_guards(&self) -> &[(usize, Exp<Sym>)] {
+    pub(crate) fn local_event_guards(&self) -> &[(usize, Arc<EventGuard>)] {
         self.sealed_head.as_ref().map_or(&self.event_guards, |head| &head.event_guards)
     }
 
@@ -4399,7 +4404,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &trace, &[], None);
         }
         if let Some(guard) = guard {
-            self.trace.event_guards.push((self.trace.head.len(), guard));
+            self.trace.event_guards.push((self.trace.head.len(), EventGuard::new(guard)));
         }
         self.trace.head.push(event);
     }
@@ -6558,7 +6563,9 @@ mod tests {
                 solver.add_event(Event::Instr(Val::Vector(vec![Val::I64(index as i64), Val::Symbolic(result)])));
             }
             solver.trace.event_guards = (1..length - 1)
-                .map(|position| (position, And(Box::new(Var(flag)), Box::new(Bool(position % 2 == 0)))))
+                .map(|position| {
+                    (position, EventGuard::new(And(Box::new(Var(flag)), Box::new(Bool(position % 2 == 0)))))
+                })
                 .collect();
             solver.cycle_count();
             let intermediate = checkpoint(&mut solver);
@@ -7161,13 +7168,16 @@ impl<B> Trace<B> {
     pub(crate) fn path_cache_head(&self) -> (usize, impl Iterator<Item = &Event<B>>, Option<&Arc<TraceHead<B>>>) {
         (self.local_len(), self.local_events(), self.head_prefix.as_ref())
     }
-    pub(crate) fn path_cache_prefix(events: Vec<Event<B>>, event_guards: Vec<(usize, Exp<Sym>)>) -> Arc<TraceHead<B>> {
+    pub(crate) fn path_cache_prefix(
+        events: Vec<Event<B>>,
+        event_guards: Vec<(usize, Arc<EventGuard>)>,
+    ) -> Arc<TraceHead<B>> {
         Arc::new(TraceHead { events, event_guards, memory_events_before_arm: 0, replay_cache: OnceLock::new() })
     }
     pub(crate) fn from_path_cache_parts(
         checkpoints: usize,
         head: Vec<Event<B>>,
-        event_guards: Vec<(usize, Exp<Sym>)>,
+        event_guards: Vec<(usize, Arc<EventGuard>)>,
         head_prefix: Option<Arc<TraceHead<B>>>,
         tail: Arc<Option<Trace<B>>>,
     ) -> Self {
@@ -7238,34 +7248,40 @@ fn estimated_tail_bytes<B: BV>(tail: &Arc<Option<Trace<B>>>, seen: &mut HashSet<
         let Some(trace) = tail.as_ref() else {
             break;
         };
-        bytes += trace.head.capacity() * std::mem::size_of::<Event<B>>()
-            + trace.head.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>();
-        if let Some(projected) = &trace.projected {
-            bytes += error_snapshot::Segment::estimated_bytes(projected, seen);
-        }
-        for head in trace.head_prefix.iter().chain(&trace.sealed_head) {
-            if seen.insert(Arc::as_ptr(head) as usize) {
-                bytes += std::mem::size_of::<TraceHead<B>>()
-                    + head.replay_cache.get().map_or(0, arm_replay::TraceHeadReplayCache::heap_bytes)
-                    + head.events.capacity() * std::mem::size_of::<Event<B>>()
-                    + head.events.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>()
-                    + head.event_guards.capacity() * std::mem::size_of::<(usize, Exp<Sym>)>()
-                    + head
-                        .event_guards
-                        .iter()
-                        .map(|(_, guard)| crate::executor::stats::memory_stats::exp_heap_bytes(guard))
-                        .sum::<usize>();
-            }
-        }
+        bytes += trace.estimated_head_bytes(seen);
         tail = &trace.tail;
     }
     bytes
 }
+
+impl<B: BV> Trace<B> {
+    fn estimated_head_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+        use crate::executor::stats::memory_stats::event_heap_bytes;
+        let mut bytes = self.head.capacity() * mem::size_of::<Event<B>>()
+            + self.head.iter().map(event_heap_bytes).sum::<usize>()
+            + self.event_guards.capacity() * mem::size_of::<(usize, Arc<EventGuard>)>()
+            + self.event_guards.iter().map(|(_, guard)| guard.heap_bytes(seen)).sum::<usize>();
+        if let Some(projected) = &self.projected {
+            bytes += error_snapshot::Segment::estimated_bytes(projected, seen);
+        }
+        for head in self.head_prefix.iter().chain(&self.sealed_head) {
+            if seen.insert(Arc::as_ptr(head) as usize) {
+                bytes += mem::size_of::<TraceHead<B>>()
+                    + head.replay_cache.get().map_or(0, arm_replay::TraceHeadReplayCache::heap_bytes)
+                    + head.events.capacity() * mem::size_of::<Event<B>>()
+                    + head.events.iter().map(event_heap_bytes).sum::<usize>()
+                    + head.event_guards.capacity() * mem::size_of::<(usize, Arc<EventGuard>)>()
+                    + head.event_guards.iter().map(|(_, guard)| guard.heap_bytes(seen)).sum::<usize>();
+            }
+        }
+        bytes
+    }
+}
+
 impl<B: BV> Solver<'_, B> {
     pub fn estimated_trace_bytes(&self, seen: &mut HashSet<usize>) -> usize {
         std::mem::size_of_val(&self.trace)
-            + self.trace.head.capacity() * std::mem::size_of::<Event<B>>()
-            + self.trace.head.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>()
+            + self.trace.estimated_head_bytes(seen)
             + estimated_tail_bytes(&self.trace.tail, seen)
     }
 }

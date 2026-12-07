@@ -34,7 +34,7 @@ use ahash;
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::bitvector::BV;
 use crate::error::{ExecError, SmtError, Z3Timeout};
@@ -47,7 +47,7 @@ use crate::fraction::Fraction;
 use crate::ir::*;
 use crate::memory::Memory;
 use crate::register::RegisterBindings;
-use crate::smt::{smtlib, Checkpoint, Solver, Sym};
+use crate::smt::{smtlib, Checkpoint, EventGuard, Solver, Sym};
 use crate::timeout::{SmtCallStats, SmtDumpNames};
 #[cfg(feature = "tracetool")]
 use crate::tracetool::TracePerPath;
@@ -174,6 +174,31 @@ pub fn backtrace_string<'ir>(backtrace: &[(Name, usize)], symtab: &Symtab<'ir>) 
     formatted
 }
 
+pub(super) struct ArmErrorMemoryGuards {
+    guards: Vec<(usize, Arc<EventGuard>)>,
+    expressions: OnceLock<Vec<(usize, smtlib::Exp<Sym>)>>,
+}
+
+impl ArmErrorMemoryGuards {
+    pub(super) fn shared(guards: Vec<(usize, Arc<EventGuard>)>) -> Option<Arc<Self>> {
+        (!guards.is_empty()).then(|| Arc::new(Self { guards, expressions: OnceLock::new() }))
+    }
+
+    pub(super) fn estimated_bytes(guards: &Arc<Self>, seen: &mut HashSet<usize>) -> usize {
+        if !seen.insert(Arc::as_ptr(guards) as usize) {
+            return 0;
+        }
+        mem::size_of::<Self>()
+            + 2 * mem::size_of::<usize>()
+            + guards.guards.capacity() * mem::size_of::<(usize, Arc<EventGuard>)>()
+            + guards.guards.iter().map(|(_, guard)| guard.heap_bytes(seen)).sum::<usize>()
+            + guards.expressions.get().map_or(0, |expressions| {
+                expressions.capacity() * mem::size_of::<(usize, smtlib::Exp<Sym>)>()
+                    + expressions.iter().map(|(_, exp)| super::stats::memory_stats::exp_heap_bytes(exp)).sum::<usize>()
+            })
+    }
+}
+
 /// A `Frame` is an immutable snapshot of the program state while it
 /// is being symbolically executed.
 #[derive(Clone)]
@@ -196,7 +221,7 @@ pub struct Frame<'ir, B> {
     pub(super) arm_error: Option<(ExecError, bool)>,
     pub(super) arm_error_reads: Vec<Option<usize>>,
     pub(super) arm_error_slice: Option<super::region_merge::loop_control::ControlSlice>,
-    pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
+    pub(super) arm_error_memory_guards: Option<Arc<ArmErrorMemoryGuards>>,
     pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
     pub(super) pending_loop_split: Option<super::region_merge::loop_control::PendingLoopSplit<B>>,
@@ -288,7 +313,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) region_arm: Option<crate::smt::LogicalArm>,
     pub(super) region_merge_records: super::MergeHistory<B>,
     pub(super) arm_error: Option<(ExecError, bool)>,
-    pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
+    pub(super) arm_error_memory_guards: Option<Arc<ArmErrorMemoryGuards>>,
     pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
     pub(super) pending_loop_split: Option<super::region_merge::loop_control::PendingLoopSplit<B>>,
@@ -436,9 +461,12 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         cost::make_mut(&mut self.trace_path).remap_branch_conditions(remap);
         self.region_merge_records.remap_suffix(history_prefix, remap);
         self.remap_control_selectors(remap);
-        self.arm_error_memory_guards = Arc::from(
-            self.arm_error_memory_guards.iter().map(|(index, guard)| (*index, remap.exp(guard))).collect::<Vec<_>>(),
-        );
+        if let Some(memory) = &self.arm_error_memory_guards {
+            let mut mapped = HashMap::new();
+            self.arm_error_memory_guards = ArmErrorMemoryGuards::shared(
+                memory.guards.iter().map(|(index, guard)| (*index, guard.remap(remap, &mut mapped))).collect(),
+            );
+        }
         if let Some(guard) = &mut self.pending_join_branch {
             *guard = Arc::new(remap.exp(guard));
         }
@@ -476,7 +504,10 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     }
 
     pub fn arm_error_memory_guards(&self) -> &[(usize, smtlib::Exp<Sym>)] {
-        &self.arm_error_memory_guards
+        let Some(memory) = &self.arm_error_memory_guards else { return &[] };
+        memory
+            .expressions
+            .get_or_init(|| memory.guards.iter().map(|(index, guard)| (*index, guard.expression().clone())).collect())
     }
 
     pub fn arm_error(&self) -> Option<&ExecError> {
@@ -832,7 +863,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             region_replay: None,
             region_merge_records: super::MergeHistory::default(),
             arm_error: None,
-            arm_error_memory_guards: Arc::from([]),
+            arm_error_memory_guards: None,
             pending_join_branch: None,
             pending_retry_operand: None,
             pending_loop_split: None,

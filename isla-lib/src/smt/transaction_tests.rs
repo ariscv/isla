@@ -488,7 +488,7 @@ fn transaction_definition_footprint_matches_events_without_rescanning() {
     ]
     .map(|event| ArmSuffixEvent {
         event: Arc::new(event),
-        guard: Some(Var(base)),
+        guard: Some(EventGuard::new(Var(base))),
         register_read_occurrence: None,
         cycle: false,
     });
@@ -592,10 +592,11 @@ fn 根事务可导入重命名后的远端臂后缀() {
 
     let imported = Sym::from_u32(20);
     let remap = SymRemap::from_pairs([(remote, imported)]);
+    let mut mapped_guards = HashMap::new();
     let suffix = suffix
         .iter()
         .map(|item| ArmSuffixEvent {
-            guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
+            guard: item.guard.as_ref().map(|guard| guard.remap(&remap, &mut mapped_guards)),
             event: Arc::new(remap.event(&item.event)),
             register_read_occurrence: item.register_read_occurrence,
             cycle: item.cycle,
@@ -660,7 +661,7 @@ fn nested_remote_suffix_is_relative_to_the_savepoint_and_rolls_back_with_the_par
         });
         let suffix = remote.export_arm_suffix(child).unwrap();
         assert_eq!(suffix.len(), 4);
-        assert!(suffix.iter().all(|item| item.guard == Some(Var(child_guard))));
+        assert!(suffix.iter().all(|item| item.guard.as_ref().unwrap().expression() == &Var(child_guard)));
         remote.rollback_transaction(region);
         suffix
     });
@@ -669,10 +670,11 @@ fn nested_remote_suffix_is_relative_to_the_savepoint_and_rolls_back_with_the_par
     let imported = Sym::from_u32(20);
     let remote_symbol = suffix.iter().find_map(|item| item.event.defines()).unwrap();
     let remap = SymRemap::from_pairs([(remote_symbol, imported)]);
+    let mut mapped_guards = HashMap::new();
     let suffix: Vec<_> = suffix
         .into_iter()
         .map(|item| ArmSuffixEvent {
-            guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
+            guard: item.guard.as_ref().map(|guard| guard.remap(&remap, &mut mapped_guards)),
             event: Arc::new(remap.event(&item.event)),
             ..item
         })
@@ -1683,8 +1685,10 @@ fn arm_error_snapshot_fixture() -> (Checkpoint<B64>, Checkpoint<B64>, Sym) {
             });
             solver.with_transaction_condition(&negative, |solver| solver.arm_error_snapshot(right))
         });
-        assert_eq!(left_guards, [(1, Var(flag))]);
-        assert_eq!(right_guards, [(1, negative)]);
+        for (guards, expected) in [(left_guards, Var(flag)), (right_guards, negative)] {
+            assert_eq!(guards.len(), 1);
+            assert_eq!((guards[0].0, guards[0].1.expression()), (1, &expected));
+        }
         (left, right)
     });
     solver.rollback_transaction(root);
@@ -1847,7 +1851,7 @@ fn nested_transactions_share_frozen_event_payloads_and_rewind() {
             solver.add_event(event(i));
             solver.commit_transaction();
             let guard = solver.transaction_event_guards[i as usize].as_deref().unwrap();
-            assert_eq!(guard.expression().as_ref(), &Var(flag));
+            assert_eq!(guard.expression(), &Var(flag));
             snapshots.push(solver.arm_error_snapshot(arm).0);
         }
 
@@ -2045,9 +2049,10 @@ fn region_arm_deferred_input_fact_and_exit_marker() {
                 .map(|(i, sym)| (Sym::from_u32(sym), Sym::from_u32(local_start + i as u32))),
         );
         b.rollback_transaction(root_b);
+        let mut mapped_guards = HashMap::new();
         for item in &mut suffix {
             item.event = Arc::new(remap.event(&item.event));
-            item.guard = item.guard.as_ref().map(|g| remap.exp(g));
+            item.guard = item.guard.as_ref().map(|guard| guard.remap(&remap, &mut mapped_guards));
         }
         deferred.remap_symbols(&remap);
         a.reserve_join_symbols(local_start, local_start + (b.next_join_symbol() - remote_start));
@@ -2101,6 +2106,65 @@ fn savepoint_rollback_restores_logical_arm_projection() {
         solver.rollback_transaction(check_allocation);
     }
     solver.rollback_transaction(root);
+}
+
+#[test]
+fn frozen_arm_entries_share_nested_event_guards() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut source = Solver::<B64>::new(&ctx);
+    let [g0, g1, g2] = [(); 3].map(|()| Var(source.declare_const(Ty::Bool, SourceLoc::unknown())));
+    let root = source.start_transaction();
+    let arm = source.new_logical_arm(None);
+    for guard in [&g0, &g1, &g2] {
+        source.start_transaction_with_guard(Some(guard.clone()));
+    }
+    source.with_logical_arm(arm, |source| {
+        source.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(7)), 0);
+        source.add_event(Event::ReadMem {
+            value: Val::Bits(B64::new(19, 8)),
+            read_kind: Val::Unit,
+            address: Val::Bits(B64::from_u64(8)),
+            bytes: 1,
+            tag_value: None,
+            opts: ReadOpts::default(),
+            region: "RAM",
+        });
+    });
+    for _ in 0..3 {
+        source.commit_transaction();
+    }
+    let [first, second] = [(); 2].map(|()| source.with_logical_arm(arm, |source| source.arm_error_snapshot(arm).0));
+    let first_slots = first.trace().as_ref().unwrap().local_event_guards();
+    let second_slots = second.trace().as_ref().unwrap().local_event_guards();
+    assert_eq!([first_slots.len(), second_slots.len()], [2, 2]);
+    let guard = &second_slots[0].1;
+    assert!(first_slots.iter().chain(second_slots).all(|(_, other)| Arc::ptr_eq(guard, other)));
+    let EventGuard::And(_, Some(inner), outer_cache) = guard.as_ref() else { panic!("缺少外层合取") };
+    let EventGuard::And(_, Some(_), inner_cache) = inner.as_ref() else { panic!("缺少内层合取") };
+    let initialized = || [outer_cache, inner_cache].into_iter().filter(|cache| cache.get().is_some()).count();
+    assert_eq!(initialized(), 0, "冻结后无需展开");
+
+    let worker = Context::new(Config::new());
+    let mut replay = ArmReplay::new(&worker);
+    for point in [&first, &second] {
+        replay.restore(point.clone());
+        replay.finish();
+    }
+    assert_eq!(initialized(), 0, "重放后无需展开");
+    drop(replay);
+    let expected = And(Box::new(g0), Box::new(And(Box::new(g1), Box::new(g2))));
+    let trace = second.trace().as_ref().unwrap();
+    drop(first);
+    source.rollback_transaction(root);
+    let bytes_before = second.estimated_bytes(&mut HashSet::new());
+    assert_eq!(initialized(), 0, "内存统计不得展开守卫");
+    let guards: Vec<_> = trace.events_with_guards_rev().filter_map(|(_, guard)| guard).collect();
+    assert_eq!(guards, [&expected, &expected]);
+    assert!(std::ptr::eq(guards[0], guards[1]), "同一守卫只展开一次");
+    assert!(std::ptr::eq(guard.expression(), guard.expression()));
+    assert_eq!(initialized(), 1, "只展开被读取的外层合取");
+    assert_eq!(second.estimated_bytes(&mut HashSet::new()) - bytes_before, 5 * mem::size_of::<Exp<Sym>>());
 }
 
 #[test]
@@ -2243,7 +2307,7 @@ fn slice_parallel_probe_can_project_two_arrivals_with_interleaved_events() {
         assert_eq!(trace.events_rev().filter(|e| matches!(e, Event::ReadReg(..))).count(), 1 + expected.len());
         for (i, data) in expected.iter().enumerate() {
             let input = if *data == 11 { Var(choice) } else { Not(Box::new(Var(choice))) };
-            assert_eq!(guards[i], (i, input.clone()));
+            assert_eq!((guards[i].0, guards[i].1.expression()), (i, &input));
             let mut verify = Solver::from_checkpoint(&local_ctx, snapshot.clone());
             verify.assert(input);
             assert_eq!(verify.check_sat(loc), Sat);
@@ -2302,7 +2366,7 @@ fn slice_parallel_isolates_worker_symbols_at_import() {
             imported_start..end,
         );
         let imported = if let Some(remap) = remap {
-            suffix.remap_symbols(Some(&remap), &HashMap::new());
+            suffix.remap_symbols(Some(&remap), &HashMap::new(), &mut HashMap::new());
             remap.get(data)
         } else {
             data
@@ -2371,7 +2435,7 @@ fn slice_parallel_remaps_shared_guard_layers_and_error_leaves() {
     });
     assert_eq!(source_reads, [Some(0), Some(0)]);
     let source_trace = source_leaf.trace().as_ref().unwrap();
-    let mut source_events: Vec<_> = source_trace.events_with_guards_rev().collect();
+    let mut source_events: Vec<_> = source_trace.events_with_guard_nodes_rev().collect();
     source_events.reverse();
     let ((Event::Smt(Assert(source_condition), ..), None), body) = source_events.split_last().unwrap() else {
         panic!("错误叶必须以到达条件结束");
@@ -2395,13 +2459,14 @@ fn slice_parallel_remaps_shared_guard_layers_and_error_leaves() {
         let expected_guards = [outer.clone(), outer_middle.clone(), full.clone(), full, outer_middle, outer];
         let owner = receiver.new_logical_arm(None);
         let mut mapped_events = HashMap::new();
+        let mut mapped_guards = HashMap::new();
         let mut occurrences = source_reads.iter().copied();
         let events = body.iter().map(|&(event, guard)| ArmSuffixEvent {
             event: mapped_events
                 .entry(std::ptr::from_ref(event))
                 .or_insert_with(|| Arc::new(remap.event(event)))
                 .clone(),
-            guard: guard.map(|guard| remap.exp(guard)),
+            guard: guard.map(|guard| guard.remap(&remap, &mut mapped_guards)),
             register_read_occurrence: if matches!(event, Event::ReadReg(..)) {
                 occurrences.next().unwrap()
             } else {
@@ -2414,7 +2479,7 @@ fn slice_parallel_remaps_shared_guard_layers_and_error_leaves() {
         assert!(occurrences.next().is_none());
         assert_eq!(reads, [Some(0), Some(0)]);
 
-        suffix.remap_symbols(Some(&remap), &mapped_events);
+        suffix.remap_symbols(Some(&remap), &mapped_events, &mut mapped_guards);
         let start = receiver.transaction_events.len();
         let imported_arm = receiver.import_slice_suffix(owner, suffix).get(arm);
         let events = &receiver.transaction_events[start..];
@@ -2443,13 +2508,15 @@ fn slice_parallel_remaps_shared_guard_layers_and_error_leaves() {
         };
         assert!(Arc::ptr_eq(first, sixth), "非相邻事件必须复用外层表达式节点");
         assert!(Arc::ptr_eq(third, fourth), "同段的事件必须复用完整合取节点");
-        let EventGuard::And(second_outer, Some(second_inner)) = second.as_ref() else { panic!("缺少中层守卫") };
-        let EventGuard::And(third_outer, Some(third_inner)) = third.as_ref() else { panic!("缺少内层守卫") };
-        let EventGuard::And(fifth_outer, Some(fifth_inner)) = fifth.as_ref() else { panic!("缺少中层守卫") };
-        let EventGuard::And(middle, _) = third_inner.as_ref() else { panic!("缺少内层合取") };
+        let EventGuard::And(second_outer, Some(second_inner), _) = second.as_ref() else {
+            panic!("缺少中层守卫")
+        };
+        let EventGuard::And(third_outer, Some(third_inner), _) = third.as_ref() else { panic!("缺少内层守卫") };
+        let EventGuard::And(fifth_outer, Some(fifth_inner), _) = fifth.as_ref() else { panic!("缺少中层守卫") };
+        let EventGuard::And(middle, ..) = third_inner.as_ref() else { panic!("缺少内层合取") };
         assert!(Arc::ptr_eq(first, second_outer) && Arc::ptr_eq(first, third_outer) && Arc::ptr_eq(first, fifth_outer));
         assert!(Arc::ptr_eq(second_inner, fifth_inner) && Arc::ptr_eq(second_inner, middle));
-        let expanded = [first, second, third, fourth, fifth, sixth].map(|guard| guard.expression().into_owned());
+        let expanded = [first, second, third, fourth, fifth, sixth].map(|guard| guard.expression().clone());
         for (actual, expected) in expanded.into_iter().zip(&expected_guards) {
             assert_same_guard(&mut receiver, actual, expected);
         }
@@ -2567,13 +2634,13 @@ fn imported_error_keeps_read_positions_and_private_guards_across_branch_and_memo
         },
         ArmSuffixEvent {
             event: Arc::new(read.clone()),
-            guard: Some(Var(guard)),
+            guard: Some(EventGuard::new(Var(guard))),
             register_read_occurrence: Some(0),
             cycle: false,
         },
         ArmSuffixEvent {
             event: Arc::new(read),
-            guard: Some(Var(choice)),
+            guard: Some(EventGuard::new(Var(choice))),
             register_read_occurrence: Some(0),
             cycle: false,
         },
@@ -2583,7 +2650,8 @@ fn imported_error_keeps_read_positions_and_private_guards_across_branch_and_memo
     let (point, memory_guards) = solver.freeze_imported_error(owner, items, [], &mut reads);
     let proofs = finite_domain::BOOL_PROOF_CALLS.get() - before;
     assert_eq!(reads, [None, Some(0), Some(0)]);
-    assert_eq!(memory_guards, [(0, Var(choice))]);
+    assert_eq!(memory_guards.len(), 1);
+    assert_eq!((memory_guards[0].0, memory_guards[0].1.expression()), (0, &Var(choice)));
     let trace = point.trace().as_ref().unwrap();
     let effects: Vec<_> = trace
         .events_with_guards_rev()
@@ -2786,7 +2854,7 @@ fn imported_error_only_reuses_unselected_read_positions_with_the_same_guard() {
         let reads = [Arc::new(read.clone()), Arc::new(read)];
         let items = reads.iter().map(|read| ArmSuffixEvent {
             event: read.clone(),
-            guard: Some(guard.clone()),
+            guard: Some(EventGuard::new(guard.clone())),
             register_read_occurrence: Some(0),
             cycle: false,
         });
@@ -2850,7 +2918,7 @@ fn imported_error_leaves_share_remapped_payload_with_separate_guards() {
     let leaves = [Var(choice), Not(Box::new(Var(choice)))].map(|guard| {
         let item = ArmSuffixEvent {
             event: payload.clone(),
-            guard: Some(guard.clone()),
+            guard: Some(EventGuard::new(guard.clone())),
             cycle: false,
             register_read_occurrence: None,
         };

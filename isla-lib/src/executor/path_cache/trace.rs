@@ -1,7 +1,7 @@
 //! 按真实 Arc 节点去重，保留空段及检查点计数。
 use super::{event::Event, expr::Exp};
 use crate::bitvector::BV;
-use crate::smt::{smtlib, Checkpoint, Sym, Trace, TraceHead};
+use crate::smt::{Checkpoint, EventGuard, Trace, TraceHead};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -142,8 +142,8 @@ impl<B: BV> TracePlan<B> {
         let segment = &self.segments[index];
         let id = index as u64;
         let (_, events, prefix) = segment.source.as_ref().as_ref().unwrap().path_cache_head();
-        let encode = |guards: &[(usize, smtlib::Exp<Sym>)]| {
-            guards.iter().map(|(index, guard)| (*index as u64, guard.into())).collect()
+        let encode = |guards: &[(usize, Arc<EventGuard>)]| {
+            guards.iter().map(|(index, guard)| (*index as u64, guard.expression().into())).collect()
         };
         let mut guards = SegmentGuards {
             local: encode(segment.source.as_ref().as_ref().unwrap().local_event_guards()),
@@ -200,8 +200,8 @@ impl<B: BV> TraceWriter<B> {
     }
 }
 
-fn decode_guards(guards: &[(u64, Exp)]) -> Vec<(usize, smtlib::Exp<Sym>)> {
-    guards.iter().map(|(index, guard)| (usize::try_from(*index).unwrap(), guard.into())).collect()
+fn decode_guards(guards: &[(u64, Exp)]) -> Vec<(usize, Arc<EventGuard>)> {
+    guards.iter().map(|(index, guard)| (usize::try_from(*index).unwrap(), EventGuard::new(guard.into()))).collect()
 }
 
 pub struct TraceReader<B> {

@@ -439,8 +439,9 @@ impl<'ir, B: BV> RemoteArrival<'ir, B> {
         remap: Option<&SymRemap>,
         history_prefix: usize,
         error_events: &HashMap<*const Event<B>, Arc<Event<B>>>,
+        mapped_guards: &mut HashMap<*const crate::smt::EventGuard, Arc<crate::smt::EventGuard>>,
     ) {
-        self.suffix.remap_symbols(remap, error_events);
+        self.suffix.remap_symbols(remap, error_events, mapped_guards);
         let Some(remap) = remap else { return };
         for (sym, _) in &mut self.scalar_layouts {
             *sym = remap.get(*sym);
