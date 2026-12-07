@@ -1015,6 +1015,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 serde_json::json!({"kind":"loop_refutation_roots", "window":window, "start":start, "count":ordinary - start})
             );
         }
+        // 断言槽保活依赖索引借用的根，先销毁索引再释放断言槽。
+        let mut facts = None;
         let mut dependencies: Option<(HashSet<usize>, rewrites::InputDependencies)> = None;
         let guard_projection = std::cell::OnceCell::new();
         let mut source_dependencies = None;
@@ -1079,13 +1081,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             Ok(Some((reduced, inputs, ast, mask, depends)))
         };
-        let mut facts = None;
         let guard_count = self.transaction_conditions.len();
         let prioritize_guards = guard_count != 0 && self.ctx.has_unbounded_rewriting();
         let mut negative_atoms = Vec::new();
         let mut literals = HashMap::new();
         if !batch_refutation {
-            let mut prepared = Vec::new();
+            let prepared = facts.insert(Vec::new());
             let ordinary_indices = 0..ordinary - start;
             let guard_indices = ordinary..ordinary + guard_count;
             // 普通断言只有在不需要先检查活动守卫时才可提前准备。
@@ -1105,7 +1106,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if defer_ordinary {
                 prepared.extend(ordinary_indices.map(|index| (index, std::cell::OnceCell::new())));
             }
-            facts = Some(prepared);
         }
         if !batch_refutation {
             for sym in prefix.bool_symbols() {
