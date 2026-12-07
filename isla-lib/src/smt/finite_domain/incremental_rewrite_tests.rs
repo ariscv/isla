@@ -180,33 +180,35 @@ fn joint_substitution_reads_shared_nodes_once_at_both_arities() {
     let y = boolean();
     let shared = x.mk_or(&y);
     let others: Vec<_> = (0..9).map(|_| shared.mk_or(&boolean())).collect();
+    let roots = [8, 9].map(|arity| {
+        let args: Vec<_> = others[..arity].iter().map(|term| term.z3_ast).collect();
+        unsafe {
+            let z3_ast = Z3_mk_and(z3, arity as u32, args.as_ptr());
+            Z3_inc_ref(z3, z3_ast);
+            Ast { ctx: &ctx, z3_ast }
+        }
+    });
     let mut dependencies = rewrites::InputDependencies::new([(0, x.z3_ast), (1, y.z3_ast)].into_iter());
     let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
     let yes = Ast::mk_bool(&ctx, true);
     let no = Ast::mk_bool(&ctx, false);
 
-    for (arity, choices, mask_reads, rewrite_reads) in
-        [(8, [&yes, &no], 20, 10), (9, [&no, &yes], 3, 11), (9, [&no, &yes], 0, 0)]
+    for (root, choices, mask_reads) in
+        [(&roots[0], [&yes, &no], 20), (&roots[1], [&no, &yes], 3), (&roots[1], [&no, &yes], 0)]
     {
-        let args: Vec<_> = others[..arity].iter().map(|term| term.z3_ast).collect();
-        let root = unsafe {
-            let z3_ast = Z3_mk_and(z3, arity as u32, args.as_ptr());
-            Z3_inc_ref(z3, z3_ast);
-            Ast { ctx: &ctx, z3_ast }
-        };
         let pairs = [(x.z3_ast, choices[0].z3_ast), (y.z3_ast, choices[1].z3_ast)];
         // 保活重建前的根，同时预热本证明共用的输入掩码。
         let before = projection::AST_CHILDREN_VISITS.get();
         assert_eq!(dependencies.mask(root.z3_ast, z3), Some(3));
         assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, mask_reads);
         let before = projection::AST_CHILDREN_VISITS.get();
-        let (actual, truth) = rewrites.substitute(&root, &pairs, &mut dependencies, false).unwrap();
+        let (actual, truth) = rewrites.substitute(root, &pairs, &mut dependencies, false).unwrap();
         let reads = projection::AST_CHILDREN_VISITS.get() - before;
         let expected = root.substitute_many(&[x.z3_ast, y.z3_ast], &[choices[0].z3_ast, choices[1].z3_ast]).unwrap();
         assert_eq!(truth, None);
         let difference = actual.mk_eq(&expected).mk_not();
         assert_eq!(unsafe { Z3_solver_check_assumptions(z3, solver.z3_solver, 1, &difference.z3_ast) }, Z3_L_FALSE);
-        assert_eq!(reads, rewrite_reads);
+        assert_eq!(reads, 0, "代入应复用依赖遍历记录的子项");
     }
 }
 
@@ -1016,25 +1018,70 @@ fn ordinary_anchor_queries_reuse_the_shared_dag_across_anchors_and_appends() {
 }
 
 #[test]
-fn subgraph_substitution_reads_each_rebuilt_parent_argument_once() {
+fn subgraph_substitution_reuses_ordered_arguments_across_values() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
     let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
     let anchor = solver.translate_exp(&Var(symbol));
-    let value = Ast::mk_bv_u64(&ctx, 8, 7);
     let shared = anchor.mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 1));
     let roots = [shared.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 8)), shared.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 9))];
-    let replacements = [(anchor.z3_ast, value.z3_ast)];
     let mut dependencies = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
     let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
     rewrites::SUBGRAPH_ARGUMENT_READS.set(0);
-    for root in roots {
-        let expected = root.substitute(&anchor, &value).unwrap();
-        let (actual, folded) = rewrites.substitute(&root, &replacements, &mut dependencies, false).unwrap();
-        assert_eq!(actual.z3_ast, expected.z3_ast);
-        assert_eq!(folded, None);
+    for root in &roots {
+        assert_eq!(dependencies.mask(root.z3_ast, ctx.z3_ctx), Some(1));
     }
-    assert_eq!(rewrites::SUBGRAPH_ARGUMENT_READS.get(), 6, "共享加法与两个等式各读两个子项");
+    assert_eq!(rewrites::SUBGRAPH_ARGUMENT_READS.get(), 6, "依赖遍历中共享加法与两个等式各读两个子项");
+    for (concrete_value, rebuilds) in [(7, 3), (8, 3), (8, 0)] {
+        let value = Ast::mk_bv_u64(&ctx, 8, concrete_value);
+        let replacements = [(anchor.z3_ast, value.z3_ast)];
+        rewrites::SUBGRAPH_ARGUMENT_READS.set(0);
+        SUBGRAPH_REBUILDS.set(0);
+        for root in &roots {
+            let expected = root.substitute_many(&[anchor.z3_ast], &[value.z3_ast]).unwrap();
+            let (actual, folded) = rewrites.substitute(root, &replacements, &mut dependencies, false).unwrap();
+            assert_eq!(actual.z3_ast, expected.z3_ast);
+            assert_eq!(folded, None);
+        }
+        assert_eq!(rewrites::SUBGRAPH_ARGUMENT_READS.get(), 0, "代入阶段不重复读取原生子项");
+        assert_eq!(SUBGRAPH_REBUILDS.get(), rebuilds);
+    }
+}
+
+#[test]
+fn subgraph_substitution_returns_an_owned_ast_after_indexes_drop() {
+    for budget in [None, Some(2)] {
+        let ctx = Context::new(native_config());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+        let anchor = solver.translate_exp(&Var(symbol));
+        let value = Ast::mk_bv_u64(&ctx, 8, 7);
+        let one = Ast::mk_bv_u64(&ctx, 8, 1);
+        let eight = Ast::mk_bv_u64(&ctx, 8, 8);
+        let root = anchor.mk_bvadd(&one).mk_eq(&eight);
+        let actual = {
+            let mut dependencies = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+            let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
+            if let Some(budget) = budget {
+                // 替换对和加法子项各用一个额度，根只能由 scratch 保活。
+                rewrites.set_remaining_budget(budget);
+            }
+            let (actual, truth) =
+                rewrites.substitute(&root, &[(anchor.z3_ast, value.z3_ast)], &mut dependencies, false).unwrap();
+            assert_ne!(actual.z3_ast, root.z3_ast);
+            assert_eq!(truth, None);
+            actual
+        };
+        drop(root);
+        let z3 = ctx.z3_ctx;
+        assert!(matches!(
+            unsafe { projection::ast_children(z3, actual.z3_ast) },
+            projection::AstChildren::Application(_, 2)
+        ));
+        let expected = value.mk_bvadd(&one).mk_eq(&eight);
+        let difference = actual.mk_eq(&expected).mk_not();
+        assert_eq!(unsafe { Z3_solver_check_assumptions(z3, solver.z3_solver, 1, &difference.z3_ast) }, Z3_L_FALSE);
+    }
 }
 
 #[test]

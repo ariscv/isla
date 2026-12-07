@@ -1015,10 +1015,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 serde_json::json!({"kind":"loop_refutation_roots", "window":window, "start":start, "count":ordinary - start})
             );
         }
+        // 准备被取消或跳过断言时，依赖索引可能已记录子项。先销毁索引再释放断言根。
+        let mut assertion_roots = Vec::new();
+        let mut facts = None;
         let mut dependencies: Option<(HashSet<usize>, rewrites::InputDependencies)> = None;
         let guard_projection = std::cell::OnceCell::new();
         let mut source_dependencies = None;
-        let mut prepare = |index: usize, dependencies: &mut Option<_>| {
+        let mut prepare = |index: usize, dependencies: &mut Option<_>, assertion_roots: &mut Vec<_>| {
             guard_projection.get_or_init(|| {
                 prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
                 // 化简普通断言的前件，整条消去时无需翻译断言本身。
@@ -1052,6 +1055,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             } else {
                 self.translate_exp(reduced.as_ref())
             };
+            let ast_index = assertion_roots.len();
+            assertion_roots.push(ast);
+            let ast = &assertion_roots[ast_index];
             let (reachable, dependencies) = dependencies.get_or_insert_with(|| {
                 let (reachable, required) = root.input_sets(batch_refutation);
                 let dependencies = rewrites::InputDependencies::with_required(
@@ -1077,22 +1083,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     None => (),
                 }
             }
-            Ok(Some((reduced, inputs, ast, mask, depends)))
+            Ok(Some((reduced, inputs, ast_index, mask, depends)))
         };
-        let mut facts = None;
         let guard_count = self.transaction_conditions.len();
         let prioritize_guards = guard_count != 0 && self.ctx.has_unbounded_rewriting();
         let mut negative_atoms = Vec::new();
         let mut literals = HashMap::new();
         if !batch_refutation {
-            let mut prepared = Vec::new();
+            let prepared = facts.insert(Vec::new());
             let ordinary_indices = 0..ordinary - start;
             let guard_indices = ordinary..ordinary + guard_count;
             // 普通断言只有在不需要先检查活动守卫时才可提前准备。
             let defer_ordinary = batch_values && prioritize_guards;
             let upfront_ordinary = if defer_ordinary { 0..0 } else { ordinary_indices.clone() };
             for index in upfront_ordinary.chain(guard_indices) {
-                let entry = prepare(index, &mut dependencies);
+                let entry = prepare(index, &mut dependencies, &mut assertion_roots);
                 if stopping() {
                     return None;
                 }
@@ -1105,7 +1110,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if defer_ordinary {
                 prepared.extend(ordinary_indices.map(|index| (index, std::cell::OnceCell::new())));
             }
-            facts = Some(prepared);
         }
         if !batch_refutation {
             for sym in prefix.bool_symbols() {
@@ -1250,13 +1254,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let mut group_by_mask = HashMap::new();
                     let mut groups = Vec::new();
                     for (offset, (index, entry)) in facts[start..end].iter().enumerate() {
-                        match entry.get_or_init(|| prepare(*index, &mut dependencies)) {
-                            Ok(Some((_, _, ast, mask, _))) => {
+                        match entry.get_or_init(|| prepare(*index, &mut dependencies, &mut assertion_roots)) {
+                            Ok(Some((_, _, ast_index, mask, _))) => {
                                 let group = *group_by_mask.entry(*mask).or_insert_with(|| {
                                     groups.push((*mask, Vec::new()));
                                     groups.len() - 1
                                 });
-                                groups[group].1.push((offset, ast));
+                                groups[group].1.push((offset, *ast_index));
                             }
                             Ok(None) if stopping() => return false,
                             Ok(None) => (),
@@ -1269,7 +1273,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                     for (mask, group) in groups {
                         let relevant = local_replacements.entry(mask).or_insert_with(|| replacement_pairs(mask));
-                        let originals: Vec<_> = group.iter().map(|(_, ast)| *ast).collect();
+                        let originals: Vec<_> =
+                            group.iter().map(|(_, ast_index)| &assertion_roots[*ast_index]).collect();
                         let inputs = &mut dependencies.as_mut().expect("已准备的断言必须已有依赖掩码").1;
                         let Some(narrowed) = rewrites.narrow_batch(relevant, &originals, inputs, &mut subgraphs) else {
                             return false;
@@ -1296,8 +1301,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 for pos in start..end {
                     let (source, original) = if let Some((index, entry)) = facts.get(pos) {
-                        let Some((exp, inputs, ast, mask, depends)) = entry
-                            .get_or_init(|| prepare(*index, &mut dependencies))
+                        let Some((exp, inputs, ast_index, mask, depends)) = entry
+                            .get_or_init(|| prepare(*index, &mut dependencies, &mut assertion_roots))
                             .as_ref()
                             .expect("已检查的阶段不能包含独立矛盾")
                         else {
@@ -1306,7 +1311,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             }
                             continue;
                         };
-                        (Some((exp.as_ref(), inputs.as_ref(), *mask, *depends)), ast)
+                        (Some((exp.as_ref(), inputs.as_ref(), *mask, *depends)), &assertion_roots[*ast_index])
                     } else {
                         (None, &bindings[pos - facts.len()])
                     };
