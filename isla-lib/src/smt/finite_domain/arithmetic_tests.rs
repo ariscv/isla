@@ -98,6 +98,7 @@ fn choice_guard_does_not_scan_earlier_boolean_declarations() {
 
 #[test]
 fn narrow_permission_and_lock_fields_keep_shared_choices() {
+    configure_tastic(Tactic::Qfaufbv);
     let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
@@ -127,6 +128,7 @@ fn narrow_permission_and_lock_fields_keep_shared_choices() {
 
 #[test]
 fn narrow_address_mode_keeps_all_four_decode_values() {
+    configure_tastic(Tactic::Qfaufbv);
     let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);

@@ -59,13 +59,17 @@ impl<'de> Deserialize<'de> for BvRewrite {
     }
 }
 
-static HITS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static HITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn hit(index: usize) {
     HITS[index].fetch_add(1, Ordering::Relaxed);
 }
+pub(super) fn record_sdiv_pow2() {
+    hit(3);
+}
 pub fn diagnostics() -> serde_json::Value {
     serde_json::json!({"kind":"bv_rewrite_hits", "data-ite-eq":HITS[0].load(Ordering::Relaxed),
-        "mask-and":HITS[1].load(Ordering::Relaxed), "sign-bound":HITS[2].load(Ordering::Relaxed)})
+        "mask-and":HITS[1].load(Ordering::Relaxed), "sign-bound":HITS[2].load(Ordering::Relaxed),
+        "sdiv-pow2":HITS[3].load(Ordering::Relaxed)})
 }
 
 // 现用 Z3 在新运算加入后存在 z3-sys 未覆盖的枚举值。通过整数读取避免
@@ -75,7 +79,7 @@ extern "C" {
     pub(super) fn decl_kind_raw(ctx: Z3_context, decl: Z3_func_decl) -> u32;
     #[link_name = "Z3_get_sort_kind"]
     pub(super) fn sort_kind_raw(ctx: Z3_context, sort: Z3_sort) -> u32;
-    fn Z3_get_numeral_binary_string(ctx: Z3_context, node: Z3_ast) -> *const std::ffi::c_char;
+    pub(super) fn Z3_get_numeral_binary_string(ctx: Z3_context, node: Z3_ast) -> *const std::ffi::c_char;
 }
 
 pub(super) unsafe fn application(ctx: Z3_context, node: Z3_ast) -> Option<(Z3_app, u32)> {
