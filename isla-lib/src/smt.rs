@@ -1780,7 +1780,7 @@ mod arm_replay;
 mod const_binding;
 mod join_selection;
 mod loop_exit;
-pub(crate) use arm_replay::ArmReplay;
+pub(crate) use arm_replay::{ArmEntry, ArmReplay};
 use const_binding::ConstBinding;
 pub(crate) use join_selection::BranchSelection;
 pub(crate) use loop_exit::LoopExitSlice;
@@ -3606,8 +3606,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Sym { id: n }
     }
 
+    /// 活动父臂的快照保留全部 SMT 事件和活动条件。
     pub(crate) fn arm_entry_checkpoint(&mut self) -> Checkpoint<B> {
-        checkpoint(self)
+        match self.current_logical_arm() {
+            Some(arm) => self.arm_error_snapshot(arm).0,
+            None => checkpoint(self),
+        }
     }
 
     pub(crate) fn arm_context_options(&self) -> (SolverOptions, bool) {

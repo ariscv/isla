@@ -182,6 +182,98 @@ fn dedup_nested_definition_commit_preserves_sat() {
     assert_eq!(path_smt_stats().calls, 0);
     s.rollback_transaction(tx);
 }
+
+#[test]
+fn region_arm_replay_reuses_proven_complement_without_querying() {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let worker = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut replay = ArmReplay::new(&worker);
+    let condition = solver.declare_const(Ty::Bool, info);
+    let parent_guard = solver.declare_const(Ty::Bool, info);
+    let complement = Not(Box::new(Var(condition)));
+
+    for parent in [None, Some(parent_guard)] {
+        let checkpoint = if let Some(guard) = parent {
+            let root = solver.start_transaction_with_guard(Some(Var(guard)));
+            let owner = solver.new_logical_arm(None);
+            let point = solver.with_logical_arm(owner, |solver| {
+                both(solver, condition);
+                solver.complementary_arm_entry(condition)
+            });
+            solver.rollback_transaction(root);
+            point
+        } else {
+            both(&mut solver, condition);
+            solver.complementary_arm_entry(condition)
+        };
+        let (arm, _) = replay.restore_entry(checkpoint);
+        let root = arm.start_transaction();
+        let tx = arm.start_transaction_with_guard(Some(complement.clone()));
+        arm.define_const(Bool(true), info);
+        let before = test_query_count();
+        assert_eq!(arm.check_sat_for_arm(info), Some(Sat));
+        assert_eq!(test_query_count() - before, 0);
+        assert!(!arm.has_stashed_model());
+        arm.assert(Var(condition));
+        assert_eq!(arm.check_sat_for_arm(info), Some(Unsat));
+        assert_eq!(test_query_count() - before, 1);
+        arm.rollback_transaction(tx);
+        arm.rollback_transaction(root);
+        replay.finish();
+    }
+}
+
+#[test]
+fn region_arm_replay_rejects_proof_after_strengthening() {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let worker = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut replay = ArmReplay::new(&worker);
+    let condition = solver.declare_const(Ty::Bool, info);
+    let overlap = solver.declare_const(Ty::Bool, info);
+    let complement = Not(Box::new(Var(condition)));
+    solver.assert(Var(overlap));
+    both(&mut solver, condition);
+    let unconditional = solver.complementary_arm_entry(condition);
+    let guarded = solver.complementary_arm_entry(condition);
+    solver.assert(Var(condition));
+    let invalidated = solver.complementary_arm_entry(condition);
+
+    enum ParentChange {
+        Unconditional,
+        Overlapping,
+        BeforeCapture,
+    }
+    for (checkpoint, mutation) in [
+        (unconditional, ParentChange::Unconditional),
+        (guarded, ParentChange::Overlapping),
+        (invalidated, ParentChange::BeforeCapture),
+    ] {
+        let (arm, _) = replay.restore_entry(checkpoint);
+        let root = arm.start_transaction();
+        match mutation {
+            ParentChange::Unconditional => arm.assert(Var(condition)),
+            ParentChange::Overlapping => {
+                arm.start_transaction_with_guard(Some(Var(overlap)));
+                arm.assert(Var(condition));
+                arm.commit_transaction();
+            }
+            ParentChange::BeforeCapture => (),
+        }
+        let tx = arm.start_transaction_with_guard(Some(complement.clone()));
+        let before = test_query_count();
+        assert_eq!(arm.check_sat_for_arm(info), Some(Unsat));
+        assert_eq!(test_query_count() - before, 1);
+        arm.rollback_transaction(tx);
+        arm.rollback_transaction(root);
+        replay.finish();
+    }
+}
 #[test]
 fn dedup_nested_assertion_commit_clears_sat_and_prunes() {
     configure_tastic(Tactic::Qfaufbv);
@@ -225,6 +317,31 @@ fn dedup_temporary_condition_constraint_clears_parent_sat() {
     assert!(!s.knowledge.sat);
     assert_eq!(s.check_sat_for_arm(info), Some(Unsat));
     s.rollback_transaction(tx);
+}
+
+#[test]
+fn region_arm_replay_does_not_transfer_proof_across_prefix_rebinding() {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let worker = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let condition = solver.declare_const(Ty::Bool, info);
+    let rebound = solver.declare_const(Ty::Bool, info);
+    solver.add(Def::DefineConst(rebound, Bool(true)));
+    both(&mut solver, condition);
+    let first = solver.complementary_arm_entry(condition);
+    let second = solver.complementary_arm_entry(condition);
+    let mut replay = ArmReplay::new(&worker);
+    for entry in [first, second] {
+        let (arm, _) = replay.restore_entry(entry);
+        let tx = arm.start_transaction_with_guard(Some(Not(Box::new(Var(condition)))));
+        let before = test_query_count();
+        assert_eq!(arm.check_sat_for_arm(info), Some(Sat));
+        assert_eq!(test_query_count() - before, 1);
+        arm.rollback_transaction(tx);
+        replay.finish();
+    }
 }
 
 #[test]

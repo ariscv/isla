@@ -26,7 +26,7 @@ fn remote_arm<'ir>(
     region_arm::QueuedArm {
         job: region_arm::ArmJob {
             slice: None,
-            checkpoint: entry,
+            entry: entry.into(),
             options: (SolverOptions { memory, ..Default::default() }, false),
             base: region_merge::prepare_region_base(frame, &region, 1, crate::config::MergeMode::Adaptive, info),
             pc: 0,

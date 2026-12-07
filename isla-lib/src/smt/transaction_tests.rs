@@ -572,7 +572,7 @@ fn 根事务可导入重命名后的远端臂后缀() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
-    let entry = crate::executor::region_arm::capture_arm_entry_checkpoint(&mut solver);
+    let entry = solver.arm_entry_checkpoint();
     solver.start_transaction();
     let arm_a = solver.new_logical_arm(None);
     let arm_b = solver.new_logical_arm(None);
@@ -746,8 +746,7 @@ fn nested_remote_obligations_and_input_facts_use_the_local_ancestor_guard() {
         let owner = solver.new_logical_arm(None);
         solver.start_transaction_with_guard(Some(Var(parent)));
         solver.with_logical_arm(owner, |solver| {
-            let mut worker =
-                Solver::from_checkpoint(&remote_ctx, crate::executor::region_arm::capture_arm_entry_checkpoint(solver));
+            let mut worker = Solver::from_checkpoint(&remote_ctx, solver.arm_entry_checkpoint());
             let remote_root = worker.start_transaction();
             let (mut suffix, obligations) = worker.with_deferred_region_queries(|worker| {
                 let arm = worker.new_logical_arm(None);

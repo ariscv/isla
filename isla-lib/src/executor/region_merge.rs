@@ -1173,7 +1173,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             failure_phase = FailurePhase::ArmExecution;
             let mut candidate_frame =
                 (solver.validates_candidates() || frame.has_shared_entries()).then(|| frame.clone());
-            let arm_task_entry = parallel_arms::entry(sink, frame, state, &region, solver);
+            let arm_task_entry = parallel_arms::entry(sink, frame, state, &region, condition, solver);
             let tx = solver.start_transaction();
             let defer = solver.defer_region_checks();
             // 开启义务作用域的这一层认证出口；借用父作用域的层把义务留给其所有者。
@@ -1906,7 +1906,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     condition: Sym,
     target: usize,
     fallthrough: usize,
-    arm_task_entry: Option<(Option<region_arm::ThreadSlot<'_>>, Checkpoint<B>)>,
+    arm_task_entry: Option<(Option<region_arm::ThreadSlot<'_>>, crate::smt::ArmEntry<B>)>,
     consumer: Option<ConsumerRetry>,
     exit_slices: &mut [LoopExitSlice],
     region: Arc<Region>,
@@ -2058,14 +2058,14 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     });
     let initial_state = remote.as_ref().map(|_| base.local_state.clone());
     let scheduler = sink.arm_scheduler();
-    let job = remote.map(|(slot, checkpoint)| {
+    let job = remote.map(|(slot, entry)| {
         let mut remote_base = base.clone();
         // 切点由本地组织者认证。远端若无法完整到达，交回本地执行并使用原切点规则。
         remote_base.region_execution.as_mut().unwrap().verified_prefix = None;
         remote_base.path_timing = super::path_timing::PathTiming::from_snapshot(base.path_timing.fork_snapshot());
         let job = region_arm::ArmJob {
             slice: None,
-            checkpoint,
+            entry,
             options: solver.arm_context_options(),
             base: remote_base,
             pc: fallthrough,

@@ -873,7 +873,7 @@ fn queued_test_arm<'ir>(
     region_arm::QueuedArm {
         job: region_arm::ArmJob {
             slice: None,
-            checkpoint: entry.clone(),
+            entry: entry.clone().into(),
             options: (Default::default(), false),
             base: frame.clone(),
             pc,
