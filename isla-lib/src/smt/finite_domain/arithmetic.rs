@@ -16,6 +16,8 @@ thread_local! {
     pub(super) static JOINT_RESIDUALS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     pub(super) static JOINT_SOURCE_REBUILDS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_ORDINARY_VISITS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static JOINT_ORDINARY_PREPARATIONS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static JOINT_CANDIDATE_VISITS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_SOURCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static GUARD_DECLARATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -993,6 +995,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
         let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
+        let batch_values = !skip_false && self.ctx.has_unbounded_rewriting();
         let ordinary = prefix.ordinary_assertion_count();
         let has_arm_guards = self.region_queries_deferred() && !self.transaction_conditions.is_empty();
         // 此入口仅以 Unsat 排除候选，局部前提仍有解时返回未证成。
@@ -1024,6 +1027,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             });
             let is_guard = index >= ordinary;
+            #[cfg(test)]
+            JOINT_ORDINARY_PREPARATIONS.set(JOINT_ORDINARY_PREPARATIONS.get() + usize::from(!is_guard));
             let exp = if is_guard {
                 &self.transaction_conditions[index - ordinary]
             } else {
@@ -1035,7 +1040,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 Cow::Borrowed(exp)
             };
             if matches!(reduced.as_ref(), Exp::Bool(true)) {
-                return None;
+                return Ok(None);
             }
             let ast = if matches!(reduced, Cow::Borrowed(_)) {
                 let mut cache = prefix.index.projection.borrow_mut();
@@ -1054,7 +1059,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 );
                 (reachable, dependencies)
             });
-            let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
+            let Some(mask) = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx) else { return Ok(None) };
             let inputs = direct_inputs(reduced.as_ref());
             // 原生化简可能消去了输入，原始定义的依赖也参与判定。
             let depends = mask != 0
@@ -1065,7 +1070,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         })
                         .contains(sym)
                 });
-            Some((reduced, inputs, ast, mask, depends))
+            if !batch_refutation && !depends {
+                match prefix.index.rewrites.for_assertion(is_guard).simplified(ast.clone()).0 {
+                    Some(true) => return Ok(None),
+                    Some(false) => return Err(()),
+                    None => (),
+                }
+            }
+            Ok(Some((reduced, inputs, ast, mask, depends)))
         };
         let mut facts = None;
         let guard_count = self.transaction_conditions.len();
@@ -1076,28 +1088,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut prepared = Vec::new();
             let ordinary_indices = 0..ordinary - start;
             let guard_indices = ordinary..ordinary + guard_count;
-            let indices = if prioritize_guards {
-                guard_indices.chain(ordinary_indices)
-            } else {
-                ordinary_indices.chain(guard_indices)
-            };
-            for index in indices {
-                let Some((exp, inputs, ast, mask, depends)) = prepare(index, &mut dependencies) else {
-                    if stopping() {
-                        return None;
-                    }
-                    continue;
-                };
-                if !depends {
-                    match prefix.index.rewrites.for_assertion(index >= ordinary).simplified(ast.clone()).0 {
-                        Some(true) => continue,
-                        Some(false) => return Some(true),
-                        None => (),
-                    }
+            // 普通断言只有在不需要先检查活动守卫时才可提前准备。
+            let defer_ordinary = batch_values && prioritize_guards;
+            let upfront_ordinary = if defer_ordinary { 0..0 } else { ordinary_indices.clone() };
+            for index in upfront_ordinary.chain(guard_indices) {
+                let entry = prepare(index, &mut dependencies);
+                if stopping() {
+                    return None;
                 }
-                prepared.push((index, std::cell::OnceCell::from(Some((exp, inputs, ast, mask, depends)))));
+                match entry {
+                    Ok(Some(_)) => prepared.push((index, std::cell::OnceCell::from(entry))),
+                    Ok(None) => (),
+                    Err(()) => return Some(true),
+                }
+            }
+            if defer_ordinary {
+                prepared.extend(ordinary_indices.map(|index| (index, std::cell::OnceCell::new())));
             }
             facts = Some(prepared);
+        }
+        if !batch_refutation {
             for sym in prefix.bool_symbols() {
                 let atom = self.constant_binding(sym).unwrap().ast();
                 let negative = atom.mk_not();
@@ -1111,7 +1121,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut last_inputs = Vec::new();
         let mut candidate_dependencies = None;
         let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
+        let mut globally_excluded = false;
         let mut check = |value, stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>]| {
+            #[cfg(test)]
+            JOINT_CANDIDATE_VISITS.set(JOINT_CANDIDATE_VISITS.get() + 1);
             let mut projected = HashMap::new();
             let mut anchors = Vec::new();
             let mut values = Vec::new();
@@ -1139,17 +1152,38 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 rewrites::InputDependencies::new(free_replacements.iter().map(|&(from, _)| from).enumerate());
             // 派生输入必须满足其定义。先用同组自由输入检查绑定，矛盾组无需访问路径断言。
             // 幸存组仍按原顺序合取残余，绑定的化简结果已在重写表内。
-            if !free_replacements.is_empty()
-                && bindings.iter().any(|binding| {
-                    let Some((_, truth, fact)) =
-                        rewrites.narrow(&free_replacements, binding, &mut binding_dependencies, &mut subgraphs)
-                    else {
+            if !free_replacements.is_empty() && !bindings.is_empty() {
+                let rejected = if batch_values {
+                    let originals: Vec<_> = bindings.iter().collect();
+                    let Some(narrowed) = rewrites.narrow_batch(
+                        &free_replacements,
+                        &originals,
+                        &mut binding_dependencies,
+                        &mut subgraphs,
+                    ) else {
                         return false;
                     };
-                    rewrites.after_narrow(truth, fact).0 == Some(false)
-                })
-            {
-                return true;
+                    let mut facts: Vec<_> = narrowed.into_iter().map(|(_, truth, fact)| (truth, fact)).collect();
+                    if facts.iter().any(|(truth, _)| *truth == Some(false)) {
+                        return true;
+                    }
+                    if rewrites.after_narrow_batch(&mut facts).is_none() {
+                        return false;
+                    }
+                    facts.iter().any(|(truth, _)| *truth == Some(false))
+                } else {
+                    bindings.iter().any(|binding| {
+                        let Some((_, truth, fact)) =
+                            rewrites.narrow(&free_replacements, binding, &mut binding_dependencies, &mut subgraphs)
+                        else {
+                            return false;
+                        };
+                        rewrites.after_narrow(truth, fact).0 == Some(false)
+                    })
+                };
+                if rejected {
+                    return true;
+                }
             }
             let mut assigned_inputs: Vec<_> = projected.keys().copied().collect();
             assigned_inputs.sort_unstable_by_key(|sym| sym.as_u32());
@@ -1170,149 +1204,236 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     .map(|index| (index, std::cell::OnceCell::new()))
                     .collect()
             });
-            for pos in 0..facts.len() + bindings.len() {
-                let (source, original, is_guard) = if let Some((index, entry)) = facts.get(pos) {
-                    let Some((exp, inputs, ast, mask, depends)) =
-                        entry.get_or_init(|| prepare(*index, &mut dependencies))
-                    else {
-                        if stopping() {
-                            return false;
-                        }
-                        continue;
-                    };
-                    (Some((exp.as_ref(), inputs.as_ref(), *mask, *depends)), ast, *index >= ordinary)
+            let replacement_pairs = |mask| {
+                indices
+                    .iter()
+                    .zip(&replacements)
+                    .filter(|(index, _)| mask & input_bit(**index) != 0)
+                    .map(|(_, pair)| *pair)
+                    .collect::<Vec<_>>()
+            };
+            let mut add_residual = |fact, is_guard, early_guard| {
+                if early_guard {
+                    let mut guard = Ast::clone(&fact);
+                    // 单项区间判定也可能返回假，但原合取不逐项使用区间判定。
+                    if guard.structural_bool() == Some(false) && guard.get_bool_value() == Some(false) {
+                        return false;
+                    }
+                }
+                if is_guard && (batch_refutation || prioritize_guards) {
+                    guard_and_binding_residuals.push(fact);
                 } else {
-                    (None, &bindings[pos - facts.len()], true)
+                    residual = residual.mk_and(&fact);
+                }
+                true
+            };
+            let guard_end = if batch_values { facts.partition_point(|(index, _)| *index >= ordinary) } else { 0 };
+            let mut start = 0;
+            let mut staged = Vec::new();
+            'stages: while possible && start < facts.len() + bindings.len() {
+                // 整个守卫阶段通过后，才准备普通断言。保持同一阶段内原有的断言顺序，
+                // 仅将实际代入项相同的根交给同一个收窄调用。
+                let batched = batch_values && start < facts.len();
+                let end = if !batched {
+                    start + 1
+                } else if start < guard_end {
+                    guard_end
+                } else {
+                    facts.len()
                 };
-                #[cfg(test)]
-                JOINT_ORDINARY_VISITS.set(JOINT_ORDINARY_VISITS.get() + usize::from(!is_guard));
-                let early_guard = batch_refutation && is_guard && source.is_some();
-                let mut add_residual = |fact| {
-                    if early_guard {
-                        let mut guard = Ast::clone(&fact);
-                        // 单项区间判定也可能返回假，但原合取不逐项使用区间判定。
-                        if guard.structural_bool() == Some(false) && guard.get_bool_value() == Some(false) {
-                            return false;
-                        }
-                    }
-                    if is_guard && (batch_refutation || prioritize_guards) {
-                        guard_and_binding_residuals.push(fact);
-                    } else {
-                        residual = residual.mk_and(&fact);
-                    }
-                    true
-                };
+                let is_guard = facts.get(start).is_none_or(|(index, _)| *index >= ordinary);
+                let early_guard = batch_refutation && is_guard && start < facts.len();
                 let rewrites = prefix.index.rewrites.for_assertion(is_guard);
-                let relevant = if let Some((_, _, mask, _)) = source {
-                    local_replacements
-                        .entry(mask)
-                        .or_insert_with(|| {
-                            indices
-                                .iter()
-                                .zip(&replacements)
-                                .filter(|(index, _)| mask & input_bit(**index) != 0)
-                                .map(|(_, pair)| *pair)
-                                .collect::<Vec<_>>()
-                        })
-                        .as_slice()
-                } else {
-                    &free_replacements
-                };
-                let inputs = if source.is_some() {
-                    &mut dependencies.as_mut().expect("已准备的断言必须已有依赖掩码").1
-                } else {
-                    &mut binding_dependencies
-                };
-                let narrowed = if batch_refutation {
-                    let substituted = if relevant.is_empty() {
-                        Some((original.clone(), None))
-                    } else {
-                        subgraphs.substitute(original, relevant, inputs, true)
-                    };
-                    substituted.map(|(fact, folded)| {
-                        (fact.z3_ast == original.z3_ast, folded.or_else(|| fact.get_bool_value()), fact)
-                    })
-                } else {
-                    rewrites.narrow(relevant, original, inputs, &mut subgraphs)
-                };
-                let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
-                reuse_witness &= unchanged;
-                if truth.is_none() {
-                    if let Some((source, inputs, _, _)) = source.filter(|(_, inputs, _, depends)| {
-                        *depends
-                            && !last_inputs.is_empty()
-                            && (is_guard
-                                || inputs.iter().any(|&sym| {
-                                    candidate_dependencies
-                                        .get_or_insert_with(|| prefix.affected_definitions(last_inputs.iter().copied()))
-                                        .contains(&sym)
-                                }))
-                    }) {
-                        #[cfg(test)]
-                        JOINT_SOURCE_VISITS.set(JOINT_SOURCE_VISITS.get() + usize::from(!is_guard));
-                        let mut changed = false;
-                        // 按原式顺序求值。前一条断言已算出的定义直接从本组取。
-                        for &sym in inputs {
-                            changed |= match projected.get(&sym) {
-                                Some(value) => value.is_some(),
-                                None => self
-                                    .project_finite_definition_with_dependencies(
-                                        sym,
-                                        prefix,
-                                        &mut projected,
-                                        Some(candidate_dependencies.get_or_insert_with(|| {
-                                            prefix.affected_definitions(last_inputs.iter().copied())
-                                        })),
-                                    )
-                                    .is_some(),
-                            };
-                        }
-                        if changed {
-                            #[cfg(test)]
-                            JOINT_SOURCE_REBUILDS.set(JOINT_SOURCE_REBUILDS.get() + 1);
-                            let substituted = source
-                                .map_var(&mut |sym| {
-                                    Ok::<_, std::convert::Infallible>(projected[sym].clone().unwrap_or(Exp::Var(*sym)))
-                                })
-                                .unwrap();
-                            let Some(mut other) = self.translate_exp(&substituted).substitute_many(&anchors, &values)
-                            else {
+                let mut slots = Vec::new();
+                if batched {
+                    slots.resize_with(end - start, || None);
+                    let mut group_by_mask = HashMap::new();
+                    let mut groups = Vec::new();
+                    for (offset, (index, entry)) in facts[start..end].iter().enumerate() {
+                        match entry.get_or_init(|| prepare(*index, &mut dependencies)) {
+                            Ok(Some((_, _, ast, mask, _))) => {
+                                let group = *group_by_mask.entry(*mask).or_insert_with(|| {
+                                    groups.push((*mask, Vec::new()));
+                                    groups.len() - 1
+                                });
+                                groups[group].1.push((offset, ast));
+                            }
+                            Ok(None) if stopping() => return false,
+                            Ok(None) => (),
+                            Err(()) => {
+                                // 守卫通过后才检查普通断言。独立矛盾一旦发现即可终止整次遍历。
+                                globally_excluded = true;
                                 return false;
-                            };
-                            if batch_refutation {
-                                // 原始定义上的代入与原生 AST 上的代入都是当前候选的前提。
-                                if !add_residual(other) {
-                                    return true;
-                                }
-                            } else if let Some(current) = other.structural_bool() {
-                                truth = Some(current);
-                                fact = other;
-                                reuse_witness = false;
                             }
                         }
                     }
-                }
-                let (truth, fact) = if batch_refutation { (truth, fact) } else { rewrites.after_narrow(truth, fact) };
-                match truth {
-                    Some(true) => (),
-                    Some(false) => {
-                        possible = false;
-                        break;
+                    for (mask, group) in groups {
+                        let relevant = local_replacements.entry(mask).or_insert_with(|| replacement_pairs(mask));
+                        let originals: Vec<_> = group.iter().map(|(_, ast)| *ast).collect();
+                        let inputs = &mut dependencies.as_mut().expect("已准备的断言必须已有依赖掩码").1;
+                        let Some(narrowed) = rewrites.narrow_batch(relevant, &originals, inputs, &mut subgraphs) else {
+                            return false;
+                        };
+                        for ((offset, _), fact) in group.into_iter().zip(narrowed) {
+                            slots[offset] = Some(fact);
+                        }
                     }
-                    None => {
-                        if let Some(&(sym, positive)) = literals.get(&fact.z3_ast) {
-                            if assignments_by_literal.insert(sym, positive).is_some_and(|prev| prev != positive) {
-                                possible = false;
-                                break;
+                    // 按断言顺序检查首次收窄的确定结果，再代入源表达式。
+                    let mut phase_literals = HashMap::new();
+                    for (_, truth, fact) in slots.iter().flatten() {
+                        let rejected = match truth {
+                            Some(value) => !value,
+                            None => literals.get(&fact.z3_ast).is_some_and(|&(sym, positive)| {
+                                assignments_by_literal.get(&sym).is_some_and(|&prev| prev != positive)
+                                    || phase_literals.insert(sym, positive).is_some_and(|prev| prev != positive)
+                            }),
+                        };
+                        if rejected {
+                            possible = false;
+                            break 'stages;
+                        }
+                    }
+                }
+                for pos in start..end {
+                    let (source, original) = if let Some((index, entry)) = facts.get(pos) {
+                        let Some((exp, inputs, ast, mask, depends)) = entry
+                            .get_or_init(|| prepare(*index, &mut dependencies))
+                            .as_ref()
+                            .expect("已检查的阶段不能包含独立矛盾")
+                        else {
+                            if stopping() {
+                                return false;
                             }
+                            continue;
+                        };
+                        (Some((exp.as_ref(), inputs.as_ref(), *mask, *depends)), ast)
+                    } else {
+                        (None, &bindings[pos - facts.len()])
+                    };
+                    #[cfg(test)]
+                    JOINT_ORDINARY_VISITS.set(JOINT_ORDINARY_VISITS.get() + usize::from(!is_guard));
+                    let narrowed = if batched {
+                        slots[pos - start].take()
+                    } else {
+                        let relevant = if let Some((_, _, mask, _)) = source {
+                            local_replacements.entry(mask).or_insert_with(|| replacement_pairs(mask)).as_slice()
                         } else {
-                            exact = false;
+                            &free_replacements
+                        };
+                        let inputs = if source.is_some() {
+                            &mut dependencies.as_mut().expect("已准备的断言必须已有依赖掩码").1
+                        } else {
+                            &mut binding_dependencies
+                        };
+                        if batch_refutation {
+                            let substituted = if relevant.is_empty() {
+                                Some((original.clone(), None))
+                            } else {
+                                subgraphs.substitute(original, relevant, inputs, true)
+                            };
+                            substituted.map(|(fact, folded)| {
+                                (fact.z3_ast == original.z3_ast, folded.or_else(|| fact.get_bool_value()), fact)
+                            })
+                        } else {
+                            rewrites.narrow(relevant, original, inputs, &mut subgraphs)
                         }
-                        if !add_residual(fact) {
-                            return true;
+                    };
+                    let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
+                    reuse_witness &= unchanged;
+                    if truth.is_none() {
+                        if let Some((source, inputs, _, _)) = source.filter(|(_, inputs, _, depends)| {
+                            *depends
+                                && !last_inputs.is_empty()
+                                && (is_guard
+                                    || inputs.iter().any(|&sym| {
+                                        candidate_dependencies
+                                            .get_or_insert_with(|| {
+                                                prefix.affected_definitions(last_inputs.iter().copied())
+                                            })
+                                            .contains(&sym)
+                                    }))
+                        }) {
+                            #[cfg(test)]
+                            JOINT_SOURCE_VISITS.set(JOINT_SOURCE_VISITS.get() + usize::from(!is_guard));
+                            let mut changed = false;
+                            // 按原式顺序求值。前一条断言已算出的定义直接从本组取。
+                            for &sym in inputs {
+                                changed |= match projected.get(&sym) {
+                                    Some(value) => value.is_some(),
+                                    None => self
+                                        .project_finite_definition_with_dependencies(
+                                            sym,
+                                            prefix,
+                                            &mut projected,
+                                            Some(candidate_dependencies.get_or_insert_with(|| {
+                                                prefix.affected_definitions(last_inputs.iter().copied())
+                                            })),
+                                        )
+                                        .is_some(),
+                                };
+                            }
+                            if changed {
+                                #[cfg(test)]
+                                JOINT_SOURCE_REBUILDS.set(JOINT_SOURCE_REBUILDS.get() + 1);
+                                let substituted = source
+                                    .map_var(&mut |sym| {
+                                        Ok::<_, std::convert::Infallible>(
+                                            projected[sym].clone().unwrap_or(Exp::Var(*sym)),
+                                        )
+                                    })
+                                    .unwrap();
+                                let Some(mut other) =
+                                    self.translate_exp(&substituted).substitute_many(&anchors, &values)
+                                else {
+                                    return false;
+                                };
+                                if batch_refutation {
+                                    // 原始定义上的代入与原生 AST 上的代入都是当前候选的前提。
+                                    if !add_residual(other, is_guard, early_guard) {
+                                        return true;
+                                    }
+                                } else if let Some(current) = other.structural_bool() {
+                                    truth = Some(current);
+                                    fact = other;
+                                    reuse_witness = false;
+                                }
+                            }
+                        }
+                    }
+                    let (truth, fact) =
+                        if batched || batch_refutation { (truth, fact) } else { rewrites.after_narrow(truth, fact) };
+                    if truth == Some(false) {
+                        possible = false;
+                        break 'stages;
+                    }
+                    staged.push((truth, fact));
+                }
+                if batched && rewrites.after_narrow_batch(&mut staged).is_none() {
+                    return false;
+                }
+                for (truth, fact) in staged.drain(..) {
+                    match truth {
+                        Some(true) => (),
+                        Some(false) => {
+                            possible = false;
+                            break;
+                        }
+                        None => {
+                            if let Some(&(sym, positive)) = literals.get(&fact.z3_ast) {
+                                if assignments_by_literal.insert(sym, positive).is_some_and(|prev| prev != positive) {
+                                    possible = false;
+                                    break;
+                                }
+                            } else {
+                                exact = false;
+                            }
+                            if !add_residual(fact, is_guard, early_guard) {
+                                return true;
+                            }
                         }
                     }
                 }
+                start = end;
             }
             if possible {
                 // 幸存候选仍按普通断言、活动守卫、绑定的原顺序合取原始投影项。
@@ -1359,7 +1480,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if stopping() {
             return None;
         }
-        Some(completed)
+        Some(completed || globally_excluded)
     }
 }
 

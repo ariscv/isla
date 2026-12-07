@@ -504,12 +504,115 @@ fn unknown_narrowed_residual_keeps_the_second_rewrite() {
     let rewrites = rewrites::Rewrites::new(&ctx);
     let (truth, once) = rewrites.simplified(original);
     assert_eq!(truth, None);
-    let mut native_twice = once.clone();
-    let truth = native_twice.reference_structural_bool();
+    assert!(!projection::is_literal_shape(&once));
+    let expected = n(1).mk_eq(&n(2).mk_bvshl(&b)).mk_not();
+    super::super::rewrite_tests::equivalent(&ctx, &expected, &once);
     AFTER_NARROW.set(0);
-    let (result, twice) = rewrites.after_narrow(None, once);
-    assert_eq!((result, twice.z3_ast), (truth, native_twice.z3_ast));
+    let (result, twice) = rewrites.after_narrow(None, once.clone());
+    assert_eq!(result, None);
+    assert!(!projection::is_literal_shape(&twice));
+    assert_ne!(once.z3_ast, twice.z3_ast);
+    super::super::rewrite_tests::equivalent(&ctx, &expected, &twice);
     assert_eq!(AFTER_NARROW.get(), 1);
+}
+
+#[test]
+fn joint_batches_preserve_staged_rewrites_and_replacement_keys() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [anchor, a, b] = std::array::from_fn(|_| {
+        let sym = solver.declare_bitvector(8, SourceLoc::unknown());
+        solver.translate_exp(&Var(sym))
+    });
+    let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let flag = solver.translate_exp(&Var(flag));
+    let n = |value| Ast::mk_bv_u64(&ctx, 8, value);
+    let make_residual = |shift| {
+        let lhs = a.mk_bvnot().mk_bvnot();
+        let rhs = a.mk_bvadd(&anchor).mk_bvsub(&n(shift).mk_bvshl(&b));
+        lhs.mk_eq(&rhs).mk_not()
+    };
+    let roots = [make_residual(2), make_residual(4), anchor.mk_eq(&n(1)), flag.clone()];
+    let roots = roots.iter().collect::<Vec<_>>();
+    let mut rewrites = rewrites::Rewrites::new(&ctx);
+    let mut dependencies = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+    assert_eq!(rewrites.simplified(roots[3].clone()).0, None);
+    for (concrete, new_inputs) in [(1, true), (1, false), (2, true), (1, false)] {
+        let value = n(concrete);
+        let pairs = [(anchor.z3_ast, value.z3_ast)];
+        for repeat in [false, true] {
+            AST_SIMPLIFY_CALLS.set(0);
+            let actual = rewrites.narrow_batch(&pairs, &roots, &mut dependencies, &mut subgraphs).unwrap();
+            assert_eq!(AST_SIMPLIFY_CALLS.get(), usize::from(!repeat && new_inputs));
+            assert_eq!(
+                actual.iter().map(|(unchanged, truth, _)| (*unchanged, *truth)).collect::<Vec<_>>(),
+                [(false, None), (false, None), (false, Some(concrete == 1)), (true, None),]
+            );
+            let mut twice: Vec<_> = actual.iter().map(|(_, truth, fact)| (*truth, fact.clone())).collect();
+            let before = AST_SIMPLIFY_CALLS.get();
+            rewrites.after_narrow_batch(&mut twice).unwrap();
+            assert_eq!(AST_SIMPLIFY_CALLS.get() - before, usize::from(!repeat && new_inputs));
+            let eq_shift = |shift| value.mk_eq(&n(shift).mk_bvshl(&b)).mk_not();
+            let constant = concrete == 1;
+            let expected = [
+                (None, false, eq_shift(2)),
+                (None, false, eq_shift(4)),
+                (Some(constant), true, Ast::mk_bool(&ctx, constant)),
+                (None, true, flag.clone()),
+            ];
+            for (((_, truth, once), (final_truth, final_fact)), (expected_truth, literal, expected_fact)) in
+                actual.into_iter().zip(twice).zip(expected)
+            {
+                assert_eq!((truth, projection::is_literal_shape(&once)), (expected_truth, literal));
+                assert_eq!((final_truth, projection::is_literal_shape(&final_fact)), (expected_truth, literal));
+                super::super::rewrite_tests::equivalent(&ctx, &expected_fact, &once);
+                super::super::rewrite_tests::equivalent(&ctx, &expected_fact, &final_fact);
+            }
+        }
+        rewrites.advance();
+    }
+}
+
+#[test]
+fn joint_batches_preserve_literal_certification_after_rollback() {
+    for reference in [false, true] {
+        let ctx = Context::new(native_config());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        solver.assert(allowed(x));
+        solver.assert(Or(Box::new(eq(x, 1)), Box::new(Var(flag))));
+        solver.assert(Or(Box::new(eq(x, 1)), Box::new(Not(Box::new(Var(flag))))));
+        let collect = |solver: &Solver<'_, B64>| {
+            let prefix = PathConditions::new(solver).unwrap();
+            let mut values = Vec::new();
+            let accept = |mut value: Ast<'_>, certified| {
+                values.push((value.finite_bits().unwrap(), certified));
+                true
+            };
+            if reference {
+                solver.reference_combined_values(&prefix, &Var(x), accept).unwrap();
+            } else {
+                solver.combined_values(&prefix, &Var(x), accept).unwrap();
+            }
+            values
+        };
+        solver.with_deferred_region_queries(|solver| {
+            let expected = vec![(bits64(1, 8), true)];
+            assert_eq!(collect(solver), expected);
+            let arm = solver.start_transaction_with_guard(Some(eq(x, 2)));
+            assert_eq!(collect(solver), vec![]);
+            solver.rollback_transaction(arm);
+            assert_eq!(collect(solver), expected);
+            let y = solver.declare_bitvector(8, info);
+            let z = solver.declare_bitvector(8, info);
+            let sum = Bvadd(Box::new(Var(x)), Box::new(Var(y)));
+            solver.assert(Eq(Box::new(sum), Box::new(Var(z))));
+            assert_eq!(collect(solver), vec![(bits64(1, 8), false)]);
+        });
+    }
 }
 
 #[test]
@@ -542,7 +645,7 @@ fn program_timeout_discards_inflight_rewrite() {
     // 整场时钟和信号处理器属于进程，避免影响同一测试进程中的并行探索。
     const NAME: &str = "smt::finite_domain::incremental_rewrite_tests::program_timeout_discards_inflight_rewrite";
     if std::env::var_os("ISLA_TEST_SIMPLIFY_CHILD").is_none() {
-        for tactic in ["default", "qfaufbv", "substitute", "batch"] {
+        for tactic in ["default", "qfaufbv", "substitute", "batch", "residual-batch", "residual-single"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
                 .env("ISLA_TEST_SIMPLIFY_CHILD", tactic)
@@ -558,6 +661,27 @@ fn program_timeout_discards_inflight_rewrite() {
     let tactic = std::env::var("ISLA_TEST_SIMPLIFY_CHILD").unwrap();
     configure_tastic(if tactic == "default" { Tactic::Default } else { Tactic::Qfaufbv });
     let ctx = Context::new(Config::new());
+    if tactic == "residual-single" {
+        let _control = ProgramControl::install();
+        let _scope = CheckScope::enter(true);
+        let three = Ast::mk_bv_u64(&ctx, 8, 3);
+        let two = Ast::mk_bv_u64(&ctx, 8, 2);
+        let one = Ast::mk_bv_u64(&ctx, 8, 1);
+        let roots = [two.mk_bvadd(&one).mk_eq(&three), Ast::mk_bool(&ctx, false)];
+        batch::BEFORE_RESIDUAL_CACHE_WRITE.set(Some(|| {
+            assert_eq!(AST_SIMPLIFY_CALLS.get(), 1);
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        }));
+        AST_SIMPLIFY_CALLS.set(0);
+        assert!(batch::simplify_bools(&roots).is_none());
+        assert_eq!(crate::executor::program_control::reason(), Some("SIGTERM"));
+        assert!(roots.iter().all(|root| root.cached_structural_bool().is_none()));
+        let _readback = CheckScope::enter(false);
+        let result = batch::simplify_bools(&roots).unwrap();
+        assert_eq!(result.iter().map(|(truth, _)| *truth).collect::<Vec<_>>(), [Some(true), Some(false)]);
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 2);
+        return;
+    }
     let one = Ast::mk_bv_u64(&ctx, 64, 1);
     let mut term = one.clone();
     for _ in 0..250_000 {
@@ -574,6 +698,14 @@ fn program_timeout_discards_inflight_rewrite() {
         assert!(term.substitute(&one, &zero).is_none());
     } else if tactic == "batch" {
         assert!(batch::assigned_bools(&[&roots[0], &roots[1]]).is_none());
+    } else if tactic == "residual-batch" {
+        assert!(batch::simplify_bools(&roots).is_none());
+        // 停止后检查缓存内容时关闭程序停止检查，保留本次 Context。
+        let _readback = CheckScope::enter(false);
+        AST_SIMPLIFY_CALLS.set(0);
+        let result = batch::simplify_bools(&roots).unwrap();
+        assert_eq!(result.iter().map(|(truth, _)| *truth).collect::<Vec<_>>(), [Some(true), Some(false)]);
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 1, "中断的批次不得留下精确输入缓存");
     } else {
         assert!(!term.simplify_native());
     }

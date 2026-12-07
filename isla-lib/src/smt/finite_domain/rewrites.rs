@@ -33,6 +33,12 @@ struct Narrowed {
     residual: Z3_ast,
 }
 
+enum Narrowing<'ctx> {
+    Independent,
+    Cached(Narrowed, Ast<'ctx>),
+    Rebuilt(bool, Option<bool>, Ast<'ctx>),
+}
+
 struct Generation<'ctx, K, V> {
     asts: ProjectionAsts<'ctx>,
     entries: RefCell<HashMap<K, V>>,
@@ -175,60 +181,147 @@ impl<'ctx> Rewrites<'ctx> {
         if stopping() {
             return None;
         }
-        if replacements.is_empty() {
-            let (truth, residual) = self.simplified(original.clone());
-            return (!stopping()).then_some((true, truth, residual));
-        }
-        let find = |g: &Generation<Vec<Replacement>, ByAssertion>| {
-            g.entries.borrow().get(replacements).and_then(|m| m.get(&original.z3_ast)).copied()
-        };
-        let present = find(&self.joint.current);
-        let cached = present.or_else(|| find(&self.joint.previous));
-        let fact = if let Some(fact) = cached {
-            fact
-        } else {
-            if original.ctx.has_unbounded_rewriting() && !dependencies.affected(original, replacements)? {
+        let (unchanged, truth, residual) = match self.prepare_narrow(replacements, original, dependencies, subgraphs)? {
+            Narrowing::Independent => {
                 let (truth, residual) = self.simplified(original.clone());
                 return (!stopping()).then_some((true, truth, residual));
             }
-            let (unchanged, truth, residual) = if let Some((truth, changed)) =
-                ground::AstEvaluator::new(original.ctx).evaluate(original.z3_ast, replacements)
-            {
-                (!changed, Some(truth), Ast::mk_bool(original.ctx, truth))
-            } else {
-                let (mut residual, folded) = subgraphs.substitute(original, replacements, dependencies, true)?;
-                let unchanged = residual.z3_ast == original.z3_ast;
-                let truth = if let Some(truth) = folded {
-                    residual = Ast::mk_bool(original.ctx, truth);
-                    Some(truth)
-                } else {
-                    residual.structural_bool()
-                };
+            Narrowing::Cached(fact, residual) => (fact.unchanged, fact.truth, residual),
+            Narrowing::Rebuilt(unchanged, truth, mut residual) => {
+                let truth = truth.or_else(|| residual.structural_bool());
                 (unchanged, truth, residual)
-            };
+            }
+        };
+        if stopping() {
+            return None;
+        }
+        self.remember_narrow(replacements, original, unchanged, truth, &residual);
+        Some((unchanged, truth, residual))
+    }
+
+    fn prepare_narrow(
+        &self,
+        replacements: &[Replacement],
+        original: &Ast<'ctx>,
+        dependencies: &mut InputDependencies,
+        subgraphs: &mut SubgraphRewrites<'ctx>,
+    ) -> Option<Narrowing<'ctx>> {
+        if replacements.is_empty() {
+            return Some(Narrowing::Independent);
+        }
+        for generation in [&self.joint.current, &self.joint.previous] {
+            let entries = generation.entries.borrow();
+            if let Some(&fact) = entries.get(replacements).and_then(|facts| facts.get(&original.z3_ast)) {
+                return Some(Narrowing::Cached(fact, generation.asts.get(fact.residual)));
+            }
+        }
+        if original.ctx.has_unbounded_rewriting() && !dependencies.affected(original, replacements)? {
+            return Some(Narrowing::Independent);
+        }
+        if let Some((truth, changed)) = ground::AstEvaluator::new(original.ctx).evaluate(original.z3_ast, replacements)
+        {
+            return Some(Narrowing::Rebuilt(!changed, Some(truth), Ast::mk_bool(original.ctx, truth)));
+        }
+        let (residual, folded) = subgraphs.substitute(original, replacements, dependencies, true)?;
+        let unchanged = residual.z3_ast == original.z3_ast;
+        let residual = folded.map_or(residual, |truth| Ast::mk_bool(original.ctx, truth));
+        Some(Narrowing::Rebuilt(unchanged, folded, residual))
+    }
+
+    fn remember_narrow(
+        &self,
+        replacements: &[Replacement],
+        original: &Ast<'ctx>,
+        unchanged: bool,
+        truth: Option<bool>,
+        residual: &Ast<'ctx>,
+    ) {
+        let mut tables = self.joint.current.entries.borrow_mut();
+        if let Some(facts) = tables.get(replacements) {
+            if facts.contains_key(&original.z3_ast) {
+                return;
+            }
+        } else {
+            for &(anchor, value) in replacements {
+                self.joint.current.asts.retain(anchor);
+                self.joint.current.asts.retain(value);
+            }
+            tables.insert(replacements.to_vec(), HashMap::new());
+        }
+        self.joint.current.asts.retain(original.z3_ast);
+        self.joint.current.asts.retain(residual.z3_ast);
+        let fact = Narrowed { unchanged, truth, residual: residual.z3_ast };
+        tables.get_mut(replacements).unwrap().insert(original.z3_ast, fact);
+    }
+
+    pub(super) fn narrow_batch(
+        &self,
+        replacements: &[Replacement],
+        originals: &[&Ast<'ctx>],
+        dependencies: &mut InputDependencies,
+        subgraphs: &mut SubgraphRewrites<'ctx>,
+    ) -> Option<Vec<(bool, Option<bool>, Ast<'ctx>)>> {
+        if let [original] = originals {
+            return Some(vec![self.narrow(replacements, original, dependencies, subgraphs)?]);
+        }
+        #[cfg(test)]
+        NARROW_CALLS.set(NARROW_CALLS.get() + originals.len());
+        let mut facts = Vec::with_capacity(originals.len());
+        let mut independent = Vec::new();
+        let mut pending = Vec::new();
+        for original in originals {
             if stopping() {
                 return None;
             }
-            Narrowed { unchanged, truth, residual: self.joint.current.asts.keep(residual) }
-        };
-        if present.is_none() {
-            let mut tables = self.joint.current.entries.borrow_mut();
-            if !tables.contains_key(replacements) {
-                for &(a, v) in replacements {
-                    self.joint.current.asts.retain(a);
-                    self.joint.current.asts.retain(v);
+            match self.prepare_narrow(replacements, original, dependencies, subgraphs)? {
+                Narrowing::Independent => {
+                    independent.push(*original);
+                    facts.push((false, true, None));
                 }
-                tables.insert(replacements.to_vec(), HashMap::new());
+                Narrowing::Cached(fact, residual) => {
+                    facts.push((true, fact.unchanged, Some((fact.truth, residual))));
+                }
+                Narrowing::Rebuilt(unchanged, Some(truth), residual) => {
+                    facts.push((true, unchanged, Some((Some(truth), residual))));
+                }
+                Narrowing::Rebuilt(unchanged, None, residual) => {
+                    pending.push(residual);
+                    facts.push((true, unchanged, None));
+                }
             }
-            self.joint.current.asts.retain(original.z3_ast);
-            self.joint.current.asts.retain(fact.residual);
-            tables.get_mut(replacements).unwrap().insert(original.z3_ast, fact);
         }
-        Some((fact.unchanged, fact.truth, self.joint.current.asts.get(fact.residual)))
+        let mut narrowed = batch::simplify_bools(&pending)?.into_iter();
+        let mut independent = self.simplified_batch(&independent)?.into_iter();
+        if stopping() {
+            return None;
+        }
+        Some(
+            originals
+                .iter()
+                .zip(facts)
+                .map(|(original, (joint, unchanged, ready))| {
+                    let (truth, residual) = ready.unwrap_or_else(|| {
+                        if joint {
+                            narrowed.next().unwrap()
+                        } else {
+                            independent.next().unwrap()
+                        }
+                    });
+                    if joint {
+                        self.remember_narrow(replacements, original, unchanged, truth, &residual);
+                    }
+                    (unchanged, truth, residual)
+                })
+                .collect(),
+        )
+    }
+
+    fn needs_after_narrow(truth: Option<bool>, residual: &Ast<'ctx>) -> bool {
+        !residual.ctx.has_unbounded_rewriting() || (truth.is_none() && !projection::is_literal_shape(residual))
     }
 
     pub(super) fn after_narrow(&self, truth: Option<bool>, residual: Ast<'ctx>) -> (Option<bool>, Ast<'ctx>) {
-        if residual.ctx.has_unbounded_rewriting() && (truth.is_some() || projection::is_literal_shape(&residual)) {
+        if !Self::needs_after_narrow(truth, &residual) {
             return (truth, residual);
         }
         // 未知的复杂残余仍需走原入口，不能用前一次 Z3 输出推定不动点。
@@ -237,25 +330,84 @@ impl<'ctx> Rewrites<'ctx> {
         self.simplified(residual)
     }
 
-    pub(super) fn simplified(&self, original: Ast<'ctx>) -> (Option<bool>, Ast<'ctx>) {
+    pub(super) fn after_narrow_batch(&self, facts: &mut [(Option<bool>, Ast<'ctx>)]) -> Option<()> {
+        let (indices, roots): (Vec<_>, Vec<_>) = facts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (truth, residual))| {
+                Self::needs_after_narrow(*truth, residual).then_some((index, residual))
+            })
+            .unzip();
+        #[cfg(test)]
+        AFTER_NARROW.set(AFTER_NARROW.get() + roots.len());
+        let simplified = self.simplified_batch(&roots)?;
+        for (index, fact) in indices.into_iter().zip(simplified) {
+            facts[index] = fact;
+        }
+        Some(())
+    }
+
+    fn prepare_simplified(&self, original: &Ast<'ctx>) -> Option<(Option<bool>, Ast<'ctx>)> {
         let key = original.z3_ast;
-        if let Some(&(truth, raw)) = self.simplified.current.entries.borrow().get(&key) {
-            return (truth, self.simplified.current.asts.get(raw));
-        }
-        self.simplified.current.asts.retain(key);
-        let (truth, raw) = self.simplified.previous.entries.borrow().get(&key).copied().unwrap_or_else(|| {
-            if let Some((truth, _)) = ground::AstEvaluator::new(original.ctx).evaluate(key, &[]) {
-                return (Some(truth), self.simplified.current.asts.keep(Ast::mk_bool(original.ctx, truth)));
+        for generation in [&self.simplified.current, &self.simplified.previous] {
+            if let Some(&(truth, raw)) = generation.entries.borrow().get(&key) {
+                return Some((truth, generation.asts.get(raw)));
             }
-            let mut value = original;
-            (value.structural_bool(), self.simplified.current.asts.keep(value))
-        });
-        self.simplified.current.asts.retain(raw);
-        if stopping() {
-            return (None, self.simplified.current.asts.get(raw));
         }
-        self.simplified.current.entries.borrow_mut().insert(key, (truth, raw));
-        (truth, self.simplified.current.asts.get(raw))
+        ground::AstEvaluator::new(original.ctx)
+            .evaluate(key, &[])
+            .map(|(truth, _)| (Some(truth), Ast::mk_bool(original.ctx, truth)))
+    }
+
+    fn remember_simplified(&self, original: &Ast<'ctx>, truth: Option<bool>, residual: &Ast<'ctx>) {
+        let mut entries = self.simplified.current.entries.borrow_mut();
+        entries.entry(original.z3_ast).or_insert_with(|| {
+            self.simplified.current.asts.retain(original.z3_ast);
+            self.simplified.current.asts.retain(residual.z3_ast);
+            (truth, residual.z3_ast)
+        });
+    }
+
+    pub(super) fn simplified(&self, original: Ast<'ctx>) -> (Option<bool>, Ast<'ctx>) {
+        let (truth, residual) = self.prepare_simplified(&original).unwrap_or_else(|| {
+            let mut value = original.clone();
+            (value.structural_bool(), value)
+        });
+        if stopping() {
+            return (None, residual);
+        }
+        self.remember_simplified(&original, truth, &residual);
+        (truth, residual)
+    }
+
+    fn simplified_batch(&self, originals: &[&Ast<'ctx>]) -> Option<Vec<(Option<bool>, Ast<'ctx>)>> {
+        let mut facts = Vec::with_capacity(originals.len());
+        let mut pending = Vec::new();
+        for original in originals {
+            if stopping() {
+                return None;
+            }
+            let fact = self.prepare_simplified(original);
+            if fact.is_none() {
+                pending.push((*original).clone());
+            }
+            facts.push(fact);
+        }
+        let mut simplified = batch::simplify_bools(&pending)?.into_iter();
+        if stopping() {
+            return None;
+        }
+        Some(
+            originals
+                .iter()
+                .zip(facts)
+                .map(|(original, ready)| {
+                    let (truth, residual) = ready.unwrap_or_else(|| simplified.next().unwrap());
+                    self.remember_simplified(original, truth, &residual);
+                    (truth, residual)
+                })
+                .collect(),
+        )
     }
 }
 

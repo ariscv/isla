@@ -7,7 +7,7 @@ fn variable<'ctx>(solver: &mut Solver<'ctx, B64>, width: u32) -> Ast<'ctx> {
     solver.translate_exp(&Exp::Var(sym))
 }
 
-fn equivalent(context: &Context, a: &Ast, b: &Ast) {
+pub(super) fn equivalent(context: &Context, a: &Ast, b: &Ast) {
     unsafe {
         let solver = Z3_mk_solver(context.z3_ctx);
         Z3_solver_inc_ref(context.z3_ctx, solver);

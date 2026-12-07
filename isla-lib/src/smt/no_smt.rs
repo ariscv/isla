@@ -239,37 +239,55 @@ fn release_cached_asts(z3: Z3_context, input: Z3_ast, output: Z3_ast) {
     }
 }
 
-impl Ast<'_> {
+impl<'ctx> Ast<'ctx> {
     pub(super) fn structural_bool(&mut self) -> Option<bool> {
         #[cfg(test)]
         finite_domain::STRUCTURAL_BOOLS.set(finite_domain::STRUCTURAL_BOOLS.get() + 1);
         if !self.ctx.has_unbounded_rewriting() {
-            return self.structural_bool_uncached();
+            return self.structural_bool_uncached().flatten();
         }
-
-        let default_params = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
-        let key = (self.z3_ast, default_params);
-        let z3 = self.ctx.z3_ctx;
-        let mut cache = self.ctx.structural_bools.borrow_mut();
-        if let Some(&(truth, residual)) = cache.entries.get(&key) {
-            unsafe {
-                Z3_inc_ref(z3, residual);
-                Z3_dec_ref(z3, self.z3_ast);
-            }
-            self.z3_ast = residual;
+        if let Some((truth, residual)) = self.cached_structural_bool() {
+            *self = residual;
             return truth;
         }
-
-        // 化简可能释放输入。先保活原 AST；失败退出时也由 Ast 释放。
+        // 化简可能释放输入，先为缓存保活。
         let input = self.clone();
-        let truth = self.structural_bool_uncached();
+        let truth = self.structural_bool_uncached()?;
         if self.ctx.has_unbounded_rewriting() && !crate::executor::program_control::stopping() {
-            cache.insert(input, default_params, truth, self);
+            input.cache_structural_bool(truth, self);
         }
         truth
     }
 
-    pub(super) fn structural_bool_uncached(&mut self) -> Option<bool> {
+    fn structural_bool_key(&self) -> (Z3_ast, bool) {
+        (self.z3_ast, SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default))
+    }
+
+    pub(super) fn cached_structural_bool(&self) -> Option<(Option<bool>, Self)> {
+        let z3 = self.ctx.z3_ctx;
+        self.ctx.structural_bools.borrow().entries.get(&self.structural_bool_key()).map(|&(truth, z3_ast)| {
+            unsafe { Z3_inc_ref(z3, z3_ast) };
+            (truth, Self { ctx: self.ctx, z3_ast })
+        })
+    }
+
+    pub(super) fn cache_structural_bool(self, truth: Option<bool>, residual: &Self) {
+        let key = self.structural_bool_key();
+        let mut cache = self.ctx.structural_bools.borrow_mut();
+        if cache.entries.contains_key(&key) {
+            return;
+        }
+        cache.insert(self, key.1, truth, residual);
+    }
+
+    pub(super) fn structural_bool_uncached(&mut self) -> Option<Option<bool>> {
+        if let Some(value) = self.structural_bool_fast() {
+            return Some(Some(value));
+        }
+        self.simplify().then(|| self.simplified_bool())
+    }
+
+    pub(super) fn structural_bool_fast(&mut self) -> Option<bool> {
         if let Some(value) = unsafe { structural_comparison(self.ctx, self.z3_ast) } {
             return Some(value);
         }
@@ -282,8 +300,10 @@ impl Ast<'_> {
                 return Some(value);
             }
         }
-        // 原生 Z3 在超时、步数耗尽或中断时报告失败。此处只有成功返回才入表。
-        self.simplify().then_some(())?;
+        None
+    }
+
+    pub(super) fn simplified_bool(&self) -> Option<bool> {
         self.get_bool_value().or_else(|| unsafe { structural_comparison(self.ctx, self.z3_ast) })
     }
 

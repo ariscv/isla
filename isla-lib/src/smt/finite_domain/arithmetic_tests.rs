@@ -1,4 +1,7 @@
-use super::arithmetic::{GUARD_DECLARATION_VISITS, JOINT_ORDINARY_VISITS};
+use super::arithmetic::{
+    GUARD_DECLARATION_VISITS, JOINT_CANDIDATE_VISITS, JOINT_ORDINARY_PREPARATIONS, JOINT_ORDINARY_VISITS,
+    JOINT_SOURCE_REBUILDS,
+};
 use super::*;
 use crate::bitvector::b64::B64;
 use Exp::*;
@@ -552,6 +555,103 @@ fn joint_enumeration_checks_active_guard_before_old_assertions() {
             assert_eq!(JOINT_ORDINARY_VISITS.get(), 17, "只有通过守卫的候选需要访问普通断言");
             solver.rollback_transaction(arm);
         });
+    }
+}
+
+#[test]
+fn joint_enumeration_excludes_independent_false_before_visiting_candidates() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(128, info);
+    let y = solver.declare_bitvector(128, info);
+    solver.assert(Or(Box::new(eq(x, 1)), Box::new(eq(x, 2))));
+    solver.assert(Or(Box::new(eq(y, 4)), Box::new(eq(y, 8))));
+    let sum = Bvadd(Box::new(Var(x)), Box::new(Var(y)));
+    let collect = |solver: &Solver<'_, B64>| {
+        let prefix = PathConditions::new(solver).unwrap();
+        let mut values = Vec::new();
+        solver
+            .combined_values(&prefix, &sum, |mut value, _| {
+                values.push(value.finite_bits().unwrap());
+                true
+            })
+            .unwrap();
+        values
+    };
+    let values = collect(&solver);
+    assert_eq!(values.len(), 4);
+    for value in [5, 6, 9, 10] {
+        assert!(values.contains(&integer(value)));
+    }
+    let independent = solver.declare_bitvector(8, info);
+    solver.assert(Bvult(Box::new(Var(independent)), Box::new(bits64(0, 8))));
+    JOINT_CANDIDATE_VISITS.set(0);
+    assert!(collect(&solver).is_empty());
+    assert_eq!(JOINT_CANDIDATE_VISITS.get(), 0);
+
+    solver.with_deferred_region_queries(|solver| {
+        let guard = Bvult(Box::new(Var(independent)), Box::new(bits64(0, 8)));
+        let root = solver.start_transaction_with_guard(Some(guard));
+        JOINT_CANDIDATE_VISITS.set(0);
+        JOINT_ORDINARY_PREPARATIONS.set(0);
+        assert!(collect(solver).is_empty());
+        assert_eq!(JOINT_CANDIDATE_VISITS.get(), 0);
+        assert_eq!(JOINT_ORDINARY_PREPARATIONS.get(), 0);
+        solver.rollback_transaction(root);
+
+        // 守卫的奇偶性约束排除两个候选，普通断言应保持未准备状态。
+        let parity = solver.define_const(Bvand(Box::new(Var(x)), Box::new(integer(1))), info);
+        let root = solver.start_transaction_with_guard(Some(eq(parity, 2)));
+        JOINT_CANDIDATE_VISITS.set(0);
+        JOINT_ORDINARY_PREPARATIONS.set(0);
+        JOINT_SOURCE_REBUILDS.set(0);
+        assert!(collect(solver).is_empty());
+        assert_eq!(JOINT_CANDIDATE_VISITS.get(), 4);
+        assert_eq!(JOINT_ORDINARY_PREPARATIONS.get(), 0);
+        assert_eq!(JOINT_SOURCE_REBUILDS.get(), 0);
+        solver.rollback_transaction(root);
+
+        // 首个候选通过活动守卫后，独立假断言应结束整个遍历。
+        let flag = solver.declare_const(Ty::Bool, info);
+        let root = solver.start_transaction_with_guard(Some(Var(flag)));
+        JOINT_CANDIDATE_VISITS.set(0);
+        assert!(collect(solver).is_empty());
+        assert_eq!(JOINT_CANDIDATE_VISITS.get(), 1);
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
+fn joint_enumeration_checks_first_rewrite_conflicts_before_source_substitution() {
+    configure_tastic(Tactic::Qfaufbv);
+    for conflicting_literals in [true, false] {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let input = solver.declare_bitvector(128, info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        let later = solver.declare_bitvector(128, info);
+        solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+        let when_three = |fact| Or(Box::new(eq(input, 3)), Box::new(fact));
+        // 按插入的逆序收窄，先得 p，再得 ¬p 或假，最后才是复杂的后续断言。
+        solver.assert(when_three(eq(later, 5)));
+        if conflicting_literals {
+            solver.assert(when_three(Not(Box::new(Var(flag)))));
+        } else {
+            let increment = Bvadd(Box::new(Var(input)), Box::new(integer(1)));
+            solver.assert(Eq(Box::new(increment), Box::new(integer(4))));
+        }
+        solver.assert(when_three(Var(flag)));
+        let prefix = PathConditions::new(&solver).unwrap();
+        JOINT_CANDIDATE_VISITS.set(0);
+        JOINT_SOURCE_REBUILDS.set(0);
+        AFTER_NARROW.set(0);
+        solver.combined_values(&prefix, &Var(input), |_, _| panic!("两个候选都应被排除")).unwrap();
+        assert_eq!(JOINT_CANDIDATE_VISITS.get(), 2);
+        assert_eq!(JOINT_SOURCE_REBUILDS.get(), 0);
+        assert_eq!(AFTER_NARROW.get(), 0);
     }
 }
 
