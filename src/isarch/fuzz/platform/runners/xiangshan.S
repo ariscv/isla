@@ -28,6 +28,7 @@ initial_memory_done:
 {{pmp_setup}}
 {{entry_setup}}
 {{register_setup}}
+{{payload_section}}
 payload_ins:
 {{payload}}
 .balign 4

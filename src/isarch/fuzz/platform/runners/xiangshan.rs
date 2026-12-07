@@ -236,6 +236,7 @@ fn pmp_clear(entries: &[PmpEntry]) -> String {
 
 pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMode) -> PreparedCase {
     let riscv = case.riscv();
+    let payload_addr = riscv.replay.harness.payload_addr;
     let pmp_setup = pmp_setup(&riscv.pmp_entries);
     let pmp_clear = pmp_clear(&riscv.pmp_entries);
     let mut entry = format!(
@@ -243,7 +244,8 @@ pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMo
         riscv.menvcfg, riscv.satp, riscv.status
     );
     if mode == EntryMode::S {
-        entry.push_str("    la t0, s_entry\n    csrw mepc, t0\n");
+        let target = if payload_addr.is_some() { "payload_ins" } else { "s_entry" };
+        writeln!(entry, "    la t0, {target}\n    csrw mepc, t0").unwrap();
     }
     let mut register_setup = String::from("    la t0, initial_registers\n");
     let mut data = String::from(".section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n");
@@ -262,7 +264,12 @@ pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMo
     // 全部表读取都发生在 MPRV=0 的 M 态；交换保护 t0 的样本初值。
     register_setup.push_str("    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\n");
     if mode == EntryMode::S {
-        register_setup.push_str("    mret\ns_entry:\n");
+        register_setup.push_str("    mret\n");
+        if payload_addr.is_none() {
+            register_setup.push_str("s_entry:\n");
+        }
+    } else if payload_addr.is_some() {
+        register_setup.push_str("    j payload_ins\n");
     }
     let saved_rd = if riscv.instruction.register == 31 { "x30" } else { "x31" };
     let capture = if riscv.instruction.access == Access::Load {
@@ -297,7 +304,10 @@ pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMo
     };
     let mut memory_check = String::new();
     let [code_start, code_end] = riscv.replay.harness.reserved;
-    let linker = format!("OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {{\n  .text.init {code_start:#x} : {{ KEEP(*(.text.init)) }}\n  . = ALIGN(8);\n  .rodata : {{ *(.rodata) }}\n  ASSERT(. <= {code_end:#x}, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}\n}}\n");
+    let payload_layout = payload_addr.map(|address| format!(
+        "  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"前导代码超出被测指令地址\")\n  ASSERT(payload_ins == {address:#x}, \"被测指令地址不一致\")\n  .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }}\n",
+    )).unwrap_or_default();
+    let linker = format!("OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {{\n  .text.init {code_start:#x} : {{ KEEP(*(.text.init)) }}\n{payload_layout}  . = ALIGN(8);\n  .rodata : {{ *(.rodata) }}\n  ASSERT(. <= {code_end:#x}, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}\n}}\n");
     // 高地址 ELF 段会扩大 emu 的初始映像，实测无法在预算内完成初始化。
     // 统一使用代码窗口内的地址/值表，通过骨架里的同一个循环写入所有样本内存。
     data.push_str("initial_memory:\n");
@@ -311,12 +321,15 @@ pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMo
         writeln!(data, "    .dword {:#x}\n    .dword {:#x}", word.address, word.value).unwrap();
     }
     data.push_str("initial_memory_end:\n");
+    let payload_section =
+        if payload_addr.is_some() { ".section .text.payload, \"ax\"\n.globl payload_ins\n" } else { "" };
     let mut assembly = include_str!("xiangshan.S").to_owned();
     for (name, value) in [
         ("pmp_setup", pmp_setup),
         ("pmp_clear", pmp_clear),
         ("entry_setup", entry),
         ("register_setup", register_setup),
+        ("payload_section", payload_section.into()),
         ("payload", payload),
         ("trap_capture", trap_capture),
         ("trap_check", trap_check),

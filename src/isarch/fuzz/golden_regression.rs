@@ -3,7 +3,7 @@ use super::testcase::{self, EntryMode, Generated, Platform};
 use isla_lib::executor::samples::Sample;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 mod reports;
@@ -150,6 +150,24 @@ check_result:
     bne x31, t0, fail_rd
 "
     );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config =
+        super::platform::PlatformConfig::load(&root.join("configs/riscv64_xiangshan.toml"), None).unwrap().unwrap();
+    let (replay, _) =
+        crate::isarch::isa::riscv::Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    let fixed = testcase::generate(&sample, &replay, EntryMode::S).unwrap();
+    assert!(fixed.assembly.contains("    la t0, payload_ins\n    csrw mepc, t0\n"));
+    assert!(fixed.assembly.contains(concat!(
+        "    mret\n.section .text.payload, \"ax\"\n.globl payload_ins\npayload_ins:\n",
+        "    .4byte 0x0000b103\n    mv x31, x2\ns_return:\n    ecall\n",
+    )));
+    assert!(!fixed.assembly.contains("s_entry"));
+    let output = root.join("output/testcase-l1/fixed-payload-s-mode");
+    let options = super::TestcaseOptions { entry_mode: EntryMode::S, ..Default::default() };
+    let built = testcase::build(&fixed, &options, &output).unwrap();
+    assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
+    assert_eq!(built.symbols["s_return"], 0x8000_1008);
 }
 
 fn load_config(name: &str) -> isla_lib::config::LoadedConfig<isla_lib::bitvector::b64::B64> {
@@ -161,12 +179,18 @@ fn load_config(name: &str) -> isla_lib::config::LoadedConfig<isla_lib::bitvector
     use sha2::{Digest, Sha256};
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs").join(name);
-    let raw: toml::Value = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let merged = isla_lib::config::read_merged_config(&path).unwrap();
     // 用最小符号表走 -C 的加载入口，涵盖缺省寄存器和符号寄存器声明。
     let symbols: Vec<_> = ["PC", "bits", "sail_barrier", "Machine", "Supervisor", "User"]
         .into_iter()
-        .chain(raw["registers"]["defaults"].as_table().unwrap().keys().map(String::as_str))
-        .chain(raw["symbolic_registers"].as_table().unwrap().keys().map(String::as_str))
+        .chain(merged["registers"]["defaults"].as_table().unwrap().keys().map(String::as_str))
+        .chain(
+            merged
+                .get("symbolic_registers")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(|table| table.keys().map(String::as_str)),
+        )
         .map(zencode::encode)
         .collect();
     let mut symtab = Symtab::new();
@@ -175,9 +199,27 @@ fn load_config(name: &str) -> isla_lib::config::LoadedConfig<isla_lib::bitvector
     }
     let types = IRTypeInfo::new::<B64>(&[]);
     let loaded = crate::model_config::load(&mut Sha256::new(), path, None, &symtab, &types, &[]).unwrap();
-    assert_eq!(loaded.merged, raw, "{name} 的合并配置");
-    assert_eq!(loaded.merged.get("platform"), None, "{name} 兼容省略 [platform]");
+    assert_eq!(loaded.merged, merged, "{name} 的合并配置");
     loaded
+}
+
+#[test]
+fn fuzz_platform_configs_set_a_concrete_64_bit_pc() {
+    use isla_lib::{bitvector::BV, ir::Val};
+
+    for name in ["riscv64_xiangshan.toml", "riscv64_ara.toml"] {
+        let loaded = load_config(name);
+        let harness = &loaded.merged["platform"]["harness"];
+        assert_eq!(harness["payload_addr"].as_str(), Some("0x80001000"), "{name}");
+        assert_eq!(loaded.merged["registers"]["defaults"]["PC"].as_str(), Some("0x0000000080001000"), "{name}");
+        assert!(
+            matches!(
+                loaded.isa.default_registers.get(&loaded.isa.pc),
+                Some(Val::Bits(bits)) if bits.len() == 64 && bits.lower_u64() == 0x8000_1000
+            ),
+            "{name} 的 PC 必须加载为 64 位位向量"
+        );
+    }
 }
 
 #[test]
@@ -185,6 +227,7 @@ fn golden_legacy_platform_configs_parse_without_platform_section() {
     use crate::isarch::target::riscv::{pma::PmaSize, RiscvPlatformConfig};
 
     let fullsym = load_config("riscv64_xiangshan_fullsym.toml");
+    assert!(fullsym.merged.get("platform").is_none());
     let raw_regions = fullsym.merged["pma_regions"].as_array().unwrap();
     assert_eq!(raw_regions.len(), 9);
     assert_eq!(raw_regions[0]["base"].as_str(), Some("0x0000000000000000"));
@@ -223,6 +266,7 @@ fn golden_legacy_platform_configs_parse_without_platform_section() {
     }
 
     let generic = load_config("riscv64.toml");
+    assert!(generic.merged.get("platform").is_none());
     let platform = RiscvPlatformConfig::from_merged_toml(&generic.merged).unwrap();
     assert_eq!(platform.pma_regions, None);
     let generic_primops = &generic.merged["const_primops"];

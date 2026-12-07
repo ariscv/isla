@@ -30,6 +30,7 @@ top = "0x80ff0000"
 stride = "0x10"
 
 [registers.defaults]
+PC = "0x0000000080001000"
 pc_reset_address = "0x0000000080000000"
 
 [const_primops]
@@ -92,6 +93,7 @@ executable = "install/riscv-isa-sim/bin/spike"
 vlen_bits = 2048
 elen_bits = 64
 reserved = [0x80000000, 0x80100000]
+payload_addr = "0x80001000"
 ram_size = 0x01000000
 exit_address = 0xd0000000
 max_cycles = 2000000

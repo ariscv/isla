@@ -30,7 +30,7 @@ _start:
     li t1, 0
     li t2, 0
     li t3, 0
-{vector_setup}{registers}payload_ins:
+{vector_setup}{registers}{payload_entry}payload_ins:
     .4byte {instruction}
 after_test:
 {post_checks}    li a0, {retired}
