@@ -325,7 +325,7 @@ pub enum LengthRetry {
     VectorAccess,
     VectorUpdate,
     RegisterIndex { registers: usize },
-    MemoryAddress { index: usize, write: bool },
+    MemoryAddress { index: usize, access_bytes: u32 },
     ConstructorTag,
 }
 
@@ -453,7 +453,7 @@ impl IslaError for ExecError {
 }
 
 impl ExecError {
-    pub(crate) fn memory_address_retry(write: bool, tagged: bool, info: SourceLoc) -> Self {
+    pub(crate) fn memory_address_retry(write: bool, tagged: bool, access_bytes: u32, info: SourceLoc) -> Self {
         let operation = match (write, tagged) {
             (false, false) => "read_mem_address",
             (false, true) => "read_memt_address",
@@ -461,7 +461,7 @@ impl ExecError {
             (true, true) => "write_memt_address",
         };
         let index = if tagged { 1 } else { 2 };
-        Self::SymbolicLength(operation, info, LengthRetry::MemoryAddress { index, write })
+        Self::SymbolicLength(operation, info, LengthRetry::MemoryAddress { index, access_bytes })
     }
 
     pub fn query_failure(&self) -> Option<&SmtError> {

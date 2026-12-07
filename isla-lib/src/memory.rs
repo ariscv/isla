@@ -730,7 +730,7 @@ impl<B: BV> Memory<B> {
                 // 用目标地址解析区域，后端和读事件仍收到原始地址。
                 let (addr_exp, width) = self.symbolic_region_address(*address, solver);
                 let selected: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp, width).collect();
-                let split = || ExecError::memory_address_retry(false, tag, info);
+                let split = || ExecError::memory_address_retry(false, tag, bytes, info);
                 let needs_address = |region: &Region<B>| match region {
                     Region::Custom(..) => true,
                     Region::Constrained(..) => !callback_constrains || !array_reads,
@@ -952,7 +952,7 @@ impl<B: BV> Memory<B> {
             Val::Symbolic(symbol) => {
                 let callback_writes =
                     self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_writes());
-                let split = ExecError::memory_address_retry(true, tag.is_some(), info);
+                let split = ExecError::memory_address_retry(true, tag.is_some(), access_bytes, info);
                 match self.check_concrete_overlap(
                     *symbol,
                     access_bytes,

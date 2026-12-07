@@ -685,10 +685,15 @@ fn write_register_from_vector<'ir, B: BV>(
             }
         }
     };
-    if let Some(i) = concrete_index {
-        let reg = regs[i];
+    let concrete_reg = if let Some(i) = concrete_index {
+        let Some(&reg) = regs.get(i) else {
+            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
+        };
         writes.push((reg, None));
-    }
+        Some(reg)
+    } else {
+        None
+    };
 
     // 同一提交点交付寄存器后态和逐槽事件，两个结果使用各自的值及守卫。
     writes.retain(|(name, _)| !shared_state.untraced_registers.contains(name));
@@ -698,8 +703,8 @@ fn write_register_from_vector<'ir, B: BV>(
             solver.add_event_with_guard(Event::WriteReg(reg, Vec::new(), value.clone()), guard);
         }
     }
-    if let Some(i) = concrete_index {
-        updates.insert(regs[i], value);
+    if let Some(reg) = concrete_reg {
+        updates.insert(reg, value);
     }
     if let Some(access) = &mut local_state.speculative_access {
         for (reg, initial) in initials {
@@ -5460,13 +5465,8 @@ mod tests {
         use super::*;
 
         #[test]
-        fn 地址重试必须先拆分未固定的符号长度() {
-            for (write, tagged, op) in [
-                (false, false, "read_mem_address"),
-                (true, false, "write_mem_address"),
-                (false, true, "read_memt_address"),
-                (true, true, "write_memt_address"),
-            ] {
+        fn 读取必须在检查地址前拆分未固定的符号长度() {
+            for op in ["read_mem", "read_mem_ifetch", "read_mem_exclusive", "platform_read_memt"] {
                 crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                 let ctx = Context::new(Config::new());
                 let mut solver = Solver::<B64>::new(&ctx);
@@ -5481,17 +5481,21 @@ mod tests {
                     ),
                     info(),
                 );
-                let index = if tagged { 1 } else { 2 };
-                let mut operands = vec![Val::Unit; index + 2];
-                operands[index] = Val::Symbolic(address);
-                operands[index + 1] = Val::Symbolic(bytes);
+                let operands = if op == "platform_read_memt" {
+                    vec![Val::Unit, Val::Symbolic(address), Val::Symbolic(bytes)]
+                } else {
+                    vec![Val::Unit, Val::I128(64), Val::Symbolic(address), Val::Symbolic(bytes)]
+                };
                 let mut frame = make_frame(vec![Instr::End]);
                 frame.memory_mut().add_excluded_region(8..16);
+                let read = primop::variadic_primops()[op];
+                let error = read(operands.clone(), &mut solver, &mut frame, info()).unwrap_err();
+                assert!(matches!(error, ExecError::SymbolicNatural { symbol, .. } if symbol == bytes));
                 let state = TaskState::new();
                 let queue = Worker::new_lifo();
                 let mut fraction = Fraction::one();
                 assert!(symbolic_length::retry_symbolic_length(
-                    ExecError::memory_address_retry(write, tagged, info()),
+                    error,
                     &operands,
                     None,
                     TaskId::fresh(),
@@ -5521,35 +5525,6 @@ mod tests {
                     assert!(replay.check_sat_with(&equal, info()).is_sat().unwrap(), "{op} 不得丢弃剩余地址");
                 }
             }
-        }
-
-        #[test]
-        #[should_panic(expected = "内存访问重试必须提供长度或待写入数据")]
-        fn 缺少长度和数据时禁止假定单字节访问() {
-            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-            let ctx = Context::new(Config::new());
-            let mut solver = Solver::<B64>::new(&ctx);
-            let address = solver.declare_bitvector(64, info());
-            let operands = vec![Val::Unit, Val::I128(64), Val::Symbolic(address)];
-            let mut frame = make_frame(vec![Instr::End]);
-            frame.memory_mut().add_excluded_region(8..16);
-            let state = TaskState::new();
-            let queue = Worker::new_lifo();
-            let mut fraction = Fraction::one();
-            symbolic_length::retry_symbolic_length(
-                ExecError::memory_address_retry(false, false, info()),
-                &operands,
-                None,
-                TaskId::fresh(),
-                &mut fraction,
-                None,
-                &SingleForkSink { queue: &queue },
-                &mut frame,
-                &state,
-                &mut solver,
-                &empty_shared_state(),
-            )
-            .unwrap();
         }
 
         #[test]
@@ -5718,6 +5693,57 @@ mod tests {
         use super::*;
 
         #[test]
+        fn write_tag_retries_excluded_addresses_at_one_byte() {
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let address = solver.declare_bitvector(64, info());
+            solver.assert(smtlib::Exp::Bvult(Box::new(smtlib::Exp::Var(address)), Box::new(smtlib::bits64(4, 64))));
+            let address_name = test_name(580);
+            let mut frame = make_frame(vec![
+                Instr::PrimopVariadic(
+                    Loc::Id(RETURN),
+                    primop::variadic_primops()["platform_write_tag"],
+                    vec![Exp::Unit, Exp::Id(address_name), Exp::Bits(B64::zeros(1))],
+                    info(),
+                ),
+                Instr::End,
+            ]);
+            frame.vars_mut().insert(address_name, UVal::Init(Val::Symbolic(address)));
+            frame.memory_mut().add_excluded_region(2..4);
+            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(1));
+            let out = Mutex::new(Vec::new());
+            start_single(
+                frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+                &empty_shared_state(),
+                &out,
+                &|_, _, result, _, mut solver, out| {
+                    let finished = match result {
+                        Ok((Run::Finished(_), _)) => true,
+                        Err((ExecError::BadWrite(_), _)) => false,
+                        Err((error, _)) => panic!("标签写入出现意外错误：{error:?}"),
+                        Ok(_) => panic!("标签写入路径未正常结束"),
+                    };
+                    let candidates = finished.then(|| {
+                        (0..4)
+                            .filter(|&candidate| {
+                                let equal = smtlib::Exp::Eq(
+                                    Box::new(smtlib::Exp::Var(address)),
+                                    Box::new(smtlib::bits64(candidate, 64)),
+                                );
+                                solver.check_sat_with(&equal, info()).is_sat().unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    out.lock().unwrap().push(candidates);
+                },
+            );
+            let mut results = out.into_inner().unwrap();
+            results.sort();
+            assert_eq!(results, [None, Some(vec![0, 1])]);
+        }
+
+        #[test]
         fn 排除区间拆分必须保留完整合法地址域() {
             for (write, tagged, op) in [
                 (false, false, "read_mem_address"),
@@ -5725,7 +5751,7 @@ mod tests {
                 (false, true, "read_memt_address"),
                 (true, true, "write_memt_address"),
             ] {
-                for bytes in [Val::I128(4), Val::I64(4), Val::Bits(B64::new(4, 8))] {
+                for access_bytes in [2, 4, 8] {
                     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                     let ctx = Context::new(Config::new());
                     let mut solver = Solver::<B64>::new(&ctx);
@@ -5737,15 +5763,14 @@ mod tests {
                     let mut frame = make_frame(vec![Instr::End]);
                     frame.memory_mut().add_excluded_region(8..16);
                     let index = if tagged { 1 } else { 2 };
-                    let mut operands = vec![Val::Unit; index + 2];
+                    let mut operands = vec![Val::Unit; index + 1];
                     operands[index] = Val::Symbolic(address);
-                    operands[index + 1] = bytes.clone();
                     let state =
                         TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(1));
                     let queue = Worker::new_lifo();
                     let mut fraction = Fraction::one();
                     assert!(symbolic_length::retry_symbolic_length(
-                        ExecError::memory_address_retry(write, tagged, info()),
+                        ExecError::memory_address_retry(write, tagged, access_bytes, info()),
                         &operands,
                         None,
                         TaskId::fresh(),
@@ -5772,13 +5797,13 @@ mod tests {
                         );
                         assert_eq!(
                             solver.check_sat_with(&equal, info()).is_sat().unwrap(),
-                            candidate <= 4,
-                            "{op}，{bytes:?} 必须保留每个合法地址"
+                            candidate <= 8 - u64::from(access_bytes),
+                            "{op} 的 {access_bytes} 字节访问必须保留每个合法地址"
                         );
                         assert_eq!(
                             replay.check_sat_with(&equal, info()).is_sat().unwrap(),
-                            candidate > 4,
-                            "{op}，{bytes:?} 的剩余路径只能包含跨入排除区域的地址"
+                            candidate > 8 - u64::from(access_bytes),
+                            "{op} 的 {access_bytes} 字节访问的剩余路径只能包含跨入排除区域的地址"
                         );
                     }
                 }
@@ -5797,14 +5822,13 @@ mod tests {
                 frame.memory_mut().set_address_layout(8, crate::memory::MemoryByteOrder::Little);
                 frame.memory_mut().add_concrete_region(1..256, HashMap::new());
                 let index = if tagged { 1 } else { 2 };
-                let mut operands = vec![Val::Unit; index + 2];
+                let mut operands = vec![Val::Unit; index + 1];
                 operands[index] = Val::Symbolic(address);
-                operands[index + 1] = Val::I128(1);
                 let state = TaskState::new();
                 let queue = Worker::new_lifo();
                 let mut fraction = Fraction::one();
                 assert!(symbolic_length::retry_symbolic_length(
-                    ExecError::memory_address_retry(write, tagged, info()),
+                    ExecError::memory_address_retry(write, tagged, 1, info()),
                     &operands,
                     None,
                     TaskId::fresh(),
@@ -6034,15 +6058,14 @@ mod tests {
                     let mut frame = make_frame(vec![Instr::End]);
                     frame.memory_mut().add_region(region.clone());
                     let index = if tagged { 1 } else { 2 };
-                    let mut operands = vec![Val::Unit; index + 2];
+                    let mut operands = vec![Val::Unit; index + 1];
                     operands[index] = Val::Symbolic(address);
-                    operands[index + 1] = Val::I128(1);
                     let state =
                         TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(1));
                     let queue = Worker::new_lifo();
                     let mut fraction = Fraction::one();
                     assert!(symbolic_length::retry_symbolic_length(
-                        ExecError::memory_address_retry(write, tagged, info()),
+                        ExecError::memory_address_retry(write, tagged, 1, info()),
                         &operands,
                         None,
                         TaskId::fresh(),
@@ -6107,8 +6130,8 @@ mod tests {
             let queue = Worker::new_lifo();
             let mut fraction = Fraction::one();
             let result = symbolic_length::retry_symbolic_length(
-                ExecError::memory_address_retry(false, false, info()),
-                &[Val::Unit, Val::I128(64), Val::Symbolic(address), Val::I128(1)],
+                ExecError::memory_address_retry(false, false, 1, info()),
+                &[Val::Unit, Val::I128(64), Val::Symbolic(address)],
                 None,
                 TaskId::fresh(),
                 &mut fraction,
@@ -7888,6 +7911,39 @@ mod tests {
                     solver.rollback_transaction(transaction);
                 }
             }
+        }
+
+        #[test]
+        fn write_register_vector_deferred_fixed_index_out_of_bounds_returns_error() {
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let shared = empty_shared_state();
+            let mut frame = make_frame(vec![Instr::End]);
+            let info = info();
+            let regs: Vec<_> = (0..3).map(|i| test_name(100 + i)).collect();
+            for (i, reg) in regs.iter().enumerate() {
+                frame.regs_mut().insert(*reg, i == 0, UVal::Init(Val::Bits(B64::zeros(8))));
+            }
+            let index = solver.define_const(smtlib::bits64(3, 2), info);
+            let transaction = solver.start_transaction();
+            let result = solver.with_deferred_region_queries(|solver| {
+                write_register_from_vector(
+                    Val::Symbolic(index),
+                    Val::Bits(B64::new(1, 8)),
+                    Val::Vector(regs.into_iter().map(Val::Ref).collect()),
+                    cost::make_mut(&mut frame.local_state),
+                    &shared,
+                    solver,
+                    info,
+                )
+            });
+            assert!(matches!(
+                result,
+                Err(ExecError::Type(message, location))
+                    if message == "write_register_from_vector invalid index" && location == info
+            ));
+            solver.rollback_transaction(transaction);
         }
 
         #[test]

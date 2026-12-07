@@ -101,7 +101,6 @@ speculative_reject_reasons! {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RetryOperandKind {
     WriteWidth,
-    ReadWidth,
     Address,
     IntegerConversion,
     Condition,
