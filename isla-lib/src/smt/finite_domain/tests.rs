@@ -389,6 +389,61 @@ impl<B: BV> Solver<'_, B> {
 }
 
 #[test]
+fn projected_assertions_evict_only_the_first_inserted_position() {
+    let mut cache = prefix_index::ProjectedAssertions::default();
+    let entry = |value| prefix_index::ProjectedAssertion {
+        assignments: vec![(Sym::from_u32(0), bits64(value, 8))],
+        saw_floating_point: false,
+        excluded: false,
+    };
+    for position in 0..4096 {
+        cache.insert(position, entry(0));
+    }
+    for value in 1..=8 {
+        cache.insert(0, entry(value));
+    }
+    let first = cache.get(0).unwrap();
+    assert_eq!(first.len(), 8);
+    for (slot, value) in first.iter().zip(1..=8) {
+        assert_eq!(slot.assignments, entry(value).assignments);
+    }
+
+    cache.insert(4096, entry(0));
+    assert!(cache.get(0).is_none());
+    for position in 1..=4096 {
+        let slots = cache.get(position).unwrap_or_else(|| panic!("断言位置 {position} 应当命中"));
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].assignments, entry(0).assignments);
+    }
+}
+
+#[test]
+fn projected_assertions_remove_invalidated_positions_from_insertion_order() {
+    let mut cache = prefix_index::ProjectedAssertions::default();
+    let entry =
+        || prefix_index::ProjectedAssertion { assignments: Vec::new(), saw_floating_point: false, excluded: false };
+    cache.insert(4096, entry());
+    cache.insert(4095, entry());
+    cache.retain_prefix(4096);
+    assert!(cache.get(4096).is_none());
+    cache.insert(4096, entry());
+    for position in 0..4094 {
+        cache.insert(position, entry());
+    }
+    cache.insert(4094, entry());
+    assert!(cache.get(4095).is_none());
+    assert!(cache.get(4096).is_some());
+
+    cache.retain_prefix(0);
+    for position in (0..4096).rev() {
+        cache.insert(position, entry());
+    }
+    cache.insert(4096, entry());
+    assert!(cache.get(4095).is_none());
+    assert!(cache.get(4096).is_some());
+}
+
+#[test]
 fn projection_slices_definitions_and_assertions_by_anchor() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

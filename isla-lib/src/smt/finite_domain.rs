@@ -1309,7 +1309,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 .collect::<Vec<_>>()
                         });
                         if let (Some(index), Some(assigned)) = (cache_index, assignments.as_ref()) {
-                            if let Some(entry) = assertion_results.get(&index).and_then(|entries| {
+                            if let Some(entry) = assertion_results.get(index).and_then(|entries| {
                                 entries.iter().rev().find(|entry| {
                                     entry.saw_floating_point == self.floating_point_seen.get()
                                         && entry.assignments == *assigned
@@ -1334,19 +1334,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         let excluded = self.translate_exp(&substituted).structural_bool() == Some(false);
                         if let (Some(index), Some(assignments)) = (cache_index, assignments) {
                             if self.ctx.has_unbounded_rewriting() && !stopping() {
-                                // 每条普通断言只留最近八种赋值，长前缀至多保留 4096 个断言位置。
-                                if assertion_results.len() >= 4096 && !assertion_results.contains_key(&index) {
-                                    assertion_results.clear();
-                                }
-                                let entries = assertion_results.entry(index).or_default();
-                                if entries.len() == 8 {
-                                    entries.remove(0);
-                                }
-                                entries.push(prefix_index::ProjectedAssertion {
-                                    assignments,
-                                    saw_floating_point: self.floating_point_seen.get(),
-                                    excluded,
-                                });
+                                assertion_results.insert(
+                                    index,
+                                    prefix_index::ProjectedAssertion {
+                                        assignments,
+                                        saw_floating_point: self.floating_point_seen.get(),
+                                        excluded,
+                                    },
+                                );
                             }
                         }
                         if excluded {

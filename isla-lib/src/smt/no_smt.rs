@@ -184,20 +184,58 @@ impl<B: BV> Solver<'_, B> {
     }
 }
 
+type StructuralBoolKey = (Z3_ast, bool);
+
 // 每个 Context 独占表。键区分原生默认参数与 Isla 的三项 BV 参数。
 #[derive(Default)]
 pub(super) struct StructuralBoolCache {
-    entries: ahash::AHashMap<(Z3_ast, bool), (Option<bool>, Z3_ast)>,
+    entries: ahash::AHashMap<StructuralBoolKey, (Option<bool>, Z3_ast)>,
+    insertion_order: VecDeque<StructuralBoolKey>,
+}
+
+#[cfg(test)]
+thread_local! {
+    // 只记录交给缓存持有的引用。
+    static CACHED_AST_REFERENCES: Cell<usize> = const { Cell::new(0) };
 }
 
 impl StructuralBoolCache {
     pub(super) fn clear(&mut self, z3: Z3_context) {
+        self.insertion_order.clear();
         for ((input, _), (_, output)) in self.entries.drain() {
-            unsafe {
-                Z3_dec_ref(z3, input);
-                Z3_dec_ref(z3, output);
-            }
+            release_cached_asts(z3, input, output);
         }
+    }
+
+    fn insert(&mut self, input: Ast<'_>, default_params: bool, truth: Option<bool>, residual: &Ast<'_>) {
+        // 每个 Context 至多保留 16,384 对输入和残余引用。
+        const MAX_ENTRIES: usize = 16_384;
+        let z3 = input.ctx.z3_ctx;
+        let key = (input.z3_ast, default_params);
+        let output = residual.clone();
+        let previous = self.entries.insert(key, (truth, output.z3_ast));
+        std::mem::forget(input);
+        std::mem::forget(output);
+        #[cfg(test)]
+        CACHED_AST_REFERENCES.set(CACHED_AST_REFERENCES.get() + 2);
+        if let Some((_, output)) = previous {
+            release_cached_asts(z3, key.0, output);
+            return;
+        }
+        if self.entries.len() > MAX_ENTRIES {
+            let oldest = self.insertion_order.pop_front().unwrap();
+            let (_, output) = self.entries.remove(&oldest).unwrap();
+            release_cached_asts(z3, oldest.0, output);
+        }
+        self.insertion_order.push_back(key);
+    }
+}
+
+fn release_cached_asts(z3: Z3_context, input: Z3_ast, output: Z3_ast) {
+    for ast in [input, output] {
+        unsafe { Z3_dec_ref(z3, ast) };
+        #[cfg(test)]
+        CACHED_AST_REFERENCES.set(CACHED_AST_REFERENCES.get() - 1);
     }
 }
 
@@ -226,15 +264,7 @@ impl Ast<'_> {
         let input = self.clone();
         let truth = self.structural_bool_uncached();
         if self.ctx.has_unbounded_rewriting() && !crate::executor::program_control::stopping() {
-            // 每个 Context 只保留近期精确输入，限制键和值最多持有 32,768 个引用。
-            // 一个长根可产生大量唯一残余，不能把它们保留至整个 Context 退出。
-            const MAX_ENTRIES: usize = 16_384;
-            if cache.entries.len() >= MAX_ENTRIES {
-                cache.clear(z3);
-            }
-            unsafe { Z3_inc_ref(z3, self.z3_ast) };
-            std::mem::forget(input);
-            cache.entries.insert(key, (truth, self.z3_ast));
+            cache.insert(input, default_params, truth, self);
         }
         truth
     }
@@ -564,6 +594,44 @@ unsafe fn structural_comparison(ctx: &Context, ast: Z3_ast) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    #[test]
+    fn structural_bool_cache_evicts_only_the_first_inserted_key_and_releases_references() {
+        configure_tastic(Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let truth = Ast::mk_bool(&context, true);
+        let inputs: Vec<_> = (0..=16_384)
+            .map(|value| {
+                let bits = Ast::mk_bv_u64(&context, 16, value);
+                truth.mk_or(&bits.mk_eq(&bits))
+            })
+            .collect();
+        let default_params = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
+        let key = |index: usize| (inputs[index].z3_ast, default_params);
+
+        for input in &inputs[..16_384] {
+            assert_eq!(input.clone().structural_bool(), Some(true));
+        }
+        {
+            let mut cache = context.structural_bools.borrow_mut();
+            assert_eq!(cache.entries.len(), 16_384);
+            cache.insert(inputs[0].clone(), default_params, Some(true), &inputs[0]);
+            assert_eq!(CACHED_AST_REFERENCES.get(), 32_768);
+        }
+        let mut hit = inputs[0].clone();
+        assert_eq!(hit.structural_bool(), Some(true));
+        assert_eq!(hit.z3_ast, inputs[0].z3_ast);
+        assert_eq!(inputs[16_384].clone().structural_bool(), Some(true));
+
+        let mut cache = context.structural_bools.borrow_mut();
+        assert!(!cache.entries.contains_key(&key(0)));
+        for index in 1..=16_384 {
+            assert_eq!(cache.entries.get(&key(index)), Some(&(Some(true), truth.z3_ast)), "键 {index} 应当命中");
+        }
+        assert_eq!(CACHED_AST_REFERENCES.get(), 32_768);
+        cache.clear(context.z3_ctx);
+        assert_eq!(CACHED_AST_REFERENCES.get(), 0);
+    }
 
     #[test]
     fn range_walk_classifies_sign_concat_once() {
