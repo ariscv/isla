@@ -20,7 +20,7 @@ fn obligation_slice_keeps_only_referenced_abbreviations() {
         solver.defer_assertion(Exp::Var(second), info);
         let bad = solver.deferred_assertions.as_ref().unwrap().arm.obligations[0].bad;
         let (point, _) = solver.obligation_checkpoint(info);
-        let (slice, _, _) = point.obligation_slice(&Exp::Var(bad), 0);
+        let (slice, _) = point.obligation_slice(&Exp::Var(bad));
         let aliases: Vec<_> = slice
             .trace
             .as_ref()
@@ -532,7 +532,7 @@ fn obligation_replay_keeps_only_the_definition_cone() {
 }
 
 #[test]
-fn obligation_replay_follows_input_facts_to_a_fixed_point() {
+fn obligation_replay_keeps_all_input_facts_and_their_dependencies() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
@@ -553,7 +553,7 @@ fn obligation_replay_follows_input_facts_to_a_fixed_point() {
         assert_eq!(full_obligation_replay(solver, info), Unsat);
         let before = REPLAY_SMT_EVENTS.get();
         assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
-        assert_eq!(REPLAY_SMT_EVENTS.get() - before, 9);
+        assert_eq!(REPLAY_SMT_EVENTS.get() - before, 11);
         solver.rollback_transaction(root);
     });
 }
@@ -571,7 +571,11 @@ fn obligation_replay_preserves_a_disjoint_contradictory_fact() {
         solver.assert_region_input_fact(Exp::Var(unrelated));
         solver.assert_region_input_fact(Exp::Not(Box::new(Exp::Var(unrelated))));
         assert_eq!(full_obligation_replay(solver, info), Unsat);
-        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        TEST_CERTIFICATION_SEEDS.set(Some(Vec::new()));
+        let result = solver.check_deferred_assertions(info);
+        let seeds = TEST_CERTIFICATION_SEEDS.take().unwrap();
+        assert_eq!(result, Some(Unsat));
+        assert_eq!(seeds.len(), 1, "独立矛盾输入事实必须在首次重放中参与认证");
         solver.rollback_transaction(root);
     });
 }
@@ -581,9 +585,7 @@ fn frozen_nested_obligations_release_certification_contexts() {
     configure_tastic(Tactic::Qfaufbv);
     let info = SourceLoc::unknown();
     for no_smt in [false, true] {
-        for (disjoint_contradiction, unknown, expected_contexts) in
-            [(false, false, 1), (true, false, 2), (false, true, 1)]
-        {
+        for (disjoint_contradiction, unknown) in [(false, false), (true, false), (false, true)] {
             let mut config = Config::new();
             config.solver_options.no_smt = no_smt;
             let ctx = Context::new(config);
@@ -606,11 +608,10 @@ fn frozen_nested_obligations_release_certification_contexts() {
                 assert_eq!(state.arm.obligations.len(), 1);
                 let bad = Exp::Var(state.arm.obligations[0].bad);
                 let (point, _) = solver.obligation_checkpoint(info);
-                let (slice, _, omitted) = point.obligation_slice(&bad, state.arm.input_facts.len());
-                assert_eq!(omitted, if disjoint_contradiction { 2 } else { 0 });
-                // 参考认证始终从冻结点完整重放，省略事实的切片需单独看到反例。
+                let (slice, _) = point.obligation_slice(&bad);
+                let expected = (!no_smt).then_some(if disjoint_contradiction { Unsat } else { Sat });
                 let sliced = Solver::<B64>::from_arm_checkpoint(&ctx, slice).check_candidate_sat_with(&bad, info);
-                assert_eq!(sliced, if no_smt { None } else { Some(Sat) });
+                assert_eq!(sliced, expected);
                 let with_result = |verify: &mut dyn FnMut() -> Option<SmtResult>| {
                     if unknown && !no_smt {
                         test_queries::with_results([Some(Z3_L_UNDEF)], verify)
@@ -625,11 +626,7 @@ fn frozen_nested_obligations_release_certification_contexts() {
                 TEST_CERTIFICATION_SEEDS.set(Some(Vec::new()));
                 let actual = with_result(&mut || solver.check_deferred_assertions(info));
                 let seeds = TEST_CERTIFICATION_SEEDS.take().unwrap();
-                let expected_seeds = match (no_smt, disjoint_contradiction) {
-                    (true, _) => &[][..],
-                    (false, true) => &[Some(117), Some(117)],
-                    (false, false) => &[Some(117)],
-                };
+                let expected_seeds = if no_smt { &[][..] } else { &[Some(117)] };
                 assert_eq!(seeds, expected_seeds);
                 if no_smt {
                     assert_eq!((reference, actual), (None, None));
@@ -646,12 +643,11 @@ fn frozen_nested_obligations_release_certification_contexts() {
                         );
                     }
                 } else {
-                    let expected = Some(if disjoint_contradiction { Unsat } else { Sat });
                     assert_eq!(reference, expected);
                     assert_eq!(actual, expected);
                 }
                 let after = TEST_CONTEXT_LIFETIMES.get();
-                let expected_contexts = if no_smt { 0 } else { expected_contexts };
+                let expected_contexts = if no_smt { 0 } else { 1 };
                 assert_eq!((after.0 - before.0, after.1 - before.1), (expected_contexts, expected_contexts));
                 assert_eq!(solver.deferred_assertions.as_ref().unwrap().arm.obligations.len(), 1);
                 solver.rollback_transaction(root);
