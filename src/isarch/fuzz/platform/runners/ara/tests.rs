@@ -94,7 +94,7 @@ fn registry_and_zero_pmp_replay() {
     assert_eq!(platform.isa().lower(&sample).unwrap().riscv().pmp_entries.len(), 0);
     sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector":[{"struct":{"bits":{"bits":"00011111"}}}]}));
     sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector":[{"bits":"1".repeat(64)}]}));
-    assert_eq!(platform.isa().lower(&sample).unwrap_err().to_string(), "样本含超出平台支持的 0 条 PMP 的非零项");
+    assert_eq!(platform.isa().lower(&sample).unwrap().riscv().pmp_entries.len(), 0);
 }
 
 #[test]

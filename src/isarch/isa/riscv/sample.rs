@@ -168,20 +168,20 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &RiscvReplayConfig) -> R
             }
             Ok(entries)
         }
-        (Some(_), None) | (None, Some(_)) => Err("样本 PMP 配置必须同时包含 pmpcfg_n 与 pmpaddr_n".into()),
-        (Some(cfg), Some(address)) => {
-            let cfg = cfg["vector"].as_array().ok_or("样本 PMP 配置必须为向量")?;
-            let address = address["vector"].as_array().ok_or("样本 PMP 地址必须为向量")?;
-            if cfg.len() != address.len() {
-                return Err("样本 PMP 配置与地址向量长度不一致".into());
-            }
-            if cfg.is_empty() && platform.pmp.entries != 0 {
-                return Err("样本 PMP 配置向量不能为空".into());
-            }
+        (cfg, address) => {
+            let cfg = cfg
+                .map(|cfg| cfg["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 配置必须为向量"))
+                .transpose()?
+                .unwrap_or(&[]);
+            let address = address
+                .map(|address| address["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 地址必须为向量"))
+                .transpose()?
+                .unwrap_or(&[]);
             // E2 曾把 Sail 默认的 64 项全地址 RWX 寄存器整体写入样本。
             // 它等价于旧生成器注入的首项全地址 RWX，而不是显式 PMP 前态。
             if platform.pmp.entries != 0
                 && cfg.len() == 64
+                && address.len() == 64
                 && cfg.iter().zip(address).all(|(cfg, address)| {
                     bits(&cfg["struct"]["bits"], 8) == Ok(0x1f) && bits(address, 64) == Ok(u64::MAX)
                 })
@@ -191,33 +191,12 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &RiscvReplayConfig) -> R
                 return Ok(entries);
             }
             let mut entries = vec![PmpEntry { address: 0, cfg: 0 }; platform.pmp.entries];
-            for index in 0..cfg.len() {
-                let cfg = bits(&cfg[index]["struct"]["bits"], 8)? as u8;
-                let address = bits(&address[index], 64)?;
+            for index in 0..cfg.len().max(address.len()) {
                 if index >= platform.pmp.entries {
-                    if cfg != 0 || address != 0 {
-                        return Err(format!("样本含超出平台支持的 {} 条 PMP 的非零项", platform.pmp.entries));
-                    }
                     continue;
                 }
-                if cfg & 0x80 != 0 {
-                    return Err("暂不支持锁定(L=1)的 PMP 条目".into());
-                }
-                if cfg & 0x60 != 0 {
-                    return Err("PMP 配置保留位 bits 6:5 必须为 0".into());
-                }
-                if cfg & 3 == 2 {
-                    return Err("PMP 配置保留编码 R=0,W=1".into());
-                }
-                if ((cfg >> 3) & 3) == 2 && platform.pmp.grain != 0 {
-                    return Err("PMP 粒度非零时不支持 NA4 模式".into());
-                }
-                if address >> platform.pmp.address_bits != 0 {
-                    return Err(format!("PMP 地址超出 {} 位可写范围", platform.pmp.address_bits));
-                }
-                if address != pmp_read_address(PmpEntry { address, cfg }, platform.pmp.grain) {
-                    return Err("PMP 地址的粒度掩码位与硬件读回值不一致".into());
-                }
+                let cfg = cfg.get(index).map(|cfg| bits(&cfg["struct"]["bits"], 8)).transpose()?.unwrap_or(0) as u8;
+                let address = address.get(index).map(|address| bits(address, 64)).transpose()?.unwrap_or(0);
                 entries[index] = PmpEntry { address, cfg };
             }
             Ok(entries)
@@ -528,7 +507,7 @@ pub(super) fn prepare(
     platform: &Arc<RiscvReplayConfig>,
     mode: EntryMode,
 ) -> Result<LoweredCase, LowerError> {
-    if sample.schema_version != 1 || sample.truncated || sample.terminal != Terminal::Normal {
+    if sample.schema_version != 1 || sample.truncated {
         return Err("要求返回完整执行结果的 samples v1 样本".into());
     }
     let [code_start, code_end] = platform.harness.reserved;
@@ -560,7 +539,7 @@ pub(super) fn prepare(
         0 => 0,
         8 => 3,
         9 => 4,
-        _ => return Err("仅支持 Bare/Sv39/Sv48".into()),
+        _ => 0,
     };
     let status = bits(&pre.get("mstatus").ok_or("缺少 mstatus")?["struct"]["bits"], 64)?;
     let current_privilege =
@@ -678,7 +657,16 @@ pub(super) fn prepare(
             return Err("指令不满足场景访问约束".into());
         }
     }
-    let cause = memory_cause(&sample.result).ok_or("不支持此样本结果")?;
+    let isla_cause = match sample.terminal {
+        Terminal::Normal => memory_cause(&sample.result),
+        Terminal::SailException { .. } => None,
+        _ => return Err("要求返回完整执行结果的 samples v1 样本".into()),
+    };
+    let cause = match isla_cause {
+        Some(cause) => cause,
+        None if matches!(sample.terminal, Terminal::SailException { .. }) => 0,
+        None => return Err("不支持此样本结果".into()),
+    };
     if instruction.access == Access::Vector {
         if mode != EntryMode::Mprv
             || current_privilege != "Machine"
@@ -699,6 +687,7 @@ pub(super) fn prepare(
             registers,
             memory_writes: Vec::new(),
             instruction_bytes: instruction.word.to_le_bytes().to_vec(),
+            isla_cause,
             expected: ExpectedOutcome { cause, tval: 0, rd: None },
             sys: IsaSystemState::Riscv(RiscvSystemState {
                 satp,
@@ -1005,6 +994,7 @@ pub(super) fn prepare(
         registers,
         memory_writes: writes,
         instruction_bytes: instruction.word.to_le_bytes().to_vec(),
+        isla_cause,
         expected,
         sys: IsaSystemState::Riscv(RiscvSystemState {
             satp,

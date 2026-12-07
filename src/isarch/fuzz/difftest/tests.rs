@@ -588,6 +588,10 @@ fn observer_separates_guided_dut_cause_from_independent_nemu() {
     let good = json!({"agree":true,"bucket":"agree","abort":false});
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x80 mcause=13\n";
     assert_eq!(super::observe::observe_run(&symbols, 13, &good, &trace, log)["isla_consistent_side"], "both");
+    assert_eq!(
+        super::observe::observe_run_with_isla_cause(&symbols, None, &good, &trace, log)["isla_consistent_side"],
+        "both"
+    );
     trace[1]["pc"] = json!(104);
     trace[1]["mcause"] = json!(5);
     let observation = super::observe::observe_run(&symbols, 13, &good, &trace, log);
@@ -637,6 +641,7 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x90 mcause=5 mtval=0x1001 mepc=0x50\n";
     generated.riscv_mut().instruction.access = testcase::Access::Load;
     generated.expected.cause = 4;
+    generated.isla_cause = Some(4);
     for (width, va, pc, expected) in [
         (4, 0x2000_0004, 80, Value::Null),
         (4, 0x2000_0006, 80, json!("misaligned_access_fault_priority")),
