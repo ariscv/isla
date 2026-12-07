@@ -233,7 +233,7 @@ fn region_consumer_known_domain_joins_native_widths() {
 }
 
 #[test]
-fn region_consumer_preserves_candidate_assertion_failure() {
+fn region_consumer_drops_failed_assertions() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     for strategy in strategies() {
         let context = Context::new(Config::new());
@@ -265,14 +265,13 @@ fn region_consumer_preserves_candidate_assertion_failure() {
                 assert!(solver.check_sat(info()).is_sat().unwrap());
                 outcomes.lock().unwrap().push(match result {
                     Ok((Run::Finished(Val::Bool(true)), _)) => true,
-                    Err((ExecError::AssertionFailure(Some(message), _), _)) if message == "32" => false,
                     _ => panic!("意外的候选出口"),
                 });
             },
         );
         let mut outcomes = outcomes.into_inner().unwrap();
         outcomes.sort_unstable();
-        assert_eq!(outcomes, [false, true], "{strategy:?}");
+        assert_eq!(outcomes, [true], "{strategy:?}");
     }
 }
 

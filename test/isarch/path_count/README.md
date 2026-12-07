@@ -12,7 +12,7 @@ bound 22
 
 Sail 和 RISC-V 场景均使用执行器的前缀压缩。
 
-isarch 摘要还给出 `path-count.terminal-paths`。终态包括正常返回、`exit`、未捕获异常和断言失败。路径合并的叶子树由 `test-path-merge` 的形状判定。场景元数据和路径数期望表拒绝已删除的路径数字段。
+isarch 摘要还给出 `path-count.terminal-paths`。正常返回、`exit`、未捕获异常和已交付的执行错误计入终态。失败断言直接判死当前路径。路径合并的叶子树由 `test-path-merge` 的形状判定。场景元数据和路径数期望表拒绝已删除的路径数字段。
 
 `bound` 由 `[execution_limits.path_merge.enumeration]` 的 `enabled = true` 和 `mode = "bound"` 启用。算法见 [BOUNDS.md](BOUNDS.md)。DAG 缓存读回时也输出 `[PATH_COUNT]`。结构展开直接读取守卫记录，`bound` 会重放每条已保存路径的检查点。缓存计数范围是缓存内保存的终态。
 

@@ -72,6 +72,67 @@ fn paths(instrs: Vec<Instr<Name, B64>>, shared: &SharedState<'static, B64>, inpu
     paths_with_memory(instrs, shared, inputs, merge, crate::memory::Memory::new())
 }
 
+#[test]
+fn false_sail_assertions_drop_the_path_without_delivering_an_error() {
+    use crate::config::MergeStrategy;
+    let shared = empty_shared_state();
+    let context = Context::new(Config::new());
+    for strategy in [None, Some(MergeStrategy::Recursive), Some(MergeStrategy::Flat)] {
+        for assertion in [primop::optimistic_assert::<B64> as primop::Binary<B64>, primop::pessimistic_assert::<B64>] {
+            for with_assertion_arm in [false, true] {
+                let assertion = Instr::PrimopBinary(
+                    Loc::Id(RETURN),
+                    assertion,
+                    Exp::Bool(false),
+                    Exp::String("discarded".into()),
+                    info(),
+                );
+                let instructions = if with_assertion_arm {
+                    vec![
+                        Instr::Jump(input(0), 3, info()),
+                        Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
+                        Instr::Goto(4),
+                        assertion,
+                        Instr::End,
+                    ]
+                } else {
+                    vec![assertion, Instr::End]
+                };
+                let mut frame = make_frame(instructions);
+                let mut solver = Solver::new(&context);
+                let branch = solver.declare_const(smtlib::Ty::Bool, info());
+                frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
+                let mut limits = ExecutionLimits::default().with_path_merging(strategy.is_some());
+                if let Some(strategy) = strategy {
+                    limits.merge_strategy = strategy;
+                }
+                let state = TaskState::new().with_execution_limits(limits);
+                let counts = Mutex::new([0, 0, 0]);
+                start_single(
+                    frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+                    &shared,
+                    &counts,
+                    &|_, _, result, _, _, counts| {
+                        let mut counts = counts.lock().unwrap();
+                        match result {
+                            Ok((Run::Finished(Val::Unit), _)) => counts[0] += 1,
+                            Ok((Run::Dead, _)) => counts[1] += 1,
+                            Err(_) => counts[2] += 1,
+                            _ => panic!("意外执行结果"),
+                        }
+                    },
+                );
+                let expected = match (with_assertion_arm, strategy) {
+                    (false, _) => [0, 1, 0],
+                    (true, None) => [1, 1, 0],
+                    (true, Some(_)) => [1, 0, 0],
+                };
+                assert_eq!(counts.into_inner().unwrap(), expected, "{strategy:?} arm={with_assertion_arm}");
+            }
+        }
+    }
+}
+
 fn paths_with_memory(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
@@ -174,7 +235,7 @@ fn paths_with_solver_state_in_order(
                 Some(SmtResult::Unsat) => (),
                 result => panic!("完成路径的可满足性查询失败：{result:?}"),
             },
-            Ok((Run::Dead, _)) | Err((ExecError::AssertionFailure(..), _)) => (),
+            Ok((Run::Dead, _)) => (),
             Err((ExecError::Type(..), _)) if matches!(solver.check_candidate_sat(info()), Some(SmtResult::Unsat)) => (),
             Err((ExecError::Type(..), _)) if collect_type_errors => {
                 output.lock().unwrap().1 += 1;
@@ -2651,8 +2712,8 @@ fn region_error_for_case(case: &str) -> ExecError {
     if case == "timeout" {
         return ExecError::Timeout;
     }
-    if case == "assertion" {
-        return ExecError::AssertionFailure(None, info());
+    if case == "type" {
+        return ExecError::Type("区域错误测试".into(), info());
     }
     ExecError::Smt(crate::error::SmtError::NoSmt { reason: "test", source_loc: info() })
 }
@@ -2660,7 +2721,6 @@ fn region_error_for_case(case: &str) -> ExecError {
 #[test]
 fn region_merge_force_and_adaptive_errors() {
     if let Ok(case) = std::env::var("ISLA_REGION_ERROR_CASE") {
-        crate::config::RegionOptions { arm_error_leaf: false, ..Default::default() }.configure();
         let mut shared = empty_shared_state();
         let root = shared.symtab.intern("zf2errors");
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -2715,7 +2775,7 @@ fn region_merge_force_and_adaptive_errors() {
         return;
     }
     for force in [true, false] {
-        for case in ["timeout", "smt", "assertion"] {
+        for case in ["timeout", "smt", "type"] {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -2740,7 +2800,7 @@ fn region_merge_force_and_adaptive_errors() {
                 let reason = match case {
                     "timeout" => "SpeculativeRejectReason::PathTimeout",
                     "smt" => "SpeculativeRejectReason::UnknownDeferredMode",
-                    "assertion" => "SpeculativeRejectReason::SymbolicAssertion",
+                    "type" => "SpeculativeRejectReason::IncompatibleState",
                     _ => unreachable!("未定义的区域错误用例"),
                 };
                 assert_eq!(diagnostic["reason"], reason);
@@ -6040,38 +6100,6 @@ fn unify_characterization_region_exit_in_both_modes() {
 
 #[path = "prune_constant_branch_tests.rs"]
 mod prune_constant_branch_tests;
-// 子进程只通过测试名称选择模式，不引入运行时环境变量。
-#[test]
-fn arm_error_leaf_modes() {
-    for mode in [
-        "normal",
-        "immediate_live",
-        "pmp_live",
-        "deferred_dead",
-        "deferred_live",
-        "nosmt",
-        "flat",
-        "disabled",
-        "structural_dead",
-        "rollback",
-    ] {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("executor::tests::region_merge_tests::arm_error_leaf_{mode}_child"),
-                "--ignored",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{mode}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-}
 #[test]
 fn arm_error_leaf_batches_check_each_full_guard_and_release_native_state() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -6142,197 +6170,6 @@ fn arm_error_leaf_batch_child() {
             assert!(solver.check_arm_error(input, &entry, loc, batch).unwrap().is_unknown());
         });
     }
-}
-
-fn arm_error_leaf_fixture(mode: &str) {
-    crate::config::RegionOptions {
-        arm_error_leaf: mode != "disabled",
-        defer_exit_check: mode.starts_with("deferred"),
-        no_smt: mode == "nosmt",
-        ..Default::default()
-    }
-    .configure();
-    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.no_smt = ["nosmt", "flat", "structural_dead", "rollback"].contains(&mode);
-    let ctx = Context::new(config);
-    let mut solver = Solver::<B64>::new(&ctx);
-    let pmpcfg = (mode == "pmp_live").then(|| solver.declare_bitvector(8, info()));
-    let condition = if let Some(pmpcfg) = pmpcfg {
-        use smtlib::Exp::{Eq, Extract, Not, Var};
-        let matches_mode =
-            |value| Eq(Box::new(Extract(4, 3, Box::new(Var(pmpcfg)))), Box::new(smtlib::bits64(value, 2)));
-        // 排除 TOR，保留在 G >= 1 时触发模型断言的 NA4 具体值。
-        solver.assert(Not(Box::new(matches_mode(1))));
-        solver.define_const(matches_mode(2), info())
-    } else if mode == "structural_dead" {
-        solver.define_const(smtlib::Exp::Bool(false), info())
-    } else {
-        solver.declare_const(smtlib::Ty::Bool, info())
-    };
-    if !["immediate_live", "pmp_live", "deferred_live", "nosmt", "flat"].contains(&mode) {
-        solver.assert(smtlib::Exp::Not(Box::new(smtlib::Exp::Var(condition))));
-    }
-    let read = |address| {
-        Instr::PrimopVariadic(
-            Loc::Id(test_name(999)),
-            primop::variadic_primops()["platform_read_mem"],
-            vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(address, 64)), Exp::I128(1)],
-            info(),
-        )
-    };
-    let mut frame = make_frame(vec![
-        Instr::Jump(input(0), 4, info()),
-        read(0x1000),
-        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
-        Instr::Goto(7),
-        read(0x1008),
-        if pmpcfg.is_some() {
-            Instr::Exit(ExitCause::AssertionFailure, info())
-        } else {
-            Instr::PrimopUnary(Loc::Id(RETURN), primop::not_bool::<B64>, Exp::I128(1), info())
-        },
-        Instr::Goto(7),
-        Instr::End,
-    ]);
-    frame.memory_mut().add_symbolic_region(0x1000..0x1010);
-    frame.vars_mut().insert(test_name(999), UVal::Uninit(&Ty::Bits(8)));
-    frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
-    if mode == "rollback" {
-        // 先缓冲 then 的失败叶子，再由 else 的未实现调用触发整体拒绝。
-        // 使用已分类的真实原语构成错误，拒绝用运行时控制信号直接传给白名单。
-        let mut instrs = frame.instrs.to_vec();
-        instrs[1] = Instr::Copy(Loc::Id(RETURN), Exp::Id(test_name(7777)), info());
-        frame.instrs = Box::leak(instrs.into_boxed_slice());
-    }
-    let mut shared = empty_shared_state();
-    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    if mode == "flat" {
-        limits.merge_strategy = crate::config::MergeStrategy::Flat;
-    }
-    let state = TaskState::new().with_execution_limits(limits);
-    let queue = Worker::new_lifo();
-    let sink = SingleForkSink { queue: &queue };
-    let stats_sink = stats::StatsForkSink { inner: &sink, stats: &shared.execution_stats };
-    let result = region_merge::try_region(
-        condition,
-        4,
-        0,
-        TaskId::fresh(),
-        &mut Fraction::one(),
-        PathTimeout::unlimited(),
-        None,
-        &stats_sink,
-        &mut frame,
-        &state,
-        &shared,
-        &mut solver,
-        info(),
-    )
-    .unwrap();
-    if ["immediate_live", "pmp_live", "deferred_live", "nosmt", "flat"].contains(&mode) {
-        assert!(matches!(result, region_merge::RegionResult::Merged));
-        let leaf = queue.pop().expect("可达失败必须保留为独立错误叶");
-
-        assert!(matches!(leaf.fork_cond, Some((_, Event::Fork(_, _, 0, _)))), "失败前沿须走真实分叉提交接口");
-        let error_frame = unfreeze_frame(&leaf.frame);
-        if pmpcfg.is_some() {
-            assert!(matches!(error_frame.arm_error(), Some(ExecError::AssertionFailure(..))));
-        } else {
-            assert!(matches!(error_frame.arm_error(), Some(ExecError::Type(..))));
-        }
-        assert_eq!(error_frame.arm_error_certified(), matches!(mode, "immediate_live" | "pmp_live" | "deferred_live"));
-        assert_ne!(error_frame.path_signature(), frame.path_signature(), "失败与正常前沿签名不可相同");
-        let checked_context = Context::new(Config::new());
-        let mut replay = Solver::from_checkpoint(&checked_context, leaf.checkpoint);
-        let addresses = |solver: &Solver<B64>| {
-            solver
-                .trace()
-                .to_vec()
-                .iter()
-                .filter_map(|event| match event {
-                    Event::ReadMem { address: Val::Bits(address), .. } => Some(address.lower_u64()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(addresses(&solver), [0x1000]);
-        assert_eq!(addresses(&replay), [0x1008]);
-        // 独立快照不应被正常域的 !condition 排除。
-        assert!(replay.check_sat(info()).is_sat().unwrap());
-        if let Some(pmpcfg) = pmpcfg {
-            let na4_config = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(pmpcfg)), Box::new(smtlib::bits64(0x10, 8)));
-            assert!(replay.check_sat_with(&na4_config, info()).is_sat().unwrap());
-        }
-        assert!(replay
-            .check_sat_with(&smtlib::Exp::Not(Box::new(smtlib::Exp::Var(condition))), info())
-            .is_unsat()
-            .unwrap());
-        assert!(queue.is_empty());
-    } else if ["normal", "deferred_dead", "structural_dead"].contains(&mode) {
-        assert!(matches!(result, region_merge::RegionResult::Merged), "不可行错误臂应在出口丢弃");
-        assert!(queue.is_empty());
-    } else {
-        assert!(matches!(result, region_merge::RegionResult::Rejected), "关闭错误叶或整次事务拒绝时不交付缓冲错误");
-        assert!(queue.is_empty());
-        assert_eq!(frame.pc, 0);
-    }
-}
-#[test]
-#[ignore]
-fn arm_error_leaf_normal_child() {
-    arm_error_leaf_fixture("normal")
-}
-#[test]
-#[ignore]
-fn arm_error_leaf_immediate_live_child() {
-    arm_error_leaf_fixture("immediate_live")
-}
-
-#[test]
-#[ignore]
-fn arm_error_leaf_pmp_live_child() {
-    arm_error_leaf_fixture("pmp_live")
-}
-
-#[test]
-#[ignore]
-fn arm_error_leaf_deferred_dead_child() {
-    arm_error_leaf_fixture("deferred_dead")
-}
-#[test]
-#[ignore]
-fn arm_error_leaf_deferred_live_child() {
-    arm_error_leaf_fixture("deferred_live")
-}
-#[test]
-#[ignore]
-fn arm_error_leaf_nosmt_child() {
-    arm_error_leaf_fixture("nosmt")
-}
-#[test]
-#[ignore]
-fn arm_error_leaf_disabled_child() {
-    arm_error_leaf_fixture("disabled")
-}
-
-#[test]
-#[ignore]
-fn arm_error_leaf_structural_dead_child() {
-    arm_error_leaf_fixture("structural_dead")
-}
-
-#[test]
-#[ignore]
-fn arm_error_leaf_rollback_child() {
-    arm_error_leaf_fixture("rollback")
-}
-
-#[test]
-#[ignore]
-fn arm_error_leaf_flat_child() {
-    arm_error_leaf_fixture("flat")
 }
 
 #[path = "region_concrete_values_tests.rs"]
@@ -6419,12 +6256,11 @@ mod region_prefix_commit_tests;
 
 // 错误臂在赋值点展开写事件；只有可达错误叶能交付该事件。
 #[test]
-fn overlay_error_snapshot_only_publishes_reachable_writes() {
-    if !run_in_diagnostics_process(concat!(module_path!(), "::overlay_error_snapshot_only_publishes_reachable_writes"))
-    {
+fn overlay_execution_error_only_reports_reachable_writes() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::overlay_execution_error_only_reports_reachable_writes")) {
         return;
     }
-    crate::config::RegionOptions { arm_error_leaf: true, defer_exit_check: true, ..Default::default() }.configure();
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     for live in [false, true] {
@@ -6462,29 +6298,31 @@ fn overlay_error_snapshot_only_publishes_reachable_writes() {
         frame.regs_mut().insert(reg, false, UVal::Init(base));
         let limits = ExecutionLimits::default().with_path_merging(true);
         let state = TaskState::new().with_execution_limits(limits);
-        let queue = Worker::new_lifo();
-        let result = region_merge::try_region(
-            branch,
-            3,
-            0,
-            TaskId::fresh(),
-            &mut Fraction::one(),
-            PathTimeout::unlimited(),
-            None,
-            &SingleForkSink { queue: &queue },
-            &mut frame,
-            &state,
+        let outcomes = Mutex::new((0, Vec::new()));
+        start_single(
+            frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
             &shared,
-            &mut solver,
-            info(),
-        )
-        .unwrap();
-        assert!(matches!(result, region_merge::RegionResult::Merged));
-        assert!(!solver.trace().events_with_guards_rev().any(|(event, _)| matches!(event, Event::WriteReg(..))));
-        if live {
-            let task = queue.pop().expect("可达错误叶必须提交");
-            let mut failed = unfreeze_frame(&task.frame);
-            let trace = task.checkpoint.trace().as_ref().unwrap().to_vec();
+            &outcomes,
+            &|_, _, result, _, mut solver, output| {
+                let mut output = output.lock().unwrap();
+                match result {
+                    Ok((Run::Finished(Val::Bool(false)), _)) => {
+                        output.0 += 1;
+                        assert!(!solver
+                            .trace()
+                            .events_with_guards_rev()
+                            .any(|(event, _)| matches!(event, Event::WriteReg(..))));
+                    }
+                    Err((ExecError::Type(..), frame)) => output.1.push((frame, checkpoint(&mut solver))),
+                    _ => panic!("意外执行结果"),
+                }
+            },
+        );
+        let (normal, errors) = outcomes.into_inner().unwrap();
+        assert_eq!(normal, 1);
+        assert_eq!(errors.len(), usize::from(live));
+        for (mut failed, point) in errors {
+            let trace = point.trace().as_ref().unwrap().to_vec();
             let writes: Vec<_> = trace
                 .iter()
                 .filter_map(|ev| match ev {
@@ -6493,7 +6331,7 @@ fn overlay_error_snapshot_only_publishes_reachable_writes() {
                 })
                 .collect();
             let [Val::Vector(slots)] = writes.as_slice() else { panic!("写事件必须保存一条普通向量") };
-            let mut restored = Solver::from_checkpoint(&ctx, task.checkpoint);
+            let mut restored = Solver::from_checkpoint(&ctx, point);
             failed.regs_mut().materialize_post_state(&mut restored, info());
             assert_eq!(failed.regs().get_last_if_initialized(reg).unwrap(), &writes[0]);
             assert_eq!(restored.get_cycle_count(), 1, "错误叶须保留入口周期");
@@ -6504,7 +6342,6 @@ fn overlay_error_snapshot_only_publishes_reachable_writes() {
                 assert!(restored.check_sat_with(&diff, info()).is_unsat().unwrap());
             }
         }
-        assert!(queue.is_empty());
     }
 }
 
@@ -6580,7 +6417,6 @@ fn zero_announcement_after_join_preserves_members() {
                             Ok((Run::Finished(v), _)) => ("normal", Some(v)),
                             Ok((Run::Exit, _)) => ("zero", None),
                             Ok((Run::Dead, _)) => ("dead", None),
-                            Err((ExecError::AssertionFailure(..), _)) => ("assert", None),
                             _ => panic!("意外结果"),
                         };
                         let mut rows = collected.lock().unwrap();
@@ -6610,14 +6446,18 @@ fn zero_announcement_after_join_preserves_members() {
                 let (calls, outcomes) = collected.into_inner().unwrap();
                 for (mask, kinds) in outcomes.iter().enumerate() {
                     let announced = (start == 3 || mask & 1 != 0) && mask & 4 != 0;
-                    let expected = if announced && mask & 8 == 0 {
-                        "zero"
+                    let expected: &[_] = if announced && mask & 8 == 0 {
+                        &["zero"]
                     } else if assert_after && announced && mask & 2 == 0 {
-                        "assert"
+                        &[]
                     } else {
-                        "normal"
+                        &["normal"]
                     };
-                    assert_eq!(kinds, &[expected], "mode={mode}, mask={mask}, assert_after={assert_after}");
+                    assert_eq!(
+                        kinds.iter().copied().filter(|kind| *kind != "dead").collect::<Vec<_>>(),
+                        expected,
+                        "mode={mode}, mask={mask}, assert_after={assert_after}"
+                    );
                 }
                 assert_eq!(
                     calls.iter().filter(|kind| **kind == "zero").count(),

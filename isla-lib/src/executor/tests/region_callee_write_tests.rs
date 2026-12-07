@@ -2,7 +2,7 @@ use super::*;
 use crate::smt::{test_queries::with_solver_options, SolverOptions};
 
 #[test]
-fn region_register_writes_rollback_and_keep_error_leaf_order() {
+fn region_register_writes_discard_the_dead_assertion_arm() {
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
         for no_smt in [false, true] {
             let mut shared = empty_shared_state();
@@ -46,17 +46,10 @@ fn region_register_writes_rollback_and_keep_error_leaf_order() {
                     &shared,
                     &output,
                     &|_, _, result, _, solver, output| {
-                        let failed = match result {
-                            Ok((Run::Finished(_), frame)) => {
-                                assert!(frame.region_merge_records().iter().any(|record| record.branch_pc == 0));
-                                false
-                            }
-                            Err((ExecError::AssertionFailure(..), frame)) => {
-                                assert!(frame.arm_error().is_some(), "断言失败须从区域事务交付");
-                                true
-                            }
-                            _ => panic!("区域必须交付正常或断言失败结果"),
+                        let Ok((Run::Finished(_), frame)) = result else {
+                            panic!("只应交付正常区域结果");
                         };
+                        assert!(frame.region_merge_records().iter().any(|record| record.branch_pc == 0));
                         let mut writes = solver
                             .trace()
                             .events_with_guards_rev()
@@ -69,16 +62,14 @@ fn region_register_writes_rollback_and_keep_error_leaf_order() {
                             })
                             .collect::<Vec<_>>();
                         writes.reverse();
-                        output.lock().unwrap().push((failed, writes));
+                        output.lock().unwrap().push(writes);
                     },
                 )
             });
             let mut rows = output.into_inner().unwrap();
-            rows.sort_by_key(|(failed, _)| *failed);
-            let [(false, normal), (true, failed)] = rows.as_mut_slice() else {
-                panic!("预期一个正常路径和一个错误叶，实际为 {rows:?}");
+            let [normal] = rows.as_mut_slice() else {
+                panic!("预期一条正常路径，实际为 {rows:?}");
             };
-            assert_eq!(failed, &[2, 4], "{strategy:?}, no_smt={no_smt}");
             normal.sort_unstable();
             assert_eq!(normal, &[1, 2, 3, 5], "{strategy:?}, no_smt={no_smt}");
         }

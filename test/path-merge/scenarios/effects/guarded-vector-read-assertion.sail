@@ -4,7 +4,7 @@
 // inputs = { path_index = 1, path_value = 2, path_check = 1 }
 // assertion_inputs = []
 // report_native_checks = { line = 53, count = 0 }
-// path_merge = { arm_error_leaf = true, defer_exit_check = true }
+// path_merge = { defer_exit_check = true }
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [0, 0, 1], values = { out_value = "#b00" }, accesses = [] },

@@ -342,7 +342,6 @@ pub(crate) fn assume<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) 
     }
 }
 
-// If the assertion can succeed, it will
 pub(crate) fn is_assertion<B: BV>(f: Binary<B>) -> bool {
     [optimistic_assert::<B> as Binary<B>, pessimistic_assert::<B> as Binary<B>]
         .iter()
@@ -351,80 +350,39 @@ pub(crate) fn is_assertion<B: BV>(f: Binary<B>) -> bool {
 
 pub(crate) fn optimistic_assert<B: BV>(
     x: Val<B>,
-    message: Val<B>,
+    _: Val<B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let _scope = crate::executor::stats::region_progress::QueryScope::enter("assertion");
-    let message = match message {
-        Val::String(message) => Some(message),
-        _ => None,
-    };
-    if let Val::Symbolic(v) = &x {
-        if solver.defer_symbolic_assertion(Exp::Var(*v), info) {
-            return Ok(Val::Unit);
-        }
-    }
-
     match x {
-        Val::Symbolic(v) => {
-            let test_true = Box::new(Exp::Var(v));
-            let can_be_true = solver.check_sat_with(&test_true, info).is_sat()?;
-            if can_be_true {
-                solver.add(Def::Assert(Exp::Var(v)));
-                Ok(Val::Unit)
-            } else {
-                Err(ExecError::AssertionFailure(message, info))
+        Val::Bool(true) => Ok(Val::Unit),
+        Val::Bool(false) => Err(ExecError::SolverDroppedPath),
+        Val::Symbolic(v) if solver.is_bool(v) => {
+            let condition = Exp::Var(v);
+            let known = solver.structural_bool(&condition);
+            if known == Some(false) {
+                return Err(ExecError::SolverDroppedPath);
             }
-        }
-        Val::Bool(b) => {
-            if b {
-                Ok(Val::Unit)
-            } else {
-                Err(ExecError::AssertionFailure(message, info))
+            if known.is_none() && solver.validates_candidates() && !solver.region_queries_deferred() {
+                let _scope = crate::executor::stats::region_progress::QueryScope::enter("assertion");
+                if solver.check_sat_with(&condition, info).is_unsat()? {
+                    return Err(ExecError::SolverDroppedPath);
+                }
             }
+            solver.assert(condition);
+            Ok(Val::Unit)
         }
-        _ => Err(ExecError::Type(format!("optimistic_assert {:?}", &x), info)),
+        _ => Err(ExecError::Type(format!("assert {:?}", &x), info)),
     }
 }
 
-// If the assertion can fail, it will
 pub(crate) fn pessimistic_assert<B: BV>(
     x: Val<B>,
     message: Val<B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let _scope = crate::executor::stats::region_progress::QueryScope::enter("assertion");
-    let message = match message {
-        Val::String(message) => Some(message),
-        _ => None,
-    };
-    if let Val::Symbolic(v) = &x {
-        if solver.defer_symbolic_assertion(Exp::Var(*v), info) {
-            return Ok(Val::Unit);
-        }
-    }
-
-    match x {
-        Val::Symbolic(v) => {
-            let test_false = Exp::Not(Box::new(Exp::Var(v)));
-            let can_be_false = solver.check_sat_with(&test_false, info).is_sat()?;
-            if can_be_false {
-                Err(ExecError::AssertionFailure(message, info))
-            } else {
-                Ok(Val::Unit)
-            }
-        }
-        Val::Bool(b) => {
-            if b {
-                Ok(Val::Unit)
-            } else {
-                Err(ExecError::AssertionFailure(message, info))
-            }
-        }
-        _ => Err(ExecError::Type(format!("pessimistic_assert {:?}", &x), info)),
-    }
+    optimistic_assert(x, message, solver, info)
 }
 
 // Conversion functions
@@ -7090,6 +7048,50 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn sail_assertions_add_only_the_positive_constraint() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        for assertion in [optimistic_assert::<B64> as Binary<B64>, pessimistic_assert::<B64>] {
+            for message in ["first message", "second message"] {
+                let mut solver = Solver::new(&ctx);
+                let condition = solver.declare_const(Ty::Bool, info);
+                assert_eq!(
+                    assertion(Val::Symbolic(condition), Val::String(message.into()), &mut solver, info).unwrap(),
+                    Val::Unit
+                );
+                let constraints: Vec<_> = solver
+                    .trace()
+                    .to_vec()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        Event::Smt(Def::Assert(exp), _, _) => Some(exp.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(constraints, vec![Exp::Var(condition)]);
+            }
+        }
+    }
+
+    #[test]
+    fn sail_assertions_drop_false_conditions_without_certification() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        for assertion in [optimistic_assert::<B64> as Binary<B64>, pessimistic_assert::<B64>] {
+            let mut solver = Solver::new(&ctx);
+            let false_symbol = solver.define_const(Exp::Bool(false), info);
+            let before = crate::smt::test_query_count();
+            for condition in [Val::Bool(false), Val::Symbolic(false_symbol)] {
+                let result = assertion(condition, Val::String("discarded".into()), &mut solver, info);
+                assert!(matches!(result, Err(ExecError::SolverDroppedPath)));
+            }
+            assert_eq!(crate::smt::test_query_count(), before);
+        }
     }
 
     #[test]

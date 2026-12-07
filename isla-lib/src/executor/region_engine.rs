@@ -74,14 +74,9 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
     };
     let result = if resuming { solver.with_region_resume_queries(advance) } else { advance(solver) };
     if let Err(error) = &result {
-        let assertion = matches!(error, ExecError::AssertionFailure(..));
-        let keep_error = (assertion && is_assertion_instruction(&arm.instrs[arm.pc]))
-            || ((consumer || crate::config::RegionOptions::current().arm_error_leaf)
-                && (assertion || is_arm_execution_error(error)));
-        if keep_error {
+        if consumer && is_arm_execution_error(error) {
             let reach = arm.local_state.speculative_access.as_ref().unwrap().guard.as_ref().unwrap();
             buffer_error(error, reach, arm, task_id, fraction, stop, sink, state, solver);
-            // 正常域排除此臂。失败守卫已在独立前缀冻结，后续断言不会改变它。
             solver.commit_dead_transaction();
             return Ok(Some(false));
         }
@@ -138,79 +133,6 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             stop_conditions: stop,
         });
     }
-}
-
-/// 按断言真假划分输入域，分别交付错误叶并继续正常执行。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn split_assertion<'ir, 'task, B: BV>(
-    condition: Sym,
-    message: &Val<B>,
-    frame: &mut LocalFrame<'ir, B>,
-    task_id: TaskId,
-    fraction: &mut Fraction,
-    stop: Option<&'task StopConditions>,
-    sink: &dyn ForkSink<'ir, 'task, B>,
-    state: &'task TaskState<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<bool, ExecError> {
-    use smtlib::Exp::{And, Not, Var};
-    let _scope = stats::region_progress::QueryScope::enter("assertion");
-    let success = Var(condition);
-    let failure = Not(Box::new(success.clone()));
-    let feasible = |guard: &smtlib::Exp<Sym>, solver: &mut Solver<B>| {
-        solver.with_region_resume_queries(|solver| solver.check_sat_with(guard, info).is_sat())
-    };
-    if solver.no_smt() {
-        if let Some(value) = solver.structural_bool(&success) {
-            return Ok(value);
-        }
-    } else {
-        if !feasible(&failure, solver)? {
-            return Ok(true);
-        }
-        if !feasible(&success, solver)? {
-            return Ok(false);
-        }
-    }
-    let error = ExecError::AssertionFailure(
-        match message {
-            Val::String(msg) => Some(msg.clone()),
-            _ => None,
-        },
-        info,
-    );
-    if let Some(access) = &frame.local_state.speculative_access {
-        let reach = And(Box::new(access.guard.clone().unwrap()), Box::new(failure.clone()));
-        let tx = solver.start_transaction_with_guard(Some(failure));
-        buffer_error(&error, &reach, frame, task_id, fraction, stop, sink, state, solver);
-        solver.rollback_transaction(tx);
-    } else {
-        let id = cost::make_mut(&mut frame.execution_limit_state).record_fork();
-        fraction.halve();
-        frame.capture_path_smt_stats();
-        let mut failed = freeze_frame(frame);
-        failed.arm_error = Some((error, solver.validates_candidates()));
-        cost::make_mut(&mut failed.execution_limit_state).advance_path_signature(false);
-        cost::make_mut(&mut frame.execution_limit_state).advance_path_signature(true);
-        sink.submit(Task {
-            id: task_id,
-            fraction: fraction.clone(),
-            frame: failed,
-            checkpoint: checkpoint(solver),
-            fork_cond: Some((smtlib::Def::Assert(failure), Event::Fork(id, condition, 1, info))),
-            state,
-            stop_conditions: stop,
-        });
-        solver.add_event(Event::Fork(id, condition, 0, info));
-    }
-    solver.assert(success);
-    Ok(true)
-}
-
-fn is_assertion_instruction<B: BV>(instruction: &Instr<Name, B>) -> bool {
-    matches!(instruction, Instr::Exit(ExitCause::AssertionFailure, _))
-        || matches!(instruction, Instr::PrimopBinary(_, f, _, _, _) if primop::is_assertion(*f))
 }
 
 /// 只接纳执行值或原语错误；控制信号、求解失败与不变量走既有出口。
@@ -281,13 +203,7 @@ pub(super) fn close_arm<B: BV>(
                 }
             }
         }
-        Err(ExecError::AssertionFailure(..)) if !is_assertion_instruction(&arm.instrs[arm.pc]) => {
-            solver.rollback_transaction(tx);
-            Err(reject(arm, SpeculativeRejectReason::SymbolicAssertion))
-        }
-        Ok(Run::Dead) | Err(ExecError::AssertionFailure(..)) => {
-            // 具体失败与普通执行同义：仅删除完整到达守卫覆盖的臂。
-            // 符号断言已在原语处记录义务，不会从这里静默丢弃。
+        Ok(Run::Dead) => {
             solver.commit_dead_transaction();
             Ok(false)
         }

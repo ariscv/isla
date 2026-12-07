@@ -17,7 +17,7 @@ make -C isla test-path-merge PATH_MERGE_FILTER='^(load-same|load-address|load-co
 
 Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传给 `--path-merge-filter`，匹配不含后缀的场景文件名。从工作树用 `.tmp/venv/bin/python test/path-merge/run_scenarios.py` 直接运行时缺省执行 B64，可用 `--bitvector 129` 单选 B129。`--scenarios-dir` 可指定包含功能分组子目录的独立场景目录，`--plugin` 可指定已构建的兼容插件。每次 property 执行固定 `-T 2`。`--timeout` 给每条外部命令设墙钟外限，缺省为 30 秒。
 
-每个场景编译一次 IR，再以通用缺省（`default`）和长跑配置（`long`）各运行 `off`、`recursive` 和 `flat`。长跑配置开启 `arm_error_leaf`、`defer_exit_check`、`lazy_z3_scope`、`witness_eval`，四项策略在通用配置中缺省关闭。场景的 `path_merge` 表逐项覆盖配置。译址结果场景显式选择即时认证，以复验位宽断言和译址出口的汇合。 [长跑配置](long.toml) · [通用缺省](../../isla-lib/src/config/path_merge.rs) · [译址结果](scenarios/widths/translate-result.sail)
+每个场景编译一次 IR，再以通用缺省（`default`）和长跑配置（`long`）各运行 `off`、`recursive` 和 `flat`。长跑配置开启 `defer_exit_check`、`lazy_z3_scope`、`witness_eval`，三项策略在通用配置中缺省关闭。场景的 `path_merge` 表逐项覆盖配置。译址结果场景显式选择即时认证，以复验位宽断言和译址出口的汇合。 [长跑配置](long.toml) · [通用缺省](../../isla-lib/src/config/path_merge.rs) · [译址结果](scenarios/widths/translate-result.sail)
 
 | 有效选项 | property B64 | property B129 | isarch `solve-state` 符号 DAG |
 | --- | --- | --- | --- |
@@ -54,19 +54,18 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 | `title`、`intent` | 审阅标题和一句话能力要求。默认使用场景名和通用说明，新增用例宜写具体要求。 |
 | `inputs` | 观测寄存器名到正位宽的表。默认 `{}`，即没有外部输入。 |
 | `observe`、`registers` | 候选返回值寄存器默认 `out_value`。其他后态寄存器默认空列表。 |
-| `assertion_inputs` | 失败断言应覆盖的完整输入取值列表。每个取值按 `inputs` 的顺序填写。省略时沿用普通性质判定。 |
+| `assertion_inputs` | 设为 `[]` 时，同时验证断言错误导出为空。 |
 | `must_merge`、`must_not_merge` | 应该合并或分开保留的语义原因。都默认留空，部分分组可同时填两项。 |
 | `modes` | 默认 `["off", "recursive", "flat"]`，三种都运行。 |
 | `ordered_primitives` | 默认空列表。额外核对每个登记原语自己的实参序列。 |
 | `register_reads` | 寄存器名到预期读次数的表，默认空表。对每条路径的每个可达输入检查所列寄存器的生效读次数，并与 off 比较字段路径和读值。 |
 | `sequential_ram` | 开启顺序 RAM，关闭合并时也用同一数组模型。缺省关闭。 |
 | `initialized_registers` | 比较所列寄存器的逐输入初始化位。也可在 `expected_outcomes` 的每个输入行写 `initialized = { R = false }`，运行器会自动观测该寄存器，无需读取其值。 |
-| `assertion_failures` | 断言失败对应的完整输入列表，顺序与 `inputs` 相同。失败叶独立导出并按形状核对。 |
 | `reverse_region_ready` | 另用同一份 IR 逆序选择每次同时就绪的片段，两种就绪顺序均与写死的探针分组和逐输入结果比较。缺省关闭。 |
 | `report_native_checks` | 精确核对 recursive 和 flat 中指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和期望次数 `count`。次数不符或缺少完整诊断即 FAIL。 |
 | `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
 | `const_primops` | 原语名到 Isla 值字符串的表，写入顶层 `[const_primops]`。 |
-| `expected_outcomes` | 判据。按 `inputs` 顺序枚举全部可达输入，并写出 `values`、`accesses` 和终态。正常路径须返回 true。显式退出填 `terminal = "exit"`，断言失败填 `terminal = "assertion_failure"` 并登记 `assertion_failures`。未捕获异常用 `exception` 指定构造子和标量载荷。未初始化的寄存器用 `initialized = { R = false }`，此时省略其 `values` 值。 |
+| `expected_outcomes` | 判据。按 `inputs` 顺序枚举全部可达输入，并写出 `values`、`accesses` 和终态。正常路径须返回 true。显式退出填 `terminal = "exit"`。未捕获异常用 `exception` 指定构造子和标量载荷。未初始化的寄存器用 `initialized = { R = false }`，此时省略其 `values` 值。 |
 | `join_probes` | 判据。一次函数调用对应一个输入集合，每模式列出全部调用。详见下节。 |
 | `excluded_inputs` | 列出 Sail 前提明确排除的有限输入。运行器仍求解这些输入，执行可达时直接 FAIL。 |
 | `status`、`reason` | 默认 `ready`。标 `todo` 或 `xfail` 时填写原因。 |
@@ -150,10 +149,9 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 - 守卫为 `true` 时，该事件在这条路径的全部可达输入上生效。其余条件可以是由外层 SMT-LIB 声明并约束的布尔别名。条件访存并集中，每一笔读写都有自己对应的条件。
 - `join_probes` 中每项保存 `probe`、`occurrence` 和相对于外层路径的 `guard_smtlib`。空列表省略。
 - `register_initialized` 保存寄存器的布尔初始化位，可引用同一守卫文本中的符号。
-- `terminal: "assertion_failure"` 标记启用断言观测时导出的失败叶。失败叶同样保存到达条件和失败前的访存事件。
 - `terminal: "uncaught_exception"` 标记 Sail 把仍带异常的 `arbitrary` 传到顶层的终态。`exception` 保存构造子和载荷，守卫、寄存器及先前事件照常导出。
 
-设置 `assertion_inputs` 的场景另用 `--dump-assertions` 导出失败断言。Z3 验证失败叶各自可达、其守卫并集覆盖指定的失败输入，且正常出口与失败域分开。失败断言场景的普通出口只覆盖 `x=1`，一条独立失败叶覆盖 `x=0`。 [失败断言](scenarios/terminals/assert-leaf.sail)
+设置 `assertion_inputs = []` 的场景核对断言错误导出为空。失败断言场景只交付覆盖 `x=1` 的普通出口，`x=0` 判死。 [失败断言](scenarios/terminals/assert-leaf.sail)
 
 ## 读结果
 
@@ -325,12 +323,12 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 | [after-inner-join-exit](scenarios/terminals/after-inner-join-exit.sail) | 终态 | 按探针和形状 | 汇合内层分支后退出 |
 | [after-inner-join-fallthrough](scenarios/terminals/after-inner-join-fallthrough.sail) | 终态 | 按探针和形状 | 汇合内层分支后退出的合并对照 |
 | [arm-assertion-literal-true](scenarios/terminals/arm-assertion-literal-true.sail) | 终态 | 按探针和形状 | 分支内断言仍依赖符号输入的合并对照 |
-| [arm-assertion-symbolic-false](scenarios/terminals/arm-assertion-symbolic-false.sail) | 终态 | 按探针和形状 | 分支内断言仍依赖符号输入 |
+| [arm-assertion-symbolic-false](scenarios/terminals/arm-assertion-symbolic-false.sail) | 终态 | 按探针和形状 | 分支内的符号断言恒假 |
 | [arm-call-nonreturning](scenarios/terminals/arm-call-nonreturning.sail) | 终态 | 按探针和形状 | 分支调用无正常返回的函数 |
 | [arm-call-returning](scenarios/terminals/arm-call-returning.sail) | 终态 | 按探针和形状 | 分支调用无正常返回的函数的合并对照 |
 | [arm-early-return](scenarios/terminals/arm-early-return.sail) | 终态 | 应合并 | 臂内提前返回 |
-| [assert-leaf](scenarios/terminals/assert-leaf.sail) | 终态 | 部分合并 | 失败断言是独立错误出口 |
-| [assertion-with-normal-join](scenarios/terminals/assertion-with-normal-join.sail) | 终态 | 保留独立流 | 臂内符号断言失败与正常路径汇合 |
+| [assert-leaf](scenarios/terminals/assert-leaf.sail) | 终态 | 按探针和形状 | 失败断言删除当前路径 |
+| [assertion-with-normal-join](scenarios/terminals/assertion-with-normal-join.sail) | 终态 | 应合并 | 具体假断言删除一臂并保留正常汇合 |
 | [callee-arm-exception-caught](scenarios/terminals/callee-arm-exception-caught.sail) | 终态 | 应合并 | 调用方捕获臂内异常 |
 | [callee-branch-returns-unit](scenarios/terminals/callee-branch-returns-unit.sail) | 终态 | 按探针和形状 | 调用后的异常检查的合并对照 |
 | [callee-branch-throws-uncaught](scenarios/terminals/callee-branch-throws-uncaught.sail) | 终态 | 按探针和形状 | 调用后的异常检查 |
@@ -342,8 +340,8 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 | [early-return-or-call](scenarios/terminals/early-return-or-call.sail) | 终态 | 按探针和形状 | 提前返回与调用后返回 |
 | [early-return-with-state](scenarios/terminals/early-return-with-state.sail) | 终态 | 按探针和形状 | 显式分支中提前返回并写寄存器 |
 | [exit-with-normal-join](scenarios/terminals/exit-with-normal-join.sail) | 终态 | 保留独立流 | 显式退出与三个正常臂共享分支 |
-| [guarded-assertion-with-normal-join](scenarios/terminals/guarded-assertion-with-normal-join.sail) | 终态 | 保留独立流 | 分支将断言失败输入隔离成叶子 |
-| [mixed-terminal-guards](scenarios/terminals/mixed-terminal-guards.sail) | 终态 | 按探针和形状 | 三类错误终态与两个正常分支共用入口 |
+| [guarded-assertion-with-normal-join](scenarios/terminals/guarded-assertion-with-normal-join.sail) | 终态 | 应合并 | 臂内符号断言缩小输入域并保留正常汇合 |
+| [mixed-terminal-guards](scenarios/terminals/mixed-terminal-guards.sail) | 终态 | 按探针和形状 | 显式退出、异常和正常分支共用入口 |
 | [nested-early-return](scenarios/terminals/nested-early-return.sail) | 终态 | 按探针和形状 | 嵌套分支从内层提前返回 |
 | [nonreturning-call-with-normal-join](scenarios/terminals/nonreturning-call-with-normal-join.sail) | 终态 | 保留独立流 | 不返回的调用与三个正常臂共享分支 |
 | [transparent-exception-wrapper](scenarios/terminals/transparent-exception-wrapper.sail) | 终态 | 应合并 | 透明包装转发异常，祖先只捕获 E |

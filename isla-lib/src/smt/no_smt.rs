@@ -149,24 +149,6 @@ impl<B: BV> Solver<'_, B> {
         Some((range.min, range.max))
     }
 
-    /// 判定层统一选择立即验证或登记义务；常量 false 仍由调用方的死臂路径处理。
-    pub(crate) fn defer_symbolic_assertion(&mut self, condition: Exp<Sym>, info: SourceLoc) -> bool {
-        if !self.no_smt() && !self.deferred_region_queries {
-            return false;
-        }
-        if self.no_smt() {
-            record("unverified_assertions", info);
-        }
-        if self.deferred_region_queries {
-            self.defer_assertion(condition, info);
-        } else {
-            // 失败条件定义保留在同一条迹，不能冒充已经证明不可达。
-            self.define_const(Exp::Not(Box::new(condition.clone())), info);
-            self.assert(condition);
-        }
-        true
-    }
-
     pub(crate) fn structural_scalar(&mut self, sym: Sym, ty: &crate::ir::Ty<Name>) -> Option<Val<B>> {
         if matches!(ty, crate::ir::Ty::Bool) {
             return self.structural_bool(&Exp::Var(sym)).map(Val::Bool);

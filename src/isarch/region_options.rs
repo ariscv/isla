@@ -125,6 +125,8 @@ query_dump_dir = "queries"
     fn region_options_cli_rejects_retired_toggles() {
         let mut accepted = Vec::new();
         for (flag, value) in [
+            ("arm-error-leaf", "=true"),
+            ("arm-error-leaf", "=false"),
             ("region-bool-proof-rlimit", "=1"),
             ("partial-commit-finite-domain", "=true"),
             ("partial-commit-unknown-z3", "=true"),

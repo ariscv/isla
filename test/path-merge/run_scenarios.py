@@ -883,8 +883,6 @@ def config_text(scene, profile, mode, *, threads=None):
     if profile == "long":
         includes.append(str(HERE / "long.toml"))
     options = {"enabled": enabled, "strategy": mode if enabled else "recursive"}
-    if scene["assertion_inputs"] is not None:
-        options["arm_error_leaf"] = True
     diagnostics = {}
     if threads == 1:
         diagnostics["progress"] = True

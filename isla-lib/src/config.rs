@@ -2458,7 +2458,7 @@ r0 = "0x0000000000000000"
         let limits = merge_config("[execution_limits.path_merge]").unwrap();
         let region = RegionOptions::from_config(&limits);
         assert_eq!(region, RegionOptions::default());
-        assert!(!region.arm_error_leaf && !region.defer_exit_check && !region.lazy_z3_scope && !region.witness_eval);
+        assert!(!region.defer_exit_check && !region.lazy_z3_scope && !region.witness_eval);
         assert_eq!(crate::smt::SolverOptions::from_config(&limits), crate::smt::SolverOptions::default());
     }
 
@@ -2469,6 +2469,7 @@ r0 = "0x0000000000000000"
             (
                 "path_merge",
                 &[
+                    "arm_error_leaf",
                     "arms_as_tasks",
                     "partial_commit_finite_domain",
                     "partial_commit_unknown_z3",
@@ -2730,7 +2731,6 @@ obligation_dump_dir = "obligations"
         assert_eq!(
             options,
             RegionOptions {
-                arm_error_leaf: false,
                 no_smt: true,
                 defer_exit_check: true,
                 lazy_z3_scope: true,

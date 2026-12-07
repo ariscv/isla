@@ -14,7 +14,7 @@ runner复用`test/softfloat_legacy`的普通调用包装器与数值检查，每
 
 RV32使用`rv32_fd.toml`，其CLINT地址/大小按该IR的34位物理地址类型给定；运行器仍从实际IR读取xlen核对SD位。状态探针直接运行真实IR的getter、setter和FADD.S，覆盖快速/普通路径、FS Initial/Clean/Dirty、同值/异值写，核对目标值、其余31个FPR哨兵、完整fcsr/mstatus，读取IR实际xlen决定SD31或SD63。getter必须无写回副作用。
 
-`guard`是隔离断言域测试：F能力在这些生成IR中已经折叠为true，只在测试副本将`hartSupports(Ext_F)`的静态常量臂改为false，检查四个快速/普通getter/setter均AssertionFailure。它不伪称运行态TOML关闭了静态F能力，也不代表完整无F架构的指令验收。
+`guard`核对隔离的断言输入域。测试在生成 IR 的副本中将 `hartSupports(Ext_F)` 的静态常量臂改为 false，检查快速和普通的读写函数共四种情况均返回 `Run::Dead`。
 
 输出目录保存命令、退出码、fixture和原始日志；任一失败使脚本非零退出。RV32通过的是helper和直接FADD执行，不代表公共RV32 solve-state入口已经支持。
 

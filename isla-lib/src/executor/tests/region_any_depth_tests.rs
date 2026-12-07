@@ -206,7 +206,7 @@ fn middle_cut(depth: usize, cut: usize, visits: Arc<CutVisits>) -> Program {
                     prefix_visits.prefix.fetch_add(1, Ordering::Relaxed);
                     if solver.region_queries_deferred() {
                         let safe = smtlib::Exp::Not(Box::new(outside_cut(cut)));
-                        assert!(solver.defer_symbolic_assertion(safe, source));
+                        solver.defer_assertion(safe, source);
                     }
                     Ok(Val::Unit)
                 }),

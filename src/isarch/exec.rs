@@ -264,7 +264,6 @@ pub(crate) fn encdec_guard_roundtrip_ok<B: BV>(
     let collected: Arc<Mutex<Vec<Result<Option<Val<B>>, ExecError>>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let sink = Arc::clone(&collected);
-        let filter_match_failures = execution_limits.filter_match_failures;
         isla_lib::executor::execute_ir_function_with_limits(
             function,
             &[encdec_bits.clone()],
@@ -279,7 +278,7 @@ pub(crate) fn encdec_guard_roundtrip_ok<B: BV>(
                 Err((ExecError::MatchFailure(_), _)) => {
                     sink.lock().expect("回环译码收集器 mutex poisoned").push(Ok(None))
                 }
-                Ok((Run::Dead, _)) if filter_match_failures => {
+                Ok((Run::Dead, _)) => {
                     sink.lock().expect("回环译码收集器 mutex poisoned").push(Ok(None));
                 }
                 Err((error, frame)) => {
@@ -2029,7 +2028,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                     }
                 }
             }
-            // 每个终态路径计一次，含 exit、异常与断言失败；死路径和挂起路径不是终态。
+            // 每个交付的终态路径计一次，包含显式退出、异常和执行错误。
             match &exec_result {
                 Ok((Run::Dead | Run::Suspended, _)) => (),
                 Ok((_, frame)) | Err((_, frame)) => {
@@ -4490,10 +4489,6 @@ mod tests {
             assert!(matches!(execution, Err(ExecError::Unreachable(_))), "矛盾前态不得伪装成编码域不适用");
             return;
         }
-        if matches!(mode, EncodingFixture::Assertion) {
-            assert!(matches!(execution, Err(ExecError::AssertionFailure(_, _))));
-            return;
-        }
         let execution = execution.unwrap();
         if matches!(mode, EncodingFixture::EntryError) {
             assert!(matches!(execution.error, Some(ExecError::OutOfBounds("vector_access"))));
@@ -4534,7 +4529,7 @@ mod tests {
             let filtered = filters.len();
             assert!(execution.error.is_none());
             assert_eq!(execution.summary.model_exception_paths, 3 - filtered);
-            assert_eq!(execution.summary.assertion_filtered_paths, 1);
+            assert_eq!(execution.summary.assertion_filtered_paths, 0);
             assert_eq!(execution.summary.unfinished_paths, 0);
             assert_eq!(execution.summary.status(), "finished");
             let loaded = super::super::path_cache::load::<B64>(
@@ -4584,7 +4579,7 @@ mod tests {
         if matches!(mode, EncodingFixture::EntryGuard) {
             assert_eq!(data["summary"]["assertion-filtered-paths"], 0, "编码守卫必须在执行前排除非法载荷");
         }
-        if matches!(mode, EncodingFixture::Impossible) {
+        if matches!(mode, EncodingFixture::Impossible | EncodingFixture::Assertion) {
             assert!(execution.error.is_none());
             assert_eq!(data["summary"]["status"], "not-applicable");
             assert_eq!(data["summary"]["reason"], "no-encoding-in-current-config");
@@ -4749,7 +4744,7 @@ mod tests {
         check_encoding_fixture(EncodingFixture::Impossible);
     }
     #[test]
-    fn collector_propagates_encoder_assertion_failure() {
+    fn collector_reports_dead_encoder_domain_as_not_applicable() {
         check_encoding_fixture(EncodingFixture::Assertion);
     }
 
@@ -5198,10 +5193,11 @@ mod tests {
             let json = batch_json(&outcome);
             // 执行阶段的断言过滤和采样保持；mapping 错误必须成为求解失败。
             if fail_assembly {
-                assert!(matches!(outcome.error, Some(ExecError::AssertionFailure(_, _))), "{result_name}/{mode}");
+                assert!(matches!(outcome.error, Some(ExecError::NoModel)), "{result_name}/{mode}");
             } else {
                 assert!(outcome.error.is_none(), "{result_name}/{mode}");
             }
+            assert_eq!(json["summary"]["assertion-filtered-paths"], 0, "{result_name}/{mode}");
             let total = if mode == "sampled" { 1 } else { 2 };
             if mode == "sampled" || suppress || fail_assembly {
                 assert_eq!(json["summary"]["status"], "partial", "{result_name}/{mode}");

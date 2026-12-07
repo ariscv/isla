@@ -78,7 +78,7 @@ Sail IR 设置 `have_exception = true` 时执行过滤。普通执行立即结�
 
 命中异常过滤时立即关闭路径，无需记录过滤事件或做可达认证。终态收集和当前版本的缓存读回也按同一个构造子规则处理异常终态。manifest 的 `completeness` 描述当前过滤策略下的探索情况。探索正常结束时为 `complete`，探索因到限或其他原因未结束时为 `partial`。恢复已过滤的前态需要重新探索。
 
-执行错误、超时、未知 Poison、panic 保留原有失败处理；`AssertionFailure` 仍由原有断言逻辑计数。fuzz 仍要求至少一个保留终态，外部 corpus 仍须完整通过认证；若旧 corpus 包含已排除的异常输入，应从保留路径重新生成。
+执行错误、超时、未知 Poison 和 panic 按失败处理。Sail 断言收紧可执行域，失败输入判死。fuzz 仍要求至少一个保留终态，外部 corpus 仍须完整通过认证；若旧 corpus 包含已排除的异常输入，应从保留路径重新生成。
 
 ## 过滤 Sail match 失败出口
 
@@ -365,7 +365,6 @@ gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/platform/runners/nemu_obser
 
 | TOML 字段 | CLI 参数 | 默认值 | 用途 |
 | --- | --- | --- | --- |
-| `path_merge.arm_error_leaf` | `--arm-error-leaf=true/false` | `false` | 交付经认证且保留到达条件的臂内错误叶 |
 | `path_merge.defer_exit_check` | `--region-defer-exit-check=true/false` | `false` | 延迟区域出口检查 |
 | `path_merge.lazy_z3_scope` | `--region-lazy-z3-scope=true/false` | `false` | 延迟 Z3 条件作用域，仅在 defer 推演内生效，可能增加内存占用 |
 | `path_merge.witness_eval` | `--region-witness-eval=true/false` | `false` | 完整前提见证求值 |
@@ -439,10 +438,11 @@ progress = true
 
 递归与平铺合并共用区域事务。被调函数的寄存器、全局 `let` 及内存版本随各臂状态交付，轨迹事件保留守卫。实际到达不可重放的宿主操作或未实现的 extern 时退出推演。
 
-### 臂内执行错误叶子
+### Sail 断言与臂内执行错误
 
-`[execution_limits.path_merge].arm_error_leaf` 默认关闭。使用 `--arm-error-leaf=true` 或在该表显式设置 `arm_error_leaf = true` 启用。
-即时与延后区域共用失败点的执行迹和完整守卫。正常组继续执行，已证可达的执行错误单独交付。无 SMT 时，错误叶标记为未认证。已证不可达的错误叶会被筛除，认证时遇到真实求解失败则应用探索路径的求解策略。judge 在 `execution_errors` 记录具体输入命中的错误叶及源码位置，并继续核对正常路径。
+Sail 的 `assert(cond, msg)` 添加 `cond` 约束并忽略消息。条件恒假时，当前路径或区域臂直接判死。
+
+值消费者在即时与延后区域共用失败点的执行迹和完整守卫。正常组继续执行，已证可达的执行错误单独交付。无 SMT 时，错误叶标记为未认证。已证不可达的错误叶会被筛除，认证时遇到真实求解失败则应用探索路径的求解策略。judge 在 `execution_errors` 记录具体输入命中的错误叶及源码位置，并继续核对正常路径。
 
 ### 区域合并具体值
 
