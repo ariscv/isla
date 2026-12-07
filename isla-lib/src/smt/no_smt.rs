@@ -201,45 +201,63 @@ impl StructuralBoolCache {
     }
 }
 
-impl Ast<'_> {
+impl<'ctx> Ast<'ctx> {
     pub(super) fn structural_bool(&mut self) -> Option<bool> {
         #[cfg(test)]
         finite_domain::STRUCTURAL_BOOLS.set(finite_domain::STRUCTURAL_BOOLS.get() + 1);
         if !self.ctx.has_unbounded_rewriting() {
-            return self.structural_bool_uncached();
+            return self.rewrite_structural_bool().flatten();
         }
-
-        let default_params = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
-        let key = (self.z3_ast, default_params);
-        let z3 = self.ctx.z3_ctx;
-        let mut cache = self.ctx.structural_bools.borrow_mut();
-        if let Some(&(truth, residual)) = cache.entries.get(&key) {
-            unsafe {
-                Z3_inc_ref(z3, residual);
-                Z3_dec_ref(z3, self.z3_ast);
-            }
-            self.z3_ast = residual;
+        if let Some((truth, residual)) = self.cached_structural_bool() {
+            *self = residual;
             return truth;
         }
-
-        // 化简可能释放输入。先保活原 AST；失败退出时也由 Ast 释放。
+        // 化简可能释放输入，先为缓存保活。
         let input = self.clone();
-        let truth = self.structural_bool_uncached();
+        let truth = self.rewrite_structural_bool()?;
         if self.ctx.has_unbounded_rewriting() && !crate::executor::program_control::stopping() {
-            // 每个 Context 只保留近期精确输入，限制键和值最多持有 32,768 个引用。
-            // 一个长根可产生大量唯一残余，不能把它们保留至整个 Context 退出。
-            const MAX_ENTRIES: usize = 16_384;
-            if cache.entries.len() >= MAX_ENTRIES {
-                cache.clear(z3);
-            }
-            unsafe { Z3_inc_ref(z3, self.z3_ast) };
-            std::mem::forget(input);
-            cache.entries.insert(key, (truth, self.z3_ast));
+            input.cache_structural_bool(truth, self);
         }
         truth
     }
 
-    pub(super) fn structural_bool_uncached(&mut self) -> Option<bool> {
+    fn structural_bool_key(&self) -> (Z3_ast, bool) {
+        (self.z3_ast, SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default))
+    }
+
+    pub(super) fn cached_structural_bool(&self) -> Option<(Option<bool>, Self)> {
+        let z3 = self.ctx.z3_ctx;
+        self.ctx.structural_bools.borrow().entries.get(&self.structural_bool_key()).map(|&(truth, z3_ast)| {
+            unsafe { Z3_inc_ref(z3, z3_ast) };
+            (truth, Self { ctx: self.ctx, z3_ast })
+        })
+    }
+
+    pub(super) fn cache_structural_bool(self, truth: Option<bool>, residual: &Self) {
+        let key = self.structural_bool_key();
+        let z3 = self.ctx.z3_ctx;
+        let mut cache = self.ctx.structural_bools.borrow_mut();
+        if cache.entries.contains_key(&key) {
+            return;
+        }
+        // 每个 Context 的键和值最多持有 32,768 个引用。
+        const MAX_ENTRIES: usize = 16_384;
+        if cache.entries.len() >= MAX_ENTRIES {
+            cache.clear(z3);
+        }
+        unsafe { Z3_inc_ref(z3, residual.z3_ast) };
+        std::mem::forget(self);
+        cache.entries.insert(key, (truth, residual.z3_ast));
+    }
+
+    fn rewrite_structural_bool(&mut self) -> Option<Option<bool>> {
+        if let Some(value) = self.structural_bool_fast() {
+            return Some(Some(value));
+        }
+        self.simplify().then(|| self.simplified_bool())
+    }
+
+    pub(super) fn structural_bool_fast(&mut self) -> Option<bool> {
         if let Some(value) = unsafe { structural_comparison(self.ctx, self.z3_ast) } {
             return Some(value);
         }
@@ -252,8 +270,10 @@ impl Ast<'_> {
                 return Some(value);
             }
         }
-        // 原生 Z3 在超时、步数耗尽或中断时报告失败。此处只有成功返回才入表。
-        self.simplify().then_some(())?;
+        None
+    }
+
+    pub(super) fn simplified_bool(&self) -> Option<bool> {
         self.get_bool_value().or_else(|| unsafe { structural_comparison(self.ctx, self.z3_ast) })
     }
 

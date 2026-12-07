@@ -1451,8 +1451,9 @@ fn scalar_unique_width_skips_equal_output_combinations() {
                 };
                 let counts = run(false);
                 if exclude_other && !empty && deferred && !no_smt {
-                    // 分别固定断言收窄、结构布尔判定和原生化简的次数。
-                    assert_eq!(run(true), (61, 64, 52));
+                    // 完整枚举按阶段收窄就绪断言。单值证明仍跳过同输出的组合。
+                    // 分别固定断言收窄、标量结构布尔判定和原生化简次数。
+                    assert_eq!(run(true), (64, 50, 53));
                     assert_eq!(counts, (0, 4, 23));
                 }
             }

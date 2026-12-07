@@ -27,35 +27,120 @@ pub(super) fn assigned_bools(roots: &[&Ast<'_>]) -> Option<Vec<bool>> {
             let (index, root) = pending[0];
             result[index] = assigned_bool(root)?;
         } else if !pending.is_empty() {
-            // 新鲜的未解释声明固定参数顺序。它和包装 AST 只在一次调用中保活。
-            let z3 = ctx.z3_ctx;
-            let args: Vec<_> = pending.iter().map(|(_, root)| root.z3_ast).collect();
-            unsafe {
-                let boolean = Z3_get_sort(z3, args[0]);
-                let sorts = vec![boolean; args.len()];
-                let arity = args.len() as u32;
-                let decl = Z3_mk_fresh_func_decl(z3, c"f_batch".as_ptr(), arity, sorts.as_ptr(), boolean);
-                let wrapper = Z3_mk_app(z3, decl, arity, args.as_ptr());
-                Z3_inc_ref(z3, wrapper);
-                let mut batch = Ast { ctx, z3_ast: wrapper };
-                if !batch.simplify_native() {
-                    return None;
-                }
-                let app = Z3_to_app(z3, batch.z3_ast);
-                assert_eq!(Z3_get_app_decl(z3, app), decl, "化简必须保留未解释的批量包装");
-                for (i, (index, root)) in pending.iter().enumerate() {
-                    let value = Z3_get_app_arg(z3, app, i as u32);
-                    result[*index] = match Z3_get_bool_value(z3, value) {
-                        Z3_L_TRUE => true,
-                        Z3_L_FALSE => false,
-                        // 原入口还可用位向量范围证明已赋值谓词，保留这次判定。
-                        _ => assigned_bool(root)?,
-                    };
-                }
+            let residuals = simplify_group(ctx, pending.iter().map(|(_, root)| *root))?;
+            for ((index, root), residual) in pending.into_iter().zip(residuals) {
+                // 原入口还可用位向量范围证明已赋值谓词，保留这次判定。
+                result[index] = match residual.get_bool_value() {
+                    Some(truth) => truth,
+                    None => assigned_bool(root)?,
+                };
             }
         }
     }
     (!stopping()).then_some(result)
+}
+
+pub(super) fn simplify_bools<'ctx>(roots: &[Ast<'ctx>]) -> Option<Vec<(Option<bool>, Ast<'ctx>)>> {
+    if stopping() {
+        return None;
+    }
+    let Some(first) = roots.first() else { return Some(Vec::new()) };
+    let ctx = first.ctx;
+    if !ctx.has_unbounded_rewriting() {
+        let mut result = Vec::with_capacity(roots.len());
+        for root in roots {
+            let mut residual = root.clone();
+            let truth = residual.structural_bool();
+            if stopping() {
+                return None;
+            }
+            result.push((truth, residual));
+        }
+        return Some(result);
+    }
+
+    let mut result = Vec::with_capacity(roots.len());
+    let mut pending = Vec::new();
+    let mut cache_inputs = Vec::new();
+    for (index, root) in roots.iter().enumerate() {
+        if stopping() {
+            return None;
+        }
+        if let Some(entry) = root.cached_structural_bool() {
+            result.push(Some(entry));
+            continue;
+        }
+        let mut residual = root.clone();
+        let truth = residual.structural_bool_fast();
+        if truth.is_none() {
+            pending.push(index);
+        }
+        result.push(truth.map(|value| (Some(value), residual)));
+        cache_inputs.push(index);
+    }
+    for group in pending.chunks(32) {
+        if stopping() {
+            return None;
+        }
+        if let [index] = *group {
+            let mut residual = roots[index].clone();
+            let truth = if pending.len() == 1 {
+                residual.structural_bool()
+            } else {
+                // 末组单根沿用标量原生入口，精确输入仍在整批成功后一起登记。
+                if !residual.simplify() {
+                    return None;
+                }
+                residual.simplified_bool()
+            };
+            result[index] = Some((truth, residual));
+        } else {
+            let simplified = simplify_group(ctx, group.iter().map(|&index| &roots[index]))?;
+            for (&index, residual) in group.iter().zip(simplified) {
+                result[index] = Some((residual.simplified_bool(), residual));
+            }
+        }
+    }
+    if stopping() {
+        return None;
+    }
+    for index in cache_inputs {
+        let (truth, residual) = result[index].as_ref().unwrap();
+        roots[index].clone().cache_structural_bool(*truth, residual);
+    }
+    Some(result.into_iter().map(Option::unwrap).collect())
+}
+
+// 新鲜的未解释声明固定参数顺序。返回项在释放包装 AST 前分别保活。
+fn simplify_group<'a, 'ctx: 'a>(
+    ctx: &'ctx Context,
+    roots: impl Iterator<Item = &'a Ast<'ctx>>,
+) -> Option<Vec<Ast<'ctx>>> {
+    let z3 = ctx.z3_ctx;
+    let args: Vec<_> = roots.map(|root| root.z3_ast).collect();
+    unsafe {
+        let boolean = Z3_get_sort(z3, args[0]);
+        let sorts = vec![boolean; args.len()];
+        let arity = args.len() as u32;
+        let decl = Z3_mk_fresh_func_decl(z3, c"f_batch".as_ptr(), arity, sorts.as_ptr(), boolean);
+        let wrapper = Z3_mk_app(z3, decl, arity, args.as_ptr());
+        Z3_inc_ref(z3, wrapper);
+        let mut batch = Ast { ctx, z3_ast: wrapper };
+        if !batch.simplify_native() || stopping() {
+            return None;
+        }
+        let app = Z3_to_app(z3, batch.z3_ast);
+        assert_eq!(Z3_get_app_decl(z3, app), decl, "化简必须保留未解释的批量包装");
+        Some(
+            (0..arity)
+                .map(|index| {
+                    let z3_ast = Z3_get_app_arg(z3, app, index);
+                    Z3_inc_ref(z3, z3_ast);
+                    Ast { ctx, z3_ast }
+                })
+                .collect(),
+        )
+    }
 }
 
 fn assigned_bool(root: &Ast<'_>) -> Option<bool> {
@@ -68,6 +153,96 @@ fn assigned_bool(root: &Ast<'_>) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bitvector::b64::B64;
+
+    #[test]
+    fn residual_booleans_batch_preserves_order_shape_and_cache() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let [a, b, c, flag] = std::array::from_fn(|_| {
+            let sym = solver.declare_const(Ty::Bool, info);
+            solver.translate_exp(&Exp::Var(sym))
+        });
+        let [x, y, z, w] = std::array::from_fn(|_| {
+            let sym = solver.declare_bitvector(8, info);
+            solver.translate_exp(&Exp::Var(sym))
+        });
+        let left = a.ite(&x, &y);
+        let right = b.ite(&z, &w);
+        let cut = c.ite(&left, &right).extract(2, 0);
+        let mut held = cut.clone();
+        assert!(held.simplify_native());
+        assert_eq!(held.z3_ast, cut.z3_ast);
+        drop((left, right, held));
+        let mut freed = cut.clone();
+        assert!(freed.simplify_native());
+        assert_ne!(freed.z3_ast, cut.z3_ast);
+        drop(freed);
+
+        let shared = (0..48).fold(x, |term, _| term.mk_bvadd(&term).mk_bvadd(&y));
+        let zero = Ast::mk_bv_u64(&ctx, 3, 0);
+        let ite = cut.mk_eq(&zero);
+        let mut expected_ite = ite.clone();
+        let truth = expected_ite.reference_structural_bool();
+        assert_eq!(truth, None);
+        assert_ne!(expected_ite.z3_ast, ite.z3_ast);
+        let roots = [
+            Ast::mk_bool(&ctx, false),
+            shared.mk_eq(&shared),
+            ite,
+            a.ite(&flag, &flag),
+            shared.mk_eq(&z),
+            shared.mk_eq(&w),
+        ];
+        AST_SIMPLIFY_CALLS.set(0);
+        let actual = simplify_bools(&roots).unwrap();
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 1);
+        assert_eq!(
+            actual.iter().map(|(truth, _)| *truth).collect::<Vec<_>>(),
+            [Some(false), Some(true), None, None, None, None,]
+        );
+        assert_eq!(actual[2].1.z3_ast, expected_ite.z3_ast);
+        assert_eq!(actual[3].1.z3_ast, flag.z3_ast);
+        for (original, (truth, actual)) in roots.iter().zip(actual) {
+            let mut scalar = original.clone();
+            assert_eq!(scalar.structural_bool(), truth);
+            assert_eq!(scalar.z3_ast, actual.z3_ast);
+            assert_eq!(projection::is_literal_shape(&actual), projection::is_literal_shape(&scalar));
+            super::super::super::rewrite_tests::equivalent(&ctx, original, &actual);
+        }
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 1, "标量入口应命中批量写入的精确输入缓存");
+        let hits = simplify_bools(&roots).unwrap();
+        assert_eq!(hits[3].1.z3_ast, flag.z3_ast);
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 1);
+    }
+
+    #[test]
+    fn residual_boolean_batch_owns_survivors_after_context_cache_eviction() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let flag = solver.translate_exp(&Exp::Var(flag));
+        let mut survivors = Vec::new();
+        for _ in 0..520 {
+            let roots: Vec<_> = (0..33)
+                .map(|_| {
+                    let bit = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+                    solver.translate_exp(&Exp::Var(bit)).ite(&flag, &flag)
+                })
+                .collect();
+            AST_SIMPLIFY_CALLS.set(0);
+            let outputs = simplify_bools(&roots).unwrap();
+            assert_eq!(AST_SIMPLIFY_CALLS.get(), 2, "32 项包装和 1 项标量化简");
+            survivors.extend(outputs);
+        }
+        assert_eq!(survivors.len(), 17_160);
+        for (truth, ast) in survivors {
+            assert_eq!((truth, ast.z3_ast), (None, flag.z3_ast));
+        }
+    }
 
     #[test]
     fn assigned_boolean_roots_keep_order_with_one_native_call_per_group() {
