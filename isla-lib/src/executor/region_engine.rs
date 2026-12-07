@@ -114,7 +114,7 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         }
         let (checkpoint, memory_guards) = solver.freeze_arm_error(owner, remote.then_some(&mut reads));
         failed.arm_error = Some((error.clone(), false));
-        failed.arm_error_memory_guards = memory_guards.into();
+        failed.arm_error_memory_guards = super::frame::ArmErrorMemoryGuards::shared(memory_guards);
         failed.speculation_mode = SpeculationMode::Off;
         let slice = failed.region_execution.as_ref().and_then(|execution| execution.local_control_slice);
         failed.region_execution = None;
@@ -242,7 +242,7 @@ pub(super) fn publish_committed_records<B: BV>(
     let mut reads = Vec::new();
     for (guard, event) in solver.committed_events(Event::is_memory_read_or_write) {
         if let Some(guard) = guard {
-            reads.push((count, guard.into_owned(), event.clone()));
+            reads.push((count, guard.clone(), event.clone()));
         }
         count += 1;
     }

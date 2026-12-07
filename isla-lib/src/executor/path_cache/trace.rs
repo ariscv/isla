@@ -1,7 +1,7 @@
 //! 按真实 Arc 节点去重，保留空段及检查点计数。
 use super::{event::Event, expr::Exp};
 use crate::bitvector::BV;
-use crate::smt::{smtlib, Checkpoint, Sym, Trace, TraceHead};
+use crate::smt::{Checkpoint, EventGuard, Trace, TraceHead};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -142,8 +142,8 @@ impl<B: BV> TracePlan<B> {
         let segment = &self.segments[index];
         let id = index as u64;
         let (_, events, prefix) = segment.source.as_ref().as_ref().unwrap().path_cache_head();
-        let encode = |guards: &[(usize, smtlib::Exp<Sym>)]| {
-            guards.iter().map(|(index, guard)| (*index as u64, guard.into())).collect()
+        let encode = |guards: &[(usize, Arc<EventGuard>)]| {
+            guards.iter().map(|(index, guard)| (*index as u64, guard.expression().into())).collect()
         };
         let mut guards = SegmentGuards {
             local: encode(segment.source.as_ref().as_ref().unwrap().local_event_guards()),
@@ -200,8 +200,8 @@ impl<B: BV> TraceWriter<B> {
     }
 }
 
-fn decode_guards(guards: &[(u64, Exp)]) -> Vec<(usize, smtlib::Exp<Sym>)> {
-    guards.iter().map(|(index, guard)| (usize::try_from(*index).unwrap(), guard.into())).collect()
+fn decode_guards(guards: &[(u64, Exp)]) -> Vec<(usize, Arc<EventGuard>)> {
+    guards.iter().map(|(index, guard)| (usize::try_from(*index).unwrap(), EventGuard::new(guard.into()))).collect()
 }
 
 pub struct TraceReader<B> {
@@ -298,7 +298,9 @@ mod tests {
     use super::*;
     use crate::{
         bitvector::b64::B64,
-        smt::{self, Config, Context, Event, Solver},
+        ir::Val,
+        smt::{self, smtlib::Exp as SmtExp, smtlib::Ty, Config, Context, Event, Solver},
+        source_loc::SourceLoc,
     };
     #[test]
     fn 按地址去重期间必须持有原节点() {
@@ -312,5 +314,66 @@ mod tests {
         let mut writer = TraceWriter::default();
         writer.capture(&checkpoint);
         assert!(Arc::strong_count(trace) > count, "按地址去重必须阻止节点释放后复用地址");
+    }
+
+    #[test]
+    fn 第十二版段守卫的固定字节与事件对应关系() {
+        use bincode::Options;
+        use SmtExp::{And, Var};
+
+        smt::configure_tastic(smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let [prefix_guard, outer, middle, inner] =
+            [(); 4].map(|()| Var(solver.declare_const(Ty::Bool, SourceLoc::unknown())));
+        let instr = |id| Event::<B64>::Instr(Val::I64(id));
+        solver.add_event(instr(11));
+        solver.add_event_with_guard(instr(12), Some(prefix_guard.clone()));
+        let root = solver.start_transaction();
+        let left = solver.new_logical_arm(None);
+        let right = solver.new_logical_arm(None);
+        for guard in [&outer, &middle, &inner] {
+            solver.start_transaction_with_guard(Some(guard.clone()));
+        }
+        solver.with_logical_arm(left, |solver| solver.add_event(instr(21)));
+        for _ in 0..3 {
+            solver.commit_transaction();
+        }
+        solver.with_logical_arm(left, |solver| solver.add_event(instr(22)));
+        solver.with_logical_arm(right, |solver| solver.add_event(instr(31)));
+        let [first, second] =
+            [left, right].map(|arm| solver.with_logical_arm(arm, |solver| solver.freeze_arm_error(arm, None).0));
+        solver.rollback_transaction(root);
+
+        let mut plan = TracePlan::default();
+        let [first, second] = [&first, &second].map(|point| plan.capture(point));
+        let fixture = include_bytes!("../../../tests/path_cache_golden/segments-v12.bin");
+        assert_eq!(bincode::serialize(&("v12", plan.segments().collect::<Vec<_>>())).unwrap(), fixture);
+
+        let (batch, segments): (String, Vec<LinkedSegment<B64>>) =
+            bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes().deserialize(fixture).unwrap();
+        assert_eq!(batch, "v12");
+        assert!(matches!(segments[0].head_prefix, Some(HeadPrefix::Define(_))));
+        assert_eq!(segments[1].head_prefix, Some(HeadPrefix::Reference(0)));
+        let reader = TraceReader::from_linked(&segments);
+        let [first, second] = [first, second].map(|point| reader.restore(&point));
+        let [first, second] = [&first, &second].map(|point| point.trace().as_ref().unwrap());
+        assert!(Arc::ptr_eq(first.path_cache_head().2.unwrap(), second.path_cache_head().2.unwrap()));
+        let guarded_instructions = |trace: &Trace<B64>| {
+            trace
+                .events_with_guards_rev()
+                .filter_map(|(event, guard)| match event {
+                    Event::Instr(Val::I64(id)) => Some((*id, guard.cloned())),
+                    Event::Smt(smt::smtlib::Def::DeclareConst(_, Ty::Bool), ..) if guard.is_none() => None,
+                    _ => panic!("夹具只含指令事件和无守卫的布尔声明"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let local_guard = And(Box::new(outer), Box::new(And(Box::new(middle), Box::new(inner))));
+        assert_eq!(
+            guarded_instructions(first),
+            [(22, None), (21, Some(local_guard)), (12, Some(prefix_guard.clone())), (11, None)]
+        );
+        assert_eq!(guarded_instructions(second), [(31, None), (12, Some(prefix_guard)), (11, None)]);
     }
 }

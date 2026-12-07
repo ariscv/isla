@@ -29,11 +29,7 @@ impl<B: BV> SliceSuffix<B> {
                 .iter()
                 .zip(&self.owners)
                 .all(|(event, owner)| owner.discarded || matches!(event.as_ref(), Event::Smt(..)))
-                && self
-                    .guards
-                    .last()
-                    .and_then(Option::as_deref)
-                    .is_some_and(|saved| saved.expression().as_ref() == guard)
+                && self.guards.last().and_then(Option::as_deref).is_some_and(|saved| saved.expression() == guard)
                 && matches!(last.as_ref(), Event::Smt(Def::Assert(Exp::Not(inner)), ..) if inner.as_ref() == guard)
         })
     }
@@ -42,6 +38,7 @@ impl<B: BV> SliceSuffix<B> {
         &mut self,
         remap: Option<&SymRemap>,
         error_events: &HashMap<*const Event<B>, Arc<Event<B>>>,
+        mapped_guards: &mut HashMap<*const EventGuard, Arc<EventGuard>>,
     ) {
         if remap.is_none() && error_events.is_empty() {
             return;
@@ -54,9 +51,8 @@ impl<B: BV> SliceSuffix<B> {
             }
         }
         let Some(remap) = remap else { return };
-        let mut mapped = HashMap::new();
         for guard in self.guards.iter_mut().flatten() {
-            *guard = guard.remap(remap, &mut mapped);
+            *guard = guard.remap(remap, mapped_guards);
         }
     }
 }
@@ -82,7 +78,7 @@ impl<B: BV> Solver<'_, B> {
         events: impl IntoIterator<Item = ArmSuffixEvent<B>>,
         conditions: impl IntoIterator<Item = Exp<Sym>>,
         reads: &mut Vec<Option<usize>>,
-    ) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
+    ) -> (Checkpoint<B>, Vec<(usize, Arc<EventGuard>)>) {
         assert!(!self.savepoints.is_empty() && !self.transaction_invalid());
         self.with_logical_arm(owner, |solver| {
             let start = solver.transaction_events.len();
@@ -98,7 +94,7 @@ impl<B: BV> Solver<'_, B> {
                     solver.logical_arms.mark_register_read(n);
                 }
                 solver.transaction_events.push(item.event);
-                solver.transaction_event_guards.push(item.guard.map(EventGuard::new));
+                solver.transaction_event_guards.push(item.guard);
                 if item.cycle {
                     solver.logical_arms.mark_cycle(solver.transaction_events.len());
                 }

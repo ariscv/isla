@@ -3,7 +3,7 @@ use super::*;
 use crate::executor::region_arm::{
     self, ArmJob, ArmPath, Delivery, ErrorLeaf, JoinCell, QueuedArm, RegionId, RemoteArrival, Scheduler, ThreadSlot,
 };
-use crate::smt::{ArmEntry, ArmReplay, ArmSuffixEvent, SymRemap};
+use crate::smt::{ArmEntry, ArmReplay, ArmSuffixEvent, EventGuard, SymRemap};
 
 pub(super) use region_arm::ArmCell;
 pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
@@ -226,16 +226,6 @@ fn run_b<'ir, B: BV>(
     }
 }
 
-fn guard_available(guard: &smtlib::Exp<Sym>, start: u32, defined: &HashSet<Sym>) -> bool {
-    let mut available = true;
-    guard.clone().modify(&mut |part| {
-        if let smtlib::Exp::Var(sym) | smtlib::Exp::App(sym, _) = part {
-            available &= sym.as_u32() < start || defined.contains(sym);
-        }
-    });
-    available
-}
-
 /// 叶快照只交付入口检查点后的本段。定义和守卫必须在失败边界以前可用。
 fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Trace<B>>>, start: u32) -> bool {
     let trace = task.checkpoint.trace().as_ref().expect("错误叶必须有冻结前缀");
@@ -244,7 +234,7 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
     }
     let count = trace.path_cache_parts().1.count();
     let mut defined = HashSet::new();
-    let events: Vec<_> = trace.events_with_guards_rev().take(count).collect();
+    let events: Vec<_> = trace.events_with_guard_nodes_rev().take(count).collect();
     let Some((_, Event::Fork(_, selector, _, _))) = task.fork_cond.as_ref() else { return false };
     // 失败点先定义 selector，再补寄存器写入，最后由快照附上从外到内的活动条件。
     let marker = events
@@ -256,7 +246,7 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
         return false;
     }
     for (event, guard) in events.into_iter().rev() {
-        if guard.is_some_and(|g| !guard_available(g, start, &defined)) {
+        if guard.is_some_and(|guard| !guard.support().all(|sym| sym.as_u32() < start || defined.contains(&sym))) {
             return false;
         }
         defined.extend(event.defines());
@@ -268,8 +258,9 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
 fn import_error<'ir, 'task, B: BV>(
     leaf: &ErrorLeaf<'ir, B>,
     mapped_events: &mut HashMap<*const Event<B>, Arc<Event<B>>>,
+    mapped_guards: &mut HashMap<*const EventGuard, Arc<EventGuard>>,
     owner: crate::smt::LogicalArm,
-    remap: &SymRemap,
+    rename: Option<&SymRemap>,
     history_prefix: usize,
     state: &'task TaskState<B>,
     stop: Option<&'task StopConditions>,
@@ -277,14 +268,19 @@ fn import_error<'ir, 'task, B: BV>(
 ) -> Task<'ir, 'task, B> {
     let trace = leaf.checkpoint.trace().as_ref().unwrap();
     let local_events = trace.path_cache_parts().1.count();
-    let events: Vec<_> = trace.events_with_guards_rev().take(local_events).collect();
+    let events: Vec<_> = trace.events_with_guard_nodes_rev().take(local_events).collect();
     let condition_count =
         events.iter().take_while(|(e, _)| matches!(e, Event::Smt(smtlib::Def::Assert(_), ..))).count();
     let (conditions, body) = events.split_at(condition_count);
     let mut reads = Vec::new();
     let mut occurrences = leaf.frame.arm_error_reads.iter();
+    let identity = SymRemap::default();
+    let remap = rename.unwrap_or(&identity);
     let events = body.iter().rev().map(|&(event, guard)| ArmSuffixEvent {
-        guard: guard.map(|g| remap.exp(g)),
+        guard: guard.map(|guard| match rename {
+            Some(remap) => guard.remap(remap, mapped_guards),
+            None => guard.clone(),
+        }),
         event: mapped_events.entry(std::ptr::from_ref(event)).or_insert_with(|| Arc::new(remap.event(event))).clone(),
         register_read_occurrence: if matches!(event, Event::ReadReg(..)) {
             *occurrences.next().expect("失败前缀必须保存读取序号")
@@ -301,9 +297,10 @@ fn import_error<'ir, 'task, B: BV>(
     assert!(occurrences.next().is_none());
     let mut frame = unfreeze_frame(&leaf.frame);
     let (error, certified) = frame.arm_error.take().unwrap();
+    frame.arm_error_memory_guards = None;
     frame.remap_symbols(remap, history_prefix);
     frame.arm_error = Some((error.remap_symbols(remap), certified));
-    frame.arm_error_memory_guards = memory_guards.into();
+    frame.arm_error_memory_guards = crate::executor::frame::ArmErrorMemoryGuards::shared(memory_guards);
     let mut frame = freeze_frame(&frame);
     frame.path_account = leaf.frame.path_account.clone();
     frame.arm_error_reads = reads;
@@ -595,11 +592,11 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     }
     let remap =
         region_arm::reserve_arm_symbols(solver, packet.region.clone(), packet.arm.clone(), packet.symbols.clone());
-    let identity = SymRemap::default();
     let parent = solver.current_logical_arm();
     let owner = solver.new_logical_arm(parent);
     // 源检查点与主事件都存活到重命名结束，缓存中的地址只用于本包内的身份比较。
     let mut mapped_events = HashMap::new();
+    let mut mapped_guards = HashMap::new();
     let control_entry = packet.control_entry.take();
     let mut control_nodes = HashMap::new();
     let rebase_slice = |observation: &mut Option<crate::executor::control_observation::ControlObservation>,
@@ -614,8 +611,9 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         let mut task = import_error(
             leaf,
             &mut mapped_events,
+            &mut mapped_guards,
             owner,
-            remap.as_ref().unwrap_or(&identity),
+            remap.as_ref(),
             base.region_merge_records.len(),
             state,
             stop,
@@ -625,7 +623,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         sink.submit_consumer_error(task);
     }
     phase("errors");
-    packet.remap_symbols(remap.as_ref(), base.region_merge_records.len(), &mapped_events);
+    packet.remap_symbols(remap.as_ref(), base.region_merge_records.len(), &mapped_events, &mut mapped_guards);
     for frame in &mut packet.frames {
         rebase_slice(&mut frame.control_observation, &mut control_nodes);
     }
@@ -641,6 +639,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         );
     }
     drop(mapped_events);
+    drop(mapped_guards);
     drop(packet.errors);
     phase("renamed");
     solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut(), packet.slice_guard);
