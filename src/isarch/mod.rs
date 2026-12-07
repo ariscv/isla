@@ -6,7 +6,6 @@ pub mod encoding_slices;
 pub mod exec;
 pub mod fuzz;
 pub mod isa;
-pub mod memory_builder;
 pub mod memory_model;
 pub mod path_cache;
 pub mod region_options;

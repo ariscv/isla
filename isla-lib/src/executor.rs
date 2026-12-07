@@ -13482,7 +13482,6 @@ fn zcaller(za, zb) {
             default_sizeof: 0,
             zero_announce_exit: false,
             memory_regions: None,
-            page_table_config: None,
             execution_limits: None,
             initial_state: Vec::new(),
         }

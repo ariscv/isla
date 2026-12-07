@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::{PageTableConfig, PageTableMode, PageTablePreset, ProtectedRange};
 use super::{RiscvPte, RISCV};
 use isla_lib::bitvector::BV;
-use isla_lib::config::{ISAConfig, MemoryRegionType, PageTableConfig, PageTableMode, PageTablePreset, ProtectedRange};
+use isla_lib::config::{ISAConfig, MemoryRegionType};
 use isla_lib::memory::{Memory, Region};
 
 enum PendingRegion {
@@ -38,6 +39,14 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
         let mut builder = MemoryBuilder::new(target);
         if let Some(ref regions) = config.memory_regions {
             for region in regions {
+                super::page_table_config::require_page_aligned(
+                    region.base,
+                    &format!("memory_regions.{}.base", region.name),
+                )?;
+                super::page_table_config::require_page_aligned(
+                    region.size,
+                    &format!("memory_regions.{}.size", region.name),
+                )?;
                 builder = match region.region_type {
                     MemoryRegionType::Concrete => builder.add_concrete_region(region.base, region.size),
                     MemoryRegionType::Symbolic => builder.add_symbolic_region(region.base, region.size),
@@ -48,7 +57,7 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                 };
             }
         }
-        builder.page_table_config = config.page_table_config.clone();
+        builder.page_table_config = target.page_table_config().cloned();
         Ok(builder)
     }
 
@@ -220,7 +229,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                 PageTablePreset::Offset => self.populate_offset_mapping(config, &mut memory)?,
                 PageTablePreset::ProtectedLinear => self.populate_protected_mapping(config, &mut memory)?,
                 PageTablePreset::SymbolicMapping => self.populate_symbolic_mapping(config, &mut memory)?,
-                _ => return Err("unsupported page table preset".to_string()),
             }
         }
 
@@ -236,7 +244,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
             PageTableMode::SV48 => self
                 .populate_sv48_tables(config, |vpn1| Ok(self.default_leaf_pte(vpn1 << 21)))
                 .map(|region| memory.add_region(region)),
-            _ => Err("unsupported page table mode".to_string()),
         }
     }
 
@@ -259,7 +266,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                     Ok(self.default_leaf_pte(pa))
                 })
                 .map(|region| memory.add_region(region)),
-            _ => Err("unsupported page table mode".to_string()),
         }
     }
 
@@ -280,7 +286,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
                     Ok(RiscvPte::new(self.target.ppn_from_pa(va), flags))
                 })
                 .map(|region| memory.add_region(region)),
-            _ => Err("unsupported page table mode".to_string()),
         }
     }
 
@@ -289,7 +294,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
         let pt_size = match config.mode {
             PageTableMode::SV39 => self.sv39_table_size(),
             PageTableMode::SV48 => self.sv48_table_size(),
-            _ => return Err("unsupported page table mode".to_string()),
         };
         memory.add_symbolic_region(config.base..config.base + pt_size);
         Ok(())
@@ -419,10 +423,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
         if config.base % 4096 != 0 {
             return Err(format!("page_table_config.base 0x{:x} must be 4KiB aligned", config.base));
         }
-        match config.mode {
-            PageTableMode::SV39 | PageTableMode::SV48 => {}
-            _ => return Err("unsupported page table mode".to_string()),
-        }
         Ok(())
     }
 
@@ -430,7 +430,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
         match config.mode {
             PageTableMode::SV39 => self.sv39_table_size(),
             PageTableMode::SV48 => self.sv48_table_size(),
-            _ => 0,
         }
     }
 
@@ -502,7 +501,7 @@ mod tests {
     use super::*;
     use crate::isarch::target::RV64;
     use isla_lib::bitvector::b64::B64;
-    use isla_lib::config::{PageTableConfig, PageTableMode, PageTablePreset, ProtectedRange};
+
     use isla_lib::memory::Region;
 
     fn has_concrete_region(memory: &Memory<B64>, base: u64, size: u64) -> bool {

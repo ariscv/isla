@@ -161,65 +161,6 @@ pub struct MemoryRegionConfig {
     pub region_type: MemoryRegionType,
 }
 
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageTableMode {
-    SV39,
-    SV48,
-}
-
-impl FromStr for PageTableMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "sv39" => Ok(PageTableMode::SV39),
-            "sv48" => Ok(PageTableMode::SV48),
-            _ => Err(format!("Unknown page table mode {}", s)),
-        }
-    }
-}
-
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageTablePreset {
-    Identity,
-    Offset,
-    ProtectedLinear,
-    SymbolicMapping,
-}
-
-impl FromStr for PageTablePreset {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "identity" => Ok(PageTablePreset::Identity),
-            "offset" => Ok(PageTablePreset::Offset),
-            "protected" => Ok(PageTablePreset::ProtectedLinear),
-            "symbolic" => Ok(PageTablePreset::SymbolicMapping),
-            _ => Err(format!("Unknown page table preset {}", s)),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ProtectedRange {
-    pub base: u64,
-    pub size: u64,
-    pub flags: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct PageTableConfig {
-    pub mode: PageTableMode,
-    pub preset: PageTablePreset,
-    pub base: u64,
-    pub page_size: u64,
-    pub offset: Option<i64>,
-    pub protected_ranges: Option<Vec<ProtectedRange>>,
-}
-
 /// `derive_bit` 派生位约束。声明"target 位 ⇔ OR(每组组内全 1)"的
 /// **双向等价**（不是单向蕴含）：任一组全 1 则 target 位必为 1；target 位为 1
 /// 则必有某组全 1。用于架构只读镜像位——如 mstatus.SD ⇔ FS=Dirty(11) ∨
@@ -591,20 +532,6 @@ pub fn parse_u64_value(value: &Value, context: &str) -> Result<u64, String> {
     }
 }
 
-fn parse_i64_value(s: &str) -> Result<i64, String> {
-    if s.len() >= 2 && &s[0..2] == "0x" { i64::from_str_radix(&s[2..], 16) } else { s.parse::<i64>() }
-        .map_err(|e| format!("Could not parse '{}' as i64: {}", s, e))
-}
-
-fn parse_aligned_u64_value(value: &Value, context: &str) -> Result<u64, String> {
-    let parsed = parse_u64_value(value, context)?;
-    if parsed % 4096 != 0 {
-        Err(format!("{} must be page-aligned", context))
-    } else {
-        Ok(parsed)
-    }
-}
-
 fn get_memory_regions(config: &Value) -> Result<Option<Vec<MemoryRegionConfig>>, String> {
     let Some(memory_regions) = config.get("memory_regions") else { return Ok(None) };
     let Some(memory_regions) = memory_regions.as_array() else {
@@ -626,11 +553,11 @@ fn get_memory_regions(config: &Value) -> Result<Option<Vec<MemoryRegionConfig>>,
             let base = region
                 .get("base")
                 .ok_or_else(|| format!("No memory_regions.base found for region {}", name))
-                .and_then(|value| parse_aligned_u64_value(value, &format!("memory_regions.{}.base", name)))?;
+                .and_then(|value| parse_u64_value(value, &format!("memory_regions.{}.base", name)))?;
             let size = region
                 .get("size")
                 .ok_or_else(|| format!("No memory_regions.size found for region {}", name))
-                .and_then(|value| parse_aligned_u64_value(value, &format!("memory_regions.{}.size", name)))?;
+                .and_then(|value| parse_u64_value(value, &format!("memory_regions.{}.size", name)))?;
             if size == 0 {
                 return Err(format!("memory_regions.{}.size must be greater than 0", name));
             }
@@ -645,82 +572,6 @@ fn get_memory_regions(config: &Value) -> Result<Option<Vec<MemoryRegionConfig>>,
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Some(regions))
-}
-
-fn get_page_table_config(config: &Value) -> Result<Option<PageTableConfig>, String> {
-    let Some(page_table_config) = config.get("page_table_config") else { return Ok(None) };
-    let Some(page_table_config) = page_table_config.as_table() else {
-        return Err("page_table_config should be a table".to_string());
-    };
-
-    let mode = page_table_config
-        .get("mode")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "page_table_config.mode should be a string".to_string())?
-        .parse::<PageTableMode>()?;
-    let preset = page_table_config
-        .get("preset")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "page_table_config.preset should be a string".to_string())?
-        .parse::<PageTablePreset>()?;
-    let base = page_table_config
-        .get("base")
-        .ok_or_else(|| "No page_table_config.base found in config".to_string())
-        .and_then(|value| parse_aligned_u64_value(value, "page_table_config.base"))?;
-    let page_size = page_table_config
-        .get("page_size")
-        .ok_or_else(|| "No page_table_config.page_size found in config".to_string())
-        .and_then(|value| parse_aligned_u64_value(value, "page_table_config.page_size"))?;
-    if page_size != 4096 {
-        return Err(format!("page_table_config.page_size must be 4096, got {}", page_size));
-    }
-    let offset = match page_table_config.get("offset") {
-        Some(Value::Integer(i)) => Some(*i),
-        Some(Value::String(s)) => Some(parse_i64_value(s)?),
-        Some(_) => return Err("page_table_config.offset should be an integer or string".to_string()),
-        None => None,
-    };
-    let protected_ranges = match page_table_config.get("protected_ranges") {
-        None => None,
-        Some(value) => {
-            let Some(ranges) = value.as_array() else {
-                return Err("page_table_config.protected_ranges should be an array of tables".to_string());
-            };
-            Some(
-                ranges
-                    .iter()
-                    .map(|range| {
-                        let Some(range) = range.as_table() else {
-                            return Err("page_table_config.protected_ranges should be an array of tables".to_string());
-                        };
-                        let base = range
-                            .get("base")
-                            .ok_or_else(|| "No page_table_config.protected_ranges.base found in config".to_string())
-                            .and_then(|value| {
-                                parse_aligned_u64_value(value, "page_table_config.protected_ranges.base")
-                            })?;
-                        let size = range
-                            .get("size")
-                            .ok_or_else(|| "No page_table_config.protected_ranges.size found in config".to_string())
-                            .and_then(|value| {
-                                parse_aligned_u64_value(value, "page_table_config.protected_ranges.size")
-                            })?;
-                        if size == 0 {
-                            return Err("page_table_config.protected_ranges.size must be greater than 0".to_string());
-                        }
-                        let flags = range
-                            .get("flags")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| "page_table_config.protected_ranges.flags should be a string".to_string())?
-                            .to_string();
-                        Ok(ProtectedRange { base, size, flags })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-        }
-    };
-
-    Ok(Some(PageTableConfig { mode, preset, base, page_size, offset, protected_ranges }))
 }
 
 /// 解析 `[symbolic_registers]`。每个键是寄存器名（须存在于 symtab，
@@ -2117,8 +1968,6 @@ pub struct ISAConfig<B> {
     pub zero_announce_exit: bool,
     /// Optional memory regions for symbolic/concrete setup
     pub memory_regions: Option<Vec<MemoryRegionConfig>>,
-    /// Optional page table configuration
-    pub page_table_config: Option<PageTableConfig>,
     /// `[symbolic_registers]` 声明的 CSR 符号化条目（solver 期注入）
     pub symbolic_registers: Vec<SymbolicRegisterConfig>,
     /// P1：`[[value_hints]]` 声明的值域 signposting 条目（solve-state 批调度）
@@ -2211,7 +2060,6 @@ impl<B: BV> ISAConfig<B> {
             default_sizeof: get_default_sizeof(&config)?,
             zero_announce_exit: get_zero_announce_exit(&config)?,
             memory_regions: get_memory_regions(&config)?,
-            page_table_config: get_page_table_config(&config)?,
             symbolic_registers,
             value_hints,
             encoding_slices,
@@ -2433,14 +2281,20 @@ r0 = "0x0000000000000000"
 "#;
         std::fs::write(dir.join("base.toml"), base).unwrap();
         let path = dir.join("clause.toml");
-        std::fs::write(&path, "includes=['base.toml']\nzero_announce_exit=true").unwrap();
+        std::fs::write(
+            &path,
+            "includes=['base.toml']\nzero_announce_exit=true\n[page_table_config]\nmode='test-target'\npage_size=1024",
+        )
+        .unwrap();
         let mut symtab = Symtab::new();
         symtab.intern("zPC");
         symtab.intern("zr0");
         let types = IRTypeInfo::new::<B64>(&[]);
-        let config = ISAConfig::<B64>::from_file(&mut Sha256::new(), &path, None, &symtab, &types).unwrap();
-        assert!(config.zero_announce_exit);
-        assert_eq!(config.default_registers.len(), 1);
+        let loaded = ISAConfig::<B64>::from_file_with_merged(&mut Sha256::new(), &path, None, &symtab, &types).unwrap();
+        assert!(loaded.isa.zero_announce_exit);
+        assert_eq!(loaded.isa.default_registers.len(), 1);
+        assert_eq!(loaded.merged["page_table_config"]["mode"].as_str(), Some("test-target"));
+        assert_eq!(loaded.merged["page_table_config"]["page_size"].as_integer(), Some(1024));
         std::fs::write(&path, "includes=['base.toml']\n[symbolic_registers]\nr0='symbolic'").unwrap();
         let result = ISAConfig::<B64>::from_file(&mut Sha256::new(), &path, None, &symtab, &types);
         assert!(result.err().unwrap().contains("同名冲突"));

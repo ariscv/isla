@@ -781,6 +781,16 @@ fn pma_regions_wrong_architecture_is_rejected() {
 }
 
 #[test]
+fn target_platform_parses_page_tables_from_merged_toml() {
+    let text = "[page_table_config]\nmode='sv48'\npreset='offset'\nbase='0x10000'\npage_size=4096\noffset='-4096'";
+    let platform = super::super::RiscvPlatformConfig::from_merged_toml(&text.parse().unwrap()).unwrap();
+    let page_table = platform.page_table.as_ref().unwrap();
+    assert_eq!(page_table.mode, super::super::PageTableMode::SV48);
+    assert_eq!(page_table.base, 0x10000);
+    assert_eq!(page_table.offset, Some(-4096));
+}
+
+#[test]
 fn pma_regions_aliases_encode_every_legacy_attribute() {
     let (symtab, types) = pma_type_fixture();
     for (alias, flags, misaligned, reservability, device_tree) in [
