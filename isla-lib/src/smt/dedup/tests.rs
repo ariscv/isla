@@ -184,6 +184,110 @@ fn dedup_nested_definition_commit_preserves_sat() {
 }
 
 #[test]
+fn local_second_arm_reuses_proven_complement_after_guarded_first_arm_commit() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for nested in [false, true] {
+        for dead in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let condition = solver.declare_const(Ty::Bool, info);
+            let data = solver.declare_const(Ty::Bool, info);
+            let complement = Not(Box::new(Var(condition)));
+            let root = nested.then(|| solver.start_transaction());
+            both(&mut solver, condition);
+            solver.start_local_first_arm(condition);
+            solver.assert(if dead { Bool(false) } else { Var(data) });
+            assert_eq!(solver.check_sat_for_arm(info), Some(if dead { Unsat } else { Sat }));
+            if dead {
+                solver.commit_dead_transaction();
+            } else {
+                solver.commit_transaction();
+            }
+
+            let second = solver.start_transaction_with_guard(Some(complement));
+            let before = test_query_count();
+            assert_eq!(solver.check_sat_for_arm(info), Some(Sat));
+            assert_eq!(test_query_count() - before, 0, "嵌套={nested}，死臂={dead}");
+            assert!(!solver.has_stashed_model());
+            solver.assert(Var(condition));
+            assert_eq!(solver.check_sat_for_arm(info), Some(Unsat));
+            assert_eq!(test_query_count() - before, 1);
+            solver.rollback_transaction(second);
+            if let Some(root) = root {
+                solver.rollback_transaction(root);
+            }
+        }
+    }
+}
+
+#[test]
+fn region_arm_local_complement_requires_unchanged_bindings_and_parent_constraints() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    enum Change {
+        RebindCondition,
+        RebindFunction,
+        ParentAssertion,
+        Abbreviation,
+        Deferred,
+        OtherGuard,
+    }
+    for change in [
+        Change::RebindCondition,
+        Change::RebindFunction,
+        Change::ParentAssertion,
+        Change::Abbreviation,
+        Change::Deferred,
+        Change::OtherGuard,
+    ] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let condition = solver.declare_const(Ty::Bool, info);
+        let complement = Not(Box::new(Var(condition)));
+        let other = solver.declare_const(Ty::Bool, info);
+        let function = solver.fresh();
+        solver.add(Def::DeclareFun(function, vec![Ty::Bool], Ty::Bool));
+        solver.assert(Var(other));
+        let root = solver.start_transaction();
+        both(&mut solver, condition);
+        let first_guard = if matches!(change, Change::OtherGuard) { other } else { condition };
+        if matches!(change, Change::Deferred) {
+            solver.with_deferred_region_queries(|solver| solver.start_local_first_arm(first_guard));
+        } else {
+            solver.start_local_first_arm(first_guard);
+        }
+        solver.assert(Var(condition));
+        let expected = match change {
+            Change::RebindCondition => {
+                solver.add(Def::DefineConst(condition, Bool(true)));
+                Unsat
+            }
+            Change::RebindFunction => {
+                solver.add(Def::DeclareFun(function, vec![Ty::Bool], Ty::Bool));
+                Sat
+            }
+            Change::Abbreviation => {
+                solver.abbreviate_guard(Var(other), info);
+                Sat
+            }
+            Change::Deferred => Sat,
+            Change::ParentAssertion | Change::OtherGuard => Unsat,
+        };
+        solver.commit_transaction();
+        if matches!(change, Change::ParentAssertion) {
+            solver.assert(Var(condition));
+        }
+        let second = solver.start_transaction_with_guard(Some(complement));
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_for_arm(info), Some(expected));
+        assert_eq!(test_query_count() - before, 1);
+        solver.rollback_transaction(second);
+        solver.rollback_transaction(root);
+    }
+}
+
+#[test]
 fn region_arm_replay_reuses_proven_complement_without_querying() {
     configure_tastic(Tactic::Qfaufbv);
     let info = SourceLoc::unknown();

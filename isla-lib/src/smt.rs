@@ -4974,6 +4974,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
         }
+        if let Some(scope) = self.transaction_condition_scopes.last() {
+            // 原生作用域也保留了进入臂时的 AST，正文改绑后仍使用当时的守卫。
+            let guard =
+                scope.clone().unwrap_or_else(|| self.native_assertions.last().expect("原生臂必须有守卫").clone());
+            let repaired = self.repair_boolean_target_witness(&guard, &assumptions);
+            if crate::executor::program_control::stopping() {
+                return Error(SmtError::ProgramStopped);
+            }
+            if repaired {
+                return Sat;
+            }
+        }
         if let Some(control) = control {
             if let Some(result) = self.region_exit_witness(control, &assumptions, info) {
                 return result;

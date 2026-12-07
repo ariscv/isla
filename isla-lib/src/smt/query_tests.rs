@@ -2665,6 +2665,39 @@ fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
 }
 
 #[test]
+fn arm_close_repairs_witness_for_active_inequality_guard_without_z3() {
+    in_default_process("arm_close_repairs_witness_for_active_inequality_guard_without_z3", || {
+        crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for lazy in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let field = solver.declare_bitvector(8, info);
+            let bits = |value| Box::new(smtlib::bits64(value, 8));
+            let var = || Box::new(Var(field));
+            let premise = Bvule(var(), bits(10));
+            solver.assert(premise.clone());
+            assert_eq!(solver.check_sat_with(&Eq(var(), bits(0)), info), Sat);
+
+            for (guard, expected, queries) in [(Bvugt(var(), bits(6)), Sat, 0), (Bvugt(var(), bits(10)), Unsat, 1)] {
+                assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(false));
+                let start = |solver: &mut Solver<B64>| solver.start_transaction_with_guard(Some(guard.clone()));
+                let tx = if lazy { solver.with_deferred_region_queries(start) } else { start(&mut solver) };
+                assert_eq!(solver.transaction_condition_scopes.last().unwrap().is_some(), lazy);
+                let before = z3_timeout::test_query_count();
+                assert_eq!(solver.check_sat_for_arm(info).as_ref(), Some(&expected));
+                assert_eq!(z3_timeout::test_query_count() - before, queries, "延后安装守卫={lazy}，结果={expected:?}");
+                if expected == Sat {
+                    assert_eq!(solver.cached_bool_value(&premise).unwrap(), Some(true));
+                    assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(true));
+                }
+                solver.rollback_transaction(tx);
+            }
+        }
+    });
+}
+
+#[test]
 fn arm_entry_witness_is_verified_before_use() {
     in_default_process("arm_entry_witness_is_verified_before_use", || {
         let info = SourceLoc::unknown();

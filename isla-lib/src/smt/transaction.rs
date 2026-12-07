@@ -181,6 +181,7 @@ pub(super) struct SolverSavepoint<'ctx, B> {
     path_account: Option<crate::executor::stats::path_account::Watermark>,
     condition_depth: usize,
     guard: Option<Exp<Sym>>,
+    preserve_complement: bool,
     order_register_reads: bool,
     pub(super) logical_arms: logical_arm::LogicalArmSavepoint,
     pub(super) deferred: deferred_assertions::DeferredSavepoint,
@@ -274,6 +275,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.start_transaction_with_guard(None)
     }
 
+    pub(crate) fn start_local_first_arm(&mut self, condition: Sym) -> SolverTransaction {
+        let proven = self.has_proven_complement(condition);
+        let tx = self.start_transaction_with_guard(Some(Exp::Var(condition)));
+        self.savepoints.last_mut().unwrap().preserve_complement = proven;
+        tx
+    }
+
     /// 创建可嵌套的分支臂保存点。None 表示无条件层；Some(g) 在结束本层时配对 pop。
     pub fn start_transaction_with_guard(&mut self, guard: Option<Exp<Sym>>) -> SolverTransaction {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
@@ -334,6 +342,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 path_account: crate::executor::stats::path_account::watermark(),
                 condition_depth: self.transaction_conditions.len(),
                 guard,
+                preserve_complement: false,
                 order_register_reads: false,
                 logical_arms: self.logical_arms.savepoint(),
                 deferred: self.deferred_assertions.as_ref().map(|state| state.savepoint()).unwrap_or_default(),
@@ -588,6 +597,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
+    fn preserved_complement(&self, savepoint: &SolverSavepoint<'ctx, B>) -> Option<(Sym, bool)> {
+        if !savepoint.preserve_complement || self.region_queries_deferred() {
+            return None;
+        }
+        let Some(Exp::Var(condition)) = savepoint.guard else { unreachable!("本地首臂必须有正文字守卫") };
+        let rebindings = self.declaration_undo[savepoint.declaration_undo_len..].iter().any(|entry| {
+            matches!(entry, DeclarationUndo::Constant(_, Some(_)) | DeclarationUndo::Function(_, Some(_)))
+        });
+        (!rebindings).then_some((condition, false))
+    }
+
     pub fn commit_transaction(&mut self) {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::EventBuffer,
@@ -601,6 +621,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             "不能在尚未退出的臂条件内结束保存点"
         );
         assert_eq!(self.trace.head.len(), savepoint.token.head_len, "保存点期间不能改写已发布的迹");
+        // !c 使正文中所有 c → A 成立。缩写等式直接提交到父层，保守地跳过它们。
+        let complement = self.preserved_complement(savepoint).filter(|_| {
+            !self.transaction_events[savepoint.events_len..]
+                .iter()
+                .any(|event| matches!(event.as_ref(), Event::Smt(Def::Assert(_), attrs, _) if attrs.is_abbreviation()))
+        });
         let savepoint = self.savepoints.pop().unwrap();
         let unchanged = self.knowledge.constraints == savepoint.knowledge.constraints;
         self.knowledge.sat = unchanged && (self.knowledge.sat || savepoint.knowledge.sat);
@@ -679,6 +705,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.logical_arms.clear();
             self.rebase_deferred_assertions(0);
         }
+        self.knowledge.literal = complement;
         // 内层提交保留定义、带条件事件与统计；父层回滚仍可完整撤销。
     }
 
@@ -1016,7 +1043,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let savepoint = self.savepoints.last().expect("没有可提交的保存点");
         let token = savepoint.token;
         let guard = savepoint.guard.clone();
-        if token.has_parent
+        let complement = if token.has_parent
             && self
                 .deferred_assertions
                 .as_ref()
@@ -1026,14 +1053,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let start = savepoint.events_len;
             self.commit_transaction();
             self.discard_dead_transaction_effects(start);
+            self.knowledge.literal
         } else {
+            let complement = self.preserved_complement(savepoint);
             self.rollback_transaction(token);
-        }
+            complement
+        };
         let constraint = match &guard {
             Some(g) => Exp::Not(Box::new(g.clone())),
             None => Exp::Bool(false),
         };
         self.assert(constraint);
+        // 正文字首臂回滚后，父层只多出已证明可满足的 !c。
+        self.knowledge.literal = complement;
         if self.savepoints.is_empty() {
             let start = token.head_len;
             let mut guards = vec![None; self.trace.head.len() - start];
