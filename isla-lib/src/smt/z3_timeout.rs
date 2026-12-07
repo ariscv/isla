@@ -713,7 +713,7 @@ mod tests {
 mod smtperf_tests {
     use super::*;
     use crate::bitvector::b64::B64;
-    use crate::smt::smtlib::Exp;
+    use crate::smt::smtlib::{Exp, Ty};
     use crate::smt::{Config, Context, SmtResult, Solver};
     use z3_sys::Z3_L_TRUE;
 
@@ -750,7 +750,8 @@ mod smtperf_tests {
     fn smtperf_generic_wrapper_records_operation() {
         let context = Context::new(Config::new());
         assert!(!context.z3_ctx.is_null());
-        let result = interruptible_z3_call!(SmtOperation::ModelEval, SourceLoc::unknown(), context.z3_ctx, true);
+        let result =
+            interruptible_z3_call!(SmtOperation::ModelEval, SourceLoc::unknown(), context.z3_ctx, || None, true);
 
         assert_eq!(result, Ok(true));
         let report = take_smtperf_report();
@@ -763,13 +764,14 @@ mod smtperf_tests {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
+        let info = SourceLoc::unknown();
+        assert_eq!(solver.check_sat(info), SmtResult::Sat);
+        let mut assumed = Solver::<B64>::new(&context);
+        let condition = assumed.declare_const(Ty::Bool, info);
+        assert_eq!(assumed.check_sat_with(&Exp::Var(condition), info), SmtResult::Sat);
 
-        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
-        assert_eq!(solver.check_sat_with(&Exp::Bool(true), SourceLoc::unknown()), SmtResult::Sat);
-
-        let report = take_smtperf_report();
-        assert!(report.contains("SMT 未超时求解耗时样本总数: 2"));
-        assert!(report.contains("operation: CheckSat"));
-        assert!(report.contains("operation: CheckSatAssuming"));
+        let operations = SMT_SOLVE_TIMINGS
+            .with(|timings| timings.borrow().iter().map(|timing| timing.operation).collect::<Vec<_>>());
+        assert_eq!(operations, [SmtOperation::CheckSat, SmtOperation::CheckSatAssuming]);
     }
 }

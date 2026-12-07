@@ -4224,7 +4224,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn bind_join_metadata(&mut self, symbol: Sym, metadata: join_selection::JoinMetadata<'ctx>) {
-        let arm = !cfg!(feature = "smtperf") && (self.arm_entry_z3.replaying || self.arm_body_enums.is_some());
+        let arm = self.arm_entry_z3.replaying || self.arm_body_enums.is_some();
         let fresh = self
             .declaration_undo
             .iter()
@@ -4565,6 +4565,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Self::new(ctx).restore_checkpoint(point, ReplayMode::None, false).unwrap()
     }
 
+    #[cfg(test)]
     pub(crate) fn from_arm_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
         Self::new(ctx).restore_arm_checkpoint(point, false).unwrap()
     }

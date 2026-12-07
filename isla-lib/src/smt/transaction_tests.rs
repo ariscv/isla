@@ -4,7 +4,6 @@ use crate::bitvector::b64::B64;
 use smtlib::Def::*;
 use smtlib::Exp::*;
 
-#[cfg(not(feature = "smtperf"))]
 #[test]
 fn arm_replay_defers_join_metadata_until_read_and_rewinds_unread_entries() {
     const DEPTH: usize = 1_024;
@@ -78,7 +77,6 @@ fn arm_replay_defers_join_metadata_until_read_and_rewinds_unread_entries() {
     replay.finish();
 }
 
-#[cfg(not(feature = "smtperf"))]
 #[test]
 fn arm_replay_freezes_join_metadata_before_rebinding_and_restores_abbreviations() {
     configure_tastic(Tactic::Qfaufbv);
@@ -129,7 +127,6 @@ fn arm_replay_freezes_join_metadata_before_rebinding_and_restores_abbreviations(
     replay.finish();
 }
 
-#[cfg(not(feature = "smtperf"))]
 #[test]
 fn arm_replay_translates_only_consumed_entry_expressions() {
     const DEPTH: u64 = 2_048;
@@ -189,7 +186,6 @@ fn arm_replay_translates_only_consumed_entry_expressions() {
     replay.finish();
 }
 
-#[cfg(not(feature = "smtperf"))]
 #[test]
 fn arm_replay_freezes_entry_expressions_before_rebinding() {
     configure_tastic(Tactic::Qfaufbv);
@@ -247,7 +243,6 @@ fn arm_replay_freezes_entry_expressions_before_rebinding() {
     replay.finish();
 }
 
-#[cfg(not(feature = "smtperf"))]
 #[test]
 fn arm_replay_installs_all_entry_assertions_at_base_scope() {
     const CHILD: &str = "ISLA_ARM_REPLAY_SYNC_TEST_CHILD";

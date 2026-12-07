@@ -1160,9 +1160,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             ..
         } = &mut *cache;
         let asts = &prefix.index.asts;
-        let ordinary =
-            &mut ordinary.anchors.entry(prefix.index.ordinary_asts.keep(anchor.clone())).or_default().projection;
-        let active = &mut active.anchors.entry(asts.keep(anchor.clone())).or_default().projection;
+        let ordinary = &mut ordinary.anchors.get_or_insert(&prefix.index.ordinary_asts, &anchor, false).projection;
+        let active = &mut active.anchors.get_or_insert(asts, &anchor, true).projection;
         let mut common = ProjectionLiterals::new();
         let empty = HashMap::new();
         let mut dependent = Vec::new();
