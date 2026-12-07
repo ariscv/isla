@@ -51,8 +51,27 @@ fn substitute<'ctx>(term: &Ast<'ctx>, from: &Ast<'ctx>, to: &Ast<'ctx>) -> Ast<'
 
 #[test]
 fn signed_power_of_two_division_rewrites_translation_and_proves_all_shift_values() {
+    const CHILD: &str = "ISLA_DIVISION_POW2_HITS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "smt::division_tests::signed_power_of_two_division_rewrites_translation_and_proves_all_shift_values",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     configure_tastic(Tactic::Qfaufbv);
-    for width in [1, 2, 8, 64, 128] {
+    for width in [1, 2, 8, 64, 128, 129] {
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
         let info = SourceLoc::unknown();
@@ -63,11 +82,15 @@ fn signed_power_of_two_division_rewrites_translation_and_proves_all_shift_values
         let divisor = bv(1).mk_bvshl(&k);
         let original = z3_binary_op!(Z3_mk_bvsdiv, x, divisor);
         let exp = Exp::Bvsdiv(var(value), Box::new(Exp::Bvshl(Box::new(bits64(1, width)), var(shift))));
-        let hits = || rewrite::diagnostics()["sdiv-pow2"].as_u64().unwrap_or_default();
+        let hits = || rewrite::diagnostics()["sdiv-pow2"].as_u64().unwrap();
         let before = hits();
         let rewritten = solver.translate_exp(&exp);
+        assert_eq!(hits() - before, 1);
+        let before = hits();
+        let unchanged = solver.translate_exp(&Exp::Bvsdiv(var(value), var(shift)));
+        assert_eq!(hits() - before, 0);
+        assert_eq!(unchanged.z3_ast, z3_binary_op!(Z3_mk_bvsdiv, x, k).z3_ast);
         assert_division_free(&rewritten);
-        assert!(hits() > before);
         let mut simplified_rewrite = rewritten.clone();
         assert!(simplified_rewrite.simplify_native());
         assert_division_free(&simplified_rewrite);
@@ -94,6 +117,49 @@ fn signed_power_of_two_division_rewrites_translation_and_proves_all_shift_values
             prove(&context, std::slice::from_ref(&outside), &divisor, &zero);
             prove(&context, &[outside], &substitute(&original, &divisor, &zero), &rewritten);
         }
+    }
+}
+
+#[test]
+fn signed_power_of_two_division_skips_native_simplification_with_rewriter_limit() {
+    const CHILD: &str = "ISLA_DIVISION_POW2_REWRITER_LIMIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "smt::division_tests::signed_power_of_two_division_skips_native_simplification_with_rewriter_limit",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    configure_tastic(Tactic::Qfaufbv);
+    global_set_param_value("rewriter.max_steps", "4");
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let x = variable(&mut solver, 8);
+    let k = variable(&mut solver, 8);
+    let bv = |value| Ast::mk_bv_u64(&context, 8, value);
+    let one = bv(1);
+    let dividend = x.mk_bvashr(&one).mk_bvadd(&one);
+    let divisors = [bv(2), one.mk_bvshl(&k)];
+    let before = AST_SIMPLIFY_CALLS.get();
+    let rewritten = divisors.each_ref().map(|divisor| dividend.mk_bvsdiv(divisor));
+    assert_eq!(AST_SIMPLIFY_CALLS.get(), before);
+
+    // 限制仅作用于表达式构造，后续用 Z3 求解器做全域等价证明。
+    global_set_param_value("rewriter.max_steps", &u32::MAX.to_string());
+    for (divisor, rewritten) in divisors.iter().zip(&rewritten) {
+        assert_division_free(rewritten);
+        prove(&context, &[], &z3_binary_op!(Z3_mk_bvsdiv, dividend, divisor), rewritten);
     }
 }
 

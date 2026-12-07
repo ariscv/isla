@@ -198,10 +198,15 @@ impl<'ctx> Ast<'ctx> {
             _ => return None,
         };
 
+        let unbounded = self.ctx.has_unbounded_rewriting();
         let zero = bv(0);
-        let mut sign = self.extract(width - 1, width - 1);
-        sign.simplify_small();
-        let nonnegative = sign.z3_ast == Self::mk_bv_u64(self.ctx, 1, 0).z3_ast;
+        let nonnegative = if unbounded {
+            let mut sign = self.extract(width - 1, width - 1);
+            sign.simplify_small();
+            sign.z3_ast == Self::mk_bv_u64(self.ctx, 1, 0).z3_ast
+        } else {
+            false
+        };
         let negative = self.mk_bvslt(&zero);
         let logical = self.mk_bvlshr(&shift);
         // 绝对值按无符号位向量右移。INT_MIN 取负后位模式不变，仍表示正确的无符号幅值。
@@ -211,8 +216,7 @@ impl<'ctx> Ast<'ctx> {
 
         let Some(sign_bit_index) = sign_bit_index else { return Some(quotient) };
         let mut positive_divisor = shift.mk_bvult(&sign_bit_index);
-        positive_divisor.simplify_small();
-        if positive_divisor.get_bool_value() == Some(true) {
+        if unbounded && positive_divisor.simplify_small() && positive_divisor.get_bool_value() == Some(true) {
             return Some(quotient);
         }
         let one = bv(1);
