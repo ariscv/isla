@@ -3374,6 +3374,150 @@ fn merge_enumeration_单路径16384类且每类只消费一次模型() {
 }
 
 #[test]
+fn merge_enumeration_按需语料保持守卫集合与规范类号() {
+    use smtlib::Exp::*;
+    let shared = empty_shared_state();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::new(&context);
+    let mut frame = make_frame(vec![Instr::End]);
+    let [root, child_input, coupled, fixed] = [(); 4].map(|()| solver.declare_const(smtlib::Ty::Bool, info()));
+    let child = solver.define_const(Not(Box::new(Var(child_input))), info());
+    solver.assert(Eq(Box::new(Var(root)), Box::new(Var(coupled))));
+    solver.assert(Var(fixed));
+    for (id, parent_record, arm, condition) in
+        [(1, Some(0), "then", child), (0, None, "root", root), (2, None, "root", coupled), (3, None, "root", fixed)]
+    {
+        frame.region_merge_records.push(RegionMergeRecord {
+            record_id: id,
+            parent_record,
+            arm,
+            function: TOP_LEVEL_LET,
+            branch_pc: 0,
+            join: crate::ir::regions::RegionPoint::FunctionExit,
+            condition,
+            source_loc: info(),
+            depth: 1,
+            outcome: crate::executor::RegionRecordOutcome::Merged,
+            value_symbols: Default::default(),
+            input_symbols: Default::default(),
+            single_arm_reads: Default::default(),
+            memory_reads: Default::default(),
+        });
+    }
+    let all = &[("0001", 0), ("1011", 1), ("1111", 2)][..];
+    for (bounded_class_dfs, class_limit, expected, truncated) in [
+        (false, None, all, false),
+        (true, None, all, false),
+        (true, Some(1), &[("0001", 0)], true),
+        (true, Some(2), &[("0001", 0), ("1011", 1)], true),
+        (true, Some(3), &[("0001", 0), ("1011", 1), ("1111", 2)], true),
+        (true, Some(4), all, false),
+    ] {
+        let mut limits = ExecutionLimits::default();
+        limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+            enabled: true,
+            class_cap: Some(1),
+            path_cap: class_limit,
+            enumeration_threads: 2,
+            bounded_class_dfs,
+            ..Default::default()
+        };
+        let state = TaskState::new().with_execution_limits(limits);
+        let output = frame.enumerate_merges(&mut solver, &state, &shared, &Val::Unit).unwrap().unwrap();
+        let classes = output["guard_classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|class| {
+                let vector: String = ["0", "1", "2", "3"]
+                    .map(|id| if class["guard_assignment"][id].as_bool().unwrap() { '1' } else { '0' })
+                    .into_iter()
+                    .collect();
+                (vector, class["class_id"].as_u64().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(classes.iter().map(|(vector, id)| (vector.as_str(), *id)).collect::<Vec<_>>(), expected);
+        assert_eq!(output["path_truncated"], truncated);
+    }
+}
+
+#[test]
+fn merge_enumeration_首个守卫类的求解次数不随守卫记录增长() {
+    let shared = empty_shared_state();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut limits = ExecutionLimits::default();
+    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+        enabled: true,
+        class_cap: Some(1),
+        path_cap: Some(1),
+        bounded_class_dfs: true,
+        ..Default::default()
+    };
+    let state = TaskState::new().with_execution_limits(limits);
+    let checks = |guards| {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let mut frame = make_frame(vec![Instr::End]);
+        let fixed = solver.declare_const(smtlib::Ty::Bool, info());
+        solver.assert(smtlib::Exp::Var(fixed));
+        for id in 0..guards {
+            frame.region_merge_records.push(RegionMergeRecord {
+                record_id: id,
+                parent_record: None,
+                arm: "root",
+                function: TOP_LEVEL_LET,
+                branch_pc: 0,
+                join: crate::ir::regions::RegionPoint::FunctionExit,
+                condition: fixed,
+                source_loc: info(),
+                depth: 1,
+                outcome: crate::executor::RegionRecordOutcome::Merged,
+                value_symbols: Default::default(),
+                input_symbols: Default::default(),
+                single_arm_reads: Default::default(),
+                memory_reads: Default::default(),
+            });
+        }
+        let before = crate::smt::thread_smt_check_count();
+        let output = frame.enumerate_merges(&mut solver, &state, &shared, &Val::Unit).unwrap().unwrap();
+        assert_eq!(output["exported_samples"], 1);
+        assert_eq!(output["path_truncated"], true);
+        crate::smt::thread_smt_check_count() - before
+    };
+    assert_eq!(checks(1), 6);
+    assert_eq!(checks(96), 6);
+}
+
+#[test]
+fn merge_enumeration_并行分区继承程序停止域() {
+    use crate::executor::program_control::{CheckScope, ProgramControl};
+    if !run_in_diagnostics_process(concat!(module_path!(), "::merge_enumeration_并行分区继承程序停止域")) {
+        return;
+    }
+    let shared = empty_shared_state();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::new(&context);
+    let mut limits = ExecutionLimits::default();
+    limits.merge_enumeration.enabled = true;
+    let state = TaskState::new().with_execution_limits(limits);
+    let frame = make_frame(vec![Instr::End]);
+    let _control = ProgramControl::install();
+    let _checks = CheckScope::enter(true);
+    let caller = std::thread::current().id();
+    let output = frame.enumerate_merges_parallel_with(&mut solver, &state, &shared, &Val::Unit, &|_, _, _| {
+        assert_ne!(std::thread::current().id(), caller);
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        assert_eq!(solver.check_sat(info()), SmtResult::Error(crate::error::SmtError::ProgramStopped));
+        Err(ExecError::ProgramStopped)
+    });
+    assert!(matches!(output, Err(ExecError::ProgramStopped)));
+}
+
+#[test]
 fn merge_enumeration_多分区耦合守卫规范编号与计数() {
     fn event_can_cross_threads<T: Send + Sync>() {}
     event_can_cross_threads::<Event<B64>>();

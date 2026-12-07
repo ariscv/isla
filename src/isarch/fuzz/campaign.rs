@@ -4,13 +4,17 @@ use super::{
     difftest::{self, DifftestExecutor, Selection},
     feedback::{CoverageFeedback, Feature},
     generation::Job,
-    random_stream, Executor, Feedback, LogFeedback, Mode, Mutator, Options, Oracle, Scheduler,
+    random_stream, Executor, Feedback, LogFeedback, Mode, Options, Oracle, Scheduler,
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
 use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
 use isla_lib::{
     bitvector::BV,
-    executor::samples::{fast::FastFacts, Sample},
+    error::{ExecError, SmtError},
+    executor::{
+        program_control,
+        samples::{fast::FastFacts, Sample},
+    },
     ir::SharedState,
     smt::{Config, Context, Solver},
 };
@@ -20,8 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Mutex,
+    atomic::{AtomicBool, Ordering},
+    Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -178,16 +182,19 @@ fn record_child_lineage(schedule: &mut Schedule, parent_entry: Option<(usize, us
     entry.children_new_disagreements += usize::from(new_disagreement);
 }
 
-fn select_corpus_entry(entries: &[CorpusEntry], coverage: Option<&CoverageFeedback>) -> usize {
+fn select_corpus_entry(
+    entries: &[CorpusEntry],
+    coverage: Option<&CoverageFeedback>,
+    available: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let indices = (0..entries.len()).filter(|index| available(*index));
     match coverage {
-        Some(coverage) => (0..entries.len())
-            .min_by(|a, b| {
-                ((entries[*a].selections + 1) as f64 / coverage.score(&entries[*a].feature))
-                    .total_cmp(&((entries[*b].selections + 1) as f64 / coverage.score(&entries[*b].feature)))
-                    .then(a.cmp(b))
-            })
-            .unwrap(),
-        None => (0..entries.len()).min_by_key(|index| entries[*index].selections).unwrap(),
+        Some(coverage) => indices.min_by(|a, b| {
+            ((entries[*a].selections + 1) as f64 / coverage.score(&entries[*a].feature))
+                .total_cmp(&((entries[*b].selections + 1) as f64 / coverage.score(&entries[*b].feature)))
+                .then(a.cmp(b))
+        }),
+        None => indices.min_by_key(|index| entries[*index].selections),
     }
 }
 
@@ -212,6 +219,33 @@ struct Schedule {
     hits: Vec<usize>,
     weighted: FeedbackScheduler,
     baseline: ClassScheduler,
+    pending: usize,
+    idle_producers: Vec<Option<usize>>,
+}
+
+impl Schedule {
+    fn scheduler(&mut self, feedback: bool) -> (&mut dyn Scheduler, usize) {
+        if feedback {
+            let position = self.weighted.position;
+            (&mut self.weighted, position)
+        } else {
+            let position = self.baseline.position;
+            (&mut self.baseline, position)
+        }
+    }
+}
+
+struct CampaignSchedule {
+    state: Mutex<Schedule>,
+    changed: Condvar,
+}
+
+impl CampaignSchedule {
+    fn complete(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.pending = state.pending.checked_sub(1).expect("已完成结果必须先经过调度");
+        self.changed.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -235,7 +269,7 @@ struct Prepared {
 
 enum Scheduled {
     Control(Sample, Value),
-    Mutation(Job, (usize, usize)),
+    Mutation { job: Job, parent_entry: (usize, usize), target_index: usize },
 }
 
 impl Prepared {
@@ -256,7 +290,6 @@ impl Prepared {
 #[derive(Default)]
 struct ProducerStop {
     requested: AtomicBool,
-    exhausted: AtomicUsize,
     reason: Mutex<Option<&'static str>>,
 }
 
@@ -279,14 +312,15 @@ impl ProducerStop {
     }
 }
 
-struct ProducerStopGuard<'a> {
+struct CampaignStopGuard<'a> {
     stop: &'a ProducerStop,
+    reason: &'static str,
     armed: bool,
 }
 
-impl<'a> ProducerStopGuard<'a> {
-    fn new(stop: &'a ProducerStop) -> Self {
-        Self { stop, armed: true }
+impl<'a> CampaignStopGuard<'a> {
+    fn new(stop: &'a ProducerStop, reason: &'static str) -> Self {
+        Self { stop, reason, armed: true }
     }
 
     fn disarm(mut self) {
@@ -294,16 +328,24 @@ impl<'a> ProducerStopGuard<'a> {
     }
 }
 
-impl Drop for ProducerStopGuard<'_> {
+impl Drop for CampaignStopGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.stop.stop("producer-panic");
+            self.stop.stop(self.reason);
         }
     }
 }
 
 fn prepared_capacity(workers: usize, producers: usize) -> usize {
     workers.checked_mul(4).expect("预备队列容量溢出").max(producers).max(16)
+}
+
+fn until_program_stop<T>(result: Result<T, ExecError>, operation: &str) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => None,
+        Err(error) => panic!("{operation}：{error}"),
+    }
 }
 
 fn send_prepared(prepared_tx: &Sender<Prepared>, mut prepared: Prepared, stop: &ProducerStop) -> bool {
@@ -419,11 +461,11 @@ impl Results<'_> {
         &mut self,
         options: &Options,
         classes: &[ClassIdentity],
-        schedule: &Mutex<Schedule>,
+        schedule: &CampaignSchedule,
         index: usize,
         feature: Option<Feature>,
     ) {
-        let mut schedule = schedule.lock().unwrap();
+        let mut schedule = schedule.state.lock().unwrap();
         record_child_lineage(&mut schedule, self.parent_entries[index], feature.as_ref());
         let added = feature.and_then(|feature| {
             let novel = schedule.coverage.is_novel(&feature);
@@ -488,7 +530,7 @@ impl Results<'_> {
         &mut self,
         options: &Options,
         classes: &[ClassIdentity],
-        schedule: &Mutex<Schedule>,
+        schedule: &CampaignSchedule,
         hardware: &mut DifftestExecutor,
         isa: &dyn crate::isarch::isa::Isa,
         prepared: Receiver<Prepared>,
@@ -546,6 +588,7 @@ impl Results<'_> {
                 writeln!(output).unwrap();
                 output.flush().unwrap();
                 self.observe(options, classes, schedule, index, Some(feature));
+                schedule.complete();
                 progressed = true;
             }
 
@@ -567,6 +610,7 @@ impl Results<'_> {
                             let feature = self.push(input);
                             assert!(feature.is_none());
                             self.observe(options, classes, schedule, index, None);
+                            schedule.complete();
                         }
                         progressed = true;
                     }
@@ -631,6 +675,10 @@ pub(super) fn run<B: BV>(
     };
     {
         let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
+        let mut targets_by_path = BTreeMap::<_, Vec<_>>::new();
+        for (index, class) in classes.iter().enumerate() {
+            targets_by_path.entry(class.path_signature).or_default().push(index);
+        }
         let initial_identities = corpus
             .iter()
             .map(|sample| classes.iter().find(|key| directory.classes[*key].1 == sample.sample_id).unwrap().clone())
@@ -673,13 +721,6 @@ pub(super) fn run<B: BV>(
         }
         let initial_coverage = coverage.summary();
         let scores = entries.iter().map(|list| coverage.score(&list[0].feature)).collect::<Vec<_>>();
-        let schedule = Mutex::new(Schedule {
-            entries,
-            coverage,
-            hits: vec![0; classes.len()],
-            weighted: FeedbackScheduler::new(scores, options.budget),
-            baseline: ClassScheduler::new(classes.len(), options.budget),
-        });
         let (controls, control_records) = if options.control_percent > 0 {
             let mut replay_options = options.clone();
             replay_options.mode = Mode::ReplayLog;
@@ -700,7 +741,21 @@ pub(super) fn run<B: BV>(
             .unwrap_or_else(|| threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1)));
         let workers = options.difftest.as_ref().map_or(threads, Selection::workers);
         let prepared_capacity = prepared_capacity(workers, producer_threads);
+        let schedule = CampaignSchedule {
+            state: Mutex::new(Schedule {
+                entries,
+                coverage,
+                hits: vec![0; classes.len()],
+                weighted: FeedbackScheduler::new(scores, options.budget),
+                baseline: ClassScheduler::new(classes.len(), options.budget),
+                pending: 0,
+                idle_producers: vec![None; producer_threads],
+            }),
+            changed: Condvar::new(),
+        };
         let stop = ProducerStop::default();
+        // 命令入口安装整场停止域，每个求解线程自行登记可中断的查询。
+        let program_checks = program_control::active();
 
         let mut results = Results {
             samples: Vec::new(),
@@ -722,45 +777,51 @@ pub(super) fn run<B: BV>(
         let test_executor = Mutex::new(_executor);
         let (preparation, hardware_seconds) = std::thread::scope(|scope| {
             let classes = &classes;
+            let targets_by_path = &targets_by_path;
             let schedule = &schedule;
             let controls = &controls;
             let control_records = &control_records;
             let stop = &stop;
             let results = &mut results;
+            let hardware = &mut hardware;
             #[cfg(test)]
             let test_executor = &test_executor;
-            let consumer = if let Some(hardware) = &mut hardware {
-                let workers = options.difftest.as_ref().unwrap().workers();
-                Some(scope.spawn(move || {
+            let consumer = scope.spawn(move || {
+                let guard = CampaignStopGuard::new(stop, "consumer-panic");
+                let seconds = if let Some(hardware) = hardware {
                     results.receive_hardware(
                         options,
-                        &classes,
-                        &schedule,
+                        classes,
+                        schedule,
                         hardware,
                         isa.expect("差分执行需要指令集实现"),
                         prepared_rx,
                         workers,
                     )
-                }))
-            } else {
-                Some(scope.spawn(move || {
+                } else {
                     for mut input in prepared_rx {
                         let index = results.samples.len();
                         input.assign_sample_id(index as u64);
                         let feature = results.push(input);
-                        results.observe(options, &classes, &schedule, index, feature);
+                        results.observe(options, classes, schedule, index, feature);
+                        schedule.complete();
                     }
                     0.0
-                }))
-            };
+                };
+                guard.disarm();
+                seconds
+            });
             let mut producers = Vec::with_capacity(producer_threads);
-            let producer_stop_guard = ProducerStopGuard::new(stop);
-            for _ in 0..producer_threads {
+            let producer_stop_guard = CampaignStopGuard::new(stop, "producer-panic");
+            for producer_index in 0..producer_threads {
                 let prepared_tx = prepared_tx.clone();
                 producers.push(scope.spawn(move || {
-                    let guard = ProducerStopGuard::new(stop);
+                    let guard = CampaignStopGuard::new(stop, "producer-panic");
+                    let _checks = program_control::CheckScope::enter(program_checks);
                     let mut preparation = Preparation::default();
                     let mut last_scores = Vec::new();
+                    // 每个求解器有独立历史。历史只追加阻断条件，已证实的耗尽持续有效。
+                    let mut exhausted = BTreeSet::new();
                     let mut config = Config::new();
                     config.set_param_value("model", "true");
                     let context = Context::new(config);
@@ -769,28 +830,27 @@ pub(super) fn run<B: BV>(
                         .iter()
                         .map(|path| Solver::from_checkpoint(&context, path.checkpoint.clone()))
                         .collect::<Vec<_>>();
+                    let mut classify = |sample: &Sample, certified| {
+                        #[cfg(test)]
+                        if paths.is_empty() {
+                            return Ok(super::classifier::classify(
+                                &mut **test_executor.lock().unwrap(), std::slice::from_ref(sample), certified, 1,
+                            ).pop().unwrap());
+                        }
+                        super::classifier::classify_input(sample, certified, paths, &mut solvers, facts, shared, target)
+                    };
                     'produce: loop {
                         if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
                             break;
                         }
                         let scheduled = {
-                            let mut state = schedule.lock().unwrap();
-                            let (scheduler, id): (&mut dyn Scheduler, u64) = if options.feedback {
-                                let id = state.weighted.position as u64;
-                                (&mut state.weighted, id)
-                            } else {
-                                let id = state.baseline.position as u64;
-                                (&mut state.baseline, id)
-                            };
+                            let mut state = schedule.state.lock().unwrap();
+                            let (scheduler, position) = state.scheduler(options.feedback);
                             let Some(parent_index) = scheduler.next_batch(1).pop() else {
-                                stop.finish(if stop.exhausted.load(Ordering::SeqCst) > 0 {
-                                    "candidates-exhausted"
-                                } else {
-                                    "budget-exhausted"
-                                });
+                                stop.finish("budget-exhausted");
                                 break;
                             };
-                            scheduler.on_batch_end(1);
+                            let id = position as u64;
                             if last_scores != state.weighted.scores {
                                 last_scores.clone_from(&state.weighted.scores);
                                 preparation.scores.push(json!({"begin":id,"scores":last_scores}));
@@ -800,7 +860,11 @@ pub(super) fn run<B: BV>(
                                 id % 100 >= (100 - options.control_percent) as u64,
                                 |guided| id >= guided as u64,
                             );
-                            if is_control {
+                            let scheduled = if is_control {
+                                if options.budget.is_none() && options.control_percent == 100 && controls.is_empty() {
+                                    stop.stop("candidates-exhausted");
+                                    break;
+                                }
                                 (!controls.is_empty()).then(|| {
                                     let index = (rng.next_u64() % controls.len() as u64) as usize;
                                     let mut sample = controls[index].clone();
@@ -823,23 +887,49 @@ pub(super) fn run<B: BV>(
                                 })
                             } else {
                                 let parent_identity = &classes[parent_index];
-                                let Schedule { entries, coverage, hits, weighted, .. } = &mut *state;
-                                let entries = &mut entries[parent_index];
-                                let entry_index = select_corpus_entry(entries, options.feedback.then_some(&*coverage));
-                                entries[entry_index].selections += 1;
-                                let entry = &entries[entry_index];
-                                let parent = &entry.sample;
-                                let candidates = neighbors(parent_identity, &classes, hits);
+                                let candidates = neighbors(parent_identity, classes, &state.hits);
                                 let use_neighbor = rng.next_u64() & 1 != 0 && !candidates.is_empty();
-                                let targets = if use_neighbor {
-                                    candidates
-                                        .into_iter()
-                                        .filter(|index| options.feedback || quota.is_none_or(|quota| hits[*index] < quota))
-                                        .collect::<Vec<_>>()
-                                } else {
-                                    vec![parent_index]
+                                let within_quota = |index: usize| options.feedback || quota.is_none_or(|quota| state.hits[index] < quota);
+                                let available = |parent, entry, target| {
+                                    !exhausted.contains(&(parent, entry, target))
+                                        && (target == parent || within_quota(target))
                                 };
-                                let target_index = if options.feedback && !targets.is_empty() {
+                                let select_entry = select_corpus_entry(
+                                    &state.entries[parent_index],
+                                    options.feedback.then_some(&state.coverage),
+                                    |entry| available(parent_index, entry, parent_index)
+                                        || candidates.iter().any(|target| available(parent_index, entry, *target)),
+                                );
+                                let Some(entry_index) = select_entry else {
+                                    let has_work = !controls.is_empty()
+                                        || state.entries.iter().enumerate().any(|(parent, entries)| {
+                                            let targets = &targets_by_path[&classes[parent].path_signature];
+                                            (0..entries.len()).any(|entry| {
+                                                targets.iter().any(|target| available(parent, entry, *target))
+                                            })
+                                        });
+                                    if has_work {
+                                        state.scheduler(options.feedback).0.on_batch_end(1);
+                                        preparation.exhausted += 1;
+                                    } else {
+                                        // 待发、硬件执行和未提交的反馈都可能引入新父本。
+                                        let generation = state.coverage.additions.len();
+                                        state.idle_producers[producer_index] = Some(generation);
+                                        if state.pending == 0 && state.idle_producers.iter().all(|idle| *idle == Some(generation)) {
+                                            stop.stop("candidates-exhausted");
+                                            schedule.changed.notify_all();
+                                            break;
+                                        }
+                                        drop(schedule.changed.wait_timeout(state, Duration::from_millis(50)).unwrap());
+                                    }
+                                    continue 'produce;
+                                };
+                                let within = available(parent_index, entry_index, parent_index);
+                                let neighbor_quota = candidates.iter().any(|index| within_quota(*index));
+                                let mut targets = candidates.into_iter().filter(|target| available(parent_index, entry_index, *target));
+                                let target_index = if within && !use_neighbor {
+                                    parent_index
+                                } else if options.feedback {
                                     let distance = |index: usize| {
                                         parent_identity
                                             .guard_vector
@@ -848,35 +938,48 @@ pub(super) fn run<B: BV>(
                                             .filter(|(a, b)| a != b)
                                             .count()
                                     };
-                                    *targets
-                                        .iter()
+                                    targets
                                         .min_by(|a, b| {
-                                            distance(**a)
-                                                .cmp(&distance(**b))
+                                            distance(*a)
+                                                .cmp(&distance(*b))
                                                 .then_with(|| {
-                                                    ((hits[**a] + 1) as f64 / weighted.scores[**a])
-                                                        .total_cmp(&((hits[**b] + 1) as f64 / weighted.scores[**b]))
+                                                    ((state.hits[*a] + 1) as f64 / state.weighted.scores[*a])
+                                                        .total_cmp(&((state.hits[*b] + 1) as f64 / state.weighted.scores[*b]))
                                                 })
                                                 .then(a.cmp(b))
                                         })
-                                        .unwrap()
+                                        .or(within.then_some(parent_index))
+                                        .expect("所选父本必须有可调度目标")
                                 } else {
-                                    targets.first().copied().unwrap_or(parent_index)
+                                    targets.next().or(within.then_some(parent_index)).expect("所选父本必须有可调度目标")
                                 };
+                                let entry = &mut state.entries[parent_index][entry_index];
+                                entry.selections += 1;
+                                let parent = &entry.sample;
                                 let identity = &classes[target_index];
                                 let neighbor = target_index != parent_index;
                                 let mut record = json!({"sample_id":id,"operator":if neighbor {"B"} else {"A"},"form":if neighbor {"neighbor"} else {"within_class"},"parent_sample_id":parent.sample_id,"parent_path_signature":parent.path_signature,"parent_class_id":parent.class_id,"target_identity":identity});
                                 record["parent_corpus_entry"] = json!({"identity":parent_identity,"input_id":entry.input_id});
-                                if use_neighbor && !neighbor {
+                                if use_neighbor && !neighbor && !neighbor_quota {
                                     record["schedule_reason"] = json!("邻类额度已用完");
                                 }
-                                Some(Scheduled::Mutation(Job { parent: parent.clone(), record, rng }, (parent_index, entry_index)))
+                                Some(Scheduled::Mutation {
+                                    job: Job { parent: parent.clone(), record, rng },
+                                    parent_entry: (parent_index, entry_index),
+                                    target_index,
+                                })
+                            };
+                            state.scheduler(options.feedback).0.on_batch_end(1);
+                            if scheduled.is_some() {
+                                state.idle_producers[producer_index] = None;
+                                state.pending += 1;
                             }
+                            scheduled
                         };
                         let generate_started = Instant::now();
                         let generated = match scheduled {
                             Some(Scheduled::Control(sample, record)) => Some((sample, record, None)),
-                            Some(Scheduled::Mutation(mut job, parent_entry)) => {
+                            Some(Scheduled::Mutation { mut job, parent_entry, target_index }) => {
                                 preparation.attempts += 1;
                                 let signature = job.parent.path_signature;
                                 let mutator = mutators.entry(signature).or_insert_with(|| {
@@ -887,7 +990,15 @@ pub(super) fn run<B: BV>(
                                         target,
                                     )
                                 });
-                                mutator.try_mutate(&job.parent, &job.record, &mut job.rng).map(|sample| {
+                                let outcome = mutator.generate(&job.parent, &job.record, &mut job.rng);
+                                let Some(candidate) = until_program_stop(outcome, "求解器变异失败") else {
+                                    break 'produce;
+                                };
+                                if candidate.is_none() {
+                                    assert!(exhausted.insert((parent_entry.0, parent_entry.1, target_index)));
+                                    schedule.complete();
+                                }
+                                candidate.map(|sample| {
                                     job.record["changes"] = json!(*mutator.changes.borrow());
                                     (sample, job.record, Some(parent_entry))
                                 })
@@ -900,35 +1011,13 @@ pub(super) fn run<B: BV>(
                         }
                         let Some((sample, mut record, parent_entry)) = generated else {
                             preparation.exhausted += 1;
-                            if stop.exhausted.fetch_add(1, Ordering::SeqCst) + 1 == 256 {
-                                stop.stop("candidates-exhausted");
-                            }
                             continue;
                         };
-                        stop.exhausted.store(0, Ordering::SeqCst);
                         let direct_certified = options.difftest.is_some() && !options.certify_all;
                         let classification_started = Instant::now();
-                        #[cfg(test)]
-                        let mut judged = if paths.is_empty() {
-                            super::classifier::classify(
-                                &mut **test_executor.lock().unwrap(),
-                                std::slice::from_ref(&sample),
-                                direct_certified,
-                                1,
-                            )
-                            .pop()
-                            .unwrap()
-                        } else {
-                            super::classifier::classify_input(
-                                &sample, direct_certified, paths, &mut solvers, facts, shared, target,
-                            )
-                            .expect("fuzz 判定失败")
+                        let Some(mut judged) = until_program_stop(classify(&sample, direct_certified), "fuzz 判定失败") else {
+                            break 'produce;
                         };
-                        #[cfg(not(test))]
-                        let mut judged = super::classifier::classify_input(
-                            &sample, direct_certified, paths, &mut solvers, facts, shared, target,
-                        )
-                        .expect("fuzz 判定失败");
                         if direct_certified {
                             preparation.certify_seconds += classification_started.elapsed().as_secs_f64();
                         } else {
@@ -950,48 +1039,31 @@ pub(super) fn run<B: BV>(
                                 Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None }
                             }
                         });
-                        let certificate = feature
-                            .as_ref()
-                            .filter(|feature| {
-                                options.certify_all
-                                    || options.difftest.is_some()
-                                    || (options.feedback && schedule.lock().unwrap().coverage.is_novel(feature))
-                            })
-                            .map(|_| {
-                                if direct_certified {
-                                    record["actual_certified"] = json!(true);
-                                    return judged.clone().unwrap();
-                                }
+                        let needs_certificate = feature.as_ref().is_some_and(|feature| {
+                            options.certify_all
+                                || options.difftest.is_some()
+                                || (options.feedback && schedule.state.lock().unwrap().coverage.is_novel(feature))
+                        });
+                        let certificate = if needs_certificate {
+                            let certified = if direct_certified {
+                                judged.clone()
+                            } else {
                                 let certified_started = Instant::now();
-                                #[cfg(test)]
-                                let certified = if paths.is_empty() {
-                                    super::classifier::classify(
-                                        &mut **test_executor.lock().unwrap(),
-                                        std::slice::from_ref(&sample),
-                                        true,
-                                        1,
-                                    )
-                                    .pop()
-                                    .unwrap()
-                                } else {
-                                    super::classifier::classify_input(
-                                        &sample, true, paths, &mut solvers, facts, shared, target,
-                                    )
-                                    .expect("fuzz 认证判定失败")
+                                let Some(certified) = until_program_stop(classify(&sample, true), "fuzz 认证判定失败") else {
+                                    break 'produce;
                                 };
-                                #[cfg(not(test))]
-                                let certified = super::classifier::classify_input(
-                                    &sample, true, paths, &mut solvers, facts, shared, target,
-                                )
-                                .expect("fuzz 认证判定失败");
                                 preparation.certify_seconds += certified_started.elapsed().as_secs_f64();
                                 assert_eq!(judged, certified, "快档与认证档结果不同");
-                                record["actual_certified"] = json!(true);
-                                certified.unwrap()
-                            });
+                                certified
+                            };
+                            record["actual_certified"] = json!(true);
+                            Some(certified.unwrap())
+                        } else {
+                            None
+                        };
                         if let Some(identity) = &actual {
                             let class = classes.iter().position(|key| key == identity).expect("完整类目录中缺少实际类");
-                            schedule.lock().unwrap().hits[class] += 1;
+                            schedule.state.lock().unwrap().hits[class] += 1;
                             judged.as_mut().unwrap()["sample"]["class_id"] = json!(directory.classes[identity].0);
                         }
                         let prepared = Prepared { sample, record, judged, certificate, feature, parent_entry };
@@ -1018,16 +1090,11 @@ pub(super) fn run<B: BV>(
                 preparation.certify_seconds += local.certify_seconds;
                 preparation.scores.extend(local.scores);
             }
-            let hardware_seconds = consumer.unwrap().join().unwrap();
+            let hardware_seconds = consumer.join().unwrap();
             (preparation, hardware_seconds)
         });
-        let production_stop = if difftest::cancelled_requested() {
-            "cancelled"
-        } else if results.samples.is_empty() && preparation.exhausted > 0 {
-            "candidates-exhausted"
-        } else {
-            stop.reason().unwrap_or("cancelled")
-        };
+        let production_stop =
+            if difftest::cancelled_requested() { "cancelled" } else { stop.reason().unwrap_or("cancelled") };
         let cancellation = model_cancellation
             .as_ref()
             .and_then(difftest::CampaignCancellation::reason)
@@ -1041,7 +1108,10 @@ pub(super) fn run<B: BV>(
                 (production_stop, None)
             }
         };
-        let schedule = schedule.into_inner().unwrap();
+        let schedule = schedule.state.into_inner().unwrap();
+        if cancellation.is_none() {
+            assert_eq!(schedule.pending, 0, "正常停止时必须处理全部已调度结果");
+        }
         write_corpus_lineage(&options.output, &schedule.entries);
         let coverage = schedule.coverage;
         let cancelled = cancellation.is_some();

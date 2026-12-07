@@ -203,7 +203,7 @@ pub fn run<B: BV>(
         limits.merge_enumeration.enabled = true;
         limits.merge_enumeration.mode = isla_lib::config::MergeEnumerationMode::Samples;
         limits.merge_enumeration.class_cap = Some(1);
-        limits.merge_enumeration.bounded_class_dfs = options.class_limit.is_some();
+        limits.merge_enumeration.bounded_class_dfs = true;
         limits.merge_enumeration.path_cap = None;
         limits.merge_enumeration.sample_stride = 1;
         limits.merge_enumeration.enumeration_threads = limits.merge_enumeration.enumeration_threads.min(threads);
@@ -553,30 +553,30 @@ fn 初始_corpus_类数上限按剩余额度精确分配() {
 #[cfg(test)]
 #[test]
 fn 初始_corpus_报告与正式语料共用规范类号() {
-    let mut samples =
-        vec![super::tests::example_sample(), super::tests::example_sample(), super::tests::example_sample()];
-    for (sample, (path_signature, class_id)) in samples.iter_mut().zip([(20, 0), (10, 4), (10, 8)]) {
+    let mut samples = vec![super::tests::example_sample(); 4];
+    for (sample, (path_signature, class_id)) in samples.iter_mut().zip([(20, 0), (10, 0), (10, 1), (10, 2)]) {
         sample.path_signature = path_signature;
         sample.class_id = Some(class_id);
     }
     let rows = vec![
-        Some(json!({"path_signature":20,"guard_vector":"b"})),
-        Some(json!({"path_signature":10,"guard_vector":"z"})),
-        Some(json!({"path_signature":10,"guard_vector":"a"})),
+        Some(json!({"path_signature":20,"guard_vector":"1"})),
+        Some(json!({"path_signature":10,"guard_vector":"1111"})),
+        Some(json!({"path_signature":10,"guard_vector":"0001"})),
+        Some(json!({"path_signature":10,"guard_vector":"1011"})),
     ];
     let class_ids = canonicalize_generated_class_ids(&mut samples, &rows, "固定夹具");
-    assert_eq!(samples.iter().map(|sample| sample.class_id).collect::<Vec<_>>(), [Some(0), Some(1), Some(0)]);
+    assert_eq!(samples.iter().map(|sample| sample.class_id).collect::<Vec<_>>(), [Some(0), Some(2), Some(0), Some(1)]);
 
     let mut enumerations = vec![
         json!({"path_signature":20,"enumeration":{"guard_classes":[{"class_id":0}]}}),
-        json!({"path_signature":10,"enumeration":{"guard_classes":[{"class_id":4},{"class_id":8}]}}),
+        json!({"path_signature":10,"enumeration":{"guard_classes":[{"class_id":0},{"class_id":1},{"class_id":2}]}}),
     ];
     canonicalize_enumeration_class_ids(&mut enumerations, &class_ids);
     assert_eq!(
         enumerations,
         vec![
             json!({"path_signature":20,"enumeration":{"guard_classes":[{"class_id":0}]}}),
-            json!({"path_signature":10,"enumeration":{"guard_classes":[{"class_id":1},{"class_id":0}]}}),
+            json!({"path_signature":10,"enumeration":{"guard_classes":[{"class_id":2},{"class_id":0},{"class_id":1}]}}),
         ]
     );
 }
