@@ -101,6 +101,10 @@ impl<B: BV> Memory<B> {
         }
     }
 
+    pub(crate) fn any_symbolic_state(&self, mut predicate: impl FnMut(&SymbolicMemorySlot) -> bool) -> bool {
+        self.symbolic_layout.backends().any(|(backend, _)| self.slots(backend).iter().any(&mut predicate))
+    }
+
     pub(crate) fn assert_symbolic_layout_matches(&self, arm: &Self) {
         let mut arm_backends = arm.symbolic_layout.backends();
         for (backend, layout) in self.symbolic_layout.backends() {

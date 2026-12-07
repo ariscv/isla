@@ -99,6 +99,15 @@ struct Selector<'ctx> {
     value: OnceCell<Option<JoinChoice>>,
 }
 
+impl Selector<'_> {
+    fn is_choice(&self) -> bool {
+        match &self.origin {
+            Some(origin) => matches!(origin.exp.as_ref(), Exp::Ite(..)),
+            None => self.value.get().unwrap().is_some(),
+        }
+    }
+}
+
 impl Drop for Selector<'_> {
     fn drop(&mut self) {
         match &self.guard {
@@ -189,6 +198,10 @@ pub(super) struct EntrySelectorGuards<'ctx> {
 }
 
 impl EntrySelectorGuards<'_> {
+    fn is_empty(&self) -> bool {
+        self.guards.is_empty()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.guards.len()
     }
@@ -405,7 +418,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             }
             if let Some(selector) = &binding.join.selector {
-                if selector.value.get().is_none() {
+                // 按需构建数据臂选择后，选择器仍可能尚未独立登记。
+                if matches!(&selector.guard, SelectorGuard::Entry { activated, .. } if !activated.get()) {
                     let origin = selector.origin.as_ref().unwrap();
                     if (replacing && origin.symbol == symbol) || origin.exp.subexpressions().any(&references) {
                         self.resolve_deferred_selector(selector);
@@ -553,32 +567,43 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    fn resolve_deferred_selector<'a>(&self, selector: &'a Selector<'ctx>) -> (&'a GuardKeys, Option<&'a JoinChoice>) {
+    fn selector_guard_keys<'a>(&self, selector: &'a Selector<'ctx>) -> &'a GuardKeys {
         match &selector.guard {
-            SelectorGuard::Ready(asts) => (asts.keys.get().unwrap(), selector.value.get().unwrap().as_ref()),
-            SelectorGuard::Entry { guard, activated } => {
-                let keys = guard.ensure_asts(self);
-                // 单独解析的登记随当前选择器释放，共享守卫的同步登记有独立的生命周期。
-                if !activated.replace(true) {
-                    guard.asts.register(keys);
-                }
-                let choice = selector.value.get_or_init(|| {
-                    let origin = selector.origin.as_ref().unwrap();
-                    match origin.exp.as_ref() {
-                        Exp::Ite(condition, left, right) => {
-                            Some(JoinChoice::new(self, condition, [left, right], guard.frozen.as_deref()))
-                        }
-                        Exp::Var(_) => None,
-                        _ => unreachable!("入口汇合选择器必须来自 ITE 或符号定义"),
-                    }
-                });
-                (keys, choice.as_ref())
-            }
+            SelectorGuard::Ready(asts) => asts.keys.get().unwrap(),
+            SelectorGuard::Entry { guard, .. } => guard.ensure_asts(self),
         }
     }
 
+    fn selector_choice<'a>(&self, selector: &'a Selector<'ctx>) -> Option<&'a JoinChoice> {
+        if !selector.is_choice() {
+            return None;
+        }
+        match &selector.guard {
+            SelectorGuard::Ready(_) => selector.value.get().unwrap().as_ref(),
+            SelectorGuard::Entry { guard, .. } => selector
+                .value
+                .get_or_init(|| {
+                    let origin = selector.origin.as_ref().unwrap();
+                    let Exp::Ite(condition, left, right) = origin.exp.as_ref() else { unreachable!() };
+                    Some(JoinChoice::new(self, condition, [left, right], guard.frozen.as_deref()))
+                })
+                .as_ref(),
+        }
+    }
+
+    fn resolve_deferred_selector<'a>(&self, selector: &'a Selector<'ctx>) -> (&'a GuardKeys, Option<&'a JoinChoice>) {
+        let keys = self.selector_guard_keys(selector);
+        if let SelectorGuard::Entry { guard, activated } = &selector.guard {
+            // 单独解析的登记随当前选择器释放，共享守卫的同步登记有独立的生命周期。
+            if !activated.replace(true) {
+                guard.asts.register(keys);
+            }
+        }
+        (keys, self.selector_choice(selector))
+    }
+
     fn resolve_selector(&self, symbol: Sym) -> Option<(&GuardKeys, Option<&JoinChoice>)> {
-        Some(self.resolve_deferred_selector(self.decls.get(&symbol)?.join.selector.as_ref()?))
+        Some(self.resolve_deferred_selector(self.join_selector(symbol)?))
     }
 
     pub(super) fn sync_entry_join_selectors(&self) {
@@ -675,33 +700,77 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         project(self, tag, constructor, info, &mut HashMap::new(), true)
     }
 
+    fn branch_selection_roots(&self, guard: &Exp<Sym>, truth: bool) -> (Ast<'ctx>, bool, Option<Ast<'ctx>>) {
+        let (root, native_truth) = match dedup::literal(guard) {
+            Some((symbol, positive)) => (self.constant_binding(symbol).unwrap().current_ast(), truth == positive),
+            None => (self.translate_exp(guard), truth),
+        };
+        let frozen = self.choice_guard(guard).filter(|frozen| frozen.z3_ast != root.z3_ast || truth != native_truth);
+        (root, native_truth, frozen)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn join_branch_selection(&self, guard: &Exp<Sym>, truth: bool) -> Option<BranchSelection<'ctx>> {
         self.sync_entry_join_selectors();
         if self.ctx.join_selectors.borrow().is_empty() {
             return None;
         }
-        let (root, native_truth) = match dedup::literal(guard) {
-            Some((symbol, positive)) => (self.constant_binding(symbol).unwrap().current_ast(), truth == positive),
-            None => (self.translate_exp(guard), truth),
-        };
-        let frozen = self.choice_guard(guard);
+        let (root, native_truth, frozen) = self.branch_selection_roots(guard, truth);
         let selectors = self.ctx.join_selectors.borrow();
         let mut selection = BranchSelection::default();
-        selection.infer(&selectors, root.clone(), native_truth);
+        selection.infer(&selectors, root, native_truth);
         if let Some(frozen) = frozen {
-            if frozen.z3_ast != root.z3_ast || truth != native_truth {
-                selection.infer(&selectors, frozen, truth);
-            }
+            selection.infer(&selectors, frozen, truth);
         }
         (!selection.known.is_empty()).then_some(selection)
     }
 
+    pub(crate) fn live_branch_selection(&self, guard: &Exp<Sym>, truth: bool) -> BranchSelection<'ctx> {
+        let (root, native_truth, frozen) = self.branch_selection_roots(guard, truth);
+        let mut selection = BranchSelection::default();
+        selection.infer_all(root, native_truth);
+        if let Some(frozen) = frozen {
+            selection.infer_all(frozen, truth);
+        }
+        selection
+    }
+
+    fn join_selector(&self, symbol: Sym) -> Option<&Selector<'ctx>> {
+        self.decls.get(&symbol)?.join.selector.as_deref()
+    }
+
+    pub(crate) fn has_any_join_selector(&self) -> bool {
+        !self.ctx.join_selectors.borrow().is_empty() || !self.arm_entry_z3.join_selectors.is_empty()
+    }
+
+    pub(crate) fn has_join_selector(&self, symbol: Sym) -> bool {
+        self.join_selector(symbol).is_some()
+    }
+
+    pub(crate) fn has_join_choice(&self, symbol: Sym) -> bool {
+        self.join_selector(symbol).is_some_and(Selector::is_choice)
+    }
+
+    fn selector_matches(&self, symbol: Sym, selector: &Selector<'ctx>, selection: &BranchSelection<'ctx>) -> bool {
+        selection.symbols.get(&symbol).is_some_and(|&selected| selected != symbol)
+            || self.selector_guard_keys(selector).direction(selection).is_some()
+    }
+
+    pub(crate) fn choice_matches_selection(&self, symbol: Sym, selection: &BranchSelection<'ctx>) -> bool {
+        self.join_selector(symbol)
+            .is_some_and(|selector| selector.is_choice() && self.selector_matches(symbol, selector, selection))
+    }
+
+    pub(crate) fn selector_matches_selection(&self, symbol: Sym, selection: &BranchSelection<'ctx>) -> bool {
+        self.join_selector(symbol).is_some_and(|selector| self.selector_matches(symbol, selector, selection))
+    }
+
     pub(crate) fn selected_join_guard(&self, symbol: Sym, selection: &BranchSelection<'ctx>) -> Option<bool> {
-        let (guard, choice) = self.resolve_selector(symbol)?;
-        if choice.is_some() {
+        let selector = self.join_selector(symbol)?;
+        if selector.is_choice() {
             return None;
         }
-        guard.direction(selection)
+        self.selector_guard_keys(selector).direction(selection)
     }
 
     /// 沿分支目标的布尔及标签结构查找已登记的汇合控制守卫。
@@ -742,16 +811,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 读等式只引用本次可证明的当前数组。历史等式继续引用当时的版本。
     pub(crate) fn select_ram_for_read(&mut self, version: Sym) -> Sym {
-        if !self.resolve_selector(version).is_some_and(|(_, choice)| choice.is_some()) {
+        if !self.has_join_choice(version) || !self.transaction_choice_guards.iter().any(Option::is_some) {
             return version;
         }
-        self.sync_entry_join_selectors();
         let mut selection = BranchSelection::default();
-        {
-            let selectors = self.ctx.join_selectors.borrow();
-            for guard in self.transaction_choice_guards.iter().rev().flatten() {
-                selection.infer(&selectors, guard.clone(), true);
-            }
+        for guard in self.transaction_choice_guards.iter().rev().flatten() {
+            selection.infer_all(guard.clone(), true);
         }
         self.select_join_symbol(version, &mut selection)
     }
@@ -807,12 +872,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 只特化继续帧内的引用。绑定首次化简后仍代表同一个值。
     pub(crate) fn select_join_symbol(&mut self, original: Sym, selection: &mut BranchSelection<'ctx>) -> Sym {
         let mut symbol = original;
-        while let Some((guard, Some(choice))) = self.resolve_selector(symbol) {
+        loop {
             if let Some(&selected) = selection.symbols.get(&symbol) {
                 symbol = selected;
                 break;
             }
-            let Some(truth) = guard.direction(selection) else { break };
+            let Some(selector) = self.join_selector(symbol).filter(|selector| selector.is_choice()) else { break };
+            let Some(truth) = self.selector_guard_keys(selector).direction(selection) else { break };
+            let choice = self.selector_choice(selector).unwrap();
             let (term, frozen) = &choice.arms[usize::from(!truth)];
             if !frozen.iter().all(|(sym, id)| self.decls.get(sym).is_some_and(|binding| binding.has_identity(id))) {
                 break;
@@ -844,15 +911,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
 impl<'ctx> BranchSelection<'ctx> {
     fn infer(&mut self, selectors: &HashMap<Z3_ast, usize>, root: Ast<'ctx>, truth: bool) {
+        self.infer_with(Some(selectors), root, truth);
+    }
+
+    fn infer_all(&mut self, root: Ast<'ctx>, truth: bool) {
+        self.infer_with(None, root, truth);
+    }
+
+    fn infer_with(&mut self, filter: Option<&HashMap<Z3_ast, usize>>, root: Ast<'ctx>, truth: bool) {
         let mut seen = HashSet::new();
         let mut comparisons = HashMap::new();
-        let mut pending = vec![(root.clone(), truth)];
+        let mut pending = vec![(root, truth)];
         while let Some((test, truth)) = pending.pop() {
             let (test, truth) = without_not(test, truth);
             if !seen.insert((test.z3_ast, truth)) {
                 continue;
             }
-            if selectors.contains_key(&test.z3_ast) {
+            if filter.is_none_or(|selectors| selectors.contains_key(&test.z3_ast)) {
                 self.known.insert(test.z3_ast, (test.clone(), truth));
             }
             match test.rewrite_decl_kind() {
@@ -870,6 +945,18 @@ impl<'ctx> BranchSelection<'ctx> {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "smtperf")))]
+impl<B: BV> Solver<'_, B> {
+    pub(crate) fn test_entry_selector_counts(&self) -> (usize, usize) {
+        (self.arm_entry_z3.join_selectors.registered.get(), ARM_ENTRY_CONST_TRANSLATIONS.get())
+    }
+
+    pub(crate) fn test_is_entry_join_guard(&self, guard: Sym) -> bool {
+        let (ast, _) = without_not(self.translate_exp(&Exp::Var(guard)), true);
+        self.entry_join_guard(&ast).is_some_and(|found| found.z3_ast == ast.z3_ast)
     }
 }
 
@@ -935,6 +1022,55 @@ mod tests {
         let exp = Exp::Ite(Box::new(Exp::Var(guard)), Box::new(Exp::Var(left)), Box::new(Exp::Var(right)));
         solver.add_join_definition(Def::DefineConst(result, exp), false, SourceLoc::unknown());
         result
+    }
+
+    #[cfg(not(feature = "smtperf"))]
+    #[test]
+    fn arm_entry_select_ram_for_read_resolves_only_live_chain() {
+        configure_tastic(Tactic::Qfaufbv);
+        let parent_ctx = Context::new(Config::new());
+        let worker = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&parent_ctx);
+        let array = Ty::Array(Box::new(Ty::BitVec(64)), Box::new(Ty::BitVec(8)));
+        let left = parent.declare_const(array.clone(), loc);
+        let right = parent.declare_const(array, loc);
+        let history: Vec<_> = (0..20)
+            .map(|_| {
+                let input = parent.declare_const(Ty::Bool, loc);
+                let guard = parent.define_const(Exp::Not(Box::new(Exp::Var(input))), loc);
+                (guard, entry_join(&mut parent, guard, left, right))
+            })
+            .collect();
+        let inner_guard = parent.declare_const(Ty::Bool, loc);
+        let outer_guard = parent.declare_const(Ty::Bool, loc);
+        let unrelated = parent.declare_const(Ty::Bool, loc);
+        let inner = entry_join(&mut parent, inner_guard, left, right);
+        let outer = entry_join(&mut parent, outer_guard, inner, left);
+        let mut replay = ArmReplay::new(&worker);
+        let (solver, _) = replay.restore(parent.arm_entry_checkpoint());
+        assert_eq!(solver.select_ram_for_read(outer), outer);
+        assert!(solver.decls[&outer].join.selector.as_ref().unwrap().value.get().is_none());
+
+        let tx = solver.start_transaction_with_guard(Some(Exp::Var(unrelated)));
+        assert_eq!(solver.select_ram_for_read(outer), outer);
+        assert!(solver.decls[&outer].join.selector.as_ref().unwrap().value.get().is_none());
+        solver.rollback_transaction(tx);
+
+        let guard = Exp::And(Box::new(Exp::Var(outer_guard)), Box::new(Exp::Not(Box::new(Exp::Var(inner_guard)))));
+        let tx = solver.start_transaction_with_guard(Some(guard));
+        assert_eq!(solver.select_ram_for_read(outer), right);
+        assert_eq!(solver.arm_entry_z3.join_selectors.registered.get(), 0);
+        assert!(worker.join_selectors.borrow().is_empty());
+        for (guard, joined) in history {
+            assert!(solver.decls[&guard].is_deferred());
+            let selector = solver.decls[&joined].join.selector.as_ref().unwrap();
+            assert!(solver.decls[&joined].is_deferred() && selector.value.get().is_none());
+            let SelectorGuard::Entry { guard, .. } = &selector.guard else { unreachable!() };
+            assert!(guard.asts.keys.get().is_none());
+        }
+        solver.rollback_transaction(tx);
+        replay.finish();
     }
 
     #[cfg(not(feature = "smtperf"))]

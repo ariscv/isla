@@ -2,6 +2,112 @@ use super::*;
 use crate::memory::{install_seq_memory, Memory};
 use smtlib::Exp as Term;
 
+#[cfg(not(feature = "smtperf"))]
+#[test]
+fn arm_entry_specialize_branch_skips_dead_historical_entry_guards() {
+    use crate::smt::ArmReplay;
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let parent_ctx = Context::new(Config::new());
+    let worker = Context::new(Config::new());
+    let mut parent = Solver::<B64>::new(&parent_ctx);
+    let left = parent.declare_const(smtlib::Ty::BitVec(8), info());
+    let right = parent.declare_const(smtlib::Ty::BitVec(8), info());
+    let join = |solver: &mut Solver<B64>| {
+        let input = solver.declare_const(smtlib::Ty::Bool, info());
+        let guard = solver.define_const(Term::Not(Box::new(Term::Var(input))), info());
+        let result = solver.fresh();
+        let term = Term::Ite(Box::new(Term::Var(guard)), Box::new(Term::Var(left)), Box::new(Term::Var(right)));
+        solver.add_join_definition(smtlib::Def::DefineConst(result, term), false, info());
+        (guard, result)
+    };
+    let history: Vec<_> = (0..20).map(|_| join(&mut parent).0).collect();
+    let (live_guard, live) = join(&mut parent);
+    let unrelated = parent.declare_const(smtlib::Ty::Bool, info());
+    let mut replay = ArmReplay::new(&worker);
+    let (solver, _) = replay.restore(parent.arm_entry_checkpoint());
+    let mut frame = make_frame(vec![Instr::End]);
+    let name = test_name(950);
+    frame.vars_mut().insert(name, UVal::Init(Val::Symbolic(live)));
+    Arc::make_mut(&mut frame.local_state).regs.insert(name, false, UVal::Init(Val::Symbolic(left)));
+
+    let (_, before) = solver.test_entry_selector_counts();
+    let local = Arc::clone(&frame.local_state);
+    let stack = Arc::clone(&frame.stack_vars);
+    region_merge::specialize::branch(&mut frame, solver, &Term::Var(live_guard), true);
+    assert!(matches!(&frame.local_state.vars[&name], UVal::Init(Val::Symbolic(sym)) if *sym == left));
+    assert_eq!(solver.test_entry_selector_counts(), (0, before + 1));
+    assert!(std::ptr::eq(local.regs.iter().next().unwrap().1, frame.local_state.regs.iter().next().unwrap().1));
+    assert!(Arc::ptr_eq(&stack, &frame.stack_vars));
+
+    region_merge::specialize::branch(&mut frame, solver, &Term::Var(live_guard), false);
+    assert_eq!(solver.test_entry_selector_counts(), (0, before + 1));
+    frame.local_state = Arc::clone(&local);
+    region_merge::specialize::branch(&mut frame, solver, &Term::Var(unrelated), true);
+    assert!(Arc::ptr_eq(&local, &frame.local_state));
+    assert!(std::ptr::eq(local.regs.iter().next().unwrap().1, frame.local_state.regs.iter().next().unwrap().1));
+    assert!(Arc::ptr_eq(&stack, &frame.stack_vars));
+    assert_eq!(solver.test_entry_selector_counts(), (0, before + 1));
+    assert!(solver.test_is_entry_join_guard(history[0]));
+    assert_eq!(solver.test_entry_selector_counts(), (21, before + 21));
+    replay.finish();
+}
+
+#[test]
+fn specialize_branch_matches_compound_val_and_stack_vars() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let guard = solver.declare_const(smtlib::Ty::Bool, info());
+    let left = solver.declare_const(smtlib::Ty::BitVec(8), info());
+    let right = solver.declare_const(smtlib::Ty::BitVec(8), info());
+    let alias = solver.fresh();
+    solver.add_join_definition(smtlib::Def::DefineConst(alias, Term::Var(guard)), false, info());
+    let join = solver.fresh();
+    let term = Term::Ite(Box::new(Term::Var(guard)), Box::new(Term::Var(left)), Box::new(Term::Var(right)));
+    solver.add_join_definition(smtlib::Def::DefineConst(join, term), false, info());
+    let guarded = Val::Guarded(alias, Box::new((Val::Unit, Val::Bool(false))));
+    let compound = Val::Vector(vec![guarded, Val::Symbolic(join)]);
+    let expected = Val::Vector(vec![Val::Unit, Val::Symbolic(left)]);
+    let name = test_name(950);
+    let mut frame = make_frame(vec![Instr::End]);
+    let bindings = |value| {
+        let mut layer = Bindings::default();
+        layer.insert(name, UVal::Init(value));
+        Arc::new(layer)
+    };
+    let first = bindings(Val::Symbolic(left));
+    let middle = bindings(compound.clone());
+    let last = bindings(Val::Symbolic(right));
+    frame.stack_vars = Arc::new(vec![Arc::clone(&first), Arc::clone(&middle), Arc::clone(&last)]);
+    frame.pending_retry_operand = Some((1, compound));
+    let output = Arc::clone(&frame.local_state);
+    region_merge::specialize::branch(&mut frame, &mut solver, &Term::Var(guard), true);
+    assert_eq!(frame.pending_retry_operand, Some((1, expected.clone())));
+    assert!(matches!(&frame.stack_vars[1][&name], UVal::Init(value) if *value == expected));
+    assert!(Arc::ptr_eq(&first, &frame.stack_vars[0]));
+    assert!(Arc::ptr_eq(&last, &frame.stack_vars[2]));
+    assert!(Arc::ptr_eq(&output, &frame.local_state));
+
+    let local = Arc::make_mut(&mut frame.local_state);
+    let joined = Val::Symbolic(join);
+    local.cycles = Some(joined.clone());
+    local.vars.insert(name, UVal::Init(joined.clone()));
+    Arc::make_mut(&mut local.lets).insert(name, UVal::Init(joined.clone()));
+    local.regs.insert(name, false, UVal::Init(joined.clone()));
+    local.expression_values.insert(1, joined.clone());
+    local.expression_retry_operands = Some(vec![joined]);
+    region_merge::specialize::branch(&mut frame, &mut solver, &Term::Var(guard), false);
+    let local = &frame.local_state;
+    let selected = Val::Symbolic(right);
+    assert_eq!(local.cycles.as_ref(), Some(&selected));
+    assert!(matches!(&local.vars[&name], UVal::Init(value) if *value == selected));
+    assert!(matches!(&local.lets[&name], UVal::Init(value) if *value == selected));
+    assert_eq!(local.regs.get_last_if_initialized(name), Some(&selected));
+    assert_eq!(local.expression_values[&1], selected);
+    assert_eq!(local.expression_retry_operands, Some(vec![selected]));
+}
+
 fn run_after_ram_and_register_join(reuse_condition: bool) {
     let mut shared = empty_shared_state();
     let register = shared.symtab.intern("zspecialized_register");
