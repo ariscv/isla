@@ -419,7 +419,16 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
     std::os::unix::fs::symlink(&emu, &emu_link).unwrap();
     std::os::unix::fs::symlink(&nemu, &nemu_link).unwrap();
     io::write_json(&files, &json!({"emu":emu_link,"nemu":nemu_link}));
-    std::fs::write(&emu, "#!/bin/sh\nprintf '标准输出\\n'\nprintf '标准错误\\n' >&2\ncase $PWD in *000000) exit 7;; *) kill -TERM $$;; esac\n").unwrap();
+    std::fs::write(
+        &emu,
+        "#!/bin/sh\nprintf '标准输出\\n'\nprintf '标准错误\\n' >&2\n\
+         case $PWD in\n\
+         *000000) exit 7;;\n\
+         *000001) kill -TERM $$;;\n\
+         *000002) printf 'ECFG3_NATIVE child_status=1536\\n' >&2;;\n\
+         esac\nprintf 'ABORT\\n' >&2\nexit 1\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(&nemu, "测试 NEMU").unwrap();
     std::fs::write(&observer, "测试观察器").unwrap();
@@ -463,6 +472,18 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
             std::fs::read_to_string(directory.join(format!("input-{index:06}/difftest.log"))).unwrap(),
             "标准输出\n标准错误\n"
         );
+    }
+    for (index, status, symbol) in [(2, json!(1536), "native_nonzero_exit"), (3, Value::Null, "native_missing")] {
+        let result = super::native::run(&config, &config.host, &cached, index, &sample, &AtomicBool::new(false));
+        let observed = super::super::report::difftest_observation(&result);
+        assert_eq!(observed["bucket"], "dut!=ref", "{result}");
+        assert_eq!(observed["isla_consistent_side"], "unobserved");
+        assert_eq!(observed["native_child_status"], status);
+        assert_eq!(observed["native_exit_symbol"], symbol);
+        assert_eq!(observed["native_guided_exec"], false);
+        assert_eq!(observed["native_result"], Value::Null);
+        assert_eq!(observed["ref_cause"], Value::Null);
+        assert_eq!(observed["dut_result_observed"], false);
     }
     drop(signal_lock);
 }
@@ -612,14 +633,56 @@ fn observer_separates_guided_dut_cause_from_independent_nemu() {
     let mut guided_trace = trace.clone();
     guided_trace[0]["guided_exec"] = json!(true);
     assert!(std::panic::catch_unwind(|| super::observe::observe_run(&symbols, 13, &good, &guided_trace, log)).is_err());
-    assert!(std::panic::catch_unwind(|| super::observe::observe_run(
-        &symbols,
-        13,
-        &good,
-        &trace,
-        "ECFG3_NATIVE child_status=256"
-    ))
-    .is_err());
+    let observation = super::observe::observe_run(&symbols, 13, &good, &trace, "ECFG3_NATIVE child_status=256");
+    assert_eq!(observation["isla_consistent_side"], "unobserved");
+    assert_eq!(observation["native_child_status"], 256);
+    assert_eq!(observation["native_exit_symbol"], "native_nonzero_exit");
+    assert_eq!(observation["ref_cause"], Value::Null);
+}
+
+#[test]
+fn observer_records_native_step_limit_exit() {
+    let symbols = BTreeMap::from([("payload_ins".into(), 80), ("good_trap_ins".into(), 100)]);
+    let last = json!({"event":"step","step":1999,"pc":0,"mcause":1});
+    let trace = [json!({"event":"start","pc":80,"guided_exec":false}), last.clone()];
+    let aborted = json!({"agree":false,"bucket":"dut!=ref","abort":true});
+    let log = "ECFG3_NATIVE child_status=1536\nECFG3_GUIDE force=1 cause=7\n";
+    assert_eq!(
+        super::observe::observe_run(&symbols, 0, &aborted, &trace, log),
+        json!({"dut_cause":7,"ref_cause":null,"isla_consistent_side":"unobserved",
+            "native_child_status":1536,"native_exit_symbol":"native_nonzero_exit",
+            "native_guided_exec":false,"native_result":last,"dut_result_observed":false})
+    );
+}
+
+#[test]
+fn observer_records_missing_native_status_without_trace() {
+    let symbols = BTreeMap::from([("payload_ins".into(), 80), ("good_trap_ins".into(), 100)]);
+    let good = json!({"agree":true,"bucket":"agree","abort":false});
+    let log = "ECFG3_REF pc=0x80 mcause=13\n";
+    assert_eq!(
+        super::observe::observe_run(&symbols, 13, &good, &[], log),
+        json!({"dut_cause":13,"ref_cause":null,"isla_consistent_side":"unobserved",
+            "native_child_status":null,"native_exit_symbol":"native_missing",
+            "native_guided_exec":false,"native_result":null,"dut_result_observed":true})
+    );
+}
+
+#[test]
+fn observer_records_unregistered_native_exit() {
+    let symbols = BTreeMap::from([("payload_ins".into(), 80), ("good_trap_ins".into(), 100)]);
+    let good = json!({"agree":true,"bucket":"agree","abort":false});
+    let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x80 mcause=13\n";
+    for pc in [0, 80] {
+        let last = json!({"event":"step","pc":pc,"mcause":1});
+        let trace = [json!({"event":"start","pc":80,"guided_exec":false}), last.clone()];
+        assert_eq!(
+            super::observe::observe_run(&symbols, 13, &good, &trace, log),
+            json!({"dut_cause":13,"ref_cause":null,"isla_consistent_side":"unobserved",
+                "native_child_status":0,"native_exit_symbol":"native_unregistered_exit",
+                "native_guided_exec":false,"native_result":last,"dut_result_observed":true})
+        );
+    }
 }
 
 #[test]
