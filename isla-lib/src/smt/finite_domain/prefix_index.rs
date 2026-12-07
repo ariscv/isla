@@ -748,7 +748,14 @@ impl<'ctx> PrefixIndex<'ctx> {
         if removed_binding {
             trim_dense_tail(&mut self.symbols, |&position| position != UNBOUND);
             trim_dense_tail(&mut self.definition_inputs, Option::is_some);
-            trim_dense_tail(&mut self.user_heads, |&head| head != NO_EDGE);
+            let len = self.symbols.len();
+            if self.user_heads.len() > len {
+                // 保留存活符号的链头槽位，供后续登记反向用户时复用。
+                self.user_heads.truncate(len);
+                if self.user_heads.capacity() > len.max(2048).saturating_mul(2) {
+                    self.user_heads.shrink_to(len.max(1024).saturating_mul(2));
+                }
+            }
             shrink_sparse_capacity(&mut self.user_edges);
             self.projection.get_mut().projected.retain_prefix(0);
             self.definitions.get_mut().clear();
@@ -1503,7 +1510,7 @@ mod tests {
             assert!(index.test_users(output).is_empty());
             let prefix = PathConditions::new(&solver).unwrap();
             assert_eq!(*prefix.affected_definitions([input]), [input].into_iter().collect());
-            assert!(index.user_heads.is_empty());
+            assert_eq!(index.user_heads, [NO_EDGE; 9]);
             assert!(index.user_edges.is_empty());
             assert_eq!(
                 (index.user_edges.as_ptr(), index.user_edges.capacity()),
@@ -1547,7 +1554,7 @@ mod tests {
 
             solver.rollback_transaction(tx);
             let index = solver.finite_prefix.as_ref().unwrap();
-            assert_eq!((index.symbols.len(), index.definition_inputs.len(), index.user_heads.len()), (8, 8, 4));
+            assert_eq!((index.symbols.len(), index.definition_inputs.len(), index.user_heads.len()), (8, 8, 8));
             assert_eq!(index.user_heads[hole.id as usize], NO_EDGE);
             assert_eq!(index.user_edges.len(), 1);
             if count == 4096 {
@@ -1555,7 +1562,7 @@ mod tests {
                 let cap_bytes = index.heap_bytes();
                 assert_eq!(index.symbols.capacity(), 1024);
                 assert_eq!(index.definition_inputs.capacity(), 1024);
-                assert_eq!(index.user_heads.capacity(), 1024);
+                assert_eq!(index.user_heads.capacity(), 2048);
                 assert_eq!(index.user_edges.capacity(), 1024);
                 assert!(cap_bytes > baseline);
                 steady_bytes = Some(cap_bytes);
@@ -1608,6 +1615,31 @@ mod tests {
     }
 
     #[test]
+    fn prefix_rewind_retains_user_head_for_live_sparse_input() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let high = Sym::from_u32(10_000);
+        let output = Sym::from_u32(10_001);
+        solver.add(Def::DefineConst(high, Exp::Bool(true)));
+
+        for _ in 0..3 {
+            let tx = solver.start_transaction();
+            solver.add(Def::DefineConst(output, Exp::Var(high)));
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(index.test_users(high), [output]);
+            assert_eq!((index.user_heads.len(), index.user_heads.capacity()), (10_001, 10_001));
+
+            solver.rollback_transaction(tx);
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert!(index.has_binding(high));
+            assert_eq!(index.test_inputs(high), Some(&[][..]));
+            assert!(index.test_users(high).is_empty());
+            assert_eq!((index.user_heads.len(), index.user_heads.capacity()), (10_001, 10_001));
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "定义须按相反顺序撤销")]
     fn prefix_rewind_rejects_out_of_order_users() {
         let ctx = Context::new(Config::new());
@@ -1616,6 +1648,17 @@ mod tests {
         for output in [first, second] {
             index.record_inputs(output, DefinitionInputs::Local(Box::new([input])));
         }
+        index.remove_inputs(first);
+    }
+
+    #[test]
+    #[should_panic(expected = "定义须按相反顺序撤销")]
+    fn prefix_rewind_rejects_out_of_order_users_with_disjoint_inputs() {
+        let ctx = Context::new(Config::new());
+        let mut index = PrefixIndex::new(&ctx);
+        let [x, y, first, second] = [0, 1, 2, 3].map(Sym::from_u32);
+        index.record_inputs(first, DefinitionInputs::Local(Box::new([x])));
+        index.record_inputs(second, DefinitionInputs::Local(Box::new([y])));
         index.remove_inputs(first);
     }
 }
