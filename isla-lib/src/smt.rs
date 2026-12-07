@@ -55,6 +55,7 @@ use z3_sys::*;
 use std::time::{Duration, Instant};
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryInto;
 use std::error::Error as StdError;
@@ -325,7 +326,7 @@ mod witness_shadow;
 pub(crate) use logical_arm::{LogicalArm, SliceSuffix};
 pub(crate) use transaction::EventGuard;
 pub use transaction::SolverTransaction;
-use transaction::{DeclarationUndo, SolverSavepoint};
+use transaction::{DeclarationUndoLog, DeclarationUndoOp, SolverSavepoint};
 pub use witness::{sample_witness_seed, WitnessRandomization};
 mod dependencies;
 pub mod smtlib;
@@ -2583,7 +2584,7 @@ pub struct Solver<'ctx, B> {
     shadow_witnesses: witness_shadow::Bank<'ctx>,
     loop_exit_witness: Option<loop_exit::LoopExitWitness<'ctx>>,
     savepoints: Vec<SolverSavepoint<'ctx, B>>,
-    declaration_undo: Vec<DeclarationUndo<'ctx>>,
+    declaration_undo: DeclarationUndoLog<'ctx>,
     // 批量错误叶认证独占的翻译器。每条断言在当时的符号绑定下冻结。
     replay_assertions: Option<Vec<Ast<'ctx>>>,
     arm_entry_z3: arm_replay::ArmEntryZ3Sync<'ctx>,
@@ -3580,7 +3581,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 shadow_witnesses: witness_shadow::Bank::new(ctx),
                 loop_exit_witness: None,
                 savepoints: Vec::new(),
-                declaration_undo: Vec::new(),
+                declaration_undo: DeclarationUndoLog::default(),
                 replay_assertions: None,
                 arm_entry_z3: arm_replay::ArmEntryZ3Sync::default(),
                 arm_entry_end: 0,
@@ -4011,7 +4012,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     self.clear_stashed_model();
                 }
                 if self.tracks_declarations() {
-                    self.declaration_undo.push(DeclarationUndo::Function(*v, previous));
+                    let op = if let Some(previous) = previous {
+                        self.declaration_undo.functions.push(previous);
+                        DeclarationUndoOp::RestoreFunction(*v)
+                    } else {
+                        DeclarationUndoOp::RemoveFunction(*v)
+                    };
+                    self.declaration_undo.ops.push(op);
                 }
             }
             Def::DefineConst(v, exp) => {
@@ -4062,7 +4069,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let members: Vec<Sym> = (0..*size).map(|_| self.fresh()).collect();
                     self.enums.add_enum(*name, &members, &self.symbol_namer);
                     if self.replay_assertions.is_some() || self.arm_entry_z3.replaying {
-                        self.declaration_undo.push(DeclarationUndo::ReplayEnum(*name));
+                        self.declaration_undo.ops.push(DeclarationUndoOp::RemoveEnum(*name));
                     } else if let Some(enums) = &mut self.arm_body_enums {
                         enums.push(*name);
                     }
@@ -4217,42 +4224,55 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn bind_constant(&mut self, sym: Sym, binding: ConstBinding<'ctx>) {
+        let previous = match self.decls.entry(sym) {
+            Entry::Vacant(slot) => {
+                slot.insert(binding);
+                if self.tracks_declarations() {
+                    self.declaration_undo.ops.push(DeclarationUndoOp::RemoveConstant(sym));
+                }
+                return;
+            }
+            Entry::Occupied(_) => {
+                // 冻结时需要读取完整声明表，释放槽位借用后再替换旧绑定。
+                self.freeze_arm_entry_binding(sym, false);
+                std::mem::replace(self.decls.get_mut(&sym).unwrap(), binding)
+            }
+        };
         // 改绑可能改变缓冲断言的含义，清除已有见证。
-        if (self.arm_entry_z3.replaying || self.arm_body_enums.is_some()) && self.decls.contains_key(&sym) {
-            self.freeze_arm_entry_binding(sym, false);
-        }
-        let previous = self.decls.insert(sym, binding);
-        if previous.is_some() {
-            self.invalidate_deferred_prefix();
-            self.knowledge.constrain();
-            self.clear_stashed_model();
-        }
+        self.invalidate_deferred_prefix();
+        self.knowledge.constrain();
+        self.clear_stashed_model();
         if self.tracks_declarations() {
-            self.declaration_undo.push(DeclarationUndo::Constant(sym, previous));
+            self.declaration_undo.constants.push(previous);
+            self.declaration_undo.ops.push(DeclarationUndoOp::RestoreConstant(sym));
         }
     }
 
     fn bind_join_metadata(&mut self, symbol: Sym, metadata: join_selection::JoinMetadata<'ctx>) {
         let arm = self.arm_entry_z3.replaying || self.arm_body_enums.is_some();
-        let fresh = self
-            .declaration_undo
-            .iter()
-            .rev()
-            .find(|entry| !matches!(entry, DeclarationUndo::Bitvector(sym) if *sym == symbol));
-        if arm && !matches!(fresh, Some(DeclarationUndo::Constant(sym, None)) if *sym == symbol) {
-            let references = |exp: &Exp<Sym>| matches!(exp, Exp::Var(sym) if *sym == symbol);
-            self.freeze_join_metadata(symbol, references, false);
-            self.freeze_own_join_metadata(symbol);
+        if arm {
+            let latest = self
+                .declaration_undo
+                .ops
+                .iter()
+                .rev()
+                .find(|op| !matches!(op, DeclarationUndoOp::ClearBitvector(sym) if *sym == symbol));
+            if !matches!(latest, Some(DeclarationUndoOp::RemoveConstant(sym)) if *sym == symbol) {
+                let references = |exp: &Exp<Sym>| matches!(exp, Exp::Var(sym) if *sym == symbol);
+                self.freeze_join_metadata(symbol, references, false);
+                self.freeze_own_join_metadata(symbol);
+            }
         }
         let previous = std::mem::replace(&mut self.decls.get_mut(&symbol).unwrap().join, metadata);
         if arm && self.tracks_declarations() {
-            self.declaration_undo.push(DeclarationUndo::JoinMetadata(symbol, previous));
+            self.declaration_undo.join_metadata.push(previous);
+            self.declaration_undo.ops.push(DeclarationUndoOp::RestoreJoinMetadata(symbol));
         }
     }
 
     fn tag_bitvector(&mut self, sym: Sym) {
         if self.sail_bitvectors.insert(sym) && self.tracks_declarations() {
-            self.declaration_undo.push(DeclarationUndo::Bitvector(sym));
+            self.declaration_undo.ops.push(DeclarationUndoOp::ClearBitvector(sym));
         }
     }
 
