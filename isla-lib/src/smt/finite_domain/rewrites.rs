@@ -23,6 +23,13 @@ thread_local! {
     pub(super) static SUBGRAPH_ARGUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[inline]
+unsafe fn subgraph_argument(z3: Z3_context, app: Z3_app, index: u32) -> Z3_ast {
+    #[cfg(test)]
+    SUBGRAPH_ARGUMENT_READS.set(SUBGRAPH_ARGUMENT_READS.get() + 1);
+    Z3_get_app_arg(z3, app, index)
+}
+
 #[derive(Clone, Copy)]
 struct Narrowed {
     unchanged: bool,
@@ -496,9 +503,7 @@ impl InputDependencies {
                             match ast_children(z3, node) {
                                 AstChildren::Application(app, arity) => {
                                     let start = pending_children.len();
-                                    #[cfg(test)]
-                                    SUBGRAPH_ARGUMENT_READS.set(SUBGRAPH_ARGUMENT_READS.get() + arity as usize);
-                                    pending_children.extend((0..arity).map(|i| Z3_get_app_arg(z3, app, i)));
+                                    pending_children.extend((0..arity).map(|i| subgraph_argument(z3, app, i)));
                                     masks.push(mask);
                                     pending.push(Step::Merge(node, app, arity as usize));
                                     pending.extend(pending_children[start..].iter().copied().map(Step::Visit));
@@ -555,6 +560,11 @@ impl<'ctx> SubgraphRewrites<'ctx> {
             tables: Vec::new(),
             remaining: SUBGRAPH_BUDGET,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remaining_budget(&mut self, budget: usize) {
+        self.remaining = budget;
     }
 
     pub(super) fn substitute(

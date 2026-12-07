@@ -1050,32 +1050,38 @@ fn subgraph_substitution_reuses_ordered_arguments_across_values() {
 
 #[test]
 fn subgraph_substitution_returns_an_owned_ast_after_indexes_drop() {
-    let ctx = Context::new(native_config());
-    let mut solver = Solver::<B64>::new(&ctx);
-    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
-    let anchor = solver.translate_exp(&Var(symbol));
-    let value = Ast::mk_bv_u64(&ctx, 8, 7);
-    let one = Ast::mk_bv_u64(&ctx, 8, 1);
-    let eight = Ast::mk_bv_u64(&ctx, 8, 8);
-    let root = anchor.mk_bvadd(&one).mk_eq(&eight);
-    let actual = {
-        let mut dependencies = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
-        let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
-        let (actual, truth) =
-            rewrites.substitute(&root, &[(anchor.z3_ast, value.z3_ast)], &mut dependencies, false).unwrap();
-        assert_ne!(actual.z3_ast, root.z3_ast);
-        assert_eq!(truth, None);
-        actual
-    };
-    drop(root);
-    let z3 = ctx.z3_ctx;
-    assert!(matches!(
-        unsafe { projection::ast_children(z3, actual.z3_ast) },
-        projection::AstChildren::Application(_, 2)
-    ));
-    let expected = value.mk_bvadd(&one).mk_eq(&eight);
-    let difference = actual.mk_eq(&expected).mk_not();
-    assert_eq!(unsafe { Z3_solver_check_assumptions(z3, solver.z3_solver, 1, &difference.z3_ast) }, Z3_L_FALSE);
+    for budget in [None, Some(2)] {
+        let ctx = Context::new(native_config());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+        let anchor = solver.translate_exp(&Var(symbol));
+        let value = Ast::mk_bv_u64(&ctx, 8, 7);
+        let one = Ast::mk_bv_u64(&ctx, 8, 1);
+        let eight = Ast::mk_bv_u64(&ctx, 8, 8);
+        let root = anchor.mk_bvadd(&one).mk_eq(&eight);
+        let actual = {
+            let mut dependencies = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+            let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
+            if let Some(budget) = budget {
+                // 替换对和加法子项各用一个额度，根只能由 scratch 保活。
+                rewrites.set_remaining_budget(budget);
+            }
+            let (actual, truth) =
+                rewrites.substitute(&root, &[(anchor.z3_ast, value.z3_ast)], &mut dependencies, false).unwrap();
+            assert_ne!(actual.z3_ast, root.z3_ast);
+            assert_eq!(truth, None);
+            actual
+        };
+        drop(root);
+        let z3 = ctx.z3_ctx;
+        assert!(matches!(
+            unsafe { projection::ast_children(z3, actual.z3_ast) },
+            projection::AstChildren::Application(_, 2)
+        ));
+        let expected = value.mk_bvadd(&one).mk_eq(&eight);
+        let difference = actual.mk_eq(&expected).mk_not();
+        assert_eq!(unsafe { Z3_solver_check_assumptions(z3, solver.z3_solver, 1, &difference.z3_ast) }, Z3_L_FALSE);
+    }
 }
 
 #[test]
