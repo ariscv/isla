@@ -6,8 +6,10 @@ pub struct ThreeWayOracle;
 impl Oracle for ThreeWayOracle {
     fn compare(&self, expected: &Value, observed: &Value) -> Option<Value> {
         if observed["agree"] == true && observed["isla_consistent_side"] == "both" {
-            assert_eq!(expected["isla_cause"], observed["dut_cause"]);
-            assert_eq!(expected["isla_cause"], observed["ref_cause"]);
+            if !expected["isla_cause"].is_null() {
+                assert_eq!(expected["isla_cause"], observed["dut_cause"]);
+                assert_eq!(expected["isla_cause"], observed["ref_cause"]);
+            }
             return None;
         }
         let infrastructure = matches!(
@@ -22,7 +24,9 @@ impl Oracle for ThreeWayOracle {
         );
         let fields = if infrastructure {
             vec!["infrastructure"]
-        } else if observed["dut_cause"] != expected["isla_cause"] || observed["ref_cause"] != expected["isla_cause"] {
+        } else if !expected["isla_cause"].is_null()
+            && (observed["dut_cause"] != expected["isla_cause"] || observed["ref_cause"] != expected["isla_cause"])
+        {
             vec!["cause"]
         } else {
             vec![observed["reason"].as_str().unwrap_or("state")]

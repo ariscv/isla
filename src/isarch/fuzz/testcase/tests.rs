@@ -79,35 +79,24 @@ fn replays_nontrivial_pmp_entries_with_rv64_packing() {
 }
 
 #[test]
-fn pmp_rejects_locked_entries() {
+fn pmp_preserves_locked_entries_for_hardware_replay() {
     let (mut sample, platform, _) = load("sv39-load-0");
     clear_pmp(&mut sample);
     set_pmp_entry(&mut sample, 0, 0x9f, 0);
-    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("暂不支持锁定(L=1)的 PMP 条目"));
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.riscv().pmp_entries[0].cfg, 0x9f);
 }
 
 #[test]
-fn pmp_rejects_write_only_reserved_encoding() {
+fn pmp_replays_warl_encodings_and_ignores_entries_beyond_hardware_limit() {
     let (mut sample, platform, _) = load("sv39-load-0");
     clear_pmp(&mut sample);
-    set_pmp_entry(&mut sample, 0, 0x1a, 0);
-    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("R=0,W=1"));
-}
-
-#[test]
-fn pmp_rejects_nonzero_entries_beyond_hardware_limit() {
-    let (mut sample, platform, _) = load("sv39-load-0");
-    clear_pmp(&mut sample);
-    set_pmp_entry(&mut sample, 16, 0x1f, 0);
-    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("超出平台支持的 16 条 PMP"));
-}
-
-#[test]
-fn pmp_rejects_address_bits_hardware_would_clear() {
-    let (mut sample, platform, _) = load("sv39-load-0");
-    clear_pmp(&mut sample);
-    set_pmp_entry(&mut sample, 0, 0x1f, 1 << 46);
-    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("PMP 地址超出 46 位可写范围"));
+    set_pmp_entry(&mut sample, 0, 0x7a, 1 << 46);
+    set_pmp_entry(&mut sample, 16, 0x1f, u64::MAX);
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.riscv().pmp_entries.len(), 16);
+    assert_eq!(generated.riscv().pmp_entries[0].cfg, 0x7a);
+    assert_eq!(generated.riscv().pmp_entries[0].address, 1 << 46);
 }
 
 #[test]
@@ -119,19 +108,45 @@ fn legacy_e2_full_pmp_vector_uses_open_first_entry() {
 }
 
 #[test]
-fn pmp_rejects_empty_vectors_and_grain_rewrites() {
+fn pmp_missing_side_and_empty_vectors_default_to_zero() {
     let (mut sample, platform, _) = load("sv39-load-0");
     sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector": []}));
     sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector": []}));
-    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("不能为空"));
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.riscv().pmp_entries.iter().all(|entry| entry.cfg == 0 && entry.address == 0));
 
-    let (mut sample, mut platform, _) = load("sv39-load-0");
+    let (mut sample, platform, _) = load("sv39-load-0");
     clear_pmp(&mut sample);
-    set_pmp_entry(&mut sample, 0, 0x13, 0);
-    platform.pmp.grain = 0;
-    assert!(generate(&sample, &platform, EntryMode::Mprv).is_ok());
-    platform.pmp.grain = 10;
-    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("NA4"));
+    set_pmp_entry(&mut sample, 0, 0x13, 0x1234);
+    sample.pre_registers.remove("pmpaddr_n");
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.riscv().pmp_entries[0].cfg, 0x13);
+    assert_eq!(generated.riscv().pmp_entries[0].address, 0);
+}
+
+#[test]
+fn sail_exception_sample_uses_unknown_isla_outcome() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    sample.terminal = isla_lib::executor::samples::Terminal::SailException { throw_location: "fixture.sail:42".into() };
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.isla_cause, None);
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/testcase-sail-exception");
+    assert!(build(&generated, &TestcaseOptions::default(), &output).unwrap().elf.is_file());
+}
+
+#[test]
+fn unsupported_satp_mode_uses_bare_page_table_setup() {
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
+    sample.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}", 0x8240_0000u64)}));
+    sample.post_registers.insert("x1".into(), json!({"bits":format!("{:064b}", 0x8240_0000u64)}));
+    sample.pre_registers.insert("satp".into(), json!({"bits": format!("{:064b}", 15u64 << 60)}));
+    platform.isla["scenario"].as_object_mut().unwrap().remove("va");
+    platform.isla["scenario"].as_object_mut().unwrap().remove("satp_modes");
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.riscv().satp >> 60, 15);
+    assert!(generated.riscv().pte_addresses.is_empty());
 }
 
 #[test]

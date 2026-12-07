@@ -44,6 +44,8 @@ pub struct LoweredCase {
     pub registers: RegInit,
     pub memory_writes: Vec<MemoryWrite>,
     pub instruction_bytes: Vec<u8>,
+    /// Sail 未返回可用结果时为 None；硬件执行器只比较 DUT 与参考模型。
+    pub isla_cause: Option<u64>,
     pub expected: ExpectedOutcome,
     pub sys: IsaSystemState,
 }

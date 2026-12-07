@@ -97,7 +97,7 @@ fn xiangshan_runner_emits_lowered_instruction_and_verifies_exit() {
     let config = Arc::new(config());
     let overrides = CliOverrides::default();
     let (replay, mode) = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
-    assert_eq!(replay.pmp.entries, 64);
+    assert_eq!(replay.pmp.entries, 32);
     assert_eq!(replay.pmp.grain, 10);
     assert!(replay.misaligned_access);
     let isa = Arc::new(Riscv64Isa::with_replay(replay, mode));

@@ -277,7 +277,7 @@ pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMo
     } else {
         String::new()
     };
-    let trap_capture = if case.expected.cause != 0 { capture.clone() } else { String::new() };
+    let trap_capture = if case.isla_cause.is_some_and(|cause| cause != 0) { capture.clone() } else { String::new() };
     let read_trap =
         "    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n";
     let mut payload = format!(
@@ -289,16 +289,21 @@ pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMo
     } else {
         payload.push_str(read_trap);
     }
-    payload.push_str(if case.expected.cause == 0 { "    j check_result\n" } else { "    j fail_missing_trap\n" });
+    payload.push_str(match case.isla_cause {
+        Some(0) | None => "    j check_result\n",
+        Some(_) => "    j fail_missing_trap\n",
+    });
     let mut trap_check = read_trap.to_owned();
-    if case.expected.cause == 0 {
-        trap_check.push_str(if mode == EntryMode::S {
+    match case.isla_cause {
+        Some(0) => trap_check.push_str(if mode == EntryMode::S {
             "    la t0, s_return\n    bne s2, t0, fail_unexpected_trap\n    li t0, 9\n    bne s0, t0, fail_cause\n    bnez s1, fail_tval\n    j check_result\n"
-        } else { "    j fail_unexpected_trap\n" });
-    } else {
-        writeln!(trap_check, "    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, {}\n    bne s0, t0, fail_cause\n    li t0, {:#x}\n    bne s1, t0, fail_tval\n    j check_result", case.expected.cause, case.expected.tval).unwrap();
+        } else {
+            "    j fail_unexpected_trap\n"
+        }),
+        Some(_) => writeln!(trap_check, "    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, {}\n    bne s0, t0, fail_cause\n    li t0, {:#x}\n    bne s1, t0, fail_tval\n    j check_result", case.expected.cause, case.expected.tval).unwrap(),
+        None => trap_check.push_str("    j check_result\n"),
     }
-    let result_check = match case.expected.rd {
+    let result_check = match case.expected.rd.filter(|_| case.isla_cause.is_some()) {
         Some(value) => format!("    li t0, {value:#x}\n    bne {saved_rd}, t0, fail_rd\n"),
         None => String::new(),
     };
@@ -312,12 +317,14 @@ pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMo
     // 统一使用代码窗口内的地址/值表，通过骨架里的同一个循环写入所有样本内存。
     data.push_str("initial_memory:\n");
     for word in &case.memory_writes {
-        writeln!(
-            memory_check,
-            "    li t0, {:#x}\n    ld t2, 0(t0)\n    li t1, {:#x}\n    bne t2, t1, fail_memory",
-            word.address, word.expected_value
-        )
-        .unwrap();
+        if case.isla_cause.is_some() {
+            writeln!(
+                memory_check,
+                "    li t0, {:#x}\n    ld t2, 0(t0)\n    li t1, {:#x}\n    bne t2, t1, fail_memory",
+                word.address, word.expected_value
+            )
+            .unwrap();
+        }
         writeln!(data, "    .dword {:#x}\n    .dword {:#x}", word.address, word.value).unwrap();
     }
     data.push_str("initial_memory_end:\n");
@@ -1150,7 +1157,7 @@ pub(in crate::isarch::fuzz) mod observe {
             json!({"leaf_level":level,"leaf_rsw60t59b_nonzero":pte.bits & (3 << 59) != 0,"leaf_pa_region":region})
         });
         json!({
-            "isla_cause":generated.expected.cause, "dut_cause":observation["dut_cause"], "ref_cause":observation["ref_cause"],
+            "isla_cause":generated.isla_cause, "dut_cause":observation["dut_cause"], "ref_cause":observation["ref_cause"],
             "isla_consistent_side":observation["isla_consistent_side"], "known_rule":known_rule,
             "leaf_level":leaf.as_ref().map_or(Value::Null, |leaf| leaf["leaf_level"].clone()),
             "leaf_rsw60t59b_nonzero":leaf.as_ref().map_or(Value::Null, |leaf| leaf["leaf_rsw60t59b_nonzero"].clone()),
@@ -1187,7 +1194,7 @@ pub(in crate::isarch::fuzz) mod observe {
         if observation["isla_consistent_side"] != "ref"
             || observation["dut_cause"] != af
             || observation["ref_cause"] != pf
-            || generated.expected.cause != pf
+            || generated.isla_cause != Some(pf)
         {
             return false;
         }
@@ -1438,6 +1445,16 @@ pub(in crate::isarch::fuzz) mod observe {
         trace: &[Value],
         log: &str,
     ) -> Value {
+        observe_run_with_isla_cause(symbols, Some(expected_cause), result, trace, log)
+    }
+
+    pub(in crate::isarch::fuzz) fn observe_run_with_isla_cause(
+        symbols: &BTreeMap<String, u64>,
+        expected_cause: Option<u64>,
+        result: &Value,
+        trace: &[Value],
+        log: &str,
+    ) -> Value {
         assert!(Regex::new(r"ECFG3_NATIVE child_status=0\b").unwrap().is_match(log), "独立 NEMU 子进程未正常完成");
         let starts: Vec<_> = trace.iter().filter(|entry| entry["event"] == "start").collect();
         assert_eq!(starts.len(), 1, "NEMU 起点必须唯一");
@@ -1456,14 +1473,18 @@ pub(in crate::isarch::fuzz) mod observe {
         let s_return = symbols.get("s_return").copied();
         let payload_cause = |cause, mepc| {
             // 真 S 态正常指令通过固定的 ecall 回到 M 态检查程序。
-            if expected_cause == 0 && cause == 9 && s_return.is_some() && s_return == mepc {
+            if expected_cause.is_none_or(|expected| expected == 0)
+                && cause == 9
+                && s_return.is_some()
+                && s_return == mepc
+            {
                 0
             } else {
                 cause
             }
         };
         let nemu_cause = payload_cause(last["mcause"].as_u64().expect("独立 NEMU 缺少 cause"), last["mepc"].as_u64());
-        let nemu_agrees = symbol == "good_trap_ins" && nemu_cause == expected_cause;
+        let nemu_agrees = symbol == "good_trap_ins" && expected_cause.is_none_or(|expected| nemu_cause == expected);
         let mut xs_agrees = if result["agree"] == true {
             Some(true)
         } else if result["bucket"] == "dut!=expected" {
@@ -1487,11 +1508,15 @@ pub(in crate::isarch::fuzz) mod observe {
         if let Some(guide) = guides.captures_iter(log).last() {
             let guide_cause = guide[1].parse().unwrap();
             // 成功出口已验证固定返回点；该 ecall 也可能在 guided 记录中出现。
-            if !(expected_cause == 0 && s_return.is_some() && guide_cause == 9 && xs_cause == Some(0)) {
+            if !(expected_cause.is_none_or(|expected| expected == 0)
+                && s_return.is_some()
+                && guide_cause == 9
+                && xs_cause == Some(0))
+            {
                 xs_cause = Some(guide_cause);
             }
         }
-        if xs_cause.is_some() && xs_cause != Some(expected_cause) {
+        if expected_cause.is_some_and(|expected| xs_cause.is_some_and(|cause| cause != expected)) {
             xs_agrees = Some(false);
         }
         let side = match (xs_agrees, nemu_agrees) {
@@ -1521,14 +1546,14 @@ pub(in crate::isarch::fuzz) mod observe {
             u64::from_str_radix(sample.pre_registers["mstatus"]["struct"]["bits"]["bits"].as_str().unwrap(), 2)
                 .unwrap();
         let privilege = &sample.pre_registers["cur_privilege"]["enum"];
-        let fields = json!({"sample_id":sample.sample_id,"isla_cause":generated.expected.cause,"dut_cause":null,"ref_cause":null,
+        let fields = json!({"sample_id":sample.sample_id,"isla_cause":generated.isla_cause,"dut_cause":null,"ref_cause":null,
             "isla_consistent_side":"unobserved","mismatch":{"category":"unknown","filtered":false,"known_rule":null,"rule_id":null,"group_key":null},
             "prestate_context":{"privilege":privilege,"effective_privilege":privilege,"sum":status&(1<<18)!=0,"mxr":status&(1<<19)!=0,"mprv":false,"mpp":(status>>11)&3}});
         result.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         if !super::classify::requires_observation(&result) {
             return result;
         }
-        let mut observation = observe_run(symbols, generated.expected.cause, &result, trace, log);
+        let mut observation = observe_run_with_isla_cause(symbols, generated.isla_cause, &result, trace, log);
         result.as_object_mut().unwrap().extend(observation.as_object().unwrap().clone());
         result["agree"] = json!(result["agree"] == true && observation["isla_consistent_side"] == "both");
         if result["agree"] != true {
@@ -1552,7 +1577,7 @@ pub(in crate::isarch::fuzz) mod observe {
                 .expect("样本缺少未对齐指令的有效地址")
                 & (generated.riscv().instruction.width - 1)
                 != 0
-                && (generated.expected.cause == misaligned || generated.expected.cause == access_fault)
+                && matches!(generated.isla_cause, Some(cause) if cause == misaligned || cause == access_fault)
                 && payload_pc_verified
                 && observation["native_result"]["mepc"] == symbols["payload_ins"]
                 && ((xs == Some(misaligned) && nemu == Some(access_fault))
