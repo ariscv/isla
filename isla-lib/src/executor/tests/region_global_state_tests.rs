@@ -399,7 +399,7 @@ fn check_vector_update_error_rollback(symbolic_index: bool) {
     )
     .unwrap_err();
     if symbolic_index {
-        assert!(matches!(error, ExecError::SymbolicLength("vector_update", _)));
+        assert!(matches!(error, ExecError::SymbolicLength("vector_update", _, _)));
     } else {
         assert!(matches!(error, ExecError::OutOfBounds("vector_update")));
     }

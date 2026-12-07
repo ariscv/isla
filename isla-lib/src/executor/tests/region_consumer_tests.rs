@@ -451,25 +451,40 @@ fn region_consumer_closes_widths_through_wrappers() {
             } else {
                 vec![(before, true), (after, false)]
             };
+            let context = Context::new(Config::new());
             for path in plain.iter().chain(&merged) {
-                let events: Vec<_> = path
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        Event::Smt(..) | Event::Fork(..) | Event::Merge(..) => None,
-                        Event::WriteReg(reg, accessors, Val::Bool(value)) if accessors.is_empty() => {
-                            Some((*reg, *value))
-                        }
-                        other => panic!("出现额外的模型事件：{other:?}"),
-                    })
-                    .collect();
-                assert_eq!(events, expected);
+                for input in [false, true] {
+                    use smtlib::Exp::{Bool, Var};
+                    let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+                    solver.assert_eq(Var(Sym::from_u32(0)), Bool(input));
+                    if solver.check_sat(info()).is_unsat().unwrap() {
+                        continue;
+                    }
+                    let mut events: Vec<_> = path
+                        .checkpoint
+                        .trace()
+                        .as_ref()
+                        .unwrap()
+                        .events_with_guards_rev()
+                        .filter(|(_, guard)| {
+                            guard.is_none_or(|guard| solver.check_sat_with(guard, info()).is_sat().unwrap())
+                        })
+                        .filter_map(|(event, _)| match event {
+                            Event::Smt(..) | Event::Fork(..) | Event::Merge(..) => None,
+                            Event::WriteReg(reg, accessors, Val::Bool(value)) if accessors.is_empty() => {
+                                Some((*reg, *value))
+                            }
+                            other => panic!("出现额外的模型事件：{other:?}"),
+                        })
+                        .collect();
+                    events.reverse();
+                    assert_eq!(events, expected, "输入 {input}");
+                }
             }
-            assert_eq!(
+            assert!(
                 merged.iter().any(|path| path.records.iter().any(|record| {
                     record.branch_pc == 4 && record.join == crate::ir::regions::RegionPoint::Instruction(7)
                 })),
-                !writes_register,
                 "{strategy:?}"
             );
             assert_eq!(equivalent_paths(&plain, &merged, 1, true), (2, 1));

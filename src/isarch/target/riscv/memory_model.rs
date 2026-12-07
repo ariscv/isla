@@ -839,7 +839,7 @@ mod tests {
         );
         // 历史接口返回 BadWrite；地址拆分重试接口已改为 SymbolicLength，不能提前提交写事件。
         assert!(
-            matches!(error, Err(isla_lib::error::ExecError::SymbolicLength("write_mem_address", _))),
+            matches!(error, Err(isla_lib::error::ExecError::SymbolicLength("write_mem_address", _, _))),
             "具体区域重叠必须请求写地址拆分：{error:?}"
         );
         assert!(

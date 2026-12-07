@@ -60,7 +60,7 @@ fn 设备符号唯一地址执行副作用而混合地址先拆分() {
     let data = Val::Bits(B64::new(0xa5, 8));
     assert!(matches!(
         memory.write(Val::Unit, Val::Symbolic(address), data.clone(), &mut solver, None, WriteOpts::default()),
-        Err(ExecError::SymbolicLength("write_mem_address", _))
+        Err(ExecError::SymbolicLength("write_mem_address", _, _))
     ));
     assert!(solver
         .check_sat_with(&Exp::Eq(Box::new(low.clone()), Box::new(bits64(0x2000, 64))), info)

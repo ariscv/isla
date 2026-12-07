@@ -313,6 +313,22 @@ impl fmt::Display for SmtError {
 
 impl Error for SmtError {}
 
+/// 具体化重试的操作数与约束形状。操作名只用于诊断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LengthRetry {
+    Operands(&'static [usize]),
+    Registered,
+    BitFill,
+    Slice,
+    Extend,
+    Subrange { range_checked: bool },
+    VectorAccess,
+    VectorUpdate,
+    RegisterIndex { registers: usize },
+    MemoryAddress { index: usize, access_bytes: u32 },
+    ConstructorTag,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExecError {
     /// 推演控制信号，区别于正常返回和异常终止；不是普通路径错误。
@@ -345,13 +361,14 @@ pub enum ExecError {
     ConcreteChoice(crate::smt::Sym, SourceLoc),
     /// SMTLIB only supports fixed-length bitvectors. This error is
     /// raised if a bitvector width would become symbolic.
-    SymbolicLength(&'static str, SourceLoc),
+    SymbolicLength(&'static str, SourceLoc, LengthRetry),
     /// 原语需要一个具体的自然数，且能接纳范围内的每个候选。
     SymbolicNatural {
         symbol: crate::smt::Sym,
         minimum: u32,
         maximum: u32,
         operation: &'static str,
+        range_established: bool,
         location: SourceLoc,
     },
     /// Returned when there is no symbolic representation for a
@@ -403,7 +420,7 @@ impl IslaError for ExecError {
             | ConcreteChoice(_, info)
             | RetryCondition(_, info)
             | IntegerConversion(_, info)
-            | SymbolicLength(_, info)
+            | SymbolicLength(_, info, _)
             | VariableNotFound(_, info)
             | MatchFailure(info) => *info,
             Smt(error) | Unproven(error) => error.source_loc(),
@@ -436,6 +453,17 @@ impl IslaError for ExecError {
 }
 
 impl ExecError {
+    pub(crate) fn memory_address_retry(write: bool, tagged: bool, access_bytes: u32, info: SourceLoc) -> Self {
+        let operation = match (write, tagged) {
+            (false, false) => "read_mem_address",
+            (false, true) => "read_memt_address",
+            (true, false) => "write_mem_address",
+            (true, true) => "write_memt_address",
+        };
+        let index = if tagged { 1 } else { 2 };
+        Self::SymbolicLength(operation, info, LengthRetry::MemoryAddress { index, access_bytes })
+    }
+
     pub fn query_failure(&self) -> Option<&SmtError> {
         match self {
             Self::SpeculativeReject { cause, .. } => cause.as_deref(),
@@ -460,13 +488,16 @@ impl ExecError {
             Self::IntegerConversion(exp, location) => Self::IntegerConversion(remap.exp(exp), *location),
             Self::RetryCondition(exp, location) => Self::RetryCondition(remap.exp(exp), *location),
             Self::ConcreteChoice(symbol, location) => Self::ConcreteChoice(remap.get(*symbol), *location),
-            Self::SymbolicNatural { symbol, minimum, maximum, operation, location } => Self::SymbolicNatural {
-                symbol: remap.get(*symbol),
-                minimum: *minimum,
-                maximum: *maximum,
-                operation,
-                location: *location,
-            },
+            Self::SymbolicNatural { symbol, minimum, maximum, operation, range_established, location } => {
+                Self::SymbolicNatural {
+                    symbol: remap.get(*symbol),
+                    minimum: *minimum,
+                    maximum: *maximum,
+                    operation,
+                    range_established: *range_established,
+                    location: *location,
+                }
+            }
             _ => {
                 let mut error = self.clone();
                 let cause = match &mut error {
@@ -513,7 +544,7 @@ impl fmt::Display for ExecError {
             ConcreteChoice(_, _) => write!(f, "消费者需要拆分具体候选值"),
             RetryCondition(_, _) => write!(f, "消费者需要按条件分叉重试"),
             IntegerConversion(_, _) => write!(f, "整数转换需要分叉检查范围"),
-            SymbolicLength(func, _) | SymbolicNatural { operation: func, .. } => {
+            SymbolicLength(func, _, _) | SymbolicNatural { operation: func, .. } => {
                 write!(f, "Symbolic (bit)vector length in {}", func)
             }
             NoSymbolicType => write!(f, "No symbolic representation for type"),

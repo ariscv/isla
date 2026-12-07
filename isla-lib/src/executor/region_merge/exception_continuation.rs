@@ -3,7 +3,6 @@ use super::*;
 use crate::ir::regions::{
     exception_polarity, expression_reads_values, instruction_operands, known_boolean, EdgeKind, RegionCfg,
 };
-use crate::primop::Effect;
 use std::collections::BTreeSet;
 
 pub(super) struct Catcher<'ir, B> {
@@ -82,7 +81,6 @@ pub(super) fn find_catcher<'ir, B: BV>(
 
 #[derive(Clone)]
 struct ForwardValues {
-    locals: HashSet<Name>,
     initialized: HashSet<Name>,
     forwarded: HashSet<Name>,
     booleans: HashMap<Name, bool>,
@@ -90,7 +88,6 @@ struct ForwardValues {
 
 impl ForwardValues {
     fn intersect(&mut self, other: &Self) {
-        self.locals.retain(|name| other.locals.contains(name));
         self.initialized.retain(|name| other.initialized.contains(name));
         self.forwarded.retain(|name| other.forwarded.contains(name));
         self.booleans.retain(|name, value| other.booleans.get(name) == Some(value));
@@ -110,7 +107,6 @@ fn forwarding_region<B: BV>(
     // 两种返回独立传播。未知的分支必须在两条边上都保留转发语义。
     for exceptional in [false, true] {
         let mut initial = ForwardValues {
-            locals: caller_vars.keys().copied().collect(),
             initialized: caller_vars
                 .iter()
                 .filter_map(|(&name, value)| {
@@ -133,7 +129,7 @@ fn forwarding_region<B: BV>(
             let Some(mut values) = inputs.remove(&pc) else { continue };
             nodes.insert(pc);
             let instr = &instrs[pc];
-            let (operands, _, implicit) = instruction_operands(instr);
+            let (operands, destination, implicit) = instruction_operands(instr);
             if !operands.iter().all(|exp| expression_reads_values(exp, &values.initialized))
                 || implicit.is_some_and(|name| !values.initialized.contains(&name))
             {
@@ -151,7 +147,6 @@ fn forwarding_region<B: BV>(
                 Instr::Jump(exp, ..) => known_boolean(exp, &values.booleans),
                 Instr::Goto(_) => None,
                 Instr::Decl(name, ..) => {
-                    values.locals.insert(*name);
                     values.initialized.remove(name);
                     values.forwarded.remove(name);
                     values.booleans.remove(name);
@@ -159,29 +154,12 @@ fn forwarding_region<B: BV>(
                 }
                 _ => {
                     let (name, value) = match instr {
-                        Instr::Init(name, _, exp, _) => {
-                            values.locals.insert(*name);
-                            (*name, Some(exp))
-                        }
-                        Instr::Copy(Loc::Id(name), exp, _) => (*name, Some(exp)),
-                        Instr::PrimopUnary(Loc::Id(name), op, ..)
-                            if primop::unary_effect(*op) == Some(Effect::Pure) =>
-                        {
-                            (*name, None)
-                        }
-                        Instr::PrimopBinary(Loc::Id(name), op, ..)
-                            if primop::binary_effect(*op) == Some(Effect::Pure) =>
-                        {
-                            (*name, None)
-                        }
-                        Instr::PrimopVariadic(Loc::Id(name), op, ..)
-                            if shared.variadic_effect(*op) == Some(Effect::Pure) =>
-                        {
-                            (*name, None)
-                        }
-                        _ => return None,
+                        Instr::Init(name, _, exp, _) | Instr::Copy(Loc::Id(name), exp, _) => (*name, Some(exp)),
+                        // 转发器必须保留当前返回状态。IR 子调用会引入自己的返回边。
+                        Instr::Call(_, _, callee, ..) if shared.functions.contains_key(callee) => return None,
+                        _ => (*continuation_destination(instr, destination, shared)?, None),
                     };
-                    if !values.locals.contains(&name) || name == HAVE_EXCEPTION {
+                    if name == HAVE_EXCEPTION {
                         return None;
                     }
                     if matches!(value, Some(Exp::Id(source)) if values.forwarded.contains(source)) {

@@ -42,6 +42,7 @@
 #![allow(clippy::comparison_chain)]
 #![allow(clippy::cognitive_complexity)]
 
+use crate::error::LengthRetry;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
@@ -1057,7 +1058,7 @@ fn pow2<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val
 fn pow_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     let y = concretize_proven_i128(y, solver, info)?;
     match (x, y) {
-        (_, Val::Symbolic(_)) => Err(ExecError::SymbolicLength("pow_int", info)),
+        (_, Val::Symbolic(_)) => Err(ExecError::SymbolicLength("pow_int", info, LengthRetry::Operands(&[1]))),
         (Val::I128(x), Val::I128(y)) => Ok(Val::I128(x.pow(y.try_into().map_err(|_| ExecError::Overflow)?))),
         (Val::Symbolic(base), Val::I128(exp)) => {
             let exp = u32::try_from(exp).map_err(|_| ExecError::Overflow)?;
@@ -1599,7 +1600,7 @@ fn zeros<B: BV>(len: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<
                 solver.define_bitvector(smt_zeros(len), info).into()
             }
         }
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("zeros", info)),
+        Val::Symbolic(_) => Err(ExecError::SymbolicLength("zeros", info, LengthRetry::BitFill)),
         _ => Err(ExecError::Type(format!("zeros {:?}", &len), info)),
     }
 }
@@ -1618,7 +1619,7 @@ fn ones<B: BV>(len: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<V
                 solver.define_bitvector(smt_ones(len), info).into()
             }
         }
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("ones", info)),
+        Val::Symbolic(_) => Err(ExecError::SymbolicLength("ones", info, LengthRetry::BitFill)),
         _ => Err(ExecError::Type(format!("ones {:?}", &len), info)),
     }
 }
@@ -1642,7 +1643,7 @@ macro_rules! extension {
             panic_if_negative_concretized_nat("extension", &len);
             let len = match len {
                 Val::I128(len) => len,
-                Val::Symbolic(_) => return Err(ExecError::SymbolicLength("extension", info)),
+                Val::Symbolic(_) => return Err(ExecError::SymbolicLength("extension", info, LengthRetry::Extend)),
                 _ => return Err(ExecError::Type($name, info)),
             };
             let len = u32::try_from(len).map_err(|_| ExecError::Overflow)?;
@@ -1743,7 +1744,7 @@ fn replicate_bits<B: BV>(
                 solver.define_bitvector(replicate_exp(Exp::Var(bits), times), info).into()
             }
         }
-        (_, Val::Symbolic(_)) => Err(ExecError::SymbolicLength("replicate_bits", info)),
+        (_, Val::Symbolic(_)) => Err(ExecError::SymbolicLength("replicate_bits", info, LengthRetry::Operands(&[1]))),
         (bits, times) => Err(ExecError::Type(format!("replicate_bits {:?} {:?}", &bits, &times), info)),
     }
 }
@@ -1933,7 +1934,7 @@ fn slice_internal<B: BV>(
     let length = concretize_proven_i128(length, solver, info)?;
     panic_if_negative_concretized_nat("slice_internal", &length);
     match length {
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("slice_internal", info)),
+        Val::Symbolic(_) => Err(ExecError::SymbolicLength("slice_internal", info, LengthRetry::Slice)),
         Val::I128(length) => {
             op_slice(bits, from, u32::try_from(length).map_err(|_| ExecError::Overflow)?, solver, info)
         }
@@ -2032,7 +2033,11 @@ pub fn subrange_internal<B: BV>(
             if solver.check_sat_with(&Exp::Not(Box::new(out_of_bounds)), info).is_unsat()? {
                 return Err(ExecError::Type("vector_subrange bounds out of range".to_string(), info));
             }
-            return Err(ExecError::SymbolicLength("vector_subrange", info));
+            return Err(ExecError::SymbolicLength(
+                "vector_subrange",
+                info,
+                LengthRetry::Subrange { range_checked: false },
+            ));
         }
     }
     match (bits, high, low) {
@@ -2076,15 +2081,27 @@ pub fn subrange_internal<B: BV>(
                     if 0 <= width && width <= i128::from(bits_length) {
                         slice_internal(bits, Val::Symbolic(low), Val::I128(width), solver, info)
                     } else {
-                        Err(ExecError::SymbolicLength("subrange_internal", info))
+                        Err(ExecError::SymbolicLength(
+                            "subrange_internal",
+                            info,
+                            LengthRetry::Subrange { range_checked: true },
+                        ))
                     }
                 }
-                Val::Symbolic(_) => Err(ExecError::SymbolicLength("subrange_internal", info)),
-                _ => Err(ExecError::SymbolicLength("subrange_internal", info)),
+                Val::Symbolic(_) => Err(ExecError::SymbolicLength(
+                    "subrange_internal",
+                    info,
+                    LengthRetry::Subrange { range_checked: true },
+                )),
+                _ => Err(ExecError::SymbolicLength(
+                    "subrange_internal",
+                    info,
+                    LengthRetry::Subrange { range_checked: true },
+                )),
             }
         }
         (_, Val::Symbolic(_), _) | (_, _, Val::Symbolic(_)) => {
-            Err(ExecError::SymbolicLength("subrange_internal", info))
+            Err(ExecError::SymbolicLength("subrange_internal", info, LengthRetry::Subrange { range_checked: true }))
         }
         (bits, high, low) => {
             Err(ExecError::Type(format!("subrange_internal {:?} {:?} {:?}", &bits, &high, &low), info))
@@ -2108,7 +2125,9 @@ fn sail_truncate<B: BV>(
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
     match slice_internal(bits, Val::I128(0), len, solver, info) {
-        Err(ExecError::SymbolicLength("slice_internal", info)) => Err(ExecError::SymbolicLength("sail_truncate", info)),
+        Err(ExecError::SymbolicLength("slice_internal", info, LengthRetry::Slice)) => {
+            Err(ExecError::SymbolicLength("sail_truncate", info, LengthRetry::Operands(&[1])))
+        }
         result => result,
     }
 }
@@ -2153,7 +2172,7 @@ fn sail_truncate_lsb<B: BV>(
             assert!(len <= bits_length, "sail_truncateLSB MixedBits out of bounds");
             mixed_bits_slice(segments, bits_length, bits_length - len, len, solver, info)
         }
-        (_, Val::Symbolic(_)) => Err(ExecError::SymbolicLength("sail_truncateLSB", info)),
+        (_, Val::Symbolic(_)) => Err(ExecError::SymbolicLength("sail_truncateLSB", info, LengthRetry::Operands(&[1]))),
         (bits, len) => Err(ExecError::Type(format!("sail_truncateLSB {:?} {:?}", &bits, &len), info)),
     }
 }
@@ -2708,7 +2727,7 @@ pub(crate) fn vector_access_with_choices<B: BV>(
                     if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
                         return Err(ExecError::OutOfBounds("vector_access"));
                     }
-                    return Err(ExecError::SymbolicLength("vector_access", info));
+                    return Err(ExecError::SymbolicLength("vector_access", info, LengthRetry::VectorAccess));
                 }
             }
             _ => (),
@@ -3188,7 +3207,7 @@ fn undefined_vector<B: BV>(
             Err(ExecError::Overflow)
         }
     } else {
-        Err(ExecError::SymbolicLength("undefined_vector", info))
+        Err(ExecError::SymbolicLength("undefined_vector", info, LengthRetry::Operands(&[0])))
     }
 }
 
@@ -3222,7 +3241,7 @@ fn get_slice_int_internal<B: BV>(
         Val::Symbolic(_) => {
             let width = int_exp_128(&length, solver, "get_slice_int", info)?;
             let Some(cap) = sym_bits::output_width_cap(&width, 0, "get_slice_int", solver, info)? else {
-                return Err(ExecError::SymbolicLength("get_slice_int", info));
+                return Err(ExecError::SymbolicLength("get_slice_int", info, LengthRetry::Operands(&[0])));
             };
             (cap, Some(width))
         }
@@ -3500,7 +3519,7 @@ pub fn eq_anything<B: BV>(
                             .transpose()?
                             .unwrap_or(true) =>
                     {
-                        return Err(ExecError::SymbolicLength("eq_anything", info));
+                        return Err(ExecError::SymbolicLength("eq_anything", info, LengthRetry::ConstructorTag));
                     }
                     Err(error) => return Err(error),
                 };
@@ -3549,7 +3568,7 @@ pub fn eq_anything<B: BV>(
                         .transpose()?
                         .unwrap_or(true) =>
                 {
-                    return Err(ExecError::SymbolicLength("eq_anything", info));
+                    return Err(ExecError::SymbolicLength("eq_anything", info, LengthRetry::ConstructorTag));
                 }
                 Err(error) => return Err(error),
             };
@@ -3622,7 +3641,9 @@ fn string_drop<B: BV>(s: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: Source
     let n = concretize_proven_i128(n, solver, info)?;
     match (s, n) {
         (Val::String(s), Val::I128(n)) => Ok(Val::String(s.get((n as usize)..).unwrap_or("").to_string())),
-        (Val::String(_), Val::Symbolic(_)) => Err(ExecError::SymbolicLength("string_drop", info)),
+        (Val::String(_), Val::Symbolic(_)) => {
+            Err(ExecError::SymbolicLength("string_drop", info, LengthRetry::Operands(&[1])))
+        }
         other => Err(ExecError::Type(format!("string_drop {:?}", &other), info)),
     }
 }
@@ -3631,7 +3652,9 @@ fn string_take<B: BV>(s: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: Source
     let n = concretize_proven_i128(n, solver, info)?;
     match (s, n) {
         (Val::String(s), Val::I128(n)) => Ok(Val::String(s.get(..(n as usize)).unwrap_or(&s).to_string())),
-        (Val::String(_), Val::Symbolic(_)) => Err(ExecError::SymbolicLength("string_take", info)),
+        (Val::String(_), Val::Symbolic(_)) => {
+            Err(ExecError::SymbolicLength("string_take", info, LengthRetry::Operands(&[1])))
+        }
         other => Err(ExecError::Type(format!("string_take {:?}", &other), info)),
     }
 }
@@ -3725,7 +3748,7 @@ fn undefined_bitvector<B: BV>(sz: Val<B>, solver: &mut Solver<B>, info: SourceLo
     match sz {
         Val::I128(0) => Ok(Val::Bits(B::zeros(0))),
         Val::I128(sz) => solver.declare_bitvector(sz.try_into().map_err(|_| ExecError::Overflow)?, info).into(),
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("undefined_bitvector", info)),
+        Val::Symbolic(_) => Err(ExecError::SymbolicLength("undefined_bitvector", info, LengthRetry::Operands(&[0]))),
         sz => Err(ExecError::Type(format!("undefined_bitvector {:?}", &sz), info)),
     }
 }
@@ -3809,8 +3832,8 @@ fn vector_init<B: BV>(len: Val<B>, init: Val<B>, solver: &mut Solver<B>, info: S
     panic_if_negative_concretized_nat("vector_init", &len);
     match len {
         Val::I128(n) => Ok(Val::Vector(vec![init; n as usize])),
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("vector_init", info)),
-        _ => Err(ExecError::SymbolicLength("vector_init", info)),
+        Val::Symbolic(_) => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::Operands(&[0]))),
+        _ => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::Operands(&[0]))),
     }
 }
 
@@ -3978,15 +4001,20 @@ pub fn expect_concrete_len<B: BV>(
     info: SourceLoc,
 ) -> Result<usize, ExecError> {
     let value = concretize_proven_i128(value, solver, info)?;
-    concrete_len(value, name, info)
+    concrete_len(value, name, LengthRetry::Registered, info)
 }
 
-fn concrete_len<B: BV>(value: Val<B>, name: &'static str, info: SourceLoc) -> Result<usize, ExecError> {
+fn concrete_len<B: BV>(
+    value: Val<B>,
+    name: &'static str,
+    retry: LengthRetry,
+    info: SourceLoc,
+) -> Result<usize, ExecError> {
     panic_if_negative_concretized_nat(name, &value);
     match value {
         Val::I128(value) => usize::try_from(value).map_err(|_| ExecError::Overflow),
         Val::I64(value) => usize::try_from(value).map_err(|_| ExecError::Overflow),
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength(name, info)),
+        Val::Symbolic(_) => Err(ExecError::SymbolicLength(name, info, retry)),
         value => Err(ExecError::Type(format!("{} must be concrete, got {:?}", name, value), info)),
     }
 }
@@ -4064,7 +4092,12 @@ fn isla_vector_access_or_default_internal<B: BV>(
         ));
     }
 
-    let valid_len = expect_concrete_len(args[0].clone(), "isla_vector_access_or_default", solver, info)?;
+    let valid_len = concrete_len(
+        concretize_proven_i128(args[0].clone(), solver, info)?,
+        "isla_vector_access_or_default",
+        LengthRetry::Operands(&[0]),
+        info,
+    )?;
     let values = expect_vector_arg(args[1].clone(), "isla_vector_access_or_default vector", solver, info)?;
     let index = expect_bits_arg(args[2].clone(), "isla_vector_access_or_default index", solver, info)?;
     let default = expect_bits_arg(args[3].clone(), "isla_vector_access_or_default default", solver, info)?;
@@ -4232,9 +4265,16 @@ fn read_mem_byte_count<B: BV>(
     };
     if let Val::Symbolic(symbol) = value {
         // 按字节展开后的位宽须能用 u32 表示。
-        return Err(ExecError::SymbolicNatural { symbol, minimum, maximum: u32::MAX / 8, operation, location: info });
+        return Err(ExecError::SymbolicNatural {
+            symbol,
+            minimum,
+            maximum: u32::MAX / 8,
+            operation,
+            range_established: false,
+            location: info,
+        });
     }
-    let bytes = i128::try_from(concrete_len(value, operation, info)?).unwrap();
+    let bytes = i128::try_from(concrete_len(value, operation, LengthRetry::Operands(&[]), info)?).unwrap();
     if !(i128::from(minimum)..=i128::from(u32::MAX / 8)).contains(&bytes) {
         return Err(ExecError::Overflow);
     }
@@ -5867,7 +5907,7 @@ mod tests {
         let len = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
 
         let error = zeros(Val::Symbolic(len), &mut solver, SourceLoc::unknown()).expect_err("expected symbolic length");
-        assert!(matches!(error, ExecError::SymbolicLength("zeros", _)));
+        assert!(matches!(error, ExecError::SymbolicLength("zeros", _, _)));
     }
 
     #[test]
@@ -5909,7 +5949,7 @@ mod tests {
         let len = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
 
         let error = ones(Val::Symbolic(len), &mut solver, SourceLoc::unknown()).expect_err("expected symbolic length");
-        assert!(matches!(error, ExecError::SymbolicLength("ones", _)));
+        assert!(matches!(error, ExecError::SymbolicLength("ones", _, _)));
     }
 
     #[test]
@@ -5984,7 +6024,7 @@ mod tests {
         let error =
             replicate_bits(Val::Bits(B64::new(0b10, 2)), Val::Symbolic(count), &mut solver, SourceLoc::unknown())
                 .expect_err("expected symbolic count");
-        assert!(matches!(error, ExecError::SymbolicLength("replicate_bits", _)));
+        assert!(matches!(error, ExecError::SymbolicLength("replicate_bits", _, _)));
     }
 
     #[test]
@@ -6030,7 +6070,7 @@ mod tests {
 
         let error = vector_init(Val::Symbolic(len), Val::Bits(B64::new(0b1010, 4)), &mut solver, SourceLoc::unknown())
             .expect_err("expected symbolic length");
-        assert!(matches!(error, ExecError::SymbolicLength("vector_init", _)));
+        assert!(matches!(error, ExecError::SymbolicLength("vector_init", _, _)));
     }
 
     #[test]

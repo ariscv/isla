@@ -1,6 +1,7 @@
 //! Sail RISC-V 向量模型的显式原语注册与布局实现。
 use isla_lib::bitvector::{b64::B64, BV};
 use isla_lib::error::ExecError;
+use isla_lib::error::LengthRetry;
 use isla_lib::executor::LocalFrame;
 use isla_lib::ir::{Def as IrDef, Name, Val};
 use isla_lib::primop::{
@@ -111,7 +112,7 @@ fn isla_read_vreg_internal<B: BV>(
     let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
     let vrid = concretize_proven_i128(vrid_arg, solver, info)?;
     if matches!(vrid, Val::Symbolic(_)) {
-        return Err(ExecError::SymbolicLength("isla_read_vreg", info));
+        return Err(ExecError::SymbolicLength("isla_read_vreg", info, LengthRetry::Registered));
     }
     let vrid = usize::try_from(expect_i128_arg(&vrid, "isla_read_vreg vrid", solver, info)?)
         .map_err(|_| ExecError::Overflow)?;
@@ -416,7 +417,7 @@ fn isla_mask_from_low_bits_internal<B: BV>(
         }
         u32::try_from(num_elem).map_err(|_| ExecError::Overflow)?
     } else {
-        return Err(ExecError::SymbolicLength("isla_mask_from_low_bits", info));
+        return Err(ExecError::SymbolicLength("isla_mask_from_low_bits", info, LengthRetry::Registered));
     };
 
     if length_bits(&vm, solver, info)? != 1 {

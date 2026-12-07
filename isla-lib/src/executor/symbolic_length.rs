@@ -10,7 +10,7 @@ use super::{
     RetryOperandKind, SpeculativeRejectReason, StopConditions, Task, TaskId, TaskState,
 };
 use crate::bitvector::BV;
-use crate::error::ExecError;
+use crate::error::{ExecError, LengthRetry};
 use crate::fraction::Fraction;
 use crate::ir::{Exp, Instr, Name, SharedState, Val};
 use crate::primop;
@@ -150,13 +150,42 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             shared,
         );
     }
-    let (op, info) = match error {
-        ExecError::SymbolicLength(operation, location) | ExecError::SymbolicNatural { operation, location, .. } => {
-            (operation, location)
-        }
-        _ => return Err(error),
-    };
-    if op == "vector_access"
+    if let ExecError::SymbolicNatural { symbol, minimum, maximum, range_established, location, .. } = error {
+        let range = i128::from(minimum)..=i128::from(maximum);
+        let (operand, bounds) = if range_established {
+            let kind = match &frame.instrs[frame.pc] {
+                Instr::PrimopVariadic(_, f, ..) if shared.variadic_effect(*f) == Some(primop::Effect::WritesMemory) => {
+                    RetryOperandKind::WriteWidth
+                }
+                _ => RetryOperandKind::Scalar,
+            };
+            (kind, OperandBounds::Established(range))
+        } else {
+            (RetryOperandKind::Scalar, OperandBounds::RequireWithin(range))
+        };
+        return match fork_symbolic_value(
+            operand,
+            symbol,
+            Some(bounds),
+            consumer,
+            operands,
+            location,
+            task_id,
+            task_fraction,
+            stop_conditions,
+            fork_sink,
+            frame,
+            task_state,
+            solver,
+            shared,
+        )? {
+            ValueRetry::Forked => Ok(true),
+            ValueRetry::Dead => Ok(false),
+            ValueRetry::Unique => Err(error),
+        };
+    }
+    let ExecError::SymbolicLength(_, info, retry) = error else { return Err(error) };
+    if retry == LengthRetry::VectorAccess
         && frame.region_execution.is_some()
         && consumer.is_some()
         && matches!(frame.instrs[frame.pc], Instr::PrimopBinary(_, f, ..) if std::ptr::fn_addr_eq(f,primop::vector_access::<B> as primop::Binary<B>))
@@ -195,52 +224,16 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             return Ok(true);
         }
     }
-    let operand = match op {
-        "read_mem_address" | "write_mem_address" | "read_memt_address" | "write_memt_address" => {
-            RetryOperandKind::Address
-        }
-        "vector_access" | "vector_update" | "read_register_from_vector" | "write_register_from_vector" => {
+    let operand = match retry {
+        LengthRetry::MemoryAddress { .. } => RetryOperandKind::Address,
+        LengthRetry::VectorAccess | LengthRetry::VectorUpdate | LengthRetry::RegisterIndex { .. } => {
             RetryOperandKind::Index
         }
-        primop::sym_bits::LENGTH_BOUNDARY => match &frame.instrs[frame.pc] {
-            Instr::PrimopVariadic(_, f, ..) if shared.variadic_effect(*f) == Some(primop::Effect::WritesMemory) => {
-                RetryOperandKind::WriteWidth
-            }
-            _ => RetryOperandKind::Scalar,
-        },
         _ => RetryOperandKind::Scalar,
     };
-    if let ExecError::SymbolicNatural { symbol, minimum, maximum, .. } = error {
-        let range = i128::from(minimum)..=i128::from(maximum);
-        let bounds = if op == primop::sym_bits::LENGTH_BOUNDARY {
-            OperandBounds::Established(range)
-        } else {
-            OperandBounds::RequireWithin(range)
-        };
-        return match fork_symbolic_value(
-            operand,
-            symbol,
-            Some(bounds),
-            consumer,
-            operands,
-            info,
-            task_id,
-            task_fraction,
-            stop_conditions,
-            fork_sink,
-            frame,
-            task_state,
-            solver,
-            shared,
-        )? {
-            ValueRetry::Forked => Ok(true),
-            ValueRetry::Dead => Ok(false),
-            ValueRetry::Unique => Err(error),
-        };
-    }
     // 两个端点都可继续保持符号时，按两者的差拆分即可。只有原语已经
     // 检查过联合端点范围，才会以 subrange_internal 报告长度重试。
-    if op == "subrange_internal"
+    if matches!(retry, LengthRetry::Subrange { range_checked: true })
         && consumer.is_some()
         && super::region_merge::policy(frame, task_state, info) != crate::config::MergeMode::Off
     {
@@ -279,29 +272,15 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
 
     // 只枚举消费者必须具体化的参数：长度、索引和字符串转换的输入。
     // 向量元素及其余位向量数据仍然保留符号关系。
-    let indices: &[usize] = match op {
-        "zeros"
-        | "ones"
-        | "undefined_bitvector"
-        | "undefined_vector"
-        | "vector_init"
-        | "get_slice_int"
-        | "internal_vector_init"
-        | "isla_vector_access_or_default"
-        | "string_of_bits"
-        | "string_of_int"
-        | "dec_str"
-        | "hex_str"
-        | "decimal_string_of_bits"
-        | "read_register_from_vector"
-        | "write_register_from_vector" => &[0],
-        "extension" | "replicate_bits" | "sail_truncate" | "sail_truncateLSB" | "pow_int" | "vector_access"
-        | "vector_update" | "string_take" | "string_drop" | "prefix_popcount" => &[1],
-        "slice_internal" | "read_mem_address" | "write_mem_address" => &[2],
-        "read_memt_address" | "write_memt_address" => &[1],
-        "subrange_internal" | "vector_subrange" => &[1, 2],
-        "eq_anything" => &[0, 1],
-        _ => match frame.instrs.get(frame.pc) {
+    let indices: &[usize] = match &retry {
+        LengthRetry::Operands(indices) => indices,
+        LengthRetry::BitFill | LengthRetry::RegisterIndex { .. } => &[0],
+        LengthRetry::VectorAccess | LengthRetry::VectorUpdate | LengthRetry::Extend => &[1],
+        LengthRetry::Slice => &[2],
+        LengthRetry::MemoryAddress { index, .. } => std::slice::from_ref(index),
+        LengthRetry::Subrange { .. } => &[1, 2],
+        LengthRetry::ConstructorTag => &[0, 1],
+        LengthRetry::Registered => match frame.instrs.get(frame.pc) {
             Some(Instr::PrimopVariadic(_, implementation, ..)) => {
                 match shared.model_primops.get(&(*implementation as usize)) {
                     Some((_, definition)) if !definition.retry_operands.is_empty() => definition.retry_operands,
@@ -314,7 +293,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
 
     for &index in indices {
         let mut symbols = Vec::new();
-        if op == "eq_anything" {
+        if retry == LengthRetry::ConstructorTag {
             // 只枚举构造子标签，保留载荷中位向量数据的符号关系。
             let mut values = vec![&operands[index]];
             while let Some(value) = values.pop() {
@@ -332,12 +311,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
         } else {
             match &operands[index] {
                 Val::Symbolic(sym) => symbols.push(*sym),
-                Val::MixedBits(_)
-                    if matches!(
-                        op,
-                        "read_mem_address" | "write_mem_address" | "read_memt_address" | "write_memt_address"
-                    ) =>
-                {
+                Val::MixedBits(_) if matches!(retry, LengthRetry::MemoryAddress { .. }) => {
                     // 区域边界针对完整地址；不能把某个拼接片段当作整个地址。
                     let Val::Symbolic(sym) =
                         crate::primop_util::replace_mixed_bits(operands[index].clone(), solver, info)?
@@ -357,8 +331,8 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             }
         }
         for sym in symbols {
-            let partition = match op {
-                "vector_access" | "vector_update" => {
+            let partition = match retry {
+                LengthRetry::VectorAccess | LengthRetry::VectorUpdate => {
                     let len = match &operands[0] {
                         Val::OverlayVector(vector) => u64::try_from(vector.base.len()).unwrap(),
                         Val::Vector(values) => u64::try_from(values.len()).unwrap(),
@@ -375,9 +349,8 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                         ))
                     }
                 }
-                "read_register_from_vector" | "write_register_from_vector" => {
-                    let regs_index = if op == "read_register_from_vector" { 1 } else { 2 };
-                    let Val::Vector(regs) = &operands[regs_index] else {
+                LengthRetry::RegisterIndex { registers } => {
+                    let Val::Vector(regs) = &operands[registers] else {
                         panic!("寄存器索引重试必须携带寄存器向量")
                     };
                     let width = solver.length(sym).expect("寄存器索引必须是位向量");
@@ -392,56 +365,11 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                         ))
                     }
                 }
-                "read_mem_address" | "write_mem_address" | "read_memt_address" | "write_memt_address" => {
-                    // 必须先确定完整访问长度，未固定时优先拆分长度，避免丢失跨边界的合法地址。
-                    let bytes = match operands.get(index + 1) {
-                        Some(Val::I128(bytes)) => u32::try_from(*bytes).expect("内存访问字节数必须能用 u32 表示"),
-                        Some(Val::I64(bytes)) => u32::try_from(*bytes).expect("内存访问字节数必须能用 u32 表示"),
-                        Some(Val::Bits(bytes)) => {
-                            u32::try_from(bytes.unsigned()).expect("内存访问字节数必须能用 u32 表示")
-                        }
-                        Some(Val::Symbolic(bytes_sym)) => {
-                            if let Some(bytes) = primop::proven_symbolic_i128(*bytes_sym, solver, info)? {
-                                u32::try_from(bytes).expect("内存访问字节数必须能用 u32 表示")
-                            } else {
-                                return match fork_symbolic_value(
-                                    if matches!(op, "write_mem_address" | "write_memt_address") {
-                                        RetryOperandKind::WriteWidth
-                                    } else {
-                                        RetryOperandKind::ReadWidth
-                                    },
-                                    *bytes_sym,
-                                    None,
-                                    consumer,
-                                    operands,
-                                    info,
-                                    task_id,
-                                    task_fraction,
-                                    stop_conditions,
-                                    fork_sink,
-                                    frame,
-                                    task_state,
-                                    solver,
-                                    shared,
-                                )? {
-                                    ValueRetry::Forked => Ok(true),
-                                    ValueRetry::Dead => Ok(false),
-                                    ValueRetry::Unique => panic!("无法证明的内存访问长度必须能够分叉"),
-                                };
-                            }
-                        }
-                        _ => {
-                            // 无长度参数的写操作从数据位宽提取，无法确定时直接暴露内部错误。
-                            let data = operands.get(index + 2).expect("内存访问重试必须提供长度或待写入数据");
-                            let bits =
-                                crate::primop_util::length_bits(data, solver, info).expect("待写入数据必须有确定位宽");
-                            assert_eq!(bits % 8, 0, "待写入数据必须按字节对齐");
-                            bits / 8
-                        }
-                    };
+                LengthRetry::MemoryAddress { access_bytes, .. } => {
                     // 先按完整访问区间分离排除子域，再按起始地址分派区域。
+                    let address = frame.memory().address_exp(&Val::Symbolic(sym), solver)?;
                     if let Some(allowed) =
-                        crate::memory::smt_excluded_constraint(frame.memory().regions(), &Var(sym), bytes, solver)
+                        crate::memory::smt_excluded_constraint(frame.memory().regions(), &address, access_bytes, solver)
                     {
                         let excluded = Not(Box::new(allowed.clone()));
                         if solver.check_sat_with(&allowed, info).is_sat()?
@@ -467,46 +395,37 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                             );
                         }
                     }
-                    let width = solver.length(sym).expect("内存地址必须是位向量");
-                    let cmp_width = 64;
-                    let addr_exp = if width > cmp_width {
-                        Extract(63, 0, Box::new(Var(sym)))
-                    } else if width < cmp_width {
-                        ZeroExtend(cmp_width - width, Box::new(Var(sym)))
-                    } else {
-                        Var(sym)
-                    };
-                    // 逐区域拆分，保留区域内地址的符号覆盖及具体内存分派的优先级。
-                    for region in frame.memory().regions() {
-                        let range = region.region_range();
-                        let in_region = And(
-                            Box::new(Bvule(
-                                Box::new(smtlib::bits64(range.start, cmp_width)),
-                                Box::new(addr_exp.clone()),
-                            )),
-                            Box::new(Bvult(Box::new(addr_exp.clone()), Box::new(smtlib::bits64(range.end, cmp_width)))),
-                        );
+                    let (address, width) = frame.memory().symbolic_region_address(sym, solver);
+                    // 保持与直接访存相同的坐标、区域优先级和半开区间。
+                    let mut partition = None;
+                    for (_, _, in_region) in
+                        crate::memory::symbolic_region_matches(frame.memory().regions(), &address, width)
+                    {
                         let outside_region = Not(Box::new(in_region.clone()));
                         if solver.check_sat_with(&in_region, info).is_sat()?
                             && solver.check_sat_with(&outside_region, info).is_sat()?
                         {
-                            return fork_retry_operand(
-                                operand,
-                                sym,
-                                in_region,
-                                outside_region,
-                                operands,
-                                info,
-                                task_id,
-                                task_fraction,
-                                stop_conditions,
-                                fork_sink,
-                                frame,
-                                task_state,
-                                solver,
-                                shared,
-                            );
+                            partition = Some((in_region, outside_region));
+                            break;
                         }
+                    }
+                    if let Some((in_region, outside_region)) = partition {
+                        return fork_retry_operand(
+                            operand,
+                            sym,
+                            in_region,
+                            outside_region,
+                            operands,
+                            info,
+                            task_id,
+                            task_fraction,
+                            stop_conditions,
+                            fork_sink,
+                            frame,
+                            task_state,
+                            solver,
+                            shared,
+                        );
                     }
                     // 同一区域中的有限合并地址沿原 ITE 条件拆分，不选择地址模型值。
                     let definitions = solver.trace().to_vec();
@@ -551,10 +470,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                 _ => None,
             };
             if let Some((selected, remainder)) = partition {
-                let is_index = matches!(
-                    op,
-                    "vector_access" | "vector_update" | "read_register_from_vector" | "write_register_from_vector"
-                );
+                let is_index = matches!(operand, RetryOperandKind::Index);
                 let structurally_in_bounds = is_index && solver.finite_domain_predicate(&selected) == Some(true);
                 if !structurally_in_bounds
                     && solver.check_sat_with(&selected, info).is_sat()?
@@ -589,8 +505,8 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             // 扩展及切片会按选中的具体位宽执行。整组候选都满足原语边界时，
             // 允许上界集合参与拆分，保留原守卫和其余路径约束。
             use crate::primop_util::length_bits;
-            let bounds = match (op, index, operands) {
-                ("zeros" | "ones", _, _) => {
+            let bounds = match (retry, index, operands) {
+                (LengthRetry::BitFill, _, _) => {
                     // 延后区域的消费者按互补守卫拆分；RequireWithin 还会逐个检查
                     // 所有候选的表示范围。其余执行方式维持定义级的范围证明。
                     let width = solver.length(sym).expect("位宽参数必须为位向量");
@@ -600,20 +516,20 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                         solver.region_queries_deferred() && frame.region_execution.is_some() && consumer.is_some();
                     (deferred_consumer || solver.structural_bool(&safe) == Some(true)).then_some(0..=i128::from(max))
                 }
-                ("slice_internal", _, _) => Some(0..=i128::from(u32::MAX)),
-                ("vector_access" | "vector_update", 1, [Val::OverlayVector(vector), ..]) => {
+                (LengthRetry::Slice, _, _) => Some(0..=i128::from(u32::MAX)),
+                (LengthRetry::VectorAccess | LengthRetry::VectorUpdate, 1, [Val::OverlayVector(vector), ..]) => {
                     Some(0..=i128::try_from(vector.base.len()).unwrap() - 1)
                 }
-                ("vector_access" | "vector_update", 1, [Val::Vector(elements), ..]) => {
+                (LengthRetry::VectorAccess | LengthRetry::VectorUpdate, 1, [Val::Vector(elements), ..]) => {
                     Some(0..=i128::try_from(elements.len()).unwrap() - 1)
                 }
-                ("extension", 1, [bits, ..]) => {
+                (LengthRetry::Extend, 1, [bits, ..]) => {
                     Some(i128::from(length_bits(bits, solver, info)?)..=i128::from(u32::MAX))
                 }
-                ("subrange_internal" | "vector_subrange", 1, [bits, _, Val::I128(low)]) if *low >= 0 => {
+                (LengthRetry::Subrange { .. }, 1, [bits, _, Val::I128(low)]) if *low >= 0 => {
                     Some(*low..=i128::from(length_bits(bits, solver, info)?) - 1)
                 }
-                ("subrange_internal" | "vector_subrange", 2, [bits, Val::I128(high), _])
+                (LengthRetry::Subrange { .. }, 2, [bits, Val::I128(high), _])
                     if *high < i128::from(length_bits(bits, solver, info)?) =>
                 {
                     Some(0..=*high)
@@ -621,7 +537,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                 _ => None,
             }
             .map(|range| {
-                if op == "subrange_internal" {
+                if matches!(retry, LengthRetry::Subrange { range_checked: true }) {
                     OperandBounds::Established(range)
                 } else {
                     OperandBounds::RequireWithin(range)

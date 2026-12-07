@@ -62,7 +62,7 @@ fn 设备可见范围决定是否拆分且完全遮蔽时保持读写一致性()
         let read =
             memory.read(Val::Unit, Val::Symbolic(address), Val::I128(1), &mut solver, false, ReadOpts::default());
         if !fully_shadowed {
-            assert!(matches!(read, Err(ExecError::SymbolicLength("read_mem_address", _))));
+            assert!(matches!(read, Err(ExecError::SymbolicLength("read_mem_address", _, _))));
             assert!(matches!(
                 memory.write(
                     Val::Unit,
@@ -72,7 +72,7 @@ fn 设备可见范围决定是否拆分且完全遮蔽时保持读写一致性()
                     None,
                     WriteOpts::default()
                 ),
-                Err(ExecError::SymbolicLength("write_mem_address", _))
+                Err(ExecError::SymbolicLength("write_mem_address", _, _))
             ));
             assert!(!solver
                 .trace()

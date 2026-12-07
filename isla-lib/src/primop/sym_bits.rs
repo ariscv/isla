@@ -28,6 +28,7 @@ pub(crate) fn concrete_length<B: BV>(
             minimum: 0,
             maximum: cap,
             operation: LENGTH_BOUNDARY,
+            range_established: true,
             location: info,
         }),
         _ => unreachable!("符号长度必须是整数"),
