@@ -778,29 +778,57 @@ fn check_projection_after_ordinary_ast_watermark(append_assertion: bool, expecte
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let info = SourceLoc::unknown();
-    let x = solver.declare_bitvector(8, info);
-    solver.assert(Exp::Or(Box::new(equal(x, 0)), Box::new(equal(x, 1))));
-    values(&solver, x, &[0, 1]);
-
+    let x = solver.declare_bitvector(32, info);
+    let y = solver.declare_bitvector(32, info);
+    let equal = |value| Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(value, 32)));
+    solver.assert(Exp::Or(Box::new(equal(0)), Box::new(equal(1))));
     let anchor = solver.translate_exp(&Exp::Var(x));
-    let excluded = solver.translate_exp(&bits64(2, 8));
-    let allowed = solver.translate_exp(&bits64(0, 8));
-    let ordinary_asts = &solver.finite_prefix.as_ref().unwrap().ordinary_asts;
-    for n in 0..=prefix_index::ORDINARY_PROJECTION_AST_WATERMARK as u64 {
-        ordinary_asts.keep(solver.translate_exp(&bits64(n, 32)));
+    let prefix = PathConditions::new(&solver).unwrap();
+    for n in 0..32_767 {
+        let candidate = solver.translate_exp(&bits64(n, 32));
+        assert_eq!(prefix.excludes_branch_candidate(&solver, &anchor, &candidate), n > 1);
     }
+    let other = solver.translate_exp(&Exp::Var(y));
+    let oldest = solver.translate_exp(&bits64(0, 32));
+    let excluded = solver.translate_exp(&bits64(2, 32));
+    let allowed = solver.translate_exp(&bits64(1, 32));
+    assert!(!prefix.excludes_branch_candidate(&solver, &other, &allowed));
+    let index = solver.finite_prefix.as_ref().unwrap();
+    let root = index.projection.borrow().assertions[0];
+    assert_eq!(index.ordinary_asts.retained_count(), 32_769);
+    assert_eq!(index.ordinary_asts.stable_references(oldest.z3_ast), 1);
+    assert_eq!(index.ordinary_asts.stable_references(allowed.z3_ast), 2);
 
-    solver.start_transaction_with_guard(Some(Exp::Bool(true)));
-    assert_eq!(solver.finite_prefix.as_ref().unwrap().ordinary_asts.retained_count(), 0);
-    if append_assertion {
-        solver.assert(not(equal(x, 1)));
-    }
+    let tx = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
+    let index = solver.finite_prefix.as_ref().unwrap();
+    assert_eq!(index.ordinary_asts.retained_count(), 32_768);
+    assert_eq!(index.ordinary_asts.stable_references(oldest.z3_ast), 0);
+    assert_eq!(index.ordinary_asts.stable_references(allowed.z3_ast), 2);
+    assert_eq!(index.ordinary_asts.stable_references(excluded.z3_ast), 1);
+    assert_eq!(index.ordinary_asts.stable_references(anchor.z3_ast), 1);
+    assert_eq!(index.projection.borrow().assertions[0], root);
+    prefix_index::ORDINARY_ANCHOR_CHECKS.set(0);
     let prefix = PathConditions::new(&solver).unwrap();
     assert!(prefix.excludes_branch_candidate(&solver, &anchor, &excluded));
     assert!(!prefix.excludes_branch_candidate(&solver, &anchor, &allowed));
-    let candidates = (0..3).map(|n| bits64(n, 8)).collect();
-    let expected = FiniteDomain::Known(expected.iter().map(|&n| bits64(n, 8)).collect());
+    assert_eq!(prefix_index::ORDINARY_ANCHOR_CHECKS.get(), 0);
+    if append_assertion {
+        solver.assert(not(equal(1)));
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    assert_eq!(prefix.excludes_branch_candidate(&solver, &anchor, &allowed), append_assertion);
+    let candidates = (0..3).map(|n| bits64(n, 32)).collect();
+    let expected = FiniteDomain::Known(expected.iter().map(|&n| bits64(n, 32)).collect());
     assert_eq!(solver.project_finite_values(&prefix, x, x, candidates), expected);
+    solver.rollback_transaction(tx);
+    let prefix = PathConditions::new(&solver).unwrap();
+    assert!(!prefix.excludes_branch_candidate(&solver, &anchor, &allowed));
+    assert!(prefix.excludes_branch_candidate(&solver, &anchor, &excluded));
+    assert_eq!(solver.finite_prefix.as_ref().unwrap().projection.borrow().assertions.as_slice(), &[root]);
+    let index = solver.finite_prefix.as_mut().unwrap();
+    index.invalidate_candidates();
+    assert_eq!(index.ordinary_asts.retained_count(), 0);
+    assert_eq!(index.asts.stable_references(root.unwrap()), 0);
 }
 
 #[test]

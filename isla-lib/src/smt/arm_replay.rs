@@ -181,6 +181,15 @@ pub(crate) struct ArmReplay<'ctx, B> {
     solver: Solver<'ctx, B>,
     marks: Vec<Mark>,
     undo: Vec<DeclarationUndo<'ctx>>,
+    #[cfg(feature = "smtperf")]
+    performance_undo: Vec<PerformanceUndo>,
+}
+
+#[cfg(feature = "smtperf")]
+struct PerformanceUndo {
+    event: usize,
+    edges: usize,
+    binding: Option<(Sym, Option<NodeIndex>)>,
 }
 
 #[derive(Default)]
@@ -384,7 +393,13 @@ impl<B> Checkpoint<B> {
 
 impl<'ctx, B: BV> ArmReplay<'ctx, B> {
     pub(crate) fn new(ctx: &'ctx Context) -> Self {
-        Self { solver: Solver::new(ctx), marks: Vec::new(), undo: Vec::new() }
+        Self {
+            solver: Solver::new(ctx),
+            marks: Vec::new(),
+            undo: Vec::new(),
+            #[cfg(feature = "smtperf")]
+            performance_undo: Vec::new(),
+        }
     }
 
     pub(crate) fn options(&self) -> (SolverOptions, bool) {
@@ -392,16 +407,6 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
     }
 
     pub(crate) fn restore(&mut self, point: Checkpoint<B>) -> (&mut Solver<'ctx, B>, usize) {
-        // SMT 性能图带跨事件边。保留该编译选项的完整图和原计数行为。
-        if cfg!(feature = "smtperf") {
-            let events = std::iter::successors(point.trace.as_ref().as_ref(), |t| t.tail.as_ref().as_ref())
-                .map(Trace::arm_event_count)
-                .sum();
-            self.solver = Solver::from_arm_checkpoint(self.solver.ctx, point);
-            self.solver.arm_body_enums = Some(Vec::new());
-            return (&mut self.solver, events);
-        }
-
         let old_tail = Arc::clone(&self.solver.trace.tail);
         let mut old: Vec<_> = std::iter::successors(old_tail.as_ref().as_ref(), |t| t.tail.as_ref().as_ref()).collect();
         let mut new: Vec<_> =
@@ -424,6 +429,27 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         let solver = &mut self.solver;
         assert!(solver.trace.head.is_empty());
         assert!(solver.declaration_undo.is_empty() && solver.savepoints.is_empty());
+        #[cfg(feature = "smtperf")]
+        {
+            let perf = &mut solver.performance_info;
+            // 原生图的节点和新边均按事件追加。倒序删除尾项，保留共享前缀中的下标。
+            while self.performance_undo.last().is_some_and(|undo| undo.event >= common) {
+                let undo = self.performance_undo.pop().unwrap();
+                for edge in (undo.edges..perf.vars.edge_count()).rev() {
+                    perf.vars.remove_edge(petgraph::graph::EdgeIndex::new(edge)).unwrap();
+                }
+                if let Some((sym, previous)) = undo.binding {
+                    let node = NodeIndex::new(perf.vars.node_count() - 1);
+                    assert_eq!(perf.vars.remove_node(node).unwrap().0, sym);
+                    assert_eq!(perf.var_nodes.remove(&sym), Some(node));
+                    if let Some(previous) = previous {
+                        perf.var_nodes.insert(sym, previous);
+                    }
+                }
+            }
+            perf.time_per_location.clear();
+            perf.start();
+        }
         solver.declaration_undo = std::mem::take(&mut self.undo);
         solver.rewind_declarations(mark.declarations);
         if common < self.marks.len() {
@@ -460,7 +486,23 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
             let mut i = if index == segment { offset } else { 0 };
             let mut start = i;
             let mut append = |event: &Event<B>, entry: Option<EntryExpression<'_>>, inputs| {
+                #[cfg(feature = "smtperf")]
+                let (edges, binding) = {
+                    let perf = &solver.performance_info;
+                    let binding = match event {
+                        Event::Smt(
+                            Def::DeclareConst(sym, _) | Def::DeclareFun(sym, ..) | Def::DefineConst(sym, _),
+                            ..,
+                        ) => Some((*sym, perf.var_nodes.get(sym).copied())),
+                        _ => None,
+                    };
+                    (perf.vars.edge_count(), binding)
+                };
                 solver.add_event_internal(event, entry);
+                #[cfg(feature = "smtperf")]
+                if binding.is_some() || solver.performance_info.vars.edge_count() != edges {
+                    self.performance_undo.push(PerformanceUndo { event: self.marks.len(), edges, binding });
+                }
                 if let Some(prefix) = &mut solver.finite_prefix {
                     prefix.push(index, i, event, trace_events.as_ref().unwrap(), &[], inputs);
                 }
@@ -545,10 +587,59 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
     }
 }
 
-#[cfg(all(test, not(feature = "smtperf")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use Exp::*;
+
+    #[cfg(feature = "smtperf")]
+    #[test]
+    fn shared_arm_replay_rewinds_performance_graph_and_attribution() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = |line| SourceLoc::new(0, line, 0, line, 1);
+        let mut parent = Solver::<B64>::new(&ctx);
+        let a = parent.declare_const(Ty::Bool, info(1));
+        let b = parent.declare_const(Ty::Bool, info(2));
+        let base = parent.arm_entry_checkpoint();
+        parent.assert_eq(Var(a), Var(b));
+        parent.add_with_location(Def::DefineConst(a, Not(Box::new(Var(b)))), info(3));
+        let left = parent.arm_entry_checkpoint();
+        let mut sibling = Solver::<B64>::from_checkpoint(&ctx, base.clone());
+        let c = sibling.define_const(Not(Box::new(Var(a))), info(4));
+        let right = sibling.arm_entry_checkpoint();
+
+        let mut replay = ArmReplay::new(&ctx);
+        let (solver, count) = replay.restore(base.clone());
+        assert_eq!(count, 2);
+        let a_node = solver.performance_info.var_nodes[&a];
+        let b_node = solver.performance_info.var_nodes[&b];
+        replay.finish();
+        let (solver, count) = replay.restore(left);
+        assert_eq!(count, 2);
+        assert_eq!(solver.performance_info.vars.edge_count(), 4);
+        assert_ne!(solver.performance_info.var_nodes[&a], a_node);
+        assert_eq!(solver.check_sat_with(&Var(a), info(3)), Sat);
+        assert!(solver.performance_info.time_per_location.contains_key(&info(3)));
+        replay.finish();
+
+        let (solver, count) = replay.restore(right);
+        assert_eq!(count, 1);
+        let perf = &solver.performance_info;
+        assert!(perf.time_per_location.is_empty());
+        assert_eq!(perf.var_nodes[&a], a_node);
+        assert_eq!(perf.var_nodes[&b], b_node);
+        assert_eq!(perf.vars.node_count(), 3);
+        assert_eq!(perf.vars.edge_count(), 2);
+        assert!(perf.vars.find_edge(a_node, b_node).is_none());
+        assert!(perf.vars.find_edge(a_node, perf.var_nodes[&c]).is_some());
+        replay.finish();
+        let (solver, count) = replay.restore(base);
+        assert_eq!(count, 0);
+        assert_eq!(solver.performance_info.vars.node_count(), 2);
+        assert_eq!(solver.performance_info.vars.edge_count(), 0);
+        replay.finish();
+    }
 
     #[test]
     fn direct_inputs_match_ordinary_push_and_replay_after_rewind() {

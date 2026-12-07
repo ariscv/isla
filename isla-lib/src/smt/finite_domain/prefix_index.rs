@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 pub(in crate::smt) const BUFFERED: usize = usize::MAX;
-pub(super) const ORDINARY_PROJECTION_AST_WATERMARK: usize = 32_768;
+const ORDINARY_PROJECTION_AST_WATERMARK: usize = 32_768;
 
 // 已发布的段号在建检查点后保持不变；缓冲区使用单独的段号。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -213,27 +213,48 @@ pub(super) struct ProjectionLayer {
 pub(super) struct ProjectionAnchors {
     graph: Rc<RefCell<projection::FirstOccurrence>>,
     facts: HashMap<Z3_ast, AnchorFacts>,
-}
-
-pub(super) struct AnchorEntry<'a> {
-    entry: Entry<'a, Z3_ast, AnchorFacts>,
-    graph: &'a Rc<RefCell<projection::FirstOccurrence>>,
+    insertion_order: VecDeque<(Z3_ast, Option<Z3_ast>)>,
 }
 
 impl ProjectionAnchors {
-    pub(super) fn entry(&mut self, anchor: Z3_ast) -> AnchorEntry<'_> {
-        AnchorEntry { entry: self.facts.entry(anchor), graph: &self.graph }
-    }
-}
-
-impl<'a> AnchorEntry<'a> {
-    pub(super) fn or_default(self) -> &'a mut AnchorFacts {
-        self.entry.or_insert_with(|| AnchorFacts {
-            projection: AnchorProjection::new(Rc::clone(self.graph)),
-            indexed: 0,
-            related: Vec::new(),
-            candidates: HashMap::new(),
+    pub(super) fn get_or_insert(&mut self, owners: &ProjectionAsts, anchor: &Ast, is_guard: bool) -> &mut AnchorFacts {
+        let key = anchor.z3_ast;
+        self.facts.entry(key).or_insert_with(|| {
+            if is_guard {
+                owners.keep(anchor.clone());
+            } else {
+                owners.keep_stable(anchor.clone());
+                self.insertion_order.push_back((key, None));
+            }
+            AnchorFacts {
+                projection: AnchorProjection::new(Rc::clone(&self.graph)),
+                indexed: 0,
+                related: Vec::new(),
+                candidates: HashMap::new(),
+                queued_anchor: !is_guard,
+            }
         })
+    }
+
+    fn evict_ordinary(&mut self, owners: &ProjectionAsts) {
+        while owners.retained_count() > ORDINARY_PROJECTION_AST_WATERMARK {
+            let (anchor, candidate) = self.insertion_order.pop_front().expect("超水位的普通投影必须有待淘汰的条目");
+            let Entry::Occupied(mut entry) = self.facts.entry(anchor) else {
+                unreachable!("投影队列必须对应活跃锚点")
+            };
+            let facts = entry.get_mut();
+            if let Some(candidate) = candidate {
+                facts.candidates.remove(&candidate).expect("投影队列必须对应活跃候选");
+                owners.release_stable(candidate);
+            } else {
+                facts.queued_anchor = false;
+            }
+            // 候选共享锚点的依赖索引，最后一个使用方淘汰后才释放锚点。
+            if !facts.queued_anchor && facts.candidates.is_empty() {
+                entry.remove();
+                owners.release_stable(anchor);
+            }
+        }
     }
 }
 
@@ -242,6 +263,7 @@ pub(super) struct AnchorFacts {
     indexed: usize,
     related: Vec<(usize, Z3_ast)>,
     candidates: HashMap<Z3_ast, BranchCheck>,
+    queued_anchor: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -270,11 +292,13 @@ impl<'ctx> ProjectionAsts<'ctx> {
     }
 
     pub(super) fn retained_count(&self) -> usize {
-        self.refs.borrow().len()
+        self.refs.borrow().len() + self.stable.borrow().len()
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        crate::executor::stats::memory_stats::map_bytes::<Z3_ast, ()>(self.refs.borrow().capacity())
+        use crate::executor::stats::memory_stats::map_bytes;
+        map_bytes::<Z3_ast, ()>(self.refs.borrow().capacity())
+            + map_bytes::<Z3_ast, usize>(self.stable.borrow().capacity())
     }
 
     pub(super) fn keep(&self, ast: Ast<'_>) -> Z3_ast {
@@ -304,9 +328,9 @@ impl<'ctx> ProjectionAsts<'ctx> {
         key
     }
 
-    fn release_stable(&mut self, key: Z3_ast) {
-        let roots = self.stable.get_mut();
-        let count = roots.get_mut(&key).expect("断言翻译必须持有 AST 引用");
+    fn release_stable(&self, key: Z3_ast) {
+        let mut roots = self.stable.borrow_mut();
+        let count = roots.get_mut(&key).expect("缓存条目必须持有 AST 引用");
         *count -= 1;
         if *count == 0 {
             roots.remove(&key);
@@ -319,14 +343,23 @@ impl<'ctx> ProjectionAsts<'ctx> {
             unsafe { Z3_dec_ref(self.ctx.z3_ctx, key) };
         }
     }
+
+    fn release_stable_all(&self) {
+        for (key, _) in self.stable.borrow_mut().drain() {
+            unsafe { Z3_dec_ref(self.ctx.z3_ctx, key) };
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn stable_references(&self, key: Z3_ast) -> usize {
+        self.stable.borrow().get(&key).copied().unwrap_or_default()
+    }
 }
 
 impl Drop for ProjectionAsts<'_> {
     fn drop(&mut self) {
         self.release_all();
-        for (key, _) in self.stable.get_mut().drain() {
-            unsafe { Z3_dec_ref(self.ctx.z3_ctx, key) };
-        }
+        self.release_stable_all();
     }
 }
 
@@ -615,7 +648,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         *self.arm_facts.get_mut() = ArmFacts::default();
         self.guard_bounds.get_mut().clear();
         self.projection.get_mut().ordinary = ProjectionLayer::default();
-        self.ordinary_asts.release_all();
+        self.ordinary_asts.release_stable_all();
         self.clear_candidate_caches(0);
     }
 
@@ -660,13 +693,14 @@ impl<'ctx> PrefixIndex<'ctx> {
                 // 依赖索引含有被删根的子节点，先丢掉裸指针再释放根引用。
                 facts.projection.clear();
                 let retained_related = facts.related.partition_point(|&(index, _)| index < preserve);
-                facts.candidates.retain(|_, check| match check {
-                    BranchCheck::ExcludedAt(index) => *index < preserve,
-                    BranchCheck::Checked(count) => {
-                        *count = (*count).min(retained_related);
-                        true
+                for check in facts.candidates.values_mut() {
+                    // 失效的证明下次从头检查。候选身份及插入顺序保持有效。
+                    match check {
+                        BranchCheck::ExcludedAt(index) if *index >= preserve => *check = BranchCheck::Checked(0),
+                        BranchCheck::Checked(count) => *count = (*count).min(retained_related),
+                        BranchCheck::ExcludedAt(_) => (),
                     }
-                });
+                }
                 facts.indexed = 0;
                 facts.related.clear();
             }
@@ -690,13 +724,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     fn clear_guard_caches(&mut self) {
         let cache = self.projection.get_mut();
         cache.active = ProjectionLayer::default();
-        // 与普通纯改写用相同数量级的软水位，释放缓存中跨臂累积的锚点和候选。
-        if self.ordinary_asts.retained_count() > ORDINARY_PROJECTION_AST_WATERMARK {
-            cache.ordinary = ProjectionLayer::default();
-            let mut graph = cache.ordinary.anchors.graph.borrow_mut();
-            graph.add_roots(cache.visible_assertions.iter().map(|&i| cache.assertions[i].unwrap()));
-            self.ordinary_asts.release_all();
-        }
+        cache.ordinary.anchors.evict_ordinary(&self.ordinary_asts);
         cache.guards.clear();
         self.asts.release_all();
         self.domains.get_mut().clear();
@@ -758,7 +786,6 @@ impl<'ctx> PrefixIndex<'ctx> {
             + projected_bytes
             + self.arm_facts.borrow().heap_bytes()
             + map_bytes::<Sym, ScalarLayout>(self.layouts.capacity())
-            + map_bytes::<Z3_ast, usize>(self.asts.stable.borrow().capacity())
             + layers.capacity() * size_of::<GuardBounds>()
             + guarded_bytes
             + cache.assertions.capacity() * size_of::<Option<Z3_ast>>()
@@ -771,6 +798,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 .into_iter()
                 .map(|layer| {
                     layer.anchors.graph.borrow().heap_bytes()
+                        + layer.anchors.insertion_order.capacity() * size_of::<(Z3_ast, Option<Z3_ast>)>()
                         + map_bytes::<Z3_ast, AnchorFacts>(layer.anchors.facts.capacity())
                         + layer
                             .anchors
@@ -1070,7 +1098,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
             cache.complete_assertions = 0;
             cache.visible_assertions.clear();
             cache.ordinary = ProjectionLayer::default();
-            self.index.ordinary_asts.release_all();
+            self.index.ordinary_asts.release_stable_all();
         }
         cache.assertions.resize(self.index.assertions.len(), None);
         let previous = cache.visible_assertions.len();
@@ -1159,7 +1187,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         let mut rebuilt = HashMap::new();
         for (is_guard, layer, owners) in [(true, active, asts), (false, ordinary, &self.index.ordinary_asts)] {
             let graph = Rc::clone(&layer.anchors.graph);
-            let facts = layer.anchors.entry(owners.keep(anchor.clone())).or_default();
+            let facts = layer.anchors.get_or_insert(owners, anchor, is_guard);
             let checked = match facts.candidates.get(&value.z3_ast) {
                 Some(BranchCheck::ExcludedAt(_)) => return true,
                 Some(BranchCheck::Checked(count)) => *count,
@@ -1213,7 +1241,14 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 return false;
             }
             let progress = result.map_or(BranchCheck::Checked(facts.related.len()), BranchCheck::ExcludedAt);
-            facts.candidates.insert(owners.keep(value.clone()), progress);
+            if facts.candidates.insert(value.z3_ast, progress).is_none() {
+                if is_guard {
+                    owners.keep(value.clone());
+                } else {
+                    owners.keep_stable(value.clone());
+                    layer.anchors.insertion_order.push_back((anchor.z3_ast, Some(value.z3_ast)));
+                }
+            }
             if result.is_some() {
                 return true;
             }
