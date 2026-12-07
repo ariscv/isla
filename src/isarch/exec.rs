@@ -1286,6 +1286,15 @@ pub fn solve_state_main<'ir, B: BV>(
     encoding_slices: &[isla_lib::config::EncodingSliceConfig],
     sample_options: &super::samples::SampleOptions,
 ) -> bool {
+    let model_timeout = execution_limits_config
+        .and_then(|config| config.solver.model_timeout_ms)
+        .map(|value| Duration::from_millis(value.get()));
+    #[cfg(not(feature = "smt-thread-interrupt"))]
+    if model_timeout.is_some() {
+        eprintln!("execution_limits.solver.model_timeout_ms 需要使用 --features smt-thread-interrupt 构建 isarch");
+        return false;
+    }
+
     let samples = match super::samples::SampleSession::new(
         sample_options,
         execution_limits_config.and_then(|limits| limits.path_merge.enumeration.as_ref()),
@@ -1374,9 +1383,6 @@ pub fn solve_state_main<'ir, B: BV>(
     let mut execution_limits = solve_execution_limits(&shared_state.symtab, execution_limits_config);
     // 样本入口已经决定 CLI 与 TOML 的优先级，执行器及终态过滤使用同一份有效配置。
     execution_limits.filter_model_exceptions = samples.filter_model_exceptions.clone().into();
-    let model_timeout = execution_limits_config
-        .and_then(|config| config.solver.model_timeout_ms)
-        .map(|value| Duration::from_millis(value.get()));
     let timeout_reporter = TimeoutReporter::new(timeout_report_config);
 
     for clause in clause_set {

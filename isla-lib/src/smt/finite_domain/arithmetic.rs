@@ -468,7 +468,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         root: &Expression,
         mut record: impl FnMut(Ast<'ctx>, Formula, &[(usize, usize)]),
     ) -> Option<()> {
-        // 完整遍历才可使用上界。标量缓存保留原来的预算边界。
+        // 完整遍历才可使用上界。尝试访问预算之外的组合时才停止。
         let mut remaining = if self.loop_inputs { LOOP_PROOF_BUDGET } else { SCALAR_PROOF_BUDGET };
         let complete = self.visit(root, None, |mut value, stack, _, _| {
             if remaining == 0 {
@@ -479,7 +479,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             };
             record(value, constant, stack);
             remaining -= 1;
-            self.loop_inputs || remaining > 0
+            true
         });
         complete.then_some(())
     }
