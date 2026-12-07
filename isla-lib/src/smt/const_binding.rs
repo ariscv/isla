@@ -1,5 +1,8 @@
 //! 常量绑定保存定义时的表达式，首次取值时化简并保留结果。
-use super::{arm_replay::EntryRebinding, join_selection::JoinMetadata};
+use super::{
+    arm_replay::{EntryExp, EntryRebinding},
+    join_selection::JoinMetadata,
+};
 use super::{
     finite_domain::ground, Ast, Context, Exp, Name, Solver, Sym, Z3_ast, Z3_dec_ref, Z3_get_sort, Z3_inc_ref, Z3_sort,
 };
@@ -14,7 +17,7 @@ pub(super) struct ConstBinding<'ctx> {
     pending: Cell<bool>,
     replay_ast: Cell<Z3_ast>,
     first_read_generation: Cell<usize>,
-    deferred_exp: RefCell<Option<Rc<Exp<Sym>>>>,
+    deferred_exp: RefCell<Option<EntryExp>>,
     replay_rebinding: Option<Box<EntryRebinding<'ctx>>>,
     identity: OnceCell<Rc<()>>,
     pub(super) join: JoinMetadata<'ctx>,
@@ -43,7 +46,7 @@ impl<'ctx> ConstBinding<'ctx> {
         binding
     }
 
-    pub(super) fn deferred(ctx: &'ctx Context, exp: Rc<Exp<Sym>>, rebinding: Option<EntryRebinding<'ctx>>) -> Self {
+    pub(super) fn deferred(ctx: &'ctx Context, exp: EntryExp, rebinding: Option<EntryRebinding<'ctx>>) -> Self {
         let mut binding = Self::empty(ctx);
         *binding.deferred_exp.get_mut() = Some(exp);
         binding.replay_rebinding = rebinding.map(Box::new);

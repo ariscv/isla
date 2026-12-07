@@ -1,6 +1,6 @@
 //! 一个根事务内，按事件缓冲的位置冻结不可变分段。错误叶只引用本臂可见的位置。
-use super::{Event, BV};
-use std::sync::{Arc, Weak};
+use super::{arm_replay::TraceHeadReplayCache, Event, BV};
+use std::sync::{Arc, OnceLock, Weak};
 
 const BLOCK: usize = u64::BITS as usize;
 
@@ -12,9 +12,16 @@ thread_local! {
 #[derive(Debug)]
 pub(super) struct Segment<B> {
     previous: Option<Arc<Self>>,
-    events: Arc<Vec<Arc<Event<B>>>>,
+    frozen: Arc<FrozenBlock<B>>,
     selected: u64,
     pub(super) len: usize,
+}
+
+// 不同的投影掩码共享事件地址和重放缓存。
+#[derive(Debug)]
+pub(super) struct FrozenBlock<B> {
+    pub(super) events: Vec<Arc<Event<B>>>,
+    pub(super) replay_cache: OnceLock<TraceHeadReplayCache>,
 }
 
 impl<B> Drop for Segment<B> {
@@ -29,7 +36,19 @@ impl<B> Drop for Segment<B> {
 
 impl<B> Segment<B> {
     fn indices(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        (0..self.events.len()).filter(|i| self.selected & (1 << i) != 0)
+        (0..self.frozen.events.len()).filter(|i| self.selected & (1 << i) != 0)
+    }
+
+    pub(super) fn frozen(&self) -> &Arc<FrozenBlock<B>> {
+        &self.frozen
+    }
+
+    pub(super) fn selected_len(&self) -> usize {
+        self.selected.count_ones() as usize
+    }
+
+    pub(super) fn indexed_events(&self) -> impl DoubleEndedIterator<Item = (usize, &Event<B>)> {
+        self.indices().map(|i| (i, self.frozen.events[i].as_ref()))
     }
 
     pub(super) fn blocks(&self) -> impl Iterator<Item = &Self> {
@@ -38,15 +57,17 @@ impl<B> Segment<B> {
 
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
         let chunks: Vec<_> = self.blocks().collect();
-        chunks.into_iter().rev().flat_map(|s| s.indices().map(|i| s.events[i].as_ref()))
+        chunks.into_iter().rev().flat_map(|s| s.indexed_events().map(|(_, event)| event))
     }
 
     /// 按逆时间判定依赖，重建按原顺序重放的投影。
     pub(super) fn select_rev(self: &Arc<Self>, mut keep: impl FnMut(&Event<B>) -> bool) -> Option<Arc<Self>> {
         let mut blocks = Vec::new();
         for block in std::iter::successors(Some(self), |s| s.previous.as_ref()) {
-            let mask =
-                block.indices().rev().fold(0, |mask, i| if keep(&block.events[i]) { mask | (1 << i) } else { mask });
+            let mask = block
+                .indexed_events()
+                .rev()
+                .fold(0, |mask, (i, event)| if keep(event) { mask | (1 << i) } else { mask });
             blocks.push((block, mask));
         }
         let mut tip = None;
@@ -57,7 +78,7 @@ impl<B> Segment<B> {
                 tip = Some(block.clone());
             } else if mask != 0 {
                 let len = tip.as_ref().map_or(0, |parent| parent.len) + mask.count_ones() as usize;
-                tip = Some(Arc::new(Self { previous: tip, events: block.events.clone(), selected: mask, len }));
+                tip = Some(Arc::new(Self { previous: tip, frozen: block.frozen.clone(), selected: mask, len }));
             }
         }
         tip
@@ -76,13 +97,13 @@ impl<B> Segment<B> {
         let block = blocks[blocks.partition_point(|block| block.len > index) - 1];
         let offset = index - block.previous.as_ref().map_or(0, |parent| parent.len);
         if block.selected == u64::MAX {
-            return block.events[offset].as_ref();
+            return block.frozen.events[offset].as_ref();
         }
         let mut selected = block.selected;
         for _ in 0..offset {
             selected &= selected - 1;
         }
-        block.events[selected.trailing_zeros() as usize].as_ref()
+        block.frozen.events[selected.trailing_zeros() as usize].as_ref()
     }
 }
 
@@ -94,10 +115,12 @@ impl<B: BV> Segment<B> {
                 break;
             }
             bytes += std::mem::size_of::<Self>();
-            if seen.insert(Arc::as_ptr(&node.events) as usize) {
-                bytes += std::mem::size_of::<Vec<Arc<Event<B>>>>()
-                    + node.events.capacity() * std::mem::size_of::<Arc<Event<B>>>();
+            if seen.insert(Arc::as_ptr(&node.frozen) as usize) {
+                bytes += std::mem::size_of::<FrozenBlock<B>>()
+                    + node.frozen.events.capacity() * std::mem::size_of::<Arc<Event<B>>>()
+                    + node.frozen.replay_cache.get().map_or(0, TraceHeadReplayCache::heap_bytes);
                 bytes += node
+                    .frozen
                     .events
                     .iter()
                     .filter(|event| seen.insert(Arc::as_ptr(event) as usize))
@@ -118,7 +141,7 @@ pub(crate) fn event_allocation_bytes<B: BV>(event: &Event<B>) -> usize {
 
 struct Block<B> {
     end: usize,
-    events: Weak<Vec<Arc<Event<B>>>>,
+    events: Weak<FrozenBlock<B>>,
     projection: Weak<Segment<B>>,
 }
 
@@ -175,12 +198,12 @@ impl<B: BV> SnapshotBlocks<B> {
                 }
             }
             let frozen = block.events.upgrade().unwrap_or_else(|| {
-                let items = Arc::new(events[range].to_vec());
+                let items = Arc::new(FrozenBlock { events: events[range].to_vec(), replay_cache: OnceLock::new() });
                 block.events = Arc::downgrade(&items);
                 items
             });
             let len = tip.as_ref().map_or(0, |p| p.len) + mask.count_ones() as usize;
-            let node = Arc::new(Segment { previous: tip, events: frozen, selected: mask, len });
+            let node = Arc::new(Segment { previous: tip, frozen, selected: mask, len });
             block.projection = Arc::downgrade(&node);
             tip = Some(node);
         }

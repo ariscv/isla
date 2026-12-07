@@ -13,7 +13,7 @@ mod projection;
 mod rewrites;
 mod scalar;
 use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache, TraceEventLookup};
-pub(super) use prefix_index::{PrefixIndex, TraceEvents, BUFFERED};
+pub(super) use prefix_index::{DefinitionInputs, PrefixIndex, TraceEvents, BUFFERED};
 use projection::{AnchorProjection, ProjectedFact, ProjectionPurpose};
 pub(crate) use scalar::{OperandBounds, ScalarChoice, ScalarLayout};
 
@@ -91,9 +91,10 @@ fn resolve_guard<'a, 'prefix: 'a, B: BV>(
 }
 
 fn direct_inputs(exp: &Exp<Sym>) -> Box<[Sym]> {
+    let mut seen = ahash::AHashSet::new();
     exp.subexpressions()
         .filter_map(|exp| match exp {
-            Exp::Var(sym) => Some(*sym),
+            Exp::Var(sym) if seen.insert(*sym) => Some(*sym),
             _ => None,
         })
         .collect()

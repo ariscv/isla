@@ -939,6 +939,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let root = self.savepoints.first().expect("错误叶必须处于根保存点内");
         let prefix = root.arm_error_prefix.get_or_init(|| {
             Arc::new(TraceHead {
+                replay_cache: OnceLock::new(),
                 events: self.trace.head.clone(),
                 event_guards: self.trace.event_guards.clone(),
                 memory_events_before_arm: self
@@ -1286,7 +1287,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if let Some(prefix) = &mut self.finite_prefix {
             let trace = finite_domain::TraceEvents::new(&self.trace);
             for (offset, event) in self.trace.head.iter().enumerate().skip(start) {
-                prefix.push(self.trace.checkpoints, offset, event, &trace, &[]);
+                prefix.push(self.trace.checkpoints, offset, event, &trace, &[], None);
             }
         }
     }

@@ -1071,11 +1071,23 @@ impl<B> Drop for Trace<B> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct TraceHead<B> {
     pub(crate) events: Vec<Event<B>>,
     pub(crate) event_guards: Vec<(usize, Exp<Sym>)>,
     memory_events_before_arm: usize,
+    replay_cache: OnceLock<arm_replay::TraceHeadReplayCache>,
+}
+
+impl<B: Clone> Clone for TraceHead<B> {
+    fn clone(&self) -> Self {
+        Self {
+            events: self.events.clone(),
+            event_guards: self.event_guards.clone(),
+            memory_events_before_arm: self.memory_events_before_arm,
+            replay_cache: OnceLock::new(),
+        }
+    }
 }
 
 impl<B> Trace<B> {
@@ -1126,6 +1138,7 @@ impl<B> Trace<B> {
                 events: mem::take(&mut self.head),
                 event_guards: mem::take(&mut self.event_guards),
                 memory_events_before_arm: 0,
+                replay_cache: OnceLock::new(),
             }));
         }
     }
@@ -1153,7 +1166,11 @@ impl<B: BV> Trace<B> {
                 };
                 *attrs = attrs.sail_bitvector();
                 let events = match &mut trace.sealed_head {
-                    Some(head) => &mut Arc::make_mut(head).events,
+                    Some(head) => {
+                        let head = Arc::make_mut(head);
+                        head.replay_cache.take();
+                        &mut head.events
+                    }
                     None => &mut trace.head,
                 };
                 head.append(events);
@@ -3624,12 +3641,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.translate_exp_with_replay(exp, self.replay_mode != ReplayMode::None)
     }
 
-    fn note_arm_entry_expression(&self, exp: &Exp<Sym>) {
-        if !self.floating_point_seen.get() && exp.subexpressions().any(Exp::is_floating_point_operation) {
-            self.floating_point_seen.set(true);
-        }
-    }
-
     fn translate_exp_with_replay(&self, exp: &Exp<Sym>, replay: bool) -> Ast<'ctx> {
         self.translate_exp_with_rebindings(exp, replay, &[])
     }
@@ -3915,24 +3926,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         EnumId { id }
     }
 
-    fn add_internal(&mut self, def: &Def, info: SourceLoc) {
+    fn add_internal(&mut self, def: &Def, info: SourceLoc, entry: Option<arm_replay::EntryExpression<'_>>) {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::Definitions,
         );
         let _ = &cost_scope;
+        if entry.as_ref().is_some_and(|entry| entry.has_floating_point) {
+            self.floating_point_seen.set(true);
+        }
         match &def {
             Def::Assert(exp) => {
-                let arm_entry = self.arm_entry_z3.replaying && !cfg!(feature = "smtperf");
                 if self.def_attrs.is_guard_abbreviation() {
                     let (symbol, guard) = abbreviation_parts(exp);
                     // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
                     let mut metadata = self.decls[&symbol].join.clone();
-                    if arm_entry {
-                        let frozen = guard
-                            .subexpressions()
-                            .any(|term| matches!(term, Exp::Var(dep) if *dep == symbol))
-                            .then(|| self.frozen_choice_operand(symbol));
-                        metadata.defer_guard_relation(self.ctx, guard, frozen);
+                    if let Some(entry) = &entry {
+                        let frozen = entry.direct_inputs.contains(&symbol).then(|| self.frozen_choice_operand(symbol));
+                        metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
                     } else {
                         metadata.set_guard_relation(self.choice_guard(guard));
                     }
@@ -3957,8 +3967,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 // 活动保存点只缓冲断言，查询通过 assumptions 看到它们；
                 // Z3 push/pop 只承载臂条件，回滚不会留下臂内约束。
-                if self.arm_entry_z3.replaying {
-                    self.defer_arm_entry_assertion(exp);
+                if let Some(entry) = entry {
+                    self.defer_arm_entry_assertion(entry.exp);
                 } else if self.savepoints.is_empty() {
                     self.z3_assert(exp)
                 }
@@ -4005,16 +4015,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
                 let join = self.def_attrs.attrs & 8 != 0;
-                let arm_entry = self.arm_entry_z3.replaying && !cfg!(feature = "smtperf");
-                let binding = if arm_entry {
-                    self.note_arm_entry_expression(exp);
-                    let previous = self.decls.contains_key(v)
-                        && exp.subexpressions().any(|term| matches!(term, Exp::Var(dep) if dep == v));
+                let binding = if let Some(entry) = entry {
+                    let previous = self.decls.contains_key(v) && entry.direct_inputs.contains(v);
                     let frozen = previous.then(|| self.frozen_choice_operand(*v));
                     let rebinding =
                         frozen.as_ref().map(|operand| arm_replay::EntryRebinding::Constant(*v, operand.native.clone()));
-                    let exp = std::rc::Rc::new(exp.clone());
-                    let mut binding = ConstBinding::deferred(self.ctx, std::rc::Rc::clone(&exp), rebinding);
+                    let exp = entry.exp;
+                    let mut binding = ConstBinding::deferred(self.ctx, exp.clone(), rebinding);
                     binding.join = self.defer_join_metadata(*v, &exp, join, frozen);
                     binding
                 } else {
@@ -4312,11 +4319,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.cycles
     }
 
-    fn add_event_internal(&mut self, event: &Event<B>) {
+    fn add_event_internal(&mut self, event: &Event<B>, entry: Option<arm_replay::EntryExpression<'_>>) {
         if let Event::Smt(def, attrs, info) = event {
             #[cfg(test)]
             REPLAY_SMT_EVENTS.set(REPLAY_SMT_EVENTS.get() + 1);
-            self.with_def_attrs(*attrs, |solver| solver.add_internal(def, *info))
+            self.with_def_attrs(*attrs, |solver| solver.add_internal(def, *info, entry))
         };
     }
 
@@ -4386,10 +4393,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             crate::executor::stats::region_cost::Category::EventBuffer,
         );
         let _ = &cost_scope;
-        self.add_event_internal(&event);
+        self.add_event_internal(&event, None);
         if let Some(prefix) = &mut self.finite_prefix {
             let trace = finite_domain::TraceEvents::new(&self.trace);
-            prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &trace, &[]);
+            prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &trace, &[], None);
         }
         if let Some(guard) = guard {
             self.trace.event_guards.push((self.trace.head.len(), guard));
@@ -4404,7 +4411,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             crate::executor::stats::region_cost::Category::EventBuffer,
         );
         let _ = &cost_scope;
-        self.add_event_internal(&event);
+        self.add_event_internal(&event, None);
         if !matches!(event.as_ref(), Event::Smt(..))
             || !self.transaction_invalid()
             || matches!(event.as_ref(), Event::Smt(Def::DefineEnum(..), ..))
@@ -4417,6 +4424,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     &event,
                     &trace,
                     &self.transaction_events,
+                    None,
                 );
             }
             if let Some(footprint) = &mut self.transaction_footprint {
@@ -4537,9 +4545,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if interruptible && crate::executor::program_control::stopping() {
                     return Err(SmtError::ProgramStopped);
                 }
-                self.add_event_internal(event);
+                self.add_event_internal(event, None);
                 if let Some(prefix) = &mut self.finite_prefix {
-                    prefix.push(segment, offset, event, trace_events.as_ref().unwrap(), &[]);
+                    prefix.push(segment, offset, event, trace_events.as_ref().unwrap(), &[], None);
                 }
             }
         }
@@ -5281,6 +5289,7 @@ mod tests {
             events: mem::take(&mut solver.trace.head),
             event_guards: mem::take(&mut solver.trace.event_guards),
             memory_events_before_arm: 0,
+            replay_cache: OnceLock::new(),
         });
         solver.trace.head_prefix = Some(prefix.clone());
         sibling.head.clear();
@@ -7148,7 +7157,7 @@ impl<B> Trace<B> {
         (self.local_len(), self.local_events(), self.head_prefix.as_ref())
     }
     pub(crate) fn path_cache_prefix(events: Vec<Event<B>>, event_guards: Vec<(usize, Exp<Sym>)>) -> Arc<TraceHead<B>> {
-        Arc::new(TraceHead { events, event_guards, memory_events_before_arm: 0 })
+        Arc::new(TraceHead { events, event_guards, memory_events_before_arm: 0, replay_cache: OnceLock::new() })
     }
     pub(crate) fn from_path_cache_parts(
         checkpoints: usize,
@@ -7232,6 +7241,7 @@ fn estimated_tail_bytes<B: BV>(tail: &Arc<Option<Trace<B>>>, seen: &mut HashSet<
         for head in trace.head_prefix.iter().chain(&trace.sealed_head) {
             if seen.insert(Arc::as_ptr(head) as usize) {
                 bytes += std::mem::size_of::<TraceHead<B>>()
+                    + head.replay_cache.get().map_or(0, arm_replay::TraceHeadReplayCache::heap_bytes)
                     + head.events.capacity() * std::mem::size_of::<Event<B>>()
                     + head.events.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>()
                     + head.event_guards.capacity() * std::mem::size_of::<(usize, Exp<Sym>)>()
