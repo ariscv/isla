@@ -361,8 +361,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 false,
             );
         }
-        // 只有初始 corpus 入口显式选择有界 DFS。通用枚举即使恰好使用单代表和路径上限，
-        // 也必须保留并行分区与完整分区报告语义。
+        // 初始语料按需导出各类代表。通用枚举保留并行分区和完整分区报告。
         if config.bounded_class_dfs {
             return self.enumerate_merges_partition(
                 solver,
@@ -644,7 +643,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
             // 在原路径约束与活动上下文中固定的守卫，不必在每个类重复探测相反分支。
             // 只剪去已由 SAT 证明确不可能的极性；不限制任何真实可行类。
             let mut split_guards = vec![true; records.len()];
-            {
+            if !config.bounded_class_dfs {
                 let queried = std::time::Instant::now();
                 for (index, record) in records.iter().enumerate() {
                     let ctx = &contexts[&record.record_id];
@@ -660,7 +659,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
             }
             let mut pending = if let Some(partition) = partition {
                 vec![(partition.condition.clone(), partition.depth)]
-            } else if counting {
+            } else if counting || config.bounded_class_dfs {
                 vec![(Bool(true), 0)]
             } else if let Some(index) = order.first() {
                 let guard = Var(records[*index].condition);
@@ -708,10 +707,12 @@ impl<B: BV> MergeEnumeration<'_, B> {
                     }
                 }
                 let mut assignment = Vec::<bool>::new();
+                let mut active_guards = Vec::<bool>::new();
                 let mut solutions = Vec::new();
                 let mut solution_count = 0;
                 let mut class_exported = 0;
                 let mut truncated = false;
+                let last_requested_class = config.bounded_class_dfs && Some(total + 1) == path_cap;
                 // 一级叶子的 Sat 缓存直接用于第一个解，class_cap=1 只创建一次模型。
                 let mut candidate = Some((class_prefix, 0));
                 let mut remaining = Vec::<(Formula<Sym>, usize)>::new();
@@ -729,18 +730,20 @@ impl<B: BV> MergeEnumeration<'_, B> {
                         // 相反分支压栈，后续从最深未访问前缀开始 Sat 剪枝。
                         let guards = normalize_guards(records, &order, &raw);
                         assignment = guards.values;
-                        for (position, index) in order.iter().enumerate() {
-                            let record = &records[*index];
-                            let active = guards.active[position];
-                            let value = assignment[position];
-                            if partition.is_none() && position >= guard_depth && active && split_guards[*index] {
-                                let selected =
-                                    if value { Var(record.condition) } else { Not(Box::new(Var(record.condition))) };
-                                pending.push((
-                                    And(Box::new(prefix.clone()), Box::new(Not(Box::new(selected.clone())))),
-                                    position + 1,
-                                ));
-                                prefix = And(Box::new(prefix), Box::new(selected));
+                        active_guards = guards.active;
+                        // 类预算将在本次导出用完时，无需构造剩余守卫的前缀。
+                        if partition.is_none() && !last_requested_class {
+                            for (position, index) in order.iter().enumerate().skip(guard_depth) {
+                                if active_guards[position] && split_guards[*index] {
+                                    let condition = Var(records[*index].condition);
+                                    let selected =
+                                        if assignment[position] { condition } else { Not(Box::new(condition)) };
+                                    pending.push((
+                                        And(Box::new(prefix.clone()), Box::new(Not(Box::new(selected.clone())))),
+                                        position + 1,
+                                    ));
+                                    prefix = And(Box::new(prefix), Box::new(selected));
+                                }
                             }
                         }
                     }
@@ -799,7 +802,21 @@ impl<B: BV> MergeEnumeration<'_, B> {
                             None => Solver::new_seeded(&context, 0),
                         };
                         representative_solver.replay_events(&replay_events);
-                        let condition = if config.class_cap == Some(1) {
+                        let canonical = config.class_cap == Some(1) && sample_seed.is_none();
+                        let condition = if canonical {
+                            // 父链的活动守卫已固定，非活动记录的上下文必为假。
+                            // 直接固定活动守卫的极性即可约束同一个类。
+                            order.iter().zip(&assignment).zip(&active_guards).filter(|(_, active)| **active).fold(
+                                Bool(true),
+                                |condition, ((index, value), _)| {
+                                    let guard = Var(records[*index].condition);
+                                    And(
+                                        Box::new(condition),
+                                        Box::new(if *value { guard } else { Not(Box::new(guard)) }),
+                                    )
+                                },
+                            )
+                        } else if config.class_cap == Some(1) {
                             // 代表只由活动守卫赋值决定，不钉选投影求解器任意发现的首个叶子。
                             order.iter().zip(&assignment).fold(Bool(true), |condition, (index, value)| {
                                 let record = &records[*index];
@@ -819,11 +836,13 @@ impl<B: BV> MergeEnumeration<'_, B> {
                                 "DFS 见证必须可重放"
                             );
                             representative_solver.fill_unassigned_witness(seed)?;
-                        } else {
+                        } else if !canonical {
                             assert!(satisfiable(&mut representative_solver, &condition)?, "DFS 见证必须可重放");
                         }
-                        if config.class_cap == Some(1) && sample_seed.is_none() {
-                            let mut condition = condition;
+                        if canonical {
+                            // 独立代表求解器可以持久保存守卫类约束，后续只查询取值前缀。
+                            representative_solver.assert(condition);
+                            let mut condition = Bool(true);
                             let transaction = representative_solver.start_transaction();
                             let canonical = representative_solver.with_incremental_checks(|solver| {
                                 // 固定声明序下全部自由标量，再固定数组/函数的实际读取。

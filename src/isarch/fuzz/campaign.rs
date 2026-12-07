@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     Mutex,
 };
 use std::time::{Duration, Instant};
@@ -235,7 +235,7 @@ struct Prepared {
 
 enum Scheduled {
     Control(Sample, Value),
-    Mutation(Job, (usize, usize)),
+    Mutation { job: Job, parent_entry: (usize, usize), has_neighbors: bool },
 }
 
 impl Prepared {
@@ -256,7 +256,7 @@ impl Prepared {
 #[derive(Default)]
 struct ProducerStop {
     requested: AtomicBool,
-    exhausted: AtomicUsize,
+    exhausted_initial_classes: Mutex<BTreeSet<usize>>,
     reason: Mutex<Option<&'static str>>,
 }
 
@@ -783,11 +783,7 @@ pub(super) fn run<B: BV>(
                                 (&mut state.baseline, id)
                             };
                             let Some(parent_index) = scheduler.next_batch(1).pop() else {
-                                stop.finish(if stop.exhausted.load(Ordering::SeqCst) > 0 {
-                                    "candidates-exhausted"
-                                } else {
-                                    "budget-exhausted"
-                                });
+                                stop.finish("budget-exhausted");
                                 break;
                             };
                             scheduler.on_batch_end(1);
@@ -830,7 +826,8 @@ pub(super) fn run<B: BV>(
                                 let entry = &entries[entry_index];
                                 let parent = &entry.sample;
                                 let candidates = neighbors(parent_identity, &classes, hits);
-                                let use_neighbor = rng.next_u64() & 1 != 0 && !candidates.is_empty();
+                                let has_neighbors = !candidates.is_empty();
+                                let use_neighbor = rng.next_u64() & 1 != 0 && has_neighbors;
                                 let targets = if use_neighbor {
                                     candidates
                                         .into_iter()
@@ -870,16 +867,22 @@ pub(super) fn run<B: BV>(
                                 if use_neighbor && !neighbor {
                                     record["schedule_reason"] = json!("邻类额度已用完");
                                 }
-                                Some(Scheduled::Mutation(Job { parent: parent.clone(), record, rng }, (parent_index, entry_index)))
+                                Some(Scheduled::Mutation {
+                                    job: Job { parent: parent.clone(), record, rng },
+                                    parent_entry: (parent_index, entry_index),
+                                    has_neighbors,
+                                })
                             }
                         };
                         let generate_started = Instant::now();
                         let generated = match scheduled {
                             Some(Scheduled::Control(sample, record)) => Some((sample, record, None)),
-                            Some(Scheduled::Mutation(mut job, parent_entry)) => {
+                            Some(Scheduled::Mutation { mut job, parent_entry, has_neighbors }) => {
                                 preparation.attempts += 1;
                                 let signature = job.parent.path_signature;
-                                let mutator = mutators.entry(signature).or_insert_with(|| {
+                                let entry = mutators.entry(signature);
+                                let first_attempt = matches!(entry, std::collections::btree_map::Entry::Vacant(_));
+                                let mutator = entry.or_insert_with(|| {
                                     super::mutator::SolverMutator::new(
                                         paths.iter().find(|path| path.signature == signature).unwrap(),
                                         &context,
@@ -887,7 +890,17 @@ pub(super) fn run<B: BV>(
                                         target,
                                     )
                                 });
-                                mutator.try_mutate(&job.parent, &job.record, &mut job.rng).map(|sample| {
+                                let candidate = mutator.try_mutate(&job.parent, &job.record, &mut job.rng);
+                                // 独立类从唯一初始父本出发，使用空变异历史试完全部字段后，
+                                // 才能证明本类从未有可用候选。随机流只影响字段尝试的顺序。
+                                if candidate.is_none() && first_attempt && !has_neighbors && parent_entry.1 == 0 && controls.is_empty() {
+                                    let mut exhausted = stop.exhausted_initial_classes.lock().unwrap();
+                                    exhausted.insert(parent_entry.0);
+                                    if exhausted.len() == classes.len() {
+                                        stop.stop("candidates-exhausted");
+                                    }
+                                }
+                                candidate.map(|sample| {
                                     job.record["changes"] = json!(*mutator.changes.borrow());
                                     (sample, job.record, Some(parent_entry))
                                 })
@@ -900,12 +913,8 @@ pub(super) fn run<B: BV>(
                         }
                         let Some((sample, mut record, parent_entry)) = generated else {
                             preparation.exhausted += 1;
-                            if stop.exhausted.fetch_add(1, Ordering::SeqCst) + 1 == 256 {
-                                stop.stop("candidates-exhausted");
-                            }
                             continue;
                         };
-                        stop.exhausted.store(0, Ordering::SeqCst);
                         let direct_certified = options.difftest.is_some() && !options.certify_all;
                         let classification_started = Instant::now();
                         #[cfg(test)]
@@ -1021,13 +1030,8 @@ pub(super) fn run<B: BV>(
             let hardware_seconds = consumer.unwrap().join().unwrap();
             (preparation, hardware_seconds)
         });
-        let production_stop = if difftest::cancelled_requested() {
-            "cancelled"
-        } else if results.samples.is_empty() && preparation.exhausted > 0 {
-            "candidates-exhausted"
-        } else {
-            stop.reason().unwrap_or("cancelled")
-        };
+        let production_stop =
+            if difftest::cancelled_requested() { "cancelled" } else { stop.reason().unwrap_or("cancelled") };
         let cancellation = model_cancellation
             .as_ref()
             .and_then(difftest::CampaignCancellation::reason)

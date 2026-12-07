@@ -1,6 +1,7 @@
 //! 在守卫前缀上拆分两级 DFS；线程各自重放原迹，合并后按守卫位串分配类号和预算。
 use super::*;
 use crate::config::MergeEnumerationMode;
+use crate::executor::program_control;
 use std::sync::{Arc, Condvar, Mutex};
 
 static THREAD_BUDGET: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -168,6 +169,7 @@ pub(super) fn enumerate<B: BV>(
     let budget = reserve_threads(workers, config.enumeration_threads);
     let next_probe = std::sync::atomic::AtomicUsize::new(0);
     let next_export = std::sync::atomic::AtomicUsize::new(0);
+    let program_checks = program_control::checks_enabled();
     let output = std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut handles = Vec::new();
@@ -182,6 +184,7 @@ pub(super) fn enumerate<B: BV>(
             let (plan_sender, plan_receiver) = std::sync::mpsc::channel::<Arc<HashMap<Vec<bool>, ClassPlan>>>();
             plan_senders.push(plan_sender);
             handles.push(scope.spawn(move || {
+                let _checks = program_control::CheckScope::enter(program_checks);
                 // Event<B> 在编译期满足 Send + Sync；没有跨线程传递 Z3 AST/Context。
                 let context = crate::smt::Context::new(crate::smt::Config::new());
                 let mut solver = Solver::new_seeded(&context, 0);

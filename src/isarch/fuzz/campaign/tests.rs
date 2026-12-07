@@ -8,6 +8,18 @@ use isla_lib::{
 };
 use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
+struct NoModel;
+impl Executor for NoModel {
+    type Input = super::super::classifier::Job;
+    type Output = super::super::classifier::Outcome;
+    fn submit(&mut self, _: Vec<Self::Input>) {
+        panic!("存在常驻路径时应在生产者内判定")
+    }
+    fn drain(&mut self) -> Vec<Self::Output> {
+        panic!("存在常驻路径时应在生产者内判定")
+    }
+}
+
 fn prepared_for_reassignment(sample_id: u64) -> Prepared {
     let mut sample = super::super::tests::example_sample();
     sample.sample_id = sample_id;
@@ -134,17 +146,6 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         pure_definitions: Vec::new(),
     };
     let shared = SharedState::empty(Symtab::new());
-    struct NoModel;
-    impl Executor for NoModel {
-        type Input = super::super::classifier::Job;
-        type Output = super::super::classifier::Outcome;
-        fn submit(&mut self, _: Vec<Self::Input>) {
-            panic!("候选耗尽后没有可判定的变异体")
-        }
-        fn drain(&mut self) -> Vec<Self::Output> {
-            panic!("候选耗尽后没有可判定的变异体")
-        }
-    }
     let execute = || {
         let (samples, records, judged, timing) = run(
             &options,
@@ -164,7 +165,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     };
     let timing = execute();
     assert_eq!(timing["stop_reason"], "candidates-exhausted");
-    assert_eq!(timing["exhausted_requests"], 4);
+    assert_eq!(timing["exhausted_requests"], 1);
     assert_eq!(timing["cancelled"], false);
 
     let mut control = isla_lib::executor::program_control::ProgramControl::install();
@@ -184,6 +185,100 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     assert_eq!(timing["exhausted_requests"], 0);
     assert_eq!(timing["cancelled"], true);
     drop(control);
+}
+
+#[test]
+fn campaign_reaches_available_class_after_more_than_256_candidate_misses() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_reaches_available_class_after_more_than_256_candidate_misses"
+    )) {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/long-candidate-gap");
+    std::fs::create_dir_all(&output).unwrap();
+    let options = Options {
+        mode: Mode::Campaign,
+        scenario: "场景".into(),
+        corpus: None,
+        inputs: None,
+        mutations: None,
+        output,
+        random_seed: 0,
+        budget: Some(258),
+        fuzz_producers: Some(1),
+        class_limit: None,
+        control_percent: 0,
+        certify_all: false,
+        feedback: false,
+        known_bug_policy: KnownBugPolicy::Filter,
+        difftest: None,
+    };
+    let shared = SharedState::empty(Symtab::new());
+    let context = Context::new(Config::new());
+    let (mut corpus, mut paths, mut facts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut classes = BTreeMap::new();
+    for id in 0..258 {
+        let mut solver = Solver::<B64>::new(&context);
+        let value = if id == 257 {
+            Val::Symbolic(
+                solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, isla_lib::source_loc::SourceLoc::unknown()),
+            )
+        } else {
+            Val::Bool(false)
+        };
+        let selector = B64::new(id, 9);
+        let path = SamplePath {
+            terminal: Default::default(),
+            pre: BTreeMap::from([("selector".into(), Val::Bits(selector)), ("value".into(), value.clone())]),
+            post: BTreeMap::new(),
+            result: value,
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+        };
+        facts.push(FastFacts::analyze(&path, &mut solver, &[]).unwrap());
+        paths.push(ResidentPath {
+            signature: id,
+            checkpoint: checkpoint(&mut solver),
+            path,
+            records: Vec::new().into(),
+            pure_definitions: Vec::new(),
+        });
+        let mut sample = super::super::tests::example_sample();
+        sample.sample_id = id;
+        sample.path_signature = id;
+        sample.pre_memory.clear();
+        sample.pre_registers = BTreeMap::from([
+            ("selector".into(), json!({"bits":format!("{id:09b}")})),
+            ("value".into(), json!({"bool":false})),
+        ]);
+        corpus.push(sample);
+        let identity = ClassIdentity {
+            scenario_config_id: options.scenario.clone(),
+            path_signature: id,
+            guard_vector: String::new(),
+        };
+        classes.insert(identity, (0, id));
+    }
+    let (samples, records, _, timing) = run(
+        &options,
+        &corpus,
+        &corpus,
+        &Directory { classes },
+        &paths,
+        &facts,
+        &shared,
+        &crate::isarch::target::RV64::default(),
+        &mut NoModel,
+        &mut LogFeedback::default(),
+        1,
+    );
+    assert_eq!(timing["exhausted_requests"], 257);
+    assert_eq!(timing["stop_reason"], "budget-exhausted");
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].pre_registers["value"], json!({"bool":true}));
+    assert_eq!(records[0]["parent_sample_id"], 257);
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool, message: &str) {

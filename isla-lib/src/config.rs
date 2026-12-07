@@ -1380,7 +1380,7 @@ pub struct ExecutionLimitsConfig {
 pub struct MergeEnumerationConfig {
     pub enabled: bool,
     pub mode: MergeEnumerationMode,
-    /// 初始 corpus 入口专用：使用按规范前缀提前停止的有界 DFS。
+    /// 初始语料入口专用：按需检查守卫前缀，达到类数上限时立即停止。
     ///
     /// 通用枚举始终保留并行分区路径；不能从其他额度字段隐式推断此选项。
     pub bounded_class_dfs: bool,
