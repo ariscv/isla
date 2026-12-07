@@ -564,21 +564,6 @@ pub(super) fn prepare(
         3 => "Machine",
         _ => return Err("MPRV 前态的 MPP 必须为 U/S/M".into()),
     };
-    const PBMTE: u64 = 1 << 62;
-    const ADUE: u64 = 1 << 61;
-    // 当前平台描述仅为 Svpbmt 提供了与 Sail 模型对应的共同启用状态；
-    // Sail 未实现 ADUE 写入，因此即使平台启用 Svadu 也不能将它写入前态。
-    let writable_menvcfg_mask =
-        if platform.isa.svpbmt.as_ref().is_some_and(|ext| ext.model && ext.platform) { PBMTE } else { 0 };
-    if menvcfg & !writable_menvcfg_mask != 0 {
-        if menvcfg & PBMTE != 0 {
-            return Err("模型与平台未共同启用 Svpbmt 时 PBMTE 必须为 0".into());
-        }
-        if menvcfg & ADUE != 0 {
-            return Err("当前 Sail 模型未实现 ADUE 写入，ADUE 必须为 0".into());
-        }
-        return Err("menvcfg 包含模型与平台不共同可写的位".into());
-    }
     match (platform.csr_init.get("menvcfg_mask"), platform.csr_init.get("menvcfg_value")) {
         (Some(mask), Some(value)) if !mask.is_null() && !value.is_null() => {
             if menvcfg & integer(mask)? != integer(value)? {
