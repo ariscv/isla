@@ -313,7 +313,7 @@ fn unified_platform_configuration_reuses_architecture_settings() {
     assert_eq!(config.runner, "xiangshan");
     assert_eq!(config.dut.executable, assets.join("emu"));
     assert_eq!(config.reference.name, "NEMU");
-    assert_eq!(config.architecture["const_primops"]["sys_pmp_count"].as_str(), Some("32 : %i64"));
+    assert_eq!(config.architecture["const_primops"]["sys_pmp_count"].as_str(), Some("64 : %i64"));
     assert_eq!(config.architecture["pma_regions"].as_array().unwrap().len(), 9);
     assert_eq!(config.rules.known_bugs[0]["rule_id"], "R-XS-001");
     let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();

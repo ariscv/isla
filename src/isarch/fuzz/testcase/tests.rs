@@ -542,26 +542,21 @@ fn menvcfg_mask_and_value_must_be_paired() {
 }
 
 #[test]
-fn menvcfg_rejects_bits_not_writable_by_model_and_platform() {
+fn menvcfg_replays_bits_not_jointly_supported_by_model_and_platform() {
     const ADUE: u64 = 1 << 61;
     const PBMTE: u64 = 1 << 62;
 
     let (mut sample, mut platform, _) = load("sv39-load-0");
-    set_menvcfg(&mut sample, PBMTE);
     platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
     platform.isa.svpbmt = None;
-    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("PBMTE"));
-
-    let (mut sample, mut platform, _) = load("sv39-load-0");
-    set_menvcfg(&mut sample, ADUE);
-    platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
     platform.isa.svadu = true;
-    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("ADUE"));
 
-    let (mut sample, mut platform, _) = load("sv39-load-0");
-    set_menvcfg(&mut sample, 0x2);
-    platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
-    assert!(generate(&sample, &platform, EntryMode::Mprv).is_err());
+    for value in [PBMTE, ADUE, 0x2, PBMTE | ADUE | 0x2] {
+        set_menvcfg(&mut sample, value);
+        let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+        assert_eq!(generated.riscv().menvcfg, value);
+        assert!(generated.assembly.contains(&format!("    li t0, {value:#x}\n    csrw 0x30a, t0\n")));
+    }
 }
 
 #[test]
