@@ -13,7 +13,7 @@ mod projection;
 mod rewrites;
 mod scalar;
 use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache, TraceEventLookup};
-pub(super) use prefix_index::{PrefixIndex, TraceEvents, BUFFERED};
+pub(super) use prefix_index::{DefinitionInputs, PrefixIndex, TraceEvents, BUFFERED};
 use projection::{AnchorProjection, ProjectedFact, ProjectionPurpose};
 pub(crate) use scalar::{OperandBounds, ScalarChoice, ScalarLayout};
 

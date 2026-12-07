@@ -231,7 +231,7 @@ impl<B: BV> Solver<'_, B> {
         if let (Some(prefix), Some(start)) = (&mut self.finite_prefix, first_removed) {
             let trace = finite_domain::TraceEvents::new(&self.trace);
             for (index, event) in self.transaction_events.iter().enumerate().skip(start) {
-                prefix.push(finite_domain::BUFFERED, index, event, &trace, &self.transaction_events);
+                prefix.push(finite_domain::BUFFERED, index, event, &trace, &self.transaction_events, None);
             }
         }
         let mut drop = remove.iter();

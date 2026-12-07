@@ -1,5 +1,6 @@
 //! 从定义时的守卫和标签关系推导汇合方向，无需原生查询。
 use super::*;
+use arm_replay::EntryExp;
 use std::cell::OnceCell;
 use std::rc::{Rc, Weak};
 
@@ -74,7 +75,7 @@ enum Relation<'ctx> {
 struct DeferredRelation<'ctx> {
     ctx: &'ctx Context,
     generation: usize,
-    exp: Rc<Exp<Sym>>,
+    exp: EntryExp,
     kind: RelationKind,
     frozen: Option<Rc<FrozenChoiceOperand<'ctx>>>,
     value: OnceCell<Option<Z3_ast>>,
@@ -102,7 +103,7 @@ struct Selector<'ctx> {
 impl Selector<'_> {
     fn is_choice(&self) -> bool {
         match &self.origin {
-            Some(origin) => matches!(origin.exp.as_ref(), Exp::Ite(..)),
+            Some(origin) => matches!(&*origin.exp, Exp::Ite(..)),
             None => self.value.get().unwrap().is_some(),
         }
     }
@@ -120,7 +121,7 @@ impl Drop for Selector<'_> {
 
 struct DeferredSelector {
     symbol: Sym,
-    exp: Rc<Exp<Sym>>,
+    exp: EntryExp,
 }
 
 enum SelectorGuard<'ctx> {
@@ -129,7 +130,7 @@ enum SelectorGuard<'ctx> {
 }
 
 struct EntrySelectorGuard<'ctx> {
-    exp: Rc<Exp<Sym>>,
+    exp: EntryExp,
     generation: usize,
     frozen: Option<Rc<FrozenChoiceOperand<'ctx>>>,
     asts: GuardAsts<'ctx>,
@@ -231,6 +232,19 @@ struct ChoiceInputs<'a, 'ctx> {
 }
 
 impl<'ctx> JoinMetadata<'ctx> {
+    #[cfg(test)]
+    pub(super) fn test_entry_expressions(&self) -> impl Iterator<Item = &EntryExp> {
+        let relation = match &self.relation {
+            Some(Relation::Deferred(relation)) => Some(&relation.exp),
+            _ => None,
+        };
+        let selector = self.selector.as_deref().and_then(|selector| match &selector.guard {
+            SelectorGuard::Entry { guard, .. } => Some([&selector.origin.as_ref().unwrap().exp, &guard.exp]),
+            SelectorGuard::Ready(_) => None,
+        });
+        relation.into_iter().chain(selector.into_iter().flatten())
+    }
+
     pub(super) fn set_guard_relation(&mut self, relation: Option<Ast<'ctx>>) {
         self.relation = relation.map(Relation::Ready);
     }
@@ -238,13 +252,13 @@ impl<'ctx> JoinMetadata<'ctx> {
     pub(super) fn defer_guard_relation(
         &mut self,
         ctx: &'ctx Context,
-        exp: &Exp<Sym>,
+        exp: EntryExp,
         frozen: Option<Rc<FrozenChoiceOperand<'ctx>>>,
     ) {
         self.relation = Some(Relation::Deferred(Rc::new(DeferredRelation {
             ctx,
             generation: ctx.arm_entry_generation.get(),
-            exp: Rc::new(exp.clone()),
+            exp,
             kind: RelationKind::Guard,
             frozen,
             value: OnceCell::new(),
@@ -328,12 +342,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn defer_join_metadata(
         &mut self,
         symbol: Sym,
-        exp: &Rc<Exp<Sym>>,
+        exp: &EntryExp,
         join: bool,
         frozen: Option<Rc<FrozenChoiceOperand<'ctx>>>,
     ) -> JoinMetadata<'ctx> {
         use Exp::*;
-        let has_relation = match exp.as_ref() {
+        let has_relation = match &**exp {
             Var(_) | Not(_) | And(..) | Or(..) => true,
             Eq(left, right) | Neq(left, right) => {
                 [left, right].iter().any(|exp| matches!(exp.as_ref(), Bits64(_) | Bits(_)))
@@ -345,7 +359,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Relation::Deferred(Rc::new(DeferredRelation {
                 ctx: self.ctx,
                 generation: self.ctx.arm_entry_generation.get(),
-                exp: Rc::clone(exp),
+                exp: exp.clone(),
                 kind: RelationKind::Definition { join },
                 frozen: frozen.clone(),
                 value: OnceCell::new(),
@@ -377,7 +391,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 entry.guards[index].1.upgrade().expect("重放必须保留入口选择器的绑定")
             } else {
                 let guard = Rc::new(EntrySelectorGuard {
-                    exp: Rc::clone(exp),
+                    exp: exp.clone(),
                     generation,
                     frozen,
                     asts: GuardAsts { ctx: self.ctx, keys: OnceCell::new() },
@@ -389,7 +403,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 entry.guards.push((key, Rc::downgrade(&guard)));
                 guard
             };
-            let origin = DeferredSelector { symbol, exp: Rc::clone(exp) };
+            let origin = DeferredSelector { symbol, exp: exp.clone() };
             Rc::new(Selector {
                 guard: SelectorGuard::Entry { guard, activated: Cell::new(false) },
                 origin: Some(origin),
@@ -584,7 +598,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 .value
                 .get_or_init(|| {
                     let origin = selector.origin.as_ref().unwrap();
-                    let Exp::Ite(condition, left, right) = origin.exp.as_ref() else { unreachable!() };
+                    let Exp::Ite(condition, left, right) = &*origin.exp else { unreachable!() };
                     Some(JoinChoice::new(self, condition, [left, right], guard.frozen.as_deref()))
                 })
                 .as_ref(),

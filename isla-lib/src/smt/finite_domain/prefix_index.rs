@@ -13,6 +13,20 @@ struct Position(usize, usize);
 
 type GuardBounds = HashMap<Sym, Option<Arc<Vec<Exp<Sym>>>>>;
 
+pub(in crate::smt) enum DefinitionInputs {
+    Local(Box<[Sym]>),
+    Replay { symbols: Rc<Arc<[Sym]>>, range: std::ops::Range<u32> },
+}
+
+impl AsRef<[Sym]> for DefinitionInputs {
+    fn as_ref(&self) -> &[Sym] {
+        match self {
+            Self::Local(inputs) => inputs,
+            Self::Replay { symbols, range } => &symbols[range.start as usize..range.end as usize],
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Slice {
     source: Sym,
@@ -101,7 +115,7 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
     pub(super) layouts: HashMap<Sym, ScalarLayout>,
     symbols: ahash::AHashMap<Sym, Position>,
-    definition_inputs: ahash::AHashMap<Sym, Box<[Sym]>>,
+    definition_inputs: ahash::AHashMap<Sym, DefinitionInputs>,
     definition_users: ahash::AHashMap<Sym, Vec<Sym>>,
     affected_definitions: RefCell<Option<AffectedDefinitions>>,
     abbreviations: HashMap<Sym, Position>,
@@ -352,10 +366,9 @@ impl<'ctx> PrefixIndex<'ctx> {
         }
     }
 
-    fn record_inputs(&mut self, output: Sym, exp: &Exp<Sym>) {
+    fn record_inputs(&mut self, output: Sym, inputs: DefinitionInputs) {
         self.affected_definitions.get_mut().take();
-        let inputs = direct_inputs(exp);
-        for &input in &inputs {
+        for &input in inputs.as_ref() {
             self.definition_users.entry(input).or_default().push(output);
         }
         assert!(self.definition_inputs.insert(output, inputs).is_none());
@@ -363,13 +376,24 @@ impl<'ctx> PrefixIndex<'ctx> {
 
     fn remove_inputs(&mut self, output: Sym) {
         self.affected_definitions.get_mut().take();
-        for input in self.definition_inputs.remove(&output).expect("定义必须已登记直接输入") {
-            let users = self.definition_users.get_mut(&input).unwrap();
+        let inputs = self.definition_inputs.remove(&output).expect("定义必须已登记直接输入");
+        for input in inputs.as_ref() {
+            let users = self.definition_users.get_mut(input).unwrap();
             assert_eq!(users.pop(), Some(output), "定义须按相反顺序撤销");
             if users.is_empty() {
-                self.definition_users.remove(&input);
+                self.definition_users.remove(input);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::smt) fn test_inputs(&self, output: Sym) -> Option<&[Sym]> {
+        self.definition_inputs.get(&output).map(DefinitionInputs::as_ref)
+    }
+
+    #[cfg(test)]
+    pub(in crate::smt) fn test_users(&self, input: Sym) -> &[Sym] {
+        self.definition_users.get(&input).map_or(&[], Vec::as_slice)
     }
 
     pub(in crate::smt) fn push<B: BV>(
@@ -379,6 +403,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         event: &Event<B>,
         trace: &TraceEvents<'_, B>,
         buffered: &[Arc<Event<B>>],
+        inputs: Option<DefinitionInputs>,
     ) {
         #[cfg(test)]
         PREFIX_EVENT_VISITS.set(PREFIX_EVENT_VISITS.get() + 1);
@@ -387,7 +412,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.symbols.entry(sym) {
                 entry.insert(position);
                 if let Event::Smt(Def::DefineConst(_, exp), ..) = event {
-                    self.record_inputs(sym, exp);
+                    self.record_inputs(sym, inputs.unwrap_or_else(|| DefinitionInputs::Local(direct_inputs(exp))));
                 }
                 if super::scalar::enabled() {
                     let layout = match event {
@@ -440,7 +465,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 }
                 assert!(self.abbreviations.insert(symbol, position).is_none());
                 if attrs.is_value_abbreviation() {
-                    self.record_inputs(symbol, value);
+                    self.record_inputs(symbol, inputs.unwrap_or_else(|| DefinitionInputs::Local(direct_inputs(value))));
                 }
             }
             // 缓冲断言可能在提交时套上臂守卫。只登记已发布的公式。
@@ -742,8 +767,15 @@ impl<'ctx> PrefixIndex<'ctx> {
             + self.affected_definitions.borrow().as_ref().map_or(0, |(inputs, affected)| {
                 std::mem::size_of_val(&**inputs) + map_bytes::<Sym, ()>(affected.capacity())
             })
-            + map_bytes::<Sym, Box<[Sym]>>(self.definition_inputs.capacity())
-            + self.definition_inputs.values().map(|inputs| std::mem::size_of_val(&**inputs)).sum::<usize>()
+            + map_bytes::<Sym, DefinitionInputs>(self.definition_inputs.capacity())
+            + self
+                .definition_inputs
+                .values()
+                .map(|inputs| match inputs {
+                    DefinitionInputs::Local(inputs) => std::mem::size_of_val(&**inputs),
+                    DefinitionInputs::Replay { .. } => 0,
+                })
+                .sum::<usize>()
             + map_bytes::<Sym, ScalarUpperBound>(self.symbol_upper_bounds.borrow().capacity())
             + self
                 .symbol_upper_bounds
@@ -926,7 +958,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     pub(super) fn definition_inputs(&self, sym: Sym) -> Option<&'a [Sym]> {
-        self.index.definition_inputs.get(&sym).map(Box::as_ref)
+        self.index.definition_inputs.get(&sym).map(DefinitionInputs::as_ref)
     }
 
     pub(super) fn assertions(&self) -> impl Iterator<Item = &'a Exp<Sym>> + '_ {
