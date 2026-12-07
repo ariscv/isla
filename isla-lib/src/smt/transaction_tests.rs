@@ -812,6 +812,31 @@ fn nested_region_groups_remain_owned_by_the_parent_until_publication() {
 }
 
 #[test]
+fn mark_entry_bitvector_between_group_commit_and_selection() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let entry = solver.declare_const(Ty::BitVec(8), SourceLoc::unknown());
+    assert!(!solver.is_sail_bitvector(entry));
+
+    solver.start_transaction();
+    let arm = solver.new_logical_arm(None);
+    solver.with_logical_arm(arm, |solver| solver.add_event(Event::Instr(Val::I64(7))));
+    let mut groups = solver.commit_region_groups(&[arm], &crate::executor::stats::ExecutionStats::new(false)).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert!(solver.trace.head.is_empty());
+
+    solver.mark_bitvector(entry);
+    assert!(solver.is_sail_bitvector(entry));
+    assert!(matches!(solver.committed_transaction_events(), [(None, Event::Instr(Val::I64(7)))]));
+
+    solver.select_region_group(groups.pop().unwrap());
+    let replay = Solver::from_checkpoint(&ctx, solver.region_group_checkpoint());
+    assert!(replay.is_sail_bitvector(entry));
+    assert_eq!(replay.length(entry), Some(8));
+}
+
+#[test]
 fn smt_savepoint_three_levels_publish_events_in_order() {
     let ctx = Context::new(Config::new());
     for middle_commit in [false, true] {
@@ -1810,7 +1835,26 @@ fn deep_event_guards_are_released_on_a_small_stack() {
                     solver.commit_transaction();
                 }
                 let outermost = Arc::downgrade(solver.transaction_event_guards[0].as_ref().unwrap());
-                let suffix = export.then(|| solver.export_slice_suffix());
+                let guard = solver.transaction_event_guards[0].as_ref().unwrap();
+                let suffix = export.then(|| {
+                    const READERS: usize = 8;
+                    let start = std::sync::Barrier::new(READERS);
+                    let start = &start;
+                    std::thread::scope(|scope| {
+                        let readers = [(); READERS].map(|()| {
+                            std::thread::Builder::new()
+                                .stack_size(256 * 1024)
+                                .spawn_scoped(scope, move || {
+                                    start.wait();
+                                    guard.expression()
+                                })
+                                .unwrap()
+                        });
+                        let expressions = readers.map(|reader| reader.join().unwrap());
+                        assert!(expressions.iter().all(|exp| std::ptr::eq(*exp, expressions[0])));
+                    });
+                    solver.export_slice_suffix()
+                });
 
                 solver.rollback_transaction(root);
                 assert_eq!(solver.transaction_depth(), 0);
@@ -2155,8 +2199,11 @@ fn frozen_arm_entries_share_nested_event_guards() {
     drop(replay);
     let expected = And(Box::new(g0), Box::new(And(Box::new(g1), Box::new(g2))));
     let trace = second.trace().as_ref().unwrap();
-    drop(first);
     source.rollback_transaction(root);
+    let mut seen = HashSet::new();
+    first.estimated_bytes(&mut seen);
+    let mut seen_without_expansion = seen.clone();
+    let second_without_expansion = second.estimated_bytes(&mut seen_without_expansion);
     let bytes_before = second.estimated_bytes(&mut HashSet::new());
     assert_eq!(initialized(), 0, "内存统计不得展开守卫");
     let guards: Vec<_> = trace.events_with_guards_rev().filter_map(|(_, guard)| guard).collect();
@@ -2164,6 +2211,10 @@ fn frozen_arm_entries_share_nested_event_guards() {
     assert!(std::ptr::eq(guards[0], guards[1]), "同一守卫只展开一次");
     assert!(std::ptr::eq(guard.expression(), guard.expression()));
     assert_eq!(initialized(), 1, "只展开被读取的外层合取");
+    let expansion_bytes = 5 * mem::size_of::<Exp<Sym>>();
+    assert_eq!(second.estimated_bytes(&mut seen) - second_without_expansion, expansion_bytes);
+    assert_eq!(first.estimated_bytes(&mut seen), mem::size_of_val(&first));
+    assert_eq!(first.clone().estimated_bytes(&mut seen_without_expansion), mem::size_of_val(&first) + expansion_bytes);
     assert_eq!(second.estimated_bytes(&mut HashSet::new()) - bytes_before, 5 * mem::size_of::<Exp<Sym>>());
 }
 
@@ -2441,6 +2492,12 @@ fn slice_parallel_remaps_shared_guard_layers_and_error_leaves() {
         panic!("错误叶必须以到达条件结束");
     };
     assert_eq!(source_condition, &error);
+    let source_guard = body[6].1.unwrap();
+    let EventGuard::And(_, _, source_cache) = source_guard.as_ref() else { panic!("缺少源守卫的完整合取") };
+    assert!(source_cache.get().is_none());
+    let [outer, middle, inner, _] = source.map(Var);
+    assert_eq!(source_guard.expression(), &and(outer, and(not(middle), inner)));
+    assert!(source_cache.get().is_some());
     let suffixes = [worker.export_slice_suffix(), worker.export_slice_suffix()];
     worker.rollback_transaction(worker_root);
 
@@ -2511,16 +2568,31 @@ fn slice_parallel_remaps_shared_guard_layers_and_error_leaves() {
         let EventGuard::And(second_outer, Some(second_inner), _) = second.as_ref() else {
             panic!("缺少中层守卫")
         };
-        let EventGuard::And(third_outer, Some(third_inner), _) = third.as_ref() else { panic!("缺少内层守卫") };
+        let EventGuard::And(third_outer, Some(third_inner), cache) = third.as_ref() else {
+            panic!("缺少内层守卫")
+        };
         let EventGuard::And(fifth_outer, Some(fifth_inner), _) = fifth.as_ref() else { panic!("缺少中层守卫") };
         let EventGuard::And(middle, ..) = third_inner.as_ref() else { panic!("缺少内层合取") };
         assert!(Arc::ptr_eq(first, second_outer) && Arc::ptr_eq(first, third_outer) && Arc::ptr_eq(first, fifth_outer));
         assert!(Arc::ptr_eq(second_inner, fifth_inner) && Arc::ptr_eq(second_inner, middle));
-        let expanded = [first, second, third, fourth, fifth, sixth].map(|guard| guard.expression().clone());
-        for (actual, expected) in expanded.into_iter().zip(&expected_guards) {
-            assert_same_guard(&mut receiver, actual, expected);
-        }
         let trace = leaf.trace().as_ref().unwrap();
+        let leaf_guards: Vec<_> = trace
+            .events_with_guard_nodes_rev()
+            .filter_map(|(event, guard)| effect(event).map(|action| (action, guard.unwrap())))
+            .take(6)
+            .collect();
+        assert_eq!(leaf_guards.len(), 6);
+        let suffix_guards = [first, second, third, fourth, fifth, sixth];
+        for ((action, leaf_guard), (expected_action, suffix_guard)) in
+            leaf_guards.into_iter().rev().zip(expected_effects.into_iter().zip(suffix_guards))
+        {
+            assert_eq!(action, expected_action);
+            assert!(Arc::ptr_eq(leaf_guard, suffix_guard));
+        }
+        assert!(cache.get().is_none());
+        for (guard, expected) in suffix_guards.into_iter().zip(&expected_guards) {
+            assert_eq!(guard.expression(), expected);
+        }
         let leaf_guards: Vec<_> = trace
             .events_with_guards_rev()
             .filter_map(|(event, guard)| effect(event).map(|action| (action, guard)))

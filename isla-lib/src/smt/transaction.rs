@@ -121,7 +121,11 @@ impl<B> Default for CommittedEvents<B> {
 
 impl<B> CommittedEvents<B> {
     pub(super) fn range(&self) -> std::ops::Range<usize> {
-        self.start..self.start + self.guards.len()
+        if self.detached.is_some() {
+            0..0
+        } else {
+            self.start..self.start + self.guards.len()
+        }
     }
 }
 

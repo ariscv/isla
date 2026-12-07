@@ -452,6 +452,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap, history_prefix: usize) {
         assert!(self.region_arrivals.is_empty(), "远端到达帧不得携带内层片段");
         assert!(self.arm_error.is_none(), "远端到达帧不得携带错误叶");
+        assert!(self.arm_error_memory_guards.is_none(), "远端到达帧不得携带错误叶访存守卫");
         cost::make_mut(&mut self.local_state).remap_symbols(remap);
         Memory::map_symbolic_state(&mut self.memory, |slot| remap.get(slot.symbol));
         if let Some(execution) = &mut self.region_execution {
@@ -461,12 +462,6 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         cost::make_mut(&mut self.trace_path).remap_branch_conditions(remap);
         self.region_merge_records.remap_suffix(history_prefix, remap);
         self.remap_control_selectors(remap);
-        if let Some(memory) = &self.arm_error_memory_guards {
-            let mut mapped = HashMap::new();
-            self.arm_error_memory_guards = ArmErrorMemoryGuards::shared(
-                memory.guards.iter().map(|(index, guard)| (*index, guard.remap(remap, &mut mapped))).collect(),
-            );
-        }
         if let Some(guard) = &mut self.pending_join_branch {
             *guard = Arc::new(remap.exp(guard));
         }

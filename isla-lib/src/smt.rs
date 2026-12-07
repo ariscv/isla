@@ -7241,38 +7241,41 @@ fn estimated_tail_bytes<B: BV>(tail: &Arc<Option<Trace<B>>>, seen: &mut HashSet<
     let mut bytes = 0;
     let mut tail = tail;
     loop {
-        if !seen.insert(Arc::as_ptr(tail) as usize) {
-            break;
+        let new_segment = seen.insert(Arc::as_ptr(tail) as usize);
+        if new_segment {
+            bytes += std::mem::size_of::<Option<Trace<B>>>();
         }
-        bytes += std::mem::size_of::<Option<Trace<B>>>();
         let Some(trace) = tail.as_ref() else {
             break;
         };
-        bytes += trace.estimated_head_bytes(seen);
+        bytes += trace.estimated_head_bytes(seen, new_segment);
         tail = &trace.tail;
     }
     bytes
 }
 
 impl<B: BV> Trace<B> {
-    fn estimated_head_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+    fn estimated_head_bytes(&self, seen: &mut HashSet<usize>, new_segment: bool) -> usize {
         use crate::executor::stats::memory_stats::event_heap_bytes;
-        let mut bytes = self.head.capacity() * mem::size_of::<Event<B>>()
-            + self.head.iter().map(event_heap_bytes).sum::<usize>()
-            + self.event_guards.capacity() * mem::size_of::<(usize, Arc<EventGuard>)>()
-            + self.event_guards.iter().map(|(_, guard)| guard.heap_bytes(seen)).sum::<usize>();
-        if let Some(projected) = &self.projected {
-            bytes += error_snapshot::Segment::estimated_bytes(projected, seen);
+        let mut bytes = self.event_guards.iter().map(|(_, guard)| guard.heap_bytes(seen)).sum::<usize>();
+        if new_segment {
+            bytes += self.head.capacity() * mem::size_of::<Event<B>>()
+                + self.head.iter().map(event_heap_bytes).sum::<usize>()
+                + self.event_guards.capacity() * mem::size_of::<(usize, Arc<EventGuard>)>();
+            if let Some(projected) = &self.projected {
+                bytes += error_snapshot::Segment::estimated_bytes(projected, seen);
+            }
         }
+        // 共享段的固定载荷只统计一次，每次登记仍检查按需展开的守卫。
         for head in self.head_prefix.iter().chain(&self.sealed_head) {
             if seen.insert(Arc::as_ptr(head) as usize) {
                 bytes += mem::size_of::<TraceHead<B>>()
                     + head.replay_cache.get().map_or(0, arm_replay::TraceHeadReplayCache::heap_bytes)
                     + head.events.capacity() * mem::size_of::<Event<B>>()
                     + head.events.iter().map(event_heap_bytes).sum::<usize>()
-                    + head.event_guards.capacity() * mem::size_of::<(usize, Arc<EventGuard>)>()
-                    + head.event_guards.iter().map(|(_, guard)| guard.heap_bytes(seen)).sum::<usize>();
+                    + head.event_guards.capacity() * mem::size_of::<(usize, Arc<EventGuard>)>();
             }
+            bytes += head.event_guards.iter().map(|(_, guard)| guard.heap_bytes(seen)).sum::<usize>();
         }
         bytes
     }
@@ -7281,7 +7284,7 @@ impl<B: BV> Trace<B> {
 impl<B: BV> Solver<'_, B> {
     pub fn estimated_trace_bytes(&self, seen: &mut HashSet<usize>) -> usize {
         std::mem::size_of_val(&self.trace)
-            + self.trace.estimated_head_bytes(seen)
+            + self.trace.estimated_head_bytes(seen, true)
             + estimated_tail_bytes(&self.trace.tail, seen)
     }
 }

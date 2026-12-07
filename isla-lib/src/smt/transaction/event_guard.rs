@@ -112,19 +112,31 @@ impl EventGuard {
     pub(crate) fn heap_bytes(&self, seen: &mut HashSet<usize>) -> usize {
         let mut bytes = 0;
         let mut current = self;
-        while seen.insert(std::ptr::from_ref(current) as usize) {
-            bytes += 2 * size_of::<usize>() + size_of::<Self>();
+        loop {
+            let new_node = seen.insert(std::ptr::from_ref(current) as usize);
+            if new_node {
+                bytes += 2 * size_of::<usize>() + size_of::<Self>();
+            }
             match current {
-                Self::Expression(exp) => return bytes + exp_heap_bytes(exp),
+                Self::Expression(exp) => {
+                    if new_node {
+                        bytes += exp_heap_bytes(exp);
+                    }
+                    return bytes;
+                }
                 Self::And(outer, inner, cache) => {
-                    bytes += outer.heap_bytes(seen);
+                    if new_node {
+                        bytes += outer.heap_bytes(seen);
+                    }
+                    // 已统计的合取节点也可能在两次登记之间分配展开树。
                     if let Some(exp) = cache.get() {
-                        bytes += size_of::<Exp<Sym>>() + exp_heap_bytes(exp);
+                        if seen.insert(std::ptr::from_ref(exp.as_ref()) as usize) {
+                            bytes += size_of::<Exp<Sym>>() + exp_heap_bytes(exp);
+                        }
                     }
                     current = inner.as_deref().unwrap();
                 }
             }
         }
-        bytes
     }
 }
