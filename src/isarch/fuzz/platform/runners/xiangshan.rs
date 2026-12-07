@@ -171,11 +171,19 @@ impl PlatformRunner for XiangShanRunner {
             );
             let trace_path = directory.join("native-nemu-trace.jsonl");
             let trace = if classify::requires_observation(&classified) {
-                std::fs::read_to_string(&trace_path)
-                    .map_err(|e| format!("读取独立 NEMU 追踪失败：{e}"))?
-                    .lines()
-                    .map(|line| serde_json::from_str(line).expect("独立 NEMU 追踪 JSON 损坏"))
-                    .collect::<Vec<Value>>()
+                match std::fs::read_to_string(&trace_path) {
+                    Ok(content) => content
+                        .lines()
+                        .map(|line| serde_json::from_str(line).expect("独立 NEMU 追踪 JSON 损坏"))
+                        .collect::<Vec<Value>>(),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && !regex::Regex::new(r"ECFG3_NATIVE child_status=0\b").unwrap().is_match(&log) =>
+                    {
+                        vec![]
+                    }
+                    Err(error) => return Err(format!("读取独立 NEMU 追踪失败：{error}")),
+                }
             } else {
                 vec![]
             };
@@ -1455,21 +1463,6 @@ pub(in crate::isarch::fuzz) mod observe {
         trace: &[Value],
         log: &str,
     ) -> Value {
-        assert!(Regex::new(r"ECFG3_NATIVE child_status=0\b").unwrap().is_match(log), "独立 NEMU 子进程未正常完成");
-        let starts: Vec<_> = trace.iter().filter(|entry| entry["event"] == "start").collect();
-        assert_eq!(starts.len(), 1, "NEMU 起点必须唯一");
-        assert_eq!(starts[0]["pc"], symbols["payload_ins"]);
-        assert_eq!(starts[0]["guided_exec"], false);
-        let last = trace.last().expect("独立 NEMU 追踪为空");
-        assert_eq!(last["event"], "step");
-        let names: Vec<_> =
-            symbols.iter().filter(|(_, pc)| Some(**pc) == last["pc"].as_u64()).map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names.len(), 1, "NEMU 出口必须唯一");
-        let symbol = names[0];
-        assert!(
-            symbol == "good_trap_ins" || FAILURE_REASONS.iter().any(|reason| symbol == format!("fail_{reason}_trap")),
-            "NEMU 未到登记出口"
-        );
         let s_return = symbols.get("s_return").copied();
         let payload_cause = |cause, mepc| {
             // 真 S 态正常指令通过固定的 ecall 回到 M 态检查程序。
@@ -1483,15 +1476,7 @@ pub(in crate::isarch::fuzz) mod observe {
                 cause
             }
         };
-        let nemu_cause = payload_cause(last["mcause"].as_u64().expect("独立 NEMU 缺少 cause"), last["mepc"].as_u64());
-        let nemu_agrees = symbol == "good_trap_ins" && expected_cause.is_none_or(|expected| nemu_cause == expected);
-        let mut xs_agrees = if result["agree"] == true {
-            Some(true)
-        } else if result["bucket"] == "dut!=expected" {
-            Some(false)
-        } else {
-            None
-        };
+        let dut_result_observed = matches!(result["bucket"].as_str().unwrap(), "agree" | "dut!=expected");
         let mut xs_cause = if result["abort"] == true {
             Regex::new(r"mcause different at pc = 0x[0-9a-f]+, right = 0x[0-9a-f]+, wrong = 0x([0-9a-f]+)")
                 .unwrap()
@@ -1500,9 +1485,10 @@ pub(in crate::isarch::fuzz) mod observe {
         } else {
             let refs =
                 Regex::new(r"ECFG3_REF pc=0x[0-9a-f]+ mcause=(\d+)(?: mtval=0x[0-9a-f]+ mepc=0x([0-9a-f]+))?").unwrap();
-            let last_ref = refs.captures_iter(log).last().expect("缺少参考寄存器观测");
-            let mepc = last_ref.get(2).map(|pc| u64::from_str_radix(pc.as_str(), 16).unwrap());
-            Some(payload_cause(last_ref[1].parse::<u64>().unwrap(), mepc))
+            refs.captures_iter(log).last().map(|last_ref| {
+                let mepc = last_ref.get(2).map(|pc| u64::from_str_radix(pc.as_str(), 16).unwrap());
+                payload_cause(last_ref[1].parse::<u64>().unwrap(), mepc)
+            })
         };
         let guides = Regex::new(r"ECFG3_GUIDE force=1 cause=(\d+)").unwrap();
         if let Some(guide) = guides.captures_iter(log).last() {
@@ -1516,6 +1502,52 @@ pub(in crate::isarch::fuzz) mod observe {
                 xs_cause = Some(guide_cause);
             }
         }
+        let native_child_status = Regex::new(r"ECFG3_NATIVE child_status=(\d+)\b")
+            .unwrap()
+            .captures_iter(log)
+            .last()
+            .map(|c| c[1].parse::<i64>().unwrap());
+        if native_child_status != Some(0) {
+            let exit_symbol = if native_child_status.is_some() { "native_nonzero_exit" } else { "native_missing" };
+            return json!({"dut_cause":xs_cause,"ref_cause":null,"isla_consistent_side":"unobserved",
+                "native_child_status":native_child_status,"native_exit_symbol":exit_symbol,
+                "native_guided_exec":false,"native_result":trace.last().cloned(),
+                "dut_result_observed":dut_result_observed});
+        }
+        let starts: Vec<_> = trace.iter().filter(|entry| entry["event"] == "start").collect();
+        assert_eq!(starts.len(), 1, "NEMU 起点必须唯一");
+        assert_eq!(starts[0]["pc"], symbols["payload_ins"]);
+        assert_eq!(starts[0]["guided_exec"], false);
+        let last = trace.last().expect("独立 NEMU 追踪为空");
+        assert_eq!(last["event"], "step");
+        let names: Vec<_> =
+            symbols.iter().filter(|(_, pc)| Some(**pc) == last["pc"].as_u64()).map(|(name, _)| name.as_str()).collect();
+        let symbol = match names.as_slice() {
+            [symbol]
+                if *symbol == "good_trap_ins"
+                    || FAILURE_REASONS.iter().any(|reason| *symbol == format!("fail_{reason}_trap")) =>
+            {
+                *symbol
+            }
+            _ => {
+                return json!({"dut_cause":xs_cause,"ref_cause":null,"isla_consistent_side":"unobserved",
+                    "native_child_status":0,"native_exit_symbol":"native_unregistered_exit",
+                    "native_guided_exec":false,"native_result":last,
+                    "dut_result_observed":dut_result_observed});
+            }
+        };
+        if result["abort"] != true {
+            assert!(xs_cause.is_some(), "缺少参考寄存器观测");
+        }
+        let nemu_cause = payload_cause(last["mcause"].as_u64().expect("独立 NEMU 缺少 cause"), last["mepc"].as_u64());
+        let nemu_agrees = symbol == "good_trap_ins" && expected_cause.is_none_or(|expected| nemu_cause == expected);
+        let mut xs_agrees = if result["agree"] == true {
+            Some(true)
+        } else if result["bucket"] == "dut!=expected" {
+            Some(false)
+        } else {
+            None
+        };
         if expected_cause.is_some_and(|expected| xs_cause.is_some_and(|cause| cause != expected)) {
             xs_agrees = Some(false);
         }
@@ -1527,8 +1559,8 @@ pub(in crate::isarch::fuzz) mod observe {
             (Some(false), false) => "neither",
         };
         json!({"dut_cause":xs_cause,"ref_cause":nemu_cause,"isla_consistent_side":side,
-            "native_exit_symbol":symbol,"native_guided_exec":false,"native_result":last,
-            "dut_result_observed":matches!(result["bucket"].as_str().unwrap(),"agree"|"dut!=expected")})
+            "native_child_status":0,"native_exit_symbol":symbol,"native_guided_exec":false,"native_result":last,
+            "dut_result_observed":dut_result_observed})
     }
 
     pub(super) fn finish_with_rules(
