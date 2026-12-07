@@ -52,6 +52,14 @@ pub(super) struct Bank<'ctx> {
     ctx: &'ctx Context,
     models: Vec<Z3_model>,
 }
+
+pub(super) enum ConstantValue {
+    Bool(bool),
+    Bv64(u32, u64),
+    WideBv(u32, Box<CStr>),
+    Enum(EnumMember),
+}
+
 impl<'ctx> Bank<'ctx> {
     #[cfg(test)]
     pub(super) fn len_for_test(&self) -> usize {
@@ -874,6 +882,105 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         })
     }
 
+    pub(super) fn arm_entry_witness(&self) -> Vec<(Sym, ConstantValue)> {
+        if !self.allows_witness_search() {
+            return Vec::new();
+        }
+        let Some(model) = self.stashed_model.or_else(|| self.shadow_witnesses.models.last().copied()) else {
+            return Vec::new();
+        };
+        let z3 = self.ctx.z3_ctx;
+        unsafe {
+            if Z3_model_get_num_funcs(z3, model) != 0 {
+                return Vec::new();
+            }
+            (0..Z3_model_get_num_consts(z3, model))
+                .filter_map(|index| {
+                    let decl = Z3_model_get_const_decl(z3, model, index);
+                    let name = Z3_get_decl_name(z3, decl);
+                    let sym = self.symbol_namer.decode_symbol(self.ctx, name)?;
+                    let sort = Z3_get_range(z3, decl);
+                    let value = Z3_model_get_const_interp(z3, model, decl);
+                    assert!(!value.is_null(), "已枚举的入口见证常量必须有解释");
+                    let concrete = match sort_kind_raw(z3, sort) {
+                        kind if kind == SortKind::Bool as u32 => match Z3_get_bool_value(z3, value) {
+                            Z3_L_TRUE => ConstantValue::Bool(true),
+                            Z3_L_FALSE => ConstantValue::Bool(false),
+                            _ => return None,
+                        },
+                        kind if kind == SortKind::BV as u32 && Z3_is_numeral_ast(z3, value) => {
+                            let width = Z3_get_bv_sort_size(z3, sort);
+                            let mut concrete = 0;
+                            if Z3_get_numeral_uint64(z3, value, &mut concrete) {
+                                ConstantValue::Bv64(width, concrete)
+                            } else {
+                                ConstantValue::WideBv(width, CStr::from_ptr(Z3_get_numeral_string(z3, value)).into())
+                            }
+                        }
+                        kind if kind == SortKind::Datatype as u32 => {
+                            let Ty::Enum(enum_id) = self.sort_type(sort, false)? else { unreachable!() };
+                            let (app, _) = application(z3, value)?;
+                            let constructor = Z3_get_app_decl(z3, app);
+                            let member =
+                                self.enums.enums[&enum_id.to_name()].consts.iter().position(|&c| c == constructor)?;
+                            ConstantValue::Enum(EnumMember { enum_id, member })
+                        }
+                        _ => return None,
+                    };
+                    Some((sym, concrete))
+                })
+                .collect()
+        }
+    }
+
+    pub(super) fn remember_arm_entry_witness(&mut self, values: Vec<(Sym, ConstantValue)>) {
+        if values.is_empty() {
+            return;
+        }
+        let z3 = self.ctx.z3_ctx;
+        unsafe {
+            let model = Z3_mk_model(z3);
+            Z3_model_inc_ref(z3, model);
+            let candidate = ModelCopy { ctx: self.ctx, model };
+            let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+            for (sym, concrete) in values {
+                // 投影或改绑可能移除旧声明。只移交当前入口仍以同一符号声明的常量。
+                let Some(binding) = self.decls.get(&sym).filter(|binding| !binding.is_deferred()) else { continue };
+                let ast = binding.current_ast();
+                let Some((app, kind)) = application(z3, ast.z3_ast) else { continue };
+                if kind != free || Z3_get_app_num_args(z3, app) != 0 {
+                    continue;
+                }
+                let decl = Z3_get_app_decl(z3, app);
+                if self.symbol_namer.decode_symbol(self.ctx, Z3_get_decl_name(z3, decl)) != Some(sym) {
+                    continue;
+                }
+                let sort = Z3_get_range(z3, decl);
+                let value = match concrete {
+                    ConstantValue::Bool(value) if sort_kind_raw(z3, sort) == SortKind::Bool as u32 => {
+                        Ast::mk_bool(self.ctx, value)
+                    }
+                    ConstantValue::Bv64(width, value) if ast.bv_width() == Some(width) => {
+                        Ast::mk_bv_u64(self.ctx, width, value)
+                    }
+                    ConstantValue::WideBv(width, value) if ast.bv_width() == Some(width) => {
+                        owned_ast(self.ctx, Z3_mk_numeral(z3, value.as_ptr(), sort))
+                    }
+                    ConstantValue::Enum(member)
+                        if self.enums.enums.get(&member.enum_id.to_name()).is_some_and(|e| e.sort == sort) =>
+                    {
+                        Ast::mk_enum_member(&self.enums, member.enum_id, member.member)
+                    }
+                    _ => continue,
+                };
+                Z3_add_const_interp(z3, candidate.model, decl, value.z3_ast);
+            }
+            if Z3_model_get_num_consts(z3, candidate.model) != 0 {
+                self.shadow_witnesses.remember(candidate.model);
+            }
+        }
+    }
+
     fn repair_target_witness(&mut self, original: &Ast<'ctx>, target: &Ast<'ctx>) -> bool {
         let current = self.stashed_model;
         let previous = self.shadow_witnesses.models.iter().rev().copied().filter(|&model| Some(model) != current);
@@ -881,6 +988,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let model = candidates.find_map(|source| unsafe {
             if Z3_model_get_num_funcs(self.ctx.z3_ctx, source) != 0 {
                 return None;
+            }
+            // 池中候选可能来自旧约束或另一上下文。即使无需修改目标，也须在副本上补全并核验完整前提。
+            if Some(source) != current && evaluate_bool(self.ctx, source, target.z3_ast, false) != Some(false) {
+                let copy = copy_constants(self.ctx, source);
+                if evaluate_bool(self.ctx, copy.model, original.z3_ast, true) == Some(true) {
+                    return Some(copy);
+                }
             }
             repair_compound(original, source, target.z3_ast)
         });
@@ -1673,6 +1787,61 @@ unsafe fn repair_leaf<'ctx>(
     repair_bv_inequality(goal, source, budget, accept)
 }
 
+/// 识别只由自由常量、零扩展及二次幂缩放构成的操作数。
+unsafe fn scaled_bv_decl(ctx: &Context, mut node: Z3_ast, free: u32) -> Option<(Z3_func_decl, u32)> {
+    let z3 = ctx.z3_ctx;
+    let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, node));
+    let mut shift = 0u32;
+    for _ in 0..16 {
+        let (app, kind) = application(z3, node)?;
+        let arg = |index| Z3_get_app_arg(z3, app, index);
+        match kind {
+            k if k == free && Z3_get_app_num_args(z3, app) == 0 => {
+                return (shift < width).then(|| (Z3_get_app_decl(z3, app), shift));
+            }
+            k if k == DeclKind::ZERO_EXT as u32 => node = arg(0),
+            k if k == DeclKind::BSHL as u32 => {
+                let mut distance = 0;
+                if !Z3_is_numeral_ast(z3, arg(1)) || !Z3_get_numeral_uint64(z3, arg(1), &mut distance) {
+                    return None;
+                }
+                shift = shift.checked_add(distance.try_into().ok()?)?;
+                node = arg(0);
+            }
+            k if k == DeclKind::BMUL as u32 && Z3_get_app_num_args(z3, app) == 2 => {
+                let (factor, operand) = if Z3_is_numeral_ast(z3, arg(0)) { (arg(0), arg(1)) } else { (arg(1), arg(0)) };
+                if !Z3_is_numeral_ast(z3, factor) {
+                    return None;
+                }
+                let text = CStr::from_ptr(Z3_get_numeral_string(z3, factor));
+                let factor = num_bigint::BigUint::parse_bytes(text.to_bytes(), 10).expect("位向量乘数应为十进制整数");
+                let distance = factor.trailing_zeros()?;
+                if factor.bits() != distance + 1 {
+                    return None;
+                }
+                shift = shift.checked_add(distance.try_into().ok()?)?;
+                node = operand;
+            }
+            k if k == DeclKind::CONCAT as u32 => {
+                let mut operand = None;
+                for index in 0..Z3_get_app_num_args(z3, app) {
+                    let part = arg(index);
+                    if Z3_is_numeral_ast(z3, part) && CStr::from_ptr(Z3_get_numeral_string(z3, part)) == c"0" {
+                        if operand.is_some() {
+                            shift = shift.checked_add(Z3_get_bv_sort_size(z3, Z3_get_sort(z3, part)))?;
+                        }
+                    } else if operand.replace(part).is_some() {
+                        return None;
+                    }
+                }
+                node = operand?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 unsafe fn repair_bv_inequality<'ctx>(
     goal: &Ast<'ctx>,
     source: Z3_model,
@@ -1697,12 +1866,7 @@ unsafe fn repair_bv_inequality<'ctx>(
     };
     let lhs = Z3_get_app_arg(z3, app, 0);
     let rhs = Z3_get_app_arg(z3, app, 1);
-    // z3-sys 的旧枚举缺少新增运算，未解释声明的编号以实际加载的 Z3 为准。
-    static UNINTERPRETED: OnceLock<u32> = OnceLock::new();
-    let uninterpreted = *UNINTERPRETED.get_or_init(|| {
-        let probe = owned_ast(ctx, Z3_mk_fresh_const(z3, c"witness".as_ptr(), Z3_get_sort(z3, lhs)));
-        application(z3, probe.z3_ast).expect("自由常量必须是 Z3 应用节点").1
-    });
+    let uninterpreted = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
     // 广度优先遍历两侧，先访问直接作为操作数的常量。
     let mut pending = VecDeque::from([lhs, rhs]);
     let mut seen = HashSet::new();
@@ -1736,7 +1900,21 @@ unsafe fn repair_bv_inequality<'ctx>(
         }
     }
 
-    for decl in declarations {
+    let mut try_value = |decl, mut value: Ast<'ctx>, budget: &mut usize| {
+        *budget = budget.checked_sub(1)?;
+        if !value.simplify() {
+            return None;
+        }
+        assert!(Z3_is_numeral_ast(z3, value.z3_ast), "位向量试值化简后必须是数值");
+        let copy = copy_constants(ctx, source);
+        Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
+        if evaluate_bool(ctx, copy.model, goal.z3_ast, false) == Some(true) {
+            accept(copy, budget)
+        } else {
+            None
+        }
+    };
+    for &decl in &declarations {
         let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
         let zero = Ast::mk_bv_u64(ctx, width, 0);
         let one = Ast::mk_bv_u64(ctx, width, 1);
@@ -1752,18 +1930,55 @@ unsafe fn repair_bv_inequality<'ctx>(
                 [Some(zero), Some(all_ones), Some(one), Some(sign_bit)]
             }
         };
-        for mut value in values.into_iter().flatten() {
-            *budget = budget.checked_sub(1)?;
-            if !value.simplify() {
+        for value in values.into_iter().flatten() {
+            if let Some(result) = try_value(decl, value, budget) {
+                return Some(result);
+            }
+            if *budget == 0 || program_control::stopping() {
                 return None;
             }
-            assert!(Z3_is_numeral_ast(z3, value.z3_ast), "位向量边界值化简后必须是数值");
-            let copy = copy_constants(ctx, source);
-            Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
-            if evaluate_bool(ctx, copy.model, goal.z3_ast, false) == Some(true) {
-                if let Some(result) = accept(copy, budget) {
-                    return Some(result);
-                }
+        }
+    }
+
+    for (operand, other) in [(lhs, rhs), (rhs, lhs)] {
+        let Some((decl, shift)) = scaled_bv_decl(ctx, operand, uninterpreted) else { continue };
+        let mut concrete = std::ptr::null_mut();
+        if !z3_timeout::program_call(z3, || Z3_model_eval(z3, source, other, false, &mut concrete))? {
+            continue;
+        }
+        if !Z3_is_numeral_ast(z3, concrete) {
+            continue;
+        }
+        let other = owned_ast(ctx, concrete);
+        let other_width = other.bv_width().expect("比较的对端必须是位向量");
+        let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
+        let shifted = if shift == 0 { other } else { other.mk_bvlshr(&Ast::mk_bv_u64(ctx, other_width, shift.into())) };
+        let boundary = if width < other_width { shifted.extract(width - 1, 0) } else { shifted };
+        let one = Ast::mk_bv_u64(ctx, width, 1);
+        for value in [boundary.clone(), boundary.mk_bvsub(&one), boundary.mk_bvadd(&one)] {
+            if let Some(result) = try_value(decl, value, budget) {
+                return Some(result);
+            }
+            if *budget == 0 || program_control::stopping() {
+                return None;
+            }
+        }
+    }
+
+    for decl in declarations {
+        let current = Z3_model_get_const_interp(z3, source, decl);
+        if current.is_null() || !Z3_is_numeral_ast(z3, current) {
+            continue;
+        }
+        let current = owned_ast(ctx, current);
+        let width = current.bv_width().expect("求解模型中的当前值必须是位向量");
+        let one = Ast::mk_bv_u64(ctx, width, 1);
+        for value in [current.mk_bvsub(&one), current.mk_bvadd(&one)] {
+            if let Some(result) = try_value(decl, value, budget) {
+                return Some(result);
+            }
+            if *budget == 0 || program_control::stopping() {
+                return None;
             }
         }
     }

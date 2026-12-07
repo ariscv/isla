@@ -180,6 +180,7 @@ struct Mark {
 pub(crate) struct ArmEntry<B> {
     checkpoint: Checkpoint<B>,
     proven_complement: Option<Sym>,
+    witness: Vec<(Sym, witness_shadow::ConstantValue)>,
 }
 
 impl<B> ArmEntry<B> {
@@ -190,7 +191,7 @@ impl<B> ArmEntry<B> {
 
 impl<B> From<Checkpoint<B>> for ArmEntry<B> {
     fn from(checkpoint: Checkpoint<B>) -> Self {
-        Self { checkpoint, proven_complement: None }
+        Self { checkpoint, proven_complement: None, witness: Vec::new() }
     }
 }
 
@@ -200,7 +201,11 @@ impl<B: BV> Solver<'_, B> {
         let proven = self.validates_candidates()
             && !self.region_queries_deferred()
             && self.knowledge.both == Some((condition, self.knowledge.version));
-        ArmEntry { checkpoint: self.arm_entry_checkpoint(), proven_complement: proven.then_some(condition) }
+        ArmEntry {
+            witness: self.arm_entry_witness(),
+            checkpoint: self.arm_entry_checkpoint(),
+            proven_complement: proven.then_some(condition),
+        }
     }
 }
 
@@ -435,6 +440,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
 
     pub(crate) fn restore_entry(&mut self, entry: ArmEntry<B>) -> (&mut Solver<'ctx, B>, usize) {
         let (_, visited) = self.restore(entry.checkpoint);
+        self.solver.remember_arm_entry_witness(entry.witness);
         if let Some(condition) = entry.proven_complement {
             // 已安装的断言和仍缓冲的断言在改绑时可能采用不同绑定。
             // 撤销日志覆盖复用前缀和本轮重放新增的事件。

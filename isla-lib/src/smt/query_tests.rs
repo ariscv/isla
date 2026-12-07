@@ -2665,6 +2665,136 @@ fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
 }
 
 #[test]
+fn arm_entry_witness_is_verified_before_use() {
+    in_default_process("arm_entry_witness_is_verified_before_use", || {
+        let info = SourceLoc::unknown();
+        let eq = |a, b| Eq(Box::new(a), Box::new(b));
+        let both = |a, b| And(Box::new(a), Box::new(b));
+        for from_bank in [false, true] {
+            let (entry, flag, field, wide, choice, wide_value, member) = {
+                let ctx = Context::new(Config::new());
+                let mut parent = Solver::<B64>::new(&ctx);
+                let flag = parent.declare_const(Ty::Bool, info);
+                let field = parent.declare_bitvector(8, info);
+                let wide = parent.declare_bitvector(129, info);
+                let kind = parent.get_enum(Name::from_u32(58), 2);
+                let choice = parent.declare_const(Ty::Enum(kind), info);
+                let member = EnumMember { enum_id: kind, member: 1 };
+                let mut bits = vec![false; 129];
+                bits[128] = true;
+                bits[1] = true;
+                let wide_value = Bits(bits);
+                parent.assert(Var(flag));
+                let seed = both(eq(Var(field), smtlib::bits64(7, 8)), eq(Var(wide), wide_value.clone()));
+                assert_eq!(parent.check_sat_with(&both(seed, eq(Var(choice), Enum(member))), info), Sat);
+                if from_bank {
+                    parent.clear_stashed_model();
+                }
+                (parent.complementary_arm_entry(flag), flag, field, wide, choice, wide_value, member)
+            };
+            std::thread::spawn(move || {
+                let ctx = Context::new(Config::new());
+                let mut replay = ArmReplay::new(&ctx);
+                let (worker, _) = replay.restore_entry(entry);
+                assert!(!worker.has_stashed_model());
+                assert!(!worker.last_check_sat);
+                let tx = worker.start_transaction_with_guard(Some(Var(flag)));
+                let target = both(eq(Var(wide), wide_value), eq(Var(choice), Enum(member)));
+                let before = z3_timeout::test_query_count();
+                assert_eq!(worker.check_sat_with_for_bool(&target, info), Sat);
+                assert_eq!(z3_timeout::test_query_count() - before, 0);
+                assert_eq!(worker.cached_bool_value(&target).unwrap(), Some(true));
+                assert_eq!(worker.cached_bool_value(&eq(Var(field), smtlib::bits64(7, 8))).unwrap(), Some(true));
+                worker.rollback_transaction(tx);
+                replay.finish();
+            })
+            .join()
+            .unwrap();
+        }
+    });
+}
+
+#[test]
+fn arm_entry_witness_does_not_bypass_conflicting_buffered_assertions() {
+    in_default_process("arm_entry_witness_does_not_bypass_conflicting_buffered_assertions", || {
+        let info = SourceLoc::unknown();
+        let eq = |field, value| Eq(Box::new(Var(field)), Box::new(smtlib::bits64(value, 8)));
+        let (entry, flag, field) = {
+            let ctx = Context::new(Config::new());
+            let mut parent = Solver::<B64>::new(&ctx);
+            let flag = parent.declare_const(Ty::Bool, info);
+            let field = parent.declare_bitvector(8, info);
+            parent.assert(Var(flag));
+            assert_eq!(parent.check_sat_with(&eq(field, 7), info), Sat);
+            (parent.complementary_arm_entry(flag), flag, field)
+        };
+        let ctx = Context::new(Config::new());
+        let mut replay = ArmReplay::new(&ctx);
+        let (worker, _) = replay.restore_entry(entry);
+        assert!(!worker.has_stashed_model());
+        assert!(!worker.last_check_sat);
+        let tx = worker.start_transaction_with_guard(Some(Var(flag)));
+        worker.assert(eq(field, 8));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(worker.check_sat_with_for_bool(&eq(field, 7), info), Unsat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert!(!worker.has_stashed_model());
+        worker.rollback_transaction(tx);
+        replay.finish();
+    });
+}
+
+#[test]
+fn repair_bv_inequality_uses_relative_scaled_boundary() {
+    in_default_process("repair_bv_inequality_uses_relative_scaled_boundary", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let bv = |width, value| Box::new(smtlib::bits64(value, width));
+        let var = |sym| Box::new(Var(sym));
+        let eq = |sym, width, value| Eq(var(sym), bv(width, value));
+        for branch in [false, true] {
+            for form in 0..4 {
+                let mut solver = Solver::<B64>::new(&ctx);
+                let x = solver.declare_bitvector(8, info);
+                let width = if form == 0 { 8 } else { 10 };
+                let y = solver.declare_bitvector(width, info);
+                solver.assert(Bvuge(var(x), bv(8, 8)));
+                solver.assert(Bvult(var(x), bv(8, 12)));
+                let (x_term, y_value) = match form {
+                    0 => (var(x), 10),
+                    1 => (Box::new(Concat(var(x), bv(2, 0))), 41),
+                    2 => (Box::new(Bvshl(Box::new(ZeroExtend(2, var(x))), bv(10, 2))), 41),
+                    3 => (Box::new(Bvmul(bv(10, 4), Box::new(ZeroExtend(2, var(x))))), 41),
+                    _ => unreachable!(),
+                };
+                let tx = solver.start_transaction();
+                solver.assert(eq(y, width, y_value));
+                assert_eq!(solver.check_sat_with(&eq(x, 8, 8), info), Sat);
+                let goal = Bvugt(x_term, var(y));
+                let before = z3_timeout::test_query_count();
+                let check = |solver: &mut Solver<B64>| {
+                    if branch {
+                        solver.check_sat_with_for_branch(&goal, info, true).unwrap()
+                    } else {
+                        solver.check_sat_with_for_bool(&goal, info)
+                    }
+                };
+                assert_eq!(check(&mut solver), Sat);
+                assert_eq!(z3_timeout::test_query_count() - before, 0, "分支={branch}，形态={form}");
+                assert_eq!(solver.cached_bool_value(&eq(x, 8, 11)).unwrap(), Some(true));
+                let blocked = solver.start_transaction();
+                solver.assert(Bvult(var(x), bv(8, 11)));
+                let before = z3_timeout::test_query_count();
+                assert_eq!(check(&mut solver), Unsat);
+                assert_eq!(z3_timeout::test_query_count() - before, 1);
+                solver.rollback_transaction(blocked);
+                solver.rollback_transaction(tx);
+            }
+        }
+    });
+}
+
+#[test]
 fn repair_bv_inequality_proves_unsigned_and_signed_comparisons_without_z3() {
     in_default_process("repair_bv_inequality_proves_unsigned_and_signed_comparisons_without_z3", || {
         let ctx = Context::new(Config::new());
