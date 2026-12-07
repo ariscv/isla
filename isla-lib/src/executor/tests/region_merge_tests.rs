@@ -3381,7 +3381,8 @@ fn merge_enumeration_按需语料保持守卫集合与规范类号() {
     let context = Context::new(Config::new());
     let mut solver = Solver::new(&context);
     let mut frame = make_frame(vec![Instr::End]);
-    let [root, child, coupled, fixed] = [(); 4].map(|()| solver.declare_const(smtlib::Ty::Bool, info()));
+    let [root, child_input, coupled, fixed] = [(); 4].map(|()| solver.declare_const(smtlib::Ty::Bool, info()));
+    let child = solver.define_const(Not(Box::new(Var(child_input))), info());
     solver.assert(Eq(Box::new(Var(root)), Box::new(Var(coupled))));
     solver.assert(Var(fixed));
     for (id, parent_record, arm, condition) in
@@ -3404,10 +3405,15 @@ fn merge_enumeration_按需语料保持守卫集合与规范类号() {
             memory_reads: Default::default(),
         });
     }
-    let expected = ["0001", "1011", "1111"];
-    for (bounded_class_dfs, class_limit) in
-        [(false, None), (true, None), (true, Some(1)), (true, Some(2)), (true, Some(3)), (true, Some(4))]
-    {
+    let all = &[("0001", 0), ("1011", 1), ("1111", 2)][..];
+    for (bounded_class_dfs, class_limit, expected, truncated) in [
+        (false, None, all, false),
+        (true, None, all, false),
+        (true, Some(1), &[("0001", 0)], true),
+        (true, Some(2), &[("0001", 0), ("1011", 1)], true),
+        (true, Some(3), &[("0001", 0), ("1011", 1), ("1111", 2)], true),
+        (true, Some(4), all, false),
+    ] {
         let mut limits = ExecutionLimits::default();
         limits.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: true,
@@ -3419,7 +3425,7 @@ fn merge_enumeration_按需语料保持守卫集合与规范类号() {
         };
         let state = TaskState::new().with_execution_limits(limits);
         let output = frame.enumerate_merges(&mut solver, &state, &shared, &Val::Unit).unwrap().unwrap();
-        let mut classes = output["guard_classes"]
+        let classes = output["guard_classes"]
             .as_array()
             .unwrap()
             .iter()
@@ -3431,19 +3437,8 @@ fn merge_enumeration_按需语料保持守卫集合与规范类号() {
                 (vector, class["class_id"].as_u64().unwrap())
             })
             .collect::<Vec<_>>();
-        let count = class_limit.unwrap_or(expected.len()).min(expected.len());
-        assert_eq!(classes.len(), count);
-        assert!(classes.iter().enumerate().all(|(id, class)| class.1 == id as u64));
-        classes.sort_unstable();
-        assert!(classes.windows(2).all(|pair| pair[0].0 != pair[1].0));
-        assert!(classes.iter().all(|(vector, _)| expected.contains(&vector.as_str())));
-        if count == expected.len() {
-            assert_eq!(classes.iter().map(|(vector, _)| vector.as_str()).collect::<Vec<_>>(), expected);
-        }
-        if !bounded_class_dfs {
-            assert!(classes.iter().enumerate().all(|(rank, class)| class.1 == rank as u64));
-        }
-        assert_eq!(output["path_truncated"], class_limit.is_some_and(|limit| limit <= expected.len()));
+        assert_eq!(classes.iter().map(|(vector, id)| (vector.as_str(), *id)).collect::<Vec<_>>(), expected);
+        assert_eq!(output["path_truncated"], truncated);
     }
 }
 
@@ -3490,10 +3485,8 @@ fn merge_enumeration_首个守卫类的求解次数不随守卫记录增长() {
         assert_eq!(output["path_truncated"], true);
         crate::smt::thread_smt_check_count() - before
     };
-    let small = checks(1);
-    let large = checks(96);
-    assert_eq!(large, small, "首个代表求解不应额外查询每条守卫记录");
-    assert!((1..=6).contains(&large), "首个代表求解次数为 {large}");
+    assert_eq!(checks(1), 6);
+    assert_eq!(checks(96), 6);
 }
 
 #[test]

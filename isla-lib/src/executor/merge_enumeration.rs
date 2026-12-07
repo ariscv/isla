@@ -462,6 +462,18 @@ impl<B: BV> MergeEnumeration<'_, B> {
         }
         // 一次取回所有裸守卫，再按父链规范化；不为每个守卫单独抽取模型。
         let packed_guards = packed_guards(records);
+        let read_guard_bits = |model: &mut Model<B>| -> Result<String, ExecError> {
+            packed_guards
+                .as_ref()
+                .map_or_else(|| Ok(String::new()), |packed| Ok(bits_text(&model.get_exp(packed)?.unwrap_exp())))
+        };
+        let ordered_parents = if config.bounded_class_dfs {
+            let positions: HashMap<_, _> =
+                order.iter().enumerate().map(|(position, index)| (records[*index].record_id, position)).collect();
+            order.iter().map(|index| parent_arm(&records[*index]).map(|(id, side)| (positions[&id], side))).collect()
+        } else {
+            Vec::new()
+        };
         let bit_predicates: Vec<_> = bits
             .iter()
             .map(|(symbol, bit)| {
@@ -667,7 +679,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
             } else {
                 vec![(Bool(true), 0)]
             };
-            while let Some((class_prefix, guard_depth)) = pending.pop() {
+            while let Some((mut class_prefix, guard_depth)) = pending.pop() {
                 if Some(total) == partition_cap {
                     break;
                 }
@@ -682,17 +694,57 @@ impl<B: BV> MergeEnumeration<'_, B> {
                     path_truncated = true;
                     break;
                 }
+                let last_requested_class = config.bounded_class_dfs && Some(total + 1) == path_cap;
+                if config.bounded_class_dfs {
+                    let mut raw = {
+                        let mut model = Model::new(solver);
+                        model.set_complete_model(true);
+                        read_guard_bits(&mut model)?
+                    };
+                    let mut selected: Vec<(bool, bool)> = Vec::with_capacity(order.len());
+                    let mut fixed = HashSet::new();
+                    for (position, index) in order.iter().copied().enumerate() {
+                        let active = ordered_parents[position].is_none_or(|(parent, side)| {
+                            let (active, value) = selected[parent];
+                            active && value == side
+                        });
+                        let mut value = active && raw.as_bytes()[2 + index] == b'1';
+                        if active && fixed.insert(records[index].condition) && position >= guard_depth {
+                            let guard = Var(records[index].condition);
+                            let negative = And(Box::new(class_prefix.clone()), Box::new(Not(Box::new(guard.clone()))));
+                            // 模型已经见证 false 时直接扩展。只有模型取 true 时才探测 false。
+                            if value {
+                                let queried = std::time::Instant::now();
+                                let feasible = satisfiable(solver, &negative)?;
+                                sat_time += queried.elapsed();
+                                sat_checks += 1;
+                                if feasible {
+                                    value = false;
+                                    let mut model = Model::new(solver);
+                                    model.set_complete_model(true);
+                                    raw = read_guard_bits(&mut model)?;
+                                }
+                            }
+                            if value {
+                                class_prefix = And(Box::new(class_prefix), Box::new(guard));
+                            } else {
+                                if !last_requested_class {
+                                    pending.push((And(Box::new(class_prefix), Box::new(guard)), position + 1));
+                                }
+                                class_prefix = negative;
+                            }
+                        }
+                        selected.push((active, value));
+                    }
+                }
                 // 分区内先按 false/true 顺序展开守卫，确保 path_cap 截取规范前缀。
                 // 这样类内上限很大时，预计数也不会遍历超过本分区的路径预算。
                 if partition.is_some() {
                     let mut model = Model::new(solver);
                     model.set_complete_model(true);
-                    let raw = packed_guards
-                        .as_ref()
-                        .map(|packed| model.get_exp(packed).map(|value| bits_text(&value.unwrap_exp())))
-                        .transpose()?;
+                    let raw = read_guard_bits(&mut model)?;
                     drop(model);
-                    let guards = normalize_guards(records, &order, raw.as_deref().unwrap_or(""));
+                    let guards = normalize_guards(records, &order, &raw);
                     let mut split = None;
                     for (position, index) in order.iter().enumerate() {
                         if position >= guard_depth && guards.active[position] && split_guards[*index] {
@@ -712,7 +764,6 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 let mut solution_count = 0;
                 let mut class_exported = 0;
                 let mut truncated = false;
-                let last_requested_class = config.bounded_class_dfs && Some(total + 1) == path_cap;
                 // 一级叶子的 Sat 缓存直接用于第一个解，class_cap=1 只创建一次模型。
                 let mut candidate = Some((class_prefix, 0));
                 let mut remaining = Vec::<(Formula<Sym>, usize)>::new();
@@ -721,18 +772,13 @@ impl<B: BV> MergeEnumeration<'_, B> {
                     let mut model = Model::new(solver);
                     model.set_complete_model(true);
                     if solution_count == 0 {
-                        let raw = if let Some(packed) = &packed_guards {
-                            bits_text(&model.get_exp(packed)?.unwrap_exp())
-                        } else {
-                            String::new()
-                        };
+                        let raw = read_guard_bits(&mut model)?;
                         // 当前模型已证明沿其取值的全部后续分支可行，直接走到叶子。
                         // 相反分支压栈，后续从最深未访问前缀开始 Sat 剪枝。
                         let guards = normalize_guards(records, &order, &raw);
                         assignment = guards.values;
                         active_guards = guards.active;
-                        // 类预算将在本次导出用完时，无需构造剩余守卫的前缀。
-                        if partition.is_none() && !last_requested_class {
+                        if partition.is_none() && !config.bounded_class_dfs {
                             for (position, index) in order.iter().enumerate().skip(guard_depth) {
                                 if active_guards[position] && split_guards[*index] {
                                     let condition = Var(records[*index].condition);

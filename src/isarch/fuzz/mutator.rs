@@ -3,6 +3,7 @@ use super::{corpus::ClassIdentity, Mutator};
 use crate::isarch::{resident::ResidentPath, target::Target};
 use isla_lib::{
     bitvector::BV,
+    error::ExecError,
     executor::samples::{mutation::PathMutator, Sample},
     ir::SharedState,
     smt::{Context, Model, Solver},
@@ -38,44 +39,53 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             changes: RefCell::new(Vec::new()),
         }
     }
-}
-impl<B: BV> Mutator for SolverMutator<'_, '_, '_, B> {
-    fn mutate(&self, parent: &Sample, record: &Value, rng: &mut ChaCha8Rng) -> Sample {
-        self.try_mutate(parent, record, rng).expect("目标类当前可变字段的取值已耗尽")
-    }
-    fn try_mutate(&self, parent: &Sample, record: &Value, rng: &mut ChaCha8Rng) -> Option<Sample> {
+
+    pub(super) fn generate(
+        &self,
+        parent: &Sample,
+        record: &Value,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<Option<Sample>, ExecError> {
         let identity: ClassIdentity = serde_json::from_value(record["target_identity"].clone()).unwrap();
         assert_eq!(identity.path_signature, self.path.signature);
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
-        let changed = mutator
-            .generate(
-                &self.path.path,
-                &mut solver,
-                self.shared,
-                parent,
-                &identity.guard_vector,
-                record["operator"] == "B",
-                &mut || rng.next_u64(),
-            )
-            .expect("求解器变异失败");
+        let changed = mutator.generate(
+            &self.path.path,
+            &mut solver,
+            self.shared,
+            parent,
+            &identity.guard_vector,
+            record["operator"] == "B",
+            &mut || rng.next_u64(),
+        )?;
         if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
             eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
         }
-        changed.map(|changed| {
-            *self.changes.borrow_mut() = changed.changes;
-            let mut sample = changed.sample;
-            sample.isa_state =
-                crate::isarch::samples::isa_state(self.target, &sample, &mut Model::new(&solver), self.shared)
-                    .expect("变异前态展示失败");
-            sample.sample_id = record["sample_id"].as_u64().unwrap();
-            sample.path_signature = 0;
-            sample.class_id = None;
-            sample.post_registers.clear();
-            sample.post_memory.clear();
-            sample.result = Value::Null;
-            sample.ret_val.clear();
-            sample
-        })
+        let Some(changed) = changed else {
+            return Ok(None);
+        };
+        *self.changes.borrow_mut() = changed.changes;
+        let mut sample = changed.sample;
+        sample.isa_state =
+            crate::isarch::samples::isa_state(self.target, &sample, &mut Model::new(&solver), self.shared)?;
+        sample.sample_id = record["sample_id"].as_u64().unwrap();
+        sample.path_signature = 0;
+        sample.class_id = None;
+        sample.post_registers.clear();
+        sample.post_memory.clear();
+        sample.result = Value::Null;
+        sample.ret_val.clear();
+        Ok(Some(sample))
+    }
+}
+
+impl<B: BV> Mutator for SolverMutator<'_, '_, '_, B> {
+    fn mutate(&self, parent: &Sample, record: &Value, rng: &mut ChaCha8Rng) -> Sample {
+        self.try_mutate(parent, record, rng).expect("目标类当前可变字段的取值已耗尽")
+    }
+
+    fn try_mutate(&self, parent: &Sample, record: &Value, rng: &mut ChaCha8Rng) -> Option<Sample> {
+        self.generate(parent, record, rng).expect("求解器变异失败")
     }
 }

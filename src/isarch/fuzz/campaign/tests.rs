@@ -1,10 +1,11 @@
 use super::*;
-use crate::isarch::fuzz::KnownBugPolicy;
+use crate::isarch::{fuzz::KnownBugPolicy, target::PreStateCtx};
 use isla_lib::{
     bitvector::b64::B64,
     executor::samples::SamplePath,
     ir::{Symtab, Val},
-    smt::{checkpoint, Config, Context, Solver},
+    smt::{checkpoint, Config, Context, SmtResult, Solver, Sym},
+    source_loc::SourceLoc,
 };
 use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
@@ -64,7 +65,7 @@ fn campaign_producer_panic_broadcasts_stop_before_join() {
     let stop = ProducerStop::default();
     std::thread::scope(|scope| {
         let producer = scope.spawn(|| {
-            let _guard = ProducerStopGuard::new(&stop);
+            let _guard = CampaignStopGuard::new(&stop, "producer-panic");
             panic!("测试生产者异常");
         });
         wait_until(|| stop.requested.load(Ordering::SeqCst), "生产者异常后必须先广播停止，避免 join 等待其他生产者");
@@ -195,8 +196,79 @@ fn campaign_reaches_available_class_after_more_than_256_candidate_misses() {
     )) {
         return;
     }
+    let timing = check_candidate_history("long-candidate-gap", 258, Some(258), false);
+    assert_eq!(timing["exhausted_requests"], 257);
+    assert_eq!(timing["stop_reason"], "budget-exhausted");
+}
+
+#[test]
+fn campaign_exhausts_history_after_its_only_mutant_without_budget() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_exhausts_history_after_its_only_mutant_without_budget"
+    )) {
+        return;
+    }
+    let timing = check_candidate_history("history-exhausted", 1, None, false);
+    assert_eq!(timing["solver_attempts"], 2);
+    assert_eq!(timing["exhausted_requests"], 1);
+    assert_eq!(timing["stop_reason"], "candidates-exhausted");
+    assert_eq!(timing["cancelled"], false);
+}
+
+#[test]
+fn campaign_producer_smt_inherits_the_callers_stop_domain() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_producer_smt_inherits_the_callers_stop_domain"
+    )) {
+        return;
+    }
+    let _control = program_control::ProgramControl::install();
+    let timing = check_candidate_history("stop-during-model-eval", 1, None, true);
+    assert_eq!(timing["solver_attempts"], 1);
+    assert_eq!(timing["exhausted_requests"], 0);
+    assert_eq!(timing["stop_reason"], "signal");
+    assert_eq!(timing["stop_signal"], "SIGINT");
+    assert_eq!(timing["cancelled"], true);
+}
+
+struct StopOnModelEvaluation {
+    pre_state: PreStateCtx<B64>,
+    bindings: [(String, Sym); 1],
+}
+
+impl Target<B64> for StopOnModelEvaluation {
+    fn arch_name(&self) -> &'static str {
+        "测试"
+    }
+    fn xlen_name(&self) -> &'static str {
+        "测试"
+    }
+    fn xlen(&self) -> &'static str {
+        "64"
+    }
+    fn reg_list(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn pre_state(&self) -> &PreStateCtx<B64> {
+        &self.pre_state
+    }
+    fn pre_state_mut(&mut self) -> &mut PreStateCtx<B64> {
+        &mut self.pre_state
+    }
+    fn model_bindings(&self) -> &[(String, Sym)] {
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Error(SmtError::ProgramStopped));
+        &self.bindings
+    }
+}
+
+fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, stop_on_model: bool) -> Value {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/long-candidate-gap");
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit").join(case);
     std::fs::create_dir_all(&output).unwrap();
     let options = Options {
         mode: Mode::Campaign,
@@ -206,7 +278,7 @@ fn campaign_reaches_available_class_after_more_than_256_candidate_misses() {
         mutations: None,
         output,
         random_seed: 0,
-        budget: Some(258),
+        budget,
         fuzz_producers: Some(1),
         class_limit: None,
         control_percent: 0,
@@ -219,12 +291,10 @@ fn campaign_reaches_available_class_after_more_than_256_candidate_misses() {
     let context = Context::new(Config::new());
     let (mut corpus, mut paths, mut facts) = (Vec::new(), Vec::new(), Vec::new());
     let mut classes = BTreeMap::new();
-    for id in 0..258 {
+    for id in 0..class_count {
         let mut solver = Solver::<B64>::new(&context);
-        let value = if id == 257 {
-            Val::Symbolic(
-                solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, isla_lib::source_loc::SourceLoc::unknown()),
-            )
+        let value = if id == class_count - 1 {
+            Val::Symbolic(solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, SourceLoc::unknown()))
         } else {
             Val::Bool(false)
         };
@@ -261,6 +331,12 @@ fn campaign_reaches_available_class_after_more_than_256_candidate_misses() {
         };
         classes.insert(identity, (0, id));
     }
+    let Val::Symbolic(symbol) = paths.last().unwrap().path.result else {
+        panic!("最后一条路径必须有可变异的父本")
+    };
+    let normal_target = crate::isarch::target::RV64::default();
+    let stopping_target = StopOnModelEvaluation { pre_state: PreStateCtx::new(), bindings: [("value".into(), symbol)] };
+    let target: &dyn Target<B64> = if stop_on_model { &stopping_target } else { &normal_target };
     let (samples, records, _, timing) = run(
         &options,
         &corpus,
@@ -269,16 +345,20 @@ fn campaign_reaches_available_class_after_more_than_256_candidate_misses() {
         &paths,
         &facts,
         &shared,
-        &crate::isarch::target::RV64::default(),
+        target,
         &mut NoModel,
         &mut LogFeedback::default(),
         1,
     );
-    assert_eq!(timing["exhausted_requests"], 257);
-    assert_eq!(timing["stop_reason"], "budget-exhausted");
-    assert_eq!(samples.len(), 1);
-    assert_eq!(samples[0].pre_registers["value"], json!({"bool":true}));
-    assert_eq!(records[0]["parent_sample_id"], 257);
+    if stop_on_model {
+        assert!(samples.is_empty());
+        assert!(records.is_empty());
+    } else {
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].pre_registers["value"], json!({"bool":true}));
+        assert_eq!(records[0]["parent_sample_id"], class_count - 1);
+    }
+    timing
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool, message: &str) {
@@ -315,13 +395,18 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     let identity =
         ClassIdentity { scenario_config_id: options.scenario.clone(), path_signature: 123, guard_vector: "0".into() };
     let directory = Directory { classes: BTreeMap::from([(identity.clone(), (0, 0))]) };
-    let schedule = Mutex::new(Schedule {
-        entries: vec![Vec::new()],
-        coverage: CoverageFeedback::default(),
-        hits: vec![0],
-        weighted: FeedbackScheduler::new(vec![1.0], None),
-        baseline: ClassScheduler::new(1, None),
-    });
+    let schedule = CampaignSchedule {
+        state: Mutex::new(Schedule {
+            entries: vec![Vec::new()],
+            coverage: CoverageFeedback::default(),
+            hits: vec![0],
+            weighted: FeedbackScheduler::new(vec![1.0], None),
+            baseline: ClassScheduler::new(1, None),
+            pending: samples.len(),
+            idle_producers: Vec::new(),
+        }),
+        changed: Condvar::new(),
+    };
     let mut feedback = LogFeedback::default();
     let mut results = Results {
         samples: Vec::new(),
@@ -410,10 +495,10 @@ fn no_feedback_rotates_among_entries_in_the_same_class() {
             children_new_disagreements: 0,
         })
         .collect::<Vec<_>>();
-    assert_eq!(select_corpus_entry(&entries, None), 1);
+    assert_eq!(select_corpus_entry(&entries, None, |_| true), Some(1));
     let mut entries = entries;
     entries[1].selections += 1;
-    assert_eq!(select_corpus_entry(&entries, None), 2);
+    assert_eq!(select_corpus_entry(&entries, None, |_| true), Some(2));
 }
 
 #[test]
@@ -438,6 +523,8 @@ fn corpus_lineage_groups_known_bug_seed_entry_and_children() {
         hits: vec![0],
         weighted: FeedbackScheduler::new(vec![1.0], None),
         baseline: ClassScheduler::new(1, None),
+        pending: 0,
+        idle_producers: Vec::new(),
     };
     let known_bug = Feature {
         identity: identity.clone(),
@@ -488,6 +575,8 @@ fn corpus_lineage_does_not_count_fast_path_miss() {
         hits: vec![0],
         weighted: FeedbackScheduler::new(vec![1.0], None),
         baseline: ClassScheduler::new(1, None),
+        pending: 0,
+        idle_producers: Vec::new(),
     };
 
     record_child_lineage(&mut schedule, Some((0, 0)), None);
@@ -514,6 +603,8 @@ fn corpus_lineage_does_not_count_recorded_control() {
         hits: vec![0],
         weighted: FeedbackScheduler::new(vec![1.0], None),
         baseline: ClassScheduler::new(1, None),
+        pending: 0,
+        idle_producers: Vec::new(),
     };
     let feature = Feature { identity, buckets: ["bucket".into()].into_iter().collect(), potential: 1, mismatch: None };
 
