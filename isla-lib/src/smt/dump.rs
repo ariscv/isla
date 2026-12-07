@@ -381,13 +381,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn benchmark_to_smt2(&mut self, assumption: Option<&Exp<Sym>>) -> String {
         self.sync_arm_entry_z3();
         let assumption_ast = assumption.map(|assumption| self.translate_exp(assumption));
+        let assertion_asts: Vec<_> = self.native_assertion_asts().collect();
         unsafe {
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, self.z3_solver);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            let assertion_count = Z3_ast_vector_size(self.ctx.z3_ctx, assertions);
-            let assertion_asts: Vec<Z3_ast> =
-                (0..assertion_count).map(|index| Z3_ast_vector_get(self.ctx.z3_ctx, assertions, index)).collect();
-            let formula = match assertion_asts.len() {
+            let assertion_count = assertion_asts.len().try_into().expect("SMT 导出的断言数超出 Z3 接口");
+            let formula = match assertion_count {
                 0 => Z3_mk_true(self.ctx.z3_ctx),
                 1 => assertion_asts[0],
                 _ => Z3_mk_and(self.ctx.z3_ctx, assertion_count, assertion_asts.as_ptr()),
@@ -410,7 +407,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             );
             assert!(!output.is_null(), "Z3_benchmark_to_smtlib_string returned null");
             let result = CStr::from_ptr(output).to_string_lossy().into_owned();
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
             result
         }
     }
@@ -494,41 +490,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    /// 用原查询solver的全部断言与真实assumptions装配新solver；不重新翻译/命名/建Context。
-    pub(super) fn diagnostic_fresh_query(
-        &self,
-        original: Z3_solver,
-        assumptions: &[Z3_ast],
-        timeout_ms: u32,
-    ) -> serde_json::Value {
+    /// 用原查询的完整逻辑前提装配同一 Context 中的求解器。
+    pub(super) fn diagnostic_fresh_query(&self, assertions: &[Z3_ast], timeout_ms: u32) -> serde_json::Value {
         let setup = std::time::Instant::now();
-        let config = super::SMT_CONFIG.get().expect("诊断前必须初始化SMT");
+        let query = self.query_from_assertions(assertions);
+        query.set_timeout_ms(timeout_ms);
+        let fresh = query.z3_solver;
         unsafe {
-            let fresh = super::new_z3_solver(
-                self.ctx.z3_ctx,
-                config.tactic.as_c_str(),
-                self.seed.value().map(|seed| (config.seed_param, seed)),
-            );
-            let params = Z3_mk_params(self.ctx.z3_ctx);
-            Z3_params_inc_ref(self.ctx.z3_ctx, params);
-            Z3_params_set_uint(
-                self.ctx.z3_ctx,
-                params,
-                Z3_mk_string_symbol(self.ctx.z3_ctx, b"timeout\0".as_ptr().cast()),
-                timeout_ms,
-            );
-            Z3_solver_set_params(self.ctx.z3_ctx, fresh, params);
-            Z3_params_dec_ref(self.ctx.z3_ctx, params);
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, original);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            let count = Z3_ast_vector_size(self.ctx.z3_ctx, assertions);
-            for i in 0..count {
-                Z3_solver_assert(self.ctx.z3_ctx, fresh, Z3_ast_vector_get(self.ctx.z3_ctx, assertions, i));
-            }
-            for assumption in assumptions {
-                Z3_solver_assert(self.ctx.z3_ctx, fresh, *assumption);
-            }
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
             let before = self.diagnostic_solver_stats(fresh);
             let setup_ms = setup.elapsed().as_secs_f64() * 1000.0;
             let started = std::time::Instant::now();
@@ -541,8 +509,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             } else {
                 String::new()
             };
-            Z3_solver_dec_ref(self.ctx.z3_ctx, fresh);
-            serde_json::json!({"result":if result==Z3_L_TRUE {"sat"} else if result==Z3_L_FALSE {"unsat"} else {"unknown"},"check_milliseconds":wall_ms,"setup_milliseconds":setup_ms,"statistics_before":before,"statistics_after":after,"reason_unknown":reason,"timeout_ms":timeout_ms,"seed":self.seed.value(),"assertions":count as usize + assumptions.len(),"scopes":0,"same_context":true,"same_ast":true})
+            serde_json::json!({"result":if result==Z3_L_TRUE {"sat"} else if result==Z3_L_FALSE {"unsat"} else {"unknown"},"check_milliseconds":wall_ms,"setup_milliseconds":setup_ms,"statistics_before":before,"statistics_after":after,"reason_unknown":reason,"timeout_ms":timeout_ms,"seed":self.seed.value(),"assertions":assertions.len(),"scopes":0,"same_context":true,"same_ast":true})
         }
     }
 }

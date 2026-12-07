@@ -239,12 +239,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         unsafe {
             let incremental = Z3_mk_solver(self.ctx.z3_ctx);
             Z3_solver_inc_ref(self.ctx.z3_ctx, incremental);
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, original);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            for index in 0..Z3_ast_vector_size(self.ctx.z3_ctx, assertions) {
-                Z3_solver_assert(self.ctx.z3_ctx, incremental, Z3_ast_vector_get(self.ctx.z3_ctx, assertions, index));
+            for assertion in self.native_assertion_asts() {
+                Z3_solver_assert(self.ctx.z3_ctx, incremental, assertion);
             }
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
             self.z3_solver = incremental;
         }
         self.last_check_sat = false;
@@ -343,25 +340,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.sat = sat;
             self.clear_stashed_model();
             self.last_check_sat = false;
-            if !lazy {
+            let scope = if lazy {
+                Some(condition)
+            } else {
                 self.sync_arm_entry_z3();
-                unsafe {
-                    let native_scope = crate::executor::stats::region_cost::Scope::enter(
-                        crate::executor::stats::region_cost::Category::NativeScope,
-                    );
-                    let _ = &native_scope;
-
-                    Z3_solver_push(self.ctx.z3_ctx, self.z3_solver);
-                    crate::executor::stats::region_cost::count(
-                        crate::executor::stats::region_cost::Category::ReplayAssert,
-                        1,
-                        0,
-                    );
-                    Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, condition.z3_ast);
-                }
-            }
+                let native_scope = crate::executor::stats::region_cost::Scope::enter(
+                    crate::executor::stats::region_cost::Category::NativeScope,
+                );
+                let _ = &native_scope;
+                unsafe { Z3_solver_push(self.ctx.z3_ctx, self.z3_solver) };
+                crate::executor::stats::region_cost::count(
+                    crate::executor::stats::region_cost::Category::ReplayAssert,
+                    1,
+                    0,
+                );
+                self.assert_native(condition);
+                None
+            };
             self.transaction_choice_guards.push(choice_guard);
-            self.transaction_condition_scopes.push(if lazy { Some(condition) } else { None });
+            self.transaction_condition_scopes.push(scope);
             self.transaction_conditions.push(self.savepoints.last().unwrap().guard.clone().unwrap());
             if let Some(prefix) = &mut self.finite_prefix {
                 prefix.guards_changed(self.transaction_conditions.len());
@@ -415,6 +412,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let _ = &native_scope;
                     Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1)
                 }
+                self.native_assertions.pop().expect("原生作用域必须有臂条件断言");
             }
             self.transaction_conditions.pop().unwrap();
             self.transaction_choice_guards.pop().unwrap();
@@ -533,6 +531,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let depth = self.transaction_depth();
         let events_len = self.transaction_events.len();
+        let native_len = self.native_assertions.len();
         // 翻译条件也可能 panic，必须一并纳入清理范围。
         drop(cost_scope);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -564,6 +563,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let _ = &native_scope;
                 Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1)
             }
+            self.native_assertions.truncate(native_len);
         }
         self.transaction_conditions.pop().unwrap();
         self.transaction_choice_guards.pop().unwrap();
@@ -610,6 +610,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let _ = &native_scope;
                     Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1)
                 }
+                self.native_assertions.pop().expect("原生作用域必须有臂条件断言");
             }
             self.transaction_conditions.pop().unwrap();
             self.transaction_choice_guards.pop().unwrap();

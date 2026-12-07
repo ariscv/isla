@@ -807,23 +807,9 @@ impl Token {
     }
 }
 impl<'ctx, B: BV> Solver<'ctx, B> {
-    pub(super) fn with_witness_terms<T>(
-        &self,
-        solver: Z3_solver,
-        assumptions: &[Z3_ast],
-        run: impl FnOnce(&[Z3_ast]) -> T,
-    ) -> T {
-        unsafe {
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, solver);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            let mut terms = (0..Z3_ast_vector_size(self.ctx.z3_ctx, assertions))
-                .map(|i| Z3_ast_vector_get(self.ctx.z3_ctx, assertions, i))
-                .collect::<Vec<_>>();
-            terms.extend_from_slice(assumptions);
-            let result = run(&terms);
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
-            result
-        }
+    pub(super) fn with_witness_terms<T>(&self, assumptions: &[Z3_ast], run: impl FnOnce(&[Z3_ast]) -> T) -> T {
+        let (terms, _) = self.region_query_complete(assumptions, false);
+        run(&terms)
     }
 
     fn install_witness(&mut self, mut model: ModelCopy<'ctx>) {
@@ -837,7 +823,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(super) fn witness_formula(&self, assumptions: &[Z3_ast]) -> Ast<'ctx> {
-        self.with_witness_terms(self.z3_solver, assumptions, |terms| unsafe {
+        self.with_witness_terms(assumptions, |terms| unsafe {
             owned_ast(self.ctx, Z3_mk_and(self.ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr()))
         })
     }
@@ -1398,8 +1384,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
         // 用主求解器的断言及完整假设，以与实际快速检查相同的顺序求值。
-        let evaluation =
-            self.with_witness_terms(self.z3_solver, assumptions, |terms| self.shadow_witnesses.evaluate(terms));
+        let evaluation = self.with_witness_terms(assumptions, |terms| self.shadow_witnesses.evaluate(terms));
         let purpose = crate::executor::stats::region_progress::query_label();
         Some(Token { probe: Probe::Depth0 { source, operation, purpose }, evaluation, started: Instant::now() })
     }
@@ -1417,8 +1402,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return false;
         }
         let metadata = crate::executor::stats::region_progress::query_metadata();
-        let (evaluation, model) = self
-            .with_witness_terms(self.z3_solver, assumptions, |terms| self.shadow_witnesses.prove(terms, entry_branch));
+        let (evaluation, model) =
+            self.with_witness_terms(assumptions, |terms| self.shadow_witnesses.prove(terms, entry_branch));
         let Some(model) = model else {
             return false;
         };
@@ -1440,12 +1425,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         true
     }
-    pub(super) fn shadow_probe(&self, solver: Z3_solver, assumptions: &[Z3_ast]) -> Option<Token> {
+    pub(super) fn shadow_probe(&self, assumptions: &[Z3_ast]) -> Option<Token> {
         if !shadow_enabled() && !local_shadow_enabled() {
             return None;
         }
         let metadata = crate::executor::stats::region_progress::query_metadata()?;
-        self.with_witness_terms(solver, assumptions, |terms| {
+        self.with_witness_terms(assumptions, |terms| {
             let evaluation = self.shadow_witnesses.evaluate(terms);
             let local_completion =
                 local_shadow_enabled().then(|| self.shadow_witnesses.local_completion(terms, 10, self.stashed_model).0);

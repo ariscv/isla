@@ -34,26 +34,8 @@ impl<B: BV> Solver<'_, B> {
     }
 
     fn observation_assertions(&self) -> (Vec<Ast<'_>>, bool) {
-        let ctx = self.ctx.z3_ctx;
-        let entry = &self.arm_entry_z3;
-        let mut roots = if entry.dirty.get() {
-            self.observe_arm_entry_assertions()
-        } else {
-            unsafe {
-                let assertions = Z3_solver_get_assertions(ctx, self.z3_solver);
-                Z3_ast_vector_inc_ref(ctx, assertions);
-                let mut roots = (0..Z3_ast_vector_size(ctx, assertions))
-                    .map(|i| {
-                        let z3_ast = Z3_ast_vector_get(ctx, assertions, i);
-                        Z3_inc_ref(ctx, z3_ast);
-                        Ast { ctx: self.ctx, z3_ast }
-                    })
-                    .collect::<Vec<_>>();
-                Z3_ast_vector_dec_ref(ctx, assertions);
-                roots.extend(entry.assumptions());
-                roots
-            }
-        };
+        let mut roots = self.observe_arm_entry_assertions();
+        roots.extend(self.native_assertions.iter().cloned());
         roots.extend(self.transaction_condition_scopes.iter().flatten().cloned());
         let mut complete = true;
         for event in self.transaction_events.iter().map(Arc::as_ref) {

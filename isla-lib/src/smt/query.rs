@@ -279,6 +279,27 @@ pub(super) struct RegionQuery<'ctx> {
     base_len: usize,
 }
 
+impl<'ctx> RegionQuery<'ctx> {
+    fn with_base<B: BV>(solver: &Solver<'ctx, B>, base: &[Z3_ast]) -> Self {
+        let ctx = solver.ctx;
+        let config = SMT_CONFIG.get().unwrap();
+        unsafe {
+            let z3_solver = new_z3_solver(
+                ctx.z3_ctx,
+                config.tactic.as_c_str(),
+                solver.seed.value().map(|seed| (config.seed_param, seed)),
+            );
+            if !base.is_empty() {
+                let conjunction =
+                    Z3_mk_and(ctx.z3_ctx, base.len().try_into().expect("基础断言数超出Z3接口"), base.as_ptr());
+                Z3_solver_assert(ctx.z3_ctx, z3_solver, conjunction);
+            }
+            let prefix = base.iter().map(|&ast| witness_shadow::owned_ast(ctx, ast)).collect();
+            Self { ctx, z3_solver, prefix, base_len: base.len() }
+        }
+    }
+}
+
 #[cfg(test)]
 impl<'ctx> RegionQuery<'ctx> {
     pub(super) fn empty_for_test(ctx: &'ctx Context) -> Self {
@@ -545,7 +566,12 @@ impl Drop for QuerySolver<'_> {
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
-    pub(super) fn query_solver(&mut self, assumptions: &[Z3_ast], snapshot_requested: bool) -> QuerySolver<'ctx> {
+    pub(super) fn query_solver(
+        &mut self,
+        assumptions: &[Z3_ast],
+        path_len: usize,
+        snapshot_requested: bool,
+    ) -> QuerySolver<'ctx> {
         if crate::executor::stats::region_progress::needs_footprint() {
             self.profile_query_footprint(assumptions);
         }
@@ -556,41 +582,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let native_snapshot = snapshot_requested && crate::config::RegionOptions::current().native_snapshot;
         if config.tactic == Tactic::Default
             && !native_snapshot
-            && (snapshot_requested || self.floating_point_seen.get())
             && !self.incremental_checks
             && self.transaction_depth() > 0
+            && (snapshot_requested
+                || self.floating_point_seen.get()
+                || large_query_dag(self.ctx.z3_ctx, &assumptions[..path_len]))
         {
-            // 小查询原来已经在主solver上增量执行，不另建上下文。
-            // 只复用原来会新建快照的查询；主solver全部断言（含活动臂）＋全部缓冲断言及本次条件。
-            // 不做切片、不删约束；目标条件也是可撤销的最后一层，不能泄漏到下次查询。
+            // 路径前提先进入基础层，Z3 可以在首次 push 前化简完整前缀。仅活动臂
+            // 和目标随查询撤销；基础层变化时释放上次位爆破的搜索状态。
             unsafe {
-                let (complete, _) = self.region_query_complete(assumptions, true);
-                let reusable = self.region_query.get_or_insert_with(|| RegionQuery {
-                    ctx: self.ctx,
-                    z3_solver: new_z3_solver(
-                        self.ctx.z3_ctx,
-                        config.tactic.as_c_str(),
-                        self.seed.value().map(|seed| (config.seed_param, seed)),
-                    ),
-                    prefix: Vec::new(),
-                    base_len: 0,
+                let (complete, stable_len) = self.region_query_complete(assumptions, true);
+                let mut common = self.region_query.as_ref().map_or(0, |query| {
+                    query.prefix.iter().zip(&complete).take_while(|(old, new)| old.z3_ast == **new).count()
                 });
-                // 同一Context中AST已驻留，旧前缀持有引用，指针相等就是同一公式。
-                let mut common =
-                    reusable.prefix.iter().zip(&complete).take_while(|(old, new)| old.z3_ast == **new).count();
-                if common < reusable.base_len {
-                    // 已固化前提因回滚或符号改绑而变化；旧基础不能局部pop，完整重建当前查询。
-                    let fresh = new_z3_solver(
-                        self.ctx.z3_ctx,
-                        config.tactic.as_c_str(),
-                        self.seed.value().map(|seed| (config.seed_param, seed)),
-                    );
-                    Z3_solver_dec_ref(self.ctx.z3_ctx, reusable.z3_solver);
-                    reusable.z3_solver = fresh;
-                    reusable.prefix.clear();
-                    reusable.base_len = 0;
-                    common = 0;
+                if self.region_query.as_ref().is_none_or(|query| query.base_len != stable_len || common < stable_len) {
+                    self.region_query = Some(RegionQuery::with_base(self, &complete[..stable_len]));
+                    common = stable_len;
                 }
+                let reusable = self.region_query.as_mut().unwrap();
                 let remove = reusable.prefix.len() - common;
                 if remove > 0 {
                     Z3_solver_pop(
@@ -671,7 +680,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
-        self.with_witness_terms(self.z3_solver, assumptions, |assertions| unsafe {
+        self.with_witness_terms(assumptions, |assertions| unsafe {
             // 无额外目标的完整检查，按全部断言的共享 DAG 判断规模。
             if target.is_none() && !large_query_dag(ctx, assertions) {
                 return None;
@@ -686,7 +695,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 同 Context、同配置和种子，复制完整逻辑式。
     pub(super) fn independent_query(&self, assumptions: &[Z3_ast]) -> QuerySolver<'ctx> {
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
-        self.with_witness_terms(self.z3_solver, assumptions, |assertions| unsafe {
+        self.with_witness_terms(assumptions, |assertions| unsafe {
             let z3_solver = new_z3_solver(
                 self.ctx.z3_ctx,
                 config.tactic.as_c_str(),
@@ -711,13 +720,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         assert!(assumptions.len() >= buffered, "查询必须包含全部缓冲断言");
+        let mut context: Vec<_> = self.native_assertion_asts().collect();
+        let active = context.len();
+        context.extend_from_slice(&assumptions[..buffered]);
         unsafe {
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, self.z3_solver);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            let active = Z3_ast_vector_size(self.ctx.z3_ctx, assertions);
-            let mut context =
-                (0..active).map(|i| Z3_ast_vector_get(self.ctx.z3_ctx, assertions, i)).collect::<Vec<_>>();
-            context.extend_from_slice(&assumptions[..buffered]);
             let (context_nodes, context_truncated) = self.profile_ast_nodes(context);
             let (goal_nodes, goal_truncated) = self.profile_ast_nodes(assumptions[buffered..].to_vec());
             crate::executor::stats::region_progress::footprint(serde_json::json!({
@@ -726,7 +732,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 "context_ast_dag_nodes":context_nodes,"context_ast_truncated":context_truncated,
                 "goal_ast_dag_nodes":goal_nodes,"goal_ast_truncated":goal_truncated,
                 "note":"每轮第一条真实查询之前；bytes为Rust表达式载荷，nodes分别为原始树/展开DAG；不等于Z3/RSS字节"}));
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
         }
         drop(timer);
     }
@@ -994,7 +999,7 @@ mod tests {
         let goal = solver.translate_exp(&Exp::Var(target));
         let mut assumptions = pending.iter().map(|a| a.z3_ast).collect::<Vec<_>>();
         assumptions.push(goal.z3_ast);
-        let query = solver.query_solver(&assumptions, true);
+        let query = solver.query_solver(&assumptions, pending.len(), true);
         assert!(
             unsafe { Z3_solver_get_num_scopes(context.z3_ctx, query.z3_solver) } <= 1,
             "25条已提交前提应固化为一个基础断言，只给当前目标保留scope"
@@ -1063,9 +1068,10 @@ mod tests {
         solver.assert(Exp::Not(Box::new(Exp::Var(x))));
         let pending = solver.transaction_assertions();
         let assumptions = pending.iter().map(|ast| ast.z3_ast).collect::<Vec<_>>();
-        let query = solver.query_solver(&assumptions, false);
+        let query = solver.query_solver(&assumptions, pending.len(), false);
         let before = solver.diagnostic_solver_stats(query.z3_solver);
-        let replay = solver.diagnostic_fresh_query(query.z3_solver, query.assumptions(&assumptions), 1000);
+        let (assertions, _) = solver.region_query_complete(&assumptions, false);
+        let replay = solver.diagnostic_fresh_query(&assertions, 1000);
         assert_eq!(replay["result"], "unsat", "缓冲断言不得漏掉");
         assert_eq!(replay["assertions"], 3, "父断言、活动臂、缓冲断言都必须复制");
         assert_eq!(replay["scopes"], 0, "新solver应在首次check前完整装配且不push");
@@ -1124,7 +1130,7 @@ mod tests {
         let goal = solver.translate_exp(&Exp::Var(target));
         let mut assumptions = pending.iter().map(|a| a.z3_ast).collect::<Vec<_>>();
         assumptions.push(goal.z3_ast);
-        let query = solver.query_solver(&assumptions, true);
+        let query = solver.query_solver(&assumptions, pending.len(), true);
         assert_eq!(
             unsafe { Z3_solver_get_num_scopes(context.z3_ctx, query.z3_solver) },
             0,
@@ -1152,43 +1158,33 @@ mod tests {
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
+    pub(super) fn native_assertion_asts(&self) -> impl Iterator<Item = Z3_ast> + '_ {
+        self.arm_entry_z3.installed_assertions().chain(self.native_assertions.iter().map(|ast| ast.z3_ast))
+    }
+
     /// 辅助查询的完整前提。按稳定前缀排序时，先放稳定断言，再放当前臂和目标。
     /// 活动guard必须留在可撤销后缀，不能被固化成跨臂事实。
     pub(super) fn region_query_complete(&self, assumptions: &[Z3_ast], stable_order: bool) -> (Vec<Z3_ast>, usize) {
-        let entry_assumptions = self.arm_entry_z3.assumptions();
-        unsafe {
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, self.z3_solver);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            let published = (0..Z3_ast_vector_size(self.ctx.z3_ctx, assertions))
-                .map(|i| Z3_ast_vector_get(self.ctx.z3_ctx, assertions, i))
-                .collect::<Vec<_>>();
-            let mut complete = Vec::with_capacity(published.len() + assumptions.len());
-            let stable_len;
-            if stable_order {
-                let guards = self.transaction_condition_scopes.iter().filter(|scope| scope.is_none()).count();
-                assert!(published.len() >= guards, "每个活动guard必须对应一个主solver断言");
-                let buffered = entry_assumptions.len()
-                    + self
-                        .transaction_events
-                        .iter()
-                        .map(Arc::as_ref)
-                        .filter(|event| matches!(event, Event::Smt(Def::Assert(_), ..)))
-                        .count();
-                assert!(assumptions.len() >= buffered, "区域查询不能缺缓冲断言");
-                let parent = published.len() - guards;
-                complete.extend_from_slice(&published[..parent]);
-                complete.extend_from_slice(&assumptions[..buffered]);
-                stable_len = complete.len();
-                complete.extend_from_slice(&published[parent..]);
-                complete.extend_from_slice(&assumptions[buffered..]);
-            } else {
-                complete.extend_from_slice(&published);
-                complete.extend_from_slice(assumptions);
-                stable_len = complete.len();
-            }
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
-            (complete, stable_len)
+        // 零层检查返回 Unknown 后，Z3 可能只公开预处理产生的子目标。
+        let mut complete: Vec<_> = self.native_assertion_asts().collect();
+        if !stable_order {
+            complete.extend_from_slice(assumptions);
+            let len = complete.len();
+            return (complete, len);
         }
+        let guards = self.transaction_condition_scopes.iter().filter(|scope| scope.is_none()).count();
+        assert!(self.native_assertions.len() >= guards, "每个原生臂条件必须对应一个主求解器断言");
+        let buffered = self.arm_entry_z3.assumptions().len()
+            + self
+                .transaction_events
+                .iter()
+                .filter(|event| matches!(event.as_ref(), Event::Smt(Def::Assert(_), ..)))
+                .count();
+        assert!(assumptions.len() >= buffered, "区域查询不能缺缓冲断言");
+        let parent = complete.len() - guards;
+        complete.splice(parent..parent, assumptions[..buffered].iter().copied());
+        complete.extend_from_slice(&assumptions[buffered..]);
+        (complete, parent + buffered)
     }
 
     /// 只在成功提交的迭代合并边界调用；辅助solver的逻辑前提不变，执行solver/trace不变。
@@ -1200,28 +1196,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let pending = self.transaction_assertions();
         let assumptions = pending.iter().map(|a| a.z3_ast).collect::<Vec<_>>();
         let (complete, stable_len) = self.region_query_complete(&assumptions, true);
-        let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
         unsafe {
             let before_scopes =
                 Z3_solver_get_num_scopes(self.ctx.z3_ctx, self.region_query.as_ref().unwrap().z3_solver);
-            let fresh = new_z3_solver(
-                self.ctx.z3_ctx,
-                config.tactic.as_c_str(),
-                self.seed.value().map(|seed| (config.seed_param, seed)),
-            );
-            if stable_len > 0 {
-                let base =
-                    Z3_mk_and(self.ctx.z3_ctx, stable_len.try_into().expect("基础断言数超出Z3接口"), complete.as_ptr());
-                Z3_solver_assert(self.ctx.z3_ctx, fresh, base);
-            }
-            let prefix = complete[..stable_len]
-                .iter()
-                .map(|a| {
-                    Z3_inc_ref(self.ctx.z3_ctx, *a);
-                    Ast { ctx: self.ctx, z3_ast: *a }
-                })
-                .collect();
-            self.region_query = Some(RegionQuery { ctx: self.ctx, z3_solver: fresh, prefix, base_len: stable_len });
+            let query = RegionQuery::with_base(self, &complete[..stable_len]);
+            let fresh = query.z3_solver;
+            self.region_query = Some(query);
             if crate::executor::stats::region_progress::enabled() {
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 static ROWS: AtomicUsize = AtomicUsize::new(0);

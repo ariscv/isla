@@ -60,6 +60,104 @@ fn floating_prefix(solver: &mut Solver<B64>) {
 }
 
 #[test]
+fn region_query_keeps_original_assertions_after_depth_zero_unknown() {
+    in_default_process("region_query_keeps_original_assertions_after_depth_zero_unknown", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let a = solver.declare_const(Ty::Bool, info);
+        let x = solver.declare_bitvector(8, info);
+        let y = solver.declare_bitvector(8, info);
+        solver.assert(Var(a));
+        solver.assert_eq(Bvmul(Box::new(Var(x)), Box::new(Var(y))), smtlib::bits64(127, 8));
+        unsafe {
+            let params = Z3_mk_params(ctx.z3_ctx);
+            Z3_params_inc_ref(ctx.z3_ctx, params);
+            // 主求解器在消去 a 后耗尽资源，区域查询使用独立的预算。
+            Z3_params_set_uint(ctx.z3_ctx, params, Z3_mk_string_symbol(ctx.z3_ctx, c"rlimit".as_ptr()), 80);
+            Z3_solver_set_params(ctx.z3_ctx, solver.z3_solver, params);
+            Z3_params_dec_ref(ctx.z3_ctx, params);
+            assert_eq!(Z3_solver_get_num_scopes(ctx.z3_ctx, solver.z3_solver), 0);
+        }
+        let first = solver.check_sat(info);
+        assert!(matches!(first, Error(SmtError::Z3Timeout(_))), "{first:?}");
+        assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 0));
+
+        let tx = solver.start_transaction();
+        assert_eq!(solver.check_sat_with_for_range(&Not(Box::new(Var(a))), info), Unsat);
+        assert!(solver.region_query.is_some(), "必须经由区域辅助求解器检查");
+        solver.rollback_transaction(tx);
+    });
+}
+
+#[test]
+fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
+    in_default_process("heavy_arm_suffix_checks_do_not_accumulate_main_solver_search", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&ctx);
+        let guard = parent.declare_const(smtlib::Ty::Bool, info);
+        let input = parent.declare_bitvector(16, info);
+        let divisor = parent.declare_bitvector(16, info);
+        let word = |n| smtlib::bits64(n, 16);
+        parent.assert_eq(Var(input), word(100));
+        parent.assert_eq(Var(divisor), word(2));
+        let branch = parent.declare_const(Ty::Bool, info);
+        let base = parent.arm_entry_checkpoint();
+        parent.assert(Var(branch));
+        // 构造超过旧入口保留窗口的约束，各除法共享同一个符号除数。
+        for i in 0..48 {
+            let sum = Bvadd(Box::new(Var(input)), Box::new(word(i)));
+            parent.assert_eq(Bvsdiv(Box::new(sum), Box::new(Var(divisor))), word((100 + i) / 2));
+        }
+        let full = parent.arm_entry_checkpoint();
+        let mut replay = ArmReplay::new(&ctx);
+        let mut previous = None;
+        for side in [true, false, true] {
+            let (solver, _) = replay.restore(full.clone());
+            let pending = solver.transaction_assertions();
+            assert!(pending.is_empty(), "入口的路径前提必须在检查前成为基础断言");
+            assert_eq!(unsafe { Z3_solver_get_num_scopes(ctx.z3_ctx, solver.z3_solver) }, 0);
+            let tx =
+                solver.start_transaction_with_guard(Some(if side { Var(guard) } else { Not(Box::new(Var(guard))) }));
+            assert_eq!(solver.check_sat(info), Sat);
+            assert_eq!(Model::new(solver).get_var(guard).unwrap().unwrap_exp(), Bool(side));
+            assert_eq!(Model::new(solver).get_var(branch).unwrap().unwrap_exp(), Bool(true));
+            assert_eq!(solver.check_sat_with(&entry_eq(Var(input), word(99)), info), Unsat);
+            assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1));
+            // 正文另有缓冲前提时，完整快照要保留入口、活动臂及全部缓冲断言。
+            let buffered = solver.declare_const(Ty::Bool, info);
+            solver.assert(Var(buffered));
+            for i in 0..48 {
+                let sum = Bvadd(Box::new(Var(input)), Box::new(word(i)));
+                solver.assert_eq(Bvsdiv(Box::new(sum), Box::new(Var(divisor))), word((100 + i) / 2));
+            }
+            assert_eq!(solver.check_sat_with(&Not(Box::new(Var(buffered))), info), Unsat);
+            let (checked, assumptions) = z3_timeout::last_solver_query();
+            assert_ne!(checked, solver.z3_solver as usize, "重型缓冲前提不能反复在主求解器中位爆破");
+            assert_eq!(assumptions, 0);
+            assert_eq!(solver.check_sat(info), Sat);
+            assert_eq!(Model::new(solver).get_var(buffered).unwrap().unwrap_exp(), Bool(true));
+            solver.rollback_transaction(tx);
+            previous = Some(solver.query_solver(&[], 0, false));
+            replay.finish();
+        }
+        // 保留旧求解器的引用，确保地址比较不受原生分配器复用影响。
+        let previous = previous.unwrap();
+        let (solver, _) = replay.restore(base);
+        assert_ne!(solver.z3_solver, previous.z3_solver, "回退入口必须更换原生求解器");
+        drop(previous);
+        assert!(solver.transaction_assertions().is_empty());
+        let stats = solver.diagnostic_solver_stats(solver.z3_solver);
+        assert_eq!(stats["assertions"], 2);
+        assert!(!stats["text"].as_str().unwrap().contains(":num-checks"), "回退入口应释放上一个入口的搜索状态");
+        assert_eq!(solver.check_sat_with(&Not(Box::new(Var(branch))), info), Sat);
+        assert_eq!(Model::new(solver).get_var(branch).unwrap().unwrap_exp(), Bool(false));
+        replay.finish();
+    });
+}
+
+#[test]
 fn default_bitvector_queries_keep_original_backend() {
     in_default_process("default_bitvector_queries_keep_original_backend", || {
         let context = Context::new(Config::new());
@@ -184,7 +282,7 @@ fn default_snapshot_keeps_context_configuration_and_explicit_seed() {
         seeded.assert(Neq(Box::new(Var(byte)), Box::new(smtlib::bits64(0, 8))));
         let mut values = Vec::new();
         for _ in 0..3 {
-            let query = seeded.query_solver(&[], false);
+            let query = seeded.query_solver(&[], 0, false);
             drop(query);
             assert_eq!(seeded.check_sat(info), Sat);
             values.push(Model::new(&seeded).get_var(byte).unwrap().unwrap_exp());
@@ -760,10 +858,10 @@ fn default_region_queries_reuse_complete_prefix_without_leaking_assumptions() {
         let pending = solver.transaction_assertions();
         let mut assumptions = pending.iter().map(|ast| ast.z3_ast).collect::<Vec<_>>();
         assumptions.push(positive.z3_ast);
-        let first = solver.query_solver(&assumptions, true);
+        let first = solver.query_solver(&assumptions, pending.len(), true);
         assert_eq!(unsafe { Z3_solver_check(context.z3_ctx, first.z3_solver) }, Z3_L_TRUE);
         *assumptions.last_mut().unwrap() = negative.z3_ast;
-        let second = solver.query_solver(&assumptions, true);
+        let second = solver.query_solver(&assumptions, pending.len(), true);
         assert_eq!(first.z3_solver, second.z3_solver, "同一完整前缀的区域查询必须复用solver");
         assert_eq!(
             unsafe { Z3_solver_check(context.z3_ctx, second.z3_solver) },
@@ -1789,10 +1887,10 @@ fn region_exit_sat_lowering_keeps_ineligible_queries_native() {
                 // 直接装入原生公式，单独检验类型判定，避免浮点标记也选择独立求解器。
                 let mut floating = Solver::<B64>::new(&ctx);
                 floating_prefix(&mut floating);
-                floating.with_witness_terms(floating.z3_solver, &[], |terms| unsafe {
-                    let [term] = terms else { panic!("浮点前提必须恰有一条断言") };
-                    Z3_solver_assert(ctx.z3_ctx, solver.z3_solver, *term);
-                });
+                let [term] = floating.native_assertions.as_slice() else {
+                    panic!("浮点前提必须恰有一条断言")
+                };
+                solver.assert_native(term.clone());
             }
             let check = |solver: &mut Solver<B64>| {
                 let before = z3_timeout::test_query_count();
@@ -2087,15 +2185,15 @@ fn entry_sat_lowering_keeps_small_incremental_and_outside_fragment_queries() {
             };
             if let Some(extra) = extra {
                 unsafe {
-                    let ctx = ctx.z3_ctx;
                     use std::ptr::null;
                     // z3-sys 0.5 将该函数的返回类型声明成了 Z3_ast。
+                    let z3 = ctx.z3_ctx;
                     let terms =
-                        Z3_parse_smtlib2_string(ctx, extra.as_ptr(), 0, null(), null(), 0, null(), null()).cast();
-                    Z3_ast_vector_inc_ref(ctx, terms);
-                    assert_eq!(Z3_ast_vector_size(ctx, terms), 1);
-                    Z3_solver_assert(ctx, solver.z3_solver, Z3_ast_vector_get(ctx, terms, 0));
-                    Z3_ast_vector_dec_ref(ctx, terms);
+                        Z3_parse_smtlib2_string(z3, extra.as_ptr(), 0, null(), null(), 0, null(), null()).cast();
+                    Z3_ast_vector_inc_ref(z3, terms);
+                    assert_eq!(Z3_ast_vector_size(z3, terms), 1);
+                    solver.assert_native(witness_shadow::owned_ast(&ctx, Z3_ast_vector_get(z3, terms, 0)));
+                    Z3_ast_vector_dec_ref(z3, terms);
                 }
             }
             if premise == "浮点" {

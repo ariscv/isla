@@ -89,7 +89,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             conditions.push(if required { term } else { term.mk_not() });
         }
         let (name, query, assumptions) = if let Some(exception) = &divisor_exception {
-            let query = self.with_witness_terms(self.z3_solver, transaction, |terms| {
+            let query = self.with_witness_terms(transaction, |terms| {
                 let small: Vec<_> = terms
                     .iter()
                     .copied()
