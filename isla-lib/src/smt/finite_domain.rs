@@ -507,9 +507,13 @@ impl<'ctx> Ast<'ctx> {
     }
 
     pub(super) fn substitute_and_simplify(&self, bindings: &[(Self, Self)]) -> Option<Self> {
-        let (from, to): (Vec<_>, Vec<_>) = bindings.iter().map(|(term, value)| (term.z3_ast, value.z3_ast)).unzip();
-        let mut result = self.substitute_many(&from, &to)?;
+        let mut result = self.substitute_bindings(bindings)?;
         result.simplify().then_some(result)
+    }
+
+    pub(super) fn substitute_bindings(&self, bindings: &[(Self, Self)]) -> Option<Self> {
+        let (from, to): (Vec<_>, Vec<_>) = bindings.iter().map(|(term, value)| (term.z3_ast, value.z3_ast)).unzip();
+        self.substitute_many(&from, &to)
     }
 
     pub(super) fn substitute_many(&self, old: &[Z3_ast], new: &[Z3_ast]) -> Option<Self> {

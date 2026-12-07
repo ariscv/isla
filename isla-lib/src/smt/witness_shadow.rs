@@ -3,6 +3,51 @@ use super::rewrite::{application, sort_kind_raw};
 use super::*;
 use crate::executor::program_control;
 
+const WITNESS_COMPLETION_BUDGET: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPIRE_AFTER_QUERY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn witness_time_left(deadline: Instant) -> Duration {
+    #[cfg(test)]
+    if EXPIRE_AFTER_QUERY.get().is_some_and(|count| z3_timeout::test_query_count() >= count) {
+        return Duration::ZERO;
+    }
+    deadline.saturating_duration_since(Instant::now())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WitnessOutcome {
+    Hit(SmtResult),
+    Missed,
+    Expired,
+}
+
+use WitnessOutcome::{Expired, Hit, Missed};
+
+fn simplify_witness_formula<'ctx>(
+    formula: &Ast<'ctx>,
+    bindings: &[(Ast<'ctx>, Ast<'ctx>)],
+    deadline: Instant,
+) -> Result<Ast<'ctx>, WitnessOutcome> {
+    if witness_time_left(deadline).is_zero() {
+        return Err(Expired);
+    }
+    let mut reduced = formula.substitute_bindings(bindings).ok_or(Hit(Error(SmtError::ProgramStopped)))?;
+    if witness_time_left(deadline).is_zero() {
+        return Err(Expired);
+    }
+    if !reduced.simplify() {
+        return Err(Hit(Error(SmtError::ProgramStopped)));
+    }
+    if witness_time_left(deadline).is_zero() {
+        return Err(Expired);
+    }
+    Ok(reduced)
+}
+
 pub(super) struct Bank<'ctx> {
     ctx: &'ctx Context,
     models: Vec<Z3_model>,
@@ -331,7 +376,8 @@ mod tests {
         let original = guard.mk_and(&reduced);
         let (focus, inputs) = compatible_bindings(&original, inputs).unwrap();
         assert_eq!(inputs.len(), 5);
-        assert_eq!(solver.check_field_witness(&inputs, &focus, &original, 1_000, "test", info), Some(Sat));
+        let deadline = Instant::now() + WITNESS_COMPLETION_BUDGET;
+        assert_eq!(solver.check_field_witness(&inputs, &focus, &original, deadline, "test", info), Hit(Sat));
         assert_eq!(test_query_count() - before, 2);
         let model = solver.stashed_model.unwrap();
         unsafe {
@@ -985,7 +1031,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             } else {
                 (focus, inputs)
             };
-            if let Some(result) = self.check_field_witness(&inputs, &focus, &original, 1_000, label, info) {
+            let deadline = Instant::now() + WITNESS_COMPLETION_BUDGET;
+            if let Hit(result) = self.check_field_witness(&inputs, &focus, &original, deadline, label, info) {
                 return Some(result);
             }
         }
@@ -997,17 +1044,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         query: Z3_solver,
         premises: &Ast<'ctx>,
     ) -> Result<bool, SmtError> {
+        let Some(model) = self.verified_query_model(query, premises)? else { return Ok(false) };
+        self.install_witness(model);
+        Ok(true)
+    }
+
+    fn verified_query_model(
+        &self,
+        query: Z3_solver,
+        premises: &Ast<'ctx>,
+    ) -> Result<Option<ModelCopy<'ctx>>, SmtError> {
         unsafe {
             let model = query_model(self.ctx, query);
             let verified = evaluate_bool(self.ctx, model.model, premises.z3_ast, true);
-            if crate::executor::program_control::stopping() {
+            if program_control::stopping() {
                 return Err(SmtError::ProgramStopped);
             }
-            if verified == Some(true) {
+            Ok((verified == Some(true)).then_some(model))
+        }
+    }
+
+    fn verify_witness_before_deadline(
+        &mut self,
+        query: Z3_solver,
+        original: &Ast<'ctx>,
+        deadline: Instant,
+    ) -> WitnessOutcome {
+        if witness_time_left(deadline).is_zero() {
+            return Expired;
+        }
+        match self.verified_query_model(query, original) {
+            Err(error) => Hit(Error(error)),
+            Ok(_) if witness_time_left(deadline).is_zero() => Expired,
+            Ok(None) => Missed,
+            Ok(Some(model)) => {
                 self.install_witness(model);
-                Ok(true)
-            } else {
-                Ok(false)
+                Hit(Sat)
             }
         }
     }
@@ -1017,29 +1089,57 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         bindings: &[(Ast<'ctx>, Ast<'ctx>)],
         reduced: &Ast<'ctx>,
         original: &Ast<'ctx>,
-        timeout_ms: u32,
+        deadline: Instant,
         purpose: &'static str,
         info: SourceLoc,
-    ) -> Option<SmtResult> {
+    ) -> WitnessOutcome {
+        if program_control::stopping() {
+            return Hit(Error(SmtError::ProgramStopped));
+        }
+        if witness_time_left(deadline).is_zero() {
+            return Expired;
+        }
         if reduced.get_bool_value() == Some(false) {
-            return None;
+            return Missed;
         }
         let fixed: Vec<_> = bindings.iter().map(|(word, value)| word.mk_eq(value)).collect();
         let mut roots: Vec<_> = fixed.iter().map(|term| term.z3_ast).collect();
         roots.push(reduced.z3_ast);
         let query = self.query_from_assertions(&roots);
-        query.set_timeout_ms(timeout_ms);
+        match self.check_witness_query(&query, deadline, purpose, info) {
+            Hit(Sat) => self.verify_witness_before_deadline(query.z3_solver, original, deadline),
+            outcome => outcome,
+        }
+    }
+
+    fn check_witness_query(
+        &self,
+        query: &query::QuerySolver<'ctx>,
+        deadline: Instant,
+        purpose: &'static str,
+        info: SourceLoc,
+    ) -> WitnessOutcome {
+        if program_control::stopping() {
+            return Hit(Error(SmtError::ProgramStopped));
+        }
+        let remaining = witness_time_left(deadline).as_millis();
+        // Z3 的毫秒参数取零表示无限制，剩余不足一毫秒时结束试证。
+        if remaining == 0 {
+            return Expired;
+        }
+        query.set_timeout_ms(remaining.try_into().expect("见证预算超出 Z3 毫秒参数范围"));
         let _scope = crate::executor::stats::region_progress::QueryScope::enter(purpose);
         let result = timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info);
-        if crate::executor::program_control::stopping() {
-            return Some(Error(SmtError::ProgramStopped));
+        if program_control::stopping() {
+            return Hit(Error(SmtError::ProgramStopped));
         }
-        if !matches!(result, Ok(Z3_L_TRUE)) {
-            return None;
+        if witness_time_left(deadline).is_zero() {
+            return Expired;
         }
-        match self.install_verified_query_model(query.z3_solver, original) {
-            Ok(verified) => verified.then_some(Sat),
-            Err(error) => Some(Error(error)),
+        match result {
+            Ok(Z3_L_TRUE) => Hit(Sat),
+            Ok(Z3_L_UNDEF) if z3_reason_unknown(self.ctx, query.z3_solver) == "timeout" => Expired,
+            _ => Missed,
         }
     }
 
@@ -1105,7 +1205,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let Some(focus) = guard.mk_and(reduced).substitute_and_simplify(&inputs) else {
             return Some(Error(SmtError::ProgramStopped));
         };
-        self.check_field_witness(&inputs, &focus, reached, completion_timeout_ms, completion_purpose, info)
+        let deadline = Instant::now() + Duration::from_millis(completion_timeout_ms.into());
+        match self.check_field_witness(&inputs, &focus, reached, deadline, completion_purpose, info) {
+            Hit(result) => Some(result),
+            Missed | Expired => None,
+        }
     }
 
     fn short_control_seed(
@@ -1215,25 +1319,37 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         fields: &[(Ast<'ctx>, Ast<'ctx>)],
         reduced: &Ast<'ctx>,
         original: &Ast<'ctx>,
+        deadline: Instant,
         info: SourceLoc,
-    ) -> Option<SmtResult> {
+    ) -> WitnessOutcome {
+        if witness_time_left(deadline).is_zero() {
+            return Expired;
+        }
         let small = match self.small_witness_premises(reduced) {
-            Ok(small) if small.is_empty() => return None,
             Ok(small) => small,
-            Err(e) => return Some(Error(e)),
+            Err(error) => return Hit(Error(error)),
         };
+        if witness_time_left(deadline).is_zero() {
+            return Expired;
+        }
+        if small.is_empty() {
+            return Missed;
+        }
         let mut pending = vec![reduced.clone()];
         let mut seen = HashSet::new();
         let divisor = loop {
-            let term = pending.pop()?;
+            if program_control::stopping() {
+                return Hit(Error(SmtError::ProgramStopped));
+            }
+            if witness_time_left(deadline).is_zero() {
+                return Expired;
+            }
+            let Some(term) = pending.pop() else { return Missed };
             if !seen.insert(term.z3_ast) {
                 continue;
             }
-            if crate::executor::program_control::stopping() {
-                return Some(Error(SmtError::ProgramStopped));
-            }
             if seen.len() > 8192 {
-                return None;
+                return Missed;
             }
             if let Some((_, divisor)) = term.divisibility_operands() {
                 if !unsafe { Z3_is_numeral_ast(self.ctx.z3_ctx, divisor.z3_ast) } {
@@ -1245,36 +1361,39 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         };
         let query = self.query_from_assertions(&small);
-        query.set_timeout_ms(250);
-        let result = {
-            let _scope = crate::executor::stats::region_progress::QueryScope::enter("divisor_witness_small_premises");
-            timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info)
-        };
-        if crate::executor::program_control::stopping() {
-            return Some(Error(SmtError::ProgramStopped));
+        match self.check_witness_query(&query, deadline, "divisor_witness_small_premises", info) {
+            Hit(Sat) => (),
+            outcome => return outcome,
         }
-        if !matches!(result, Ok(Z3_L_TRUE)) {
-            return None;
+        // 小前提的同一求解模型满足原式时，直接交付。
+        match self.verify_witness_before_deadline(query.z3_solver, original, deadline) {
+            Missed => (),
+            outcome => return outcome,
         }
         let z3 = self.ctx.z3_ctx;
         let value = unsafe {
             let model = Z3_solver_get_model(z3, query.z3_solver);
             assert!(!model.is_null(), "小前提可满足时必须有模型");
             let mut value = std::ptr::null_mut();
+            if witness_time_left(deadline).is_zero() {
+                return Expired;
+            }
             match z3_timeout::program_call(z3, || Z3_model_eval(z3, model, divisor.z3_ast, true, &mut value)) {
+                None => return Hit(Error(SmtError::ProgramStopped)),
+                Some(_) if witness_time_left(deadline).is_zero() => return Expired,
                 Some(true) if Z3_is_numeral_ast(z3, value) => owned_ast(self.ctx, value),
-                Some(_) => return None,
-                None => return Some(Error(SmtError::ProgramStopped)),
+                Some(_) => return Missed,
             }
         };
         drop(query);
         let extra = [(divisor, value)];
-        let Some(focus) = reduced.substitute_and_simplify(&extra) else {
-            return Some(Error(SmtError::ProgramStopped));
+        let focus = match simplify_witness_formula(reduced, &extra, deadline) {
+            Ok(focus) => focus,
+            Err(outcome) => return outcome,
         };
         let mut bindings = fields.to_vec();
         bindings.extend(extra);
-        self.check_field_witness(&bindings, &focus, original, 3_000, "divisor_witness_completion", info)
+        self.check_field_witness(&bindings, &focus, original, deadline, "divisor_witness_completion", info)
     }
 
     /// 以重复字段的一组试值构造子问题。只有完整前提与目标都验真的模型可以交付。
@@ -1282,14 +1401,27 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &mut self,
         goal: Option<&Ast<'ctx>>,
         assumptions: &[Z3_ast],
+        started: Instant,
         info: SourceLoc,
-    ) -> Option<SmtResult> {
-        if !self.allows_witness_search() {
-            return None;
+    ) -> WitnessOutcome {
+        if program_control::stopping() {
+            return Hit(Error(SmtError::ProgramStopped));
         }
-        let inputs = self.finite_prefix.as_ref()?.repeated_field_inputs();
+        // 同一查询从调用方开始计时。种子、补全和字段试值共用剩余时间。
+        let deadline = started + WITNESS_COMPLETION_BUDGET;
+        if witness_time_left(deadline).is_zero() {
+            return Expired;
+        }
+        if !self.allows_witness_search() {
+            return Missed;
+        }
+        let Some(prefix) = &self.finite_prefix else { return Missed };
+        let inputs = prefix.repeated_field_inputs();
+        if witness_time_left(deadline).is_zero() {
+            return Expired;
+        }
         if inputs.is_empty() {
-            return None;
+            return Missed;
         }
         let bindings: Vec<_> = inputs
             .into_iter()
@@ -1299,59 +1431,44 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 (word, zero)
             })
             .collect();
-        let Some(goal) = goal else {
+        let (original, purpose) = if let Some(goal) = goal {
+            if witness_time_left(deadline).is_zero() {
+                return Expired;
+            }
+            let Some(reduced_goal) = goal.substitute_bindings(&bindings) else {
+                return Hit(Error(SmtError::ProgramStopped));
+            };
+            if witness_time_left(deadline).is_zero() {
+                return Expired;
+            }
+            if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
+                return Missed;
+            }
+            (self.witness_formula(assumptions), "repeated_field_zero_witness")
+        } else {
             // 普通路径没有额外目标。只有存在大型前提时才尝试整组取零，
             // 由与分支查询相同的模型核验确认整条路径的可满足性。
             let original = self.witness_formula(assumptions);
-            if !original.rewrite_args().iter().any(|term| query::large_default_query(self, term)) {
-                return None;
+            let large = original.rewrite_args().iter().any(|term| query::large_default_query(self, term));
+            if witness_time_left(deadline).is_zero() {
+                return Expired;
             }
-            let Some(reduced) = original.substitute_and_simplify(&bindings) else {
-                return Some(Error(SmtError::ProgramStopped));
-            };
-            if let Some(result) = self.small_premise_field_witness(&bindings, &reduced, &original, info) {
-                return Some(result);
+            if !large {
+                return Missed;
             }
-            return self.check_field_witness(
-                &bindings,
-                &reduced,
-                &original,
-                4_000,
-                "complete_path_field_witness",
-                info,
-            );
+            (original, "complete_path_field_witness")
         };
-        // 先消除整组字段。需要不同字段值的路径仍可让最早的两个输入自由取值。
-        // 两个时限只用于寻找见证，受限子问题无解时继续完整认证。
-        let mut original = None;
-        for (trial, timeout_ms, purpose) in [
-            (bindings.as_slice(), 4_000, "repeated_field_zero_witness"),
-            (&bindings[2..], 15_000, "repeated_field_witness"),
-        ] {
-            let (from, to): (Vec<_>, Vec<_>) = trial.iter().map(|(word, value)| (word.z3_ast, value.z3_ast)).unzip();
-            let Some(reduced_goal) = goal.substitute_many(&from, &to) else {
-                return Some(Error(SmtError::ProgramStopped));
-            };
-            if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
-                continue;
-            }
-            let original = original.get_or_insert_with(|| self.witness_formula(assumptions));
-            let Some(reduced) = original.substitute_and_simplify(trial) else {
-                return Some(Error(SmtError::ProgramStopped));
-            };
-            if reduced.get_bool_value() == Some(false) {
-                continue;
-            }
-            if trial.len() == bindings.len() {
-                if let Some(result) = self.small_premise_field_witness(trial, &reduced, original, info) {
-                    return Some(result);
-                }
-            }
-            if let Some(result) = self.check_field_witness(trial, &reduced, original, timeout_ms, purpose, info) {
-                return Some(result);
-            }
+        let reduced = match simplify_witness_formula(&original, &bindings, deadline) {
+            Ok(reduced) => reduced,
+            Err(outcome) => return outcome,
+        };
+        if reduced.get_bool_value() == Some(false) {
+            return Missed;
         }
-        None
+        match self.small_premise_field_witness(&bindings, &reduced, &original, deadline, info) {
+            Missed => self.check_field_witness(&bindings, &reduced, &original, deadline, purpose, info),
+            outcome => outcome,
+        }
     }
 
     pub(super) fn depth0_probe(
