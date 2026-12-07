@@ -55,61 +55,12 @@ impl<B: BV> Checkpoint<B> {
         }
     }
 
-    /// 保留入口约束和反例所用的定义。额外输入事实位于区域后缀的末尾。
-    pub(super) fn obligation_slice(&self, bad: &Exp<Sym>, fact_count: usize) -> (Self, [usize; 2], usize) {
+    /// 保留入口约束、全部输入事实及冻结反例所需的传递定义。
+    pub(super) fn obligation_slice(&self, bad: &Exp<Sym>) -> (Self, [usize; 2]) {
         let trace = self.trace.as_ref().as_ref().expect("义务检查点必须有区域后缀");
-        let head = trace.head_slice();
-        let (body, facts) = head.split_at(head.len() - fact_count);
-        let entry_events = || {
-            trace
-                .head_prefix
-                .iter()
-                .flat_map(|prefix| prefix.events.iter().rev())
-                .chain(trace.tail.as_ref().as_ref().into_iter().flat_map(Trace::events_rev))
-        };
         let mut needed = bad.variables();
-        let keep_facts = if facts.is_empty() {
-            Vec::new()
-        } else {
-            let mut roots = needed.clone();
-            let mut definitions = HashMap::<_, Vec<_>>::new();
-            let projected = trace.projected.iter().flat_map(|segment| segment.iter());
-            for event in body.iter().chain(projected).chain(entry_events()) {
-                match event {
-                    Event::Smt(Def::Assert(exp), attrs, _) if attrs.is_abbreviation() => {
-                        let (symbol, rhs) = abbreviation_parts(exp);
-                        definitions.entry(symbol).or_default().push(rhs);
-                    }
-                    Event::Smt(Def::Assert(exp), ..) => roots.extend(support(exp)),
-                    Event::Smt(Def::DefineConst(sym, exp), ..) => definitions.entry(*sym).or_default().push(exp),
-                    _ => (),
-                }
-            }
-            let supports: Vec<_> = facts
-                .iter()
-                .map(|event| {
-                    let Event::Smt(Def::Assert(exp), ..) = event else { unreachable!("输入事实必须是断言") };
-                    support(exp).collect::<Vec<_>>()
-                })
-                .collect();
-            // 事实同时引用多个绑定时，把新符号加入同一工作队列，直到无新依赖。
-            connected_partition(&supports, roots, |sym, reached| {
-                for exp in definitions.remove(&sym).into_iter().flatten() {
-                    reached.extend(support(exp));
-                }
-            })
-        };
-        let omitted = keep_facts.iter().filter(|&&keep| !keep).count();
-        let head = smt_dependencies(
-            facts
-                .iter()
-                .zip(keep_facts)
-                .rev()
-                .filter_map(|(event, keep)| keep.then_some(event))
-                .chain(body.iter().rev()),
-            &mut needed,
-            false,
-        );
+        // 先遍历位于后缀末尾的输入事实，把它们引用的符号加入冻结反例的依赖。
+        let head = smt_dependencies(trace.head_slice().iter().rev(), &mut needed, false);
         let projected = trace.projected.as_ref().and_then(|segment| {
             segment.select_rev(|event| {
                 if let Event::Smt(Def::Assert(exp), attrs, _) = event {
@@ -120,14 +71,19 @@ impl<B: BV> Checkpoint<B> {
                 keep_smt_dependency(event, &mut needed, false)
             })
         });
-        let tail = smt_dependencies(entry_events(), &mut needed, false);
+        let entry_events = trace
+            .head_prefix
+            .iter()
+            .flat_map(|prefix| prefix.events.iter().rev())
+            .chain(trace.tail.as_ref().as_ref().into_iter().flat_map(Trace::events_rev));
+        let tail = smt_dependencies(entry_events, &mut needed, false);
         let tail_count = tail.len();
         let tail = Arc::new(Some(Trace::from_path_cache_parts(0, tail, Vec::new(), None, Arc::new(None))));
         let mut body = Trace::from_path_cache_parts(1, head, Vec::new(), None, tail);
         body.projected = projected;
         let counts = [body.local_len(), tail_count];
         let trace = Arc::new(Some(body));
-        (Checkpoint { num: 2, next_var: self.next_var, trace, cycles: 0 }, counts, omitted)
+        (Checkpoint { num: 2, next_var: self.next_var, trace, cycles: 0 }, counts)
     }
 }
 
@@ -196,8 +152,7 @@ mod tests {
         trace.tail = entry.trace;
         let point =
             Checkpoint { num: entry.num + 1, next_var: source.next_var, trace: Arc::new(Some(trace)), cycles: 0 };
-        let (slice, [body, _], omitted) = point.obligation_slice(&Exp::Var(target), 0);
-        assert_eq!(omitted, 0);
+        let (slice, [body, _]) = point.obligation_slice(&Exp::Var(target));
         assert_eq!(body, 1, "出口片应只保留依赖的定义");
         let trace = slice.trace.as_ref().as_ref().unwrap();
         let retained = trace.head_events().next().unwrap();

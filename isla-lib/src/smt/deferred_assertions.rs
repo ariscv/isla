@@ -731,7 +731,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 相邻冻结点更可能沿用同一条前序合取子链。
         order.sort_unstable();
         // 短批次共用一次原生检查。至少能填满三组时才分摊宽前提的求解开销。
-        // 大切片和含省略事实的完整重放沿用既有批次边界。
+        // 大切片沿用既有批次边界。
         let width = if prove_local_reach && order.len() >= 3 * NATIVE_GROUP_WIDTH {
             NATIVE_GROUP_WIDTH
         } else {
@@ -869,50 +869,39 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             );
         }
         let slice_started = Instant::now();
-        let (slice, [head_events, tail_events], omitted_facts) =
-            point.obligation_slice(&bad, state.arm.input_facts.len());
+        let (slice, [head_events, tail_events]) = point.obligation_slice(&bad);
         let replay_events = head_events + tail_events;
         // 大切片的多个反例可能共享宽广的到达图，逐项构造结构反证的成本会重复。
         let prove_local_reach = replay_events <= OBLIGATION_PROOF_MAX_REPLAY_EVENTS;
         let slice_seconds = slice_started.elapsed().as_secs_f64();
         let mut replay_seconds = 0.0;
         let mut check_seconds = 0.0;
-        let mut certify = |checkpoint, events, prove_local_reach| {
-            query::HEAVY_QUERIES
-                .with_certification_context(self.ctx, events, |ctx| {
-                    let replay_started = Instant::now();
-                    // 沿用臂入口重放的延后化简及原始绑定。
-                    let verifier = match self.seed {
-                        SolverSeed::Explicit(seed) => Solver::<B>::new_seeded(ctx, seed),
-                        SolverSeed::Automatic(_) | SolverSeed::Unspecified => Solver::<B>::new(ctx),
-                    };
-                    let verifier = verifier.restore_arm_checkpoint(checkpoint, true);
-                    replay_seconds += replay_started.elapsed().as_secs_f64();
-                    let mut verifier = match verifier {
-                        Ok(verifier) => verifier,
-                        Err(error) => return Error(error),
-                    };
-                    #[cfg(test)]
-                    TEST_CERTIFICATION_SEEDS.with_borrow_mut(|seeds| {
-                        if let Some(seeds) = seeds {
-                            seeds.push(verifier.seed.value());
-                        }
-                    });
-                    let check_started = Instant::now();
-                    let result = verifier.check_obligation_groups(obligations, prove_local_reach, info);
-                    check_seconds += check_started.elapsed().as_secs_f64();
-                    result
-                })
-                .unwrap_or_else(Error)
-        };
-        let mut result = certify(slice, replay_events, prove_local_reach);
-        // 弱化后的公式不可满足已足以证伪。若可满足，还需确认被略去的类型域
-        // 事实，避免独立事实本身矛盾时返回伪反例。
-        let replayed_full = matches!(result, Sat) && omitted_facts > 0;
-        if replayed_full {
-            let events = point.trace.as_ref().as_ref().unwrap().segment_event_counts().into_iter().sum();
-            result = certify(point.clone(), events, false);
-        }
+        let result = query::HEAVY_QUERIES
+            .with_certification_context(self.ctx, replay_events, |ctx| {
+                let replay_started = Instant::now();
+                // 沿用臂入口重放的延后化简及原始绑定。
+                let verifier = match self.seed {
+                    SolverSeed::Explicit(seed) => Solver::<B>::new_seeded(ctx, seed),
+                    SolverSeed::Automatic(_) | SolverSeed::Unspecified => Solver::<B>::new(ctx),
+                };
+                let verifier = verifier.restore_arm_checkpoint(slice, true);
+                replay_seconds = replay_started.elapsed().as_secs_f64();
+                let mut verifier = match verifier {
+                    Ok(verifier) => verifier,
+                    Err(error) => return Error(error),
+                };
+                #[cfg(test)]
+                TEST_CERTIFICATION_SEEDS.with_borrow_mut(|seeds| {
+                    if let Some(seeds) = seeds {
+                        seeds.push(verifier.seed.value());
+                    }
+                });
+                let check_started = Instant::now();
+                let result = verifier.check_obligation_groups(obligations, prove_local_reach, info);
+                check_seconds = check_started.elapsed().as_secs_f64();
+                result
+            })
+            .unwrap_or_else(Error);
         // 大型冻结求解器已销毁。此处归还空闲页不会阻塞程序限时的轮询线程。
         if check_seconds >= 1.0 {
             memory_reclaim::trim_process_heap(self.ctx.config.solver_options.memory, memory_reclaim::estimated_bytes());
@@ -960,8 +949,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if diagnostic {
             crate::log::json_detail("", || {
                 serde_json::json!({"kind":"region_assert_obligation_check","obligations":obligation_count,"definition_events":count,"definition_expression_nodes":definition_nodes,"obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0,"seconds":seconds, "slice_seconds":slice_seconds,"replay_seconds":replay_seconds,
-                "replay_head_events":head_events,"replay_tail_events":tail_events,"omitted_input_facts":omitted_facts,
-                "replayed_full":replayed_full,"check_seconds":check_seconds,"result":format!("{result:?}")})
+                "replay_head_events":head_events,"replay_tail_events":tail_events,"check_seconds":check_seconds,
+                "result":format!("{result:?}")})
             });
         }
         result
