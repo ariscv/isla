@@ -5,8 +5,8 @@ includes = ["riscv64_xiangshan_fullsym.toml"]
 PC = "0x0000000080001000"
 
 [const_primops]
-# 香山 RTL 实际实现的有效 PMP 条目为 NumPMPReal = 32（0..31），32..63 为只读恒零虚槽。
-sys_pmp_count = "32 : %i64"
+# Sail 类型要求 sys_pmp_count 属于 {0, 16, 64}；香山 CSR 槽位为 64，实际有效条目为 32（32..63 为只读恒零）。
+sys_pmp_count = "64 : %i64"
 sys_pmp_usable_count = "32 : %i64"
 
 [platform]
