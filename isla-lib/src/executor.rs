@@ -1700,8 +1700,8 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             self.shared_state,
             &mut solver,
         );
-        drop(checks);
         (self.collector)(tid, task.id, result, self.shared_state, solver, self.collected.as_ref());
+        drop(checks);
         drop(memory_task);
     }
 
@@ -4449,8 +4449,8 @@ fn start_single_with_timeout<'ir, B: BV, R>(
             shared_state,
             &mut solver,
         );
-        drop(checks);
         collector(0, task.id, result, shared_state, solver, collected);
+        drop(checks);
         drop(memory_task);
     }
 }
@@ -4500,8 +4500,8 @@ fn do_work<'ir, 'task, B: BV, R>(
         shared_state,
         &mut solver,
     );
-    drop(checks);
     collector(tid, task.id, result, shared_state, solver, collected);
+    drop(checks);
     drop(memory_task);
     task.fraction
 }

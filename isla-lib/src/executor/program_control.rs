@@ -30,7 +30,7 @@ thread_local! {
     static CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// 探索可以中断。已交付的终态、收集器及缓存读回继续使用完整结果。
+/// 探索和终态收集可中断。已交付的执行错误叶及缓存读回可独立保留完整结果。
 pub struct CheckScope {
     checks: bool,
     interrupted: bool,
