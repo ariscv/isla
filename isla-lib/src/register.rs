@@ -341,6 +341,13 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         }
     }
 
+    pub(crate) fn any_value(&self, mut predicate: impl FnMut(&Val<B>) -> bool) -> bool {
+        self.map.values().any(|register| {
+            let RelaxedVal::Init { last_write, last_read, old_writes } = &register.value else { return false };
+            std::iter::once(last_write).chain(last_read).chain(old_writes).any(&mut predicate)
+        })
+    }
+
     /// 给后续读取缓存普通向量槽，同时保留符号下标读取使用的写日志。
     pub(crate) fn prepare_read_event(&mut self, name: Name, solver: &mut Solver<B>, info: SourceLoc) {
         if !self.get_last_if_initialized(name).is_some_and(Val::contains_overlay_vector) {

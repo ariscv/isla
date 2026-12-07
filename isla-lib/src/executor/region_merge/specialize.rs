@@ -1,9 +1,10 @@
 //! 选定分支后，只特化随后执行所读取的状态。
 use crate::bitvector::BV;
 use crate::executor::{frame::LocalFrame, stats::region_cost as cost};
-use crate::ir::{UVal, Val};
+use crate::ir::{Bindings, UVal, Val};
 use crate::smt::{smtlib::Exp, BranchSelection, Solver, Sym, SymRemap};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub(in crate::executor) fn branch<'ctx, B: BV>(
     frame: &mut LocalFrame<'_, B>,
@@ -11,49 +12,124 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
     guard: &Exp<Sym>,
     truth: bool,
 ) {
-    let Some(mut selection) = solver.join_branch_selection(guard, truth) else { return };
+    if !solver.has_any_join_selector() {
+        return;
+    }
+
+    let val_is_candidate = |value: &Val<B>| match value {
+        Val::Symbolic(symbol) => solver.has_join_choice(*symbol),
+        _ => value.symbolic_variables().into_iter().any(|symbol| solver.has_join_selector(symbol)),
+    };
+    let local = &frame.local_state;
+    let has_candidate = frame.memory.any_symbolic_state(|slot| solver.has_join_choice(slot.symbol))
+        || local.cycles.as_ref().is_some_and(val_is_candidate)
+        || binding_values(&local.vars).any(val_is_candidate)
+        || binding_values(&local.lets).any(val_is_candidate)
+        || local.regs.any_value(val_is_candidate)
+        || local
+            .expression_values
+            .values()
+            .chain(local.expression_retry_operands.iter().flatten())
+            .any(val_is_candidate)
+        || frame.stack_vars.iter().any(|bindings| binding_values(bindings).any(val_is_candidate))
+        || frame.pending_retry_operand.as_ref().is_some_and(|(_, value)| val_is_candidate(value));
+    if !has_candidate {
+        return;
+    }
+
+    let mut selection = solver.live_branch_selection(guard, truth);
+    let memory_matches =
+        frame.memory.any_symbolic_state(|slot| solver.choice_matches_selection(slot.symbol, &selection));
+    let matches = |value: &Val<B>| val_matches(value, solver, &selection);
+    let cycles_match = local.cycles.as_ref().is_some_and(matches);
+    let vars_match = binding_values(&local.vars).any(matches);
+    let lets_match = binding_values(&local.lets).any(matches);
+    let regs_match = local.regs.any_value(matches);
+    let expressions_match =
+        local.expression_values.values().chain(local.expression_retry_operands.iter().flatten()).any(matches);
+    let local_matches = cycles_match || vars_match || lets_match || regs_match || expressions_match;
+    let stack_matches = frame.stack_vars.iter().any(|bindings| binding_values(bindings).any(matches));
+    let pending_matches = frame.pending_retry_operand.as_ref().is_some_and(|(_, value)| matches(value));
+    if !(memory_matches || local_matches || stack_matches || pending_matches) {
+        return;
+    }
+
     frame.memory.validate_symbolic_state(solver);
-    crate::memory::Memory::map_symbolic_state(&mut frame.memory, |slot| {
-        solver.select_join_symbol(slot.symbol, &mut selection)
-    });
-    let local = cost::make_mut(&mut frame.local_state);
-    if let Some(cycles) = &mut local.cycles {
-        select_value(cycles, solver, &mut selection);
+    if memory_matches {
+        crate::memory::Memory::map_symbolic_state(&mut frame.memory, |slot| {
+            solver.select_join_symbol(slot.symbol, &mut selection)
+        });
     }
-    for slot in local.vars.values_mut() {
-        if let UVal::Init(value) = slot {
-            select_value(value, solver, &mut selection);
+    if local_matches {
+        let local = cost::make_mut(&mut frame.local_state);
+        if cycles_match {
+            select_value(local.cycles.as_mut().unwrap(), solver, &mut selection);
         }
-    }
-    let selected_lets: Vec<_> = local
-        .lets
-        .iter()
-        .filter_map(|(&name, slot)| {
-            let UVal::Init(value) = slot else { return None };
-            if !value.is_symbolic() {
-                return None;
+        if vars_match {
+            for slot in local.vars.values_mut() {
+                if let UVal::Init(value) = slot {
+                    select_value(value, solver, &mut selection);
+                }
             }
-            let mut selected = value.clone();
-            select_value(&mut selected, solver, &mut selection);
-            (&selected != value).then_some((name, UVal::Init(selected)))
-        })
-        .collect();
-    if !selected_lets.is_empty() {
-        cost::make_mut(&mut local.lets).extend(selected_lets);
-    }
-    local.regs.update_values(|_, value| select_value(value, solver, &mut selection));
-    for value in local.expression_values.values_mut().chain(local.expression_retry_operands.iter_mut().flatten()) {
-        select_value(value, solver, &mut selection);
-    }
-    for bindings in std::sync::Arc::make_mut(&mut frame.stack_vars) {
-        for slot in std::sync::Arc::make_mut(bindings).values_mut() {
-            if let UVal::Init(value) = slot {
+        }
+        if lets_match {
+            let selected_lets: Vec<_> = local
+                .lets
+                .iter()
+                .filter_map(|(&name, slot)| {
+                    let UVal::Init(value) = slot else { return None };
+                    if !val_matches(value, solver, &selection) {
+                        return None;
+                    }
+                    let mut selected = value.clone();
+                    select_value(&mut selected, solver, &mut selection);
+                    (&selected != value).then_some((name, UVal::Init(selected)))
+                })
+                .collect();
+            if !selected_lets.is_empty() {
+                cost::make_mut(&mut local.lets).extend(selected_lets);
+            }
+        }
+        if regs_match {
+            local.regs.update_values(|_, value| select_value(value, solver, &mut selection));
+        }
+        if expressions_match {
+            for value in
+                local.expression_values.values_mut().chain(local.expression_retry_operands.iter_mut().flatten())
+            {
                 select_value(value, solver, &mut selection);
             }
         }
     }
-    if let Some((_, value)) = &mut frame.pending_retry_operand {
+
+    if stack_matches {
+        for bindings in Arc::make_mut(&mut frame.stack_vars) {
+            if binding_values(bindings).any(|val| val_matches(val, solver, &selection)) {
+                for slot in Arc::make_mut(bindings).values_mut() {
+                    if let UVal::Init(value) = slot {
+                        select_value(value, solver, &mut selection);
+                    }
+                }
+            }
+        }
+    }
+    if pending_matches {
+        let (_, value) = frame.pending_retry_operand.as_mut().unwrap();
         select_value(value, solver, &mut selection);
+    }
+}
+
+fn binding_values<'a, B: BV>(bindings: &'a Bindings<'_, B>) -> impl Iterator<Item = &'a Val<B>> {
+    bindings.values().filter_map(|slot| match slot {
+        UVal::Init(value) => Some(value),
+        UVal::Uninit(_) => None,
+    })
+}
+
+fn val_matches<'ctx, B: BV>(value: &Val<B>, solver: &Solver<'ctx, B>, selection: &BranchSelection<'ctx>) -> bool {
+    match value {
+        Val::Symbolic(symbol) => solver.choice_matches_selection(*symbol, selection),
+        _ => value.symbolic_variables().into_iter().any(|symbol| solver.selector_matches_selection(symbol, selection)),
     }
 }
 
