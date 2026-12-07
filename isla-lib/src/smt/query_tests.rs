@@ -2665,6 +2665,135 @@ fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
 }
 
 #[test]
+fn repair_bv_inequality_proves_unsigned_and_signed_comparisons_without_z3() {
+    in_default_process("repair_bv_inequality_proves_unsigned_and_signed_comparisons_without_z3", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let bits = |value| Box::new(smtlib::bits64(value, 8));
+        let var = |symbol| Box::new(Var(symbol));
+        for branch in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let [a, x, b, inactive] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+            let flag = solver.declare_const(Ty::Bool, info);
+            solver.assert(Var(flag));
+            let premise = Neq(var(x), bits(255));
+            solver.assert(premise.clone());
+            let transaction = solver.start_transaction();
+            let seed = [Eq(var(a), bits(200)), Eq(var(b), bits(7)), Eq(var(x), bits(8)), Eq(var(inactive), bits(0))]
+                .into_iter()
+                .reduce(|left, right| And(Box::new(left), Box::new(right)))
+                .unwrap();
+            let selected = Ite(var(flag), var(x), var(inactive));
+            let low = Extract(3, 0, Box::new(selected));
+            let high = Extract(7, 4, var(b));
+            let packed = Concat(Box::new(high), Box::new(low));
+            let wrapped = Bvadd(Box::new(packed), bits(1));
+            let signed = Bvsgt(var(x), bits(7));
+            let negated = (0..3).fold(signed, |term, _| Not(Box::new(term)));
+            let goals = [
+                // x = 255 会使第一项目标成立，同时违反已发布断言。
+                Bvuge(var(x), Box::new(Bvadd(var(b), bits(2)))),
+                Bvule(var(x), bits(7)),
+                Bvult(var(x), bits(7)),
+                Bvuge(var(x), bits(9)),
+                Bvugt(var(x), bits(9)),
+                Bvsle(var(x), bits(7)),
+                Bvslt(var(x), bits(7)),
+                Bvsge(var(x), bits(9)),
+                Bvsgt(var(x), bits(9)),
+                Not(Box::new(Bvule(var(x), bits(9)))),
+                Not(Box::new(Bvuge(var(x), bits(7)))),
+                Not(Box::new(Bvsle(var(x), bits(9)))),
+                negated,
+                And(Box::new(Bvule(var(a), var(x))), Box::new(Bvule(var(x), var(b)))),
+                Or(Box::new(Bvule(Box::new(wrapped.clone()), bits(2))), Box::new(Bvule(var(a), Box::new(wrapped)))),
+            ];
+            for (index, goal) in goals.into_iter().enumerate() {
+                assert_eq!(solver.check_sat_with(&seed, info), Sat);
+                assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(false), "{goal:?}");
+                let before = z3_timeout::test_query_count();
+                let result = if branch {
+                    solver.check_sat_with_for_branch(&goal, info, true).unwrap()
+                } else {
+                    solver.check_sat_with_for_bool(&goal, info)
+                };
+                assert_eq!(result, Sat, "{goal:?}");
+                assert_eq!(z3_timeout::test_query_count() - before, 0, "分支={branch}，目标={goal:?}");
+                assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+                assert_eq!(solver.cached_bool_value(&premise).unwrap(), Some(true));
+                if index == 0 {
+                    assert_eq!(solver.cached_bool_value(&Eq(var(x), bits(128))).unwrap(), Some(true));
+                }
+            }
+            solver.rollback_transaction(transaction);
+        }
+    });
+}
+
+#[test]
+fn repair_bv_inequality_respects_contradictory_premises() {
+    in_default_process("repair_bv_inequality_respects_contradictory_premises", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for branch in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let x = solver.declare_bitvector(8, info);
+            let a = solver.declare_bitvector(8, info);
+            let premise = Bvugt(Box::new(Var(a)), Box::new(Var(x)));
+            solver.assert(premise.clone());
+            let flag = solver.declare_const(Ty::Bool, info);
+            let values = And(
+                Box::new(Eq(Box::new(Var(x)), Box::new(smtlib::bits64(8, 8)))),
+                Box::new(Eq(Box::new(Var(a)), Box::new(smtlib::bits64(9, 8)))),
+            );
+            let seed = And(Box::new(values), Box::new(Var(flag)));
+            let transaction = solver.start_transaction_with_guard(Some(Var(flag)));
+            assert_eq!(solver.check_sat_with(&seed, info), Sat);
+            let goal = And(Box::new(Bvuge(Box::new(Var(x)), Box::new(Var(a)))), Box::new(Var(flag)));
+            assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(false));
+            let before = z3_timeout::test_query_count();
+            let result = if branch {
+                solver.check_sat_with_for_branch(&goal, info, true).unwrap()
+            } else {
+                solver.check_sat_with_for_bool(&goal, info)
+            };
+            assert_eq!(result, Unsat);
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+            assert_eq!(solver.cached_bool_value(&premise).unwrap(), Some(true));
+            solver.rollback_transaction(transaction);
+        }
+    });
+}
+
+#[test]
+fn repair_bv_inequality_handles_wide_128_bitvectors() {
+    in_default_process("repair_bv_inequality_handles_wide_128_bitvectors", || {
+        use crate::bitvector::b129::B129;
+
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B129>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let transaction = solver.start_transaction();
+        for width in [1, 64, 128, 129] {
+            let x = solver.declare_bitvector(width, info);
+            let zero = || Box::new(smtlib::bits64(0, width));
+            let seed = Eq(Box::new(Var(x)), zero());
+            let unsigned_high = if width == 1 { zero() } else { Box::new(smtlib::bits64(1, width)) };
+            let goals = [Bvugt(Box::new(Var(x)), unsigned_high), Bvslt(Box::new(Var(x)), zero())];
+            for goal in goals {
+                assert_eq!(solver.check_sat_with(&seed, info), Sat);
+                assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(false));
+                let before = z3_timeout::test_query_count();
+                assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+                assert_eq!(z3_timeout::test_query_count() - before, 0, "位宽={width}，目标={goal:?}");
+                assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+            }
+        }
+        solver.rollback_transaction(transaction);
+    });
+}
+
+#[test]
 fn boolean_proof_checks_complete_context_once_after_witness_conflict() {
     in_default_process("boolean_proof_checks_complete_context_once_after_witness_conflict", || {
         let ctx = Context::new(Config::new());

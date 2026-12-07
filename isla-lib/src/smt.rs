@@ -4762,7 +4762,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
-        if matches!(purpose, query::QueryPurpose::BooleanProof)
+        if matches!(purpose, query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility)
             && self.repair_boolean_target_witness(&ast, &assumptions)
         {
             self.knowledge.literal = dedup::literal(exp);
