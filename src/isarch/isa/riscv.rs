@@ -3,7 +3,11 @@ use super::{
     ExpectedOutcome, FeedbackExtractor, IsaSystemState, LowerError, LoweredCase, MemoryWrite, SampleCodec,
     ValueCoverage,
 };
-use isla_lib::executor::samples::Sample;
+use isla_lib::{
+    bitvector::{b64::B64, BV},
+    config::parse_u64_value,
+    executor::samples::Sample,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
@@ -94,6 +98,7 @@ impl Riscv64Isa {
         #[derive(Deserialize)]
         struct RiscvHarness {
             reserved: [toml::Value; 2],
+            payload_addr: Option<toml::Value>,
             leaf_ppn_bits: u32,
             vlen_bits: Option<u32>,
             pmp_address_bits: u8,
@@ -105,9 +110,35 @@ impl Riscv64Isa {
             harness.clone().try_into().map_err(|error| format!("[platform.harness]：{error}"))?;
         let [start, end] = &harness.reserved;
         let reserved = [
-            isla_lib::config::parse_u64_value(start, "platform.harness.reserved[0]")?,
-            isla_lib::config::parse_u64_value(end, "platform.harness.reserved[1]")?,
+            parse_u64_value(start, "platform.harness.reserved[0]")?,
+            parse_u64_value(end, "platform.harness.reserved[1]")?,
         ];
+        let payload_addr = harness
+            .payload_addr
+            .as_ref()
+            .map(|address| parse_u64_value(address, "platform.harness.payload_addr"))
+            .transpose()?;
+        let layout = Harness {
+            reserved,
+            payload_addr,
+            leaf_ppn_bits: Some(harness.leaf_ppn_bits),
+            vlen_bits: harness.vlen_bits,
+        };
+        layout.validate_payload_addr()?;
+        if let Some(address) = payload_addr {
+            let pc = architecture
+                .get("registers")
+                .and_then(|registers| registers.get("defaults"))
+                .and_then(|defaults| defaults.get("PC"))
+                .and_then(toml::Value::as_str)
+                .and_then(|literal| B64::from_str(literal.trim()));
+            if let Some(pc) = pc.filter(|pc| pc.len() == 64 && pc.lower_u64() != address) {
+                return Err(format!(
+                    "registers.defaults.PC {:#x} 与 platform.harness.payload_addr {address:#x} 不一致",
+                    pc.lower_u64()
+                ));
+            }
+        }
         let regions = pma::get_pma_regions(architecture)?.ok_or("RISC-V 回放需要 [[pma_regions]]")?;
         let regions = regions
             .into_iter()
@@ -130,9 +161,9 @@ impl Riscv64Isa {
             let value = primops.get(name).ok_or_else(|| format!("const_primops 缺少 {name}"))?;
             match value.as_str().and_then(|value| value.split_once(':')) {
                 Some((value, ty)) if ty.trim() == "%i64" => {
-                    isla_lib::config::parse_u64_value(&toml::Value::String(value.trim().into()), name)
+                    parse_u64_value(&toml::Value::String(value.trim().into()), name)
                 }
-                _ => isla_lib::config::parse_u64_value(value, name),
+                _ => parse_u64_value(value, name),
             }
         };
         let entries = integer("sys_pmp_count")?.try_into().map_err(|_| "sys_pmp_count 超出范围")?;
@@ -144,7 +175,7 @@ impl Riscv64Isa {
         Ok((
             RiscvReplayConfig {
                 regions,
-                harness: Harness { reserved, leaf_ppn_bits: Some(harness.leaf_ppn_bits), vlen_bits: harness.vlen_bits },
+                harness: layout,
                 pmp: Pmp { entries, address_bits: harness.pmp_address_bits, grain },
                 isa: harness.paging,
                 csr_init: harness.csr_init,

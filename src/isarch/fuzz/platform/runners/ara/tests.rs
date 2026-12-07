@@ -136,13 +136,18 @@ fn rejects_cycle_limits_larger_than_the_simulator_accepts() {
 
 #[test]
 fn emits_and_verifies_the_shared_elf_layout() {
+    use super::super::build_elf;
+
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
     let case = platform.isa().lower(&sample()).unwrap();
     let prepared = runner.emit_case(&case).unwrap();
     for sequence in [
         "    la t0, init_trap\n    csrw mtvec, t0\n    la t0, after_test\n    csrw mepc, t0\n",
-        "    la sp, _stack_top\n    li x1, 0x80100000\npayload_ins:\n    .4byte 0x0000c183\n",
+        concat!(
+            "    la sp, _stack_top\n    li x1, 0x80100000\n    j payload_ins\n",
+            ".section .text.payload, \"ax\"\n.globl payload_ins\npayload_ins:\n    .4byte 0x0000c183\nafter_test:\n",
+        ),
         "    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    sd a1, 0(t0)\n",
         ".section .tohost, \"aw\", @progbits\n.balign 16\n.globl tohost, fromhost\ntohost: .dword 0\nfromhost: .dword 0\n",
     ] {
@@ -150,8 +155,21 @@ fn emits_and_verifies_the_shared_elf_layout() {
     }
     assert_eq!(prepared.linker_name, "ara.ld");
     assert_eq!(prepared.linker.matches("  .text.init 0x80000000 : { KEEP(*(.text.init)) } :text\n").count(), 1);
+    assert!(prepared.linker.contains(concat!(
+        "  .text.payload 0x80001000 : { KEEP(*(.text.payload)) } :text\n",
+        "  .text ALIGN(16) : { *(.text .text.*) } :text\n",
+    )));
+    assert!(prepared.linker.contains("ASSERT(payload_ins == 0x80001000,"));
+    assert!(prepared.linker.contains("ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= 0x80001000,"));
+    assert!(prepared.linker.contains("ASSERT(. <= 0x80100000,"));
     assert_eq!(prepared.linker.matches("  .tohost ALIGN(16) : { *(.tohost) } :htif\n").count(), 1);
     let directory = work_dir("elf");
+    let linked = build_elf(&prepared, &platform.tools, &directory).unwrap();
+    assert_eq!(linked.symbols["_start"], 0x8000_0000);
+    assert_eq!(linked.symbols["payload_ins"], 0x8000_1000);
+    assert_eq!(linked.symbols["after_test"], 0x8000_1004);
+    assert!(linked.disassembly.contains("jal\tzero,80001000 <payload_ins>"));
+    assert_eq!(runner.verify_elf(&linked), Ok(()));
     let mut built = artifact(&directory);
     assert_eq!(runner.verify_elf(&built), Ok(()));
     built.symbols.remove("tohost");
@@ -298,7 +316,8 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
             "    csrr t0, 0xc20\n    li t1, 0x2\n    bne t0, t1, init_trap\n",
             "    csrr t0, 0xc21\n    li t1, 0x18\n    bne t0, t1, init_trap\n",
             "    csrr t0, 0x008\n    li t1, 0x1\n    bne t0, t1, init_trap\n",
-            "    li t0, 0\n    li t1, 0\n    la sp, _stack_top\n    li x5, 0x1234\npayload_ins:\n    .4byte 0x022081d7\n",
+            "    li t0, 0\n    li t1, 0\n    la sp, _stack_top\n    li x5, 0x1234\n    j payload_ins\n",
+            ".section .text.payload, \"ax\"\n.globl payload_ins\npayload_ins:\n    .4byte 0x022081d7\n",
         ),
         ".balign 16\ninit_vreg_1:\n    .byte 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5\n",
         ".balign 16\ninit_vreg_2:\n    .byte 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c\n",
@@ -307,6 +326,7 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
     }
     let directory = work_dir("vector-elf");
     let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory).unwrap();
+    assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(runner.verify_elf(&built), Ok(()));
     for (flags, expected) in [
         (
@@ -332,7 +352,7 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
     ] {
         let output = Command::new("riscv64-unknown-elf-objdump")
             .args(flags)
-            .args(["-j", ".text.init"])
+            .args(["-j", ".text.init", "-j", ".text.payload"])
             .arg(&built.elf)
             .output()
             .unwrap();

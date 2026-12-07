@@ -304,6 +304,12 @@ impl PlatformRunner for AraRunner {
                 );
             }
         }
+        let payload_addr = riscv.replay.harness.payload_addr;
+        let payload_entry = if payload_addr.is_some() {
+            "    j payload_ins\n.section .text.payload, \"ax\"\n.globl payload_ins\n"
+        } else {
+            ""
+        };
         let assembly = format!(
             include_str!("ara.S"),
             status = format_args!("{:#x}", riscv.status),
@@ -313,6 +319,7 @@ impl PlatformRunner for AraRunner {
             vector_setup = vector_setup,
             vector_data = vector_data,
             registers = registers,
+            payload_entry = payload_entry,
             memory = memory,
             post_checks = post_checks,
             expected_memory = expected_memory,
@@ -325,6 +332,9 @@ impl PlatformRunner for AraRunner {
             memory_mismatch = MEMORY_MISMATCH,
         );
         let [base, end] = self.load_window;
+        let payload_layout = payload_addr.map(|address| format!(
+            "  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"Ara 前导代码超出被测指令地址\")\n  ASSERT(payload_ins == {address:#x}, \"Ara 被测指令地址不一致\")\n  .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text\n",
+        )).unwrap_or_default();
         let linker = format!(
             "OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -335,7 +345,7 @@ PHDRS {{
 }}
 SECTIONS {{
   .text.init {base:#x} : {{ KEEP(*(.text.init)) }} :text
-  .text ALIGN(16) : {{ *(.text .text.*) }} :text
+{payload_layout}  .text ALIGN(16) : {{ *(.text .text.*) }} :text
   .data ALIGN(16) : {{ *(.data .data.* .sdata .sdata.*) }} :data
   .bss (NOLOAD) : {{ *(.bss .bss.* COMMON) }} :data
   .stack ALIGN(16) (NOLOAD) : {{ *(.stack) }} :data

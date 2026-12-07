@@ -53,12 +53,28 @@ pub struct Region {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Harness {
     pub reserved: [u64; 2],
+    pub payload_addr: Option<u64>,
     #[serde(alias = "xs_leaf_ppn_bits")]
     pub leaf_ppn_bits: Option<u32>,
     pub vlen_bits: Option<u32>,
 }
 
 impl Harness {
+    pub(super) fn validate_payload_addr(&self) -> Result<(), String> {
+        if let Some(address) = self.payload_addr {
+            let [code_start, code_end] = self.reserved;
+            if address <= code_start || address >= code_end {
+                return Err(format!(
+                    "platform.harness.payload_addr {address:#x} 必须位于代码窗口 ({code_start:#x}, {code_end:#x}) 内"
+                ));
+            }
+            if address % 4 != 0 {
+                return Err(format!("platform.harness.payload_addr {address:#x} 必须按 4 字节对齐"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn leaf_ppn_bits(&self) -> u32 {
         let width = self.leaf_ppn_bits.unwrap_or(36);
         assert!((1..=44).contains(&width), "平台叶 PPN 位宽必须在 1..=44");
@@ -524,6 +540,7 @@ pub(super) fn prepare(
     {
         return Err("平台代码窗口必须按 4 字节对齐且位于 DRAM".into());
     }
+    platform.harness.validate_payload_addr()?;
     let leaf_ppn_bits = platform.harness.leaf_ppn_bits();
     let instruction = match vector::instruction(sample)? {
         Some(instruction) => instruction,

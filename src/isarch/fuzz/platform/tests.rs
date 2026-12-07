@@ -12,6 +12,23 @@ fn sample() -> Sample {
     serde_json::from_str(include_str!("../../../../tests/testcase_fixtures/sv39-load-0/sample.json")).unwrap()
 }
 
+#[test]
+fn rejects_invalid_payload_addresses() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["riscv64_xiangshan.toml", "riscv64_ara.toml"] {
+        for (address, expected) in [
+            (0x8000_0000i64, "platform.harness.payload_addr 0x80000000 必须位于代码窗口 (0x80000000, 0x80100000) 内"),
+            (0x8010_0000, "platform.harness.payload_addr 0x80100000 必须位于代码窗口 (0x80000000, 0x80100000) 内"),
+            (0x8000_1002, "platform.harness.payload_addr 0x80001002 必须按 4 字节对齐"),
+            (0x8000_1004, "registers.defaults.PC 0x80001000 与 platform.harness.payload_addr 0x80001004 不一致"),
+        ] {
+            let mut config = PlatformConfig::load(&root.join("configs").join(name), None).unwrap().unwrap();
+            config.harness.as_table_mut().unwrap().insert("payload_addr".into(), address.into());
+            assert_eq!(Platform::from_config(config, &CliOverrides::default()).unwrap_err(), expected, "{name}");
+        }
+    }
+}
+
 struct MockRunner;
 
 impl PlatformRunner for MockRunner {
@@ -92,6 +109,22 @@ fn xiangshan_runner_emits_lowered_instruction_and_verifies_exit() {
     let prepared = runner.emit_case(&lowered).unwrap();
     assert_eq!(prepared.linker_name, "xiangshan.ld");
     assert_eq!(prepared.assembly.matches("    .4byte 0x0000b103\n").count(), 1);
+    assert!(prepared.assembly.contains(concat!(
+        "    csrrw t0, mscratch, t0\n    j payload_ins\n",
+        ".section .text.payload, \"ax\"\n.globl payload_ins\npayload_ins:\n",
+        "    .4byte 0x0000b103\n    mv x31, x2\n",
+    )));
+    assert!(prepared.linker.contains("  .text.payload 0x80001000 : { KEEP(*(.text.payload)) }\n"));
+    assert!(prepared.linker.contains("ASSERT(payload_ins == 0x80001000,"));
+    assert!(prepared.linker.contains("ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= 0x80001000,"));
+    assert!(prepared.linker.contains("ASSERT(. <= 0x80100000,"));
+    let directory = std::env::temp_dir().join(format!("xiangshan-fixed-payload-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let built = build_elf(&prepared, &platform.tools, &directory).unwrap();
+    assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
+    assert!(built.disassembly.contains("jal\tzero,80001000 <payload_ins>"));
+    runner.verify_elf(&built).unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
     let artifact = BuiltArtifact {
         elf: PathBuf::from("program.elf"),
         symbols: BTreeMap::new(),
