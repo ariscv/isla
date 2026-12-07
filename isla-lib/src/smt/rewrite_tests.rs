@@ -332,6 +332,36 @@ fn verified_small_fixpoint_is_shared_by_plain_simplification() {
 }
 
 #[test]
+fn small_simplifications_evict_only_the_oldest() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let word = |n| Ast::mk_bv_u64(&ctx, 32, n);
+    let input = |n| word(n).mk_bvadd(&word(if n == 1 { 9_999 } else { 10_000 }));
+
+    for n in 0..8_192 {
+        assert!(input(n).simplify_small());
+    }
+    // 最早两条输入共享同一个结果，先复验并登记它的恒等性。
+    assert!(word(10_000).simplify());
+    assert!(input(0).simplify_small());
+    assert!(input(8_192).simplify_small());
+
+    AST_SIMPLIFY_CALLS.set(0);
+    assert!(word(10_000).simplify());
+    assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "第二条输入仍持有已复验的结果");
+    for n in 1..=8_192 {
+        let mut term = input(n);
+        assert!(term.simplify_small());
+        assert_eq!(term.get_numeral_u64().unwrap(), if n == 1 { 10_000 } else { n + 10_000 });
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "第 {} 条输入应命中缓存", n + 1);
+    }
+    assert!(input(0).simplify_small());
+    assert_eq!(AST_SIMPLIFY_CALLS.get(), 1, "第一条输入应重新化简");
+    assert!(word(10_000).simplify());
+    assert_eq!(AST_SIMPLIFY_CALLS.get(), 1, "新插入的输入继续持有已复验的结果");
+}
+
+#[test]
 #[ignore = "手工计时：同一表达式、同一线程比较登记开销"]
 fn program_call_simplification_cost() {
     if !crate::run_in_test_process(concat!(module_path!(), "::program_call_simplification_cost")) {

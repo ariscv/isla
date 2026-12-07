@@ -550,6 +550,32 @@ fn range_refutations_reuse_published_prefix_and_keep_arm_guards_local() {
 }
 
 #[test]
+fn range_refutations_evict_only_the_oldest() {
+    in_default_process("range_refutations_evict_only_the_oldest", || {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let info = SourceLoc::unknown();
+        let value = solver.declare_bitvector(8, info);
+        solver.assert_eq(Var(value), smtlib::bits64(0, 8));
+        let counterexample = |n| Eq(Box::new(Var(value)), Box::new(smtlib::bits64(n, 8)));
+
+        for n in 1..=33 {
+            let before = path_smt_stats().solver_checks;
+            assert_eq!(solver.check_sat_with_for_range(&counterexample(n), info), Unsat);
+            assert_eq!(path_smt_stats().solver_checks - before, 1, "首次检查第 {n} 条反例");
+        }
+        for n in 2..=33 {
+            let before = path_smt_stats().solver_checks;
+            assert_eq!(solver.check_sat_with_for_range(&counterexample(n), info), Unsat);
+            assert_eq!(path_smt_stats().solver_checks, before, "第 {n} 条反例应命中缓存");
+        }
+        let before = path_smt_stats().solver_checks;
+        assert_eq!(solver.check_sat_with_for_range(&counterexample(1), info), Unsat);
+        assert_eq!(path_smt_stats().solver_checks - before, 1, "第一条反例应重新求解");
+    });
+}
+
+#[test]
 fn default_vector_bounds_use_fresh_snapshot_and_preserve_values() {
     in_default_process("default_vector_bounds_use_fresh_snapshot_and_preserve_values", || {
         let context = Context::new(Config::new());

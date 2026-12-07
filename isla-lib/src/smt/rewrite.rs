@@ -1,6 +1,7 @@
 //! 不依赖路径前提的 AST 等价改写，有 SMT 与无 SMT 共用。
 use super::*;
 use serde::{Deserialize, Deserializer};
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,8 +317,8 @@ unsafe fn matches_concat_sign(ctx: &Context, base: Z3_ast, top: u32, prefix: Z3_
     let params = (!default).then(|| bv_simplify_params(z3));
     let raw = Z3_mk_extract(z3, top, top, base);
     let raw_matches = raw == prefix;
-    let verified =
-        ctx.has_unbounded_rewriting() && ctx.small_simplifications.borrow().outputs.get(&(raw, default)) == Some(&true);
+    let verified = ctx.has_unbounded_rewriting()
+        && ctx.small_simplifications.borrow().outputs.get(&(raw, default)).is_some_and(|output| output.verified);
     let matches = if verified {
         raw_matches
     } else {
@@ -400,11 +401,21 @@ fn is_enum_member(ast: &Ast<'_>) -> bool {
     }
 }
 
+const SMALL_REWRITE_LIMIT: usize = 8_192;
+type SmallRewriteKey = (Z3_ast, bool);
+
+#[derive(Default)]
+struct SmallRewriteOutput {
+    cached_inputs: usize,
+    verified: bool,
+}
+
 #[derive(Default)]
 pub(super) struct SmallSimplifications {
-    entries: ahash::AHashMap<(Z3_ast, bool), Z3_ast>,
-    // 原生输出由 entries 持有。复验过同一输出且结构恒等后才标记。
-    outputs: ahash::AHashMap<(Z3_ast, bool), bool>,
+    entries: ahash::AHashMap<SmallRewriteKey, Z3_ast>,
+    insertion_order: VecDeque<SmallRewriteKey>,
+    // 原生输出由 entries 持有。记录共享输出的输入数，保留复验标记直到最后一条被淘汰。
+    outputs: ahash::AHashMap<SmallRewriteKey, SmallRewriteOutput>,
     uninterpreted_kind: Option<u32>,
 }
 
@@ -420,12 +431,29 @@ impl SmallSimplifications {
 
     pub(super) fn clear(&mut self, z3: Z3_context) {
         self.outputs.clear();
+        self.insertion_order.clear();
         for ((input, _), output) in self.entries.drain() {
-            unsafe {
-                Z3_dec_ref(z3, input);
-                Z3_dec_ref(z3, output);
+            release_small_rewrite(z3, input, output);
+        }
+    }
+
+    fn evict_oldest(&mut self, z3: Z3_context) {
+        let key = self.insertion_order.pop_front().unwrap();
+        let output = self.entries.remove(&key).unwrap();
+        if let Entry::Occupied(mut tracked) = self.outputs.entry((output, key.1)) {
+            tracked.get_mut().cached_inputs -= 1;
+            if tracked.get().cached_inputs == 0 {
+                tracked.remove();
             }
         }
+        release_small_rewrite(z3, key.0, output);
+    }
+}
+
+fn release_small_rewrite(z3: Z3_context, input: Z3_ast, output: Z3_ast) {
+    unsafe {
+        Z3_dec_ref(z3, input);
+        Z3_dec_ref(z3, output);
     }
 }
 
@@ -480,7 +508,7 @@ impl Ast<'_> {
         }
         let default_params = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
         let key = (self.z3_ast, default_params);
-        let verified = self.ctx.small_simplifications.borrow().outputs.get(&key).copied();
+        let verified = self.ctx.small_simplifications.borrow().outputs.get(&key).map(|output| output.verified);
         if verified == Some(true) {
             return true;
         }
@@ -488,7 +516,7 @@ impl Ast<'_> {
             return false;
         }
         if verified == Some(false) && self.z3_ast == key.0 {
-            self.ctx.small_simplifications.borrow_mut().outputs.insert(key, true);
+            self.ctx.small_simplifications.borrow_mut().outputs.get_mut(&key).unwrap().verified = true;
         }
         true
     }
@@ -588,21 +616,20 @@ impl Ast<'_> {
         if !self.simplify_native() {
             return false;
         }
+        let output = (self.z3_ast, default_params);
+        if small_rewrite_input(z3, self.z3_ast, uninterpreted_kind) {
+            let tracked = table.outputs.entry(output).or_default();
+            tracked.verified |= key == output && tracked.cached_inputs != 0;
+            tracked.cached_inputs += 1;
+        }
         // 保留至多 8,192 对小输入和结果。大图仍走原生入口，避免占用长根的缓存空间。
-        const SMALL_REWRITE_LIMIT: usize = 8_192;
-        if table.entries.len() >= SMALL_REWRITE_LIMIT {
-            table.clear(z3);
+        if table.entries.len() == SMALL_REWRITE_LIMIT {
+            table.evict_oldest(z3);
         }
         unsafe { Z3_inc_ref(z3, self.z3_ast) };
         std::mem::forget(original);
         table.entries.insert(key, self.z3_ast);
-        let output = (self.z3_ast, default_params);
-        if let Some(unchanged) = table.outputs.get_mut(&key) {
-            *unchanged |= key == output;
-        }
-        if small_rewrite_input(z3, self.z3_ast, uninterpreted_kind) {
-            table.outputs.entry(output).or_insert(false);
-        }
+        table.insertion_order.push_back(key);
         true
     }
 }
