@@ -2045,6 +2045,10 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         ],
     };
     let sides = if control_retry.as_ref().is_some_and(loop_control::Retry::single_iteration_group) { 1 } else { 2 };
+    let local_complement = sides == 2
+        && !state.reverse_region_ready
+        && split_pc.is_none()
+        && matches!(&guards[1], Not(inner) if **inner == Var(condition));
     ready.extend(
         [split_pc.unwrap_or(target), split_pc.unwrap_or(fallthrough)]
             .into_iter()
@@ -2154,7 +2158,11 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             } else {
                 guard
             };
-            let tx = solver.start_transaction_with_guard(Some(active));
+            let tx = if side == 0 && local_complement && active == Var(condition) {
+                solver.start_local_first_arm(condition)
+            } else {
+                solver.start_transaction_with_guard(Some(active))
+            };
             if let Some(ConsumerRetry::Operand { split: Some((sym, values)), .. }) = &consumer {
                 let bound = if side == 0 { &values[..1] } else { &values[1..] };
                 solver.set_operand_bound(*sym, info, bound.to_vec());

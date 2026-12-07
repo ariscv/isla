@@ -92,6 +92,11 @@ impl<B: BV> Solver<'_, B> {
             self.knowledge.both = Some((sym, self.knowledge.version));
         }
     }
+    pub(super) fn has_proven_complement(&self, condition: Sym) -> bool {
+        self.validates_candidates()
+            && !self.region_queries_deferred()
+            && self.knowledge.both == Some((condition, self.knowledge.version))
+    }
     pub(crate) fn check_sat_for_arm(&mut self, info: SourceLoc) -> Option<SmtResult> {
         if self.deferred_region_queries || !self.validates_candidates() {
             return None;

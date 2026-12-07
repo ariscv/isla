@@ -198,9 +198,7 @@ impl<B> From<Checkpoint<B>> for ArmEntry<B> {
 impl<B: BV> Solver<'_, B> {
     pub(crate) fn complementary_arm_entry(&mut self, condition: Sym) -> ArmEntry<B> {
         // 在冻结入口时核对证明版本。远端重放的前缀冻结在第一臂执行之前。
-        let proven = self.validates_candidates()
-            && !self.region_queries_deferred()
-            && self.knowledge.both == Some((condition, self.knowledge.version));
+        let proven = self.has_proven_complement(condition);
         ArmEntry {
             witness: self.arm_entry_witness(),
             checkpoint: self.arm_entry_checkpoint(),
