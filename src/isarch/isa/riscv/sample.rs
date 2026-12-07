@@ -259,6 +259,25 @@ fn pmp_allows_s_instruction_fetch(entries: &[PmpEntry], grain: u8, start: u64, e
     pmp_allows_s_access(entries, grain, start, end - start, 4)
 }
 
+fn pmp_allows_m_harness_fetch(entries: &[PmpEntry], grain: u8, start: u64, end: u64) -> bool {
+    let start = u128::from(start);
+    let end = u128::from(end);
+    for index in 0..entries.len() {
+        if let Some((begin, range_end)) = pmp_range(entries, index, grain) {
+            if start < range_end && end > begin {
+                let cfg = entries[index].cfg;
+                if cfg & 0x80 != 0 && (start < begin || end > range_end || cfg & 4 == 0) {
+                    return false;
+                }
+                if start >= begin && end <= range_end {
+                    return true;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn bit_text(value: &Value, width: usize) -> Result<&str, String> {
     let text = value["bits"].as_str().ok_or("缺少具体位串")?;
     if text.len() != width || !text.bytes().all(|b| b == b'0' || b == b'1') {
@@ -967,6 +986,9 @@ pub(super) fn prepare(
     }
     if mode == EntryMode::S && !pmp_allows_s_instruction_fetch(&pmp_entries, platform.pmp.grain, code_start, code_end) {
         return Err("S 态取指代码窗口未被 PMP 允许执行".into());
+    }
+    if !pmp_allows_m_harness_fetch(&pmp_entries, platform.pmp.grain, code_start, code_end) {
+        return Err("锁定(L=1)的 PMP 条目禁止 M 态测试桩取指".into());
     }
     let status = match mode {
         EntryMode::S => (status & !((3 << 11) | (1 << 3) | (1 << 17))) | (current_privilege_bits << 11),
