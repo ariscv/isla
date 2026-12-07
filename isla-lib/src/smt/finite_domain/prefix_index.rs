@@ -114,12 +114,20 @@ struct ScalarUpperBound {
 type DefinitionProjection = (Exp<Sym>, Option<Exp<Sym>>);
 type AffectedDefinitions = (Box<[Sym]>, Arc<ahash::AHashSet<Sym>>);
 
+const NO_EDGE: u32 = u32::MAX;
+
+struct UserEdge {
+    output: Sym,
+    previous: u32,
+}
+
 pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
     pub(super) layouts: ahash::AHashMap<Sym, ScalarLayout>,
     symbols: Vec<Position>,
     definition_inputs: Vec<Option<DefinitionInputs>>,
-    definition_users: Vec<Vec<Sym>>,
+    user_heads: Vec<u32>,
+    user_edges: Vec<UserEdge>,
     affected_definitions: RefCell<Option<AffectedDefinitions>>,
     abbreviations: ahash::AHashMap<Sym, Position>,
     symbol_upper_bounds: RefCell<HashMap<Sym, ScalarUpperBound>>,
@@ -428,10 +436,15 @@ fn trim_dense_tail<T>(slots: &mut Vec<T>, retained: impl FnMut(&T) -> bool) {
     let len = slots.iter().rposition(retained).map_or(0, |last| last + 1);
     if len < slots.len() {
         slots.truncate(len);
-        // 常规臂切换只缩长度不重分配；仅在容量明显高于活跃尾部时回收。
-        if slots.capacity() > len.saturating_mul(2).max(2048) {
-            slots.shrink_to(len.saturating_mul(2).max(1024));
-        }
+        shrink_sparse_capacity(slots);
+    }
+}
+
+fn shrink_sparse_capacity<T>(entries: &mut Vec<T>) {
+    // 常规臂切换保留容量，供下一臂复用。
+    let target = entries.len().saturating_mul(2);
+    if entries.capacity() > target.max(2048) {
+        entries.shrink_to(target.max(1024));
     }
 }
 
@@ -452,8 +465,16 @@ impl<'ctx> PrefixIndex<'ctx> {
         self.definition_inputs.get(output.id as usize)?.as_ref().map(DefinitionInputs::as_ref)
     }
 
-    fn definition_users(&self, input: Sym) -> &[Sym] {
-        self.definition_users.get(input.id as usize).map_or(&[], Vec::as_slice)
+    fn definition_users(&self, input: Sym) -> impl Iterator<Item = Sym> + '_ {
+        let mut head = self.user_heads.get(input.id as usize).copied().unwrap_or(NO_EDGE);
+        std::iter::from_fn(move || {
+            if head == NO_EDGE {
+                return None;
+            }
+            let edge = &self.user_edges[head as usize];
+            head = edge.previous;
+            Some(edge.output)
+        })
     }
 
     /// 收集具有相同切片排除条件的输入，按声明顺序供独立见证查询试值。
@@ -484,7 +505,8 @@ impl<'ctx> PrefixIndex<'ctx> {
             layouts: Default::default(),
             symbols: Default::default(),
             definition_inputs: Default::default(),
-            definition_users: Default::default(),
+            user_heads: Default::default(),
+            user_edges: Default::default(),
             affected_definitions: RefCell::default(),
             abbreviations: Default::default(),
             symbol_upper_bounds: Default::default(),
@@ -510,10 +532,14 @@ impl<'ctx> PrefixIndex<'ctx> {
         self.affected_definitions.get_mut().take();
         for &input in inputs.as_ref() {
             let id = input.id as usize;
-            if id >= self.definition_users.len() {
-                self.definition_users.resize_with(id + 1, Vec::new);
+            if id >= self.user_heads.len() {
+                self.user_heads.resize(id + 1, NO_EDGE);
             }
-            self.definition_users[id].push(output);
+            let edge_index = self.user_edges.len();
+            assert!(edge_index < NO_EDGE as usize, "反向用户边编号溢出");
+            let head = &mut self.user_heads[id];
+            self.user_edges.push(UserEdge { output, previous: *head });
+            *head = edge_index as u32;
         }
         let id = output.id as usize;
         if id >= self.definition_inputs.len() {
@@ -525,9 +551,13 @@ impl<'ctx> PrefixIndex<'ctx> {
     fn remove_inputs(&mut self, output: Sym) {
         self.affected_definitions.get_mut().take();
         let inputs = self.definition_inputs[output.id as usize].take().expect("定义必须已登记直接输入");
-        for input in inputs.as_ref() {
-            // 相邻臂会重新登记同一输入，最后一个用户撤销后仍保留容量。
-            assert_eq!(self.definition_users[input.id as usize].pop(), Some(output), "定义须按相反顺序撤销");
+        // 定义依事件顺序追加，每个定义的边依直接输入顺序追加。
+        for input in inputs.as_ref().iter().rev() {
+            let edge = self.user_edges.pop().expect("定义必须已登记反向用户边");
+            let head = &mut self.user_heads[input.id as usize];
+            assert_eq!(edge.output, output, "定义须按相反顺序撤销");
+            assert_eq!(*head as usize, self.user_edges.len(), "撤销的反向用户边必须位于链头");
+            *head = edge.previous;
         }
     }
 
@@ -537,8 +567,8 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 
     #[cfg(test)]
-    pub(in crate::smt) fn test_users(&self, input: Sym) -> &[Sym] {
-        self.definition_users(input)
+    pub(in crate::smt) fn test_users(&self, input: Sym) -> Vec<Sym> {
+        self.definition_users(input).collect()
     }
 
     pub(in crate::smt) fn push<B: BV>(
@@ -701,9 +731,8 @@ impl<'ctx> PrefixIndex<'ctx> {
                     if matches!(event, Event::Smt(Def::DefineConst(..), ..)) {
                         self.remove_inputs(sym);
                     }
-                    if let Some(users) = self.definition_users.get_mut(sym.id as usize) {
-                        assert!(users.is_empty(), "撤销首次绑定前必须已撤销其全部用户");
-                        *users = Vec::new();
+                    if let Some(&head) = self.user_heads.get(sym.id as usize) {
+                        assert_eq!(head, NO_EDGE, "撤销首次绑定前必须已撤销其全部用户");
                     }
                     if !self.layouts.is_empty() {
                         self.layouts.remove(&sym);
@@ -719,8 +748,8 @@ impl<'ctx> PrefixIndex<'ctx> {
         if removed_binding {
             trim_dense_tail(&mut self.symbols, |&position| position != UNBOUND);
             trim_dense_tail(&mut self.definition_inputs, Option::is_some);
-            // 存活的输入即使暂时没有用户，其缓冲区也要留给下一臂。
-            trim_dense_tail(&mut self.definition_users, |users| users.capacity() != 0);
+            trim_dense_tail(&mut self.user_heads, |&head| head != NO_EDGE);
+            shrink_sparse_capacity(&mut self.user_edges);
             self.projection.get_mut().projected.retain_prefix(0);
             self.definitions.get_mut().clear();
         }
@@ -915,8 +944,8 @@ impl<'ctx> PrefixIndex<'ctx> {
                 })
                 .sum::<usize>()
             + self.symbols.capacity() * size_of::<Position>()
-            + self.definition_users.capacity() * size_of::<Vec<Sym>>()
-            + self.definition_users.iter().map(|users| users.capacity() * size_of::<Sym>()).sum::<usize>()
+            + self.user_heads.capacity() * size_of::<u32>()
+            + self.user_edges.capacity() * size_of::<UserEdge>()
             + self.affected_definitions.borrow().as_ref().map_or(0, |(inputs, affected)| {
                 std::mem::size_of_val(&**inputs) + map_bytes::<Sym, ()>(affected.capacity())
             })
@@ -1099,7 +1128,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         while let Some(sym) = pending.pop() {
             #[cfg(test)]
             DEFINITION_DEPENDENCY_VISITS.set(DEFINITION_DEPENDENCY_VISITS.get() + 1);
-            pending.extend(self.index.definition_users(sym).iter().copied().filter(|&user| affected.insert(user)));
+            pending.extend(self.index.definition_users(sym).filter(|&user| affected.insert(user)));
         }
         let affected = Arc::new(affected);
         // 缓存一个输入集合，定义图改变时清除。大集合只在调用方的证明期间保留。
@@ -1368,6 +1397,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefix_rewind_removes_flat_user_edges_in_reverse_order() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::BitVec(8), info);
+        let y = solver.declare_const(Ty::BitVec(8), info);
+        let var = |sym| Box::new(Exp::Var(sym));
+        let before_a = solver.start_transaction();
+        let a = solver.define_const(Exp::Bvadd(Box::new(Exp::Bvadd(var(x), var(x))), var(y)), info);
+        let before_b = solver.start_transaction();
+        let b = solver.define_const(Exp::Bvsub(var(y), var(a)), info);
+
+        let index = solver.finite_prefix.as_ref().unwrap();
+        assert_eq!(index.test_inputs(a), Some(&[x, y][..]));
+        assert_eq!(index.test_inputs(b), Some(&[y, a][..]));
+        assert_eq!(size_of::<UserEdge>(), 8);
+        assert_eq!(index.user_edges.len(), 4);
+        assert_eq!(index.test_users(y), [b, a]);
+        assert_eq!(*PathConditions::new(&solver).unwrap().affected_definitions([x]), [x, a, b].into_iter().collect());
+
+        solver.rollback_transaction(before_b);
+        let index = solver.finite_prefix.as_ref().unwrap();
+        assert_eq!(index.user_edges.len(), 2);
+        assert_eq!(index.test_users(y), [a]);
+        assert_eq!(*PathConditions::new(&solver).unwrap().affected_definitions([x]), [x, a].into_iter().collect());
+
+        solver.rollback_transaction(before_a);
+        let index = solver.finite_prefix.as_ref().unwrap();
+        assert_eq!(index.user_edges.len(), 0);
+        assert!(index.test_users(x).is_empty());
+        assert!(index.test_users(y).is_empty());
+    }
+
+    #[test]
     fn prefix_rewind_reuses_users_and_restores_bindings() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -1380,7 +1444,7 @@ mod tests {
         let output = solver.fresh();
         let next = solver.fresh();
         let inputs = [fields[0], fields[8]];
-        let mut storage = [None; 2];
+        let mut storage = None;
         let unbound = Sym::from_u32(u32::MAX);
 
         for arm in [0, 1, 0] {
@@ -1392,7 +1456,7 @@ mod tests {
             let index = solver.finite_prefix.as_ref().unwrap();
             assert_eq!(index.test_inputs(output), Some(&[input][..]));
             assert_eq!(index.test_inputs(next), Some(&[output, input][..]));
-            assert_eq!(index.test_users(input), [output, next]);
+            assert_eq!(index.test_users(input), [next, output]);
             assert_eq!(index.test_users(output), [next]);
             assert!(index.test_users(other).is_empty());
             assert!(index.has_binding(output) && index.has_binding(next));
@@ -1401,9 +1465,9 @@ mod tests {
             assert!(index.test_users(unbound).is_empty());
             assert_eq!(index.repeated_field_inputs(), fields[..8]);
             assert_eq!(index.rebindings, 0);
-            let users = &index.definition_users[input.id as usize];
-            let live_storage = (users.as_ptr(), users.capacity());
-            assert_eq!(*storage[arm].get_or_insert(live_storage), live_storage, "重放须复用原用户列表");
+            let live_storage = (index.user_edges.as_ptr(), index.user_edges.capacity());
+            assert_eq!(index.user_edges.len(), 3);
+            assert_eq!(*storage.get_or_insert(live_storage), live_storage, "重放须复用反向用户边数组");
             let prefix = PathConditions::new(&solver).unwrap();
             assert_eq!(*prefix.affected_definitions([input]), [input, output, next].into_iter().collect());
             assert_eq!(*prefix.affected_definitions([other]), [other].into_iter().collect());
@@ -1422,7 +1486,7 @@ mod tests {
             let index = solver.finite_prefix.as_ref().unwrap();
             assert_eq!(index.rebindings, 0);
             assert_eq!(index.repeated_field_inputs(), fields[..8]);
-            assert_eq!(index.test_users(input), [output, next]);
+            assert_eq!(index.test_users(input), [next, output]);
             let prefix = PathConditions::new(&solver).unwrap();
             assert_eq!(*prefix.affected_definitions([input]), [input, output, next].into_iter().collect());
 
@@ -1439,8 +1503,13 @@ mod tests {
             assert!(index.test_users(output).is_empty());
             let prefix = PathConditions::new(&solver).unwrap();
             assert_eq!(*prefix.affected_definitions([input]), [input].into_iter().collect());
-            let users = &index.definition_users[input.id as usize];
-            assert_eq!((users.as_ptr(), users.capacity()), live_storage, "撤销须保留空用户列表的容量");
+            assert!(index.user_heads.is_empty());
+            assert!(index.user_edges.is_empty());
+            assert_eq!(
+                (index.user_edges.as_ptr(), index.user_edges.capacity()),
+                live_storage,
+                "常规撤销须保留反向用户边数组的容量"
+            );
         }
     }
 
@@ -1459,8 +1528,6 @@ mod tests {
         }
         let retained = solver.define_const(Exp::Var(input), info);
         let index = solver.finite_prefix.as_ref().unwrap();
-        let users = &index.definition_users[input.id as usize];
-        let live_storage = (users.as_ptr(), users.capacity());
         let baseline = index.heap_bytes();
 
         let mut steady_bytes = None;
@@ -1473,29 +1540,28 @@ mod tests {
                 last = solver.define_const(Exp::Var(last), info);
             }
             let index = solver.finite_prefix.as_ref().unwrap();
-            assert_eq!(index.test_users(input), [retained, hole]);
+            assert_eq!(index.test_users(input), [hole, retained]);
             assert!(index.has_binding(last));
-            assert_eq!(index.test_users(hole), &[first]);
-            let users = &index.definition_users[input.id as usize];
-            assert_eq!((users.as_ptr(), users.capacity()), live_storage);
+            assert_eq!(index.test_users(hole), [first]);
+            assert_eq!(index.user_edges.len(), count + 2);
 
             solver.rollback_transaction(tx);
             let index = solver.finite_prefix.as_ref().unwrap();
-            assert_eq!((index.symbols.len(), index.definition_inputs.len(), index.definition_users.len()), (8, 8, 4));
-            assert_eq!(index.definition_users[hole.id as usize].capacity(), 0);
+            assert_eq!((index.symbols.len(), index.definition_inputs.len(), index.user_heads.len()), (8, 8, 4));
+            assert_eq!(index.user_heads[hole.id as usize], NO_EDGE);
+            assert_eq!(index.user_edges.len(), 1);
             if count == 4096 {
                 // 大幅扩张回退后收缩至稳定上限，不再随历史增长。
                 let cap_bytes = index.heap_bytes();
                 assert_eq!(index.symbols.capacity(), 1024);
                 assert_eq!(index.definition_inputs.capacity(), 1024);
-                assert_eq!(index.definition_users.capacity(), 1024);
+                assert_eq!(index.user_heads.capacity(), 1024);
+                assert_eq!(index.user_edges.capacity(), 1024);
                 assert!(cap_bytes > baseline);
                 steady_bytes = Some(cap_bytes);
             }
             assert!(!index.has_binding(last));
             assert_eq!(index.test_users(input), [retained]);
-            let users = &index.definition_users[input.id as usize];
-            assert_eq!((users.as_ptr(), users.capacity()), live_storage);
         }
         // 再次扩张回退后内存保持同一稳态值。
         let tx = solver.start_transaction();
@@ -1521,21 +1587,24 @@ mod tests {
 
         let index = solver.finite_prefix.as_ref().unwrap();
         assert_eq!(
-            (index.symbols.len(), index.definition_inputs.len(), index.definition_users.len()),
+            (index.symbols.len(), index.definition_inputs.len(), index.user_heads.len()),
             (10_002, 10_002, 10_001)
         );
+        assert_eq!(index.user_edges.len(), 1);
         assert!(!index.has_binding(gap));
         assert_eq!(index.test_inputs(gap), None);
-        assert_eq!(index.test_users(gap), &[]);
+        assert!(index.test_users(gap).is_empty());
         assert!(index.has_binding(high));
         assert_eq!(index.test_inputs(high), Some(&[][..]));
-        assert_eq!(index.test_users(high), &[output]);
+        assert_eq!(index.test_users(high), [output]);
 
         solver.rollback_transaction(tx);
         let index = solver.finite_prefix.as_ref().unwrap();
         assert!(!index.has_binding(high));
         assert_eq!(index.test_inputs(high), None);
-        assert_eq!(index.test_users(high), &[]);
+        assert!(index.test_users(high).is_empty());
+        assert!(index.user_heads.is_empty());
+        assert!(index.user_edges.is_empty());
     }
 
     #[test]
