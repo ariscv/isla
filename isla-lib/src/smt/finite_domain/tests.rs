@@ -773,6 +773,56 @@ fn projection_cache_tracks_rollback_rewritten_guard_and_new_context() {
     values(&solver, x, &[0, 1]);
 }
 
+#[test]
+fn projection_rollback_removes_invalid_shared_candidates() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    solver.assert(not(equal(x, 0)));
+    solver.assert(not(equal(y, 3)));
+    let x_ast = solver.translate_exp(&Exp::Var(x));
+    let y_ast = solver.translate_exp(&Exp::Var(y));
+    let retained = solver.translate_exp(&bits64(0, 8));
+    let allowed = solver.translate_exp(&bits64(1, 8));
+    let excludes = |solver: &Solver<'_, B64>, anchor: &Ast, candidate: &Ast| {
+        PathConditions::new(solver).unwrap().excludes_branch_candidate(solver, anchor, candidate)
+    };
+    assert!(excludes(&solver, &x_ast, &retained));
+    assert!(!excludes(&solver, &y_ast, &allowed));
+
+    for value in [2, 4, 2] {
+        let candidate = solver.translate_exp(&bits64(value, 8));
+        let tx = solver.start_transaction();
+        solver.assert(not(equal(y, 0)));
+        solver.assert(not(equal(x, value)));
+        solver.assert(not(equal(y, value)));
+        assert!(excludes(&solver, &y_ast, &retained));
+        assert!(!excludes(&solver, &y_ast, &allowed));
+        assert!(excludes(&solver, &x_ast, &candidate));
+        assert!(excludes(&solver, &y_ast, &candidate));
+        let index = solver.finite_prefix.as_ref().unwrap();
+        assert_eq!(index.projection.borrow().ordinary.anchors.test_entry_counts(), (5, 7));
+        assert_eq!(index.ordinary_asts.retained_count(), 5);
+        assert_eq!(index.ordinary_asts.stable_references(retained.z3_ast), 2);
+        assert_eq!(index.ordinary_asts.stable_references(candidate.z3_ast), 2);
+
+        solver.rollback_transaction(tx);
+        let index = solver.finite_prefix.as_ref().unwrap();
+        assert_eq!(index.projection.borrow().ordinary.anchors.test_entry_counts(), (2, 4));
+        assert_eq!(index.ordinary_asts.retained_count(), 4);
+        assert_eq!(index.ordinary_asts.stable_references(x_ast.z3_ast), 1);
+        assert_eq!(index.ordinary_asts.stable_references(y_ast.z3_ast), 1);
+        assert_eq!(index.ordinary_asts.stable_references(retained.z3_ast), 1);
+        assert_eq!(index.ordinary_asts.stable_references(allowed.z3_ast), 1);
+        assert_eq!(index.ordinary_asts.stable_references(candidate.z3_ast), 0);
+        assert!(excludes(&solver, &x_ast, &retained));
+        assert!(!excludes(&solver, &y_ast, &allowed));
+    }
+}
+
 fn check_projection_after_ordinary_ast_watermark(append_assertion: bool, expected: &[u64]) {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

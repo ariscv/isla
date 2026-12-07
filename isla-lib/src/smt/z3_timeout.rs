@@ -770,9 +770,8 @@ mod smtperf_tests {
         let condition = assumed.declare_const(Ty::Bool, info);
         assert_eq!(assumed.check_sat_with(&Exp::Var(condition), info), SmtResult::Sat);
 
-        let report = take_smtperf_report();
-        assert!(report.contains("SMT 未超时求解耗时样本总数: 2"));
-        assert!(report.lines().any(|line| line.ends_with("operation: CheckSat")));
-        assert!(report.lines().any(|line| line.ends_with("operation: CheckSatAssuming")));
+        let operations = SMT_SOLVE_TIMINGS
+            .with(|timings| timings.borrow().iter().map(|timing| timing.operation).collect::<Vec<_>>());
+        assert_eq!(operations, [SmtOperation::CheckSat, SmtOperation::CheckSatAssuming]);
     }
 }

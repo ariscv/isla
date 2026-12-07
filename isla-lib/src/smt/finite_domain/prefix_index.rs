@@ -217,6 +217,11 @@ pub(super) struct ProjectionAnchors {
 }
 
 impl ProjectionAnchors {
+    #[cfg(test)]
+    pub(super) fn test_entry_counts(&self) -> (usize, usize) {
+        (self.facts.values().map(|facts| facts.candidates.len()).sum(), self.insertion_order.len())
+    }
+
     pub(super) fn get_or_insert(&mut self, owners: &ProjectionAsts, anchor: &Ast, is_guard: bool) -> &mut AnchorFacts {
         let key = anchor.z3_ast;
         self.facts.entry(key).or_insert_with(|| {
@@ -254,6 +259,41 @@ impl ProjectionAnchors {
                 entry.remove();
                 owners.release_stable(anchor);
             }
+        }
+    }
+
+    fn retain_prefix(&mut self, owners: &ProjectionAsts, preserve: usize) {
+        let mut removed_candidates = false;
+        self.facts.retain(|&anchor, facts| {
+            // 依赖索引含有被删根的子节点，先丢掉裸指针再释放根引用。
+            facts.projection.clear();
+            let retained_related = facts.related.partition_point(|&(index, _)| index < preserve);
+            facts.candidates.retain(|&candidate, check| match check {
+                BranchCheck::ExcludedAt(index) if *index >= preserve => {
+                    removed_candidates = true;
+                    owners.release_stable(candidate);
+                    false
+                }
+                BranchCheck::ExcludedAt(_) => true,
+                BranchCheck::Checked(count) => {
+                    *count = (*count).min(retained_related);
+                    true
+                }
+            });
+            facts.indexed = 0;
+            facts.related.clear();
+            if !facts.queued_anchor && facts.candidates.is_empty() {
+                owners.release_stable(anchor);
+                return false;
+            }
+            true
+        });
+        if removed_candidates {
+            self.insertion_order.retain(|&(anchor, candidate)| {
+                candidate.is_none_or(|candidate| {
+                    self.facts.get(&anchor).is_some_and(|facts| facts.candidates.contains_key(&candidate))
+                })
+            });
         }
     }
 }
@@ -686,24 +726,13 @@ impl<'ctx> PrefixIndex<'ctx> {
         cache.complete_assertions = cache.complete_assertions.min(preserve);
         cache.visible_assertions.truncate(cache.visible_assertions.partition_point(|&index| index < preserve));
         if preserve < cache.assertions.len() {
-            let mut graph = cache.ordinary.anchors.graph.borrow_mut();
-            *graph = Default::default();
-            graph.add_roots(cache.visible_assertions.iter().map(|&i| cache.assertions[i].unwrap()));
-            for facts in cache.ordinary.anchors.facts.values_mut() {
-                // 依赖索引含有被删根的子节点，先丢掉裸指针再释放根引用。
-                facts.projection.clear();
-                let retained_related = facts.related.partition_point(|&(index, _)| index < preserve);
-                for check in facts.candidates.values_mut() {
-                    // 失效的证明下次从头检查。候选身份及插入顺序保持有效。
-                    match check {
-                        BranchCheck::ExcludedAt(index) if *index >= preserve => *check = BranchCheck::Checked(0),
-                        BranchCheck::Checked(count) => *count = (*count).min(retained_related),
-                        BranchCheck::ExcludedAt(_) => (),
-                    }
-                }
-                facts.indexed = 0;
-                facts.related.clear();
+            let anchors = &mut cache.ordinary.anchors;
+            {
+                let mut graph = anchors.graph.borrow_mut();
+                *graph = Default::default();
+                graph.add_roots(cache.visible_assertions.iter().map(|&i| cache.assertions[i].unwrap()));
             }
+            anchors.retain_prefix(&self.ordinary_asts, preserve);
             for key in cache.assertions.drain(preserve..).flatten() {
                 self.asts.release_stable(key);
             }
