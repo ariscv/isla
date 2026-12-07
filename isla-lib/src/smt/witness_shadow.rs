@@ -882,9 +882,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if Z3_model_get_num_funcs(self.ctx.z3_ctx, source) != 0 {
                 return None;
             }
-            repair_equality(self.ctx, source, target.z3_ast)
-                .filter(|model| evaluate_bool(self.ctx, model.model, original.z3_ast, true) == Some(true))
-                .or_else(|| repair_compound(original, source, target.z3_ast))
+            repair_compound(original, source, target.z3_ast)
         });
         if let Some(model) = model {
             self.install_witness(model);
@@ -957,7 +955,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    /// 局部修补已有见证，并验证完整的布尔证明前提。
+    /// 局部修补已有见证，并验证完整的查询前提。
     pub(super) fn repair_boolean_target_witness(&mut self, target: &Ast<'ctx>, assumptions: &[Z3_ast]) -> bool {
         if !self.allows_witness_search() || (self.stashed_model.is_none() && self.shadow_witnesses.models.is_empty()) {
             return false;
@@ -1603,7 +1601,7 @@ fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast
     targets
 }
 
-/// 沿布尔结构组合等式试值。每次改动只作用于模型副本，最终核验完整前提。
+/// 沿布尔结构组合叶节点试值。每次改动只作用于模型副本，最终核验完整前提。
 unsafe fn repair_compound<'ctx>(root: &Ast<'ctx>, source: Z3_model, target: Z3_ast) -> Option<ModelCopy<'ctx>> {
     unsafe fn search<'ctx>(
         root: &Ast<'ctx>,
@@ -1618,12 +1616,10 @@ unsafe fn repair_compound<'ctx>(root: &Ast<'ctx>, source: Z3_model, target: Z3_a
         }
         let ctx = root.ctx;
         let z3 = ctx.z3_ctx;
+        let verify =
+            |copy: ModelCopy<'ctx>| (evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true)).then_some(copy);
         let Some((term, positive)) = pending.pop() else {
-            if !edited {
-                return None;
-            }
-            let copy = copy_constants(ctx, model);
-            return (evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true)).then_some(copy);
+            return edited.then(|| copy_constants(ctx, model)).and_then(verify);
         };
         let (app, kind) = application(z3, term)?;
         let arg = |index| Z3_get_app_arg(z3, app, index);
@@ -1651,24 +1647,131 @@ unsafe fn repair_compound<'ctx>(root: &Ast<'ctx>, source: Z3_model, target: Z3_a
         } else if evaluate_bool(ctx, model, term, false) != Some(positive) {
             let term = owned_ast(ctx, term);
             let goal = if positive { term } else { term.mk_not() };
-            let copy = repair_equality(ctx, model, goal.z3_ast)?;
-            return search(root, copy.model, pending, budget, true);
+            return repair_leaf(&goal, model, budget, |copy, budget| {
+                if pending.is_empty() {
+                    verify(copy)
+                } else {
+                    search(root, copy.model, pending.clone(), budget, true)
+                }
+            });
         }
         search(root, model, pending, budget, edited)
     }
 
-    let (_, kind) = application(root.ctx.z3_ctx, target)?;
-    if ![DeclKind::NOT, DeclKind::AND, DeclKind::OR, DeclKind::ITE].iter().any(|&operator| kind == operator as u32) {
-        return None;
-    }
     search(root, source, vec![(target, true)], &mut 48, false)
+}
+
+unsafe fn repair_leaf<'ctx>(
+    goal: &Ast<'ctx>,
+    source: Z3_model,
+    budget: &mut usize,
+    mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
+) -> Option<ModelCopy<'ctx>> {
+    if let Some(copy) = repair_equality(goal.ctx, source, goal.z3_ast) {
+        return accept(copy, budget);
+    }
+    repair_bv_inequality(goal, source, budget, accept)
+}
+
+unsafe fn repair_bv_inequality<'ctx>(
+    goal: &Ast<'ctx>,
+    source: Z3_model,
+    budget: &mut usize,
+    mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
+) -> Option<ModelCopy<'ctx>> {
+    let ctx = goal.ctx;
+    let z3 = ctx.z3_ctx;
+    let (mut app, mut kind) = application(z3, goal.z3_ast)?;
+    for _ in 0..4 {
+        if kind != DeclKind::NOT as u32 {
+            break;
+        }
+        (app, kind) = application(z3, Z3_get_app_arg(z3, app, 0))?;
+    }
+    let signed = if [DeclKind::SLEQ, DeclKind::SLT, DeclKind::SGEQ, DeclKind::SGT].map(|op| op as u32).contains(&kind) {
+        true
+    } else if [DeclKind::ULEQ, DeclKind::ULT, DeclKind::UGEQ, DeclKind::UGT].map(|op| op as u32).contains(&kind) {
+        false
+    } else {
+        return None;
+    };
+    let lhs = Z3_get_app_arg(z3, app, 0);
+    let rhs = Z3_get_app_arg(z3, app, 1);
+    // z3-sys 的旧枚举缺少新增运算，未解释声明的编号以实际加载的 Z3 为准。
+    static UNINTERPRETED: OnceLock<u32> = OnceLock::new();
+    let uninterpreted = *UNINTERPRETED.get_or_init(|| {
+        let probe = owned_ast(ctx, Z3_mk_fresh_const(z3, c"witness".as_ptr(), Z3_get_sort(z3, lhs)));
+        application(z3, probe.z3_ast).expect("自由常量必须是 Z3 应用节点").1
+    });
+    // 广度优先遍历两侧，先访问直接作为操作数的常量。
+    let mut pending = VecDeque::from([lhs, rhs]);
+    let mut seen = HashSet::new();
+    let mut declarations = Vec::new();
+    for _ in 0..256 {
+        let Some(node) = pending.pop_front() else {
+            break;
+        };
+        if !seen.insert(node) {
+            continue;
+        }
+        let Some((app, kind)) = application(z3, node) else {
+            continue;
+        };
+        let arity = Z3_get_app_num_args(z3, app);
+        if kind == uninterpreted && arity == 0 {
+            let decl = Z3_get_app_decl(z3, app);
+            if sort_kind_raw(z3, Z3_get_range(z3, decl)) == SortKind::BV as u32 && !declarations.contains(&decl) {
+                declarations.push(decl);
+                if declarations.len() == 4 {
+                    break;
+                }
+            }
+        } else if kind == DeclKind::ITE as u32 {
+            if let Some(side) = evaluate_bool(ctx, source, Z3_get_app_arg(z3, app, 0), false) {
+                pending.push_back(Z3_get_app_arg(z3, app, if side { 1 } else { 2 }));
+            }
+        } else {
+            let remaining = 256 - pending.len();
+            pending.extend((0..arity).take(remaining).map(|index| Z3_get_app_arg(z3, app, index)));
+        }
+    }
+
+    for decl in declarations {
+        let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
+        let zero = Ast::mk_bv_u64(ctx, width, 0);
+        let one = Ast::mk_bv_u64(ctx, width, 1);
+        let values = if width == 1 {
+            [Some(zero), Some(one), None, None]
+        } else {
+            let sign_bit = one.mk_bvshl(&Ast::mk_bv_u64(ctx, width, u64::from(width - 1)));
+            let all_ones = zero.mk_bvnot();
+            if signed {
+                let signed_max = sign_bit.mk_bvsub(&one);
+                [Some(zero), Some(sign_bit), Some(signed_max), Some(all_ones)]
+            } else {
+                [Some(zero), Some(all_ones), Some(one), Some(sign_bit)]
+            }
+        };
+        for mut value in values.into_iter().flatten() {
+            *budget = budget.checked_sub(1)?;
+            if !value.simplify() {
+                return None;
+            }
+            assert!(Z3_is_numeral_ast(z3, value.z3_ast), "位向量边界值化简后必须是数值");
+            let copy = copy_constants(ctx, source);
+            Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
+            if evaluate_bool(ctx, copy.model, goal.z3_ast, false) == Some(true) {
+                if let Some(result) = accept(copy, budget) {
+                    return Some(result);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 只识别简单BV等式/不等式，不做搜索；试值后仍必须验证完整前提。
 unsafe fn repair_equality<'ctx>(ctx: &'ctx Context, source: Z3_model, target: Z3_ast) -> Option<ModelCopy<'ctx>> {
-    if evaluate_bool(ctx, source, target, false) == Some(true) {
-        return None;
-    }
     let mut goal = target;
     let mut positive = true;
     for _ in 0..4 {
@@ -1696,6 +1799,9 @@ unsafe fn repair_equality<'ctx>(ctx: &'ctx Context, source: Z3_model, target: Z3
     } else {
         return None;
     };
+    if evaluate_bool(ctx, source, target, false) == Some(true) {
+        return None;
+    }
     let (decl, lo, hi) = bitfield(ctx, field, 0)?;
     let sort = Z3_get_range(ctx.z3_ctx, decl);
     let width = Z3_get_bv_sort_size(ctx.z3_ctx, sort);
