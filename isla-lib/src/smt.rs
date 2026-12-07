@@ -4817,7 +4817,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let _setup = WorkTimer::start(WorkKind::QuerySetup);
             self.independent_query(&assumptions)
         } else {
-            self.query_solver(&assumptions, purpose.requests_snapshot(self, &ast))
+            self.query_solver(&assumptions, pending.len(), purpose.requests_snapshot(self, &ast))
         };
         let diagnostic_dump = self.diagnostic_query_dump(exp);
         // 已降低的完整查询只运行一次，诊断也不再补做同上下文对照或局部求解。
@@ -4974,7 +4974,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let _setup = WorkTimer::start(WorkKind::QuerySetup);
                 self.independent_query(&assumptions)
             } else {
-                self.query_solver(&assumptions, false)
+                self.query_solver(&assumptions, pending.len(), false)
             }
         });
         let shadow = if lowered { None } else { self.shadow_probe(query.z3_solver, query.assumptions(&assumptions)) };
@@ -5111,7 +5111,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
         }
-        let query = self.query_solver(&assumptions, false);
+        let query = self.query_solver(&assumptions, pending.len(), false);
         let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
         let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);

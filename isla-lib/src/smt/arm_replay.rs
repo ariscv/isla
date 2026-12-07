@@ -156,12 +156,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         unsafe {
             let old_scopes = scopes.len();
             assert_eq!(Z3_solver_get_num_scopes(ctx, native) as usize, old_scopes);
-            while installed > common_prefix {
-                installed = scopes.pop().expect("回滚入口断言必须有原生作用域");
-            }
-            let pop = old_scopes - scopes.len();
-            if pop > 0 {
-                Z3_solver_pop(ctx, native, pop.try_into().unwrap());
+            if SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
+                // 入口是整个臂共用的路径前提。放在基础层，使增量核心在进入
+                // 正文作用域前就能预处理它；兄弟臂撤销前提时一并释放旧搜索状态。
+                if installed > common_prefix {
+                    Z3_solver_reset(ctx, native);
+                    installed = 0;
+                }
+                for assertion in &entry.desired[installed..] {
+                    Z3_solver_assert(ctx, native, self.translate_entry_assertion(assertion));
+                }
+                installed = total;
+            } else {
+                while installed > common_prefix {
+                    installed = scopes.pop().expect("回滚入口断言必须有原生作用域");
+                }
+                let pop = old_scopes - scopes.len();
+                if pop > 0 {
+                    Z3_solver_pop(ctx, native, pop.try_into().unwrap());
+                }
             }
             if total - installed > 2 * RETAINED_ASSUMPTIONS {
                 let stable_end = total - RETAINED_ASSUMPTIONS;
