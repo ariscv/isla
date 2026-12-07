@@ -10,9 +10,8 @@ struct GuardKeys {
 impl GuardKeys {
     fn new(native: Ast<'_>, relation: Ast<'_>) -> Self {
         let keys = [without_not(native, true), without_not(relation, true)].map(|(key, positive)| {
-            *key.ctx.join_selectors.borrow_mut().entry(key.z3_ast).or_default() += 1;
             let ast = key.z3_ast;
-            // 将 AST 引用移交给 GuardRegistration，保持 Solver 对上下文生命周期协变。
+            // 将 AST 引用移交给持有这些键的 GuardAsts。
             std::mem::forget(key);
             (ast, positive)
         });
@@ -24,14 +23,22 @@ impl GuardKeys {
     }
 }
 
-struct GuardRegistration<'ctx> {
+struct GuardAsts<'ctx> {
     ctx: &'ctx Context,
+    // 单独保存上下文引用，使 Solver 对上下文生命周期保持协变。
     keys: OnceCell<GuardKeys>,
 }
 
-impl Drop for GuardRegistration<'_> {
-    fn drop(&mut self) {
-        let Some(keys) = self.keys.get() else { return };
+impl GuardAsts<'_> {
+    fn register(&self, keys: &GuardKeys) {
+        let mut selectors = self.ctx.join_selectors.borrow_mut();
+        for (key, _) in &keys.keys {
+            *selectors.entry(*key).or_default() += 1;
+        }
+    }
+
+    fn unregister(&self) {
+        let keys = self.keys.get().unwrap();
         let mut selectors = self.ctx.join_selectors.borrow_mut();
         for (key, _) in &keys.keys {
             let count = selectors.get_mut(key).unwrap();
@@ -39,6 +46,14 @@ impl Drop for GuardRegistration<'_> {
             if *count == 0 {
                 selectors.remove(key);
             }
+        }
+    }
+}
+
+impl Drop for GuardAsts<'_> {
+    fn drop(&mut self) {
+        let Some(keys) = self.keys.get() else { return };
+        for (key, _) in &keys.keys {
             unsafe { Z3_dec_ref(self.ctx.z3_ctx, *key) };
         }
     }
@@ -84,21 +99,71 @@ struct Selector<'ctx> {
     value: OnceCell<Option<JoinChoice>>,
 }
 
+impl Drop for Selector<'_> {
+    fn drop(&mut self) {
+        match &self.guard {
+            SelectorGuard::Ready(asts) => asts.unregister(),
+            SelectorGuard::Entry { guard, activated } if activated.get() => guard.asts.unregister(),
+            SelectorGuard::Entry { .. } => {}
+        }
+    }
+}
+
 struct DeferredSelector {
     symbol: Sym,
     exp: Rc<Exp<Sym>>,
 }
 
 enum SelectorGuard<'ctx> {
-    Ready(GuardRegistration<'ctx>),
-    Entry(Rc<EntrySelectorGuard<'ctx>>),
+    Ready(GuardAsts<'ctx>),
+    Entry { guard: Rc<EntrySelectorGuard<'ctx>>, activated: Cell<bool> },
 }
 
 struct EntrySelectorGuard<'ctx> {
     exp: Rc<Exp<Sym>>,
     generation: usize,
     frozen: Option<Rc<FrozenChoiceOperand<'ctx>>>,
-    registration: GuardRegistration<'ctx>,
+    asts: GuardAsts<'ctx>,
+    synced: Cell<bool>,
+}
+
+impl<'ctx> EntrySelectorGuard<'ctx> {
+    fn ensure_asts<B: BV>(&self, solver: &Solver<'ctx, B>) -> &GuardKeys {
+        self.asts.keys.get_or_init(|| {
+            use arm_replay::EntryRebinding;
+
+            let condition = selector_condition(&self.exp).unwrap();
+            let frozen = self.frozen.as_deref();
+            // 原生守卫沿用入口定义读取的原始 AST。关系按定义时的恢复代次读取。
+            let native = if let Exp::Var(symbol) = condition {
+                match frozen.filter(|operand| operand.symbol == *symbol) {
+                    Some(operand) => operand.native.clone(),
+                    None => solver.constant_binding(*symbol).unwrap().raw_ast(),
+                }
+            } else {
+                let rebinding = frozen.map(|operand| EntryRebinding::Constant(operand.symbol, operand.native.clone()));
+                solver.translate_exp_with_rebindings(condition, true, rebinding.as_slice())
+            };
+            let inputs = ChoiceInputs { generation: Some(self.generation), frozen };
+            let relation = solver.choice_guard_with(condition, inputs).unwrap_or_else(|| native.clone());
+            GuardKeys::new(native, relation)
+        })
+    }
+
+    fn register_sync<B: BV>(&self, solver: &Solver<'ctx, B>) {
+        let keys = self.ensure_asts(solver);
+        if !self.synced.replace(true) {
+            self.asts.register(keys);
+        }
+    }
+}
+
+impl Drop for EntrySelectorGuard<'_> {
+    fn drop(&mut self) {
+        if self.synced.get() {
+            self.asts.unregister();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -240,8 +305,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             None
         };
         let selector = selector.map(|(keys, choice)| {
-            let registration = GuardRegistration { ctx: self.ctx, keys: OnceCell::from(keys) };
-            Rc::new(Selector { guard: SelectorGuard::Ready(registration), origin: None, value: OnceCell::from(choice) })
+            let asts = GuardAsts { ctx: self.ctx, keys: OnceCell::from(keys) };
+            asts.register(asts.keys.get().unwrap());
+            Rc::new(Selector { guard: SelectorGuard::Ready(asts), origin: None, value: OnceCell::from(choice) })
         });
         JoinMetadata { relation: None, selector }
     }
@@ -297,8 +363,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let guard = if let Some(index) = key.and_then(|key| entry.index.get(&key).copied()) {
                 entry.guards[index].1.upgrade().expect("重放必须保留入口选择器的绑定")
             } else {
-                let registration = GuardRegistration { ctx: self.ctx, keys: OnceCell::new() };
-                let guard = Rc::new(EntrySelectorGuard { exp: Rc::clone(exp), generation, frozen, registration });
+                let guard = Rc::new(EntrySelectorGuard {
+                    exp: Rc::clone(exp),
+                    generation,
+                    frozen,
+                    asts: GuardAsts { ctx: self.ctx, keys: OnceCell::new() },
+                    synced: Cell::new(false),
+                });
                 if let Some(key) = key {
                     entry.index.insert(key, entry.guards.len());
                 }
@@ -306,7 +377,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 guard
             };
             let origin = DeferredSelector { symbol, exp: Rc::clone(exp) };
-            Rc::new(Selector { guard: SelectorGuard::Entry(guard), origin: Some(origin), value: OnceCell::new() })
+            Rc::new(Selector {
+                guard: SelectorGuard::Entry { guard, activated: Cell::new(false) },
+                origin: Some(origin),
+                value: OnceCell::new(),
+            })
         });
         JoinMetadata { relation, selector }
     }
@@ -478,35 +553,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    fn resolve_entry_guard<'a>(&self, guard: &'a EntrySelectorGuard<'ctx>) -> &'a GuardKeys {
-        guard.registration.keys.get_or_init(|| {
-            use arm_replay::EntryRebinding;
-
-            let condition = selector_condition(&guard.exp).unwrap();
-            let frozen = guard.frozen.as_deref();
-            // 原生守卫沿用入口定义读取的原始 AST。关系按定义时的恢复代次读取。
-            let native = if let Exp::Var(symbol) = condition {
-                match frozen.filter(|operand| operand.symbol == *symbol) {
-                    Some(operand) => operand.native.clone(),
-                    None => self.constant_binding(*symbol).unwrap().raw_ast(),
-                }
-            } else {
-                let rebinding = frozen.map(|operand| EntryRebinding::Constant(operand.symbol, operand.native.clone()));
-                self.translate_exp_with_rebindings(condition, true, rebinding.as_slice())
-            };
-            let inputs = ChoiceInputs { generation: Some(guard.generation), frozen };
-            let relation = self.choice_guard_with(condition, inputs).unwrap_or_else(|| native.clone());
-            GuardKeys::new(native, relation)
-        })
-    }
-
     fn resolve_deferred_selector<'a>(&self, selector: &'a Selector<'ctx>) -> (&'a GuardKeys, Option<&'a JoinChoice>) {
         match &selector.guard {
-            SelectorGuard::Ready(registration) => {
-                (registration.keys.get().unwrap(), selector.value.get().unwrap().as_ref())
-            }
-            SelectorGuard::Entry(guard) => {
-                let keys = self.resolve_entry_guard(guard);
+            SelectorGuard::Ready(asts) => (asts.keys.get().unwrap(), selector.value.get().unwrap().as_ref()),
+            SelectorGuard::Entry { guard, activated } => {
+                let keys = guard.ensure_asts(self);
+                // 单独解析的登记随当前选择器释放，共享守卫的同步登记有独立的生命周期。
+                if !activated.replace(true) {
+                    guard.asts.register(keys);
+                }
                 let choice = selector.value.get_or_init(|| {
                     let origin = selector.origin.as_ref().unwrap();
                     match origin.exp.as_ref() {
@@ -529,7 +584,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn sync_entry_join_selectors(&self) {
         let entry = &self.arm_entry_z3.join_selectors;
         for guard in entry.guards[entry.registered.get()..].iter().filter_map(|(_, guard)| guard.upgrade()) {
-            self.resolve_entry_guard(&guard);
+            guard.register_sync(self);
         }
         entry.registered.set(entry.len());
     }
@@ -1043,6 +1098,166 @@ mod tests {
         }
         drop(replay);
         assert_eq!(worker.join_selectors.borrow().len(), 0);
+    }
+
+    #[cfg(not(feature = "smtperf"))]
+    #[test]
+    fn arm_entry_releases_a_guard_activated_only_by_the_truncated_selector() {
+        configure_tastic(Tactic::Qfaufbv);
+        let parent_ctx = Context::new(Config::new());
+        let worker = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&parent_ctx);
+        let guard = parent.declare_const(Ty::Bool, loc);
+        let left = parent.declare_const(Ty::BitVec(8), loc);
+        let right = parent.declare_const(Ty::BitVec(8), loc);
+        let suffix_arm = parent.declare_const(Ty::BitVec(8), loc);
+        let prefix_join = entry_join(&mut parent, guard, left, right);
+        let prefix = parent.arm_entry_checkpoint();
+        let suffix_join = entry_join(&mut parent, guard, suffix_arm, right);
+        parent.add(Def::DefineConst(suffix_arm, smtlib::bits64(42, 8)));
+        let deep = parent.arm_entry_checkpoint();
+        let observer = Solver::<B64>::new(&worker);
+        let mut replay = ArmReplay::new(&worker);
+        let (solver, _) = replay.restore(deep.clone());
+        let guard_ast = solver.decls[&guard].raw_ast();
+        assert_eq!(solver.arm_entry_z3.join_selectors.len(), 1);
+        assert_eq!(solver.arm_entry_z3.join_selectors.registered.get(), 0);
+        assert!(solver.decls[&prefix_join].join.selector.as_ref().unwrap().value.get().is_none());
+        assert!(solver.decls[&suffix_join].join.selector.as_ref().unwrap().value.get().is_some());
+        assert_eq!(observer.entry_join_guard(&guard_ast).map(|ast| ast.z3_ast), Some(guard_ast.z3_ast));
+        assert_eq!(worker.join_selectors.borrow().get(&guard_ast.z3_ast), Some(&2));
+        replay.finish();
+
+        let (solver, _) = replay.restore(prefix.clone());
+        assert!(!solver.decls.contains_key(&suffix_join));
+        assert_eq!(solver.arm_entry_z3.join_selectors.len(), 1);
+        assert_eq!(observer.entry_join_guard(&guard_ast).map(|ast| ast.z3_ast), None);
+        assert_eq!(solver.entry_join_guard(&guard_ast).map(|ast| ast.z3_ast), Some(guard_ast.z3_ast));
+        replay.finish();
+        drop(replay);
+        assert!(worker.join_selectors.borrow().is_empty());
+
+        let mut replay = ArmReplay::new(&worker);
+        let (solver, _) = replay.restore(deep);
+        let guard_ast = solver.decls[&guard].raw_ast();
+        assert_eq!(solver.entry_join_guard(&guard_ast).map(|ast| ast.z3_ast), Some(guard_ast.z3_ast));
+        assert_eq!(worker.join_selectors.borrow().get(&guard_ast.z3_ast), Some(&4));
+        replay.finish();
+        replay.restore(prefix);
+        assert_eq!(observer.entry_join_guard(&guard_ast).map(|ast| ast.z3_ast), Some(guard_ast.z3_ast));
+        assert_eq!(worker.join_selectors.borrow().get(&guard_ast.z3_ast), Some(&2));
+        replay.finish();
+        drop(replay);
+        drop(observer);
+        assert!(worker.join_selectors.borrow().is_empty());
+    }
+
+    #[cfg(not(feature = "smtperf"))]
+    #[test]
+    fn arm_entry_distinguishes_replaced_guard_relations_on_the_same_binding() {
+        configure_tastic(Tactic::Qfaufbv);
+        let parent_ctx = Context::new(Config::new());
+        let worker = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&parent_ctx);
+        let old = parent.declare_const(Ty::Bool, loc);
+        let new = parent.declare_const(Ty::Bool, loc);
+        let left = parent.declare_const(Ty::BitVec(8), loc);
+        let right = parent.declare_const(Ty::BitVec(8), loc);
+        let source = parent.abbreviate_guard(Exp::Not(Box::new(Exp::Var(old))), loc);
+        let guard = parent.define_const(Exp::Var(source), loc);
+        let before = entry_join(&mut parent, guard, left, right);
+        let assertion = Exp::Eq(Box::new(Exp::Var(guard)), Box::new(Exp::Var(new)));
+        parent.add_event(Event::Smt(Def::Assert(assertion), DefAttrs { attrs: 16 }, loc));
+        let after = entry_join(&mut parent, guard, left, right);
+
+        let mut replay = ArmReplay::new(&worker);
+        let (solver, _) = replay.restore(parent.arm_entry_checkpoint());
+        let entry = &solver.arm_entry_z3.join_selectors;
+        let [(Some(first), _), (Some(second), _)] = entry.guards.as_slice() else {
+            panic!("守卫关系替换后必须保留两个入口守卫")
+        };
+        assert_eq!(first.symbol, guard);
+        assert_eq!(second.symbol, guard);
+        assert_eq!(first.binding, second.binding);
+        assert_eq!(first.generation, second.generation);
+        assert!(first.relation != second.relation);
+        for symbol in [guard, old, new] {
+            let ast = solver.decls[&symbol].raw_ast();
+            assert_eq!(solver.entry_join_guard(&ast).map(|ast| ast.z3_ast), Some(ast.z3_ast));
+        }
+        for (symbol, truth, expected_before, expected_after) in [
+            (old, true, right, after),
+            (old, false, left, after),
+            (new, true, before, left),
+            (new, false, before, right),
+            (guard, true, left, left),
+            (guard, false, right, right),
+        ] {
+            let mut selection = solver.join_branch_selection(&Exp::Var(symbol), truth).unwrap();
+            assert_eq!(solver.select_join_symbol(before, &mut selection), expected_before);
+            assert_eq!(solver.select_join_symbol(after, &mut selection), expected_after);
+        }
+        replay.finish();
+    }
+
+    #[cfg(not(feature = "smtperf"))]
+    #[test]
+    fn arm_entry_distinguishes_restore_generations_after_first_simplification() {
+        configure_tastic(Tactic::Qfaufbv);
+        let parent_ctx = Context::new(Config::new());
+        let worker = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&parent_ctx);
+        let input = parent.declare_const(Ty::Bool, loc);
+        let guard = parent.define_const(Exp::Eq(Box::new(Exp::Var(input)), Box::new(Exp::Bool(true))), loc);
+        let left = parent.declare_const(Ty::BitVec(8), loc);
+        let right = parent.declare_const(Ty::BitVec(8), loc);
+        let before = entry_join(&mut parent, guard, left, right);
+        let prefix = parent.arm_entry_checkpoint();
+        let after = entry_join(&mut parent, guard, left, right);
+
+        let mut replay = ArmReplay::new(&worker);
+        let (solver, _) = replay.restore(prefix);
+        let binding = solver.constant_binding(guard).unwrap();
+        let identity = binding.identity();
+        let raw = binding.raw_ast();
+        let input_ast = solver.decls[&input].raw_ast();
+        let first_generation = worker.arm_entry_generation.get();
+        assert_ne!(raw.z3_ast, input_ast.z3_ast);
+        assert_eq!(binding.ast().z3_ast, input_ast.z3_ast);
+        assert_eq!(binding.entry_choice_ast(first_generation).z3_ast, raw.z3_ast);
+        assert_eq!(solver.arm_entry_z3.join_selectors.registered.get(), 0);
+        replay.finish();
+
+        let (solver, _) = replay.restore(parent.arm_entry_checkpoint());
+        let binding = solver.constant_binding(guard).unwrap();
+        let second_generation = worker.arm_entry_generation.get();
+        assert!(binding.has_identity(&identity));
+        assert_eq!(second_generation, first_generation + 1);
+        assert_eq!(binding.entry_choice_ast(second_generation).z3_ast, input_ast.z3_ast);
+        let entry = &solver.arm_entry_z3.join_selectors;
+        let [(Some(first), _), (Some(second), _)] = entry.guards.as_slice() else {
+            panic!("首次化简前后的入口守卫必须按恢复代次保留")
+        };
+        assert_eq!(first.binding, second.binding);
+        assert!(first.relation == RelationKey::None && second.relation == RelationKey::None);
+        assert_eq!(first.generation, first_generation);
+        assert_eq!(second.generation, second_generation);
+        assert_eq!(solver.entry_join_guard(&raw).map(|ast| ast.z3_ast), Some(raw.z3_ast));
+        assert_eq!(solver.entry_join_guard(&input_ast).map(|ast| ast.z3_ast), Some(input_ast.z3_ast));
+        assert_eq!(solver.resolve_selector(before).unwrap().0.keys, [(raw.z3_ast, true); 2]);
+        assert_eq!(solver.resolve_selector(after).unwrap().0.keys, [(raw.z3_ast, true), (input_ast.z3_ast, true)]);
+        for (truth, arm) in [(true, left), (false, right)] {
+            let mut selection = solver.join_branch_selection(&Exp::Var(input), truth).unwrap();
+            assert_eq!(solver.select_join_symbol(before, &mut selection), before);
+            assert_eq!(solver.select_join_symbol(after, &mut selection), arm);
+            let mut selection = BranchSelection::default();
+            selection.infer(&worker.join_selectors.borrow(), raw.clone(), truth);
+            assert_eq!(solver.select_join_symbol(before, &mut selection), arm);
+        }
+        replay.finish();
     }
 
     #[test]
