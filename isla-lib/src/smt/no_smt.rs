@@ -206,7 +206,7 @@ impl<'ctx> Ast<'ctx> {
         #[cfg(test)]
         finite_domain::STRUCTURAL_BOOLS.set(finite_domain::STRUCTURAL_BOOLS.get() + 1);
         if !self.ctx.has_unbounded_rewriting() {
-            return self.rewrite_structural_bool().flatten();
+            return self.structural_bool_uncached().flatten();
         }
         if let Some((truth, residual)) = self.cached_structural_bool() {
             *self = residual;
@@ -214,7 +214,7 @@ impl<'ctx> Ast<'ctx> {
         }
         // 化简可能释放输入，先为缓存保活。
         let input = self.clone();
-        let truth = self.rewrite_structural_bool()?;
+        let truth = self.structural_bool_uncached()?;
         if self.ctx.has_unbounded_rewriting() && !crate::executor::program_control::stopping() {
             input.cache_structural_bool(truth, self);
         }
@@ -250,7 +250,7 @@ impl<'ctx> Ast<'ctx> {
         cache.entries.insert(key, (truth, residual.z3_ast));
     }
 
-    fn rewrite_structural_bool(&mut self) -> Option<Option<bool>> {
+    pub(super) fn structural_bool_uncached(&mut self) -> Option<Option<bool>> {
         if let Some(value) = self.structural_bool_fast() {
             return Some(Some(value));
         }

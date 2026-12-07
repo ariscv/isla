@@ -1,6 +1,11 @@
 //! 有限域枚举完成赋值后，分别读取各布尔表达式的真值。
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_RESIDUAL_CACHE_WRITE: Cell<Option<fn()>> = const { Cell::new(None) };
+}
+
 pub(super) fn assigned_bools(roots: &[&Ast<'_>]) -> Option<Vec<bool>> {
     // 这里的节点已经得到本次枚举的全部输入。只取布尔值，残余 AST 不进入缓存或前缀。
     let mut result = Vec::with_capacity(roots.len());
@@ -84,15 +89,8 @@ pub(super) fn simplify_bools<'ctx>(roots: &[Ast<'ctx>]) -> Option<Vec<(Option<bo
         }
         if let [index] = *group {
             let mut residual = roots[index].clone();
-            let truth = if pending.len() == 1 {
-                residual.structural_bool()
-            } else {
-                // 末组单根沿用标量原生入口，精确输入仍在整批成功后一起登记。
-                if !residual.simplify() {
-                    return None;
-                }
-                residual.simplified_bool()
-            };
+            // 单根也在批次成功后统一登记精确输入。
+            let truth = residual.structural_bool_uncached()?;
             result[index] = Some((truth, residual));
         } else {
             let simplified = simplify_group(ctx, group.iter().map(|&index| &roots[index]))?;
@@ -100,6 +98,10 @@ pub(super) fn simplify_bools<'ctx>(roots: &[Ast<'ctx>]) -> Option<Vec<(Option<bo
                 result[index] = Some((residual.simplified_bool(), residual));
             }
         }
+    }
+    #[cfg(test)]
+    if let Some(before_write) = BEFORE_RESIDUAL_CACHE_WRITE.take() {
+        before_write();
     }
     if stopping() {
         return None;
@@ -161,7 +163,7 @@ mod tests {
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
         let info = SourceLoc::unknown();
-        let [a, b, c, flag] = std::array::from_fn(|_| {
+        let [a, flag] = std::array::from_fn(|_| {
             let sym = solver.declare_const(Ty::Bool, info);
             solver.translate_exp(&Exp::Var(sym))
         });
@@ -169,42 +171,17 @@ mod tests {
             let sym = solver.declare_bitvector(8, info);
             solver.translate_exp(&Exp::Var(sym))
         });
-        let left = a.ite(&x, &y);
-        let right = b.ite(&z, &w);
-        let cut = c.ite(&left, &right).extract(2, 0);
-        let mut held = cut.clone();
-        assert!(held.simplify_native());
-        assert_eq!(held.z3_ast, cut.z3_ast);
-        drop((left, right, held));
-        let mut freed = cut.clone();
-        assert!(freed.simplify_native());
-        assert_ne!(freed.z3_ast, cut.z3_ast);
-        drop(freed);
-
         let shared = (0..48).fold(x, |term, _| term.mk_bvadd(&term).mk_bvadd(&y));
-        let zero = Ast::mk_bv_u64(&ctx, 3, 0);
-        let ite = cut.mk_eq(&zero);
-        let mut expected_ite = ite.clone();
-        let truth = expected_ite.reference_structural_bool();
-        assert_eq!(truth, None);
-        assert_ne!(expected_ite.z3_ast, ite.z3_ast);
-        let roots = [
-            Ast::mk_bool(&ctx, false),
-            shared.mk_eq(&shared),
-            ite,
-            a.ite(&flag, &flag),
-            shared.mk_eq(&z),
-            shared.mk_eq(&w),
-        ];
+        let roots =
+            [Ast::mk_bool(&ctx, false), shared.mk_eq(&shared), a.ite(&flag, &flag), shared.mk_eq(&z), shared.mk_eq(&w)];
         AST_SIMPLIFY_CALLS.set(0);
         let actual = simplify_bools(&roots).unwrap();
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 1);
         assert_eq!(
             actual.iter().map(|(truth, _)| *truth).collect::<Vec<_>>(),
-            [Some(false), Some(true), None, None, None, None,]
+            [Some(false), Some(true), None, None, None]
         );
-        assert_eq!(actual[2].1.z3_ast, expected_ite.z3_ast);
-        assert_eq!(actual[3].1.z3_ast, flag.z3_ast);
+        assert_eq!(actual[2].1.z3_ast, flag.z3_ast);
         for (original, (truth, actual)) in roots.iter().zip(actual) {
             let mut scalar = original.clone();
             assert_eq!(scalar.structural_bool(), truth);
@@ -214,8 +191,59 @@ mod tests {
         }
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 1, "标量入口应命中批量写入的精确输入缓存");
         let hits = simplify_bools(&roots).unwrap();
-        assert_eq!(hits[3].1.z3_ast, flag.z3_ast);
+        assert_eq!(hits[2].1.z3_ast, flag.z3_ast);
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 1);
+    }
+
+    #[test]
+    fn residual_booleans_batch_matches_cold_scalar_with_and_without_ite_references() {
+        configure_tastic(Tactic::Qfaufbv);
+        for held in [true, false] {
+            for batched in [true, false] {
+                let ctx = Context::new(Config::new());
+                let mut solver = Solver::<B64>::new(&ctx);
+                let info = SourceLoc::unknown();
+                let [a, b, c, flag] = std::array::from_fn(|_| {
+                    let sym = solver.declare_const(Ty::Bool, info);
+                    solver.translate_exp(&Exp::Var(sym))
+                });
+                let [x, y, z, w] = std::array::from_fn(|_| {
+                    let sym = solver.declare_bitvector(8, info);
+                    solver.translate_exp(&Exp::Var(sym))
+                });
+                let pins = [a.ite(&x, &y), b.ite(&z, &w)];
+                let zero = Ast::mk_bv_u64(&ctx, 3, 0);
+                let original = c.ite(&pins[0], &pins[1]).extract(2, 0).mk_eq(&zero);
+                let pins = if held {
+                    Some(pins)
+                } else {
+                    drop(pins);
+                    None
+                };
+                let other = a.ite(&flag, &flag);
+                assert!(original.cached_structural_bool().is_none());
+                AST_SIMPLIFY_CALLS.set(0);
+                let (truth, residual) = if batched {
+                    simplify_bools(&[original.clone(), other]).unwrap().remove(0)
+                } else {
+                    let mut residual = original.clone();
+                    (residual.structural_bool(), residual)
+                };
+                assert_eq!(AST_SIMPLIFY_CALLS.get(), 1);
+                assert_eq!(truth, None);
+                assert!(!projection::is_literal_shape(&residual));
+                let expected = if held {
+                    original.clone()
+                } else {
+                    let left = a.ite(&x.extract(2, 0), &y.extract(2, 0));
+                    let right = b.ite(&z.extract(2, 0), &w.extract(2, 0));
+                    c.ite(&left, &right).mk_eq(&zero)
+                };
+                assert_eq!(residual.z3_ast, expected.z3_ast);
+                super::super::super::rewrite_tests::equivalent(&ctx, &original, &residual);
+                drop(pins);
+            }
+        }
     }
 
     #[test]
@@ -225,6 +253,16 @@ mod tests {
         let mut solver = Solver::<B64>::new(&ctx);
         let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
         let flag = solver.translate_exp(&Exp::Var(flag));
+        let other = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let other = solver.translate_exp(&Exp::Var(other));
+        let original = flag.ite(&other, &Ast::mk_bool(&ctx, false));
+        let companion = other.ite(&flag, &flag);
+        let roots = [original, companion];
+        let mut outputs = simplify_bools(&roots).unwrap();
+        let (new_truth, new_residual) = outputs.remove(0);
+        assert_ne!(new_residual.z3_ast, roots[0].z3_ast);
+        assert!(!roots.iter().any(|input| input.z3_ast == new_residual.z3_ast));
+        drop((roots, outputs));
         let mut survivors = Vec::new();
         for _ in 0..520 {
             let roots: Vec<_> = (0..33)
@@ -242,6 +280,13 @@ mod tests {
         for (truth, ast) in survivors {
             assert_eq!((truth, ast.z3_ast), (None, flag.z3_ast));
         }
+        ctx.structural_bools.borrow_mut().clear(ctx.z3_ctx);
+        assert_eq!(new_truth, None);
+        assert!(!projection::is_literal_shape(&new_residual));
+        assert!(new_residual.rewrite_kind(DeclKind::AND));
+        let expected = flag.mk_and(&other);
+        assert_eq!(new_residual.z3_ast, expected.z3_ast);
+        super::super::super::rewrite_tests::equivalent(&ctx, &expected, &new_residual);
     }
 
     #[test]

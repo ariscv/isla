@@ -16,6 +16,8 @@ thread_local! {
     pub(super) static JOINT_RESIDUALS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     pub(super) static JOINT_SOURCE_REBUILDS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_ORDINARY_VISITS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static JOINT_ORDINARY_PREPARATIONS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static JOINT_CANDIDATE_VISITS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_SOURCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static GUARD_DECLARATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1025,6 +1027,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             });
             let is_guard = index >= ordinary;
+            #[cfg(test)]
+            JOINT_ORDINARY_PREPARATIONS.set(JOINT_ORDINARY_PREPARATIONS.get() + usize::from(!is_guard));
             let exp = if is_guard {
                 &self.transaction_conditions[index - ordinary]
             } else {
@@ -1036,7 +1040,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 Cow::Borrowed(exp)
             };
             if matches!(reduced.as_ref(), Exp::Bool(true)) {
-                return None;
+                return Ok(None);
             }
             let ast = if matches!(reduced, Cow::Borrowed(_)) {
                 let mut cache = prefix.index.projection.borrow_mut();
@@ -1055,7 +1059,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 );
                 (reachable, dependencies)
             });
-            let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
+            let Some(mask) = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx) else { return Ok(None) };
             let inputs = direct_inputs(reduced.as_ref());
             // 原生化简可能消去了输入，原始定义的依赖也参与判定。
             let depends = mask != 0
@@ -1066,37 +1070,40 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         })
                         .contains(sym)
                 });
-            Some((reduced, inputs, ast, mask, depends))
+            if !batch_refutation && !depends {
+                match prefix.index.rewrites.for_assertion(is_guard).simplified(ast.clone()).0 {
+                    Some(true) => return Ok(None),
+                    Some(false) => return Err(()),
+                    None => (),
+                }
+            }
+            Ok(Some((reduced, inputs, ast, mask, depends)))
         };
         let mut facts = None;
         let guard_count = self.transaction_conditions.len();
         let prioritize_guards = guard_count != 0 && self.ctx.has_unbounded_rewriting();
         let mut negative_atoms = Vec::new();
         let mut literals = HashMap::new();
-        if !batch_values && !batch_refutation {
+        if !batch_refutation {
             let mut prepared = Vec::new();
             let ordinary_indices = 0..ordinary - start;
             let guard_indices = ordinary..ordinary + guard_count;
-            let indices = if prioritize_guards {
-                guard_indices.chain(ordinary_indices)
-            } else {
-                ordinary_indices.chain(guard_indices)
-            };
-            for index in indices {
-                let Some((exp, inputs, ast, mask, depends)) = prepare(index, &mut dependencies) else {
-                    if stopping() {
-                        return None;
-                    }
-                    continue;
-                };
-                if !depends {
-                    match prefix.index.rewrites.for_assertion(index >= ordinary).simplified(ast.clone()).0 {
-                        Some(true) => continue,
-                        Some(false) => return Some(true),
-                        None => (),
-                    }
+            // 普通断言只有在不需要先检查活动守卫时才可提前准备。
+            let defer_ordinary = batch_values && prioritize_guards;
+            let upfront_ordinary = if defer_ordinary { 0..0 } else { ordinary_indices.clone() };
+            for index in upfront_ordinary.chain(guard_indices) {
+                let entry = prepare(index, &mut dependencies);
+                if stopping() {
+                    return None;
                 }
-                prepared.push((index, std::cell::OnceCell::from(Some((exp, inputs, ast, mask, depends)))));
+                match entry {
+                    Ok(Some(_)) => prepared.push((index, std::cell::OnceCell::from(entry))),
+                    Ok(None) => (),
+                    Err(()) => return Some(true),
+                }
+            }
+            if defer_ordinary {
+                prepared.extend(ordinary_indices.map(|index| (index, std::cell::OnceCell::new())));
             }
             facts = Some(prepared);
         }
@@ -1114,7 +1121,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut last_inputs = Vec::new();
         let mut candidate_dependencies = None;
         let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
+        let mut globally_excluded = false;
         let mut check = |value, stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>]| {
+            #[cfg(test)]
+            JOINT_CANDIDATE_VISITS.set(JOINT_CANDIDATE_VISITS.get() + 1);
             let mut projected = HashMap::new();
             let mut anchors = Vec::new();
             let mut values = Vec::new();
@@ -1154,6 +1164,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         return false;
                     };
                     let mut facts: Vec<_> = narrowed.into_iter().map(|(_, truth, fact)| (truth, fact)).collect();
+                    if facts.iter().any(|(truth, _)| *truth == Some(false)) {
+                        return true;
+                    }
                     if rewrites.after_narrow_batch(&mut facts).is_none() {
                         return false;
                     }
@@ -1217,7 +1230,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let guard_end = if batch_values { facts.partition_point(|(index, _)| *index >= ordinary) } else { 0 };
             let mut start = 0;
             let mut staged = Vec::new();
-            while possible && start < facts.len() + bindings.len() {
+            'stages: while possible && start < facts.len() + bindings.len() {
                 // 整个守卫阶段通过后，才准备普通断言。保持同一阶段内原有的断言顺序，
                 // 仅将实际代入项相同的根交给同一个收窄调用。
                 let batched = batch_values && start < facts.len();
@@ -1237,14 +1250,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let mut group_by_mask = HashMap::new();
                     let mut groups = Vec::new();
                     for (offset, (index, entry)) in facts[start..end].iter().enumerate() {
-                        if let Some((_, _, ast, mask, _)) = entry.get_or_init(|| prepare(*index, &mut dependencies)) {
-                            let group = *group_by_mask.entry(*mask).or_insert_with(|| {
-                                groups.push((*mask, Vec::new()));
-                                groups.len() - 1
-                            });
-                            groups[group].1.push((offset, ast));
-                        } else if stopping() {
-                            return false;
+                        match entry.get_or_init(|| prepare(*index, &mut dependencies)) {
+                            Ok(Some((_, _, ast, mask, _))) => {
+                                let group = *group_by_mask.entry(*mask).or_insert_with(|| {
+                                    groups.push((*mask, Vec::new()));
+                                    groups.len() - 1
+                                });
+                                groups[group].1.push((offset, ast));
+                            }
+                            Ok(None) if stopping() => return false,
+                            Ok(None) => (),
+                            Err(()) => {
+                                // 守卫通过后才检查普通断言。独立矛盾一旦发现即可终止整次遍历。
+                                globally_excluded = true;
+                                return false;
+                            }
                         }
                     }
                     for (mask, group) in groups {
@@ -1258,11 +1278,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             slots[offset] = Some(fact);
                         }
                     }
+                    // 按断言顺序检查首次收窄的确定结果，再代入源表达式。
+                    let mut phase_literals = HashMap::new();
+                    for (_, truth, fact) in slots.iter().flatten() {
+                        let rejected = match truth {
+                            Some(value) => !value,
+                            None => literals.get(&fact.z3_ast).is_some_and(|&(sym, positive)| {
+                                assignments_by_literal.get(&sym).is_some_and(|&prev| prev != positive)
+                                    || phase_literals.insert(sym, positive).is_some_and(|prev| prev != positive)
+                            }),
+                        };
+                        if rejected {
+                            possible = false;
+                            break 'stages;
+                        }
+                    }
                 }
                 for pos in start..end {
                     let (source, original) = if let Some((index, entry)) = facts.get(pos) {
-                        let Some((exp, inputs, ast, mask, depends)) =
-                            entry.get_or_init(|| prepare(*index, &mut dependencies))
+                        let Some((exp, inputs, ast, mask, depends)) = entry
+                            .get_or_init(|| prepare(*index, &mut dependencies))
+                            .as_ref()
+                            .expect("已检查的阶段不能包含独立矛盾")
                         else {
                             if stopping() {
                                 return false;
@@ -1365,10 +1402,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                     let (truth, fact) =
                         if batched || batch_refutation { (truth, fact) } else { rewrites.after_narrow(truth, fact) };
-                    staged.push((truth, fact));
                     if truth == Some(false) {
-                        break;
+                        possible = false;
+                        break 'stages;
                     }
+                    staged.push((truth, fact));
                 }
                 if batched && rewrites.after_narrow_batch(&mut staged).is_none() {
                     return false;
@@ -1442,7 +1480,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if stopping() {
             return None;
         }
-        Some(completed)
+        Some(completed || globally_excluded)
     }
 }
 
