@@ -382,6 +382,8 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
             && !consumer
             && project_groups
             && frame.region_execution.is_none()
+            // 延迟模式跳过逐臂可行性检查，根出口可满足只证明至少有一组可行。
+            && !solver.region_queries_deferred()
             && count >= 2
             && execution.entry_boundary_exit.is_none()
             && execution.catch_return.is_none()

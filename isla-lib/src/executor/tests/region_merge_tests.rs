@@ -933,6 +933,61 @@ pub(super) fn region_merge_dead_arm_and_guarded_assume() {
 }
 
 #[test]
+fn idle_join_keeps_unverified_arrivals_merged() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::idle_join_keeps_unverified_arrivals_merged")) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let branch = solver.declare_const(smtlib::Ty::Bool, info());
+    for _ in 0..128 {
+        let fact = solver.declare_const(smtlib::Ty::Bool, info());
+        solver.assert(Formula::Var(fact));
+    }
+    assert_eq!(solver.published_assertion_count(), 128);
+    let mut shared = empty_shared_state();
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let function = shared.symtab.intern("zidle_join_deferred_exit");
+    let unit = test_name(1900);
+    let mut frame = make_frame(vec![
+        Instr::Decl(unit, Ty::Unit, info()),
+        Instr::Jump(input(0), 4, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::Goto(6),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::PrimopUnary(Loc::Id(unit), primop::unary_primops()["assume"], Exp::Bool(false), info()),
+        Instr::End,
+    ]);
+    frame.function_name = function;
+    frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
+    let limits = policy_limits(&shared, vec![(function, crate::config::MergeMode::Adaptive)]);
+    let state = TaskState::new().with_execution_limits(limits);
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    start_multi(
+        2,
+        None,
+        vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
+        &shared,
+        Arc::clone(&finished),
+        &|_, _, result, _, mut solver, finished| match result.unwrap_or_else(|(error, _)| panic!("{error:?}")).0 {
+            Run::Finished(value) => {
+                assert_eq!(solver.check_sat(info()), SmtResult::Sat, "不可满足的臂不能交付为完成态");
+                let value = smt_value(&value, info()).unwrap();
+                assert_eq!(solver.check_sat_with(&Formula::Not(Box::new(value)), info()), SmtResult::Unsat);
+                finished.lock().unwrap().push(true);
+            }
+            Run::Dead => (),
+            _ => panic!("应当交付完成态或死路径"),
+        },
+    );
+    assert_eq!(*finished.lock().unwrap(), [true]);
+    let statistics = shared.execution_stats.merge_json();
+    assert_eq!(statistics["runtime"]["idle_join_deferrals"], 0);
+}
+
+#[test]
 fn region_merge_four_item_or_chain_differential() {
     fn emit(index: u32, program: &mut Vec<Instr<Name, B64>>) {
         let branch = program.len();

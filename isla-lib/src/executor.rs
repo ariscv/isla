@@ -1613,6 +1613,7 @@ struct ThreadPermits<'ir, 'task, B: BV> {
     sleeping: usize,
     pending_tasks: usize,
     queued_tasks: VecDeque<Task<'ir, 'task, B>>,
+    unpooled_start_error: Option<std::io::Error>,
 }
 
 struct MultiRuntime<'ir, 'task, 'collector, B: BV, R> {
@@ -1649,6 +1650,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                 sleeping: 0,
                 pending_tasks: 0,
                 queued_tasks: VecDeque::new(),
+                unpooled_start_error: None,
             }),
             idle_worker_slots: AtomicUsize::new(if limit > 1 { limit } else { 0 }),
             resume_requests: Arc::new(AtomicUsize::new(0)),
@@ -1732,7 +1734,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             if let Some(workers) = &self.workers {
                 workers.push(WorkerJob::Task(task));
             } else {
-                self.spawn_task_without_pool(scope, task);
+                self.spawn_task_without_pool(scope, task, &mut permits);
             }
             self.refill(scope, &mut permits, false)
         };
@@ -1743,6 +1745,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
         self: &Arc<Self>,
         scope: &'scope thread::Scope<'scope, 'env>,
         task: Task<'ir, 'task, B>,
+        permits: &mut ThreadPermits<'ir, 'task, B>,
     ) where
         'ir: 'scope,
         'task: 'scope,
@@ -1750,7 +1753,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
     {
         let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let runtime = Arc::clone(self);
-        scope.spawn(move || {
+        if let Err(error) = thread::Builder::new().spawn_scoped(scope, move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Arc::clone(&runtime).execute_task(scope, tid, task);
             }));
@@ -1758,7 +1761,13 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             if let Err(payload) = result {
                 std::panic::resume_unwind(payload);
             }
-        });
+        }) {
+            // 调用方继续派发并通知等待者，启动失败由执行入口在排空后传播。
+            permits.active -= 1;
+            permits.pending_tasks -= 1;
+            self.shared_state.execution_stats.task_completed();
+            permits.unpooled_start_error.get_or_insert(error);
+        }
     }
 
     fn execute_task<'scope, 'env>(
@@ -1893,7 +1902,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             if let Some(workers) = &self.workers {
                 workers.push(WorkerJob::Task(task));
             } else {
-                self.spawn_task_without_pool(scope, task);
+                self.spawn_task_without_pool(scope, task, permits);
             }
         }
         if queued_before != permits.queued_tasks.len() {
@@ -4670,6 +4679,10 @@ pub fn start_multi<'ir, 'collector, B: BV, R>(
         if let Some(panic) = queue.panic.lock().unwrap().take() {
             std::panic::resume_unwind(panic);
         }
+    }
+    let start_error = runtime.permits.lock().unwrap().unpooled_start_error.take();
+    if let Some(error) = start_error {
+        panic!("无法启动执行线程：{error}");
     }
 }
 

@@ -328,6 +328,10 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                                 finish.cell.cancel(failure);
                                 sink.arms.as_ref().unwrap().wake();
                             }
+                            #[cfg(test)]
+                            let failed = queue.record_panic(catch_unwind(AssertUnwindSafe(|| {
+                                region_arm::observe(arm.state, "before_worker_finished").expect("收尾观察点不可失败");
+                            }))) || failed;
                             leased_jobs += 1;
                             let bytes = memory_reclaim::estimated_bytes();
                             let pressure = memory.under_pressure(bytes);
@@ -339,10 +343,9 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                                 queue.advertise(tid, (!failed && !recycle).then_some((task, checkpoint)));
                             }
                             let reuse = !resident && !failed && !pressure && !recycle;
-                            next = self.finish_job(scope, false, reuse);
-                            #[cfg(test)]
-                            region_arm::observe(arm.state, "before_worker_finished").expect("收尾观察点不可失败");
+                            // 先发布父线程的恢复请求，归还名额时才能优先唤醒它。
                             drop(finish);
+                            next = self.finish_job(scope, false, reuse);
                             if resident && !failed && !recycle {
                                 next = queue.take_with_cache(tid, Some(memory));
                             }
