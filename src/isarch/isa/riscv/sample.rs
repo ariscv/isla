@@ -820,16 +820,6 @@ pub(super) fn prepare(
     let mut pte_addresses = Vec::new();
     let mut pte_levels = Vec::new();
     if physical_access && cause == 0 {
-        let permission = match instruction.access {
-            Access::Load => 1,
-            Access::Store => 2,
-            Access::Vector => unreachable!("向量算术没有访存权限"),
-        };
-        if effective_privilege != "Machine"
-            && !pmp_allows_s_access(&pmp_entries, platform.pmp.grain, va, instruction.width, permission)
-        {
-            return Err("Bare 模式目标访存不被 PMP 允许".into());
-        }
         let access_end = va.checked_add(instruction.width).ok_or("目标访存地址范围溢出")?;
         if !platform.ram_range(va, instruction.width) {
             return Err(LowerError::OutsideCommonRam(va));
