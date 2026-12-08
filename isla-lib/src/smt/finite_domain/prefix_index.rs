@@ -307,7 +307,6 @@ impl ProjectionAnchors {
         self.facts.retain(|&anchor, facts| {
             // 依赖索引含有被删根的子节点，先丢掉裸指针再释放根引用。
             facts.projection.clear();
-            let retained_related = facts.related.partition_point(|&(index, _)| index < preserve);
             facts.candidates.retain(|&candidate, check| match check {
                 BranchCheck::ExcludedAt(index) if *index >= preserve => {
                     removed_candidates = true;
@@ -316,7 +315,8 @@ impl ProjectionAnchors {
                 }
                 BranchCheck::ExcludedAt(_) => true,
                 BranchCheck::Checked(count) => {
-                    *count = (*count).min(retained_related);
+                    // 下方会清空 related 并把 indexed 归零，检查游标必须同步归零，避免后续切片越界。
+                    *count = 0;
                     true
                 }
             });
