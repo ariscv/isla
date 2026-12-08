@@ -139,15 +139,27 @@ pub(super) unsafe fn bitvector_width(z3: Z3_context, node: Z3_ast) -> u32 {
 
 /// 返回从最高位起必为零的连续位数下界。
 pub(super) unsafe fn leading_zeros_lower_bound(z3: Z3_context, node: Z3_ast, depth: u8) -> u32 {
+    let mut memo = ahash::AHashMap::new();
+    leading_zeros_lower_bound_memo(z3, node, depth, &mut memo)
+}
+
+unsafe fn leading_zeros_lower_bound_memo(
+    z3: Z3_context,
+    node: Z3_ast,
+    depth: u8,
+    memo: &mut ahash::AHashMap<Z3_ast, u32>,
+) -> u32 {
     if depth == 0 {
         return 0;
+    }
+    if let Some(&cached) = memo.get(&node) {
+        return cached;
     }
     let Some((app, kind)) = application(z3, node) else { return 0 };
     let width = bitvector_width(z3, node);
     let arg = |i| Z3_get_app_arg(z3, app, i);
     let count = || Z3_get_app_num_args(z3, app);
-    let lower_bound = |child| leading_zeros_lower_bound(z3, child, depth - 1);
-    match kind {
+    let result = match kind {
         k if k == DeclKind::BNUM as u32 => {
             let bits = CStr::from_ptr(Z3_get_numeral_binary_string(z3, node)).to_bytes();
             if bits.iter().all(|&bit| bit == b'0') {
@@ -158,16 +170,16 @@ pub(super) unsafe fn leading_zeros_lower_bound(z3: Z3_context, node: Z3_ast, dep
         }
         k if k == DeclKind::ZERO_EXT as u32 => {
             let child = arg(0);
-            let Some(ext) = width.checked_sub(bitvector_width(z3, child)) else {
-                return 0;
-            };
-            ext.saturating_add(lower_bound(child)).min(width)
+            match width.checked_sub(bitvector_width(z3, child)) {
+                Some(ext) => ext.saturating_add(leading_zeros_lower_bound_memo(z3, child, depth - 1, memo)).min(width),
+                None => 0,
+            }
         }
         k if k == DeclKind::CONCAT as u32 => {
             let mut zeros: u32 = 0;
             for i in 0..count() {
                 let child = arg(i);
-                let child_zeros = lower_bound(child);
+                let child_zeros = leading_zeros_lower_bound_memo(z3, child, depth - 1, memo);
                 zeros = zeros.saturating_add(child_zeros);
                 if child_zeros != bitvector_width(z3, child) {
                     break;
@@ -177,70 +189,106 @@ pub(super) unsafe fn leading_zeros_lower_bound(z3: Z3_context, node: Z3_ast, dep
         }
         k if k == DeclKind::BMUL as u32 && count() == 2 => {
             let (lhs, rhs) = (arg(0), arg(1));
-            let (constant, value) = if is_bitvector_numeral(z3, lhs) {
-                (lhs, rhs)
+            let pair = if is_bitvector_numeral(z3, lhs) {
+                Some((lhs, rhs))
             } else if is_bitvector_numeral(z3, rhs) {
-                (rhs, lhs)
+                Some((rhs, lhs))
             } else {
-                return 0;
+                None
             };
-            let bits = CStr::from_ptr(Z3_get_numeral_binary_string(z3, constant)).to_bytes();
-            if bits.iter().all(|&bit| bit == b'0') {
-                return width;
+            if let Some((constant, value)) = pair {
+                let bits = CStr::from_ptr(Z3_get_numeral_binary_string(z3, constant)).to_bytes();
+                if bits.iter().all(|&bit| bit == b'0') {
+                    width
+                } else {
+                    // 二的幂相当于左移。其余常量按其二进制位数给出乘积增长的保守上界。
+                    let power_of_two = bits[0] == b'1' && bits[1..].iter().all(|&bit| bit == b'0');
+                    let growth = bits.len() as u32 - u32::from(power_of_two);
+                    leading_zeros_lower_bound_memo(z3, value, depth - 1, memo).saturating_sub(growth)
+                }
+            } else {
+                0
             }
-            // 二的幂相当于左移。其余常量按其二进制位数给出乘积增长的保守上界。
-            let power_of_two = bits[0] == b'1' && bits[1..].iter().all(|&bit| bit == b'0');
-            let growth = bits.len() as u32 - u32::from(power_of_two);
-            lower_bound(value).saturating_sub(growth)
         }
         k if (k == DeclKind::BSHL as u32 || k == DeclKind::BLSHR as u32) && count() == 2 => {
             let amount = arg(1);
             if !is_bitvector_numeral(z3, amount) {
-                return 0;
-            }
-            let mut shift = 0;
-            // 无法用 u64 表示的非负常量必大于位宽，两种逻辑移位均得到零。
-            if !Z3_get_numeral_uint64(z3, amount, &mut shift) || shift >= u64::from(width) {
-                return width;
-            }
-            let zeros = lower_bound(arg(0));
-            if k == DeclKind::BSHL as u32 {
-                zeros.saturating_sub(shift as u32)
+                0
             } else {
-                zeros.saturating_add(shift as u32).min(width)
+                let mut shift = 0;
+                // 无法用 u64 表示的非负常量必大于位宽，两种逻辑移位均得到零。
+                if !Z3_get_numeral_uint64(z3, amount, &mut shift) || shift >= u64::from(width) {
+                    width
+                } else {
+                    let zeros = leading_zeros_lower_bound_memo(z3, arg(0), depth - 1, memo);
+                    if k == DeclKind::BSHL as u32 {
+                        zeros.saturating_sub(shift as u32)
+                    } else {
+                        zeros.saturating_add(shift as u32).min(width)
+                    }
+                }
             }
         }
-        k if k == DeclKind::BAND as u32 => (0..count()).map(|i| lower_bound(arg(i))).max().unwrap(),
+        k if k == DeclKind::BAND as u32 => {
+            let mut best = 0;
+            for i in 0..count() {
+                best = best.max(leading_zeros_lower_bound_memo(z3, arg(i), depth - 1, memo));
+            }
+            best
+        }
         k if k == DeclKind::BOR as u32 || k == DeclKind::BXOR as u32 => {
-            (0..count()).map(|i| lower_bound(arg(i))).min().unwrap()
+            let mut best = width;
+            for i in 0..count() {
+                best = best.min(leading_zeros_lower_bound_memo(z3, arg(i), depth - 1, memo));
+            }
+            best
         }
         k if k == DeclKind::BADD as u32 => {
             let arity = count();
             if arity == 2 {
-                let (lhs, rhs) = (lower_bound(arg(0)), lower_bound(arg(1)));
-                return if lhs == width || rhs == width { lhs.min(rhs) } else { lhs.min(rhs).saturating_sub(1) };
-            }
-            assert!(arity >= 2, "位向量加法至少应有两个操作数");
-            // 若加数至多占 b 位，其无符号值至多为 2^b - 1。先对整数上界求和，
-            // 上界达到结果位宽时，仅凭这些上界无法保证任何前导零。
-            let mut upper_sum = BigUint::default();
-            for i in 0..arity {
-                let bits = width - lower_bound(arg(i));
-                if bits == width {
-                    return 0;
+                let lhs = leading_zeros_lower_bound_memo(z3, arg(0), depth - 1, memo);
+                let rhs = leading_zeros_lower_bound_memo(z3, arg(1), depth - 1, memo);
+                if lhs == width || rhs == width {
+                    lhs.min(rhs)
+                } else {
+                    lhs.min(rhs).saturating_sub(1)
                 }
-                if bits != 0 {
-                    upper_sum += (BigUint::from(1u8) << bits) - 1u8;
-                    if upper_sum.bits() >= u64::from(width) {
-                        return 0;
+            } else {
+                assert!(arity >= 2, "位向量加法至少应有两个操作数");
+                // 若加数至多占 b 位，其无符号值至多为 2^b - 1。先对整数上界求和，
+                // 上界达到结果位宽时，仅凭这些上界无法保证任何前导零。
+                let mut upper_sum = BigUint::default();
+                let mut overflowed = false;
+                for i in 0..arity {
+                    let bits = width - leading_zeros_lower_bound_memo(z3, arg(i), depth - 1, memo);
+                    if bits == width {
+                        overflowed = true;
+                        break;
+                    }
+                    if bits != 0 {
+                        upper_sum += (BigUint::from(1u8) << bits) - 1u8;
+                        if upper_sum.bits() >= u64::from(width) {
+                            overflowed = true;
+                            break;
+                        }
                     }
                 }
+                if overflowed {
+                    0
+                } else {
+                    width - upper_sum.bits() as u32
+                }
             }
-            width - upper_sum.bits() as u32
         }
-        k if k == DeclKind::ITE as u32 => lower_bound(arg(1)).min(lower_bound(arg(2))),
+        k if k == DeclKind::ITE as u32 => {
+            let lhs = leading_zeros_lower_bound_memo(z3, arg(1), depth - 1, memo);
+            let rhs = leading_zeros_lower_bound_memo(z3, arg(2), depth - 1, memo);
+            lhs.min(rhs)
+        }
         _ => 0,
-    }
+    };
+    memo.insert(node, result);
+    result
 }
 
 enum BvConstSign {

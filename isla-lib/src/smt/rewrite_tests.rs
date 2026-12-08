@@ -781,3 +781,26 @@ fn deep_enum_choice_equality_preserves_both_operand_orders() {
         equivalent(&ctx, &result, &guard);
     }
 }
+
+#[test]
+fn leading_zeros_lower_bound_memoizes_shared_nary_add_dag() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let one = Ast::mk_bv_u64(&ctx, 128, 1);
+    let mut layer = one.clone();
+    for _ in 0..3 {
+        let mut sum = Ast::mk_bv_u64(&ctx, 128, 0);
+        for _ in 0..64 {
+            let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            let guard = solver.translate_exp(&Exp::Var(guard));
+            let term = guard.ite(&layer, &one);
+            sum = sum.mk_bvadd(&term);
+        }
+        sum.simplify();
+        layer = sum;
+    }
+    let zeros = unsafe { crate::smt::rewrite::leading_zeros_lower_bound(ctx.z3_ctx, layer.z3_ast, 8) };
+    // 每层 64 项：第 1 层最大 64（7 位），第 2 层最大 64 * 127 = 8128（13 位），第 3 层最大 64 * 8191 = 524224（19 位），前导零精确为 128 - 19 = 109。
+    assert_eq!(zeros, 109);
+}
