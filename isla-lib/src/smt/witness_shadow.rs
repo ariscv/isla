@@ -1377,6 +1377,22 @@ pub(super) fn verify_query_formulas(ctx: &Context, query: Z3_solver, formulas: &
     }
 }
 
+pub(super) fn verify_complete_query(
+    ctx: &Context,
+    query: Z3_solver,
+    terms: &[Z3_ast],
+    original_target: Option<&Ast<'_>>,
+) -> bool {
+    unsafe {
+        let model = query_model(ctx, query);
+        terms
+            .iter()
+            .copied()
+            .chain(original_target.map(|target| target.z3_ast))
+            .all(|term| evaluate_bool(ctx, model.model, term, true) == Some(true))
+    }
+}
+
 unsafe fn query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
     let model = Z3_solver_get_model(ctx.z3_ctx, query);
     assert!(!model.is_null(), "可满足的查询必须提供求解模型");

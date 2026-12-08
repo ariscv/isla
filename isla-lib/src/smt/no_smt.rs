@@ -49,7 +49,7 @@ impl<B: BV> Solver<'_, B> {
         partitioned_errors: bool,
         control: Sym,
     ) -> Option<SmtResult> {
-        self.validates_candidates().then(|| self.check_sat_for_exit(info, partitioned_errors, Some(control)))
+        self.validates_candidates().then(|| self.check_sat_for_exit(info, partitioned_errors, Some(control), None))
     }
 
     pub fn check_candidate_sat_with(&mut self, condition: &Exp<Sym>, info: SourceLoc) -> Option<SmtResult> {
