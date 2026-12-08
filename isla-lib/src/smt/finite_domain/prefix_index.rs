@@ -1295,15 +1295,17 @@ impl<'a, B: BV> PathConditions<'a, B> {
     ) -> Option<()> {
         self.prepare_projection_scope(solver, cache);
         {
-            let mut graph = cache.ordinary.anchors.graph.borrow_mut();
+            let graph = &cache.ordinary.anchors.graph;
             for index in cache.complete_assertions..self.index.assertions.len() {
                 if stopping() {
                     return None;
                 }
                 let exp = self.ordinary_assertion(index);
                 if cache.loop_slice.is_none() || !solver.assertion_excluded_by_loop_slice(exp) {
-                    let key = self.projection_key(solver, &mut cache.assertions[index], exp);
-                    graph.add_roots([key]);
+                    let Some(_) = self.try_projection_key(solver, &mut cache.assertions[index], exp, Some(graph))
+                    else {
+                        return None;
+                    };
                     cache.visible_assertions.push(index);
                 }
                 // 中断后从下一条断言继续，已发布的位置与依赖图根保持对齐。
@@ -1333,19 +1335,48 @@ impl<'a, B: BV> PathConditions<'a, B> {
         *entry.get_or_insert_with(|| self.index.asts.keep_stable(solver.translate_projection_assertion(exp)))
     }
 
-    fn projection_guard(
+    fn try_projection_key(
+        &self,
+        solver: &Solver<'_, B>,
+        entry: &mut Option<Z3_ast>,
+        exp: &Exp<Sym>,
+        graph: Option<&RefCell<projection::AssertionGraph>>,
+    ) -> Option<Z3_ast> {
+        if let Some(key) = *entry {
+            return Some(key);
+        }
+        let ast = solver.translate_projection_assertion(exp);
+        if stopping() {
+            return None;
+        }
+        let key = self.index.asts.keep_stable(ast);
+        if let Some(graph) = graph {
+            // 仅在首次发布槽位时登记依赖图根，中断恢复后不重复入队。
+            graph.borrow_mut().add_roots([key]);
+        }
+        *entry = Some(key);
+        Some(key)
+    }
+
+    fn try_projection_guard(
         &self,
         solver: &Solver<'_, B>,
         entry: &mut Option<Z3_ast>,
         guard: &Exp<Sym>,
         graph: &RefCell<projection::AssertionGraph>,
-    ) -> Z3_ast {
-        *entry.get_or_insert_with(|| {
-            let key = self.index.asts.keep(solver.translate_projection_assertion(guard));
-            // 恢复时会略过已有 AST 的槽位，发布槽位之前必须登记依赖图根。
-            graph.borrow_mut().add_roots([key]);
-            key
-        })
+    ) -> Option<Z3_ast> {
+        if let Some(key) = *entry {
+            return Some(key);
+        }
+        let ast = solver.translate_projection_assertion(guard);
+        if stopping() {
+            return None;
+        }
+        let key = self.index.asts.keep(ast);
+        // 恢复时会略过已有 AST 的槽位，发布槽位之前必须登记依赖图根。
+        graph.borrow_mut().add_roots([key]);
+        *entry = Some(key);
+        Some(key)
     }
 
     pub(super) fn translate_projection_guards(
@@ -1359,7 +1390,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
             if stopping() {
                 return None;
             }
-            self.projection_guard(solver, entry, guard, graph);
+            self.try_projection_guard(solver, entry, guard, graph)?;
         }
         Some(())
     }
@@ -1481,10 +1512,12 @@ impl<'a, B: BV> PathConditions<'a, B> {
                     if !is_guard && loop_slice.is_some() && solver.assertion_excluded_by_loop_slice(exp) {
                         continue;
                     }
-                    let key = if is_guard {
-                        self.projection_guard(solver, entry, exp, &graph)
+                    let Some(key) = (if is_guard {
+                        self.try_projection_guard(solver, entry, exp, &graph)
                     } else {
-                        self.projection_key(solver, entry, exp)
+                        self.try_projection_key(solver, entry, exp, Some(&graph))
+                    }) else {
+                        return false;
                     };
                     #[cfg(test)]
                     if is_guard {
@@ -1495,15 +1528,6 @@ impl<'a, B: BV> PathConditions<'a, B> {
                     selected.push((index, key));
                 }
                 if !selected.is_empty() {
-                    if !is_guard {
-                        let mut graph = graph.borrow_mut();
-                        for &(_, key) in &selected {
-                            if stopping() {
-                                return false;
-                            }
-                            graph.add_roots([key]);
-                        }
-                    }
                     if facts.projection.index_dependencies(anchor, value).is_none() {
                         return false;
                     }
