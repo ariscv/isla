@@ -771,7 +771,15 @@ mod tests {
             let arms = branches.each_ref().map(|branch| branch.z3_ast);
             let disjunction = owned_ast(&ctx, Z3_mk_or(z3, 3, arms.as_ptr()));
             let conditional = mode(0).ite(&Ast::mk_bool(&ctx, true), &mode(1).ite(&range, &branches[2]));
-            for premise in [disjunction, conditional] {
+            // 先放入超过前提修补 16 步额度的冲突支路。
+            let blocked: Vec<_> = (0..20).map(|value| mode(0).mk_and(&addr.mk_eq(&bv(value)))).collect();
+            let many_arms: Vec<_> = std::iter::once(arms[0])
+                .chain(blocked.iter().map(|branch| branch.z3_ast))
+                .chain(std::iter::once(arms[2]))
+                .collect();
+            let many_conflicts = owned_ast(&ctx, Z3_mk_or(z3, many_arms.len().try_into().unwrap(), many_arms.as_ptr()));
+            let expected = addr.mk_eq(&bv(32)).mk_and(&base.mk_eq(&bv(u64::MAX)));
+            for premise in [disjunction, conditional, many_conflicts] {
                 let root = owned_ast(&ctx, Z3_mk_and(z3, 3, [premise.z3_ast, allowed.z3_ast, target.z3_ast].as_ptr()));
                 assert_eq!(evaluate_bool(&ctx, source.model, premise.z3_ast, false), Some(true));
                 assert_eq!(evaluate_bool(&ctx, source.model, range.z3_ast, false), Some(false));
@@ -779,6 +787,69 @@ mod tests {
                     .expect("应保留目标位并修好兼容支路中的区间比较");
                 assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, false), Some(true));
                 assert_eq!(evaluate_bool(&ctx, result.model, branches[2].z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, false), Some(true));
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn bitfield_conflicts_bounds_shared_deep_and_wide_branches() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let cfg = solver.declare_bitvector(8, SourceLoc::unknown());
+        let cfg = solver.translate_exp(&Exp::Var(cfg));
+        let one = Ast::mk_bv_u64(&ctx, 1, 1);
+        let zero = Ast::mk_bv_u64(&ctx, 1, 0);
+        let bit = cfg.extract(4, 4);
+        let target = bit.mk_eq(&one);
+        let blocked = bit.mk_eq(&zero);
+        let source = fixed_model(&ctx, &[(&cfg, &Ast::mk_bv_u64(&ctx, 8, 16))]);
+        let before = test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let locked = BitfieldValue::from_target(&target).unwrap();
+            let shared = (0..12).fold(blocked.clone(), |term, _| term.mk_or(&term));
+            assert!(locked.conflicts(source.model, shared.z3_ast, true), "共享子式应复用冲突判定");
+            let conditional = blocked.ite(&blocked, &target);
+            assert!(!locked.conflicts(source.model, conditional.z3_ast, true), "同一 AST 的两种极性必须分别判定");
+
+            let deep = (0..17).fold(blocked.clone(), |term, _| term.mk_or(&blocked));
+            assert!(!locked.conflicts(source.model, deep.z3_ast, true), "超过深度上限时应保留支路");
+            let wide = owned_ast(&ctx, Z3_mk_or(z3, 64, [blocked.z3_ast; 64].as_ptr()));
+            assert!(!locked.conflicts(source.model, wide.z3_ast, true), "超过访问上限时应保留支路");
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn joint_bitfield_bounds_scan_and_container_width() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let before = test_query_count();
+        for (width, arity, expected) in [(128, 62, true), (128, 63, false), (128, 64, false), (129, 2, false)] {
+            let cfg = solver.declare_bitvector(width, SourceLoc::unknown());
+            let cfg = solver.translate_exp(&Exp::Var(cfg));
+            let source = fixed_model(&ctx, &[(&cfg, &Ast::mk_bv_u64(&ctx, width, 16))]);
+            let target = cfg.extract(4, 4).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+            let allowed = cfg.extract(4, 3).mk_eq(&Ast::mk_bv_u64(&ctx, 2, 2)).mk_not();
+            let false_term = Ast::mk_bool(&ctx, false);
+            let mut arms = vec![false_term.z3_ast; arity];
+            arms[0] = allowed.z3_ast;
+            unsafe {
+                let z3 = ctx.z3_ctx;
+                let locked = BitfieldValue::from_target(&target).unwrap();
+                let premise = owned_ast(&ctx, Z3_mk_or(z3, arity.try_into().unwrap(), arms.as_ptr()));
+                let mut budget = 16;
+                let result = try_joint_bitfield(&ctx, premise.z3_ast, source.model, &locked, &mut budget, Some);
+                assert_eq!(result.is_some(), expected, "容器位宽为 {width}，支路数为 {arity}");
+                if expected {
+                    assert_eq!(budget, 15);
+                } else {
+                    assert_eq!(budget, 16);
+                }
             }
         }
         assert_eq!(test_query_count() - before, 0);
@@ -2123,6 +2194,8 @@ fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast
     targets
 }
 
+const BITFIELD_TRAVERSAL_MAX_NODES: usize = 64;
+
 struct BitfieldValue<'ctx> {
     decl: Z3_func_decl,
     lo: u32,
@@ -2167,43 +2240,66 @@ impl<'ctx> BitfieldValue<'ctx> {
 
     /// 只在锁定位足以反证该支路时跳过，未锁定位仍可试值。
     unsafe fn conflicts(&self, model: Z3_model, term: Z3_ast, positive: bool) -> bool {
-        if program_control::stopping() {
-            return false;
-        }
-        let ctx = self.value.ctx;
-        let z3 = ctx.z3_ctx;
-        let Some((app, kind)) = application(z3, term) else { return false };
-        let arg = |index| Z3_get_app_arg(z3, app, index);
-        if kind == DeclKind::NOT as u32 {
-            return self.conflicts(model, arg(0), !positive);
-        }
-        if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
-            let require_all = positive == (kind == DeclKind::AND as u32);
-            for index in 0..Z3_get_app_num_args(z3, app) {
-                if program_control::stopping() {
-                    return false;
-                }
-                if self.conflicts(model, arg(index), positive) == require_all {
-                    return require_all;
-                }
+        unsafe fn visit(
+            locked: &BitfieldValue<'_>,
+            model: Z3_model,
+            term: Z3_ast,
+            positive: bool,
+            memo: &mut ahash::AHashMap<(Z3_ast, bool), bool>,
+            remaining: &mut usize,
+            depth: usize,
+        ) -> Option<bool> {
+            if depth > 16 || program_control::stopping() {
+                return None;
             }
-            return !require_all;
+            // 命中缓存也计入访问次数，限制含重复子式的宽支路。
+            *remaining = remaining.checked_sub(1)?;
+            let key = (term, positive);
+            if let Some(&conflict) = memo.get(&key) {
+                return Some(conflict);
+            }
+            let ctx = locked.value.ctx;
+            let z3 = ctx.z3_ctx;
+            let conflict = if let Some((app, kind)) = application(z3, term) {
+                let mut child = |index, side| {
+                    visit(locked, model, Z3_get_app_arg(z3, app, index), side, memo, remaining, depth + 1)
+                };
+                match kind {
+                    k if k == DeclKind::NOT as u32 => child(0, !positive)?,
+                    k if k == DeclKind::AND as u32 || k == DeclKind::OR as u32 => {
+                        let require_all = positive == (k == DeclKind::AND as u32);
+                        let mut conflict = !require_all;
+                        for index in 0..Z3_get_app_num_args(z3, app) {
+                            if child(index, positive)? == require_all {
+                                conflict = require_all;
+                                break;
+                            }
+                        }
+                        conflict
+                    }
+                    k if k == DeclKind::ITE as u32 => {
+                        (child(0, true)? || child(1, positive)?) && (child(0, false)? || child(2, positive)?)
+                    }
+                    k if k == DeclKind::EQ as u32 => BitfieldValue::from_equality(ctx, app).is_some_and(|other| {
+                        let Some((lo, hi)) = locked.overlap(&other) else { return false };
+                        if !positive && (lo != other.lo || hi != other.hi) {
+                            return false;
+                        }
+                        let fixed = locked.value.extract(hi - locked.lo, lo - locked.lo);
+                        let required = other.value.extract(hi - other.lo, lo - other.lo);
+                        evaluate_bool(ctx, model, fixed.mk_eq(&required).z3_ast, false) == Some(!positive)
+                    }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            memo.insert(key, conflict);
+            Some(conflict)
         }
-        if kind == DeclKind::ITE as u32 {
-            return (self.conflicts(model, arg(0), true) || self.conflicts(model, arg(1), positive))
-                && (self.conflicts(model, arg(0), false) || self.conflicts(model, arg(2), positive));
-        }
-        if kind != DeclKind::EQ as u32 {
-            return false;
-        }
-        let Some(other) = Self::from_equality(ctx, app) else { return false };
-        let Some((lo, hi)) = self.overlap(&other) else { return false };
-        if !positive && (lo != other.lo || hi != other.hi) {
-            return false;
-        }
-        let fixed = self.value.extract(hi - self.lo, lo - self.lo);
-        let required = other.value.extract(hi - other.lo, lo - other.lo);
-        evaluate_bool(ctx, model, fixed.mk_eq(&required).z3_ast, false) == Some(!positive)
+
+        let mut remaining = BITFIELD_TRAVERSAL_MAX_NODES;
+        visit(self, model, term, positive, &mut ahash::AHashMap::new(), &mut remaining, 0) == Some(true)
     }
 }
 
@@ -2238,8 +2334,13 @@ unsafe fn try_joint_bitfield<'ctx>(
         return None;
     }
     let z3 = ctx.z3_ctx;
+    let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, locked.decl));
+    if width > 128 {
+        return None;
+    }
     let mut pending = vec![(premise, true)];
     let mut seen = HashSet::new();
+    let mut remaining = BITFIELD_TRAVERSAL_MAX_NODES - pending.len();
     while let Some((term, positive)) = pending.pop() {
         if *budget == 0 || program_control::stopping() {
             return None;
@@ -2249,18 +2350,23 @@ unsafe fn try_joint_bitfield<'ctx>(
         }
         let Some((app, kind)) = application(z3, term) else { continue };
         let arg = |index| Z3_get_app_arg(z3, app, index);
+        let mut push_arg = |index, side| {
+            if program_control::stopping() {
+                return None;
+            }
+            remaining = remaining.checked_sub(1)?;
+            pending.push((arg(index), side));
+            Some(())
+        };
         if kind == DeclKind::NOT as u32 {
-            pending.push((arg(0), !positive));
+            push_arg(0, !positive)?;
         } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
             for index in (0..Z3_get_app_num_args(z3, app)).rev() {
-                if program_control::stopping() {
-                    return None;
-                }
-                pending.push((arg(index), positive));
+                push_arg(index, positive)?;
             }
         } else if kind == DeclKind::ITE as u32 {
             if let Some(side) = evaluate_bool(ctx, model, arg(0), false) {
-                pending.push((arg(if side { 1 } else { 2 }), positive));
+                push_arg(if side { 1 } else { 2 }, positive)?;
             }
         } else if !positive && kind == DeclKind::EQ as u32 {
             let Some(forbidden) = BitfieldValue::from_equality(ctx, app) else { continue };
@@ -2272,7 +2378,6 @@ unsafe fn try_joint_bitfield<'ctx>(
             let value = Z3_model_get_const_interp(z3, model, locked.decl);
             assert!(!value.is_null(), "已核验的目标位段必须有模型解释");
             let value = owned_ast(ctx, value);
-            let width = value.bv_width().expect("目标位段的容器必须是位向量");
             let one = Ast::mk_bv_u64(ctx, width, 1);
             let mut masks = (forbidden.lo..lo)
                 .chain(hi + 1..=forbidden.hi)
