@@ -187,6 +187,38 @@ fn finite_bitwise_operands_keep_shared_choices_and_exact_values() {
 }
 
 #[test]
+fn ordinary_choice_graph_evaluates_bvsrem_and_bvashr() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(4, loc);
+    let d = solver.declare_bitvector(4, loc);
+    let equals = |value, expected| Eq(Box::new(value), Box::new(bits64(expected, 4)));
+    let x_is = |value| equals(Var(x), value);
+    let nonzero = Or(Box::new(x_is(4)), Box::new(x_is(8)));
+    solver.assert(Or(Box::new(x_is(0)), Box::new(nonzero)));
+    solver.assert(Or(Box::new(equals(Var(d), 2)), Box::new(equals(Var(d), 4))));
+
+    let before = test_query_count();
+    let remainder = Bvsrem(Box::new(Var(x)), Box::new(Var(d)));
+    assert_eq!(solver.finite_domain_predicate(&equals(remainder.clone(), 0)), Some(true));
+    assert_eq!(solver.finite_domain_predicate(&equals(remainder, 1)), Some(false));
+
+    // 四位补码的 8 表示 -8，右移 2 位和 4 位分别得到 -2 和 -1。
+    let shifted = solver.define_bitvector(Bvashr(Box::new(Var(x)), Box::new(Var(d))), loc);
+    let FiniteDomain::Known(mut values) = solver.finite_domain(shifted) else {
+        panic!("算术右移应得到完整有限域");
+    };
+    values.sort_by_key(|value| match value {
+        Bits64(value) => value.lower_u64(),
+        _ => panic!("取值应为四位常量"),
+    });
+    assert_eq!(values, [bits64(0, 4), bits64(1, 4), bits64(14, 4), bits64(15, 4)]);
+    assert_eq!(test_query_count(), before);
+}
+
+#[test]
 fn finite_domain_arithmetic_correlates_slice_endpoints() {
     configure_tastic(Tactic::Qfaufbv);
     for no_smt in [true, false] {
