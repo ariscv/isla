@@ -86,10 +86,20 @@ extern "C" {
     pub(super) fn Z3_get_numeral_binary_string(ctx: Z3_context, node: Z3_ast) -> *const std::ffi::c_char;
 }
 
+/// 调用方须保证 `Z3_is_app(ctx, node)` 为真。Z3 的 `Z3_to_app` 对应用节点只做指针类型转换。
+#[inline]
+pub(super) unsafe fn ast_as_app_unchecked(ctx: Z3_context, node: Z3_ast) -> Z3_app {
+    let _ = ctx;
+    debug_assert!(Z3_is_app(ctx, node));
+    let app = node.cast();
+    debug_assert_eq!(app, Z3_to_app(ctx, node));
+    app
+}
+
 pub(super) unsafe fn application(ctx: Z3_context, node: Z3_ast) -> Option<(Z3_app, u32)> {
     // Z3_is_app 也接纳数值。用原生声明种类识别运算符和字面量，避免查找数值排序时争用全局符号表。
     Z3_is_app(ctx, node).then(|| {
-        let app = Z3_to_app(ctx, node);
+        let app = ast_as_app_unchecked(ctx, node);
         (app, decl_kind_raw(ctx, Z3_get_app_decl(ctx, app)))
     })
 }
@@ -136,9 +146,10 @@ impl<'ctx> Ast<'ctx> {
         self.rewrite_decl_kind() == Some(kind as u32)
     }
 
+    /// 调用方须保证当前 AST 是应用节点。
     pub(super) fn rewrite_args(&self) -> Vec<Self> {
         unsafe {
-            let app = Z3_to_app(self.ctx.z3_ctx, self.z3_ast);
+            let app = ast_as_app_unchecked(self.ctx.z3_ctx, self.z3_ast);
             (0..Z3_get_app_num_args(self.ctx.z3_ctx, app)).map(|i| self.rewrite_child(app, i)).collect()
         }
     }
@@ -700,7 +711,7 @@ impl Ast<'_> {
     pub(super) fn is_open_branch_atom(&self) -> bool {
         let z3 = self.ctx.z3_ctx;
         unsafe {
-            let app = |term| Z3_is_app(z3, term).then(|| Z3_to_app(z3, term));
+            let app = |term| Z3_is_app(z3, term).then(|| ast_as_app_unchecked(z3, term));
             let kind = |node| decl_kind_raw(z3, Z3_get_app_decl(z3, node));
             let Some(mut node) = app(self.z3_ast) else { return false };
             if kind(node) == DeclKind::NOT as u32 {
@@ -777,8 +788,9 @@ impl Ast<'_> {
         let [mut guard, mut left, mut right]: [Self; 3] =
             self.rewrite_args().try_into().unwrap_or_else(|_| unreachable!("ITE 应有三个操作数"));
         let z3 = self.ctx.z3_ctx;
-        let leaf =
-            |a: &Self| unsafe { Z3_is_app(z3, a.z3_ast) && Z3_get_app_num_args(z3, Z3_to_app(z3, a.z3_ast)) == 0 };
+        let leaf = |a: &Self| unsafe {
+            Z3_is_app(z3, a.z3_ast) && Z3_get_app_num_args(z3, ast_as_app_unchecked(z3, a.z3_ast)) == 0
+        };
         let sort = unsafe { Z3_get_sort_kind(z3, Z3_get_sort(z3, left.z3_ast)) };
         if !matches!(sort, SortKind::Bool | SortKind::BV | SortKind::Datatype) || !leaf(&left) || !leaf(&right) {
             return None;
