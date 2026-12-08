@@ -1951,7 +1951,12 @@ unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, free
         match kind {
             k if k == free && Z3_get_app_num_args(z3, app) == 0 => {
                 let decl = Z3_get_app_decl(z3, app);
-                return (shift < width).then_some(ScaledBvDecl { decl, shift, low_ignored_bits });
+                let decl_width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
+                return (shift < width && low_ignored_bits < decl_width).then_some(ScaledBvDecl {
+                    decl,
+                    shift,
+                    low_ignored_bits,
+                });
             }
             k if k == DeclKind::ZERO_EXT as u32 => node = arg(0),
             k if k == DeclKind::ITE as u32 => {
@@ -2173,13 +2178,15 @@ unsafe fn repair_bv_inequality<'ctx>(
             .map(|operand| operand.low_ignored_bits)
             .min()
             .unwrap_or(0);
-        let (current, step) = if low_ignored_bits == 0 {
-            (current, one)
+        let candidates: Vec<_> = if low_ignored_bits == 0 {
+            vec![current.mk_bvsub(&one), current.mk_bvadd(&one)]
         } else {
             let step = one.mk_bvshl(&Ast::mk_bv_u64(ctx, width, low_ignored_bits.into()));
-            (current.mk_bvand(&step.mk_bvsub(&one).mk_bvnot()), step)
+            let aligned = current.mk_bvand(&step.mk_bvsub(&one).mk_bvnot());
+            // 先按粗步长尝试有效高位，若活跃 ITE 条件依赖被截低位再尝试 ±1。
+            vec![aligned.mk_bvsub(&step), aligned.mk_bvadd(&step), current.mk_bvsub(&one), current.mk_bvadd(&one)]
         };
-        for value in [current.mk_bvsub(&step), current.mk_bvadd(&step)] {
+        for value in candidates {
             if let Some(result) = try_value(decl, value, budget) {
                 return Some(result);
             }
