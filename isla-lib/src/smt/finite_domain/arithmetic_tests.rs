@@ -219,6 +219,40 @@ fn ordinary_choice_graph_evaluates_bvsrem_and_bvashr() {
 }
 
 #[test]
+fn width_refutation_keeps_address_comparison_without_finite_choices() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let selector = solver.declare_bitvector(2, loc);
+    let base_offset = Bvshl(Box::new(ZeroExtend(126, Box::new(Var(selector)))), Box::new(integer(8)));
+    let shifted = Bvashr(Box::new(base_offset), Box::new(integer(0)));
+    let base =
+        solver.define_bitvector(Bvadd(Box::new(bits64(0x9000, 64)), Box::new(Extract(63, 0, Box::new(shifted)))), loc);
+    let addr = Bvadd(Box::new(Var(base)), Box::new(bits64(1, 64)));
+    let end = Bvadd(Box::new(ZeroExtend(64, Box::new(Var(base)))), Box::new(integer(4)));
+    let outside = Not(Box::new(Bvult(Box::new(ZeroExtend(64, Box::new(addr))), Box::new(end))));
+    assert_eq!(solver.check_sat_with(&outside, loc), SmtResult::Unsat);
+
+    solver.with_deferred_region_queries(|solver| {
+        let slice = solver.start_transaction();
+        solver.mark_loop_slice();
+        let round = solver.start_transaction();
+        solver.mark_refutation_start();
+        assert!(!solver.finite_domain_predicate_impossible(&outside));
+        solver.rollback_transaction(round);
+        assert!(!solver.finite_domain_predicate_impossible(&outside));
+        solver.rollback_transaction(slice);
+    });
+    assert!(!solver.finite_domain_predicate_impossible(&outside));
+
+    let selector_is = |value| Eq(Box::new(Var(selector)), Box::new(bits64(value, 2)));
+    solver.assert(Or(Box::new(selector_is(0)), Box::new(selector_is(1))));
+    assert_eq!(solver.finite_domain_predicate(&outside), Some(false));
+    assert!(solver.finite_domain_predicate_impossible(&outside));
+}
+
+#[test]
 fn finite_domain_arithmetic_correlates_slice_endpoints() {
     configure_tastic(Tactic::Qfaufbv);
     for no_smt in [true, false] {
@@ -774,7 +808,8 @@ fn boolean_refutation_keeps_candidates_when_only_the_guard_range_decides() {
     solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
     solver.assert(Var(flag));
     let extended = ZeroExtend(120, Box::new(Var(byte)));
-    let signed_sum = |rhs| Bvslt(Box::new(Bvadd(Box::new(extended.clone()), Box::new(rhs))), Box::new(integer(0)));
+    // 正阈值让比较保留到区间判定，零阈值会在翻译时按符号位直接折叠。
+    let signed_sum = |rhs| Bvsgt(Box::new(Bvadd(Box::new(extended.clone()), Box::new(rhs))), Box::new(integer(300)));
     let mut guard = solver.translate_exp(&signed_sum(integer(2)));
     assert_eq!(guard.structural_bool(), Some(false));
     assert_eq!(guard.get_bool_value(), None);
