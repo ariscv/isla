@@ -150,14 +150,23 @@ impl RiscvReplayConfig {
 }
 
 fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &RiscvReplayConfig) -> Result<Vec<PmpEntry>, String> {
+    // 为什么限制在 0..=64：RV64 特权规范只定义了 pmpcfg0..14（偶数）与 pmpaddr0..63 共 64 项 CSR。
+    // 如果不限制：回放汇编会生成不存在的 pmpaddr/pmpcfg CSR 编号，导致汇编失败或访问越界。
     if platform.pmp.entries > 64 {
-        return Err("平台 PMP 条目数必须在 0..=64".into());
+        return Err(
+            "平台 PMP 条目数必须在 0..=64（原因：RV64 规范最多定义 64 项 PMP CSR，超出会生成非法 CSR 编码或越界）"
+                .into(),
+        );
     }
+    // 为什么限制在 1..=54：RV64 物理地址最宽 56 位，pmpaddr 存放右移 2 位后的地址，可写位宽至多 54 位。
+    // 如果不限制：0 位会使全部地址被截断为 0，超过 54 位会导致 1u64 << address_bits 掩码越界或与硬件 WARL 截断口径不一致。
     if platform.pmp.address_bits == 0 || platform.pmp.address_bits > 54 {
-        return Err("平台 PMP 地址可写位宽必须在 1..=54".into());
+        return Err("平台 PMP 地址可写位宽必须在 1..=54（原因：RV64 物理地址右移 2 位后至多 54 位，非法值会导致位宽掩码越界或与硬件 WARL 截断不一致）".into());
     }
+    // 为什么限制在 0..=53：PMP 粒度 G 决定低 G 位只读（NAPOT 为低 G-1 位恒 1），必须小于 54 位地址空间。
+    // 如果不限制：超过 53 会在计算 (64 - grain) 移位掩码时下溢或把整条 pmpaddr 全部抹平，导致 PMP 区间判定失真。
     if platform.pmp.grain > 53 {
-        return Err("平台 PMP 粒度必须在 0..=53".into());
+        return Err("平台 PMP 粒度必须在 0..=53（原因：粒度 G 不能超过 54 位 pmpaddr 空间，超出会导致掩码移位异常或区间判定失真）".into());
     }
     match (pre.get("pmpcfg_n"), pre.get("pmpaddr_n")) {
         (None, None) => {
@@ -984,6 +993,13 @@ pub(super) fn prepare(
         }
         writes.sort_by_key(|word| word.address);
     }
+    // 为什么检查测试桩窗口的 PMP 权限：
+    // - S 态入口需要在测试桩代码窗口取指，而 M 态入口虽然默认忽略普通 PMP，但一旦某条 PMP
+    //   置了锁定位 L=1，就会对 M 态同样生效；且测试桩在配置完 pmpcfg 后还要取指并从同窗口
+    //   .rodata 读取 initial_registers，因此覆盖测试桩窗口的 L=1 条目必须同时允许 R 与 X。
+    // 如果不限制会有什么问题：
+    // - 用例在执行到 payload_ins 之前就会在测试桩里触发 mcause=1（取指访问异常）或
+    //   mcause=5（读 initial_registers 访问异常），在差分测试里制造大量假失败（native_missing / fail_mepc_trap）。
     if mode == EntryMode::S
         && !pmp_allows_s_instruction_fetch(
             &pmp_entries,
@@ -993,10 +1009,10 @@ pub(super) fn prepare(
             code_end,
         )
     {
-        return Err("S 态取指代码窗口未被 PMP 允许执行".into());
+        return Err("S 态取指代码窗口未被 PMP 允许执行（原因：S 态回放需从测试桩窗口取指，否则在进入 payload 前即触发取指访问异常）".into());
     }
     if !pmp_allows_m_harness_fetch(&pmp_entries, platform.pmp.address_bits, platform.pmp.grain, code_start, code_end) {
-        return Err("锁定(L=1)的 PMP 条目禁止 M 态测试桩取指".into());
+        return Err("锁定(L=1)的 PMP 条目禁止 M 态测试桩取指或读初值表（原因：L=1 对 M 态同样生效，缺少 R/X 会在进入 payload 前锁死测试桩并制造假差分失败）".into());
     }
     // Sail-RISC-V 未建模 Smdbltrp/Ssdbltrp（mstatus.MDT=bit42、SDT=bit24 为保留位），
     // 回放时清除这两个位，避免香山/NEMU 将正常异常劫持为双异常而跳过 mcause/mepc 写入。

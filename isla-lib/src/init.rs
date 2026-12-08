@@ -238,6 +238,17 @@ fn eval_static_let_exp<B: BV>(exp: &Exp<Name>, resolve: &impl Fn(Name) -> Option
     })
 }
 
+/// 在进入符号执行前静态校验只依赖不可变具体全局 `let` 的 `primop::assume` 约束。
+///
+/// 为什么有这个限制：
+/// - Sail 模型的依赖类型（例如 `sys_pmp_count` 只能取 `{0, 16, 64}`）和函数前置条件在编译到
+///   Jib IR 时会落成入口处的 `primop::assume(...)` 指令；通过 `[const_primops]` 覆写全局
+///   `let` 时，TOML 配置层无法感知这些模型内部约束。
+///
+/// 如果不限制会有什么问题：
+/// - 一旦非法配置值放行进入符号执行，每条执行到对应 `assume` 的分支都会在 SMT 层被直接
+///   判死为 `UNSAT` 并静默丢弃（例如 `sys_pmp_count = 32` 会让整个 PMP 检查分支静默剪空），
+///   表面上看起来跑得很快且不超时，实际上核心架构逻辑被完全跳过、产物严重残缺。
 fn validate_static_let_assumes<B: BV>(
     arch: &[Def<Name, B>],
     lets: &Bindings<'_, B>,
@@ -371,7 +382,7 @@ fn validate_static_let_assumes<B: BV>(
             let location =
                 if info.is_unknown() { "源码位置未知".into() } else { info.location_string(symtab.files()) };
             return Err(format!(
-                "全局 let 配置值不满足 IR 类型/前置 assume 约束，已禁止进入执行。{context}（{location}），全局 let 取值：{values}"
+                "全局 let 配置值不满足 IR 类型/前置 assume 约束，已禁止进入执行（原因：模型 IR 在入口处假设该约束成立，若放行会导致符号执行中途静默判死 UNSAT、跳过对应架构逻辑）。{context}（{location}），全局 let 取值：{values}"
             ));
         }
     }
@@ -576,7 +587,8 @@ demo_lanes = "{lanes} : %i64"
     #[test]
     fn static_let_assume_rejects_invalid_config() {
         let error = initialize_demo_lanes(4, "zarg", "@or(@eq(zdemo_lanes, 2), @eq(zdemo_lanes, 8))", "").unwrap_err();
-        for expected in ["demo_lanes = 4", "check_lanes", "demo.sail 12:4", "已禁止进入执行"] {
+        for expected in ["demo_lanes = 4", "check_lanes", "demo.sail 12:4", "已禁止进入执行", "静默判死 UNSAT"]
+        {
             assert!(error.contains(expected), "{error}");
         }
     }
