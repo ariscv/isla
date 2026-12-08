@@ -7,6 +7,7 @@ use ahash::AHashSet;
 use num_bigint::BigUint;
 
 mod exclusion;
+pub(in crate::smt) use exclusion::GuardedLeaves;
 
 const NOT: u32 = DeclKind::NOT as u32;
 const OR: u32 = DeclKind::OR as u32;
@@ -191,16 +192,23 @@ unsafe fn low_base(ctx: Z3_context, mut node: Z3_ast, bits: u32) -> Z3_ast {
 }
 
 unsafe fn literal_power(ctx: Z3_context, node: Z3_ast) -> Option<u32> {
-    if !is_bitvector_numeral(ctx, node) {
+    if stopping() || !is_bitvector_numeral(ctx, node) {
         return None;
     }
     let mut number = 0u64;
     if Z3_get_numeral_uint64(ctx, node, &mut number) {
         return number.is_power_of_two().then(|| number.trailing_zeros());
     }
-    let binary = CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(ctx, node)).to_bytes();
-    (binary[0] == b'1' && binary[1..].iter().all(|&bit| !stopping() && bit == b'0'))
-        .then(|| u32::try_from(binary.len() - 1).unwrap())
+    if stopping() {
+        return None;
+    }
+    let text = rewrite::Z3_get_numeral_binary_string(ctx, node);
+    if stopping() {
+        return None;
+    }
+    let binary = CStr::from_ptr(text).to_bytes();
+    let power = binary[0] == b'1' && binary[1..].iter().all(|&bit| !stopping() && bit == b'0');
+    (power && !stopping()).then(|| u32::try_from(binary.len() - 1).unwrap())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -219,21 +227,27 @@ impl Overlap {
         context: &'ctx Context,
         leaves: &[(Z3_app, u32)],
         derived: &[Ast<'_>],
-        guarded_leaves: &mut Option<&[Z3_app]>,
+        guarded_leaves: &mut GuardedLeaves<'_, 'ctx>,
         domain_power: impl Fn(Z3_ast) -> Option<u32>,
     ) -> Option<Ast<'ctx>> {
         #[cfg(test)]
         PAIR_CHECKS.set(PAIR_CHECKS.get() + 1);
         let ctx = context.z3_ctx;
         let step = zero_base(ctx, self.step);
-        let power = |term| literal_power(ctx, term).or_else(|| domain_power(term));
         let excluded = || Ast::mk_bool(context, false);
         let mut check = |term, condition: Option<Z3_ast>| {
             let term = zero_base(ctx, term);
+            if stopping() {
+                return None;
+            }
             if is_zero(ctx, term) {
                 return Some(excluded());
             }
-            let bits = power(term)?;
+            let power = literal_power(ctx, term);
+            if stopping() {
+                return None;
+            }
+            let bits = power.or_else(|| domain_power(term))?;
             let width = bitvector_width(ctx, self.step);
             if bits >= width - u32::from(self.signed) {
                 return None;
@@ -273,11 +287,12 @@ impl Overlap {
                 return None;
             }
             let aligned = zero_suffix_condition(context, self.middle, bits, leaves)?;
-            Some(if aligned.get_bool_value() == Some(true) || self.guard_excluded(context, &aligned, guarded_leaves) {
-                excluded()
-            } else {
-                aligned.mk_not()
-            })
+            let excluded_by_guard =
+                aligned.get_bool_value() == Some(true) || self.guard_excluded(context, &aligned, guarded_leaves)?;
+            if stopping() {
+                return None;
+            }
+            Some(if excluded_by_guard { excluded() } else { aligned.mk_not() })
         };
         // 正步长回绕时右端点小于左端点。未回绕时，两个同余点之间
         // 的最小正距离至少为 2^bits，严格夹逼的宽度不超过这个距离。
@@ -346,8 +361,15 @@ unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool
         let count = || Z3_get_app_num_args(z3, app);
         match op {
             op if op == BNUM as u32 => {
-                let binary = CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(z3, term)).to_bytes();
-                if binary.iter().rev().take(bits as usize).any(|&bit| stopping() || bit != b'0') {
+                if stopping() {
+                    return false;
+                }
+                let text = rewrite::Z3_get_numeral_binary_string(z3, term);
+                if stopping() {
+                    return false;
+                }
+                let binary = CStr::from_ptr(text).to_bytes();
+                if binary.iter().rev().take(bits as usize).any(|&bit| stopping() || bit != b'0') || stopping() {
                     return false;
                 }
             }
@@ -410,11 +432,12 @@ unsafe fn zero_suffix_condition<'ctx>(
     leaves: &[(Z3_app, u32)],
 ) -> Option<Ast<'ctx>> {
     let always = || Ast::mk_bool(ctx, true);
-    if structural_suffix_zero(ctx, term, bits) {
-        return Some(always());
-    }
+    let structural = structural_suffix_zero(ctx, term, bits);
     if stopping() {
         return None;
+    }
+    if structural {
+        return Some(always());
     }
     let z3 = ctx.z3_ctx;
     let value = owned_ast(ctx, term);
@@ -466,6 +489,9 @@ unsafe fn zero_suffix_condition<'ctx>(
         return None;
     }
     let branch_zero = |truth| {
+        if stopping() {
+            return false;
+        }
         let numeral = Ast::mk_bool(ctx, truth);
         suffix
             .substitute_many(&[guard], &[numeral.z3_ast])
@@ -474,7 +500,11 @@ unsafe fn zero_suffix_condition<'ctx>(
     if let Some(truth) = known {
         return branch_zero(truth).then(always);
     }
-    match (branch_zero(false), branch_zero(true)) {
+    let branches = (branch_zero(false), branch_zero(true));
+    if stopping() {
+        return None;
+    }
+    match branches {
         (true, true) => Some(always()),
         (true, false) => Some(owned_ast(ctx, guard).mk_not()),
         (false, true) => Some(owned_ast(ctx, guard)),
@@ -520,11 +550,39 @@ unsafe fn guard_value(ctx: Z3_context, guard: Z3_ast, mut app: Z3_app, mut op: u
         return None;
     }
     let read = |node| {
-        let text = CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(ctx, node)).to_bytes();
-        BigUint::parse_bytes(text, 2).expect("位向量字面量必须是二进制整数")
+        if stopping() {
+            return None;
+        }
+        let text = rewrite::Z3_get_numeral_binary_string(ctx, node);
+        if stopping() {
+            return None;
+        }
+        let digits = CStr::from_ptr(text).to_bytes();
+        if stopping() {
+            return None;
+        }
+        let value = BigUint::parse_bytes(digits, 2).expect("位向量字面量必须是二进制整数");
+        (!stopping()).then_some(value)
     };
+    let known = read(known)?;
+    let expected = read(expected)?;
     let mask = (BigUint::from(1u8) << (high - low + 1)) - 1u8;
-    if ((read(known) >> (low - lo)) & &mask) != ((read(expected) >> (low - guard_lo)) & mask) {
+    if stopping() {
+        return None;
+    }
+    let left = (known >> (low - lo)) & &mask;
+    if stopping() {
+        return None;
+    }
+    let right = (expected >> (low - guard_lo)) & mask;
+    if stopping() {
+        return None;
+    }
+    let equal = left == right;
+    if stopping() {
+        return None;
+    }
+    if !equal {
         Some(false)
     } else {
         (lo <= guard_lo && guard_hi <= hi).then_some(true)

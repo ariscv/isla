@@ -1792,7 +1792,7 @@ fn prefix_range_refutes_overlap_inside_a_guarded_mask_interval() {
             let right = scale(Bvadd(Box::new(wide(clip_low)), Box::new(Bvadd(Box::new(wide(mask)), bits(1, width)))));
             let start = Concat(bits(0, width - 8), Box::new(Concat(Box::new(address), bits(0, 3))));
             let end = Bvadd(Box::new(start.clone()), bits(8, width));
-            let middle = scale(wide(Ite(Box::new(selected), Box::new(narrowed), Box::new(unselected))));
+            let middle = scale(wide(Ite(Box::new(selected.clone()), Box::new(narrowed), Box::new(unselected))));
             let le = |lhs, rhs| Bvsle(Box::new(lhs), Box::new(rhs));
             let disjoint = Ite(Box::new(le(end.clone(), left)), boolean(true), Box::new(le(right, start.clone())));
             let guarded = Ite(
@@ -1804,8 +1804,37 @@ fn prefix_range_refutes_overlap_inside_a_guarded_mask_interval() {
                 )),
                 boolean(true),
             );
-            solver.assert(Not(Box::new(le(end, middle.clone()))));
-            let goal = Not(Box::new(le(middle, start)));
+            let premise = Not(Box::new(le(end, middle.clone())));
+            let goal = Not(Box::new(le(middle.clone(), start.clone())));
+            if width == 12 {
+                use finite_domain::singleton::{boolean_proof_assumptions, SingletonOutcome};
+
+                let other_step = Var(solver.declare_bitvector(width, info));
+                let other_step_value = solver.translate_exp(&Eq(Box::new(other_step.clone()), bits(8, width)));
+                let other_end = Bvadd(Box::new(start), Box::new(other_step));
+                let other = solver.translate_exp(&Not(Box::new(le(other_end, middle))));
+                let selected = solver.translate_exp(&selected);
+                let premise = solver.translate_exp(&premise);
+                let guarded = solver.translate_exp(&guarded);
+                let raw_goal = solver.translate_exp(&goal);
+                let overlap = prefix_range::OverlapTarget::new(&raw_goal).unwrap();
+                // 前缀按栈顺序访问，符号步长的配对先检查。有限域能确定其数值，
+                // 但该配对的端点与步长无法直接匹配掩码区间。
+                let earlier = [other_step_value.z3_ast, other.z3_ast];
+                assert!(matches!(
+                    boolean_proof_assumptions(&ctx, [guarded.z3_ast].into_iter().chain(earlier), Some(&overlap)),
+                    SingletonOutcome::Assumptions(conditions) if conditions.iter().any(|condition| condition.z3_ast == selected.z3_ast)
+                ));
+                assert!(matches!(
+                    boolean_proof_assumptions(
+                        &ctx,
+                        [guarded.z3_ast, premise.z3_ast].into_iter().chain(earlier),
+                        Some(&overlap)
+                    ),
+                    SingletonOutcome::Contradiction
+                ));
+            }
+            solver.assert(premise);
             let transaction = solver.start_transaction();
             solver.assert(guarded);
             let before = z3_timeout::test_query_count();
