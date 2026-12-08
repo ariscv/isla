@@ -1750,10 +1750,18 @@ unsafe fn repair_compound<'ctx>(
     let premises = Z3_to_app(z3, root.z3_ast);
     let mut budget = 16;
     for _ in 0..2 {
-        let premise = (0..Z3_get_app_num_args(z3, premises)).rev().find_map(|index| {
-            let premise = Z3_get_app_arg(z3, premises, index);
-            (evaluate_bool(ctx, copy.model, premise, false) == Some(false)).then_some(premise)
-        })?;
+        let mut violated = None;
+        for index in (0..Z3_get_app_num_args(z3, premises)).rev() {
+            if program_control::stopping() {
+                return None;
+            }
+            let candidate = Z3_get_app_arg(z3, premises, index);
+            if evaluate_bool(ctx, copy.model, candidate, false) == Some(false) {
+                violated = Some(candidate);
+                break;
+            }
+        }
+        let premise = violated?;
         copy = search(ctx, copy.model, vec![(premise, true)], &mut budget, &mut |trial, _| {
             (evaluate_bool(ctx, trial.model, premise, true) == Some(true)
                 && evaluate_bool(ctx, trial.model, target, false) == Some(true))
@@ -1788,11 +1796,17 @@ unsafe fn search<'ctx>(
             if positive == (kind == DeclKind::AND as u32) {
                 pending.extend(children.rev());
             } else {
-                return children.into_iter().find_map(|child| {
+                for child in children {
+                    if *budget == 0 || program_control::stopping() {
+                        return None;
+                    }
                     let mut trial = pending.clone();
                     trial.push(child);
-                    search(ctx, model, trial, budget, accept)
-                });
+                    if let Some(found) = search(ctx, model, trial, budget, accept) {
+                        return Some(found);
+                    }
+                }
+                return None;
             }
         } else if kind == DeclKind::ITE as u32 {
             let current = evaluate_bool(ctx, model, arg(0), false).unwrap_or(true);
