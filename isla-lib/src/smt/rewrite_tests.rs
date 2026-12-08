@@ -292,6 +292,30 @@ fn data_ite_nested_shared_dag_is_equivalent_and_linear() {
 }
 
 #[test]
+fn data_ite_equality_survives_dropping_input() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let [mut matches, mut differs] = {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let ty = solver.get_enum(crate::ir::Name::from_u32(901), 3);
+        let first = Ast::mk_enum_member(&solver.enums, ty, 0);
+        let second = Ast::mk_enum_member(&solver.enums, ty, 1);
+        let third = Ast::mk_enum_member(&solver.enums, ty, 2);
+        let false_guard = Ast::mk_bv_u64(&ctx, 8, 3).mk_eq(&Ast::mk_bv_u64(&ctx, 8, 5));
+        let true_guard = false_guard.mk_not();
+        let choice = false_guard.ite(&first, &true_guard.ite(&second, &third));
+        let rules = BvRewrite::parse("data-ite-eq").unwrap();
+        [apply(choice.mk_eq(&second), rules), apply(third.mk_eq(&choice), rules)]
+    };
+    assert!(matches.rewrite_kind(DeclKind::ITE));
+    assert!(differs.rewrite_kind(DeclKind::ITE));
+    assert!(matches.simplify());
+    assert!(differs.simplify());
+    assert_eq!(matches.get_bool_value(), Some(true));
+    assert_eq!(differs.get_bool_value(), Some(false));
+}
+
+#[test]
 fn sign_bound_wide_and_non_sign_extension_inputs() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

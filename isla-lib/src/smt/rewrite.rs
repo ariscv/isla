@@ -456,9 +456,8 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
                 if (is_ite(left) || is_ite(right))
                     && sort_kind_raw(z3, Z3_get_sort(z3, left)) == SortKind::Datatype as u32
                 {
-                    let a = ast.rewrite_child(app, 0);
-                    let b = ast.rewrite_child(app, 1);
-                    let result = data_equal(&a, &b, &mut HashMap::new());
+                    // 等式根在改写返回前保活两侧及其全部后代。
+                    let result = data_equal(ast.ctx, left, right);
                     hit(0);
                     return result;
                 }
@@ -591,63 +590,62 @@ unsafe fn matches_concat_sign(ctx: &Context, base: Z3_ast, top: u32, prefix: Z3_
     matches
 }
 
-fn data_equal<'ctx>(a: &Ast<'ctx>, b: &Ast<'ctx>, memo: &mut HashMap<(Z3_ast, Z3_ast), Ast<'ctx>>) -> Ast<'ctx> {
+/// 调用方须在整个遍历期间保活 `ctx` 中的两个操作数。
+unsafe fn data_equal<'ctx>(ctx: &'ctx Context, a: Z3_ast, b: Z3_ast) -> Ast<'ctx> {
     type Key = (Z3_ast, Z3_ast);
-    enum Step<'ctx> {
-        Visit(Ast<'ctx>, Ast<'ctx>),
-        Join(Key, Ast<'ctx>, Key, Key),
+    enum Step {
+        Visit(Z3_ast, Z3_ast),
+        Join(Key, Z3_ast, Key, Key),
     }
-    let root = (a.z3_ast, b.z3_ast);
-    let mut pending = vec![Step::Visit(a.clone(), b.clone())];
+    let z3 = ctx.z3_ctx;
+    let ite = |node| application(z3, node).and_then(|(app, kind)| (kind == DeclKind::ITE as u32).then_some(app));
+    let root = (a, b);
+    let mut memo: HashMap<Key, Ast<'ctx>> = HashMap::new();
+    let mut pending = vec![Step::Visit(a, b)];
     while let Some(step) = pending.pop() {
         match step {
             Step::Join(key, guard, yes, no) => {
-                let value = guard.ite(&memo[&yes], &memo[&no]);
-                memo.insert(key, value);
+                let raw = Z3_mk_ite(z3, guard, memo[&yes].z3_ast, memo[&no].z3_ast);
+                memo.insert(key, witness_shadow::owned_ast(ctx, raw));
             }
             Step::Visit(left, right) => {
-                let key = (left.z3_ast, right.z3_ast);
+                let key = (left, right);
                 if memo.contains_key(&key) {
                     continue;
                 }
-                let z3 = left.ctx.z3_ctx;
-                let ite = |node| unsafe {
-                    application(z3, node).and_then(|(app, kind)| (kind == DeclKind::ITE as u32).then_some(app))
-                };
-                let (guard, yes, no) = if let Some(app) = ite(left.z3_ast) {
-                    let [guard, yes, no] = std::array::from_fn(|i| unsafe { left.rewrite_child(app, i as u32) });
-                    (guard, (yes, right.clone()), (no, right))
-                } else if let Some(app) = ite(right.z3_ast) {
-                    let [guard, yes, no] = std::array::from_fn(|i| unsafe { right.rewrite_child(app, i as u32) });
-                    (guard, (left.clone(), yes), (left, no))
+                let (guard, yes, no) = if let Some(app) = ite(left) {
+                    let [guard, yes, no] = [0, 1, 2].map(|i| Z3_get_app_arg(z3, app, i));
+                    (guard, (yes, right), (no, right))
+                } else if let Some(app) = ite(right) {
+                    let [guard, yes, no] = [0, 1, 2].map(|i| Z3_get_app_arg(z3, app, i));
+                    (guard, (left, yes), (left, no))
                 } else {
-                    let value = if left.ctx.has_unbounded_rewriting() && is_enum_member(&left) && is_enum_member(&right)
+                    let value = if ctx.has_unbounded_rewriting()
+                        && is_enum_member_raw(z3, left)
+                        && is_enum_member_raw(z3, right)
                     {
-                        Ast::mk_bool(left.ctx, left.z3_ast == right.z3_ast)
+                        Ast::mk_bool(ctx, left == right)
                     } else {
-                        let mut eq = left.mk_eq(&right);
+                        let mut eq = witness_shadow::owned_ast(ctx, Z3_mk_eq(z3, left, right));
                         eq.simplify_small();
                         eq
                     };
                     memo.insert(key, value);
                     continue;
                 };
-                pending.push(Step::Join(key, guard, (yes.0.z3_ast, yes.1.z3_ast), (no.0.z3_ast, no.1.z3_ast)));
+                pending.push(Step::Join(key, guard, yes, no));
                 pending.push(Step::Visit(no.0, no.1));
                 pending.push(Step::Visit(yes.0, yes.1));
             }
         }
     }
-    memo[&root].clone()
+    memo.remove(&root).expect("根节点必须已在 memo 中")
 }
 
 // Datatype 等号的两侧若均为零元构造子，Z3 只检查构造子身份。
-fn is_enum_member(ast: &Ast<'_>) -> bool {
-    unsafe {
-        let z3 = ast.ctx.z3_ctx;
-        application(z3, ast.z3_ast)
-            .is_some_and(|(app, kind)| kind == DeclKind::DT_CONSTRUCTOR as u32 && Z3_get_app_num_args(z3, app) == 0)
-    }
+unsafe fn is_enum_member_raw(z3: Z3_context, node: Z3_ast) -> bool {
+    application(z3, node)
+        .is_some_and(|(app, kind)| kind == DeclKind::DT_CONSTRUCTOR as u32 && Z3_get_app_num_args(z3, app) == 0)
 }
 
 const SMALL_REWRITE_LIMIT: usize = 8_192;
@@ -820,7 +818,9 @@ impl Ast<'_> {
         if sort == SortKind::Bool && (left.get_bool_value().is_none() || right.get_bool_value().is_none()) {
             return None;
         }
-        if sort == SortKind::Datatype && !(is_enum_member(&left) && is_enum_member(&right)) {
+        if sort == SortKind::Datatype
+            && unsafe { !(is_enum_member_raw(z3, left.z3_ast) && is_enum_member_raw(z3, right.z3_ast)) }
+        {
             return None;
         }
         if left.z3_ast == right.z3_ast {

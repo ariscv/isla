@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 pub(super) struct ConstBinding<'ctx> {
     ctx: &'ctx Context,
+    // 绑定对 value 和 replay_ast 中的每个互异非空指针持有一份 Z3 引用。同址时共享这份引用。
     value: Cell<Z3_ast>,
     pending: Cell<bool>,
     replay_ast: Cell<Z3_ast>,
@@ -66,18 +67,24 @@ impl<'ctx> ConstBinding<'ctx> {
 
     pub(super) fn initialize(&self, value: Ast<'ctx>, pending: bool, keep_replay: bool) {
         assert!(self.is_deferred(), "绑定只能初始化一次");
-        if keep_replay {
-            unsafe { Z3_inc_ref(self.ctx.z3_ctx, value.z3_ast) };
-            self.replay_ast.set(value.z3_ast);
-        }
         self.deferred_exp.borrow_mut().take();
         // 定义时仅折叠已可确定的浅层值。复杂表达式仍在首次消费时化简。
         let folded = (pending && value.ctx.has_unbounded_rewriting()).then(|| ground::fold_shallow(&value)).flatten();
         self.pending.set(pending && folded.is_none());
-        let value = folded.unwrap_or(value);
+        if keep_replay {
+            self.replay_ast.set(value.z3_ast);
+        }
         // 将 AST 引用移交给绑定，保存点移动绑定时也一并移交。
-        self.value.set(value.z3_ast);
-        std::mem::forget(value);
+        if let Some(folded_ast) = folded {
+            self.value.set(folded_ast.z3_ast);
+            if keep_replay && folded_ast.z3_ast != value.z3_ast {
+                std::mem::forget(value);
+            }
+            std::mem::forget(folded_ast);
+        } else {
+            self.value.set(value.z3_ast);
+            std::mem::forget(value);
+        }
     }
 
     pub(super) fn identity(&self) -> Rc<()> {
@@ -132,14 +139,18 @@ impl<'ctx> ConstBinding<'ctx> {
     }
 
     fn store_first_read(&self, ast: &Ast<'ctx>) {
-        unsafe {
-            Z3_inc_ref(self.ctx.z3_ctx, ast.z3_ast);
-            let previous = self.value.replace(ast.z3_ast);
-            if !self.replay_ast.get().is_null() {
-                debug_assert_eq!(previous, self.replay_ast.get());
-                self.first_read_generation.set(self.ctx.arm_entry_generation.get());
+        let previous = self.value.get();
+        let replay = self.replay_ast.get();
+        if !replay.is_null() {
+            debug_assert_eq!(previous, replay);
+            self.first_read_generation.set(self.ctx.arm_entry_generation.get());
+        }
+        if ast.z3_ast != previous {
+            unsafe { Z3_inc_ref(self.ctx.z3_ctx, ast.z3_ast) };
+            self.value.set(ast.z3_ast);
+            if previous != replay {
+                unsafe { Z3_dec_ref(self.ctx.z3_ctx, previous) };
             }
-            Z3_dec_ref(self.ctx.z3_ctx, previous);
         }
         self.pending.set(false);
     }
@@ -175,10 +186,13 @@ impl Drop for ConstBinding<'_> {
         if self.deferred_exp.get_mut().is_some() {
             super::ARM_ENTRY_UNTRANSLATED_DROPS.set(super::ARM_ENTRY_UNTRANSLATED_DROPS.get() + 1);
         }
-        for ast in [self.value.get(), self.replay_ast.get()] {
-            if !ast.is_null() {
-                unsafe { Z3_dec_ref(self.ctx.z3_ctx, ast) };
-            }
+        let value = self.value.get();
+        let replay = self.replay_ast.get();
+        if !value.is_null() {
+            unsafe { Z3_dec_ref(self.ctx.z3_ctx, value) };
+        }
+        if !replay.is_null() && replay != value {
+            unsafe { Z3_dec_ref(self.ctx.z3_ctx, replay) };
         }
     }
 }
@@ -257,6 +271,79 @@ mod tests {
         assert_eq!(binding.raw_ast().z3_ast, raw.z3_ast);
         assert_eq!(binding.ast().z3_ast, value.z3_ast);
     }
+
+    #[test]
+    fn shared_value_and_replay_ast_lifecycle() {
+        use crate::bitvector::b64::B64;
+
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+
+        let literal = ConstBinding::new(bv(7), true, true);
+        assert!(!literal.pending.get());
+        assert_eq!(literal.raw_ast().z3_ast, bv(7).z3_ast);
+        assert_eq!(literal.current_ast().z3_ast, literal.raw_ast().z3_ast);
+        drop(literal);
+
+        let folded = ConstBinding::new(bv(4).mk_bvadd(&bv(5)), true, true);
+        assert!(!folded.pending.get());
+        assert_eq!(folded.raw_ast().z3_ast, bv(4).mk_bvadd(&bv(5)).z3_ast);
+        assert_eq!(folded.current_ast().z3_ast, bv(9).z3_ast);
+        assert_ne!(folded.current_ast().z3_ast, folded.raw_ast().z3_ast);
+        let folded_raw = folded.raw_ast();
+        let folded_value = folded.current_ast();
+        drop(folded);
+        assert_eq!(folded_raw.z3_ast, bv(4).mk_bvadd(&bv(5)).z3_ast);
+        assert_eq!(folded_value.get_numeral_u64().unwrap(), 9);
+
+        let same_sum = || bv(10).mk_bvadd(&bv(11)).mk_bvadd(&bv(12));
+        let same = ConstBinding::new(same_sum(), true, true);
+        assert!(same.pending.get());
+        let same_value = same.current_ast();
+        ctx.arm_entry_generation.set(1);
+        same.store_first_read(&same_value);
+        assert!(!same.pending.get());
+        assert_eq!(same.first_read_generation.get(), 1);
+        assert_eq!(same.raw_ast().z3_ast, same_sum().z3_ast);
+        assert_eq!(same.current_ast().z3_ast, same_value.z3_ast);
+        drop(same_value);
+        drop(same);
+
+        let raw_sum = || bv(1).mk_bvadd(&bv(1)).mk_bvadd(&bv(1));
+        let binding = ConstBinding::new(raw_sum(), true, true);
+        assert!(binding.pending.get());
+        assert_eq!(binding.raw_ast().z3_ast, raw_sum().z3_ast);
+        assert_eq!(binding.current_ast().z3_ast, binding.raw_ast().z3_ast);
+        assert_eq!(binding.ast().get_numeral_u64().unwrap(), 3);
+        assert!(!binding.pending.get());
+        assert_eq!(binding.first_read_generation.get(), 1);
+        assert_eq!(binding.entry_choice_ast(1).z3_ast, raw_sum().z3_ast);
+        assert_eq!(binding.entry_choice_ast(2).z3_ast, bv(3).z3_ast);
+
+        let mut solver = Solver::<B64>::new(&ctx);
+        let sym = solver.fresh();
+        solver.bind_constant(sym, binding);
+        let tx = solver.start_transaction();
+        solver.bind_constant(sym, ConstBinding::new(bv(13).mk_bvadd(&bv(4)), true, false));
+        let rebound = &solver.decls[&sym];
+        assert_eq!(rebound.raw_ast().z3_ast, bv(17).z3_ast);
+        assert_eq!(rebound.current_ast().z3_ast, rebound.raw_ast().z3_ast);
+        let rebound_raw = rebound.raw_ast();
+        let rebound_value = rebound.current_ast();
+        solver.rollback_transaction(tx);
+        assert_eq!(rebound_raw.get_numeral_u64().unwrap(), 17);
+        assert_eq!(rebound_value.get_numeral_u64().unwrap(), 17);
+        let restored = &solver.decls[&sym];
+        assert_eq!(restored.raw_ast().z3_ast, raw_sum().z3_ast);
+        assert_eq!(restored.current_ast().z3_ast, bv(3).z3_ast);
+        let restored_raw = restored.raw_ast();
+        let restored_value = restored.current_ast();
+        drop(solver);
+        assert_eq!(restored_raw.z3_ast, raw_sum().z3_ast);
+        assert_eq!(restored_value.get_numeral_u64().unwrap(), 3);
+    }
+
     #[test]
     fn stopped_first_read_keeps_original_binding_pending() {
         const NAME: &str = "smt::const_binding::tests::stopped_first_read_keeps_original_binding_pending";
