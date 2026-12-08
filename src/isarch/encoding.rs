@@ -1,7 +1,7 @@
 use super::is_mapping_rejection;
 use super::target::InstructionCodec;
 use isla_lib::bitvector::BV;
-use isla_lib::error::ExecError;
+use isla_lib::error::{ExecError, SmtError};
 use isla_lib::executor::stats::solver_failures::is_solver_failure;
 use isla_lib::executor::{execute_ir_function_with_checkpoint_and_limits, Run, TaskState};
 use isla_lib::ir::{Bindings, SharedState, UVal, Val};
@@ -39,7 +39,12 @@ fn mapping_paths<B: BV>(
         &paths,
         &|_, _, result, shared_state, mut solver, paths| {
             if let Err((error, frame)) = &result {
-                if is_solver_failure(error) || matches!(error, ExecError::Unproven(_)) {
+                if is_solver_failure(error)
+                    || matches!(
+                        error,
+                        ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped) | ExecError::Unproven(_)
+                    )
+                {
                     frame.configure_timeout_smt_dump(error, shared_state);
                     let mut paths = paths.lock().expect("编码收集器锁中毒");
                     if paths.error.is_none() {
@@ -177,6 +182,74 @@ mod tests {
     use isla_lib::smt::smtlib::{self, Exp as SmtExp};
     use isla_lib::smt::Tactic;
     use std::collections::HashSet;
+
+    #[test]
+    fn nested_encoding_propagates_program_stop() {
+        let thread = std::thread::current();
+        let args = ["--exact", thread.name().unwrap(), "--nocapture"];
+        if !std::env::args().skip(1).eq(args) {
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+            assert!(
+                child.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        }
+        use isla_lib::executor::program_control::{self, CheckScope, ProgramControl};
+        use std::time::{Duration, Instant};
+
+        isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let encoder = symtab.intern(INSTRUCTION_CODECS[0].encoder);
+        let arg = symtab.intern("zargument");
+        let defs: Vec<Def<Name, B64>> = vec![
+            Def::Val(encoder, vec![Ty::Unit], Ty::Bits(32)),
+            Def::Fn(
+                encoder,
+                vec![arg],
+                vec![
+                    Instr::PrimopUnary(
+                        Loc::Id(RETURN),
+                        |value, _, _| {
+                            if program_control::stopping() {
+                                return Err(ExecError::ProgramStopped);
+                            }
+                            Ok(value)
+                        },
+                        Exp::Bits(B64::new(0x13, 32)),
+                        SourceLoc::unknown(),
+                    ),
+                    Instr::End,
+                ],
+            ),
+        ];
+        let shared = SharedState::new(
+            symtab,
+            &defs,
+            IRTypeInfo::new(&defs),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let regs = RegisterBindings::new();
+        let lets = Bindings::default();
+        let encode = || encoding_paths(&INSTRUCTION_CODECS[..1], &Val::Unit, &shared, &regs, &lets, Checkpoint::new());
+        let mut control = ProgramControl::install();
+        let limit = Duration::from_secs(1);
+        control.set_timeout(Instant::now() - limit, limit);
+        assert_eq!(encode().unwrap().len(), 1);
+        {
+            let _checks = CheckScope::enter(true);
+            assert!(matches!(encode(), Err(ExecError::ProgramStopped)));
+            assert!(program_control::stopping());
+        }
+        assert!(!program_control::stopping());
+    }
 
     #[test]
     fn encoding_poison_preserves_sail_exception_and_source() {

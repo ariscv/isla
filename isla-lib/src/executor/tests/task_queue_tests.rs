@@ -9,10 +9,14 @@ fn 收集器中的原生检查响应程序限时() {
     crate::smt::enable_native_check_count();
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
-    let left = solver.declare_bitvector(256, info());
-    let right = solver.declare_bitvector(256, info());
-    use smtlib::Exp::{Bits, Bvmul, Eq, Var};
-    solver.assert(Eq(Box::new(Bvmul(Box::new(Var(left)), Box::new(Var(right)))), Box::new(Bits(vec![true; 256]))));
+    let left = solver.declare_bitvector(64, info());
+    let right = solver.declare_bitvector(64, info());
+    use smtlib::Exp::{Bits, Bvmul, Eq, Var, ZeroExtend};
+    let extend = |symbol| Box::new(ZeroExtend(64, Box::new(Var(symbol))));
+    // 两个 64 位因子无法构成梅森素数 2^127 - 1。
+    let mut prime = vec![true; 127];
+    prime.push(false);
+    solver.assert(Eq(Box::new(Bvmul(extend(left), extend(right))), Box::new(Bits(prime))));
     let entry = checkpoint(&mut solver);
     let frame = make_frame(vec![Instr::End]);
     let shared = empty_shared_state();

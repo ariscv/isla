@@ -665,7 +665,7 @@ fn program_timeout_discards_inflight_rewrite() {
     let ctx = Context::new(Config::new());
     if tactic == "residual-single" {
         let _control = ProgramControl::install();
-        let _scope = CheckScope::enter(true);
+        let scope = CheckScope::enter(true);
         let three = Ast::mk_bv_u64(&ctx, 8, 3);
         let two = Ast::mk_bv_u64(&ctx, 8, 2);
         let one = Ast::mk_bv_u64(&ctx, 8, 1);
@@ -678,7 +678,7 @@ fn program_timeout_discards_inflight_rewrite() {
         assert!(batch::simplify_bools(&roots).is_none());
         assert_eq!(crate::executor::program_control::reason(), Some("SIGTERM"));
         assert!(roots.iter().all(|root| root.cached_structural_bool().is_none()));
-        let _readback = CheckScope::enter(false);
+        drop(scope);
         let result = batch::simplify_bools(&roots).unwrap();
         assert_eq!(result.iter().map(|(truth, _)| *truth).collect::<Vec<_>>(), [Some(true), Some(false)]);
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 2);
@@ -693,7 +693,7 @@ fn program_timeout_discards_inflight_rewrite() {
     let zero = Ast::mk_bv_u64(&ctx, 64, 0);
     let roots = [term.mk_eq(&Ast::mk_bv_u64(&ctx, 64, 250_001)), term.mk_eq(&zero)];
     let mut control = ProgramControl::install();
-    let _scope = CheckScope::enter(true);
+    let scope = CheckScope::enter(true);
     let started = Instant::now();
     control.set_timeout(started, Duration::from_millis(5));
     if tactic == "substitute" {
@@ -703,7 +703,7 @@ fn program_timeout_discards_inflight_rewrite() {
     } else if tactic == "residual-batch" {
         assert!(batch::simplify_bools(&roots).is_none());
         // 停止后检查缓存内容时关闭程序停止检查，保留本次 Context。
-        let _readback = CheckScope::enter(false);
+        drop(scope);
         AST_SIMPLIFY_CALLS.set(0);
         let result = batch::simplify_bools(&roots).unwrap();
         assert_eq!(result.iter().map(|(truth, _)| *truth).collect::<Vec<_>>(), [Some(true), Some(false)]);

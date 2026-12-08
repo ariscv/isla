@@ -37,7 +37,9 @@ pub struct CheckScope {
 }
 impl CheckScope {
     pub fn enter(enabled: bool) -> Self {
-        Self { checks: CHECKS.replace(enabled), interrupted: INTERRUPTED.replace(false) }
+        let previous = CHECKS.get();
+        CHECKS.set(previous || enabled);
+        Self { checks: previous, interrupted: INTERRUPTED.replace(false) }
     }
 }
 impl Drop for CheckScope {

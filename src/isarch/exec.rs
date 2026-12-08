@@ -907,10 +907,8 @@ struct ErrorRecorder<'a> {
 
 impl ErrorRecorder<'_> {
     fn record_terminal_stop(&self, error: &ExecError) -> bool {
-        match error.rejection_reason() {
-            Some(SpeculativeRejectReason::ProgramStopped) => (),
-            Some(SpeculativeRejectReason::UnknownZ3) if program_control::stopping() => (),
-            _ => return false,
+        if error.rejection_reason() != Some(SpeculativeRejectReason::ProgramStopped) {
+            return false;
         }
         self.collected.lock().expect("solve collector mutex poisoned").summary.record_program_stop(1);
         true
@@ -2235,7 +2233,6 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     }
                                 }
                             }
-                            collected.lock().unwrap().summary.model_exception_paths += usize::from(sail_exception);
                             let copy_profile = isla_lib::config::RegionOptions::current().probe_round_cost;
                             let path_cpu = copy_profile.then(isla_lib::timing::thread_cpu_time);
                             let sample_path = super::samples::path(
@@ -2247,6 +2244,12 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 ret_val,
                                 &mut solver,
                             );
+                            // 前态投影中的可选证明可能因程序限时中断。发布缓存前先拦下该路径。
+                            if program_control::stopping() {
+                                collected.lock().unwrap().summary.record_program_stop(1);
+                                return;
+                            }
+                            collected.lock().unwrap().summary.model_exception_paths += usize::from(sail_exception);
                             if samples.resident.is_some()
                                 || samples.fuzz.is_some()
                                 || samples.path_cache.write.is_some()
@@ -2388,7 +2391,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     error_recorder.terminal_work_or_stop(output, "完成路径的合并枚举失败")
                                 else {
                                     if let Some(writer) = &samples.writer {
-                                        writer.finish_path(output_path.unwrap(), true);
+                                        writer.finish_interrupted_path(output_path.unwrap());
                                     }
                                     return;
                                 };
@@ -2408,7 +2411,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     );
                                     let Some(sample) = error_recorder.terminal_work_or_stop(result, "样本具体化失败")
                                     else {
-                                        writer.finish_path(output_path.unwrap(), true);
+                                        writer.finish_interrupted_path(output_path.unwrap());
                                         return;
                                     };
                                     let accepted = writer.append(output_path.unwrap(), 0, &[], sample);
@@ -2541,6 +2544,10 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     &mut solver,
                                 ) {
                                     Ok(()) => (),
+                                    Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+                                        collected.lock().unwrap().summary.record_program_stop(1);
+                                        return;
+                                    }
                                     Err(error @ (ExecError::Timeout | ExecError::Smt(_))) => {
                                         trace_diagnostics =
                                             error_recorder.record_error_diagnostic(&error, frame, shared_state);
@@ -3997,22 +4004,29 @@ mod tests {
             return;
         }
         check_encoding_fixture(EncodingFixture::TerminalDeadline);
+        check_encoding_fixture(EncodingFixture::PrestateDeadline);
+    }
 
+    #[test]
+    fn terminal_unknown_keeps_path_policy_after_deadline() {
+        let thread = std::thread::current();
+        let args = ["--exact", thread.name().unwrap(), "--nocapture"];
+        if !std::env::args().skip(1).eq(args) {
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+            assert!(
+                child.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        }
         use isla_lib::executor::program_control::{CheckScope, ProgramControl};
         let mut control = ProgramControl::install();
-        let checks = CheckScope::enter(true);
+        let _checks = CheckScope::enter(true);
         let limit = Duration::from_secs(1);
         control.set_timeout(std::time::Instant::now() - limit, limit);
-        assert_terminal_query_stopped(isla_lib::smt::SmtResult::Error(SmtError::Z3Unknown(
-            isla_lib::error::Z3QueryFailure {
-                reason: "canceled".into(),
-                source_loc: SourceLoc::unknown(),
-                purpose: "test",
-                wall: Duration::ZERO,
-                limit: None,
-            },
-        )));
-        drop(checks);
+        terminal_query_solver_failures_follow_path_policy();
     }
 
     #[test]
@@ -4126,6 +4140,7 @@ mod tests {
         FilteredModelExceptionArm,
         EntryError,
         TerminalDeadline,
+        PrestateDeadline,
     }
 
     /// 内联 collector 夹具的译码器：原夹具只检查编码路径，这里补回环所需的
@@ -4161,10 +4176,17 @@ mod tests {
 
     fn check_encoding_fixture_with_filter(mode: EncodingFixture, store: bool, filters: &[&str]) {
         use super::super::target::PreStateCtx;
+        use isla_lib::executor::program_control::ProgramControl;
+        use isla_lib::smt::{enable_native_check_count, native_check_count};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
         struct EncodingTarget {
             pre_state: PreStateCtx<B64>,
             renamed: Option<(Name, Name)>,
-            terminal_timeout: Option<Mutex<isla_lib::executor::program_control::ProgramControl>>,
+            prestate_reads: AtomicUsize,
+            prestate_timeout: Option<Mutex<ProgramControl>>,
+            terminal_query_start: Option<mpsc::Sender<u64>>,
         }
         impl Target<B64> for EncodingTarget {
             fn instruction_union(&self) -> &'static str {
@@ -4194,9 +4216,8 @@ mod tests {
                 result: &'a Val<B64>,
                 symtab: &Symtab,
             ) -> Option<(Name, &'a Val<B64>)> {
-                if let Some(control) = &self.terminal_timeout {
-                    let limit = Duration::from_secs(1);
-                    control.lock().unwrap().set_timeout(std::time::Instant::now() - limit, limit);
+                if let Some(query_start) = &self.terminal_query_start {
+                    query_start.send(native_check_count()).unwrap();
                 }
                 let Some((entry, resume)) = self.renamed else {
                     return super::super::target::riscv::execution::continuation(result, symtab);
@@ -4229,6 +4250,11 @@ mod tests {
                 )))
             }
             fn pre_state(&self) -> &PreStateCtx<B64> {
+                let first_read = self.prestate_reads.fetch_add(1, Ordering::Relaxed) == 0;
+                if let Some(control) = self.prestate_timeout.as_ref().filter(|_| first_read) {
+                    let limit = Duration::from_secs(1);
+                    control.lock().unwrap().set_timeout(std::time::Instant::now() - limit, limit);
+                }
                 &self.pre_state
             }
             fn pre_state_mut(&mut self) -> &mut PreStateCtx<B64> {
@@ -4375,6 +4401,31 @@ mod tests {
             Instr::Call(Loc::Id(RETURN), false, retire, vec![isla_lib::ir::Exp::Id(mstatus)], source),
             Instr::End,
         ];
+        if matches!(mode, EncodingFixture::TerminalDeadline) {
+            let scratch = symtab.intern("zterminal_query_scratch");
+            execute_body.splice(
+                0..0,
+                [
+                    Instr::Decl(scratch, Ty::Unit, source),
+                    Instr::PrimopUnary(
+                        Loc::Id(scratch),
+                        |_, solver, info| {
+                            use smtlib::Exp::{Bits, Bvmul, Eq, Var, ZeroExtend};
+                            let left = solver.declare_bitvector(64, info);
+                            let right = solver.declare_bitvector(64, info);
+                            let extend = |symbol| Box::new(ZeroExtend(64, Box::new(Var(symbol))));
+                            // 两个 64 位因子无法构成梅森素数 2^127 - 1。
+                            let mut prime = vec![true; 127];
+                            prime.push(false);
+                            solver.assert(Eq(Box::new(Bvmul(extend(left), extend(right))), Box::new(Bits(prime))));
+                            Ok(Val::Unit)
+                        },
+                        isla_lib::ir::Exp::Unit,
+                        source,
+                    ),
+                ],
+            );
+        }
         if matches!(
             mode,
             EncodingFixture::ExecuteAs | EncodingFixture::RenamedContinuation | EncodingFixture::MergeExecuteAs
@@ -4577,11 +4628,40 @@ mod tests {
         if let Some(expression) = expression {
             shared.initial_constraints.push(isla_lib::smt_parser::ExpParser::new().parse(expression).unwrap());
         }
+        let (terminal_query_start, watcher) = if matches!(mode, EncodingFixture::TerminalDeadline) {
+            let mut control = ProgramControl::install();
+            enable_native_check_count();
+            let (send, receive) = mpsc::channel();
+            let watcher = std::thread::spawn(move || {
+                let before = receive.recv().unwrap();
+                loop {
+                    if native_check_count() > before {
+                        let limit = Duration::from_secs(1);
+                        control.set_timeout(std::time::Instant::now() - limit, limit);
+                        if receive.recv_timeout(Duration::from_secs(30)) != Err(mpsc::RecvTimeoutError::Disconnected) {
+                            eprintln!("程序停止后终态收集器未能退出");
+                            std::process::exit(1);
+                        }
+                        return (before, control);
+                    }
+                    assert_eq!(
+                        receive.recv_timeout(Duration::from_millis(1)),
+                        Err(mpsc::RecvTimeoutError::Timeout),
+                        "终态收集必须发起原生查询"
+                    );
+                }
+            });
+            (Some(send), Some(watcher))
+        } else {
+            (None, None)
+        };
         let mut target = EncodingTarget {
             pre_state: PreStateCtx::new(),
             renamed: renamed.then_some((execute, execute_as)),
-            terminal_timeout: matches!(mode, EncodingFixture::TerminalDeadline)
-                .then(|| Mutex::new(isla_lib::executor::program_control::ProgramControl::install())),
+            prestate_reads: AtomicUsize::new(0),
+            prestate_timeout: matches!(mode, EncodingFixture::PrestateDeadline)
+                .then(|| Mutex::new(ProgramControl::install())),
+            terminal_query_start,
         };
         let reporter = TimeoutReporter::new(TimeoutReportConfig {
             output: TimeoutSmtOutput::new(false, false, true),
@@ -4620,6 +4700,7 @@ mod tests {
                 | EncodingFixture::MixedModelExceptions
                 | EncodingFixture::FilteredModelExceptionArm
                 | EncodingFixture::TerminalDeadline
+                | EncodingFixture::PrestateDeadline
         ) {
             options.path_cache.write = Some(cache_dir.clone());
             options.path_cache.format =
@@ -4649,6 +4730,13 @@ mod tests {
             None,
             &sample_session,
         );
+        drop(target.terminal_query_start.take());
+        let _terminal_control = watcher.map(|watcher| {
+            let (before, control) = watcher.join().unwrap();
+            assert_eq!(native_check_count(), before + 1);
+            assert_eq!(target.prestate_reads.load(Ordering::Relaxed), 1, "只有缓存发布阶段可以读取目标前态");
+            control
+        });
         if matches!(mode, EncodingFixture::ContradictoryPrestate) {
             assert!(matches!(execution, Err(ExecError::Unreachable(_))), "矛盾前态不得伪装成编码域不适用");
             return;
@@ -4663,7 +4751,7 @@ mod tests {
             return;
         }
         let data = batch_json(&execution);
-        if matches!(mode, EncodingFixture::TerminalDeadline) {
+        if matches!(mode, EncodingFixture::TerminalDeadline | EncodingFixture::PrestateDeadline) {
             let manifest: serde_json::Value =
                 serde_json::from_reader(std::fs::File::open(cache_dir.join("manifest.json")).unwrap()).unwrap();
             std::fs::remove_dir_all(cache_dir).unwrap();
