@@ -1293,8 +1293,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 Some(value) => value,
                 None if !free => {
                     let mut projected = HashMap::from([(source, Some(candidate))]);
-                    let definition_dependencies =
-                        definition_dependencies.get_or_insert_with(|| prefix.affected_definitions([source]));
+                    let Some(definition_dependencies) =
+                        definition_dependencies.get_or_insert_with(|| prefix.affected_definitions([source]))
+                    else {
+                        return FiniteDomain::Unknown;
+                    };
                     let Some(value) = self.project_finite_definition_with_dependencies(
                         target,
                         prefix,

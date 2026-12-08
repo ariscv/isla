@@ -1075,14 +1075,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut inputs = Vec::new();
             append_direct_inputs(reduced.as_ref(), &mut inputs);
             // 原生化简可能消去了输入，原始定义的依赖也参与判定。
-            let depends = mask != 0
-                || inputs.iter().any(|sym| {
-                    source_dependencies
-                        .get_or_insert_with(|| {
-                            prefix.affected_definitions(reachable.iter().filter_map(|&i| graph.state.inputs[i].symbol))
-                        })
-                        .contains(sym)
-                });
+            let mut depends = mask != 0;
+            if !depends && !inputs.is_empty() {
+                let Some(affected) = source_dependencies.get_or_insert_with(|| {
+                    prefix.affected_definitions(reachable.iter().filter_map(|&i| graph.state.inputs[i].symbol))
+                }) else {
+                    return Ok(None);
+                };
+                depends = inputs.iter().any(|sym| affected.contains(sym));
+            }
             if !batch_refutation && !depends {
                 match prefix.index.rewrites.for_assertion(is_guard).simplified(ast.clone()).0 {
                     Some(true) => return Ok(None),
@@ -1353,19 +1354,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     };
                     let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
                     reuse_witness &= unchanged;
-                    if truth.is_none() {
-                        if let Some((source, inputs, _, _)) = source.filter(|(_, inputs, _, depends)| {
-                            *depends
-                                && !last_inputs.is_empty()
-                                && (is_guard
-                                    || inputs.iter().any(|&sym| {
-                                        candidate_dependencies
-                                            .get_or_insert_with(|| {
-                                                prefix.affected_definitions(last_inputs.iter().copied())
-                                            })
-                                            .contains(&sym)
-                                    }))
-                        }) {
+                    if let Some((source, inputs, _, true)) = source
+                        .filter(|(_, inputs, _, _)| truth.is_none() && !last_inputs.is_empty() && !inputs.is_empty())
+                    {
+                        let Some(affected) = candidate_dependencies
+                            .get_or_insert_with(|| prefix.affected_definitions(last_inputs.iter().copied()))
+                        else {
+                            return false;
+                        };
+                        if is_guard || inputs.iter().any(|sym| affected.contains(sym)) {
                             #[cfg(test)]
                             JOINT_SOURCE_VISITS.set(JOINT_SOURCE_VISITS.get() + usize::from(!is_guard));
                             let mut changed = false;
@@ -1378,9 +1375,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                             sym,
                                             prefix,
                                             &mut projected,
-                                            Some(candidate_dependencies.get_or_insert_with(|| {
-                                                prefix.affected_definitions(last_inputs.iter().copied())
-                                            })),
+                                            Some(affected),
                                         )
                                         .is_some(),
                                 };
