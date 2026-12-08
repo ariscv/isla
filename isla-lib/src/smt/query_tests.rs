@@ -2669,6 +2669,29 @@ fn general_query_uses_boolean_target_witness_repair() {
 }
 
 #[test]
+fn branch_feasibility_uses_singleton_contradiction() {
+    in_default_process("branch_feasibility_uses_singleton_contradiction", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let d = solver.declare_bitvector(8, info);
+        let eq = |value| Eq(Box::new(Var(d)), Box::new(smtlib::bits64(value, 8)));
+        let domain = Or(Box::new(eq(4)), Box::new(eq(128)));
+        let upper = Bvule(Box::new(Var(d)), Box::new(smtlib::bits64(127, 8)));
+        let goal = Not(Box::new(eq(4)));
+        let impossible = And(Box::new(domain.clone()), Box::new(And(Box::new(upper.clone()), Box::new(goal.clone()))));
+        rewrite_tests::equivalent(&ctx, &solver.translate_exp(&impossible), &Ast::mk_bool(&ctx, false));
+        solver.assert(domain);
+        let tx = solver.start_transaction_with_guard(Some(upper));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_strategy(&goal, info, query::QueryPurpose::BranchFeasibility), Unsat);
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with_for_branch(&goal, info, true), Some(Sat));
+    });
+}
+
+#[test]
 fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
     in_default_process("boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts", || {
         let ctx = Context::new(Config::new());

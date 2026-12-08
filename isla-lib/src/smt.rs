@@ -4796,7 +4796,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return Error(SmtError::ProgramStopped);
             }
         }
-        let derived = if matches!(purpose, query::QueryPurpose::BooleanProof) {
+        let derived = if matches!(purpose, query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility) {
             let terms = self.native_assertion_asts().chain(assumptions.iter().copied());
             match finite_domain::singleton::boolean_proof_assumptions(self.ctx, terms) {
                 finite_domain::singleton::SingletonOutcome::Assumptions(derived) => derived,
