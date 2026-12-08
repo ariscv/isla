@@ -157,14 +157,17 @@ unsafe fn leading_zeros_lower_bound(z3: Z3_context, node: Z3_ast, depth: u8) -> 
         }
         k if k == DeclKind::ZERO_EXT as u32 => {
             let child = arg(0);
-            (width - bitvector_width(z3, child)).saturating_add(lower_bound(child)).min(width)
+            let Some(ext) = width.checked_sub(bitvector_width(z3, child)) else {
+                return 0;
+            };
+            ext.saturating_add(lower_bound(child)).min(width)
         }
         k if k == DeclKind::CONCAT as u32 => {
-            let mut zeros = 0;
+            let mut zeros: u32 = 0;
             for i in 0..count() {
                 let child = arg(i);
                 let child_zeros = lower_bound(child);
-                zeros += child_zeros;
+                zeros = zeros.saturating_add(child_zeros);
                 if child_zeros != bitvector_width(z3, child) {
                     break;
                 }
