@@ -329,6 +329,17 @@ enum Projection {
     Index(u32),
 }
 
+impl Projection {
+    fn declared_type<'a>(self, parent: &'a Ty<Name>, types: &'a IRTypeInfo) -> Option<&'a Ty<Name>> {
+        match (self, parent) {
+            (Self::Field(field), Ty::Struct(name)) => types.structs[name].get(&field),
+            (Self::Index(index), Ty::FixedVector(len, ty)) if index < *len => Some(ty),
+            (Self::Index(_), Ty::Vector(ty)) => Some(ty),
+            _ => None,
+        }
+    }
+}
+
 fn constraint_location(reference: &Loc<String>, symtab: &Symtab) -> Result<(Name, Vec<Projection>), ExecError> {
     let loc = symtab
         .get_loc(reference)
@@ -361,6 +372,17 @@ struct InitialEqualities<'a> {
 }
 
 impl InitialEqualities<'_> {
+    fn declared_sort(ty: &Ty<Name>) -> Option<smtlib::Ty> {
+        match ty {
+            Ty::Bool => Some(smtlib::Ty::Bool),
+            Ty::Bit => Some(smtlib::Ty::BitVec(1)),
+            Ty::Bits(width) => Some(smtlib::Ty::BitVec(*width)),
+            Ty::I64 => Some(smtlib::Ty::BitVec(64)),
+            Ty::I128 => Some(smtlib::Ty::BitVec(128)),
+            _ => None,
+        }
+    }
+
     fn initialize<B: BV>(
         &self,
         ty: &Ty<Name>,
@@ -369,15 +391,11 @@ impl InitialEqualities<'_> {
         info: SourceLoc,
     ) -> Result<Val<B>, ExecError> {
         if !self.constants.is_empty() {
-            let sort = match ty {
-                Ty::Bool => Some(smtlib::Ty::Bool),
-                Ty::Bit => Some(smtlib::Ty::BitVec(1)),
-                Ty::Bits(width) => Some(smtlib::Ty::BitVec(*width)),
-                Ty::I64 => Some(smtlib::Ty::BitVec(64)),
-                Ty::I128 => Some(smtlib::Ty::BitVec(128)),
-                _ => None,
-            };
-            return self.concrete_value(sort, Some(ty), solver, info);
+            let (value, conflicting) = self.concrete_value(Self::declared_sort(ty), ty, info)?;
+            if conflicting {
+                solver.assert(Exp::Bool(false));
+            }
+            return Ok(value);
         }
         let mut initialize_child = |projection, ty| match self.children.get(&projection) {
             Some(equalities) => equalities.initialize(ty, shared, solver, info),
@@ -423,19 +441,18 @@ impl InitialEqualities<'_> {
     fn concrete_value<B: BV>(
         &self,
         sort: Option<smtlib::Ty>,
-        ty: Option<&Ty<Name>>,
-        solver: &mut Solver<B>,
+        ty: &Ty<Name>,
         info: SourceLoc,
-    ) -> Result<Val<B>, ExecError> {
+    ) -> Result<(Val<B>, bool), ExecError> {
         let to_value = |constant: &Exp<Sym>| match constant {
             Exp::Bool(value) => Val::Bool(*value),
-            Exp::Bits64(value) if ty == Some(&Ty::I64) => Val::I64(value.lower_u64() as i64),
+            Exp::Bits64(value) if *ty == Ty::I64 => Val::I64(value.lower_u64() as i64),
             Exp::Bits64(value) => Val::Bits(B::new(value.lower_u64(), value.len())),
-            Exp::Bits(bits) if ty == Some(&Ty::I64) => {
+            Exp::Bits(bits) if *ty == Ty::I64 => {
                 let Val::Bits(value) = Val::<B>::from_bits_slice(bits) else { unreachable!() };
                 Val::I64(value.lower_u64() as i64)
             }
-            Exp::Bits(bits) if ty == Some(&Ty::I128) => Val::I128(crate::primop_util::i128_from_bits(bits)),
+            Exp::Bits(bits) if *ty == Ty::I128 => Val::I128(crate::primop_util::i128_from_bits(bits)),
             Exp::Bits(bits) => Val::from_bits_slice(bits),
             _ => unreachable!("初态等式必须使用位向量或布尔常量"),
         };
@@ -448,18 +465,14 @@ impl InitialEqualities<'_> {
             }
         }
         let concrete_value = to_value(&self.constants[0].1);
-        for (_, constant) in &self.constants[1..] {
-            if concrete_value != to_value(constant) {
-                solver.assert(Exp::Bool(false));
-            }
-        }
-        Ok(concrete_value)
+        let conflicting = self.constants[1..].iter().any(|(_, constant)| concrete_value != to_value(constant));
+        Ok((concrete_value, conflicting))
     }
 
     fn concretize<B: BV>(
         &self,
         value: &mut Val<B>,
-        ty: Option<&Ty<Name>>,
+        ty: &Ty<Name>,
         shared: &SharedState<B>,
         solver: &mut Solver<B>,
         info: SourceLoc,
@@ -467,7 +480,27 @@ impl InitialEqualities<'_> {
         if !self.constants.is_empty() {
             let expression = crate::primop_util::smt_value(value, info)?;
             let sort = expression.infer_with(&|symbol| solver.scalar_sort(symbol), &|_| None);
-            let concrete_value = self.concrete_value(sort, ty, solver, info)?;
+            let declared_sort = match (ty, &*value) {
+                (Ty::AnyBits, Val::Bits(_) | Val::MixedBits(_) | Val::Symbolic(_))
+                    if matches!(sort, Some(smtlib::Ty::BitVec(_))) =>
+                {
+                    sort.clone()
+                }
+                (Ty::Bit | Ty::Bits(_), Val::Bits(_) | Val::MixedBits(_))
+                | (Ty::I64, Val::I64(_))
+                | (Ty::I128, Val::I128(_))
+                | (Ty::Bool, Val::Bool(_))
+                | (_, Val::Symbolic(_)) => Self::declared_sort(ty),
+                _ => None,
+            };
+            if declared_sort.is_none() || sort != declared_sort {
+                let reference = self.constants[0].0;
+                return Err(ExecError::Type(format!("初态约束的值类型或位宽与 IR 声明不符：{reference}"), info));
+            }
+            let (concrete_value, conflicting) = self.concrete_value(declared_sort, ty, info)?;
+            if conflicting {
+                solver.assert(Exp::Bool(false));
+            }
             let constant = self.constants[0].1.clone();
             if value.is_symbolic() {
                 // 已有符号可能也由目标初始化、其他寄存器或求解器断言持有。
@@ -475,7 +508,7 @@ impl InitialEqualities<'_> {
                 *value = concrete_value;
                 return Ok(true);
             }
-            if *value != concrete_value {
+            if !conflicting && *value != concrete_value {
                 let equality = Exp::Eq(Box::new(expression), Box::new(constant));
                 match solver.structural_bool(&equality) {
                     Some(true) => (),
@@ -487,24 +520,14 @@ impl InitialEqualities<'_> {
         }
         let mut changed = false;
         for (projection, equalities) in &self.children {
-            let (child, child_ty) = match (projection, &mut *value) {
-                (Projection::Field(field), Val::Struct(fields)) => {
-                    let ty = match ty {
-                        Some(Ty::Struct(name)) => shared.type_info.structs[name].get(field),
-                        _ => None,
-                    };
-                    (fields.get_mut(field), ty)
-                }
-                (Projection::Index(index), Val::Vector(values)) => {
-                    let ty = match ty {
-                        Some(Ty::FixedVector(_, ty) | Ty::Vector(ty)) => Some(ty.as_ref()),
-                        _ => None,
-                    };
-                    (values.get_mut(*index as usize), ty)
-                }
-                _ => return Err(equalities.invalid_projection(info)),
-            };
-            let child = child.ok_or_else(|| equalities.invalid_projection(info))?;
+            let child_ty =
+                projection.declared_type(ty, &shared.type_info).ok_or_else(|| equalities.invalid_projection(info))?;
+            let child = match (projection, &mut *value) {
+                (Projection::Field(field), Val::Struct(fields)) => fields.get_mut(field),
+                (Projection::Index(index), Val::Vector(values)) => values.get_mut(*index as usize),
+                _ => None,
+            }
+            .ok_or_else(|| equalities.invalid_projection(info))?;
             changed |= equalities.concretize(child, child_ty, shared, solver, info)?;
         }
         Ok(changed)
@@ -751,7 +774,6 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         let mut equalities = BTreeMap::<Name, InitialEqualities<'_>>::new();
         let mut remaining = Vec::new();
         for constraint in constraints {
-            solver.add_event(crate::smt::Event::Assume(constraint.clone()));
             let mut pending = vec![constraint];
             while let Some(term) = pending.pop() {
                 let (reference, constant) = match term {
@@ -810,7 +832,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
             if !equalities.children.is_empty() && selected.contains_overlay_vector() {
                 crate::primop_util::materialize_overlays(selected, solver, info)?;
             }
-            let ty = shared_state.registers.get(&name);
+            let ty = &shared_state.registers[&name];
             if equalities.concretize(selected, ty, shared_state, solver, info)? {
                 concretized.insert(name);
             }
@@ -840,13 +862,23 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
                     crate::primop_util::materialize_overlays(&mut projected, solver, info)?;
                     value = &projected;
                 }
+                let invalid_projection =
+                    || ExecError::Type(format!("初态约束引用无效字段或向量元素：{reference}"), info);
+                let mut ty = shared_state.registers.get(&name).filter(|_| !is_let);
                 for projection in projections {
+                    if let Some(parent) = ty {
+                        ty = Some(
+                            projection
+                                .declared_type(parent, &shared_state.type_info)
+                                .ok_or_else(&invalid_projection)?,
+                        );
+                    }
                     value = match (projection, value) {
                         (Projection::Field(field), Val::Struct(members)) => members.get(&field),
                         (Projection::Index(index), Val::Vector(values)) => values.get(index as usize),
                         _ => None,
                     }
-                    .ok_or_else(|| ExecError::Type(format!("初态约束引用无效字段或向量元素：{reference}"), info))?;
+                    .ok_or_else(&invalid_projection)?;
                 }
                 if is_let && value.is_symbolic() {
                     return Err(ExecError::Type(format!("初态约束需要具体的顶层 let：{reference}"), info));
@@ -865,6 +897,9 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
                 }
             }
             solver.assert(assertion);
+        }
+        for constraint in constraints {
+            solver.add_event(crate::smt::Event::Assume(constraint.clone()));
         }
         Ok(())
     }
@@ -1074,18 +1109,15 @@ mod tests {
         let (shared, [r, ..]) = fixture();
         let info = SourceLoc::unknown();
         let context = Context::new(Config::new());
-        for initial in [UVal::Uninit(&shared.registers[&r]), UVal::Init(Val::Bits(B64::new(1, 8)))] {
+        for (initial, rules) in [
+            (UVal::Uninit(&shared.registers[&r]), ["= r #x01", "= r #x02", "= r #x02"]),
+            (UVal::Init(Val::Bits(B64::new(1, 8))), ["= r #x01", "= r #x02", "= r #x02"]),
+            (UVal::Init(Val::Bits(B64::new(1, 8))), ["= r #x02", "= r #x02", "= r #x03"]),
+        ] {
             let mut regs = RegisterBindings::new();
             regs.insert(r, false, initial);
             let mut solver = Solver::new(&context);
-            regs.apply_constraints(
-                &constraints(&["= r #x01", "= r #x01", "= r #x02"]),
-                &Bindings::default(),
-                &shared,
-                &mut solver,
-                info,
-            )
-            .unwrap();
+            regs.apply_constraints(&constraints(&rules), &Bindings::default(), &shared, &mut solver, info).unwrap();
             assert_eq!(regs.get_last_if_initialized(r), Some(&Val::Bits(B64::new(1, 8))));
             assert!(matches!(smt_defs(&solver).as_slice(), [smtlib::Def::Assert(Exp::Bool(false))]));
             assert_eq!(solver.check_candidate_sat(info), Some(SmtResult::Unsat));
@@ -1110,6 +1142,86 @@ mod tests {
                 SourceLoc::unknown(),
             );
             assert!(matches!(result, Err(ExecError::Type(..))));
+        }
+    }
+
+    #[test]
+    fn register_initial_equalities_check_initialized_integer_field_types() {
+        let (mut shared, [_, record, _, _, field, _]) = fixture();
+        let context = Context::new(Config::new());
+        for (declared, value, rule) in [
+            (Ty::I128, Val::from_bits_slice(&[false; 68]), "= record.field #x00000000000000000"),
+            (Ty::I64, Val::Bits(B64::new(0x2a, 8)), "= record.field #x2a"),
+            (Ty::I64, Val::Bits(B64::new(0x2a, 64)), "= record.field #x000000000000002a"),
+            (Ty::Bits(64), Val::I64(42), "= record.field #x000000000000002a"),
+        ] {
+            shared.type_info.structs.get_mut(&record).unwrap().insert(field, declared);
+            let mut regs = RegisterBindings::new();
+            regs.insert(record, false, UVal::Init(Val::Struct([(field, value)].into_iter().collect())));
+            let mut solver = Solver::new(&context);
+            let result = regs.apply_constraints(
+                &constraints(&[rule]),
+                &Bindings::default(),
+                &shared,
+                &mut solver,
+                SourceLoc::unknown(),
+            );
+            assert!(matches!(
+                result,
+                Err(ExecError::Type(message, ..))
+                    if message == "初态约束的值类型或位宽与 IR 声明不符：record.zfield"
+            ));
+        }
+    }
+
+    #[test]
+    fn register_initial_equalities_check_initialized_vector_bounds() {
+        let (mut shared, _) = fixture();
+        let arr = shared.symtab.intern("zarr");
+        let context = Context::new(Config::new());
+        let first = Val::Bits(B64::new(0x11, 8));
+        let second = Val::Bits(B64::new(0x2a, 8));
+        for (declared, values) in [(1, vec![first.clone(), second]), (2, vec![first])] {
+            shared.registers.insert(arr, Ty::FixedVector(declared, Box::new(Ty::Bits(8))));
+            let mut regs = RegisterBindings::new();
+            regs.insert(arr, false, UVal::Init(Val::Vector(values)));
+            for rule in ["= arr[1] #x2a", "not (= arr[1] #x2a)"] {
+                let mut solver = Solver::new(&context);
+                let result = regs.apply_constraints(
+                    &constraints(&[rule]),
+                    &Bindings::default(),
+                    &shared,
+                    &mut solver,
+                    SourceLoc::unknown(),
+                );
+                assert!(matches!(
+                    result,
+                    Err(ExecError::Type(message, ..))
+                        if message == "初态约束引用无效字段或向量元素：arr[1]"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn register_initial_equalities_record_assumptions_only_after_validation() {
+        let (shared, [r, record, ..]) = fixture();
+        let context = Context::new(Config::new());
+        for rule in ["= r #x1", "not (= r.field true)"] {
+            let mut regs = RegisterBindings::new();
+            for name in [r, record] {
+                regs.insert(name, false, UVal::Uninit(&shared.registers[&name]));
+            }
+            let mut solver = Solver::new(&context);
+            let result = regs.apply_constraints(
+                &constraints(&["= r #x2a", rule]),
+                &Bindings::default(),
+                &shared,
+                &mut solver,
+                SourceLoc::unknown(),
+            );
+            assert!(matches!(result, Err(ExecError::Type(..))));
+            assert_eq!(solver.trace().to_vec().iter().filter(|event| matches!(event, Event::Assume(_))).count(), 0);
         }
     }
 
