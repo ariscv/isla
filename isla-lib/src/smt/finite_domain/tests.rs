@@ -490,7 +490,7 @@ fn projection_slices_definitions_and_assertions_by_anchor() {
         assert_eq!(solver.project_order_guard(&guard, &prefix, &mut projected, None), Some(n <= 6));
         assert_eq!(projected[&widened], Some(bits64(n / 2, 8)));
         let mut sliced = HashMap::from([(source, Some(candidate.clone()))]);
-        let dependencies = prefix.affected_definitions([source]);
+        let dependencies = prefix.affected_definitions([source]).unwrap();
         PROJECT_DEFINITION_VISITS.set(0);
         assert_eq!(
             solver.project_finite_definition_with_dependencies(target, &prefix, &mut sliced, Some(&dependencies)),
@@ -546,7 +546,7 @@ fn projection_handles_5000_definitions_on_a_small_stack() {
             assert_eq!(solver.project_finite_definition(tail, &prefix, &mut projected), Some(bits64(5042, 16)));
             assert_eq!(projected.len(), 5001);
             projected.retain(|sym, _| *sym == anchor);
-            let dependencies = prefix.affected_definitions([anchor]);
+            let dependencies = prefix.affected_definitions([anchor]).unwrap();
             assert_eq!(
                 solver.project_finite_definition_with_dependencies(tail, &prefix, &mut projected, Some(&dependencies)),
                 Some(bits64(5042, 16)),
@@ -836,7 +836,9 @@ fn projection_resumes_after_stop_between_active_guards() {
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    let y = solver.declare_bitvector(8, SourceLoc::unknown());
     let tx = solver.start_transaction_with_guard(Some(equal(x, 1)));
+    solver.assert(not(equal(x, 3)));
     solver.with_transaction_condition(&not(equal(x, 2)), |solver| {
         let prefix = PathConditions::new(solver).unwrap();
         let ast = solver.translate_exp(&Exp::Var(x));
@@ -848,6 +850,12 @@ fn projection_resumes_after_stop_between_active_guards() {
             prefix_index::AFTER_SPARSE_GUARD.set(Some(|| assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0)));
             assert!(!prefix.excludes_branch_candidate(solver, &anchor, &zero));
             assert!(interrupted());
+            let visits = prefix_index::DEFINITION_DEPENDENCY_VISITS.get();
+            assert!(prefix.affected_definitions([y]).is_none());
+            assert_eq!(prefix_index::DEFINITION_DEPENDENCY_VISITS.get() - visits, 0);
+            let translations = PROJECT_TRANSLATIONS.get();
+            assert_eq!(solver.project_finite_values(&prefix, x, x, vec![bits64(0, 8)]), FiniteDomain::Unknown);
+            assert_eq!(PROJECT_TRANSLATIONS.get() - translations, 0);
         }
         assert_eq!(
             solver.project_finite_values(&prefix, x, x, vec![bits64(0, 8), bits64(1, 8)]),
@@ -892,6 +900,40 @@ fn projection_resumes_sparse_exclusion_after_stopped_full_propagation() {
     }
     assert!(excludes(1));
     assert_eq!(project(), FiniteDomain::Known(Vec::new()));
+}
+
+#[test]
+fn excludes_branch_candidate_skips_translating_unrelated_assertions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let from_x = solver.define_bitvector(Exp::Bvxor(Box::new(Exp::Var(x)), Box::new(bits64(1, 8))), info);
+    let large = (1..=64).fold(Exp::Var(y), |sum, value| Exp::Bvadd(Box::new(sum), Box::new(bits64(value, 8))));
+    let from_y = solver.define_bitvector(large, info);
+    let tx = solver.start_transaction();
+    solver.assert(equal(from_y, 9));
+    solver.assert(not(equal(x, 5)));
+    solver.assert(not(equal(from_x, 7)));
+
+    let prefix = PathConditions::new(&solver).unwrap();
+    let ast = solver.translate_exp(&Exp::Var(x));
+    let anchor = prefix.branch_anchor(&solver, &ast);
+    // 先消费相关定义，令候选排除期间的计数只检验无关定义是否被首次读取。
+    solver.translate_exp(&Exp::Var(from_x));
+    let translations = PROJECT_TRANSLATIONS.get();
+    let before = AST_SIMPLIFY_CALLS.get();
+    for (value, excluded) in [(5, true), (6, true), (4, false)] {
+        let candidate = solver.translate_exp(&bits64(value, 8));
+        assert_eq!(prefix.excludes_branch_candidate(&solver, &anchor, &candidate), excluded, "x = {value}");
+    }
+    assert_eq!(PROJECT_TRANSLATIONS.get() - translations, 2);
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0, "候选排除期间不得触发无关定义的首次原生化简");
+    solver.translate_exp(&Exp::Var(from_y));
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 1, "依赖 y 的定义直到显式读取才触发原生化简");
+    solver.rollback_transaction(tx);
 }
 
 #[test]
@@ -1528,7 +1570,7 @@ fn joint_definition_dependencies_follow_rollback() {
         let abbreviation = solver.abbreviate_value(reused, loc).unwrap();
         solver.assert(not(equal(abbreviation, 3)));
         let prefix = PathConditions::new(&solver).unwrap();
-        let dependencies = prefix.affected_definitions([x]);
+        let dependencies = prefix.affected_definitions([x]).unwrap();
         assert_eq!(dependencies.contains(&abbreviation), rejected);
         let mut values = Vec::new();
         solver
@@ -2616,7 +2658,7 @@ fn late_source_dependency_walk_skips_unrelated_definitions() {
     let dependent =
         solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(source)), Box::new(Exp::Var(unrelated))), info);
     let prefix = PathConditions::new(&solver).unwrap();
-    let affected = prefix.affected_definitions([source]);
+    let affected = prefix.affected_definitions([source]).unwrap();
     assert!(affected.contains(&dependent));
     assert!(!affected.contains(&unrelated));
     assert_eq!(affected.len(), 2, "只需登记输入和消费该输入的定义");

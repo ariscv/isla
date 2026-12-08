@@ -1174,27 +1174,43 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     /// 赋值只会影响原始定义图中可从这些输入到达的消费方。
-    pub(super) fn affected_definitions(&self, inputs: impl IntoIterator<Item = Sym>) -> Arc<ahash::AHashSet<Sym>> {
+    pub(super) fn affected_definitions(
+        &self,
+        inputs: impl IntoIterator<Item = Sym>,
+    ) -> Option<Arc<ahash::AHashSet<Sym>>> {
+        if stopping() {
+            return None;
+        }
         let mut inputs: Vec<_> = inputs.into_iter().collect();
         inputs.sort_unstable_by_key(|sym| sym.as_u32());
         inputs.dedup();
         let mut cached = self.index.affected_definitions.borrow_mut();
         if let Some((_, affected)) = cached.as_ref().filter(|(known, _)| known.as_ref() == inputs.as_slice()) {
-            return affected.clone();
+            return Some(affected.clone());
         }
         let mut affected: ahash::AHashSet<_> = inputs.iter().copied().collect();
         let mut pending = inputs.clone();
         while let Some(sym) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             #[cfg(test)]
             DEFINITION_DEPENDENCY_VISITS.set(DEFINITION_DEPENDENCY_VISITS.get() + 1);
-            pending.extend(self.index.definition_users(sym).filter(|&user| affected.insert(user)));
+            for user in self.index.definition_users(sym) {
+                if stopping() {
+                    return None;
+                }
+                if affected.insert(user) {
+                    pending.push(user);
+                }
+            }
         }
         let affected = Arc::new(affected);
         // 缓存一个输入集合，定义图改变时清除。大集合只在调用方的证明期间保留。
         const AFFECTED_DEFINITION_WATERMARK: usize = 32_768;
         *cached =
             (affected.len() <= AFFECTED_DEFINITION_WATERMARK).then(|| (inputs.into_boxed_slice(), affected.clone()));
-        affected
+        Some(affected)
     }
 
     pub(super) fn definition_inputs(&self, sym: Sym) -> Option<&'a [Sym]> {
@@ -1278,22 +1294,27 @@ impl<'a, B: BV> PathConditions<'a, B> {
         cache: &mut ProjectionCache,
     ) -> Option<()> {
         self.prepare_projection_scope(solver, cache);
-        let previous = cache.visible_assertions.len();
-        for index in cache.complete_assertions..self.index.assertions.len() {
-            let exp = self.assertion(self.index.assertions[index]);
-            if cache.loop_slice.is_some() && solver.assertion_excluded_by_loop_slice(exp) {
-                continue;
+        {
+            let graph = &cache.ordinary.anchors.graph;
+            for index in cache.complete_assertions..self.index.assertions.len() {
+                if stopping() {
+                    return None;
+                }
+                let exp = self.ordinary_assertion(index);
+                if cache.loop_slice.is_none() || !solver.assertion_excluded_by_loop_slice(exp) {
+                    let Some(_) = self.try_projection_key(solver, &mut cache.assertions[index], exp, Some(graph))
+                    else {
+                        return None;
+                    };
+                    cache.visible_assertions.push(index);
+                }
+                // 中断后从下一条断言继续，已发布的位置与依赖图根保持对齐。
+                cache.complete_assertions = index + 1;
             }
-            self.projection_key(solver, &mut cache.assertions[index], exp);
-            cache.visible_assertions.push(index);
         }
-        cache
-            .ordinary
-            .anchors
-            .graph
-            .borrow_mut()
-            .add_roots(cache.visible_assertions[previous..].iter().map(|&i| cache.assertions[i].unwrap()));
-        cache.complete_assertions = cache.assertions.len();
+        if stopping() {
+            return None;
+        }
         self.translate_projection_guards(solver, cache)
     }
 
@@ -1314,19 +1335,48 @@ impl<'a, B: BV> PathConditions<'a, B> {
         *entry.get_or_insert_with(|| self.index.asts.keep_stable(solver.translate_projection_assertion(exp)))
     }
 
-    fn projection_guard(
+    fn try_projection_key(
+        &self,
+        solver: &Solver<'_, B>,
+        entry: &mut Option<Z3_ast>,
+        exp: &Exp<Sym>,
+        graph: Option<&RefCell<projection::AssertionGraph>>,
+    ) -> Option<Z3_ast> {
+        if let Some(key) = *entry {
+            return Some(key);
+        }
+        let ast = solver.translate_projection_assertion(exp);
+        if stopping() {
+            return None;
+        }
+        let key = self.index.asts.keep_stable(ast);
+        if let Some(graph) = graph {
+            // 仅在首次发布槽位时登记依赖图根，中断恢复后不重复入队。
+            graph.borrow_mut().add_roots([key]);
+        }
+        *entry = Some(key);
+        Some(key)
+    }
+
+    fn try_projection_guard(
         &self,
         solver: &Solver<'_, B>,
         entry: &mut Option<Z3_ast>,
         guard: &Exp<Sym>,
         graph: &RefCell<projection::AssertionGraph>,
-    ) -> Z3_ast {
-        *entry.get_or_insert_with(|| {
-            let key = self.index.asts.keep(solver.translate_projection_assertion(guard));
-            // 恢复时会略过已有 AST 的槽位，发布槽位之前必须登记依赖图根。
-            graph.borrow_mut().add_roots([key]);
-            key
-        })
+    ) -> Option<Z3_ast> {
+        if let Some(key) = *entry {
+            return Some(key);
+        }
+        let ast = solver.translate_projection_assertion(guard);
+        if stopping() {
+            return None;
+        }
+        let key = self.index.asts.keep(ast);
+        // 恢复时会略过已有 AST 的槽位，发布槽位之前必须登记依赖图根。
+        graph.borrow_mut().add_roots([key]);
+        *entry = Some(key);
+        Some(key)
     }
 
     pub(super) fn translate_projection_guards(
@@ -1340,7 +1390,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
             if stopping() {
                 return None;
             }
-            self.projection_guard(solver, entry, guard, graph);
+            self.try_projection_guard(solver, entry, guard, graph)?;
         }
         Some(())
     }
@@ -1406,7 +1456,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         value: &Ast,
     ) -> bool {
         let anchor = candidate.ast;
-        if value.z3_ast == anchor.z3_ast {
+        if stopping() || value.z3_ast == anchor.z3_ast {
             return false;
         }
         let asts = &self.index.asts;
@@ -1428,28 +1478,46 @@ impl<'a, B: BV> PathConditions<'a, B> {
             };
             assert_eq!(roots.len(), inputs.ranges.len(), "断言输入必须与作用域中的位置对齐");
             if facts.indexed < roots.len() {
-                let affected =
-                    affected.get_or_init(|| candidate.required_input.map(|sym| self.affected_definitions([sym])));
+                let affected = match candidate.required_input {
+                    Some(sym) => {
+                        let Some(affected) = affected.get_or_init(|| self.affected_definitions([sym])) else {
+                            return false;
+                        };
+                        Some(affected)
+                    }
+                    None => None,
+                };
                 let mut selected = Vec::new();
                 for (index, (entry, range)) in roots.iter_mut().zip(&inputs.ranges).enumerate().skip(facts.indexed) {
                     if stopping() {
                         return false;
                     }
                     // 任何包含锚点的根都必须包含这个已核实的自由输入。
-                    if affected
-                        .as_ref()
-                        .is_some_and(|affected| !inputs.symbols[range.clone()].iter().any(|sym| affected.contains(sym)))
-                    {
-                        continue;
+                    if let Some(affected) = affected {
+                        let mut related = false;
+                        for sym in &inputs.symbols[range.clone()] {
+                            if stopping() {
+                                return false;
+                            }
+                            if affected.contains(sym) {
+                                related = true;
+                                break;
+                            }
+                        }
+                        if !related {
+                            continue;
+                        }
                     }
                     let exp = if is_guard { &self.guards[index] } else { self.ordinary_assertion(index) };
                     if !is_guard && loop_slice.is_some() && solver.assertion_excluded_by_loop_slice(exp) {
                         continue;
                     }
-                    let key = if is_guard {
-                        self.projection_guard(solver, entry, exp, &graph)
+                    let Some(key) = (if is_guard {
+                        self.try_projection_guard(solver, entry, exp, &graph)
                     } else {
-                        self.projection_key(solver, entry, exp)
+                        self.try_projection_key(solver, entry, exp, Some(&graph))
+                    }) else {
+                        return false;
                     };
                     #[cfg(test)]
                     if is_guard {
@@ -1460,13 +1528,13 @@ impl<'a, B: BV> PathConditions<'a, B> {
                     selected.push((index, key));
                 }
                 if !selected.is_empty() {
-                    if !is_guard {
-                        graph.borrow_mut().add_roots(selected.iter().map(|&(_, key)| key));
-                    }
                     if facts.projection.index_dependencies(anchor, value).is_none() {
                         return false;
                     }
                     selected.retain(|&(_, key)| {
+                        if stopping() {
+                            return false;
+                        }
                         #[cfg(test)]
                         if !is_guard {
                             ORDINARY_ANCHOR_CHECKS.set(ORDINARY_ANCHOR_CHECKS.get() + 1);
@@ -1482,20 +1550,26 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 facts.related.extend(selected);
                 facts.indexed = roots.len();
             }
-            let result = facts.related[checked..].iter().find_map(|&(index, key)| {
-                let fact =
-                    self.index.rewrites.for_assertion(is_guard).single(anchor.z3_ast, value.z3_ast, key, || {
-                        facts.projection.project_assertion(
-                            asts,
-                            key,
-                            anchor,
-                            value,
-                            &mut rebuilt,
-                            projection::ProjectionPurpose::ExcludeCandidate,
-                        )
-                    })?;
-                (!fact.unchanged && fact.truth == Some(false)).then_some(index)
-            });
+            let mut result = None;
+            for &(index, key) in &facts.related[checked..] {
+                if stopping() {
+                    return false;
+                }
+                let fact = self.index.rewrites.for_assertion(is_guard).single(anchor.z3_ast, value.z3_ast, key, || {
+                    facts.projection.project_assertion(
+                        asts,
+                        key,
+                        anchor,
+                        value,
+                        &mut rebuilt,
+                        projection::ProjectionPurpose::ExcludeCandidate,
+                    )
+                });
+                if fact.is_some_and(|fact| !fact.unchanged && fact.truth == Some(false)) {
+                    result = Some(index);
+                    break;
+                }
+            }
             if stopping() {
                 return false;
             }
@@ -1562,13 +1636,19 @@ mod tests {
         assert_eq!(size_of::<UserEdge>(), 8);
         assert_eq!(index.user_edges.len(), 4);
         assert_eq!(index.test_users(y), [b, a]);
-        assert_eq!(*PathConditions::new(&solver).unwrap().affected_definitions([x]), [x, a, b].into_iter().collect());
+        assert_eq!(
+            *PathConditions::new(&solver).unwrap().affected_definitions([x]).unwrap(),
+            [x, a, b].into_iter().collect()
+        );
 
         solver.rollback_transaction(before_b);
         let index = solver.finite_prefix.as_ref().unwrap();
         assert_eq!(index.user_edges.len(), 2);
         assert_eq!(index.test_users(y), [a]);
-        assert_eq!(*PathConditions::new(&solver).unwrap().affected_definitions([x]), [x, a].into_iter().collect());
+        assert_eq!(
+            *PathConditions::new(&solver).unwrap().affected_definitions([x]).unwrap(),
+            [x, a].into_iter().collect()
+        );
 
         solver.rollback_transaction(before_a);
         let index = solver.finite_prefix.as_ref().unwrap();
@@ -1615,8 +1695,8 @@ mod tests {
             assert_eq!(index.user_edges.len(), 3);
             assert_eq!(*storage.get_or_insert(live_storage), live_storage, "重放须复用反向用户边数组");
             let prefix = PathConditions::new(&solver).unwrap();
-            assert_eq!(*prefix.affected_definitions([input]), [input, output, next].into_iter().collect());
-            assert_eq!(*prefix.affected_definitions([other]), [other].into_iter().collect());
+            assert_eq!(*prefix.affected_definitions([input]).unwrap(), [input, output, next].into_iter().collect());
+            assert_eq!(*prefix.affected_definitions([other]).unwrap(), [other].into_iter().collect());
 
             let rebound = solver.start_transaction();
             solver.add(Def::DefineConst(output, Exp::Var(other)));
@@ -1634,7 +1714,7 @@ mod tests {
             assert_eq!(index.repeated_field_inputs(), fields[..8]);
             assert_eq!(index.test_users(input), [next, output]);
             let prefix = PathConditions::new(&solver).unwrap();
-            assert_eq!(*prefix.affected_definitions([input]), [input, output, next].into_iter().collect());
+            assert_eq!(*prefix.affected_definitions([input]).unwrap(), [input, output, next].into_iter().collect());
 
             solver.rollback_transaction(tx);
             let index = solver.finite_prefix.as_ref().unwrap();
@@ -1648,7 +1728,7 @@ mod tests {
             assert!(index.test_users(input).is_empty());
             assert!(index.test_users(output).is_empty());
             let prefix = PathConditions::new(&solver).unwrap();
-            assert_eq!(*prefix.affected_definitions([input]), [input].into_iter().collect());
+            assert_eq!(*prefix.affected_definitions([input]).unwrap(), [input].into_iter().collect());
             assert_eq!(index.user_heads, [NO_EDGE; 9]);
             assert!(index.user_edges.is_empty());
             assert_eq!(

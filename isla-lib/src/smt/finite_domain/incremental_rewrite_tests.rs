@@ -1329,7 +1329,8 @@ fn affected_definitions_reuse_the_walk_until_the_definition_graph_changes() {
     let lhs = solver.define_const(Exp::Bvadd(Box::new(Var(shared)), Box::new(Var(x))), info);
     let rhs = solver.define_const(Exp::Bvadd(Box::new(Var(shared)), Box::new(Var(y))), info);
     let expected: ahash::AHashSet<_> = [x, y, shared, lhs, rhs].into_iter().collect();
-    let affected = |solver: &Solver<'_, B64>, inputs| PathConditions::new(solver).unwrap().affected_definitions(inputs);
+    let affected =
+        |solver: &Solver<'_, B64>, inputs| PathConditions::new(solver).unwrap().affected_definitions(inputs).unwrap();
     assert_eq!(affected(&solver, [x, y]).as_ref(), &expected);
     solver.assert(eq(x, 0));
     let before = prefix_index::DEFINITION_DEPENDENCY_VISITS.get();
