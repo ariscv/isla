@@ -30,6 +30,8 @@ use z3_sys::Z3_interrupt;
 thread_local! {
     static TEST_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAST_SOLVER_QUERY: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_BEFORE_ASSUMPTION_CHECK: Cell<Option<Box<dyn FnOnce(Z3_context, Z3_solver)>>> =
+        const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -609,6 +611,10 @@ pub(super) fn timeout_Z3_solver_check_assumptions(
         TEST_QUERY_COUNT.with(|count| count.set(count.get() + 1));
         last.set(Some((solver as usize, assumptions.len())));
     });
+    #[cfg(test)]
+    if let Some(before_check) = TEST_BEFORE_ASSUMPTION_CHECK.take() {
+        before_check(context, solver);
+    }
     #[cfg(test)]
     if let Some(result) = super::test_queries::next() {
         return Ok(result);
