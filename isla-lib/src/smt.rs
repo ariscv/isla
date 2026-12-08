@@ -1862,9 +1862,9 @@ impl<'ctx> Ast<'ctx> {
         }
     }
 
-    fn mk_app(fd: &FuncDecl<'ctx>, args: &[Ast<'ctx>]) -> Self {
+    fn mk_app(fd: &FuncDecl<'ctx>, args: impl Iterator<Item = Z3_ast>) -> Self {
         unsafe {
-            let z3_args: Vec<Z3_ast> = args.iter().map(|ast| ast.z3_ast).collect();
+            let z3_args: Vec<Z3_ast> = args.collect();
             let len = z3_args.len() as u32;
             let z3_ast = Z3_mk_app(fd.ctx.z3_ctx, fd.z3_func_decl, len, z3_args.as_ptr());
             Z3_inc_ref(fd.ctx.z3_ctx, z3_ast);
@@ -2313,9 +2313,9 @@ impl<'ctx> Ast<'ctx> {
         }
     }
 
-    fn mk_distinct(ctx: &'ctx Context, args: &[Ast<'ctx>]) -> Self {
+    fn mk_distinct(ctx: &'ctx Context, args: impl Iterator<Item = Z3_ast>) -> Self {
         unsafe {
-            let z3_args: Vec<Z3_ast> = args.iter().map(|ast| ast.z3_ast).collect();
+            let z3_args: Vec<Z3_ast> = args.collect();
             let len = z3_args.len() as u32;
             let z3_ast = Z3_mk_distinct(ctx.z3_ctx, len, z3_args.as_ptr());
             Z3_inc_ref(ctx.z3_ctx, z3_ast);
@@ -3655,6 +3655,40 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         rebindings: &[arm_replay::EntryRebinding<'ctx>],
     ) -> Ast<'ctx> {
         use arm_replay::EntryRebinding;
+
+        enum Translated<'ctx> {
+            Owned(Ast<'ctx>),
+            Borrowed(&'ctx Context, Z3_ast),
+        }
+
+        impl<'ctx> Translated<'ctx> {
+            fn raw(&self) -> Z3_ast {
+                match self {
+                    Self::Owned(ast) => ast.z3_ast,
+                    Self::Borrowed(_, z3_ast) => *z3_ast,
+                }
+            }
+
+            fn as_ast_ref(&self) -> mem::ManuallyDrop<Ast<'ctx>> {
+                let ctx = match self {
+                    Self::Owned(ast) => ast.ctx,
+                    Self::Borrowed(ctx, _) => *ctx,
+                };
+                // 句柄由折叠结果或原绑定保活，构造器只借用此视图。
+                mem::ManuallyDrop::new(Ast { ctx, z3_ast: self.raw() })
+            }
+
+            fn into_owned(self) -> Ast<'ctx> {
+                match self {
+                    Self::Owned(ast) => ast,
+                    Self::Borrowed(ctx, z3_ast) => {
+                        unsafe { Z3_inc_ref(ctx.z3_ctx, z3_ast) };
+                        Ast { ctx, z3_ast }
+                    }
+                }
+            }
+        }
+
         #[cfg(test)]
         if self.arm_entry_z3.replaying {
             ARM_ENTRY_EXP_TRANSLATIONS.set(ARM_ENTRY_EXP_TRANSLATIONS.get() + 1);
@@ -3668,12 +3702,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if exp.is_floating_point_operation() {
             self.floating_point_seen.set(true);
         }
-        let operands: &[Ast<'ctx>] = children.as_slice();
+        let operands: &[Translated<'ctx>] = children.as_slice();
+        let operand = |index: usize| operands[index].as_ast_ref();
         let same_width = |op: &str, lhs: &Exp<Sym>, rhs: &Exp<Sym>, apply: fn(&Ast<'ctx>, &Ast<'ctx>) -> Ast<'ctx>| {
-            let (left, right) = (&operands[0], &operands[1]);
+            let (left, right) = (operand(0), operand(1));
             let (left_width, right_width) = (left.bv_width(), right.bv_width());
             assert!(left_width == right_width, "位向量操作数位宽不一致：{op} 的左操作数位宽 {left_width:?}，右操作数位宽 {right_width:?}；左 {lhs:?}；右 {rhs:?}");
-            apply(left, right)
+            apply(&left, &right)
         };
         let ast = match exp {
             Var(v) => {
@@ -3681,34 +3716,39 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     EntryRebinding::Constant(symbol, ast) if v == symbol => Some(ast),
                     _ => None,
                 }) {
-                    return Ok(ast.clone());
+                    return Ok(Translated::Borrowed(self.ctx, ast.z3_ast));
                 }
                 let binding = self.constant_binding(*v).expect("翻译表达式时必须存在常量绑定");
                 if replay {
-                    return Ok(binding.raw_ast());
+                    // 重放只读已初始化的绑定，原始句柄在整个折叠期间存活。
+                    return Ok(Translated::Borrowed(self.ctx, binding.raw_z3_ast()));
                 }
-                binding.ast()
+                if let Some(z3_ast) = binding.settled_z3_ast() {
+                    return Ok(Translated::Borrowed(self.ctx, z3_ast));
+                }
+                // 首次化简可能替换绑定句柄，读取结果须持有独立引用。
+                return Ok(Translated::Owned(binding.ast()));
             }
             Bits(bv) => Ast::mk_bv(self.ctx, bv.len().try_into().unwrap(), bv),
             Bits64(bv) => Ast::mk_bv_u64(self.ctx, bv.len(), bv.lower_u64()),
             Enum(e) => Ast::mk_enum_member(&self.enums, e.enum_id, e.member),
             Bool(b) => Ast::mk_bool(self.ctx, *b),
-            Not(_) => Ast::mk_not(&operands[0]),
-            Eq(_, _) => Ast::mk_eq(&operands[0], &operands[1]),
+            Not(_) => Ast::mk_not(&operand(0)),
+            Eq(_, _) => Ast::mk_eq(&operand(0), &operand(1)),
             Neq(_, _) => {
-                let equality = operands[0].mk_eq(&operands[1]);
+                let equality = operand(0).mk_eq(&operand(1));
                 rewrite::apply(equality, rewrite::BvRewrite::default()).mk_not()
             }
-            And(..) => Ast::mk_and(&operands[0], &operands[1]),
-            Or(..) => Ast::mk_or(&operands[0], &operands[1]),
-            Bvnot(_) => Ast::mk_bvnot(&operands[0]),
+            And(..) => Ast::mk_and(&operand(0), &operand(1)),
+            Or(..) => Ast::mk_or(&operand(0), &operand(1)),
+            Bvnot(_) => Ast::mk_bvnot(&operand(0)),
             Bvand(lhs, rhs) => same_width("bvand", lhs, rhs, Ast::mk_bvand),
             Bvor(lhs, rhs) => same_width("bvor", lhs, rhs, Ast::mk_bvor),
             Bvxor(lhs, rhs) => same_width("bvxor", lhs, rhs, Ast::mk_bvxor),
             Bvnand(lhs, rhs) => same_width("bvnand", lhs, rhs, Ast::mk_bvnand),
             Bvnor(lhs, rhs) => same_width("bvnor", lhs, rhs, Ast::mk_bvnor),
             Bvxnor(lhs, rhs) => same_width("bvxnor", lhs, rhs, Ast::mk_bvxnor),
-            Bvneg(_) => Ast::mk_bvneg(&operands[0]),
+            Bvneg(_) => Ast::mk_bvneg(&operand(0)),
             Bvadd(lhs, rhs) => same_width("bvadd", lhs, rhs, Ast::mk_bvadd),
             Bvsub(lhs, rhs) => same_width("bvsub", lhs, rhs, Ast::mk_bvsub),
             Bvmul(lhs, rhs) => same_width("bvmul", lhs, rhs, Ast::mk_bvmul),
@@ -3725,26 +3765,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Bvsge(lhs, rhs) => same_width("bvsge", lhs, rhs, Ast::mk_bvsge),
             Bvugt(lhs, rhs) => same_width("bvugt", lhs, rhs, Ast::mk_bvugt),
             Bvsgt(lhs, rhs) => same_width("bvsgt", lhs, rhs, Ast::mk_bvsgt),
-            Extract(hi, lo, _) => operands[0].extract(*hi, *lo),
-            ZeroExtend(i, _) => operands[0].zero_extend(*i),
-            SignExtend(i, _) => operands[0].sign_extend(*i),
+            Extract(hi, lo, _) => operand(0).extract(*hi, *lo),
+            ZeroExtend(i, _) => operand(0).zero_extend(*i),
+            SignExtend(i, _) => operand(0).sign_extend(*i),
             Bvshl(lhs, rhs) => same_width("bvshl", lhs, rhs, Ast::mk_bvshl),
             Bvlshr(lhs, rhs) => same_width("bvlshr", lhs, rhs, Ast::mk_bvlshr),
             Bvashr(lhs, rhs) => same_width("bvashr", lhs, rhs, Ast::mk_bvashr),
-            Concat(_, _) => Ast::mk_concat(&operands[0], &operands[1]),
-            Ite(_, _, _) => operands[0].ite(&operands[1], &operands[2]),
+            Concat(_, _) => Ast::mk_concat(&operand(0), &operand(1)),
+            Ite(_, _, _) => operand(0).ite(&operand(1), &operand(2)),
             App(f, _) => {
                 let fd = rebindings.iter().find_map(|binding| match binding {
                     EntryRebinding::Function(symbol, fd) if f == symbol => Some(fd),
                     _ => None,
                 }).or_else(|| self.func_decls.get(f)).expect("翻译调用时必须存在函数声明");
-                Ast::mk_app(fd, operands)
+                Ast::mk_app(fd, operands.iter().map(Translated::raw))
             }
-            Select(_, _) => Ast::mk_select(&operands[0], &operands[1]),
+            Select(_, _) => Ast::mk_select(&operand(0), &operand(1)),
             Store(_, _, _) => {
-                Ast::mk_store(&operands[0], &operands[1], &operands[2])
+                Ast::mk_store(&operand(0), &operand(1), &operand(2))
             }
-            Distinct(_) => Ast::mk_distinct(self.ctx, operands),
+            Distinct(_) => Ast::mk_distinct(self.ctx, operands.iter().map(Translated::raw)),
             &FPConstant(c, ebits, sbits) => {
                 use smtlib::FPConstant::*;
                 match c {
@@ -3766,68 +3806,68 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             FPUnary(op, _) => {
                 use smtlib::FPUnary::*;
                 match op {
-                    Abs => Ast::mk_fpa_abs(&operands[0]),
-                    Neg => Ast::mk_fpa_neg(&operands[0]),
-                    IsNormal => Ast::mk_fpa_is_normal(&operands[0]),
-                    IsSubnormal => Ast::mk_fpa_is_subnormal(&operands[0]),
-                    IsZero => Ast::mk_fpa_is_zero(&operands[0]),
-                    IsInfinite => Ast::mk_fpa_is_infinite(&operands[0]),
-                    IsNaN => Ast::mk_fpa_is_nan(&operands[0]),
-                    IsNegative => Ast::mk_fpa_is_negative(&operands[0]),
-                    IsPositive => Ast::mk_fpa_is_positive(&operands[0]),
-                    FromIEEE(ebits, sbits) => Ast::mk_fpa_to_fp_bv(&operands[0], *ebits, *sbits),
-                    ToIEEE(..) => Ast::mk_fpa_to_ieee_bv(&operands[0]),
+                    Abs => Ast::mk_fpa_abs(&operand(0)),
+                    Neg => Ast::mk_fpa_neg(&operand(0)),
+                    IsNormal => Ast::mk_fpa_is_normal(&operand(0)),
+                    IsSubnormal => Ast::mk_fpa_is_subnormal(&operand(0)),
+                    IsZero => Ast::mk_fpa_is_zero(&operand(0)),
+                    IsInfinite => Ast::mk_fpa_is_infinite(&operand(0)),
+                    IsNaN => Ast::mk_fpa_is_nan(&operand(0)),
+                    IsNegative => Ast::mk_fpa_is_negative(&operand(0)),
+                    IsPositive => Ast::mk_fpa_is_positive(&operand(0)),
+                    FromIEEE(ebits, sbits) => Ast::mk_fpa_to_fp_bv(&operand(0), *ebits, *sbits),
+                    ToIEEE(..) => Ast::mk_fpa_to_ieee_bv(&operand(0)),
                 }
             }
             FPRoundingUnary(op, _, _) => {
                 use smtlib::FPRoundingUnary::*;
                 match op {
-                    Sqrt => Ast::mk_fpa_sqrt(&operands[0], &operands[1]),
-                    RoundToIntegral => Ast::mk_fpa_round_to_integral(&operands[0], &operands[1]),
+                    Sqrt => Ast::mk_fpa_sqrt(&operand(0), &operand(1)),
+                    RoundToIntegral => Ast::mk_fpa_round_to_integral(&operand(0), &operand(1)),
                     Convert(ebits, sbits) => {
-                        Ast::mk_fpa_to_fp_float(&operands[0], &operands[1], *ebits, *sbits)
+                        Ast::mk_fpa_to_fp_float(&operand(0), &operand(1), *ebits, *sbits)
                     }
                     FromSigned(ebits, sbits) => {
-                        Ast::mk_fpa_to_fp_signed(&operands[0], &operands[1], *ebits, *sbits)
+                        Ast::mk_fpa_to_fp_signed(&operand(0), &operand(1), *ebits, *sbits)
                     }
                     FromUnsigned(ebits, sbits) => {
-                        Ast::mk_fpa_to_fp_unsigned(&operands[0], &operands[1], *ebits, *sbits)
+                        Ast::mk_fpa_to_fp_unsigned(&operand(0), &operand(1), *ebits, *sbits)
                     }
-                    ToSigned(sz) => Ast::mk_fpa_to_sbv(&operands[0], &operands[1], *sz),
-                    ToUnsigned(sz) => Ast::mk_fpa_to_ubv(&operands[0], &operands[1], *sz),
+                    ToSigned(sz) => Ast::mk_fpa_to_sbv(&operand(0), &operand(1), *sz),
+                    ToUnsigned(sz) => Ast::mk_fpa_to_ubv(&operand(0), &operand(1), *sz),
                 }
             }
             FPBinary(op, _, _) => {
                 use smtlib::FPBinary::*;
                 match op {
-                    Rem => Ast::mk_fpa_rem(&operands[0], &operands[1]),
-                    Min => Ast::mk_fpa_min(&operands[0], &operands[1]),
-                    Max => Ast::mk_fpa_max(&operands[0], &operands[1]),
-                    Leq => Ast::mk_fpa_leq(&operands[0], &operands[1]),
-                    Lt => Ast::mk_fpa_lt(&operands[0], &operands[1]),
-                    Geq => Ast::mk_fpa_geq(&operands[0], &operands[1]),
-                    Gt => Ast::mk_fpa_gt(&operands[0], &operands[1]),
-                    Eq => Ast::mk_fpa_eq(&operands[0], &operands[1]),
+                    Rem => Ast::mk_fpa_rem(&operand(0), &operand(1)),
+                    Min => Ast::mk_fpa_min(&operand(0), &operand(1)),
+                    Max => Ast::mk_fpa_max(&operand(0), &operand(1)),
+                    Leq => Ast::mk_fpa_leq(&operand(0), &operand(1)),
+                    Lt => Ast::mk_fpa_lt(&operand(0), &operand(1)),
+                    Geq => Ast::mk_fpa_geq(&operand(0), &operand(1)),
+                    Gt => Ast::mk_fpa_gt(&operand(0), &operand(1)),
+                    Eq => Ast::mk_fpa_eq(&operand(0), &operand(1)),
                 }
             }
             FPRoundingBinary(op, _, _, _) => {
                 use smtlib::FPRoundingBinary::*;
                 match op {
-                    Add => Ast::mk_fpa_add(&operands[0], &operands[1], &operands[2]),
-                    Sub => Ast::mk_fpa_sub(&operands[0], &operands[1], &operands[2]),
-                    Mul => Ast::mk_fpa_mul(&operands[0], &operands[1], &operands[2]),
-                    Div => Ast::mk_fpa_div(&operands[0], &operands[1], &operands[2]),
+                    Add => Ast::mk_fpa_add(&operand(0), &operand(1), &operand(2)),
+                    Sub => Ast::mk_fpa_sub(&operand(0), &operand(1), &operand(2)),
+                    Mul => Ast::mk_fpa_mul(&operand(0), &operand(1), &operand(2)),
+                    Div => Ast::mk_fpa_div(&operand(0), &operand(1), &operand(2)),
                 }
             }
             FPfma(_, _, _, _) => Ast::mk_fpa_fma(
-                &operands[0],
-                &operands[1],
-                &operands[2],
-                &operands[3],
+                &operand(0),
+                &operand(1),
+                &operand(2),
+                &operand(3),
             ),
         };
-        Ok::<_, std::convert::Infallible>(rewrite::apply(ast, rewrite::BvRewrite::default()))
-        }).unwrap()
+        Ok::<_, std::convert::Infallible>(Translated::Owned(rewrite::apply(ast, rewrite::BvRewrite::default())))
+        }).unwrap().into_owned()
     }
 
     /// 正常执行中，定义可持有操作数当前的 AST，将化简延后到结果首次被读取时。
