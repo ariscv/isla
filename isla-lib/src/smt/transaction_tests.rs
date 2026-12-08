@@ -3141,6 +3141,55 @@ fn error_leaf_freezes_keep_reads_after_each_ordering_barrier() {
 }
 
 #[test]
+fn freeze_arm_error_selects_struct_reads_around_effect() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let read_guard = Var(solver.declare_const(Ty::Bool, loc));
+    let write_guard = Var(solver.declare_const(Ty::Bool, loc));
+    let register = Name::from_u32(40);
+    let a = (Name::from_u32(2), Val::Bool(true));
+    let b = (Name::from_u32(9), Val::I64(17));
+    let read =
+        |fields: [(Name, Val<B64>); 2]| Event::ReadReg(register, vec![], Val::Struct(fields.into_iter().collect()));
+
+    let root = solver.start_transaction();
+    let sibling = solver.new_logical_arm(None);
+    let active = solver.new_logical_arm(None);
+    solver.with_logical_arm(sibling, |solver| {
+        solver.start_transaction_with_guard(Some(read_guard.clone()));
+        solver.add_region_register_read(read([b.clone(), a.clone()]), 0);
+        solver.commit_transaction();
+    });
+    solver.with_logical_arm(active, |solver| {
+        solver.start_transaction_with_guard(Some(read_guard.clone()));
+        solver.add_region_register_read(read([a.clone(), b.clone()]), 0);
+        solver.commit_transaction();
+        solver.add_event_with_guard(Event::WriteReg(register, vec![], Val::I64(21)), Some(write_guard.clone()));
+        solver.start_transaction_with_guard(Some(read_guard.clone()));
+        solver.add_region_register_read(read([b, a]), 0);
+        solver.commit_transaction();
+
+        let mut reads = Vec::new();
+        let (point, memory_guards) = solver.freeze_arm_error(active, Some(&mut reads));
+        let trace = point.trace().as_ref().unwrap();
+        let events = trace.local_events().collect::<Vec<_>>();
+        assert_eq!(events.len(), 3);
+        for (event, slot) in events.into_iter().zip([0, 2, 3]) {
+            assert!(std::ptr::eq(event, solver.transaction_events[slot].as_ref()));
+        }
+        assert_eq!(
+            trace.local_event_guards().iter().map(|(slot, guard)| (*slot, guard.expression())).collect::<Vec<_>>(),
+            [(0, &read_guard), (1, &write_guard), (2, &read_guard)]
+        );
+        assert_eq!(reads, [Some(0), Some(0)]);
+        assert!(memory_guards.is_empty());
+    });
+    solver.rollback_transaction(root);
+}
+
+#[test]
 fn error_leaf_projects_sibling_reads_and_restores_arm_entry() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

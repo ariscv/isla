@@ -226,8 +226,7 @@ pub fn build_clause_ctor<B: BV>(
         .get(struct_name)
         .unwrap_or_else(|| panic!("防御性编程：载荷结构体 {:?} 不在 type_info.structs", struct_name));
 
-    let mut values: ahash::HashMap<Name, Val<B>> =
-        ahash::HashMap::with_capacity_and_hasher(fields.len(), ahash::RandomState::new());
+    let mut values = StructFields::with_capacity(fields.len());
     for (position, (field_name, _)) in fields.iter().enumerate() {
         let layout_field = layout.fields.get(position).expect("防御性编程：布局校验已保证字段数一致");
         let value = assignment

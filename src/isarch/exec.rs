@@ -999,7 +999,7 @@ fn should_collect_unfinished_path<B: BV>(run: &Run<B>) -> bool {
 
 /// 收集一个值里出现的全部符号变量，按出现顺序去重。
 ///
-/// 结构体字段按 `Name`（符号 ID）排序，避免随机哈希表迭代顺序影响候选的字段序号。
+/// 结构体字段按 `Name`（符号 ID）访问，使候选字段序号固定。
 fn collect_symbolic_vars<B: BV>(value: &Val<B>, symbols: &mut Vec<Sym>) {
     match value {
         Val::Symbolic(sym) => {
@@ -1013,9 +1013,7 @@ fn collect_symbolic_vars<B: BV>(value: &Val<B>, symbols: &mut Vec<Sym>) {
             }
         }
         Val::Struct(fields) => {
-            let mut fields: Vec<_> = fields.iter().collect();
-            fields.sort_unstable_by_key(|(name, _)| name.as_u32());
-            for (_, value) in fields {
+            for value in fields.values() {
                 collect_symbolic_vars(value, symbols)
             }
         }
@@ -1024,9 +1022,7 @@ fn collect_symbolic_vars<B: BV>(value: &Val<B>, symbols: &mut Vec<Sym>) {
             if !symbols.contains(sym) {
                 symbols.push(*sym)
             }
-            let mut fields: Vec<_> = fields.iter().collect();
-            fields.sort_unstable_by_key(|(name, _)| name.as_u32());
-            for (_, value) in fields {
+            for value in fields.values() {
                 collect_symbolic_vars(value, symbols)
             }
         }
@@ -5516,8 +5512,7 @@ mod tests {
 
     #[test]
     fn collect_symbolic_vars_sorts_struct_fields_by_name() {
-        let mut fields: ahash::HashMap<Name, Val<B64>> =
-            ahash::HashMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0));
+        let mut fields = StructFields::<B64>::with_capacity(3);
         fields.insert(Name::from_u32(3), Val::Symbolic(Sym::from_u32(30)));
         fields.insert(Name::from_u32(1), Val::Symbolic(Sym::from_u32(10)));
         fields.insert(Name::from_u32(2), Val::Symbolic(Sym::from_u32(20)));
@@ -5529,7 +5524,7 @@ mod tests {
         assert_eq!(
             symbols,
             vec![Sym::from_u32(10), Sym::from_u32(20), Sym::from_u32(30)],
-            "结构体字段的哈希表迭代顺序不得影响有限域候选的序号"
+            "结构体字段的插入顺序不得影响有限域候选的序号"
         );
     }
 

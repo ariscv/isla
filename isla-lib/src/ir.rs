@@ -42,11 +42,15 @@
 //! specification see the [crate::init] module.
 
 use ahash;
+use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::io::{Error, ErrorKind, Write};
+use std::marker::PhantomData;
+use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -262,20 +266,20 @@ pub enum Op {
     Bvmul,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BitsSegment<B> {
     Symbolic(Sym),
     Concrete(B),
 }
 
 /// 写入时已检查下标范围。不同宽度的符号下标在读取时按无符号数比较。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum VectorIndex {
     Concrete(usize),
     Symbolic(Sym),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct VectorWrite<B> {
     pub(crate) index: VectorIndex,
     pub(crate) guard: Option<Sym>,
@@ -300,12 +304,269 @@ impl<B: PartialEq> PartialEq for OverlayVector<B> {
 
 impl<B: Eq> Eq for OverlayVector<B> {}
 
+impl<B: Serialize> Serialize for OverlayVector<B> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // published 仅为运行时派生缓存，不随延迟写入向量序列化。
+        (self.base.as_ref(), self.uniform_base, &self.writes).serialize(serializer)
+    }
+}
+
+impl<'de, B: Deserialize<'de>> Deserialize<'de> for OverlayVector<B> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (base, uniform_base, writes) = Deserialize::deserialize(deserializer)?;
+        Ok(Self { base: Arc::new(base), uniform_base, writes, published: None })
+    }
+}
+
 /// 位向量的文本格式。整数十六进制省略前导零，十进制解释为补码。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TextFormat {
     Bits,
     Hex,
     Decimal,
+}
+
+/// 按 `Name` 升序排列且键唯一的字段表。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructFields<B>(Vec<(Name, Val<B>)>);
+
+impl<B> StructFields<B> {
+    #[inline]
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[inline]
+    pub fn get(&self, name: &Name) -> Option<&Val<B>> {
+        self.0.binary_search_by_key(name, |(key, _)| *key).ok().map(|index| &self.0[index].1)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, name: &Name) -> Option<&mut Val<B>> {
+        self.0.binary_search_by_key(name, |(key, _)| *key).ok().map(|index| &mut self.0[index].1)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, name: &Name) -> bool {
+        self.0.binary_search_by_key(name, |(key, _)| *key).is_ok()
+    }
+
+    #[inline]
+    pub fn insert(&mut self, name: Name, value: Val<B>) -> Option<Val<B>> {
+        match self.0.binary_search_by_key(&name, |(key, _)| *key) {
+            Ok(index) => Some(std::mem::replace(&mut self.0[index].1, value)),
+            Err(index) => {
+                self.0.insert(index, (name, value));
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, name: &Name) -> Option<Val<B>> {
+        self.0.binary_search_by_key(name, |(key, _)| *key).ok().map(|index| self.0.remove(index).1)
+    }
+
+    #[inline]
+    pub fn retain(&mut self, mut keep: impl FnMut(&Name, &mut Val<B>) -> bool) {
+        self.0.retain_mut(|(name, value)| keep(name, value));
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&Name, &Val<B>)> + DoubleEndedIterator {
+        self.0.iter().map(|(name, value)| (name, value))
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (&Name, &mut Val<B>)> + DoubleEndedIterator {
+        self.0.iter_mut().map(|(name, value)| (&*name, value))
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &Name> + DoubleEndedIterator {
+        self.0.iter().map(|(name, _)| name)
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &Val<B>> + DoubleEndedIterator {
+        self.0.iter().map(|(_, value)| value)
+    }
+
+    #[inline]
+    pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut Val<B>> + DoubleEndedIterator {
+        self.0.iter_mut().map(|(_, value)| value)
+    }
+}
+
+impl<B> Default for StructFields<B> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B> Index<&Name> for StructFields<B> {
+    type Output = Val<B>;
+
+    #[inline]
+    fn index(&self, name: &Name) -> &Self::Output {
+        self.get(name).expect("字段不存在")
+    }
+}
+
+impl<B> FromIterator<(Name, Val<B>)> for StructFields<B> {
+    fn from_iter<I: IntoIterator<Item = (Name, Val<B>)>>(iter: I) -> Self {
+        let mut fields: Vec<_> = iter.into_iter().collect();
+        fields.sort_by_key(|(name, _)| *name);
+        fields.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
+            }
+            // dedup_by 移除第一个参数，把后写入的项换到保留槽位。
+            std::mem::swap(later, earlier);
+            true
+        });
+        Self(fields)
+    }
+}
+
+impl<B> IntoIterator for StructFields<B> {
+    type Item = (Name, Val<B>);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, B> IntoIterator for &'a StructFields<B> {
+    type Item = (&'a Name, &'a Val<B>);
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (Name, Val<B>)>, fn(&'a (Name, Val<B>)) -> Self::Item>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|(name, value)| (name, value))
+    }
+}
+
+impl<'a, B> IntoIterator for &'a mut StructFields<B> {
+    type Item = (&'a Name, &'a mut Val<B>);
+    type IntoIter = std::iter::Map<std::slice::IterMut<'a, (Name, Val<B>)>, fn(&'a mut (Name, Val<B>)) -> Self::Item>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut().map(|(name, value)| (&*name, value))
+    }
+}
+
+impl<B: Serialize> Serialize for StructFields<B> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let human_readable = serializer.is_human_readable();
+        let mut map = serializer.serialize_map(Some(self.len()))?;
+        for (name, value) in self.iter() {
+            if human_readable {
+                // JSON 对象的键用数字 ID 表示。
+                map.serialize_entry(&name.as_u32(), value)?;
+            } else {
+                map.serialize_entry(name, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de, B: Deserialize<'de>> Deserialize<'de> for StructFields<B> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldsVisitor<B>(bool, PhantomData<B>);
+
+        impl<'de, B: Deserialize<'de>> Visitor<'de> for FieldsVisitor<B> {
+            type Value = StructFields<B>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("按名称编号索引的字段映射")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let entries = std::iter::from_fn(|| {
+                    if self.0 {
+                        map.next_entry::<u32, _>().map(|entry| entry.map(|(id, value)| (Name::from_u32(id), value)))
+                    } else {
+                        map.next_entry()
+                    }
+                    .transpose()
+                });
+                let fields: Result<StructFields<B>, _> = entries.collect();
+                fields
+            }
+        }
+
+        let human_readable = deserializer.is_human_readable();
+        deserializer.deserialize_map(FieldsVisitor(human_readable, PhantomData))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn struct_fields_order_independent_eq_and_overwrite() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<StructFields<B64>>(), 24);
+
+    let a = Name::from_u32(2);
+    let b = Name::from_u32(9);
+    let mut descending = StructFields::<B64>::new();
+    assert_eq!(descending.insert(b, Val::Bool(false)), None);
+    assert_eq!(descending.insert(a, Val::I64(17)), None);
+    assert_eq!(descending.insert(b, Val::Bool(true)), Some(Val::Bool(false)));
+    assert_eq!(descending.keys().map(|name| name.as_u32()).collect::<Vec<_>>(), [2, 9]);
+
+    let ascending: StructFields<_> =
+        [(a, Val::I64(17)), (b, Val::Bool(false)), (a, Val::I64(99)), (b, Val::Bool(true)), (a, Val::I64(17))]
+            .into_iter()
+            .collect();
+    assert_eq!(ascending, descending);
+    assert_eq!(ascending.get(&a), Some(&Val::I64(17)));
+    assert_eq!(ascending.get(&b), Some(&Val::Bool(true)));
+    assert_eq!(Val::Struct(ascending.clone()), Val::Struct(descending.clone()));
+    assert_eq!(descending.insert(a, Val::I64(18)), Some(Val::I64(17)));
+    assert_ne!(Val::Struct(ascending.clone()), Val::Struct(descending));
+    let tagged = Val::SymbolicCtor(Sym::from_u32(4), ascending.clone());
+    assert_ne!(tagged, Val::SymbolicCtor(Sym::from_u32(5), ascending.clone()));
+    assert_eq!(bincode::deserialize::<Val<B64>>(&bincode::serialize(&tagged).unwrap()).unwrap(), tagged);
+
+    let old_map = HashMap::from([(a, Val::<B64>::I64(17)), (b, Val::Bool(true))]);
+    let old_bytes = bincode::serialize(&old_map).unwrap();
+    assert_eq!(bincode::deserialize::<StructFields<B64>>(&old_bytes).unwrap(), ascending);
+    let sorted_bytes = bincode::serialize(&ascending).unwrap();
+    assert_eq!(
+        sorted_bytes,
+        [2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 1]
+    );
+    assert_eq!(bincode::deserialize::<HashMap<Name, Val<B64>>>(&sorted_bytes).unwrap(), old_map);
+
+    assert_eq!(serde_json::to_string(&ascending).unwrap(), r#"{"2":{"I64":17},"9":{"Bool":true}}"#);
+    let json = r#"{"9":{"Bool":false},"2":{"I64":17},"9":{"Bool":true}}"#;
+    assert_eq!(serde_json::from_str::<StructFields<B64>>(json).unwrap(), ascending);
 }
 
 /// A value is either a symbolic value, represented as `Symbolic(n)`
@@ -318,7 +579,7 @@ pub enum TextFormat {
 ///
 /// Note that the equality trait implements a literal equality, see
 /// [crate::primop] for a semantic comparison.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Val<B> {
     Symbolic(Sym),
     I64(i64),
@@ -347,9 +608,9 @@ pub enum Val<B> {
     },
     List(Vec<Val<B>>),
     Enum(EnumMember),
-    Struct(HashMap<Name, Val<B>, ahash::RandomState>),
+    Struct(StructFields<B>),
     Ctor(Name, Box<Val<B>>),
-    SymbolicCtor(Sym, HashMap<Name, Val<B>, ahash::RandomState>),
+    SymbolicCtor(Sym, StructFields<B>),
     Ref(Name),
     Poison,
 }

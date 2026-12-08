@@ -4,7 +4,7 @@ use crate::primop_util::{build_vector_ite, smt_i128, smt_i64};
 use crate::smt::smtlib::Exp as S;
 
 fn record(value: Val<B64>) -> Val<B64> {
-    Val::Struct(HashMap::from_iter([(test_name(1502), value), (test_name(1503), Val::Bool(true))]))
+    Val::Struct(StructFields::from_iter([(test_name(1502), value), (test_name(1503), Val::Bool(true))]))
 }
 
 fn item(value: Val<B64>) -> Val<B64> {

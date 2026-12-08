@@ -60,7 +60,7 @@ fn check_widths<B: BV>() {
             expected.extend(&raw);
             expected.extend(B::new(0x13, 5).to_vec());
             assert_eq!(concrete_bits(&model.get_val(&mixed).unwrap()), expected);
-            let mut fields = ahash::HashMap::default();
+            let mut fields = isla_lib::ir::StructFields::new();
             let field = Name::from_u32(40);
             fields.insert(field, mixed);
             let composite =

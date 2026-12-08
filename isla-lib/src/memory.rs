@@ -370,7 +370,7 @@ impl<B> Clone for Box<dyn MemoryCallbacks<B>> {
 }
 
 fn make_bv_bit_pair<B>(left: Val<B>, right: Val<B>) -> Val<B> {
-    let mut fields = HashMap::default();
+    let mut fields = ir::StructFields::with_capacity(2);
     fields.insert(ir::BV_BIT_LEFT, left);
     fields.insert(ir::BV_BIT_RIGHT, right);
     Val::Struct(fields)

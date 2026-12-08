@@ -204,7 +204,7 @@ pub fn value_heap_bytes<B: BV>(value: &Val<B>) -> usize {
             v.capacity() * size_of::<Val<B>>() + v.iter().map(value_heap_bytes).sum::<usize>()
         }
         Val::Struct(v) | Val::SymbolicCtor(_, v) => {
-            map_bytes::<crate::ir::Name, Val<B>>(v.capacity()) + v.values().map(value_heap_bytes).sum::<usize>()
+            v.capacity() * size_of::<(crate::ir::Name, Val<B>)>() + v.values().map(value_heap_bytes).sum::<usize>()
         }
         Val::Ctor(_, v) => size_of::<Val<B>>() + value_heap_bytes(v),
         _ => 0,

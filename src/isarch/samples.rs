@@ -634,10 +634,9 @@ mod tests {
         target.pre_state_mut().insert(wide, Val::Symbolic(solver.declare_bitvector(256, SourceLoc::unknown())));
         target.pre_state_mut().insert(
             wrapped,
-            Val::Struct(std::collections::HashMap::from_iter([(
-                field,
-                Val::Symbolic(solver.declare_bitvector(64, SourceLoc::unknown())),
-            )])),
+            Val::Struct(
+                [(field, Val::Symbolic(solver.declare_bitvector(64, SourceLoc::unknown())))].into_iter().collect(),
+            ),
         );
         // 非零高位与枚举覆盖格式化位序；符号模型绑定仍走模型接口。
         let Val::Symbolic(wide_symbol) = target.pre_state().get(&wide).unwrap() else {

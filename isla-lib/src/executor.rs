@@ -935,7 +935,7 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
         Ref(reg) => Owned(Val::Ref(*reg)),
 
         Struct(_, exp_fields) => {
-            let mut val_fields = HashMap::default();
+            let mut val_fields = StructFields::with_capacity(exp_fields.len());
             for (id, exp) in exp_fields {
                 let v = eval_exp(exp, local_state, shared_state, solver, info)?.into_owned();
                 val_fields.insert(*id, v);
@@ -11618,8 +11618,8 @@ mod tests {
                 lets.insert(
                     vector,
                     UVal::Init(Val::Vector(vec![
-                        Val::Struct(HashMap::from_iter([(field, Val::Bool(false))])),
-                        Val::Struct(HashMap::from_iter([(field, Val::Bool(true))])),
+                        Val::Struct(StructFields::from_iter([(field, Val::Bool(false))])),
+                        Val::Struct(StructFields::from_iter([(field, Val::Bool(true))])),
                     ])),
                 );
                 let unsigned = *crate::primop::unary_primops::<B64>().get("sail_unsigned").unwrap();
@@ -13308,7 +13308,7 @@ fn zspike_match(zaddr, zwidth) {
             ),
             info(),
         );
-        Val::SymbolicCtor(tag, HashMap::from_iter([left, right]))
+        Val::SymbolicCtor(tag, StructFields::from_iter([left, right]))
     }
 
     fn shared_state_from_defs<'ir>(defs: Vec<crate::ir::Def<Name, B64>>) -> SharedState<'ir, B64> {
@@ -15948,7 +15948,7 @@ fn zcaller(za, zb) {
         let ctx = Context::new(cfg);
         let mut solver = Solver::new(&ctx);
         let size_sym = solver.declare_const(smtlib::Ty::BitVec(64), info());
-        let mut fields: ahash::HashMap<Name, Val<B64>> = ahash::HashMap::default();
+        let mut fields = StructFields::<B64>::new();
         fields.insert(zbase, Val::Bits(B64::new(0x8000_0000, 64)));
         fields.insert(zsizze, Val::Symbolic(size_sym));
         let list = Val::List(vec![Val::Struct(fields)]);
@@ -16919,8 +16919,8 @@ fn zmemreadfork(zu) {
             let mut solver = Solver::<B64>::new(&ctx);
             let mut frame = make_frame(vec![Instr::End]);
             let field = test_name(180);
-            let old_struct = Val::Struct(HashMap::from_iter([(field, Val::Bool(false))]));
-            let new_struct = Val::Struct(HashMap::from_iter([(field, Val::Bool(true))]));
+            let old_struct = Val::Struct(StructFields::from_iter([(field, Val::Bool(false))]));
+            let new_struct = Val::Struct(StructFields::from_iter([(field, Val::Bool(true))]));
             let old_ctor = Val::Ctor(test_name(181), Box::new(old_struct.clone()));
             let new_ctor = Val::Ctor(test_name(182), Box::new(new_struct.clone()));
             let matching_ctor = Val::Ctor(test_name(181), Box::new(new_struct.clone()));
@@ -16929,8 +16929,8 @@ fn zmemreadfork(zu) {
                 (old_ctor.clone(), matching_ctor),
                 (old_ctor.clone(), new_ctor.clone()),
                 (
-                    Val::Struct(HashMap::from_iter([(field, old_ctor)])),
-                    Val::Struct(HashMap::from_iter([(field, new_ctor)])),
+                    Val::Struct(StructFields::from_iter([(field, old_ctor)])),
+                    Val::Struct(StructFields::from_iter([(field, new_ctor)])),
                 ),
             ] {
                 for width in [64, 128] {
@@ -17059,8 +17059,8 @@ fn zmemreadfork(zu) {
                 let vector = test_name(183);
                 let update = test_name(184);
                 let field = test_name(185);
-                let a = Val::Struct(HashMap::from_iter([(field, Val::Bool(false))]));
-                let b = Val::Struct(HashMap::from_iter([(field, Val::Bool(true))]));
+                let a = Val::Struct(StructFields::from_iter([(field, Val::Bool(false))]));
+                let b = Val::Struct(StructFields::from_iter([(field, Val::Bool(true))]));
                 let mut lets = HashMap::default();
                 lets.insert(vector, UVal::Init(Val::Vector(vec![a.clone(), a])));
                 lets.insert(update, UVal::Init(b));
@@ -18270,7 +18270,7 @@ fn zmemreadfork(zu) {
             Instr::Copy(Loc::Id(RETURN), read, info()),
             Instr::End,
         ]);
-        let mut fields = HashMap::default();
+        let mut fields = StructFields::new();
         fields.insert(field, Val::I64(1));
         frame.regs_mut().insert(reg, false, UVal::Init(Val::Struct(fields)));
         assert_eq!(

@@ -1,9 +1,8 @@
 use crate::bitvector::BV;
 use crate::ir::Instr::{Arbitrary, End};
-use crate::ir::{BitsSegment, Instr, Name, SharedState, Symtab, Val};
+use crate::ir::{BitsSegment, Instr, Name, SharedState, StructFields, Symtab, Val};
 use crate::smt::{EnumId, EnumMember, Sym};
 use crate::zencode;
-use ahash;
 
 #[macro_export]
 macro_rules! d {
@@ -629,10 +628,10 @@ impl<B: BV> Val<B> {
         // Struct: {...}
         if s.starts_with('{') && s.ends_with('}') {
             if s == "{}" {
-                return Ok(Val::Struct(ahash::HashMap::default()));
+                return Ok(Val::Struct(StructFields::new()));
             }
             let inner = &s[1..s.len() - 1];
-            let mut fields: ahash::HashMap<Name, Val<B>> = ahash::HashMap::default();
+            let mut fields = StructFields::new();
             let mut current = String::new();
             let mut depth = 0;
             for c in inner.chars() {
@@ -733,11 +732,11 @@ impl<B: BV> Val<B> {
                 let id = sym_inner.parse::<u32>().map_err(|_| format!("无效的Sym ID: {}", sym_inner))?;
                 let sym = Sym::from_u32(id);
 
-                let fields: ahash::HashMap<Name, Val<B>> = if fields_str.trim().is_empty() {
-                    ahash::HashMap::default()
+                let fields = if fields_str.trim().is_empty() {
+                    StructFields::new()
                 } else {
                     // 解析字段 {key: val, ...}
-                    let mut field_map: ahash::HashMap<Name, Val<B>> = ahash::HashMap::default();
+                    let mut field_map = StructFields::new();
                     let mut current = String::new();
                     let mut depth = 0;
                     for c in fields_str.chars() {

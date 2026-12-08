@@ -1084,7 +1084,7 @@ mod tests {
         shared_state.registers.insert(fcsr_name, Ty::Struct(fcsr_ty_name));
         shared_state.type_info.structs.insert(fcsr_ty_name, BTreeMap::from([(bits_name, Ty::Bits(32))]));
         let mut regs = RegisterBindings::new();
-        let mut original_fields = ahash::HashMap::default();
+        let mut original_fields = isla_lib::ir::StructFields::new();
         original_fields.insert(bits_name, Val::Bits(B64::new(0, 32)));
         regs.insert(fcsr_name, false, UVal::Init(Val::Struct(original_fields)));
         let mut target = rv64();
@@ -1103,7 +1103,7 @@ mod tests {
             smtlib::Exp::Bvor(Box::new(smtlib::Exp::Var(pre_bits)), Box::new(smtlib::bits64(0x01, 32))),
             SourceLoc::unknown(),
         );
-        let mut post_fields = ahash::HashMap::default();
+        let mut post_fields = isla_lib::ir::StructFields::new();
         post_fields.insert(bits_name, Val::Symbolic(post_bits));
         regs.assign(fcsr_name, Val::Struct(post_fields), &shared_state);
         solver.assert_eq(smtlib::Exp::Var(pre_bits), smtlib::bits64(0x20, 32));
@@ -1221,7 +1221,7 @@ mod tests {
         let mut regs = RegisterBindings::new();
         for (name, width) in [(fcsr_name, 32), (mstatus_name, 64)] {
             let bits = Val::Symbolic(solver.declare_const(smtlib::Ty::BitVec(width), SourceLoc::unknown()));
-            let mut fields = ahash::HashMap::default();
+            let mut fields = isla_lib::ir::StructFields::new();
             fields.insert(bits_name, bits);
             let value = Val::Struct(fields);
             target.pre_state.insert(name, value.clone());

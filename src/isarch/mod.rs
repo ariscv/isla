@@ -326,15 +326,13 @@ pub fn generate_default_value<B: BV>(ty: &Ty<Name>, shared_state: &SharedState<B
         }
         Ty::Struct(struct_name) => {
             // 为结构体的每个字段生成默认值
-            let mut fields: std::collections::HashMap<Name, Val<B>> = std::collections::HashMap::new();
+            let mut fields = StructFields::new();
             if let Some(struct_def) = shared_state.type_info.structs.get(struct_name) {
                 for (field_name, field_ty) in struct_def {
                     fields.insert(*field_name, generate_default_value(field_ty, shared_state));
                 }
             }
-            // 转换为 ahash::HashMap 类型以匹配 Val::Struct 的要求
-            let ahash_fields: ahash::HashMap<Name, Val<B>> = fields.into_iter().collect();
-            Val::Struct(ahash_fields)
+            Val::Struct(fields)
         }
         Ty::Union(_) => Val::Unit, // Union 类型使用第一个构造函数的默认值
         _ => Val::Unit,            // 对于其他类型，使用 Unit 作为默认值
@@ -520,7 +518,7 @@ pub fn enumerate_possible_values<'ir, B: BV>(
 
                 if !enum_fields.is_empty() {
                     // 有枚举字段，需要生成所有可能的组合
-                    let mut combinations = vec![ahash::HashMap::<Name, Val<B>>::default()];
+                    let mut combinations = vec![StructFields::with_capacity(struct_def.len())];
 
                     for (field_name, field_ty) in enum_fields {
                         if let Ty::Enum(enum_name) = field_ty {
@@ -1092,7 +1090,7 @@ fn enumerate_concrete_values<B: BV>(ty: &Ty<Name>, shared_state: &SharedState<B>
                 return vec![generate_default_value(ty, shared_state)];
             }
             // 枚举所有枚举组合
-            let mut combos: Vec<ahash::HashMap<Name, Val<B>>> = vec![ahash::HashMap::default()];
+            let mut combos = vec![StructFields::with_capacity(struct_def.len())];
             for (field_name, _field_ty) in &enum_fields {
                 if let Ty::Enum(enum_name) = _field_ty {
                     let Some(members) = shared_state.type_info.enums.get(enum_name) else {

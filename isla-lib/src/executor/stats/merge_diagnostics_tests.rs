@@ -2,7 +2,7 @@
 use super::merge_diagnostics::*;
 use crate::bitvector::b64::B64;
 use crate::bitvector::BV;
-use crate::ir::{Symtab, Ty, UVal, Val};
+use crate::ir::{StructFields, Symtab, Ty, UVal, Val};
 use crate::primop_util::merge_val;
 use crate::smt::{smtlib, Config, Context, Solver};
 use crate::source_loc::SourceLoc;
@@ -25,8 +25,8 @@ fn merge_diagnostics_value_failures_and_paths() {
         (Val::Vector(vec![]), Val::Vector(vec![Val::Unit]), "vector_length", ""),
         (Val::Bool(false), Val::Unit, "type_mismatch", ""),
         (
-            Val::Ctor(item, Box::new(Val::Struct(ahash::HashMap::from_iter([(data, Val::I64(0))])))),
-            Val::Ctor(item, Box::new(Val::Struct(ahash::HashMap::from_iter([(data, Val::I64(1))])))),
+            Val::Ctor(item, Box::new(Val::Struct(StructFields::from_iter([(data, Val::I64(0))])))),
+            Val::Ctor(item, Box::new(Val::Struct(StructFields::from_iter([(data, Val::I64(1))])))),
             "concrete_required",
             "<Item>.data",
         ),

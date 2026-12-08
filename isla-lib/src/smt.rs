@@ -71,7 +71,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::bitvector::BV;
 use crate::error::{ExecError, SmtError, Z3QueryFailure, Z3Timeout};
 use crate::executor::stats::region_progress::{WorkKind, WorkTimer};
-use crate::ir::{Loc, Name, Symtab, Val};
+use crate::ir::{Loc, Name, StructFields, Symtab, Val};
 use crate::source_loc::SourceLoc;
 use crate::timeout::SmtOperation;
 use crate::zencode;
@@ -79,7 +79,7 @@ use crate::{bitvector::b64::B64, ir::SharedState};
 
 /// A newtype wrapper for symbolic variables, which are `u32` under
 /// the hood.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Sym {
     pub(crate) id: u32,
 }
@@ -230,12 +230,12 @@ impl fmt::Display for Sym {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumId {
     id: Name,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumMember {
     pub enum_id: EnumId,
     pub member: usize,
@@ -2999,9 +2999,9 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             }
 
             Struct(fields) => {
-                let mut new_fields = ahash::HashMap::with_capacity_and_hasher(fields.len(), ahash::RandomState::new());
+                let mut new_fields = StructFields::with_capacity(fields.len());
                 for (name, val) in fields {
-                    new_fields.insert(*name, self.get_val(&val)?);
+                    new_fields.insert(*name, self.get_val(val)?);
                 }
                 Ok(Struct(new_fields))
             }
@@ -7069,7 +7069,7 @@ mod tests {
 
         let enum_field = Name::from_u32(100);
         let bits_field = Name::from_u32(101);
-        let mut fields = ahash::HashMap::with_capacity_and_hasher(2, ahash::RandomState::new());
+        let mut fields = StructFields::with_capacity(2);
         fields.insert(enum_field, Val::Symbolic(enum_sym));
         fields.insert(bits_field, Val::Symbolic(bits_sym));
         let value = Val::Struct(fields);
@@ -7081,7 +7081,7 @@ mod tests {
         let mut model = Model::new(&replayed);
         let resolved = model.get_val(&value).unwrap();
 
-        let mut expected_fields = ahash::HashMap::with_capacity_and_hasher(2, ahash::RandomState::new());
+        let mut expected_fields = StructFields::with_capacity(2);
         expected_fields.insert(enum_field, Val::Enum(enum_member));
         expected_fields.insert(bits_field, Val::Bits(B64::new(0b10101010, 8)));
         assert_eq!(resolved, Val::Struct(expected_fields));

@@ -1,6 +1,6 @@
 use crate::bitvector::BV;
 use crate::error::ExecError;
-use crate::ir::{BitsSegment, Name, SharedState, Val};
+use crate::ir::{BitsSegment, SharedState, StructFields, Val};
 use crate::smt::smtlib::{Exp, Ty};
 use crate::smt::{EnumMember, Model, ModelVal, Sym};
 use crate::source_loc::SourceLoc;
@@ -161,7 +161,7 @@ impl FmtVal {
     }
 
     fn from_single_field_struct<B: BV>(
-        fields: &std::collections::HashMap<Name, Val<B>, ahash::RandomState>,
+        fields: &StructFields<B>,
         model: &mut Model<'_, B>,
     ) -> Result<Option<Self>, ExecError> {
         if fields.len() != 1 {
@@ -311,8 +311,7 @@ mod tests {
             assert_eq!(formatted.to_str(), "128'h1234_5678_9abc_def0_fedc_ba98_7654_3210");
             assert_eq!(formatted.mask, vec![true; 128]);
         }
-        let mut fields = ahash::HashMap::default();
-        fields.insert(Name::from_u32(0), Val::Bits(whole));
+        let fields = [(crate::ir::Name::from_u32(0), Val::Bits(whole))].into_iter().collect();
         let FmtVal::Bits(formatted) = FmtVal::from_val(&Val::Struct(fields), &mut model)? else {
             panic!("expected bits")
         };
