@@ -17,14 +17,21 @@ pub struct RiscvPlatformConfig {
 
 impl RiscvPlatformConfig {
     pub fn from_merged_toml(merged: &toml::Value) -> Result<Self, String> {
-        // 常量替代可绕过 Sail 的静态 range 约束，平台入口先拒绝无效集合大小。
+        // 为什么限制为 1..=4096 的二次幂：
+        // - Sail 模型用位掩码对齐 LR/SC 保留集地址，且保留集不能跨越 4 KiB 物理页边界；
+        //   通过 [const_primops] 覆写常量会绕过 Sail 编译期的类型范围检查。
+        // 如果不限制会有什么问题：
+        // - 非二次幂或超出页大小的取值会破坏保留集对齐掩码语义，或令模型内部 range assume
+        //   在符号执行期静默判死为 UNSAT，导致 LR/SC 路径丢失。
         if let Some(value) = merged.get("const_primops").and_then(|primops| primops.get("sys_reservation_set_size")) {
             let size = value
                 .as_str()
                 .and_then(|text| text.trim().strip_suffix(": %i64"))
                 .and_then(|text| text.trim().parse::<u64>().ok())
                 .filter(|size| size.is_power_of_two() && *size <= 4096)
-                .ok_or("sys_reservation_set_size 须为 1..4096 的二次幂，写作 '<大小> : %i64'")?;
+                .ok_or(
+                    "sys_reservation_set_size 须为 1..4096 的二次幂，写作 '<大小> : %i64'（原因：LR/SC 保留集按二次幂掩码做页内对齐，非法值会绕过 Sail 静态范围检查并导致保留集匹配错乱或路径静默 UNSAT）",
+                )?;
             assert!(size > 0, "二次幂集合大小必须非零");
         }
         Ok(Self {
