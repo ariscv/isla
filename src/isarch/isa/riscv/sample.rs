@@ -274,7 +274,7 @@ fn pmp_allows_m_harness_fetch(entries: &[PmpEntry], address_bits: u8, grain: u8,
         if let Some((begin, range_end)) = pmp_range(entries, index, address_bits, grain) {
             if start < range_end && end > begin {
                 let cfg = entries[index].cfg;
-                if cfg & 0x80 != 0 && (start < begin || end > range_end || cfg & 4 == 0) {
+                if cfg & 0x80 != 0 && (start < begin || end > range_end || cfg & 5 != 5) {
                     return false;
                 }
                 if start >= begin && end <= range_end {

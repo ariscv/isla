@@ -1631,6 +1631,12 @@ fn rejects_locked_pmp_entry_wrapping_harness_after_address_bits_mask() {
     sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector": addrs}));
     let err = generate(&sample, &platform, EntryMode::Mprv).unwrap_err();
     assert_eq!(err.to_string(), "锁定(L=1)的 PMP 条目禁止 M 态测试桩取指");
+
+    // L=1, A=NAPOT, X=1 但 R=0：即使允许取指，也会拦截测试桩读取 initial_registers，必须拒绝。
+    cfgs[0] = json!({"struct": {"bits": {"bits": format!("{:08b}", 0x9cu8)}}});
+    sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector": cfgs}));
+    let err = generate(&sample, &platform, EntryMode::Mprv).unwrap_err();
+    assert_eq!(err.to_string(), "锁定(L=1)的 PMP 条目禁止 M 态测试桩取指");
 }
 
 #[test]
