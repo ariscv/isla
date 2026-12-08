@@ -2634,6 +2634,41 @@ fn entry_sat_lowering_keeps_single_check_timeout_and_dump() {
 }
 
 #[test]
+fn general_query_uses_boolean_target_witness_repair() {
+    in_default_process("general_query_uses_boolean_target_witness_repair", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let word = solver.declare_bitvector(8, info);
+        let premise = Bvult(Box::new(Var(word)), Box::new(smtlib::bits64(10, 8)));
+        solver.assert(premise.clone());
+        let transaction = solver.start_transaction();
+        let pending = Bvuge(Box::new(Var(word)), Box::new(smtlib::bits64(1, 8)));
+        solver.assert(pending.clone());
+        let word_ast = solver.translate_exp(&Var(word));
+        let initial = Ast::mk_bv_u64(&ctx, 8, 1);
+        let before = z3_timeout::test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let seed = Z3_mk_model(z3);
+            Z3_model_inc_ref(z3, seed);
+            let decl = Z3_get_app_decl(z3, Z3_to_app(z3, word_ast.z3_ast));
+            Z3_add_const_interp(z3, seed, decl, initial.z3_ast);
+            solver.shadow_witnesses.remember(seed);
+            Z3_model_dec_ref(z3, seed);
+        }
+
+        let goal = Eq(Box::new(Var(word)), Box::new(smtlib::bits64(7, 8)));
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+        assert_eq!(solver.cached_bool_value(&premise).unwrap(), Some(true));
+        assert_eq!(solver.cached_bool_value(&pending).unwrap(), Some(true));
+        solver.rollback_transaction(transaction);
+    });
+}
+
+#[test]
 fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
     in_default_process("boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts", || {
         let ctx = Context::new(Config::new());
