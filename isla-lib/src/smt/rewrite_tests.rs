@@ -114,6 +114,66 @@ fn sign_bound_folds_non_negative_signed_comparisons() {
 }
 
 #[test]
+fn leading_zeros_lower_bound_handles_nary_bvadd_and_folds_sign_bound() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+    let a = variable(&mut solver, 64);
+    let b = variable(&mut solver, 64);
+    let rules = BvRewrite::parse("sign-bound").unwrap();
+    for (width, expected) in [(128, 63), (129, 64)] {
+        let prefix = bv(width - 64, 0);
+        let mut sum = bv(width, 1).mk_bvadd(&prefix.mk_concat(&a)).mk_bvadd(&prefix.mk_concat(&b));
+        sum.simplify();
+        assert!(sum.rewrite_kind(DeclKind::BADD));
+        assert_eq!(sum.rewrite_args().len(), 3);
+        assert_eq!(unsafe { rewrite::leading_zeros_lower_bound(ctx.z3_ctx, sum.z3_ast, 8) }, expected);
+        equivalent(&ctx, &sum.extract(width - 1, width - expected), &bv(expected, 0));
+
+        let original = bv(width, 0).mk_bvsle(&sum);
+        let rewritten = apply(original.clone(), rules);
+        assert_eq!(rewritten.z3_ast, Ast::mk_bool(&ctx, true).z3_ast);
+        equivalent(&ctx, &original, &rewritten);
+    }
+
+    let width = 128;
+    let a = bv(1, 0).mk_concat(&variable(&mut solver, width - 1));
+    let b = bv(1, 0).mk_concat(&variable(&mut solver, width - 1));
+    let mut sum = bv(width, 2).mk_bvadd(&a).mk_bvadd(&b);
+    sum.simplify();
+    assert_eq!(sum.rewrite_args().len(), 3);
+    assert_eq!(unsafe { rewrite::leading_zeros_lower_bound(ctx.z3_ctx, sum.z3_ast, 8) }, 0);
+    let original = bv(width, 0).mk_bvsle(&sum);
+    assert_eq!(apply(original.clone(), rules).z3_ast, original.z3_ast);
+}
+
+#[test]
+fn extract_in_leading_zero_region_of_concat_folds_to_zero() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let a = solver.declare_bitvector(64, info);
+    let wide = solver.define_const(Exp::ZeroExtend(64, Box::new(Exp::Var(a))), info);
+    let concat = solver.translate_exp(&Exp::Var(wide));
+    assert!(concat.rewrite_kind(DeclKind::CONCAT));
+
+    let calls = AST_SIMPLIFY_CALLS.get();
+    let high = solver.define_const(Exp::Extract(127, 64, Box::new(Exp::Var(wide))), info);
+    let rewritten = solver.translate_exp(&Exp::Var(high));
+    assert_eq!(rewritten.z3_ast, Ast::mk_bv_u64(&ctx, 64, 0).z3_ast);
+    assert_eq!(AST_SIMPLIFY_CALLS.get(), calls);
+    equivalent(&ctx, &concat.extract(127, 64), &rewritten);
+    assert!(concat.zero_extension_slice(127, 63).is_none());
+
+    let shifted = concat.mk_bvlshr(&Ast::mk_bv_u64(&ctx, 128, 1));
+    let rewritten = shifted.zero_extension_slice(127, 63).expect("切片完全落在前导零区间");
+    assert_eq!(rewritten.z3_ast, Ast::mk_bv_u64(&ctx, 65, 0).z3_ast);
+    equivalent(&ctx, &shifted.extract(127, 63), &rewritten);
+}
+
+#[test]
 fn sign_bound_propagates_through_shifts_bitwise_operations_and_ite() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -720,4 +780,27 @@ fn deep_enum_choice_equality_preserves_both_operand_orders() {
         let result = apply(equality, BvRewrite::parse("data-ite-eq").unwrap());
         equivalent(&ctx, &result, &guard);
     }
+}
+
+#[test]
+fn leading_zeros_lower_bound_memoizes_shared_nary_add_dag() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let one = Ast::mk_bv_u64(&ctx, 128, 1);
+    let mut layer = one.clone();
+    for _ in 0..3 {
+        let mut sum = Ast::mk_bv_u64(&ctx, 128, 0);
+        for _ in 0..64 {
+            let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            let guard = solver.translate_exp(&Exp::Var(guard));
+            let term = guard.ite(&layer, &one);
+            sum = sum.mk_bvadd(&term);
+        }
+        sum.simplify();
+        layer = sum;
+    }
+    let zeros = unsafe { crate::smt::rewrite::leading_zeros_lower_bound(ctx.z3_ctx, layer.z3_ast, 8) };
+    // 每层 64 项：第 1 层最大 64（7 位），第 2 层最大 64 * 127 = 8128（13 位），第 3 层最大 64 * 8191 = 524224（19 位），前导零精确为 128 - 19 = 109。
+    assert_eq!(zeros, 109);
 }

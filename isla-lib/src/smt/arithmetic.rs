@@ -1,4 +1,4 @@
-//! 在已有AST编码入口化简除法/余数，不依赖路径前提。
+//! 在已有 AST 编码入口化简乘法、除法和余数，不依赖路径前提。
 use super::*;
 
 impl Ast<'_> {
@@ -197,11 +197,47 @@ impl<'ctx> Ast<'ctx> {
         self.matches_extension(&child, width - source, true).then_some(source)
     }
 
+    fn multiply_power_of_two_choice(&self, factor: &Self, width: u32, branches: &mut u8) -> Option<Self> {
+        match factor.rewrite_decl_kind()? {
+            kind if kind == DeclKind::ITE as u32 => {
+                *branches = branches.checked_sub(1)?;
+                let [guard, left, right]: [Self; 3] =
+                    factor.rewrite_args().try_into().ok().expect("ITE 应有三个操作数");
+                let left = self.multiply_power_of_two_choice(&left, width, branches)?;
+                let right = self.multiply_power_of_two_choice(&right, width, branches)?;
+                Some(guard.ite(&left, &right))
+            }
+            kind if kind == DeclKind::BNUM as u32 => {
+                let bits = unsafe {
+                    CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(self.ctx.z3_ctx, factor.z3_ast)).to_bytes()
+                };
+                match bits {
+                    b"0" => Some(factor.clone()),
+                    b"1" => Some(self.clone()),
+                    [b'1', rest @ ..] if rest.iter().all(|&bit| bit == b'0') => {
+                        Some(self.mk_bvshl(&Self::mk_bv_u64(self.ctx, width, rest.len() as u64)))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn mk_bvmul(&self, rhs: &Self) -> Self {
         assert_eq!(self.ctx.z3_ctx, rhs.ctx.z3_ctx, "乘法操作数必须属于同一上下文");
         let width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, self.z3_ast)) };
         let rhs_width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, rhs.z3_ast)) };
         assert_eq!(width, rhs_width, "乘法操作数位宽必须一致");
+        // 二叉 ITE 树最多含八个叶子，即最多七个分支节点。位向量乘二的幂等价于同位宽左移。
+        for (value, factor) in [(self, rhs), (rhs, self)] {
+            if factor.rewrite_kind(DeclKind::ITE) {
+                let mut branches = 7;
+                if let Some(product) = value.multiply_power_of_two_choice(factor, width, &mut branches) {
+                    return product;
+                }
+            }
+        }
         let (Some((left_child, left_source)), Some((right_child, right_source))) =
             (self.extension_source(width), rhs.extension_source(width))
         else {
