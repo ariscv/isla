@@ -6237,8 +6237,8 @@ fn unify_characterization_region_exit_in_both_modes() {
         ));
         assert!(queue.is_empty());
         assert_eq!(frame.region_merge_records().len(), 1, "两种求解方式的区域退出合并记录数");
-        assert_eq!(crate::smt::path_smt_stats().calls == 0, no_smt);
-        assert_eq!(solver.has_stashed_model(), !no_smt);
+        assert_eq!(crate::smt::path_smt_stats().calls, 0);
+        assert!(!solver.has_stashed_model());
     }
 }
 
