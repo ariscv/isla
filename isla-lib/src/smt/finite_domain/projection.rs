@@ -61,9 +61,39 @@ pub(super) fn may_contain_anchor(root: &Ast, anchor: &Ast) -> Option<bool> {
     (!stopping()).then_some(false)
 }
 
+pub(super) fn required_free_input(
+    anchor: &Ast,
+    mut declaration: impl FnMut(Z3_symbol, Z3_ast) -> Option<Sym>,
+) -> Option<Sym> {
+    let z3 = anchor.ctx.z3_ctx;
+    let mut node = anchor.z3_ast;
+    let mut pending = Vec::new();
+    let mut seen = ahash::AHashSet::new();
+    loop {
+        if stopping() {
+            return None;
+        }
+        unsafe {
+            if Z3_is_app(z3, node) {
+                let app = Z3_to_app(z3, node);
+                let count = Z3_get_app_num_args(z3, app);
+                if count == 0 {
+                    let decl = Z3_get_app_decl(z3, app);
+                    if let Some(input) = declaration(Z3_get_decl_name(z3, decl), node) {
+                        return Some(input);
+                    }
+                } else if seen.insert(node) {
+                    pending.extend((0..count).rev().map(|i| Z3_get_app_arg(z3, app, i)));
+                }
+            }
+        }
+        node = pending.pop()?;
+    }
+}
+
 /// 可见断言的原生 DAG。反向边按登记顺序追加，根保活其中的全部节点。
 #[derive(Default)]
-pub(super) struct FirstOccurrence {
+pub(super) struct AssertionGraph {
     roots: Vec<Z3_ast>,
     // 只在首个锚点查询时分配节点表。仅记录断言的求解器只持有根列表。
     graph: Option<Box<DependencyGraph>>,
@@ -76,12 +106,10 @@ struct DependencyGraph {
     parents: Vec<ParentEdge>,
     opaque: Vec<u32>,
     pending: Vec<u32>,
-    indexed: usize,
 }
 
 struct IndexedNode {
     raw: Z3_ast,
-    first: u32,
     parents: Option<NonZeroU32>,
 }
 
@@ -91,21 +119,10 @@ struct ParentEdge {
     next: Option<NonZeroU32>,
 }
 
-impl FirstOccurrence {
+impl AssertionGraph {
     pub(super) fn add_roots(&mut self, roots: impl IntoIterator<Item = Z3_ast>) {
-        self.roots.extend(roots);
-    }
-
-    pub(super) fn first_possible(&self, anchor: Z3_ast) -> usize {
-        let graph = self.graph.as_ref().expect("查询首次位置前必须已登记可见断言");
-        graph
-            .ids
-            .get(&anchor)
-            .into_iter()
-            .chain(graph.opaque.first())
-            .map(|&id| graph.nodes[id as usize].first as usize)
-            .min()
-            .unwrap_or(graph.indexed)
+        self.roots
+            .extend(roots.into_iter().filter(|root| self.graph.as_ref().is_none_or(|g| !g.ids.contains_key(root))));
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
@@ -119,50 +136,46 @@ impl FirstOccurrence {
 }
 
 impl DependencyGraph {
-    fn index(&mut self, z3: Z3_context, roots: &[Z3_ast]) -> Option<()> {
-        while let Some(&root) = roots.get(self.indexed) {
-            let position = u32::try_from(self.indexed).expect("可见断言位置须能表示为 u32");
-            // 中断时保留当前根的待访问节点，下次从同一条断言继续。
-            if self.pending.is_empty() {
-                self.register(root, position);
+    fn index(&mut self, z3: Z3_context, roots: &mut Vec<Z3_ast>) -> Option<()> {
+        for root in roots.drain(..).rev() {
+            self.register(root);
+        }
+        // 中断时保留待访问节点，恢复后继续登记反向边。
+        while let Some(&id) = self.pending.last() {
+            if stopping() {
+                return None;
             }
-            while let Some(&id) = self.pending.last() {
-                if stopping() {
-                    return None;
-                }
-                self.pending.pop();
-                let raw = self.nodes[id as usize].raw;
-                unsafe {
-                    match ast_children(z3, raw) {
-                        AstChildren::Leaf => (),
-                        AstChildren::Application(app, arity) => {
-                            for i in 0..arity {
-                                let child = self.register(Z3_get_app_arg(z3, app, i), position);
-                                let entry = &mut self.nodes[child as usize].parents;
-                                if entry.is_some_and(|edge| self.parents[edge.get() as usize - 1].parent == id) {
-                                    continue;
-                                }
-                                self.parents.push(ParentEdge { child, parent: id, next: *entry });
-                                let number = u32::try_from(self.parents.len()).expect("依赖边序号须能表示为 u32");
-                                *entry = NonZeroU32::new(number);
+            self.pending.pop();
+            let raw = self.nodes[id as usize].raw;
+            unsafe {
+                match ast_children(z3, raw) {
+                    AstChildren::Leaf => (),
+                    AstChildren::Application(app, arity) => {
+                        for i in 0..arity {
+                            let child = self.register(Z3_get_app_arg(z3, app, i));
+                            let entry = &mut self.nodes[child as usize].parents;
+                            if entry.is_some_and(|edge| self.parents[edge.get() as usize - 1].parent == id) {
+                                continue;
                             }
+                            self.parents.push(ParentEdge { child, parent: id, next: *entry });
+                            let number = u32::try_from(self.parents.len()).expect("依赖边序号须能表示为 u32");
+                            *entry = NonZeroU32::new(number);
                         }
-                        AstChildren::Opaque => self.opaque.push(id),
                     }
+                    AstChildren::Opaque => self.opaque.push(id),
                 }
             }
-            self.indexed += 1;
         }
         Some(())
     }
 
-    fn register(&mut self, raw: Z3_ast, first: u32) -> u32 {
+    fn register(&mut self, raw: Z3_ast) -> u32 {
         match self.ids.entry(raw) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
                 let id = u32::try_from(self.nodes.len()).expect("原生节点序号须能表示为 u32");
                 entry.insert(id);
-                self.nodes.push(IndexedNode { raw, first, parents: None });
+                self.nodes.push(IndexedNode { raw, parents: None });
                 self.pending.push(id);
                 id
             }
@@ -180,7 +193,7 @@ impl DependencyGraph {
 }
 
 pub(super) struct AnchorProjection {
-    graph: Rc<RefCell<FirstOccurrence>>,
+    graph: Rc<RefCell<AssertionGraph>>,
     // 仅保留通向锚点的节点，均由已登记的断言或臂条件保活。
     affected: ahash::AHashSet<Z3_ast>,
     indexed: usize,
@@ -202,7 +215,7 @@ pub(super) enum ProjectionPurpose {
 }
 
 impl AnchorProjection {
-    pub(super) fn new(graph: Rc<RefCell<FirstOccurrence>>) -> Self {
+    pub(super) fn new(graph: Rc<RefCell<AssertionGraph>>) -> Self {
         Self { graph, affected: Default::default(), indexed: 0, edges: 0, opaque: 0 }
     }
 
@@ -214,14 +227,14 @@ impl AnchorProjection {
     }
 
     pub(super) fn index_dependencies(&mut self, anchor: &Ast, probe: &Ast) -> Option<()> {
-        if self.indexed == self.graph.borrow().roots.len() {
-            return Some(());
-        }
         let ctx = anchor.ctx;
         let z3 = ctx.z3_ctx;
         let graph = Rc::clone(&self.graph);
         let mut state = graph.borrow_mut();
-        let FirstOccurrence { roots, graph } = &mut *state;
+        let AssertionGraph { roots, graph } = &mut *state;
+        if roots.is_empty() && graph.as_ref().is_none_or(|g| g.pending.is_empty() && self.indexed == g.nodes.len()) {
+            return Some(());
+        }
         let graph = graph.get_or_insert_with(Box::default);
         graph.index(z3, roots)?;
         let mut pending = Vec::new();
@@ -265,7 +278,7 @@ impl AnchorProjection {
                 }
             }
         }
-        self.indexed = graph.indexed;
+        self.indexed = graph.nodes.len();
         self.edges = graph.parents.len();
         self.opaque = graph.opaque.len();
         Some(())

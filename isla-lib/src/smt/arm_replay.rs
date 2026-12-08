@@ -40,6 +40,7 @@ struct EventReplayMeta {
     input_start: usize,
     input_end: usize,
     has_floating_point: bool,
+    opaque_inputs: bool,
 }
 
 #[derive(Debug)]
@@ -55,6 +56,7 @@ impl TraceHeadReplayCache {
         let events = events
             .map(|event| {
                 let input_start = inputs.len();
+                let mut opaque_inputs = false;
                 let has_floating_point = match event {
                     Event::Smt(Def::DefineConst(_, exp), ..) => Some(exp),
                     Event::Smt(Def::Assert(exp), attrs, _) if attrs.is_abbreviation() => {
@@ -71,6 +73,7 @@ impl TraceHeadReplayCache {
                         let mut has_floating_point = false;
                         for term in exp.subexpressions() {
                             has_floating_point |= term.is_floating_point_operation();
+                            opaque_inputs |= matches!(term, Exp::App(..));
                             if let Exp::Var(input) = term {
                                 if seen.insert(*input) {
                                     inputs.push(*input);
@@ -82,7 +85,7 @@ impl TraceHeadReplayCache {
                     },
                 );
                 let input_end = inputs.len();
-                EventReplayMeta { input_start, input_end, has_floating_point }
+                EventReplayMeta { input_start, input_end, has_floating_point, opaque_inputs }
             })
             .collect();
         Self { events, inputs: inputs.into() }
@@ -114,10 +117,10 @@ impl TraceHeadReplayCache {
                     }
                     .then(|| {
                         if range.is_empty() {
-                            DefinitionInputs::Local(Box::default())
+                            DefinitionInputs::Local(Box::default(), meta.opaque_inputs)
                         } else {
                             let symbols = Rc::clone(cached_inputs.get_or_init(|| Rc::new(Arc::clone(&self.inputs))));
-                            DefinitionInputs::Replay { symbols, range }
+                            DefinitionInputs::Replay { symbols, range, opaque: meta.opaque_inputs }
                         }
                     });
                     (Some(EntryExpression { exp, has_floating_point: meta.has_floating_point, direct_inputs }), inputs)

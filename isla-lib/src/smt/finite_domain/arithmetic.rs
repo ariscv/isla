@@ -1049,7 +1049,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let ast = if matches!(reduced, Cow::Borrowed(_)) {
                 let mut cache = prefix.index.projection.borrow_mut();
                 if is_guard {
-                    prefix.index.asts.get(cache.guards[index - ordinary])
+                    prefix.index.asts.get(cache.guards[index - ordinary].expect("联合投影必须已翻译全部守卫"))
                 } else {
                     prefix.projection_assertion(self, &mut cache, index, exp)
                 }
@@ -1068,7 +1068,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 (reachable, dependencies)
             });
             let Some(mask) = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx) else { return Ok(None) };
-            let inputs = direct_inputs(reduced.as_ref());
+            let (inputs, _) = direct_inputs(reduced.as_ref());
             // 原生化简可能消去了输入，原始定义的依赖也参与判定。
             let depends = mask != 0
                 || inputs.iter().any(|sym| {

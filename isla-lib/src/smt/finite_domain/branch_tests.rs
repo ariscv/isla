@@ -102,17 +102,17 @@ fn branch_prefix_filters_and_reuses_candidate_checks() {
     let (new, before, cold) = run(&s, eq(x, 32));
     assert_eq!(new, Some(false));
     assert_eq!(before, [258 * 16, 259 * 16, 32]);
-    assert_eq!(cold, [258, 16, 16]);
+    assert_eq!(cold, [1, 16, 16]);
     // 不同谓词同一锚点，原有正反谓词缓存本身不能命中。
     assert_eq!(run(&s, eq(x, 33)).2, [0, 16, 16]);
     let (_, _, other_anchor) = run(&s, eq(y, 3));
-    assert_eq!(other_anchor[0], 0);
+    assert_eq!(other_anchor[0], 1);
     assert_eq!(run(&s, not(eq(y, 3))).0, Some(true));
-    // 新增无关断言后只判一次相关性，旧相关断言和候选排除结论可复用。
+    // 新增无关断言只参加逻辑依赖筛选，旧相关断言和候选排除结论可复用。
     s.assert(Exp::Bool(true));
     let (answer, growth) = measured(|| s.finite_domain_bool(&eq(x, 34)));
     assert_eq!(answer, Some(false));
-    assert_eq!(growth[0], 1);
+    assert_eq!(growth[0], 0);
     assert_eq!((growth[1], growth[2]), (16, 16), "增量前缀的代入与结构判定次数");
     // 后加相关约束仍须逐候选判断。x=1 被排除后，两侧都与参照一致。
     s.assert(not(eq(x, 1)));
@@ -313,7 +313,7 @@ fn candidate_exclusion_skips_assertions_with_an_independent_witness() {
     let anchor = s.translate_exp(&Exp::Var(x));
     let query = |s: &Solver<B64>, v| {
         let p = PathConditions::new(s).unwrap();
-        p.excludes_branch_candidate(s, &anchor, &Ast::mk_bv_u64(&ctx, 8, v))
+        p.excludes_branch_candidate(s, &p.branch_anchor(s, &anchor), &Ast::mk_bv_u64(&ctx, 8, v))
     };
     let before = STRUCTURAL_BOOLS.get();
     for v in 0..32 {

@@ -93,14 +93,21 @@ fn resolve_guard<'a, 'prefix: 'a, B: BV>(
     }
 }
 
-fn direct_inputs(exp: &Exp<Sym>) -> Box<[Sym]> {
+fn direct_inputs(exp: &Exp<Sym>) -> (Box<[Sym]>, bool) {
     let mut seen = ahash::AHashSet::new();
-    exp.subexpressions()
+    let mut opaque = false;
+    let inputs = exp
+        .subexpressions()
         .filter_map(|exp| match exp {
             Exp::Var(sym) if seen.insert(*sym) => Some(*sym),
+            Exp::App(..) => {
+                opaque = true;
+                None
+            }
             _ => None,
         })
-        .collect()
+        .collect();
+    (inputs, opaque)
 }
 
 fn implies_equality<B: BV>(
@@ -686,7 +693,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }));
             }
             let Some(candidates) = &mut prepared[index] else { continue };
-            let anchor = self.translate_exp(subject);
+            let ast = self.translate_exp(subject);
+            let anchor = prefix.branch_anchor(self, &ast);
             let mut result = None;
             let mut undecided = false;
             let mut anchor_dependency = None;
@@ -696,19 +704,29 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     return None;
                 }
                 let value = self.translate_exp(&candidate.value);
-                if *candidate.excluded.get_or_insert_with(|| prefix.excludes_branch_candidate(self, &anchor, &value)) {
+                let excluded = match candidate.excluded {
+                    Some(excluded) => excluded,
+                    None => {
+                        let excluded = prefix.excludes_branch_candidate(self, &anchor, &value);
+                        if stopping() {
+                            return None;
+                        }
+                        *candidate.excluded.insert(excluded)
+                    }
+                };
+                if excluded {
                     continue;
                 }
                 let depends_on_anchor = match anchor_dependency {
                     Some(found) => found,
                     None => {
-                        let found = projection::may_contain_anchor(&predicate, &anchor)?;
+                        let found = projection::may_contain_anchor(&predicate, &ast)?;
                         anchor_dependency = Some(found);
                         found
                     }
                 };
                 let truth = if depends_on_anchor {
-                    predicate.substitute(&anchor, &value)?.structural_bool()
+                    predicate.substitute(&ast, &value)?.structural_bool()
                 } else {
                     *independent_truth.get_or_insert_with(|| predicate.clone().structural_bool())
                 };
@@ -1181,7 +1199,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .iter()
             .rev()
             .map(|&index| (assertions[index].unwrap(), false))
-            .chain(guards.iter().map(|&key| (key, true)))
+            .chain(guards.iter().map(|key| (key.expect("完整投影必须已翻译全部守卫"), true)))
         {
             let facts = if is_guard { &mut *active } else { &mut *ordinary };
             if stopping() {

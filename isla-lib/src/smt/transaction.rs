@@ -430,7 +430,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.transaction_condition_scopes.push(scope);
             self.transaction_conditions.push(self.savepoints.last().unwrap().guard.clone().unwrap());
             if let Some(prefix) = &mut self.finite_prefix {
-                prefix.guards_changed(self.transaction_conditions.len());
+                prefix.push_guard(self.transaction_conditions.last().unwrap());
             }
         }
         token
@@ -607,7 +607,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.transaction_condition_scopes.push(deferred_ast);
         self.transaction_conditions.push(condition.clone());
         if let Some(prefix) = &mut self.finite_prefix {
-            prefix.guards_changed(self.transaction_conditions.len());
+            prefix.push_guard(condition);
         }
         let depth = self.transaction_depth();
         let events_len = self.transaction_events.len();

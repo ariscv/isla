@@ -69,9 +69,12 @@ fn finite_domain_witness_short_circuit_skips_single_assertion_simplification() {
     let prefix = PathConditions::new(&solver).unwrap();
 
     let before = AST_SIMPLIFY_CALLS.get();
-    assert!(!prefix.excludes_branch_candidate(&solver, &anchor, &one));
+    assert!(!prefix.excludes_branch_candidate(&solver, &prefix.branch_anchor(&solver, &anchor), &one));
     assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0, "复杂断言有真值见证");
-    assert!(prefix.excludes_branch_candidate(&solver, &anchor, &zero), "断言代入零后恒假");
+    assert!(
+        prefix.excludes_branch_candidate(&solver, &prefix.branch_anchor(&solver, &anchor), &zero),
+        "断言代入零后恒假"
+    );
 }
 
 #[test]
@@ -90,7 +93,7 @@ fn finite_domain_witness_short_circuit_preserves_joint_contradictions() {
     let prefix = PathConditions::new(&solver).unwrap();
 
     let before = AST_SIMPLIFY_CALLS.get();
-    assert!(!prefix.excludes_branch_candidate(&solver, &anchor, &one));
+    assert!(!prefix.excludes_branch_candidate(&solver, &prefix.branch_anchor(&solver, &anchor), &one));
     assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0, "两条断言各自有真值见证");
     assert_eq!(
         solver.project_finite_values(&prefix, x, x, vec![bits64(1, 8)]),
@@ -125,7 +128,7 @@ fn anchor_projection_visits_each_native_node_once() {
     let root = shared.mk_or(&shared.mk_not());
     let value = Ast::mk_bool(&ctx, false);
     let asts = prefix_index::ProjectionAsts::new(&ctx);
-    let graph = Rc::new(RefCell::new(projection::FirstOccurrence::default()));
+    let graph = Rc::new(RefCell::new(projection::AssertionGraph::default()));
     let mut projection = AnchorProjection::new(Rc::clone(&graph));
 
     let before = projection::AST_CHILDREN_VISITS.get();
@@ -166,7 +169,7 @@ fn anchor_projection_preserves_both_parents_of_a_shared_subgraph() {
     assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 3, "首次命中锚点即结束遍历");
     assert_eq!(projection::may_contain_anchor(&left, &right_input), Some(false));
 
-    let graph = Rc::new(RefCell::new(projection::FirstOccurrence::default()));
+    let graph = Rc::new(RefCell::new(projection::AssertionGraph::default()));
     graph.borrow_mut().add_roots([root.z3_ast]);
     let before = projection::AST_CHILDREN_VISITS.get();
     let mut first = AnchorProjection::new(Rc::clone(&graph));
@@ -347,6 +350,7 @@ fn ground_branch_exclusions_preserve_candidate_order() {
     let result = candidate_fixture(|solver, x, _, _| {
         let prefix = PathConditions::new(solver).unwrap();
         let anchor = solver.translate_exp(&Var(x));
+        let anchor = prefix.branch_anchor(solver, &anchor);
         let before = STRUCTURAL_BOOLS.get();
         let excluded = [1, 2].map(|n| {
             let value = Ast::mk_bv_u64(solver.ctx, 8, n);

@@ -50,7 +50,7 @@ fn branch_sparse_rebuild_shares_neighbouring_assertions() {
     });
     assert_eq!(PROJECT_SUBSTITUTIONS.get(), 32);
     PROJECT_SUBSTITUTIONS.set(0);
-    assert_eq!(prefix.excludes_branch_candidate(&solver, &anchor, &candidate), old);
+    assert_eq!(prefix.excludes_branch_candidate(&solver, &prefix.branch_anchor(&solver, &anchor), &candidate), old);
     assert_eq!(PROJECT_SUBSTITUTIONS.get(), 0, "共享相邻断言的整式代入次数");
 }
 
@@ -326,14 +326,14 @@ fn ordinary_prefix_survives_guards_and_rechecks_replaced_suffix() {
         let prefix = PathConditions::new(solver).unwrap();
         let anchor = solver.translate_exp(&Var(x));
         let value = Ast::mk_bv_u64(&ctx, 8, 1);
-        prefix.excludes_branch_candidate(solver, &anchor, &value)
+        prefix.excludes_branch_candidate(solver, &prefix.branch_anchor(solver, &anchor), &value)
     };
     assert!(!check(&solver));
     PROJECT_TRANSLATIONS.set(0);
     STRUCTURAL_BOOLS.set(0);
     let inner = solver.start_transaction_with_guard(Some(Var(g)));
     assert!(!check(&solver));
-    assert_eq!(PROJECT_TRANSLATIONS.get(), 1, "只翻译新增守卫");
+    assert_eq!(PROJECT_TRANSLATIONS.get(), 0, "独立的新增守卫无需翻译");
     assert_eq!(STRUCTURAL_BOOLS.get(), 0, "守卫切换不重新检查普通断言");
     let prefix = PathConditions::new(&solver).unwrap();
     let anchor = solver.translate_exp(&Var(x));
@@ -913,6 +913,83 @@ fn projection_rechecks_extract_after_ite_reference_counts_change() {
 }
 
 #[test]
+fn surviving_branch_candidate_does_not_translate_independent_assertions() {
+    for no_smt in [false, true] {
+        let mut config = native_config();
+        config.solver_options.no_smt = no_smt;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, info);
+        let y = solver.declare_bitvector(8, info);
+        let kind = solver.get_enum(Name::from_u32(900), 2);
+        let first = Enum(kind.first_member());
+        let second = Enum(EnumMember { enum_id: kind, member: 1 });
+        let mut choice = first.clone();
+        for layer in 0..300 {
+            let guard = And(Box::new(eq(y, 7)), Box::new(Not(Box::new(eq(y, 8 + layer % 2)))));
+            choice = Ite(Box::new(guard), Box::new(second.clone()), Box::new(choice));
+        }
+
+        solver.with_deferred_region_queries(|solver| {
+            let root = solver.start_transaction();
+            let unrelated = solver.define_const(Eq(Box::new(choice), Box::new(second)), info);
+            solver.assert(Not(Box::new(Var(unrelated))));
+            solver.assert(eq(x, 5));
+            let anchor = solver.translate_exp(&Var(x));
+            let values = [5, 6].map(|n| Ast::mk_bv_u64(&ctx, 8, n));
+            let check = |solver: &Solver<B64>| {
+                let prefix = PathConditions::new(solver).unwrap();
+                let anchor = prefix.branch_anchor(solver, &anchor);
+                values.each_ref().map(|value| prefix.excludes_branch_candidate(solver, &anchor, value))
+            };
+            let before = PROJECT_TRANSLATIONS.get();
+            assert_eq!(check(solver), [false, true]);
+            assert_eq!(PROJECT_TRANSLATIONS.get() - before, 1);
+
+            let active = solver.start_transaction_with_guard(Some(eq(x, 6)));
+            assert_eq!(check(solver), [true, true]);
+            solver.rollback_transaction(active);
+            assert_eq!(check(solver), [false, true]);
+
+            let before = AST_SIMPLIFY_CALLS.get();
+            solver.translate_exp(&Var(unrelated));
+            assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 1, "无关定义仍待首次读取");
+
+            for (guard, expected) in [(None, [false, true]), (Some(eq(x, 6)), [true, true]), (None, [false, true])] {
+                let active = guard.map(|guard| solver.start_transaction_with_guard(Some(guard)));
+                let prefix = PathConditions::new(solver).unwrap();
+                let full = values.each_ref().map(|value| {
+                    prefix.assertions().any(|exp| {
+                        let (unchanged, truth, _) =
+                            reference_narrow(&solver.translate_exp(exp), &[(anchor.z3_ast, value.z3_ast)]);
+                        !unchanged && truth == Some(false)
+                    })
+                });
+                assert_eq!(full, expected);
+                if let Some(active) = active {
+                    solver.rollback_transaction(active);
+                }
+            }
+
+            let derived = solver.define_const(Bvadd(Box::new(Var(x)), Box::new(bits64(1, 8))), info);
+            let alias = solver.define_const(Var(derived), info);
+            solver.assert(eq(alias, 6));
+            let ast = solver.translate_exp(&Var(derived));
+            let prefix = PathConditions::new(solver).unwrap();
+            let anchor = prefix.branch_anchor(solver, &ast);
+            let before = PROJECT_TRANSLATIONS.get();
+            assert_eq!(
+                [6, 7].map(|n| prefix.excludes_branch_candidate(solver, &anchor, &Ast::mk_bv_u64(&ctx, 8, n))),
+                [false, true]
+            );
+            assert_eq!(PROJECT_TRANSLATIONS.get() - before, 1, "通过派生锚点核实跨定义的依赖");
+            solver.rollback_transaction(root);
+        });
+    }
+}
+
+#[test]
 fn loop_slice_branch_projection_skips_incompatible_assertion_and_restores_it() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -931,14 +1008,14 @@ fn loop_slice_branch_projection_skips_incompatible_assertion_and_restores_it() {
         let later = solver.start_transaction_with_guard(Some(eq(n, 2)));
         solver.mark_loop_slice();
         let prefix = PathConditions::new(solver).unwrap();
-        assert!(!prefix.excludes_branch_candidate(solver, &anchor, &value));
+        assert!(!prefix.excludes_branch_candidate(solver, &prefix.branch_anchor(solver, &anchor), &value));
         assert!(prefix.index.projection.borrow().assertions[0].is_none());
         solver.rollback_transaction(later);
 
         let earlier = solver.start_transaction_with_guard(Some(eq(n, 1)));
         solver.mark_loop_slice();
         let prefix = PathConditions::new(solver).unwrap();
-        prefix.excludes_branch_candidate(solver, &anchor, &value);
+        prefix.excludes_branch_candidate(solver, &prefix.branch_anchor(solver, &anchor), &value);
         assert!(
             matches!(prefix.index.projection.borrow().assertions.as_slice(), [Some(_)]),
             "恢复分段后缓存中恰有一条已翻译的断言"
@@ -1007,7 +1084,9 @@ fn ordinary_anchor_queries_reuse_the_shared_dag_across_anchors_and_appends() {
     solver.assert(shared.clone());
     let check = |solver: &Solver<'_, B64>, sym, value| {
         let prefix = PathConditions::new(solver).unwrap();
-        prefix.excludes_branch_candidate(solver, &solver.translate_exp(&Var(sym)), &Ast::mk_bv_u64(&ctx, 8, value))
+        let ast = solver.translate_exp(&Var(sym));
+        let anchor = prefix.branch_anchor(solver, &ast);
+        prefix.excludes_branch_candidate(solver, &anchor, &Ast::mk_bv_u64(&ctx, 8, value))
     };
     assert!(!check(&solver, x, 2));
     let before = projection::AST_CHILDREN_VISITS.get();
@@ -1276,7 +1355,9 @@ fn new_anchor_skips_the_independent_ordinary_prefix() {
     }
     let check = |solver: &Solver<'_, B64>, anchor, value| {
         let prefix = PathConditions::new(solver).unwrap();
-        prefix.excludes_branch_candidate(solver, &solver.translate_exp(&Var(anchor)), &Ast::mk_bv_u64(&ctx, 8, value))
+        let ast = solver.translate_exp(&Var(anchor));
+        let anchor = prefix.branch_anchor(solver, &ast);
+        prefix.excludes_branch_candidate(solver, &anchor, &Ast::mk_bv_u64(&ctx, 8, value))
     };
     assert!(!check(&solver, old, 1));
     let inner = solver.start_transaction();
