@@ -93,21 +93,25 @@ fn resolve_guard<'a, 'prefix: 'a, B: BV>(
     }
 }
 
-fn direct_inputs(exp: &Exp<Sym>) -> (Box<[Sym]>, bool) {
-    let mut seen = ahash::AHashSet::new();
-    let mut opaque = false;
-    let inputs = exp
-        .subexpressions()
-        .filter_map(|exp| match exp {
-            Exp::Var(sym) if seen.insert(*sym) => Some(*sym),
-            Exp::App(..) => {
-                opaque = true;
-                None
+fn append_direct_inputs(exp: &Exp<Sym>, inputs: &mut Vec<Sym>) -> std::ops::Range<usize> {
+    const LINEAR_INPUT_LIMIT: usize = 32;
+    let start = inputs.len();
+    let mut seen: Option<ahash::AHashSet<Sym>> = None;
+    // 函数应用的实参由子表达式遍历覆盖。函数声明与自由常量声明分别绑定。
+    for term in exp.subexpressions() {
+        let Exp::Var(sym) = term else { continue };
+        let new = match &mut seen {
+            Some(seen) => seen.insert(*sym),
+            None => !inputs[start..].contains(sym),
+        };
+        if new {
+            inputs.push(*sym);
+            if inputs.len() - start == LINEAR_INPUT_LIMIT {
+                seen = Some(inputs[start..].iter().copied().collect());
             }
-            _ => None,
-        })
-        .collect();
-    (inputs, opaque)
+        }
+    }
+    start..inputs.len()
 }
 
 fn implies_equality<B: BV>(
@@ -1178,7 +1182,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             bool_atoms.push(negative);
         }
         let mut cache = prefix.index.projection.borrow_mut();
-        prefix.translate_projection_suffix(self, &mut cache);
+        if prefix.translate_projection_suffix(self, &mut cache).is_none() {
+            return FiniteDomain::Unknown;
+        }
         let ProjectionCache {
             assertions,
             visible_assertions,

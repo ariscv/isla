@@ -2,6 +2,7 @@ use super::scalar::{ArmFacts, ScalarLayout};
 use super::*;
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
+use std::ops::Range;
 use std::rc::Rc;
 
 pub(in crate::smt) const BUFFERED: usize = usize::MAX;
@@ -17,28 +18,23 @@ const UNBOUND: Position = Position(BUFFERED, usize::MAX);
 type GuardBounds = HashMap<Sym, Option<Arc<Vec<Exp<Sym>>>>>;
 
 pub(in crate::smt) enum DefinitionInputs {
-    Local(Box<[Sym]>, bool),
-    Replay { symbols: Rc<Arc<[Sym]>>, range: std::ops::Range<usize>, opaque: bool },
+    Local(Box<[Sym]>),
+    Replay { symbols: Rc<Arc<[Sym]>>, range: Range<usize> },
 }
 
 impl DefinitionInputs {
     fn local(exp: &Exp<Sym>) -> Self {
-        let (inputs, opaque) = direct_inputs(exp);
-        Self::Local(inputs, opaque)
-    }
-
-    fn opaque(&self) -> bool {
-        match self {
-            Self::Local(_, opaque) | Self::Replay { opaque, .. } => *opaque,
-        }
+        let mut inputs = Vec::new();
+        append_direct_inputs(exp, &mut inputs);
+        Self::Local(inputs.into_boxed_slice())
     }
 }
 
 impl AsRef<[Sym]> for DefinitionInputs {
     fn as_ref(&self) -> &[Sym] {
         match self {
-            Self::Local(inputs, _) => inputs,
-            Self::Replay { symbols, range, .. } => &symbols[range.clone()],
+            Self::Local(inputs) => inputs,
+            Self::Replay { symbols, range } => &symbols[range.clone()],
         }
     }
 }
@@ -134,12 +130,28 @@ struct UserEdge {
     previous: u32,
 }
 
+#[derive(Default)]
+struct AssertionInputs {
+    symbols: Vec<Sym>,
+    ranges: Vec<Range<usize>>,
+}
+
+impl AssertionInputs {
+    fn push(&mut self, exp: &Exp<Sym>) {
+        self.ranges.push(append_direct_inputs(exp, &mut self.symbols));
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.ranges.truncate(len);
+        self.symbols.truncate(self.ranges.last().map_or(0, |range| range.end));
+    }
+}
+
 pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
     pub(super) layouts: ahash::AHashMap<Sym, ScalarLayout>,
     symbols: Vec<Position>,
     definition_inputs: Vec<Option<DefinitionInputs>>,
-    opaque_definitions: ahash::AHashSet<Sym>,
     user_heads: Vec<u32>,
     user_edges: Vec<UserEdge>,
     affected_definitions: RefCell<Option<AffectedDefinitions>>,
@@ -151,8 +163,8 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     bounds: RefCell<HashMap<Sym, (usize, Bound)>>,
     guard_bounds: RefCell<Vec<GuardBounds>>,
     assertions: Vec<Position>,
-    assertion_inputs: Vec<Option<Box<[Sym]>>>,
-    guard_inputs: Vec<Option<Box<[Sym]>>>,
+    assertion_inputs: AssertionInputs,
+    guard_inputs: AssertionInputs,
     bound_index: bound_index::BoundIndex,
     guard_shapes: ahash::AHashMap<Sym, [bound_index::Shape; 2]>,
     slice_exclusions: HashMap<Slice, Vec<(Position, B64)>>,
@@ -229,6 +241,7 @@ pub(super) struct ProjectionCache {
 thread_local! {
     pub(super) static ORDINARY_ANCHOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DEFINITION_DEPENDENCY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static AFTER_SPARSE_GUARD: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -526,7 +539,6 @@ impl<'ctx> PrefixIndex<'ctx> {
             layouts: Default::default(),
             symbols: Default::default(),
             definition_inputs: Default::default(),
-            opaque_definitions: Default::default(),
             user_heads: Default::default(),
             user_edges: Default::default(),
             affected_definitions: RefCell::default(),
@@ -537,8 +549,8 @@ impl<'ctx> PrefixIndex<'ctx> {
             bounds: Default::default(),
             guard_bounds: RefCell::default(),
             assertions: Vec::new(),
-            assertion_inputs: Vec::new(),
-            guard_inputs: Vec::new(),
+            assertion_inputs: Default::default(),
+            guard_inputs: Default::default(),
             bound_index: Default::default(),
             guard_shapes: Default::default(),
             slice_exclusions: Default::default(),
@@ -554,9 +566,6 @@ impl<'ctx> PrefixIndex<'ctx> {
 
     fn record_inputs(&mut self, output: Sym, inputs: DefinitionInputs) {
         self.affected_definitions.get_mut().take();
-        if inputs.opaque() || inputs.as_ref().iter().any(|sym| self.opaque_input(*sym)) {
-            self.opaque_definitions.insert(output);
-        }
         for &input in inputs.as_ref() {
             let id = input.id as usize;
             if id >= self.user_heads.len() {
@@ -577,7 +586,6 @@ impl<'ctx> PrefixIndex<'ctx> {
 
     fn remove_inputs(&mut self, output: Sym) {
         self.affected_definitions.get_mut().take();
-        self.opaque_definitions.remove(&output);
         let inputs = self.definition_inputs[output.id as usize].take().expect("定义必须已登记直接输入");
         // 定义依事件顺序追加，每个定义的边依直接输入顺序追加。
         for input in inputs.as_ref().iter().rev() {
@@ -587,16 +595,6 @@ impl<'ctx> PrefixIndex<'ctx> {
             assert_eq!(*head as usize, self.user_edges.len(), "撤销的反向用户边必须位于链头");
             *head = edge.previous;
         }
-    }
-
-    fn opaque_input(&self, sym: Sym) -> bool {
-        !self.has_binding(sym) || self.opaque_definitions.contains(&sym)
-    }
-
-    // 缺少完整输入的根必须参与原生依赖判断。
-    fn assertion_inputs(&self, exp: &Exp<Sym>) -> Option<Box<[Sym]>> {
-        let (inputs, opaque) = direct_inputs(exp);
-        (!opaque && !inputs.iter().any(|sym| self.opaque_input(*sym))).then_some(inputs)
     }
 
     #[cfg(test)]
@@ -697,7 +695,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             self.domains.get_mut().clear();
             self.bound_index.push(shape);
             self.assertions.push(position);
-            self.assertion_inputs.push(self.assertion_inputs(exp));
+            self.assertion_inputs.push(exp);
         } else {
             return;
         }
@@ -726,7 +724,8 @@ impl<'ctx> PrefixIndex<'ctx> {
         let first = Position(segment, start);
         self.assertions.truncate(self.assertions.partition_point(|position| *position < first));
         self.assertion_inputs.truncate(self.assertions.len());
-        shrink_sparse_capacity(&mut self.assertion_inputs);
+        shrink_sparse_capacity(&mut self.assertion_inputs.ranges);
+        shrink_sparse_capacity(&mut self.assertion_inputs.symbols);
         self.bound_index.truncate(self.assertions.len());
         if segment != BUFFERED {
             self.slice_exclusions.retain(|_, facts| {
@@ -839,15 +838,15 @@ impl<'ctx> PrefixIndex<'ctx> {
         // 分类读取已有绑定和断言，生成的形状直接写入取出的上界索引。
         let mut bounds = std::mem::take(&mut self.bound_index);
         bounds.truncate(retained);
+        let mut inputs = std::mem::take(&mut self.assertion_inputs);
+        inputs.truncate(retained);
         let view = PathConditions::from_parts(self, TraceEvents::new(trace), buffered, &[]);
-        let mut inputs = Vec::with_capacity(self.assertions.len() - retained);
         for i in retained..self.assertions.len() {
             let exp = view.ordinary_assertion(i);
             bounds.push(bound_index::classify(exp, &view, false));
-            inputs.push(self.assertion_inputs(exp));
+            inputs.push(exp);
         }
-        self.assertion_inputs.truncate(retained);
-        self.assertion_inputs.extend(inputs);
+        self.assertion_inputs = inputs;
         self.bound_index = bounds;
     }
 
@@ -876,7 +875,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 
     pub(in crate::smt) fn push_guard(&mut self, guard: &Exp<Sym>) {
-        self.guard_inputs.push(self.assertion_inputs(guard));
+        self.guard_inputs.push(guard);
         self.clear_guard_caches();
     }
 
@@ -1004,13 +1003,12 @@ impl<'ctx> PrefixIndex<'ctx> {
                 std::mem::size_of_val(&**inputs) + map_bytes::<Sym, ()>(affected.capacity())
             })
             + self.definition_inputs.capacity() * size_of::<Option<DefinitionInputs>>()
-            + map_bytes::<Sym, ()>(self.opaque_definitions.capacity())
             + self
                 .definition_inputs
                 .iter()
                 .flatten()
                 .map(|inputs| match inputs {
-                    DefinitionInputs::Local(inputs, _) => std::mem::size_of_val(&**inputs),
+                    DefinitionInputs::Local(inputs) => std::mem::size_of_val(&**inputs),
                     DefinitionInputs::Replay { .. } => 0,
                 })
                 .sum::<usize>()
@@ -1031,8 +1029,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             + [&self.assertion_inputs, &self.guard_inputs]
                 .into_iter()
                 .map(|inputs| {
-                    inputs.capacity() * size_of::<Option<Box<[Sym]>>>()
-                        + inputs.iter().flatten().map(|inputs| std::mem::size_of_val(&**inputs)).sum::<usize>()
+                    inputs.ranges.capacity() * size_of::<Range<usize>>() + inputs.symbols.capacity() * size_of::<Sym>()
                 })
                 .sum::<usize>()
             + self.bool_symbols.capacity() * size_of::<(Position, Sym)>()
@@ -1275,7 +1272,11 @@ impl<'a, B: BV> PathConditions<'a, B> {
         cache.guards.resize(self.guards.len(), None);
     }
 
-    pub(super) fn translate_projection_suffix(&self, solver: &Solver<'_, B>, cache: &mut ProjectionCache) {
+    pub(super) fn translate_projection_suffix(
+        &self,
+        solver: &Solver<'_, B>,
+        cache: &mut ProjectionCache,
+    ) -> Option<()> {
         self.prepare_projection_scope(solver, cache);
         let previous = cache.visible_assertions.len();
         for index in cache.complete_assertions..self.index.assertions.len() {
@@ -1283,7 +1284,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
             if cache.loop_slice.is_some() && solver.assertion_excluded_by_loop_slice(exp) {
                 continue;
             }
-            self.projection_key(solver, &mut cache.assertions[index], exp, false);
+            self.projection_key(solver, &mut cache.assertions[index], exp);
             cache.visible_assertions.push(index);
         }
         cache
@@ -1293,7 +1294,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
             .borrow_mut()
             .add_roots(cache.visible_assertions[previous..].iter().map(|&i| cache.assertions[i].unwrap()));
         cache.complete_assertions = cache.assertions.len();
-        self.translate_projection_guards(solver, cache);
+        self.translate_projection_guards(solver, cache)
     }
 
     pub(super) fn projection_assertion(
@@ -1305,36 +1306,43 @@ impl<'a, B: BV> PathConditions<'a, B> {
     ) -> Ast<'_> {
         cache.assertions.resize(self.index.assertions.len(), None);
         let entry = &mut cache.assertions[self.index.assertions.len() - 1 - reverse_index];
-        let key = self.projection_key(solver, entry, exp, false);
+        let key = self.projection_key(solver, entry, exp);
         self.index.asts.get(key)
     }
 
-    fn projection_key(
+    fn projection_key(&self, solver: &Solver<'_, B>, entry: &mut Option<Z3_ast>, exp: &Exp<Sym>) -> Z3_ast {
+        *entry.get_or_insert_with(|| self.index.asts.keep_stable(solver.translate_projection_assertion(exp)))
+    }
+
+    fn projection_guard(
         &self,
         solver: &Solver<'_, B>,
         entry: &mut Option<Z3_ast>,
-        exp: &Exp<Sym>,
-        is_guard: bool,
+        guard: &Exp<Sym>,
+        graph: &RefCell<projection::AssertionGraph>,
     ) -> Z3_ast {
         *entry.get_or_insert_with(|| {
-            let ast = solver.translate_projection_assertion(exp);
-            if is_guard {
-                self.index.asts.keep(ast)
-            } else {
-                self.index.asts.keep_stable(ast)
-            }
+            let key = self.index.asts.keep(solver.translate_projection_assertion(guard));
+            // 恢复时会略过已有 AST 的槽位，发布槽位之前必须登记依赖图根。
+            graph.borrow_mut().add_roots([key]);
+            key
         })
     }
 
-    pub(super) fn translate_projection_guards(&self, solver: &Solver<'_, B>, cache: &mut ProjectionCache) {
+    pub(super) fn translate_projection_guards(
+        &self,
+        solver: &Solver<'_, B>,
+        cache: &mut ProjectionCache,
+    ) -> Option<()> {
         cache.guards.resize(self.guards.len(), None);
-        let translated = cache.guards.iter_mut().zip(self.guards).filter_map(|(entry, guard)| {
-            if entry.is_some() {
+        let graph = &cache.active.anchors.graph;
+        for (entry, guard) in cache.guards.iter_mut().zip(self.guards) {
+            if stopping() {
                 return None;
             }
-            Some(self.projection_key(solver, entry, guard, true))
-        });
-        cache.active.anchors.graph.borrow_mut().add_roots(translated);
+            self.projection_guard(solver, entry, guard, graph);
+        }
+        Some(())
     }
 
     pub(super) fn scalar_proof_prefix(&self, sym: Sym, savepoint: usize) -> Option<usize> {
@@ -1418,20 +1426,19 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 Some(BranchCheck::Checked(count)) => *count,
                 None => 0,
             };
-            assert_eq!(roots.len(), inputs.len(), "断言输入必须与作用域中的位置对齐");
+            assert_eq!(roots.len(), inputs.ranges.len(), "断言输入必须与作用域中的位置对齐");
             if facts.indexed < roots.len() {
                 let affected =
                     affected.get_or_init(|| candidate.required_input.map(|sym| self.affected_definitions([sym])));
                 let mut selected = Vec::new();
-                for (index, (entry, inputs)) in roots.iter_mut().zip(inputs).enumerate().skip(facts.indexed) {
+                for (index, (entry, range)) in roots.iter_mut().zip(&inputs.ranges).enumerate().skip(facts.indexed) {
                     if stopping() {
                         return false;
                     }
                     // 任何包含锚点的根都必须包含这个已核实的自由输入。
                     if affected
                         .as_ref()
-                        .zip(inputs.as_deref())
-                        .is_some_and(|(affected, inputs)| !inputs.iter().any(|sym| affected.contains(sym)))
+                        .is_some_and(|affected| !inputs.symbols[range.clone()].iter().any(|sym| affected.contains(sym)))
                     {
                         continue;
                     }
@@ -1439,11 +1446,23 @@ impl<'a, B: BV> PathConditions<'a, B> {
                     if !is_guard && loop_slice.is_some() && solver.assertion_excluded_by_loop_slice(exp) {
                         continue;
                     }
-                    let key = self.projection_key(solver, entry, exp, is_guard);
+                    let key = if is_guard {
+                        self.projection_guard(solver, entry, exp, &graph)
+                    } else {
+                        self.projection_key(solver, entry, exp)
+                    };
+                    #[cfg(test)]
+                    if is_guard {
+                        if let Some(stop) = AFTER_SPARSE_GUARD.take() {
+                            stop();
+                        }
+                    }
                     selected.push((index, key));
                 }
                 if !selected.is_empty() {
-                    graph.borrow_mut().add_roots(selected.iter().map(|&(_, key)| key));
+                    if !is_guard {
+                        graph.borrow_mut().add_roots(selected.iter().map(|&(_, key)| key));
+                    }
                     if facts.projection.index_dependencies(anchor, value).is_none() {
                         return false;
                     }
@@ -1766,7 +1785,7 @@ mod tests {
         let mut index = PrefixIndex::new(&ctx);
         let [input, first, second] = [0, 1, 2].map(Sym::from_u32);
         for output in [first, second] {
-            index.record_inputs(output, DefinitionInputs::Local(Box::new([input]), false));
+            index.record_inputs(output, DefinitionInputs::Local(Box::new([input])));
         }
         index.remove_inputs(first);
     }
@@ -1777,8 +1796,8 @@ mod tests {
         let ctx = Context::new(Config::new());
         let mut index = PrefixIndex::new(&ctx);
         let [x, y, first, second] = [0, 1, 2, 3].map(Sym::from_u32);
-        index.record_inputs(first, DefinitionInputs::Local(Box::new([x]), false));
-        index.record_inputs(second, DefinitionInputs::Local(Box::new([y]), false));
+        index.record_inputs(first, DefinitionInputs::Local(Box::new([x])));
+        index.record_inputs(second, DefinitionInputs::Local(Box::new([y])));
         index.remove_inputs(first);
     }
 }

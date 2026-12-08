@@ -16,6 +16,7 @@ thread_local! {
     pub(super) static AST_CHILDREN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FOLD_OP_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FOLD_BOOL_VALUE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DURING_DEPENDENCY_PROPAGATION: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {
@@ -263,13 +264,22 @@ impl AnchorProjection {
                 }
             }
         }
+        let mut added = Vec::new();
         while let Some(id) = pending.pop() {
+            #[cfg(test)]
+            if let Some(stop) = DURING_DEPENDENCY_PROPAGATION.take() {
+                stop();
+            }
             if stopping() {
-                self.clear();
+                // 已发布的相关根游标仍依赖上一轮完整传播的节点。
+                for raw in added {
+                    self.affected.remove(&raw);
+                }
                 return None;
             }
             let node = &graph.nodes[id as usize];
             if self.affected.insert(node.raw) {
+                added.push(node.raw);
                 let mut parent = node.parents;
                 while let Some(edge) = parent {
                     let edge = &graph.parents[edge.get() as usize - 1];

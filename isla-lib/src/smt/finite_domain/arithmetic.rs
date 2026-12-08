@@ -1023,13 +1023,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let guard_projection = std::cell::OnceCell::new();
         let mut source_dependencies = None;
         let mut prepare = |index: usize, dependencies: &mut Option<_>, assertion_roots: &mut Vec<_>| {
-            guard_projection.get_or_init(|| {
-                prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
+            let guards = guard_projection.get_or_init(|| {
+                prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut())?;
                 // 化简普通断言的前件，整条消去时无需翻译断言本身。
                 if has_arm_guards {
                     prefix.index.arm_facts.borrow_mut().update_guards(self, prefix);
                 }
+                Some(())
             });
+            if guards.is_none() {
+                return Ok(None);
+            }
             let is_guard = index >= ordinary;
             #[cfg(test)]
             JOINT_ORDINARY_PREPARATIONS.set(JOINT_ORDINARY_PREPARATIONS.get() + usize::from(!is_guard));
@@ -1068,7 +1072,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 (reachable, dependencies)
             });
             let Some(mask) = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx) else { return Ok(None) };
-            let (inputs, _) = direct_inputs(reduced.as_ref());
+            let mut inputs = Vec::new();
+            append_direct_inputs(reduced.as_ref(), &mut inputs);
             // 原生化简可能消去了输入，原始定义的依赖也参与判定。
             let depends = mask != 0
                 || inputs.iter().any(|sym| {
@@ -1314,7 +1319,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             }
                             continue;
                         };
-                        (Some((exp.as_ref(), inputs.as_ref(), *mask, *depends)), &assertion_roots[*ast_index])
+                        (Some((exp.as_ref(), inputs.as_slice(), *mask, *depends)), &assertion_roots[*ast_index])
                     } else {
                         (None, &bindings[pos - facts.len()])
                     };

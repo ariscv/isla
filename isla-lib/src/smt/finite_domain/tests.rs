@@ -825,6 +825,102 @@ fn projection_rollback_removes_invalid_shared_candidates() {
     }
 }
 
+#[test]
+fn projection_resumes_after_stop_between_active_guards() {
+    use crate::executor::program_control::{interrupted, CheckScope, ProgramControl};
+
+    if !resolver_test("projection_resumes_after_stop_between_active_guards") {
+        return;
+    }
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    let tx = solver.start_transaction_with_guard(Some(equal(x, 1)));
+    solver.with_transaction_condition(&not(equal(x, 2)), |solver| {
+        let prefix = PathConditions::new(solver).unwrap();
+        let ast = solver.translate_exp(&Exp::Var(x));
+        let anchor = prefix.branch_anchor(solver, &ast);
+        let zero = solver.translate_exp(&bits64(0, 8));
+        {
+            let _control = ProgramControl::install();
+            let _checks = CheckScope::enter(true);
+            prefix_index::AFTER_SPARSE_GUARD.set(Some(|| assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0)));
+            assert!(!prefix.excludes_branch_candidate(solver, &anchor, &zero));
+            assert!(interrupted());
+        }
+        assert_eq!(
+            solver.project_finite_values(&prefix, x, x, vec![bits64(0, 8), bits64(1, 8)]),
+            FiniteDomain::Known(vec![bits64(1, 8)])
+        );
+    });
+    solver.rollback_transaction(tx);
+}
+
+#[test]
+fn projection_resumes_sparse_exclusion_after_stopped_full_propagation() {
+    use crate::executor::program_control::{interrupted, CheckScope, ProgramControl};
+
+    if !resolver_test("projection_resumes_sparse_exclusion_after_stopped_full_propagation") {
+        return;
+    }
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let f = solver.fresh();
+    solver.add(Def::DeclareFun(f, vec![Ty::BitVec(8)], Ty::BitVec(8)));
+    let call = |arg| Box::new(Exp::App(f, vec![arg]));
+    for value in [0, 1] {
+        solver.assert(not(Exp::Eq(call(Exp::Var(x)), call(bits64(value, 8)))));
+    }
+    solver.assert(equal(y, 3));
+    let prefix = PathConditions::new(&solver).unwrap();
+    let ast = solver.translate_exp(&Exp::Var(x));
+    let anchor = prefix.branch_anchor(&solver, &ast);
+    let excludes = |value| prefix.excludes_branch_candidate(&solver, &anchor, &solver.translate_exp(&bits64(value, 8)));
+    let project = || solver.project_finite_values(&prefix, x, x, vec![bits64(0, 8), bits64(1, 8)]);
+    assert!(excludes(0));
+    {
+        let _control = ProgramControl::install();
+        let _checks = CheckScope::enter(true);
+        projection::DURING_DEPENDENCY_PROPAGATION.set(Some(|| assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0)));
+        assert_eq!(project(), FiniteDomain::Unknown);
+        assert!(interrupted());
+    }
+    assert!(excludes(1));
+    assert_eq!(project(), FiniteDomain::Known(Vec::new()));
+}
+
+#[test]
+fn projection_filters_function_applications_by_arguments() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let f = solver.fresh();
+    let nullary = solver.fresh();
+    solver.add(Def::DeclareFun(f, vec![Ty::BitVec(8)], Ty::BitVec(8)));
+    solver.add(Def::DeclareFun(nullary, vec![], Ty::Bool));
+    let call = |arg| Exp::App(f, vec![arg]);
+    let from_y = solver.define_bitvector(call(Exp::Var(y)), info);
+    let from_x = solver.define_bitvector(call(Exp::Var(x)), info);
+    solver.assert(Exp::App(nullary, vec![]));
+    solver.assert(equal(from_y, 9));
+    solver.assert(not(Exp::Eq(Box::new(Exp::Var(from_x)), Box::new(call(bits64(0, 8))))));
+    let prefix = PathConditions::new(&solver).unwrap();
+    let ast = solver.translate_exp(&Exp::Var(x));
+    let anchor = prefix.branch_anchor(&solver, &ast);
+    let zero = solver.translate_exp(&bits64(0, 8));
+    PROJECT_TRANSLATIONS.set(0);
+    assert!(prefix.excludes_branch_candidate(&solver, &anchor, &zero));
+    assert_eq!(PROJECT_TRANSLATIONS.get(), 1);
+}
+
 fn check_projection_after_ordinary_ast_watermark(append_assertion: bool, expected: &[u64]) {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
