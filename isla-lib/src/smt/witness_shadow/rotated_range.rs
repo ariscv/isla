@@ -155,120 +155,124 @@ unsafe fn invert_value<'ctx>(
     budget: &mut usize,
     accept: &mut dyn FnMut(ModelCopy<'ctx>) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
-    *nodes = nodes.checked_sub(1)?;
-    if *budget == 0 || program_control::stopping() {
-        return None;
+    enum Operation {
+        Concat { end: u32 },
+        Add { delta: u128, subtract: bool },
+        Bitwise { is_or: bool },
+    }
+    enum Step {
+        Visit(Z3_ast, u128),
+        Operands { app: Z3_app, index: u32, arity: u32, desired: u128, operation: Operation },
     }
     let z3 = ctx.z3_ctx;
-    let (app, kind) = application(z3, term)?;
-    let width = rewrite::bitvector_width(z3, term);
-    let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
-    let desired = desired & mask;
-    let arg = |index| Z3_get_app_arg(z3, app, index);
-    if bitfield(ctx, term, 0).is_some() {
-        let value = if let Ok(desired) = u64::try_from(desired) {
-            Ast::mk_bv_u64(ctx, width, desired)
-        } else {
-            let bits: [bool; 128] = std::array::from_fn(|bit| desired >> bit & 1 != 0);
-            Ast::mk_bv(ctx, width, &bits)
+    let mut pending = vec![Step::Visit(term, desired)];
+    'search: while let Some(step) = pending.pop() {
+        let (child, inverse) = match step {
+            Step::Visit(term, desired) => {
+                *nodes = nodes.checked_sub(1)?;
+                if *budget == 0 || program_control::stopping() {
+                    return None;
+                }
+                let Some((app, kind)) = application(z3, term) else { continue };
+                let width = rewrite::bitvector_width(z3, term);
+                let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
+                let desired = desired & mask;
+                let arg = |index| Z3_get_app_arg(z3, app, index);
+                if bitfield(ctx, term, 0).is_some() {
+                    let value = if let Ok(desired) = u64::try_from(desired) {
+                        Ast::mk_bv_u64(ctx, width, desired)
+                    } else {
+                        let bits: [bool; 128] = std::array::from_fn(|bit| desired >> bit & 1 != 0);
+                        Ast::mk_bv(ctx, width, &bits)
+                    };
+                    let eq = owned_ast(ctx, term).mk_eq(&value);
+                    if let Some(found) = repair_equality(&eq, source, None, budget, |copy, _| accept(copy)) {
+                        return Some(found);
+                    }
+                    continue;
+                }
+                if let Some((inner, lo, _)) = extract_bitfield(z3, term) {
+                    let Some(old) = bits(inner) else { continue };
+                    (inner, (old & !(mask << lo)) | desired << lo)
+                } else if kind == DeclKind::ITE as u32 {
+                    let Some(active) = evaluate_bool(ctx, source, arg(0), false) else { continue };
+                    (arg(if active { 1 } else { 2 }), desired)
+                } else if kind == DeclKind::ZERO_EXT as u32 || kind == DeclKind::SIGN_EXT as u32 {
+                    (arg(0), desired)
+                } else if kind == DeclKind::BNOT as u32 {
+                    (arg(0), !desired)
+                } else if kind == DeclKind::BSHL as u32 || kind == DeclKind::BLSHR as u32 {
+                    let Some(shift) = bits(arg(1)).and_then(|shift| u32::try_from(shift).ok()) else { continue };
+                    if shift >= width {
+                        continue;
+                    }
+                    let child = arg(0);
+                    let Some(old) = bits(child) else { continue };
+                    let inverse = if kind == DeclKind::BSHL as u32 {
+                        desired >> shift | old & !(mask >> shift)
+                    } else {
+                        desired << shift | old & crate::bitvector::bzhi_u128(u128::MAX, shift)
+                    };
+                    (child, inverse)
+                } else {
+                    let arity = Z3_get_app_num_args(z3, app);
+                    let operation = if kind == DeclKind::CONCAT as u32 {
+                        Operation::Concat { end: width }
+                    } else if kind == DeclKind::BADD as u32 || kind == DeclKind::BSUB as u32 {
+                        let Some(old) = bits(term) else { continue };
+                        Operation::Add { delta: desired.wrapping_sub(old), subtract: kind == DeclKind::BSUB as u32 }
+                    } else if arity <= 8 && (kind == DeclKind::BOR as u32 || kind == DeclKind::BAND as u32) {
+                        Operation::Bitwise { is_or: kind == DeclKind::BOR as u32 }
+                    } else {
+                        continue;
+                    };
+                    pending.push(Step::Operands { app, index: 0, arity, desired, operation });
+                    continue;
+                }
+            }
+            Step::Operands { app, index, arity, desired, mut operation } => {
+                if *nodes == 0 || *budget == 0 || program_control::stopping() {
+                    return None;
+                }
+                let arg = |index| Z3_get_app_arg(z3, app, index);
+                let child = arg(index);
+                let inverse = match &mut operation {
+                    Operation::Concat { end } => {
+                        *end -= rewrite::bitvector_width(z3, child);
+                        Some(desired >> *end)
+                    }
+                    _ if bitvector_numeral_u128(z3, child).is_some() => None,
+                    Operation::Add { delta, subtract } => bits(child).map(|old| {
+                        if *subtract && index == 1 {
+                            old.wrapping_sub(*delta)
+                        } else {
+                            old.wrapping_add(*delta)
+                        }
+                    }),
+                    Operation::Bitwise { is_or } => {
+                        // 在其他操作数已固定的位上保留旧值。
+                        let mut locked = 0;
+                        for sibling in (0..index).chain(index + 1..arity) {
+                            let Some(sibling) = bits(arg(sibling)) else { continue 'search };
+                            locked |= if *is_or { sibling } else { !sibling };
+                        }
+                        bits(child).map(|old| (desired & !locked) | (old & locked))
+                    }
+                };
+                // 当前操作数的子树先访问，未尝试的同级操作数留在栈中。
+                if index + 1 < arity {
+                    pending.push(Step::Operands { app, index: index + 1, arity, desired, operation });
+                }
+                let Some(inverse) = inverse else { continue };
+                (child, inverse)
+            }
         };
-        let eq = owned_ast(ctx, term).mk_eq(&value);
-        return repair_equality(&eq, source, None, budget, |copy, _| accept(copy));
-    }
-    let descend = |child,
-                   value,
-                   nodes: &mut usize,
-                   budget: &mut usize,
-                   accept: &mut dyn FnMut(ModelCopy<'ctx>) -> Option<ModelCopy<'ctx>>| {
         if *nodes == 0 || *budget == 0 || program_control::stopping() {
             return None;
         }
-        if bits(child) == Some(value & crate::bitvector::bzhi_u128(u128::MAX, rewrite::bitvector_width(z3, child))) {
-            None
-        } else {
-            invert_value(ctx, source, child, value, bits, nodes, budget, accept)
-        }
-    };
-    if let Some((inner, lo, _)) = extract_bitfield(z3, term) {
-        let old = bits(inner)?;
-        return descend(inner, (old & !(mask << lo)) | desired << lo, nodes, budget, accept);
-    }
-    if kind == DeclKind::ITE as u32 {
-        let active = evaluate_bool(ctx, source, arg(0), false)?;
-        return descend(arg(if active { 1 } else { 2 }), desired, nodes, budget, accept);
-    }
-    if kind == DeclKind::ZERO_EXT as u32 || kind == DeclKind::SIGN_EXT as u32 {
-        return descend(arg(0), desired, nodes, budget, accept);
-    }
-    if kind == DeclKind::BNOT as u32 {
-        return descend(arg(0), !desired, nodes, budget, accept);
-    }
-    if kind == DeclKind::BSHL as u32 || kind == DeclKind::BLSHR as u32 {
-        let shift = u32::try_from(bits(arg(1))?).ok()?;
-        if shift >= width {
-            return None;
-        }
-        let old = bits(arg(0))?;
-        let inverse = if kind == DeclKind::BSHL as u32 {
-            desired >> shift | old & !(mask >> shift)
-        } else {
-            desired << shift | old & crate::bitvector::bzhi_u128(u128::MAX, shift)
-        };
-        return descend(arg(0), inverse, nodes, budget, accept);
-    }
-    let arity = Z3_get_app_num_args(z3, app);
-    if kind == DeclKind::CONCAT as u32 {
-        let mut end = width;
-        for i in 0..arity {
-            let child = arg(i);
-            end -= rewrite::bitvector_width(z3, child);
-            if let Some(found) = descend(child, desired >> end, nodes, budget, accept) {
-                return Some(found);
-            }
-        }
-        return None;
-    }
-    if kind == DeclKind::BADD as u32 || kind == DeclKind::BSUB as u32 {
-        let delta = desired.wrapping_sub(bits(term)?);
-        for i in 0..arity {
-            if program_control::stopping() || *nodes == 0 || *budget == 0 {
-                return None;
-            }
-            let child = arg(i);
-            if bitvector_numeral_u128(z3, child).is_some() {
-                continue;
-            }
-            let Some(old) = bits(child) else { continue };
-            let inverse =
-                if kind == DeclKind::BSUB as u32 && i == 1 { old.wrapping_sub(delta) } else { old.wrapping_add(delta) };
-            if let Some(found) = descend(child, inverse, nodes, budget, accept) {
-                return Some(found);
-            }
-        }
-    } else if kind == DeclKind::BOR as u32 || kind == DeclKind::BAND as u32 {
-        // 在另一侧已固定的位上保留旧值，剩余位由本侧反演。
-        let is_or = kind == DeclKind::BOR as u32;
-        if arity > 8 {
-            return None;
-        }
-        for i in 0..arity {
-            if program_control::stopping() || *nodes == 0 || *budget == 0 {
-                return None;
-            }
-            let child = arg(i);
-            if bitvector_numeral_u128(z3, child).is_some() {
-                continue;
-            }
-            let mut locked = 0;
-            for j in (0..i).chain(i + 1..arity) {
-                let sibling = bits(arg(j))?;
-                locked |= if is_or { sibling } else { !sibling };
-            }
-            let Some(old) = bits(child) else { continue };
-            let inverse = (desired & !locked) | (old & locked);
-            if let Some(found) = descend(child, inverse, nodes, budget, accept) {
-                return Some(found);
-            }
+        let mask = crate::bitvector::bzhi_u128(u128::MAX, rewrite::bitvector_width(z3, child));
+        if bits(child) != Some(inverse & mask) {
+            pending.push(Step::Visit(child, inverse));
         }
     }
     None
