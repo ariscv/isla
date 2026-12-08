@@ -3142,6 +3142,7 @@ fn error_leaf_freezes_keep_reads_after_each_ordering_barrier() {
 
 #[test]
 fn freeze_arm_error_selects_struct_reads_around_effect() {
+    configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let loc = SourceLoc::unknown();
     let mut solver = Solver::<B64>::new(&ctx);

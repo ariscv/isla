@@ -306,15 +306,15 @@ impl<B: Eq> Eq for OverlayVector<B> {}
 
 impl<B: Serialize> Serialize for OverlayVector<B> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        (self.base.as_ref(), self.uniform_base, &self.writes, self.published.as_deref()).serialize(serializer)
+        // published 仅为运行时派生缓存，不随延迟写入向量序列化。
+        (self.base.as_ref(), self.uniform_base, &self.writes).serialize(serializer)
     }
 }
 
 impl<'de, B: Deserialize<'de>> Deserialize<'de> for OverlayVector<B> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (base, uniform_base, writes, published): (_, _, _, Option<Vec<Val<B>>>) =
-            Deserialize::deserialize(deserializer)?;
-        Ok(Self { base: Arc::new(base), uniform_base, writes, published: published.map(Arc::new) })
+        let (base, uniform_base, writes) = Deserialize::deserialize(deserializer)?;
+        Ok(Self { base: Arc::new(base), uniform_base, writes, published: None })
     }
 }
 
