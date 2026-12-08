@@ -481,17 +481,8 @@ impl<'a> AstEvaluator<'a> {
                         pending.extend((0..arity).map(|i| Z3_get_app_arg(z3, app, i)));
                     }
                     projection::AstChildren::Opaque if Z3_get_ast_kind(z3, node) == AstKind::Quantifier => {
-                        pending.push(Z3_get_quantifier_body(z3, node));
-                        for i in 0..Z3_get_quantifier_num_patterns(z3, node) {
-                            let pattern = Z3_get_quantifier_pattern_ast(z3, node, i);
-                            pending.extend(
-                                (0..Z3_get_pattern_num_terms(z3, pattern)).map(|i| Z3_get_pattern(z3, pattern, i)),
-                            );
-                        }
-                        pending.extend(
-                            (0..Z3_get_quantifier_num_no_patterns(z3, node))
-                                .map(|i| Z3_get_quantifier_no_pattern_ast(z3, node, i)),
-                        );
+                        // 量词体内的绑定变量会移位，无法仅凭顶层 AST 指针判断命中，安全退出快速路径。
+                        return None;
                     }
                     projection::AstChildren::Leaf | projection::AstChildren::Opaque => (),
                 }
