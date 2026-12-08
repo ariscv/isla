@@ -4509,7 +4509,14 @@ fn align_bits<B: BV>(
         };
         let mask = match alignment {
             Val::I128(_) if max_shift >= bv_len => return zeros(Val::I128(i128::from(bv_len)), solver, info),
-            Val::I128(alignment) => smt_int_to_bits(smt_i128(-alignment), bv_len).eval(),
+            Val::I128(alignment) => {
+                let mask = smt_int_to_bits(smt_i128(-alignment), bv_len);
+                if bv_len <= 128 {
+                    mask.eval()
+                } else {
+                    mask
+                }
+            }
             Val::Symbolic(alignment) => {
                 let divisor = Exp::Var(alignment);
                 let negated = Exp::Bvneg(Box::new(smt_int_to_bits(divisor.clone(), bv_len)));
