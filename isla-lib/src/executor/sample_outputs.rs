@@ -139,6 +139,16 @@ impl SampleOutputs {
         }
     }
 
+    /// 程序停止时，分组输出只发布已经结束的类，流式输出保留已接收的样本。
+    pub fn finish_interrupted_path(&self, path: u64) {
+        for backend in &self.backends {
+            if let SampleBackend::Grouped(writer) = backend {
+                writer.classes.lock().unwrap().retain(|(owner, _), _| *owner != path);
+            }
+        }
+        self.finish_path(path, true);
+    }
+
     pub fn start_path(&self, signature: u64) -> u64 {
         let path = self
             .next_path
@@ -411,6 +421,55 @@ mod tests {
                 reference = Some(bytes);
             }
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn outputs_截断路径只清理自身未结束的分组类() {
+        let root = std::env::temp_dir().join(format!(
+            "中断分组输出-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let compact = root.join("compact.jsonl");
+        let outputs = SampleOutputs::open(&[
+            SampleOutputConfig { format: SampleOutputFormat::CompactJsonl, path: compact.clone() },
+            SampleOutputConfig { format: SampleOutputFormat::Binary, path: root.join("samples.bin") },
+        ]);
+        let sample = |path_signature, class_id| Sample {
+            terminal: Default::default(),
+            schema_version: 1,
+            sample_id: 0,
+            mode: "merge".into(),
+            path_signature,
+            class_id: Some(class_id),
+            truncated: false,
+            pre_registers: BTreeMap::new(),
+            post_registers: BTreeMap::new(),
+            isa_state: BTreeMap::new(),
+            pre_memory: Vec::new(),
+            post_memory: Vec::new(),
+            result: json!({"unit":true}),
+            ret_val: "()".into(),
+        };
+        let metadata = json!({"guard_assignment":{},"tested_slices":[],"solution_count":1});
+        let interrupted = outputs.start_path(7);
+        let other = outputs.start_path(9);
+        assert!(outputs.append(interrupted, 0, &[], sample(7, 0)));
+        outputs.finish_class(interrupted, Some(0), &metadata);
+        assert!(outputs.append(interrupted, 0, &[], sample(7, 1)));
+        assert!(outputs.append(other, 0, &[], sample(9, 0)));
+        outputs.finish_interrupted_path(interrupted);
+        outputs.finish_class(other, Some(0), &metadata);
+        outputs.finish_path(other, false);
+        outputs.finish();
+        let rows: Vec<Value> =
+            std::fs::read_to_string(compact).unwrap().lines().map(|row| serde_json::from_str(row).unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["path_signature"], 7);
+        assert_eq!(rows[0]["class_id"], 0);
+        assert_eq!(rows[1]["path_signature"], 9);
+        assert_eq!(rows[1]["class_id"], 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 

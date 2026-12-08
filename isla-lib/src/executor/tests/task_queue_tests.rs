@@ -1,6 +1,71 @@
 use super::*;
 
 #[test]
+fn 收集器中的原生检查响应程序限时() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::收集器中的原生检查响应程序限时")) {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    crate::smt::enable_native_check_count();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let left = solver.declare_bitvector(64, info());
+    let right = solver.declare_bitvector(64, info());
+    use smtlib::Exp::{Bits, Bvmul, Eq, Var, ZeroExtend};
+    let extend = |symbol| Box::new(ZeroExtend(64, Box::new(Var(symbol))));
+    // 两个 64 位因子无法构成梅森素数 2^127 - 1。
+    let mut prime = vec![true; 127];
+    prime.push(false);
+    solver.assert(Eq(Box::new(Bvmul(extend(left), extend(right))), Box::new(Bits(prime))));
+    let entry = checkpoint(&mut solver);
+    let frame = make_frame(vec![Instr::End]);
+    let shared = empty_shared_state();
+    for workers in [Some(0), Some(1), Some(2), None] {
+        let control = Arc::new(Mutex::new(program_control::ProgramControl::install()));
+        let state = TaskState::new()
+            .with_program_control()
+            .with_execution_limits(ExecutionLimits::default().with_path_merging(workers == Some(2)));
+        let task = frame.task_with_checkpoint(TaskId::fresh(), &state, entry.clone());
+        let collect: &Collector<'_, B64, Mutex<program_control::ProgramControl>> =
+            &|_, _, result, _, mut solver, control| {
+                assert!(matches!(result, Ok((Run::Finished(_), _))));
+                assert!(program_control::checks_enabled(), "收集器必须继承程序限时作用域");
+                assert!(!solver.has_stashed_model());
+                let before = crate::smt::native_check_count();
+                std::thread::scope(|scope| {
+                    let (finished, done) = std::sync::mpsc::channel();
+                    let timer = scope.spawn(move || {
+                        while crate::smt::native_check_count() == before {
+                            if done.recv_timeout(Duration::from_millis(1))
+                                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            {
+                                return;
+                            }
+                        }
+                        control
+                            .lock()
+                            .unwrap()
+                            .set_timeout(Instant::now() - Duration::from_secs(1), Duration::from_secs(1));
+                    });
+                    let stopped = solver.check_candidate_sat(info());
+                    let _ = finished.send(());
+                    timer.join().unwrap();
+                    assert_eq!(stopped, Some(SmtResult::Error(crate::error::SmtError::ProgramStopped)));
+                });
+                assert_eq!(crate::smt::native_check_count() - before, 1);
+                assert_eq!(program_control::reason(), Some("program-timeout"));
+                assert!(!solver.has_stashed_model());
+            };
+        if let Some(workers) = workers {
+            start_multi(workers, None, vec![task], &shared, control, collect);
+        } else {
+            do_work(0, PathTimeout::unlimited(), &Worker::new_lifo(), task, &shared, control.as_ref(), collect);
+        }
+        assert!(!program_control::checks_enabled());
+    }
+}
+
+#[test]
 fn 深度优先调度保留全部布尔路径并限制驻留队列() {
     const DEPTH: usize = 6;
     for workers in [1, 4] {
