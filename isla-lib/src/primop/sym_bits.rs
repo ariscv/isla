@@ -66,14 +66,19 @@ pub(crate) fn concretize<B: BV>(value: &mut Val<B>, solver: &mut Solver<B>, info
         }
         Val::SymbolicCtor(tag, fields) if fields.values().any(Val::contains_sym_bits) => {
             let mut inactive = Vec::new();
+            let mut active = None;
             for (ctor, payload) in fields.iter_mut().filter(|(_, payload)| payload.contains_sym_bits()) {
                 let guard = Exp::Eq(Box::new(Exp::Var(*tag)), Box::new(ctor.to_smt()));
                 if solver.path_implies_tag(*tag, *ctor) || prove_boundary_guard(guard, solver, info)? {
                     concretize(payload, solver, info)?;
-                    *value = Val::Ctor(*ctor, Box::new(payload.clone()));
-                    return Ok(());
+                    active = Some(Val::Ctor(*ctor, Box::new(payload.clone())));
+                    break;
                 }
                 inactive.push(*ctor);
+            }
+            if let Some(active) = active {
+                *value = active;
+                return Ok(());
             }
             for ctor in inactive {
                 fields.remove(&ctor);

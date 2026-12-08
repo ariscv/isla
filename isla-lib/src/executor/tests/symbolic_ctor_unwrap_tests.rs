@@ -21,7 +21,7 @@ fn 符号构造子的直接与字段解包必须检查标签可满足性() {
                 value,
                 UVal::Init(Val::SymbolicCtor(
                     tag,
-                    HashMap::from_iter([(tag_a, Val::Bits(B64::new(11, 8))), (tag_b, Val::Bits(B64::new(22, 8)))]),
+                    StructFields::from_iter([(tag_a, Val::Bits(B64::new(11, 8))), (tag_b, Val::Bits(B64::new(22, 8)))]),
                 )),
             );
             let exp = if through_field {
@@ -91,7 +91,7 @@ fn region_util_defer_ctor_obligation_checks_original_guard() {
             slot,
             UVal::Init(Val::SymbolicCtor(
                 tag,
-                HashMap::from_iter([(a, Val::Bits(B64::new(11, 8))), (b, Val::Bits(B64::new(22, 8)))]),
+                StructFields::from_iter([(a, Val::Bits(B64::new(11, 8))), (b, Val::Bits(B64::new(22, 8)))]),
             )),
         );
         // 设置推演访问日志；测试直接覆盖表达式解包和出口证明。
@@ -163,7 +163,7 @@ fn no_smt_constructor_unwrap_assumes_matching_tag_without_query() {
         value,
         UVal::Init(Val::SymbolicCtor(
             tag,
-            HashMap::from_iter([(tag_a, Val::Bits(B64::new(11, 8))), (tag_b, Val::Bits(B64::new(22, 8)))]),
+            StructFields::from_iter([(tag_a, Val::Bits(B64::new(11, 8))), (tag_b, Val::Bits(B64::new(22, 8)))]),
         )),
     );
     crate::smt::reset_path_smt_stats();

@@ -190,7 +190,7 @@ fn 检查符号构造子解包(through_field: bool) {
         ]);
         frame.vars_mut().insert(
             value,
-            UVal::Init(if through_field { Val::Struct(HashMap::from_iter([(field, ctor)])) } else { ctor }),
+            UVal::Init(if through_field { Val::Struct(StructFields::from_iter([(field, ctor)])) } else { ctor }),
         );
         let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
         let out = Mutex::new((0, 0, false, 0));

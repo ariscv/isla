@@ -364,9 +364,9 @@ fn segment_to_native_rocq<B: BV>(seg: &BitsSegment<B>, model_values: &HashMap<Sy
     }
 }
 
-fn is_bits<'a, 'b, B: BV, R>(
+fn is_bits<'a, 'b, B: BV>(
     symtab: &Symtab,
-    fields: &'a HashMap<Name, Val<B>, R>,
+    fields: &'a ir::StructFields<B>,
     field_tys: &'b BTreeMap<Name, ir::Ty<Name>>,
 ) -> Option<(&'a Val<B>, &'b ir::Ty<Name>)> {
     if fields.len() == 1 {

@@ -47,21 +47,20 @@ fn check_nested_enum_merge(field: &str, replacement: &str) {
         .into_iter()
         .enumerate()
         .map(|(index, base)| {
-            let mut fields: ahash::HashMap<_, _> =
-                ["flag0", "flag1", "flag2", "flag3", "flag4", "flag5", "flag6", "flag7"]
-                    .into_iter()
-                    .map(|name| {
-                        let value = !(index == 1 && name == field);
-                        (shared.symtab.lookup(&zencode::encode(name)), Val::Bool(value))
-                    })
-                    .collect();
+            let mut fields: StructFields<_> = ["flag0", "flag1", "flag2", "flag3", "flag4", "flag5", "flag6", "flag7"]
+                .into_iter()
+                .map(|name| {
+                    let value = !(index == 1 && name == field);
+                    (shared.symtab.lookup(&zencode::encode(name)), Val::Bool(value))
+                })
+                .collect();
             for (name, default) in [("choice", "zChoiceLast"), ("status", "zStatusFirst")] {
                 let value = if index == 1 && name == field { replacement } else { default };
                 fields.insert(shared.symtab.lookup(&zencode::encode(name)), member(value));
             }
             Val::Ctor(
                 shared.symtab.lookup("zSomeRecord"),
-                Box::new(Val::Struct(HashMap::from_iter([
+                Box::new(Val::Struct(StructFields::from_iter([
                     (shared.symtab.lookup("zbase"), Val::Bits(B64::new(base, 64))),
                     (shared.symtab.lookup("zsizze"), Val::Bits(B64::new(4096, 64))),
                     (shared.symtab.lookup("zenabled"), Val::Bool(!(index == 1 && field == "enabled"))),

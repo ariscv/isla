@@ -1,5 +1,5 @@
 use isla_lib::bitvector::BV;
-use isla_lib::ir::{IRTypeInfo, Name, SharedState, Symtab, Ty, Val};
+use isla_lib::ir::{IRTypeInfo, Name, SharedState, StructFields, Symtab, Ty, Val};
 use isla_lib::register::RegisterBindings;
 use isla_lib::smt::{smtlib, EnumId, EnumMember, Solver, Sym};
 use isla_lib::source_loc::SourceLoc;
@@ -47,8 +47,7 @@ fn pma_attributes_value<B: BV>(
     if struct_def.len() != 11 {
         return Err("IR PMA 属性 record 缺少字段或包含未知字段".to_string());
     }
-    let mut fields: ahash::HashMap<Name, Val<B>> =
-        HashMap::with_capacity_and_hasher(struct_def.len(), ahash::RandomState::new());
+    let mut fields = StructFields::with_capacity(struct_def.len());
     for (field_name, field_ty) in struct_def {
         let field = zencode::decode(symtab.to_str(*field_name));
         let value = match (field.as_str(), field_ty) {
@@ -127,8 +126,7 @@ fn pma_regions_list_value<B: BV>(
     }
     let mut items = Vec::with_capacity(regions.len());
     for (region, size_value) in regions.iter().zip(size_values) {
-        let mut fields: ahash::HashMap<Name, Val<B>> =
-            HashMap::with_capacity_and_hasher(struct_def.len(), ahash::RandomState::new());
+        let mut fields = StructFields::with_capacity(struct_def.len());
         for (field_name, field_ty) in struct_def {
             let field = zencode::decode(symtab.to_str(*field_name));
             let value = match (field.as_str(), field_ty) {

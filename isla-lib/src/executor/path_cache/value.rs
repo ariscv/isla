@@ -87,17 +87,13 @@ impl<B> From<crate::ir::Val<B>> for Val<B> {
             crate::ir::Val::Vector(field0) => Val::Vector(field0.into_iter().map(|item| (item).into()).collect()),
             crate::ir::Val::List(field0) => Val::List(field0.into_iter().map(|item| (item).into()).collect()),
             crate::ir::Val::Enum(field0) => Val::Enum((field0).into()),
-            crate::ir::Val::Struct(field0) => Val::Struct({
-                let mut fields = field0.into_iter().map(|(key, value)| (key, value.into())).collect::<Vec<_>>();
-                fields.sort_by_key(|(key, _)| *key);
-                fields
-            }),
+            crate::ir::Val::Struct(field0) => {
+                Val::Struct(field0.into_iter().map(|(key, value)| (key, value.into())).collect())
+            }
             crate::ir::Val::Ctor(field0, field1) => Val::Ctor(field0, Box::new((*field1).into())),
-            crate::ir::Val::SymbolicCtor(field0, field1) => Val::SymbolicCtor(field0.id, {
-                let mut fields = field1.into_iter().map(|(key, value)| (key, value.into())).collect::<Vec<_>>();
-                fields.sort_by_key(|(key, _)| *key);
-                fields
-            }),
+            crate::ir::Val::SymbolicCtor(field0, field1) => {
+                Val::SymbolicCtor(field0.id, field1.into_iter().map(|(key, value)| (key, value.into())).collect())
+            }
             crate::ir::Val::Ref(field0) => Val::Ref(field0),
             crate::ir::Val::Guarded(guard, values) => {
                 let (left, right) = *values;
@@ -130,21 +126,13 @@ impl<B> From<Val<B>> for crate::ir::Val<B> {
             Val::Vector(field0) => crate::ir::Val::Vector(field0.into_iter().map(|item| (item).into()).collect()),
             Val::List(field0) => crate::ir::Val::List(field0.into_iter().map(|item| (item).into()).collect()),
             Val::Enum(field0) => crate::ir::Val::Enum((field0).into()),
-            Val::Struct(field0) => crate::ir::Val::Struct(
-                field0.into_iter().map(|(key, value)| (key, value.into())).collect::<std::collections::HashMap<
-                    _,
-                    _,
-                    ahash::RandomState,
-                >>(),
-            ),
+            Val::Struct(field0) => {
+                crate::ir::Val::Struct(field0.into_iter().map(|(key, value)| (key, value.into())).collect())
+            }
             Val::Ctor(field0, field1) => crate::ir::Val::Ctor(field0, Box::new((*field1).into())),
             Val::SymbolicCtor(field0, field1) => crate::ir::Val::SymbolicCtor(
                 crate::smt::Sym::from_u32(field0),
-                field1.into_iter().map(|(key, value)| (key, value.into())).collect::<std::collections::HashMap<
-                    _,
-                    _,
-                    ahash::RandomState,
-                >>(),
+                field1.into_iter().map(|(key, value)| (key, value.into())).collect(),
             ),
             Val::Ref(field0) => crate::ir::Val::Ref(field0),
             Val::Guarded(guard, values) => {

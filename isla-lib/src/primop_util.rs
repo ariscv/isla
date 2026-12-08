@@ -32,12 +32,12 @@
 //! primitive operations, including converting IR values into SMT
 //! equivalents.
 
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::bitvector::b64::B64;
 use crate::bitvector::BV;
 use crate::error::ExecError;
-use crate::ir::{Bindings, BitsSegment, Name, SharedState, Ty, Typedefs, UVal, Val};
+use crate::ir::{Bindings, BitsSegment, Name, SharedState, StructFields, Ty, Typedefs, UVal, Val};
 use crate::register::RegisterBindings;
 use crate::smt::smtlib::{self, bits64, Exp};
 use crate::smt::{Solver, Sym};
@@ -485,8 +485,6 @@ fn build_ite_with_inner<B: BV, const JOIN: bool>(
         (Val::Struct(l_fields), Val::Struct(r_fields)) => {
             let fields: Result<_, _> = l_fields
                 .iter()
-                .collect::<std::collections::BTreeMap<_, _>>()
-                .into_iter()
                 .map(|(k, l_val)| match r_fields.get(k) {
                     None => Err(ExecError::Type(format!("build_ite {:?}", &k), info)),
                     Some(r_val) => Ok((
@@ -518,7 +516,7 @@ fn build_ite_with_inner<B: BV, const JOIN: bool>(
                     false,
                 );
 
-                let mut possibilities = HashMap::default();
+                let mut possibilities = StructFields::with_capacity(2);
                 possibilities.insert(*l_id, lhs.as_ref().clone());
                 possibilities.insert(*r_id, rhs.as_ref().clone());
                 Ok(Val::SymbolicCtor(sym_id, possibilities))
@@ -531,16 +529,13 @@ fn build_ite_with_inner<B: BV, const JOIN: bool>(
                 define_choice(solver, Ite(Box::new(Var(b)), Box::new(l_id.to_smt()), Box::new(Var(*r_id))), false);
 
             let mut possibilities = rhs.clone();
-            match possibilities.entry(*l_id) {
-                Entry::Occupied(o) => {
-                    *o.into_mut() = crate::executor::stats::merge_diagnostics::with_path(
-                        crate::executor::stats::merge_diagnostics::PathPart::Ctor(*l_id),
-                        || merge_payload(b, lhs, o.get(), solver, info),
-                    )?
-                }
-                Entry::Vacant(v) => {
-                    v.insert(lhs.as_ref().clone());
-                }
+            if let Some(payload) = possibilities.get_mut(l_id) {
+                *payload = crate::executor::stats::merge_diagnostics::with_path(
+                    crate::executor::stats::merge_diagnostics::PathPart::Ctor(*l_id),
+                    || merge_payload(b, lhs, payload, solver, info),
+                )?;
+            } else {
+                possibilities.insert(*l_id, lhs.as_ref().clone());
             }
 
             Ok(Val::SymbolicCtor(sym_id, possibilities))
@@ -560,17 +555,14 @@ fn build_ite_with_inner<B: BV, const JOIN: bool>(
                 define_choice(solver, Ite(Box::new(Var(b)), Box::new(Var(*l_id)), Box::new(Var(*r_id))), false);
 
             let mut possibilities = lhs.clone();
-            for (ctor, rhs_val) in rhs.iter().collect::<std::collections::BTreeMap<_, _>>() {
-                match possibilities.entry(*ctor) {
-                    Entry::Occupied(o) => {
-                        *o.into_mut() = crate::executor::stats::merge_diagnostics::with_path(
-                            crate::executor::stats::merge_diagnostics::PathPart::Ctor(*ctor),
-                            || merge_payload(b, o.get(), rhs_val, solver, info),
-                        )?
-                    }
-                    Entry::Vacant(v) => {
-                        v.insert(rhs_val.clone());
-                    }
+            for (ctor, rhs_val) in rhs.iter() {
+                if let Some(payload) = possibilities.get_mut(ctor) {
+                    *payload = crate::executor::stats::merge_diagnostics::with_path(
+                        crate::executor::stats::merge_diagnostics::PathPart::Ctor(*ctor),
+                        || merge_payload(b, payload, rhs_val, solver, info),
+                    )?;
+                } else {
+                    possibilities.insert(*ctor, rhs_val.clone());
                 }
             }
 
@@ -670,11 +662,11 @@ mod build_ite_tests {
         let right_payload = Val::I128(16);
         let left_values = [
             Val::Ctor(ctor, Box::new(left_payload.clone())),
-            Val::SymbolicCtor(tag, HashMap::from_iter([(ctor, left_payload)])),
+            Val::SymbolicCtor(tag, StructFields::from_iter([(ctor, left_payload)])),
         ];
         let right_values = [
             Val::Ctor(ctor, Box::new(right_payload.clone())),
-            Val::SymbolicCtor(tag, HashMap::from_iter([(ctor, right_payload)])),
+            Val::SymbolicCtor(tag, StructFields::from_iter([(ctor, right_payload)])),
         ];
         for left in &left_values {
             for right in &right_values {
@@ -699,10 +691,10 @@ mod build_ite_tests {
                 Err(ExecError::IncompatibleUnionPayload)
             ));
         }
-        let mut left_fields = ahash::HashMap::default();
+        let mut left_fields = StructFields::new();
         left_fields.insert(ctor, Val::Unit);
         left_fields.insert(Name::from_u32(92), Val::Bool(false));
-        let mut right_fields = ahash::HashMap::default();
+        let mut right_fields = StructFields::new();
         right_fields.insert(ctor, Val::Unit);
         right_fields.insert(Name::from_u32(92), Val::Bool(true));
         let left = Val::Ctor(ctor, Box::new(Val::Struct(left_fields)));
@@ -731,7 +723,7 @@ mod build_ite_tests {
         let values = [
             Val::Ctor(a, Box::new(Val::Unit)),
             Val::Ctor(b, Box::new(Val::Unit)),
-            Val::SymbolicCtor(tag, HashMap::from_iter([(a, Val::Unit), (b, Val::Unit)])),
+            Val::SymbolicCtor(tag, StructFields::from_iter([(a, Val::Unit), (b, Val::Unit)])),
         ];
         for (i, left) in values.iter().enumerate() {
             for (j, right) in values.iter().enumerate() {
@@ -859,7 +851,7 @@ pub(crate) fn symbolic_terms<B: BV>(
 
                 let sym = solver.declare_const(Name::smt_ty(), info);
                 let mut name_exp = Bool(false);
-                let mut possibilities = HashMap::default();
+                let mut possibilities = StructFields::with_capacity(ctor_types.len());
 
                 for (ctor, ty) in ctor_types {
                     name_exp = Or(Box::new(Eq(Box::new(Var(sym)), Box::new(ctor.to_smt()))), Box::new(name_exp));
@@ -1155,8 +1147,6 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
             }
             let fields: Result<_, _> = a_fields
                 .iter()
-                .collect::<std::collections::BTreeMap<_, _>>()
-                .into_iter()
                 .map(|(field, a_val)| match b_fields.get(field) {
                     Some(b_val) => Ok((
                         *field,
@@ -1254,7 +1244,7 @@ fn merge_struct_fields_nary<B: BV>(
     values: &[&Val<B>],
     solver: &mut Solver<B>,
     info: SourceLoc,
-) -> Result<Option<HashMap<Name, Val<B>, ahash::RandomState>>, ExecError> {
+) -> Result<Option<StructFields<B>>, ExecError> {
     let mut structs = Vec::with_capacity(values.len());
     for value in values {
         match value {
@@ -1270,8 +1260,6 @@ fn merge_struct_fields_nary<B: BV>(
 
     let fields: Result<_, _> = first_fields
         .iter()
-        .collect::<std::collections::BTreeMap<_, _>>()
-        .into_iter()
         .map(|(field, first_val)| {
             let mut field_values = Vec::with_capacity(structs.len());
             field_values.push(first_val);

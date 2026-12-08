@@ -4180,8 +4180,7 @@ fn unwrap_reuses_simplified_tag_only_when_guard_selects_one_payload() {
             right.to_smt()
         };
         let tag = solver.choice(left.to_smt(), other, info());
-        let mut payloads: HashMap<_, _, ahash::RandomState> =
-            [(left, Val::Bool(true)), (right, Val::Unit)].into_iter().collect();
+        let mut payloads: StructFields<_> = [(left, Val::Bool(true)), (right, Val::Unit)].into_iter().collect();
         if three_tags {
             payloads.insert(third, Val::Unit);
         }
@@ -4540,7 +4539,7 @@ fn region_merge_real_get_xlpe_diagnosis() {
         for name in ["zmenvcfg", "zsenvcfg", "zmseccfg"] {
             frame.regs_mut().assign(
                 shared.symtab.lookup(name),
-                Val::Struct(HashMap::from_iter([(bits, Val::Bits(B64::new(0, 64)))])),
+                Val::Struct(StructFields::from_iter([(bits, Val::Bits(B64::new(0, 64)))])),
                 shared,
             );
         }
@@ -4588,8 +4587,8 @@ fn merge_enumeration_结构字段分配与显示不依赖哈希迭代() {
         let context = Context::new(Config::new());
         let mut solver = Solver::new(&context);
         let guard = solver.declare_const(smtlib::Ty::Bool, info());
-        let mut left = ahash::HashMap::default();
-        let mut right = ahash::HashMap::default();
+        let mut left = StructFields::with_capacity(8);
+        let mut right = StructFields::with_capacity(8);
         for index in 0..8 {
             let field = test_name(1 + (index + round) % 8);
             left.insert(field, Val::Bits(B64::new(0, 8)));
