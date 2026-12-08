@@ -772,6 +772,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Some(FiniteDomain::Bounded(bound.values.clone()))
     }
 
+    /// 返回定义和当前前缀约束覆盖的全部候选，个别候选可能不可行。
+    pub(crate) fn finite_value_candidates(&self, sym: Sym) -> Option<Vec<Exp<Sym>>> {
+        PathConditions::new(self)?.bounds(&Exp::Var(sym))
+    }
+
     #[cfg(test)]
     pub(crate) fn finite_domain(&self, sym: Sym) -> FiniteDomain {
         let Some(prefix) = PathConditions::new(self) else { return FiniteDomain::Unknown };

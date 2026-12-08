@@ -69,6 +69,8 @@ pub(crate) use vector_bits::lookup_bits;
 pub(crate) mod vector_prefix;
 
 #[cfg(test)]
+mod alignment_tests;
+#[cfg(test)]
 mod primitive_operator_tests;
 #[cfg(test)]
 mod vector_bits_tests;
@@ -887,7 +889,23 @@ fn abs_int<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<
 
 // Arithmetic operations
 
+fn positive_power_of_two_shift(value: i128) -> Option<u32> {
+    (value > 0 && (value as u128).is_power_of_two()).then(|| value.trailing_zeros())
+}
+
+fn i128_literal_power_of_two_shift<V>(exp: &Exp<V>) -> Option<u32> {
+    match exp {
+        Exp::Bits(bits) if bits.len() == 128 => positive_power_of_two_shift(i128_from_bits(bits)),
+        _ => None,
+    }
+}
+
 fn ediv_i128<V: Clone>(x: Box<Exp<V>>, y: Box<Exp<V>>) -> Exp<V> {
+    match i128_literal_power_of_two_shift(&y) {
+        Some(0) => return *x,
+        Some(shift) => return Exp::Bvashr(x, Box::new(smt_i128(i128::from(shift)))),
+        None => (),
+    }
     Exp::Ite(
         Box::new(Exp::Bvslt(Box::new(Exp::Bvsrem(x.clone(), y.clone())), Box::new(smt_i128(0)))),
         Box::new(Exp::Ite(
@@ -900,6 +918,11 @@ fn ediv_i128<V: Clone>(x: Box<Exp<V>>, y: Box<Exp<V>>) -> Exp<V> {
 }
 
 fn emod_i128<V: Clone>(x: Box<Exp<V>>, y: Box<Exp<V>>) -> Exp<V> {
+    match i128_literal_power_of_two_shift(&y) {
+        Some(0) => return smt_i128(0),
+        Some(shift) => return Exp::Bvand(x, Box::new(smt_i128((1i128 << shift) - 1))),
+        None => (),
+    }
     let srem = Box::new(Exp::Bvsrem(x, y.clone()));
     Exp::Ite(
         Box::new(Exp::Bvslt(srem.clone(), Box::new(smt_i128(0)))),
@@ -4458,23 +4481,60 @@ fn align_bits<B: BV>(
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
     let bv_len = length_bits(&bv, solver, info)?;
-    match (bv, alignment) {
-        // Fast path for small bitvectors with power of two alignments
-        (Val::Symbolic(bv), Val::I128(alignment))
-            if bv_len <= 64 && alignment > 0 && (alignment & (alignment - 1)) == 0 =>
-        {
-            if alignment as u128 >= (1u128 << bv_len) {
-                return Ok(Val::Bits(B::zeros(bv_len)));
+    let max_shift = match (&bv, &alignment) {
+        (Val::Symbolic(_), Val::I128(alignment)) => positive_power_of_two_shift(*alignment),
+        (_, Val::Symbolic(alignment)) if solver.length(*alignment) == Some(128) => {
+            solver.finite_value_candidates(*alignment).filter(|values| !values.is_empty()).and_then(|values| {
+                values
+                    .iter()
+                    .try_fold(0, |max, value| i128_literal_power_of_two_shift(value).map(|shift| max.max(shift)))
+            })
+        }
+        _ => None,
+    };
+    if let Some(max_shift) = max_shift {
+        let data = match bv {
+            Val::Symbolic(bits) => {
+                // 宽输入仍须满足原无符号整数转换的可表示性检查。
+                check_integer_conversion(sail_unsigned::<B>, &Val::Symbolic(bits), solver, info)?;
+                Exp::Var(bits)
             }
-            let mask = !B::new((alignment as u64) - 1, bv_len);
-            solver.define_bitvector(Exp::Bvand(Box::new(Exp::Var(bv)), Box::new(smt_sbits(mask))), info).into()
-        }
-        (bv, alignment) => {
-            let x = sail_unsigned(bv, solver, info)?;
-            let aligned_x = mult_int(alignment.clone(), udiv_int(x, alignment, solver, info)?, solver, info)?;
-            get_slice_int_internal(Val::I128(bv_len as i128), aligned_x, Val::I128(0), solver, info)
-        }
+            bv => {
+                let unsigned = sail_unsigned(bv, solver, info)?;
+                if bv_len == 0 {
+                    return zeros(Val::I128(0), solver, info);
+                }
+                smt_int_to_bits(smt_value(&unsigned, info)?, bv_len)
+            }
+        };
+        let mask = match alignment {
+            Val::I128(_) if max_shift >= bv_len => return zeros(Val::I128(i128::from(bv_len)), solver, info),
+            Val::I128(alignment) => {
+                let mask = smt_int_to_bits(smt_i128(-alignment), bv_len);
+                if bv_len <= 128 {
+                    mask.eval()
+                } else {
+                    mask
+                }
+            }
+            Val::Symbolic(alignment) => {
+                let divisor = Exp::Var(alignment);
+                let negated = Exp::Bvneg(Box::new(smt_int_to_bits(divisor.clone(), bv_len)));
+                if max_shift < bv_len {
+                    negated
+                } else {
+                    // 比较完整的对齐量，超过输入位宽可表示范围时使用零掩码。
+                    let out_of_range = Exp::Bvuge(Box::new(divisor), Box::new(smt_i128(1i128 << bv_len)));
+                    Exp::Ite(Box::new(out_of_range), Box::new(smt_zeros(i128::from(bv_len))), Box::new(negated))
+                }
+            }
+            _ => unreachable!("已证明为正 2 的幂的对齐量必须是 128 位整数"),
+        };
+        return solver.define_bitvector(Exp::Bvand(Box::new(data), Box::new(mask)), info).into();
     }
+    let x = sail_unsigned(bv, solver, info)?;
+    let aligned_x = mult_int(alignment.clone(), udiv_int(x, alignment, solver, info)?, solver, info)?;
+    get_slice_int_internal(Val::I128(i128::from(bv_len)), aligned_x, Val::I128(0), solver, info)
 }
 
 /// Implement count leading zeros (clz) in the SMT solver as a binary
