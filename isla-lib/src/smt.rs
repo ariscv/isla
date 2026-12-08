@@ -4778,6 +4778,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Unsat;
         }
+        if let Some(original) = unsimplified_target {
+            assumptions.push(original.z3_ast);
+        }
         assumptions.push(ast.z3_ast);
         if self.witness_fast_sat(
             &assumptions,
@@ -4791,6 +4794,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.literal = dedup::literal(exp);
             self.performance_info.assign_cost(exp);
             return Sat;
+        }
+        if unsimplified_target.is_some() {
+            assumptions.swap_remove(assumptions.len() - 2);
         }
         if matches!(
             purpose,
