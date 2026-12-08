@@ -2658,7 +2658,7 @@ fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
         let impossible = And(Box::new(goal), Box::new(eq(2, 43)));
         let before = z3_timeout::test_query_count();
         assert_eq!(solver.check_sat_with_for_bool(&impossible, info), Unsat);
-        assert_eq!(z3_timeout::test_query_count() - before, 1, "修补违反原断言时仍需完整认证");
+        assert_eq!(z3_timeout::test_query_count() - before, 0, "原断言与目标的单值域互斥");
         assert_eq!(solver.cached_bool_value(&prefix).unwrap(), Some(true));
         solver.rollback_transaction(tx);
     });
@@ -2770,7 +2770,7 @@ fn arm_entry_witness_does_not_bypass_conflicting_buffered_assertions() {
         worker.assert(eq(field, 8));
         let before = z3_timeout::test_query_count();
         assert_eq!(worker.check_sat_with_for_bool(&eq(field, 7), info), Unsat);
-        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(z3_timeout::test_query_count() - before, 0, "缓冲断言与目标的单值域互斥");
         assert!(!worker.has_stashed_model());
         worker.rollback_transaction(tx);
         replay.finish();
