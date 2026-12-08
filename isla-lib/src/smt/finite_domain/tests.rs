@@ -1554,6 +1554,38 @@ fn joint_rebuilds_only_expressions_with_replacements() {
 }
 
 #[test]
+fn joint_projection_preserves_candidate_order_and_residuals_after_source_rebuild() {
+    use super::arithmetic::{JOINT_RESIDUALS, JOINT_SOURCE_REBUILDS};
+    use crate::executor::program_control::CheckScope;
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    solver.assert(Or(Box::new(equal(x, 1)), Box::new(equal(x, 2))));
+    let sum = solver.define_bitvector(Bvadd(Box::new(Var(x)), Box::new(bits64(1, 8))), loc);
+    let abbreviation = solver.abbreviate_value(sum, loc).unwrap();
+    solver.assert(not(equal(abbreviation, 7)));
+
+    let _scope = CheckScope::enter(true);
+    let prefix = PathConditions::new(&solver).unwrap();
+    JOINT_RESIDUALS.set(Some(Vec::new()));
+    JOINT_SOURCE_REBUILDS.set(0);
+    let mut actual = Vec::new();
+    assert_eq!(
+        solver.combined_values(&prefix, &Var(x), |mut value, exact| {
+            actual.push((value.finite_bits().unwrap(), exact));
+            true
+        }),
+        Some(())
+    );
+    assert_eq!(actual, [(bits64(1, 8), true), (bits64(2, 8), true)]);
+    assert_eq!(JOINT_RESIDUALS.take().unwrap(), ["true", "true"]);
+    assert_eq!(JOINT_SOURCE_REBUILDS.get(), 4, "每个候选重建缩写约束及其引用断言");
+}
+
+#[test]
 fn joint_definition_dependencies_follow_rollback() {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);

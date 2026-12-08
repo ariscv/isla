@@ -534,27 +534,51 @@ impl<'ctx> Ast<'ctx> {
         if old.is_empty() {
             return Some(self.clone());
         }
+        if self.can_substitute_with_checks() {
+            #[cfg(test)]
+            PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
+            assert_eq!(old.len(), new.len());
+            let replacements: Vec<_> = old.iter().copied().zip(new.iter().copied()).collect();
+            // self 持有的根活过下方的一次性改写表。
+            let mut dependencies = rewrites::InputDependencies::with_root_lifetime(
+                old.iter().copied().enumerate(),
+                rewrites::RootLifetime::OutlivesCache,
+            );
+            return rewrites::SubgraphRewrites::new(self.ctx)
+                .substitute(self, &replacements, &mut dependencies, false)
+                .map(|(ast, _)| ast);
+        }
+        unsafe { Self::substitute_many_native(self.ctx, self.z3_ast, old, new) }
+    }
+
+    fn substitute_many_with_shared(
+        &self,
+        old: &[Z3_ast],
+        new: &[Z3_ast],
+        replacements: &[rewrites::Replacement],
+        shared_deps: &rewrites::InputDependencies,
+        shared_subgraphs: &rewrites::SubgraphRewrites<'ctx>,
+    ) -> Option<Self> {
+        if old.is_empty() {
+            return Some(self.clone());
+        }
+        if self.can_substitute_with_checks() {
+            #[cfg(test)]
+            PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
+            debug_assert_eq!(old.len(), new.len());
+            debug_assert!(replacements.iter().copied().eq(old.iter().copied().zip(new.iter().copied())));
+            return shared_subgraphs.substitute_once(self, replacements, shared_deps);
+        }
+        unsafe { Self::substitute_many_native(self.ctx, self.z3_ast, old, new) }
+    }
+
+    fn can_substitute_with_checks(&self) -> bool {
+        let z3 = self.ctx.z3_ctx;
+        // Z3 5.4 的 expr_safe_replace 不检查取消。逐节点代入可及时停止，量词仍由 Z3 处理绑定。
         unsafe {
-            let z3 = self.ctx.z3_ctx;
-            if checks_enabled()
+            checks_enabled()
                 && Z3_is_app(z3, self.z3_ast)
                 && Z3_get_app_num_args(z3, projection::ast_as_app_unchecked(z3, self.z3_ast)) > 0
-            {
-                #[cfg(test)]
-                PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
-                assert_eq!(old.len(), new.len());
-                // Z3 5.4 的 expr_safe_replace 不检查取消。复用逐节点代入，量词仍交给 Z3 处理绑定。
-                let replacements: Vec<_> = old.iter().copied().zip(new.iter().copied()).collect();
-                // self 持有的根活过下方的一次性改写表。
-                let mut dependencies = rewrites::InputDependencies::with_root_lifetime(
-                    old.iter().copied().enumerate(),
-                    rewrites::RootLifetime::OutlivesCache,
-                );
-                return rewrites::SubgraphRewrites::new(self.ctx)
-                    .substitute(self, &replacements, &mut dependencies, false)
-                    .map(|(ast, _)| ast);
-            }
-            Self::substitute_many_native(self.ctx, self.z3_ast, old, new)
         }
     }
 

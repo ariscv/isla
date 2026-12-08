@@ -1392,9 +1392,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                         )
                                     })
                                     .unwrap();
-                                let Some(mut other) =
-                                    self.translate_exp(&substituted).substitute_many(&anchors, &values)
-                                else {
+                                let shared_deps = &dependencies.as_ref().expect("已准备的断言必须已有依赖索引").1;
+                                let Some(mut other) = self.translate_exp(&substituted).substitute_many_with_shared(
+                                    &anchors,
+                                    &values,
+                                    &replacements,
+                                    shared_deps,
+                                    &subgraphs,
+                                ) else {
                                     return false;
                                 };
                                 if batch_refutation {
