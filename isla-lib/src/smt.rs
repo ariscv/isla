@@ -4712,6 +4712,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let translation = WorkTimer::start(WorkKind::TargetTranslate);
         let group_target =
             matches!(purpose, query::QueryPurpose::ExitObligationGroup).then(|| target.as_ref().unwrap().clone());
+        // 目标化简可能把旋转比较拆成高位等式和低位比较；同时保留化简前的目标供见证试值与扁平查询核验。
         let original_target = target.unwrap_or_else(|| self.translate_exp(exp));
         let mut ast = original_target.clone();
         let overlap = if matches!(purpose, query::QueryPurpose::BooleanProof) {
@@ -4795,7 +4796,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             purpose,
             query::QueryPurpose::General | query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility
         ) {
-            if self.repair_boolean_target_witness(&ast, &assumptions) {
+            if self.repair_boolean_target_witness(&ast, Some(&original_target), &assumptions) {
                 self.knowledge.literal = dedup::literal(exp);
                 self.performance_info.assign_cost(exp);
                 return Sat;
@@ -5063,7 +5064,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 原生作用域也保留了进入臂时的 AST，正文改绑后仍使用当时的守卫。
             let guard =
                 scope.clone().unwrap_or_else(|| self.native_assertions.last().expect("原生臂必须有守卫").clone());
-            let repaired = self.repair_boolean_target_witness(&guard, &assumptions);
+            let repaired = self.repair_boolean_target_witness(&guard, None, &assumptions);
             if crate::executor::program_control::stopping() {
                 return Error(SmtError::ProgramStopped);
             }

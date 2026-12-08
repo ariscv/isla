@@ -3,6 +3,8 @@ use super::rewrite::{application, bitvector_numeral_u128, extract_bitfield, sort
 use super::*;
 use crate::executor::program_control;
 
+mod rotated_range;
+
 const WITNESS_COMPLETION_BUDGET: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
@@ -1168,6 +1170,67 @@ mod tests {
     }
 
     #[test]
+    fn repair_rotated_subset_preserves_alignment_and_checks_all_premises() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_const(Ty::BitVec(12), SourceLoc::unknown());
+        let base = solver.translate_exp(&Exp::Var(symbol));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 12, value);
+        let address = base.mk_bvadd(&bv(0x40));
+        let start = address.mk_bvsub(&bv(0x50c));
+        let end = address.mk_bvadd(&bv(0x10)).mk_bvsub(&bv(0x50c));
+        let target = start.mk_bvule(&bv(0x1e)).mk_and(&end.mk_bvult(&bv(0x1f))).mk_and(&start.mk_bvule(&end));
+        let aligned = base.extract(3, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 4, 5));
+        let legal = aligned.mk_and(&target);
+        let impossible = legal.mk_and(&base.mk_eq(&bv(0x8e5)));
+        let source = fixed_model(&ctx, &[(&base, &bv(0x8e5))]);
+        let before = test_query_count();
+        unsafe {
+            let rotation = rotated_range::RotatedTarget::new(&target);
+            assert!(rotation.repair(&impossible, source.model).is_none());
+            let result = rotation.repair(&legal, source.model).expect("应同时满足三个旋转比较并保留低位");
+            assert_eq!(evaluate_bool(&ctx, result.model, legal.z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, base.mk_eq(&bv(0x4d5)).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, base.mk_eq(&bv(0x8e5)).z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count(), before);
+        solver.assert_native(impossible);
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), Unsat);
+    }
+
+    #[test]
+    fn repair_rotated_range_normalized_add_wraps_and_preserves_low_bits() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let input = solver.declare_const(Ty::BitVec(8), SourceLoc::unknown());
+        let value = solver.translate_exp(&Exp::Var(input));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let rotated = bv(6).mk_bvadd(&value);
+        let end = bv(22).mk_bvadd(&value);
+        let interval = rotated.mk_bvule(&bv(26)).mk_and(&end.mk_bvult(&bv(27))).mk_and(&rotated.mk_bvule(&end));
+        let aligned = value.extract(3, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 4, 3));
+        let source = fixed_model(&ctx, &[(&value, &bv(0x73))]);
+        let before = test_query_count();
+        unsafe {
+            let root = aligned.mk_and(&interval);
+            let rotation = rotated_range::RotatedTarget::new(&interval);
+            let result = rotation.repair(&root, source.model).expect("应试到环绕后的对齐值");
+            assert_eq!(evaluate_bool(&ctx, result.model, value.mk_eq(&bv(3)).z3_ast, false), Some(true));
+
+            let zero_origin = value.mk_bvand(&bv(0xf0)).mk_bvor(&bv(5)).mk_bvule(&bv(0x45));
+            let source = fixed_model(&ctx, &[(&value, &bv(0xf9))]);
+            let fixed_bits = value.extract(3, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 4, 9));
+            let root = fixed_bits.mk_and(&zero_origin);
+            let rotation = rotated_range::RotatedTarget::new(&zero_origin);
+            let result = rotation.repair(&root, source.model).expect("应识别已消去减零的区间");
+            assert_eq!(evaluate_bool(&ctx, result.model, value.mk_eq(&bv(0x39)).z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count(), before);
+    }
+
+    #[test]
     fn repair_bv_inequality_inverts_affine_bvadd_with_ite_offset() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -1704,12 +1767,41 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 局部修补已有见证，并验证完整的查询前提。
-    pub(super) fn repair_boolean_target_witness(&mut self, target: &Ast<'ctx>, assumptions: &[Z3_ast]) -> bool {
+    pub(super) fn repair_boolean_target_witness(
+        &mut self,
+        target: &Ast<'ctx>,
+        original_target: Option<&Ast<'ctx>>,
+        assumptions: &[Z3_ast],
+    ) -> bool {
         if !self.allows_witness_search() || (self.stashed_model.is_none() && self.shadow_witnesses.models.is_empty()) {
             return false;
         }
         let original = self.witness_formula(assumptions);
-        self.repair_target_witness(&original, target)
+        if self.repair_target_witness(&original, target) {
+            return true;
+        }
+
+        let Some(original_target) = original_target else { return false };
+        let rotation = rotated_range::RotatedTarget::new(original_target);
+        if rotation.is_empty() || program_control::stopping() {
+            return false;
+        }
+        let current = self.stashed_model;
+        let previous = self.shadow_witnesses.models.iter().rev().copied().filter(|&model| Some(model) != current);
+        let mut sources = current.into_iter().chain(previous);
+        let original_query = original.mk_and(original_target);
+        let model = sources.find_map(|source| unsafe {
+            if Z3_model_get_num_funcs(self.ctx.z3_ctx, source) != 0 {
+                return None;
+            }
+            rotation.repair(&original_query, source)
+        });
+        if let Some(model) = model {
+            self.install_witness(model);
+            true
+        } else {
+            false
+        }
     }
 
     /// 标签投影及汇合守卫只提供试值。交付的模型必须满足原始分支极性和完整前提。

@@ -3172,6 +3172,109 @@ fn general_query_uses_boolean_target_witness_repair() {
     });
 }
 
+fn rotated_subset_64(word: Sym) -> Exp<Sym> {
+    let bv = |value| Box::new(smtlib::bits64(value, 64));
+    let rotate = |value| Bvsub(Box::new(value), bv(0xffff_ffff_ffff_fffa));
+    let start = rotate(Var(word));
+    let end = rotate(Bvadd(Box::new(Var(word)), bv(16)));
+    And(
+        Box::new(Bvule(Box::new(start.clone()), bv(26))),
+        Box::new(And(Box::new(Bvult(Box::new(end.clone()), bv(27))), Box::new(Bvule(Box::new(start), Box::new(end))))),
+    )
+}
+
+#[test]
+fn witness_shadow_repairs_rotated_unsigned_comparisons_at_width_boundaries() {
+    in_default_process("witness_shadow_repairs_rotated_unsigned_comparisons_at_width_boundaries", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (width, initial, expected) in [
+            (1, 0, 1),
+            (64, 0x7300_0000_0000_0003, 3),
+            (128, 0x1234_0000_0000_0000_0000_0000_0000_000d, 0x9000_0000_0000_0000_0000_0000_0000_000d),
+        ] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let word = solver.declare_bitvector(width, info);
+            let bv = |value: u128| {
+                Box::new(if width <= 64 {
+                    smtlib::bits64(value.try_into().unwrap(), width)
+                } else {
+                    Bits((0..width).map(|bit| value >> bit & 1 != 0).collect())
+                })
+            };
+            let equals = |value| Eq(Box::new(Var(word)), bv(value));
+            let goal = match width {
+                1 => {
+                    let origin = solver.declare_bitvector(1, info);
+                    // 固定左操作数，首个反演候选被拒绝后应继续尝试右操作数。
+                    solver.assert(Eq(Box::new(Var(origin)), bv(1)));
+                    Bvule(Box::new(Bvsub(Box::new(Var(origin)), Box::new(Var(word)))), bv(0))
+                }
+                64 => rotated_subset_64(word),
+                128 => {
+                    solver.assert(Eq(Box::new(Extract(120, 120, Box::new(Var(word)))), Box::new(smtlib::bits64(0, 1))));
+                    let input = Bvor(Box::new(Var(word)), bv(0x0100_0000_0000_0000_0000_0000_0000_0000));
+                    let rotated = Bvsub(Box::new(input), bv(0xffff_ffff_ffff_ffff_ffff_ffff_ffff_fffa));
+                    And(
+                        Box::new(Bvule(Box::new(rotated.clone()), bv(0x9100_0000_0000_0000_0000_0000_0000_001f))),
+                        Box::new(Not(Box::new(Bvult(
+                            Box::new(rotated),
+                            bv(0x9100_0000_0000_0000_0000_0000_0000_0010),
+                        )))),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            if width > 1 {
+                solver.assert(Eq(
+                    Box::new(Extract(3, 0, Box::new(Var(word)))),
+                    Box::new(smtlib::bits64((initial & 0xf).try_into().unwrap(), 4)),
+                ));
+            }
+            assert_eq!(solver.check_sat_with(&equals(initial), info), Sat);
+            assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(false), "位宽 {width}");
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with(&goal, info), Sat, "位宽 {width}");
+            assert_eq!(z3_timeout::test_query_count() - before, 0, "位宽 {width}");
+            assert_eq!(solver.cached_bool_value(&equals(expected)).unwrap(), Some(true), "位宽 {width}");
+        }
+    });
+}
+
+#[test]
+fn witness_shadow_rejects_rotated_candidate_conflicting_with_transaction_premise() {
+    in_default_process("witness_shadow_rejects_rotated_candidate_conflicting_with_transaction_premise", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let word = solver.declare_bitvector(64, info);
+        let equals = |value| Eq(Box::new(Var(word)), Box::new(smtlib::bits64(value, 64)));
+        let initial = equals(0x7300_0000_0000_0003);
+        let goal = rotated_subset_64(word);
+        solver.assert(Eq(Box::new(Extract(3, 0, Box::new(Var(word)))), Box::new(smtlib::bits64(3, 4))));
+        assert_eq!(solver.check_sat_with(&initial, info), Sat);
+        let source = solver.stashed_model.expect("初始查询应安装见证");
+        let tx = solver.start_transaction();
+        solver.assert(initial.clone());
+        assert_eq!(solver.transaction_assertions().len(), 1);
+        assert_eq!(solver.stashed_model, None);
+        let before = z3_timeout::test_query_count();
+
+        assert_eq!(solver.check_sat_with(&goal, info), Unsat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(solver.stashed_model, None);
+        assert_eq!(solver.shadow_witnesses.len_for_test(), 1);
+
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.stashed_model, Some(source));
+        assert_eq!(solver.cached_bool_value(&initial).unwrap(), Some(true));
+        assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(false));
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(solver.cached_bool_value(&equals(3)).unwrap(), Some(true));
+    });
+}
+
 #[test]
 fn branch_feasibility_uses_singleton_contradiction() {
     in_default_process("branch_feasibility_uses_singleton_contradiction", || {
