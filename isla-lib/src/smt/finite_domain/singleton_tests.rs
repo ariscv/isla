@@ -73,6 +73,59 @@ fn singleton_domain_preserves_signed_and_unsigned_extension_semantics() {
 }
 
 #[test]
+fn singleton_filter_handles_z3_extract_bound() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let d = variable(&mut solver, 8);
+    let four = d.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 4));
+    let high = d.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 128));
+    let domain = four.mk_or(&high);
+    let zero = Ast::mk_bv_u64(&ctx, 1, 0);
+    let bound = d.extract(7, 7).mk_eq(&zero);
+    let upper = d.mk_bvule(&Ast::mk_bv_u64(&ctx, 8, 127));
+    equivalent(&ctx, &bound, &upper);
+    assert_eq!(asts(&infer(&ctx, &[&domain, &bound]).unwrap()), [four.z3_ast]);
+    assert_eq!(asts(&infer(&ctx, &[&domain, &bound.mk_not()]).unwrap()), [high.z3_ast]);
+
+    let high_slice = d.sign_extend(8).extract(12, 10);
+    let positive = Ast::mk_bv_u64(&ctx, 3, 0).mk_eq(&high_slice);
+    equivalent(&ctx, &positive, &bound);
+    assert_eq!(asts(&infer(&ctx, &[&domain, &positive]).unwrap()), [four.z3_ast]);
+    let negative = high_slice.mk_eq(&Ast::mk_bv_u64(&ctx, 3, 7));
+    equivalent(&ctx, &negative, &bound.mk_not());
+    assert_eq!(asts(&infer(&ctx, &[&domain, &negative]).unwrap()), [high.z3_ast]);
+    let zero_extended = d.zero_extend(8).extract(9, 6).mk_eq(&Ast::mk_bv_u64(&ctx, 4, 2));
+    equivalent(&ctx, &domain.mk_and(&zero_extended), &high);
+    assert_eq!(asts(&infer(&ctx, &[&domain, &zero_extended]).unwrap()), [high.z3_ast]);
+}
+
+#[test]
+fn singleton_filter_extracts_narrow_slices_from_wide_extensions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let word = variable(&mut solver, 8);
+    let low = word.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 0x45));
+    let high = word.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 0xa5));
+    let domain = low.mk_or(&high);
+    let width = 1 << 26;
+    let signed = word.sign_extend(width - 8);
+    let unsigned = word.zero_extend(width - 8);
+    for (slice, bits, expected) in [
+        (signed.extract(width - 1, width - 3), 0b111, &high),
+        (signed.extract(9, 6), 0b0001, &low),
+        (signed.extract(9, 6), 0b1110, &high),
+        (unsigned.extract(9, 6), 0b0010, &high),
+        (signed.extract(5, 2), 0b0001, &low),
+    ] {
+        let value = Ast::mk_bv_u64(&ctx, slice.bv_width().unwrap(), bits);
+        let predicate = value.mk_eq(&slice);
+        assert_eq!(asts(&infer(&ctx, &[&domain, &predicate]).unwrap()), [expected.z3_ast]);
+    }
+}
+
+#[test]
 fn singleton_domain_intersects_bounds_and_limits_disjunction_size() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -135,9 +188,44 @@ fn singleton_domain_rewrites_nonnegative_remainder_zero_test() {
         // 析取中的余数等式只在分支成立时生效。
         assert!(infer(&ctx, &[&fixed, &rem_zero.mk_or(&low_zero.mk_not())]).unwrap().is_empty());
     }
-    let maybe_negative = variable(&mut solver, 128);
-    let unsafe_remainder = maybe_negative.mk_bvsrem(&divisor).mk_eq(&zero);
-    assert!(infer(&ctx, &[&fixed, &unsafe_remainder]).unwrap().is_empty());
+}
+
+#[test]
+fn singleton_remainder_zero_covers_negative_signed_and_unsigned_and_multi_pow2() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let d = variable(&mut solver, 8);
+    let x = variable(&mut solver, 8);
+    let eq = |value| d.mk_eq(&Ast::mk_bv_u64(&ctx, 8, value));
+    let fixed = eq(8);
+    let domain = eq(1).mk_or(&eq(2)).mk_or(&eq(4)).mk_or(&fixed);
+    let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let low_zero = x.extract(2, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 3, 0));
+    let masked_zero = x.mk_bvand(&d.mk_bvsub(&one)).mk_eq(&zero);
+    for (signed, rem) in [(true, x.mk_bvsrem(&d)), (false, x.mk_bvurem(&d))] {
+        let raw = rem.mk_eq(&zero);
+        let mut simplified = raw.clone();
+        assert!(simplified.simplify_native());
+        for rem_zero in [&raw, &simplified] {
+            for (premise, expected) in [(&fixed, &low_zero), (&domain, &masked_zero)] {
+                assert_eq!(asts(&infer(&ctx, &[premise, rem_zero]).unwrap()), [expected.z3_ast]);
+                equivalent(&ctx, &premise.mk_and(rem_zero), &premise.mk_and(expected));
+            }
+            for extra in [0, 3] {
+                assert!(infer(&ctx, &[&domain.mk_or(&eq(extra)), rem_zero]).unwrap().is_empty());
+            }
+            let high_domain = domain.mk_or(&eq(128));
+            let assumptions = infer(&ctx, &[&high_domain, rem_zero]).unwrap();
+            if signed {
+                assert!(assumptions.is_empty());
+            } else {
+                assert_eq!(asts(&assumptions), [masked_zero.z3_ast]);
+                equivalent(&ctx, &high_domain.mk_and(rem_zero), &high_domain.mk_and(&masked_zero));
+            }
+        }
+    }
 }
 
 #[test]

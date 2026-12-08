@@ -1,5 +1,5 @@
 //! 独立模型副本的见证求值；只有完整前提为真才证明SAT，不能据此判断UNSAT。
-use super::rewrite::{application, sort_kind_raw};
+use super::rewrite::{application, extract_bitfield, sort_kind_raw};
 use super::*;
 use crate::executor::program_control;
 
@@ -2525,17 +2525,6 @@ unsafe fn affine_input_fields(ctx: &Context, inner: Z3_ast, width: u32) -> Vec<(
         }
     }
     fields
-}
-
-unsafe fn extract_bitfield(z3: Z3_context, ast: Z3_ast) -> Option<(Z3_ast, u32, u32)> {
-    let (app, kind) = application(z3, ast)?;
-    if kind != DeclKind::EXTRACT as u32 {
-        return None;
-    }
-    let decl = Z3_get_app_decl(z3, app);
-    let hi = u32::try_from(Z3_get_decl_int_parameter(z3, decl, 0)).unwrap();
-    let lo = u32::try_from(Z3_get_decl_int_parameter(z3, decl, 1)).unwrap();
-    Some((Z3_get_app_arg(z3, app, 0), lo, hi))
 }
 
 unsafe fn bitfield(ctx: &Context, ast: Z3_ast, depth: usize) -> Option<(Z3_func_decl, u32, u32)> {

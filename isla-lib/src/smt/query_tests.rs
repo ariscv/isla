@@ -1602,6 +1602,90 @@ fn prefix_range_refutation_requires_all_original_conditions_for_sat() {
 }
 
 #[test]
+fn prefix_range_counts_high_zero_extract_as_bound() {
+    in_default_process("prefix_range_counts_high_zero_extract_as_bound", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let a = solver.declare_bitvector(16, info);
+        let b = solver.declare_bitvector(16, info);
+        let a = solver.translate_exp(&Var(a));
+        let b = solver.translate_exp(&Var(b));
+        let minus_one = Ast::mk_bv_u64(&ctx, 16, 0xffff);
+        let diff = a.mk_bvadd(&z3_binary_op!(Z3_mk_bvmul, minus_one, b));
+        let numeral = |value| Ast::mk_bv_u64(&ctx, 16, value);
+        let upper = diff.mk_bvule(&numeral(15));
+        let excluded = diff.mk_bvule(&numeral(31)).mk_and(&diff.mk_bvuge(&numeral(0))).mk_not();
+        let zero = Ast::mk_bv_u64(&ctx, 12, 0);
+        let high = diff.extract(15, 4);
+        for bound in [high.mk_eq(&zero), zero.mk_eq(&high)] {
+            rewrite_tests::equivalent(&ctx, &bound, &upper);
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.refute_prefix_arithmetic(&bound.mk_and(&excluded), &[], info), Some(Unsat));
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+        }
+        let interior = diff.extract(14, 3).mk_eq(&zero);
+        assert_eq!(solver.refute_prefix_arithmetic(&interior.mk_and(&excluded), &[], info), None);
+    });
+}
+
+#[test]
+fn prefix_range_visits_all_children_of_wide_boolean_terms() {
+    in_default_process("prefix_range_visits_all_children_of_wide_boolean_terms", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let word = solver.declare_bitvector(8, info);
+        let word = solver.translate_exp(&Var(word));
+        let numeral = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let bound = word.mk_bvule(&numeral(15));
+        let excluded = word.mk_bvule(&numeral(31)).mk_and(&word.mk_bvuge(&numeral(0)));
+        let complement = bound.mk_not();
+        let violation = excluded.mk_not();
+        let arity = 1024;
+        let neutral = Ast::mk_bool(&ctx, true);
+        let mut args = vec![neutral.z3_ast; arity];
+        args[0] = bound.z3_ast;
+        args[arity - 1] = violation.z3_ast;
+        let and = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_and(ctx.z3_ctx, arity as u32, args.as_ptr())) };
+        let neutral = Ast::mk_bool(&ctx, false);
+        args.fill(neutral.z3_ast);
+        args[0] = complement.z3_ast;
+        args[arity - 1] = excluded.z3_ast;
+        let or = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_or(ctx.z3_ctx, arity as u32, args.as_ptr())) };
+        for goal in [and, or.mk_not()] {
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.refute_prefix_arithmetic(&goal, &[], info), Some(Unsat));
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+        }
+    });
+}
+
+#[test]
+fn prefix_range_divisibility_does_not_skip_four_shared_low_bits() {
+    in_default_process("prefix_range_divisibility_does_not_skip_four_shared_low_bits", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x = solver.declare_bitvector(16, info);
+        let d = solver.declare_bitvector(16, info);
+        let x = solver.translate_exp(&Var(x));
+        let d = solver.translate_exp(&Var(d));
+        let sixteen = Ast::mk_bv_u64(&ctx, 16, 16);
+        let zero = Ast::mk_bv_u64(&ctx, 16, 0);
+        let other = x.mk_bvxor(&sixteen);
+        let fixed = d.mk_eq(&sixteen);
+        for (left, right) in [(x.mk_bvsrem(&d), other.mk_bvsrem(&d)), (x.mk_bvurem(&d), other.mk_bvurem(&d))] {
+            let goal = left.mk_eq(&zero).mk_and(&right.mk_eq(&zero).mk_not());
+            rewrite_tests::equivalent(&ctx, &fixed.mk_and(&goal), &Ast::mk_bool(&ctx, false));
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.refute_prefix_arithmetic(&goal, &[fixed.z3_ast], info), Some(Unsat));
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+        }
+    });
+}
+
+#[test]
 fn prefix_divisibility_refutation_uses_the_current_divisor_domain() {
     in_default_process("prefix_divisibility_refutation_uses_the_current_divisor_domain", || {
         let ctx = Context::new(Config::new());
@@ -2665,6 +2749,29 @@ fn general_query_uses_boolean_target_witness_repair() {
         assert_eq!(solver.cached_bool_value(&premise).unwrap(), Some(true));
         assert_eq!(solver.cached_bool_value(&pending).unwrap(), Some(true));
         solver.rollback_transaction(transaction);
+    });
+}
+
+#[test]
+fn branch_feasibility_uses_singleton_contradiction() {
+    in_default_process("branch_feasibility_uses_singleton_contradiction", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let d = solver.declare_bitvector(8, info);
+        let eq = |value| Eq(Box::new(Var(d)), Box::new(smtlib::bits64(value, 8)));
+        let domain = Or(Box::new(eq(4)), Box::new(eq(128)));
+        let upper = Bvule(Box::new(Var(d)), Box::new(smtlib::bits64(127, 8)));
+        let goal = Not(Box::new(eq(4)));
+        let impossible = And(Box::new(domain.clone()), Box::new(And(Box::new(upper.clone()), Box::new(goal.clone()))));
+        rewrite_tests::equivalent(&ctx, &solver.translate_exp(&impossible), &Ast::mk_bool(&ctx, false));
+        solver.assert(domain);
+        let tx = solver.start_transaction_with_guard(Some(upper));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_strategy(&goal, info, query::QueryPurpose::BranchFeasibility), Unsat);
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with_for_branch(&goal, info, true), Some(Sat));
     });
 }
 

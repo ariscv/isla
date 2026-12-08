@@ -1,7 +1,8 @@
 //! 从原生布尔查询的必真合取项中提取单值有限域和取余零测试。
+use crate::executor::program_control::stopping;
 use crate::smt::arithmetic::{bitvector_constant_operand, zero_remainder_operands};
 use crate::smt::rewrite::{
-    application, bitvector_width, is_bitvector_numeral, leading_zeros_lower_bound, sign_extension_base,
+    application, bitvector_width, extract_bitfield, is_bitvector_numeral, sign_extension_base,
     Z3_get_numeral_binary_string,
 };
 use crate::smt::witness_shadow::owned_ast;
@@ -45,12 +46,18 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
     let mut symbol = None;
     let mut numerals = Vec::new();
     while let Some((app, kind)) = pending.pop() {
+        if stopping() {
+            return None;
+        }
         if kind == OR {
             let arity = Z3_get_app_num_args(ctx, app);
             if numerals.len() + pending.len() + arity as usize > DOMAIN_LIMIT {
                 return None;
             }
             for i in (0..arity).rev() {
+                if stopping() {
+                    return None;
+                }
                 pending.push(application(ctx, Z3_get_app_arg(ctx, app, i))?);
             }
         } else if kind == EQ {
@@ -67,8 +74,14 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
     }
     numerals.sort_unstable();
     numerals.dedup();
-    let candidates = numerals.into_iter().map(|numeral| Candidate { numeral, value: numeral_value(ctx, numeral) });
-    Some((symbol?, Domain { candidates: candidates.collect(), direct: kind == EQ }))
+    let mut candidates = Vec::with_capacity(numerals.len());
+    for numeral in numerals {
+        if stopping() {
+            return None;
+        }
+        candidates.push(Candidate { numeral, value: numeral_value(ctx, numeral) });
+    }
+    Some((symbol?, Domain { candidates, direct: kind == EQ }))
 }
 
 unsafe fn extended_symbol(ctx: Z3_context, term: Z3_ast, domains: &AHashMap<Z3_ast, Domain>) -> (Z3_ast, bool) {
@@ -92,13 +105,9 @@ unsafe fn extended_symbol(ctx: Z3_context, term: Z3_ast, domains: &AHashMap<Z3_a
                 return (base, false);
             }
             if let Some((source, Some(sign))) = sign_extension_base(ctx, term) {
-                if let Some((extract, kind)) = application(ctx, sign) {
-                    if source == base && kind == DeclKind::EXTRACT as u32 && Z3_get_app_arg(ctx, extract, 0) == base {
-                        let decl = Z3_get_app_decl(ctx, extract);
-                        // 前导拼接项已经确认为一位，截取上界就是唯一一位的索引。
-                        if Z3_get_decl_int_parameter(ctx, decl, 0) as u32 == bitvector_width(ctx, base) - 1 {
-                            return (base, true);
-                        }
+                if let Some((operand, _, hi)) = extract_bitfield(ctx, sign) {
+                    if source == base && operand == base && hi == bitvector_width(ctx, base) - 1 {
+                        return (base, true);
                     }
                 }
             }
@@ -118,26 +127,48 @@ unsafe fn filter(ctx: Z3_context, mut app: Z3_app, mut kind: u32, domains: &mut 
         return;
     }
     let Some((operand, constant, swapped)) = bitvector_constant_operand(ctx, app) else { return };
+    let slice = (kind == EQ).then(|| extract_bitfield(ctx, operand)).flatten();
+    let operand = slice.map_or(operand, |(source, _, _)| source);
     let (symbol, sign_extend) = extended_symbol(ctx, operand, domains);
     let Some(domain) = domains.get_mut(&symbol) else { return };
     let width = bitvector_width(ctx, operand);
     let symbol_width = bitvector_width(ctx, symbol);
     let rhs = numeral_value(ctx, constant);
-    let extension_mask = sign_extend.then(|| (BigUint::from(1u8) << width) - (BigUint::from(1u8) << symbol_width));
+    let extension_mask =
+        (slice.is_none() && sign_extend).then(|| (BigUint::from(1u8) << width) - (BigUint::from(1u8) << symbol_width));
+    let slice = slice.map(|(_, lo, hi)| {
+        let slice_width = hi - lo + 1;
+        let source_width = symbol_width.saturating_sub(lo).min(slice_width);
+        let source_limit = BigUint::from(1u8) << source_width;
+        let fill_mask =
+            (sign_extend && source_width < slice_width).then(|| (BigUint::from(1u8) << slice_width) - &source_limit);
+        (lo, source_limit - 1u8, fill_mask)
+    });
     domain.candidates.retain(|candidate| {
-        let extended;
-        let lhs =
-            if let Some(mask) = extension_mask.as_ref().filter(|_| candidate.value.bit(u64::from(symbol_width - 1))) {
+        if stopping() {
+            return true;
+        }
+        let msb_is_one = sign_extend && candidate.value.bit(u64::from(symbol_width - 1));
+        let order = if let Some((lo, source_mask, fill_mask)) = &slice {
+            let mut value = (&candidate.value >> lo) & source_mask;
+            if let Some(mask) = fill_mask.as_ref().filter(|_| msb_is_one) {
+                value |= mask;
+            }
+            value.cmp(&rhs)
+        } else {
+            let extended;
+            let lhs = if let Some(mask) = extension_mask.as_ref().filter(|_| msb_is_one) {
                 extended = &candidate.value + mask;
                 &extended
             } else {
                 &candidate.value
             };
-        let order = if matches!(kind, SLT | SLEQ | SGT | SGEQ) {
-            let sign = u64::from(width - 1);
-            rhs.bit(sign).cmp(&lhs.bit(sign)).then_with(|| lhs.cmp(&rhs))
-        } else {
-            lhs.cmp(&rhs)
+            if matches!(kind, SLT | SLEQ | SGT | SGEQ) {
+                let sign = u64::from(width - 1);
+                rhs.bit(sign).cmp(&lhs.bit(sign)).then_with(|| lhs.cmp(&rhs))
+            } else {
+                lhs.cmp(&rhs)
+            }
         };
         let order = if swapped { order.reverse() } else { order };
         let holds = match kind {
@@ -163,29 +194,44 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     context: &'ctx Context,
     terms: impl IntoIterator<Item = Z3_ast>,
 ) -> SingletonOutcome<'ctx> {
-    if crate::executor::program_control::stopping() {
+    let ctx = context.z3_ctx;
+    let mut pending = Vec::new();
+    for term in terms {
+        if stopping() {
+            return SingletonOutcome::Stopped;
+        }
+        pending.push(term);
+    }
+    if stopping() {
         return SingletonOutcome::Stopped;
     }
-    let ctx = context.z3_ctx;
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
-    let mut pending: Vec<_> = terms.into_iter().collect();
     let mut visited_conjunctions = AHashSet::new();
     let mut leaves = Vec::new();
     let mut domains = AHashMap::<Z3_ast, Domain>::new();
     unsafe {
         while let Some(term) = pending.pop() {
-            if crate::executor::program_control::stopping() {
+            if stopping() {
                 return SingletonOutcome::Stopped;
             }
             let Some((app, kind)) = application(ctx, term) else { continue };
             if kind == AND {
                 if visited_conjunctions.insert(term) {
-                    pending.extend((0..Z3_get_app_num_args(ctx, app)).map(|i| Z3_get_app_arg(ctx, app, i)));
+                    for i in 0..Z3_get_app_num_args(ctx, app) {
+                        if stopping() {
+                            return SingletonOutcome::Stopped;
+                        }
+                        pending.push(Z3_get_app_arg(ctx, app, i));
+                    }
                 }
                 continue;
             }
             if matches!(kind, EQ | OR) {
-                if let Some((symbol, bound)) = domain(ctx, app, kind, free) {
+                let bound = domain(ctx, app, kind, free);
+                if stopping() {
+                    return SingletonOutcome::Stopped;
+                }
+                if let Some((symbol, bound)) = bound {
                     let current = domains
                         .entry(symbol)
                         .and_modify(|known| {
@@ -208,36 +254,41 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             return SingletonOutcome::Assumptions(Vec::new());
         }
         for &(app, kind) in &leaves {
-            if crate::executor::program_control::stopping() {
+            if stopping() {
                 return SingletonOutcome::Stopped;
             }
             filter(ctx, app, kind, &mut domains);
         }
-        if domains.values().any(|domain| domain.candidates.is_empty()) {
-            return SingletonOutcome::Contradiction;
-        }
-        domains.retain(|_, domain| domain.candidates.len() == 1);
-        if domains.is_empty() {
-            return SingletonOutcome::Assumptions(Vec::new());
-        }
-
         // 保持假设顺序可复现。字面量已有原生引用，无须重建任意宽度常量。
-        let mut fixed: Vec<_> = domains.iter().filter(|(_, domain)| !domain.direct).collect();
-        fixed.sort_unstable_by_key(|(&symbol, _)| Z3_get_ast_id(ctx, symbol));
-        let mut assumptions: Vec<_> = fixed
-            .into_iter()
-            .map(|(&symbol, domain)| owned_ast(context, Z3_mk_eq(ctx, symbol, domain.candidates[0].numeral)))
-            .collect();
+        let mut fixed = Vec::new();
+        for (&symbol, domain) in &domains {
+            if stopping() {
+                return SingletonOutcome::Stopped;
+            }
+            match domain.candidates.as_slice() {
+                [] => return SingletonOutcome::Contradiction,
+                [candidate] if !domain.direct => fixed.push((Z3_get_ast_id(ctx, symbol), symbol, candidate.numeral)),
+                _ => (),
+            }
+        }
+        fixed.sort_unstable_by_key(|&(id, _, _)| id);
+        let mut assumptions = Vec::with_capacity(fixed.len());
+        for (_, symbol, numeral) in fixed {
+            if stopping() {
+                return SingletonOutcome::Stopped;
+            }
+            assumptions.push(owned_ast(context, Z3_mk_eq(ctx, symbol, numeral)));
+        }
 
         let mut seen = AHashSet::new();
         for (app, kind) in leaves {
-            if crate::executor::program_control::stopping() {
+            if stopping() {
                 return SingletonOutcome::Stopped;
             }
             if kind != EQ {
                 continue;
             }
-            let Some((true, dividend, divisor)) = zero_remainder_operands(ctx, app) else { continue };
+            let Some((signed, dividend, divisor)) = zero_remainder_operands(ctx, app) else { continue };
             let mut divisor = owned_ast(context, divisor);
             // 缩窄余数的低位截取可化简为自由符号或更窄的扩展。
             if divisor.rewrite_kind(DeclKind::EXTRACT) && !divisor.simplify_small() {
@@ -245,27 +296,42 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             }
             let (symbol, sign_extend) = extended_symbol(ctx, divisor.z3_ast, &domains);
             let Some(domain) = domains.get(&symbol) else { continue };
-            let value = &domain.candidates[0].value;
-            let bits = value.bits();
-            let width = bitvector_width(ctx, if sign_extend { symbol } else { divisor.z3_ast });
-            if bits < 2 || bits >= u64::from(width) || value.count_ones() != 1 {
+            let width = bitvector_width(ctx, divisor.z3_ast);
+            let symbol_width = bitvector_width(ctx, symbol);
+            let mut power_bits = width - u32::from(signed);
+            if sign_extend && width > symbol_width {
+                // 源符号位置位时，扩展会增加置位数。
+                power_bits = symbol_width - 1;
+            }
+            let all_powers = domain.candidates.iter().all(|candidate| {
+                !stopping() && candidate.value.bits() <= u64::from(power_bits) && candidate.value.count_ones() == 1
+            });
+            if stopping() {
+                return SingletonOutcome::Stopped;
+            }
+            let single = domain.candidates.len() == 1;
+            let bits = domain.candidates[0].value.bits();
+            if !all_powers || (single && bits == 1) {
                 continue;
             }
             let mut dividend = owned_ast(context, dividend);
             if dividend.rewrite_kind(DeclKind::EXTRACT) && !dividend.simplify_small() {
                 return SingletonOutcome::Stopped;
             }
-            if leading_zeros_lower_bound(ctx, dividend.z3_ast, 8) == 0 {
-                continue;
-            }
-            // 正二次幂的有符号余数为零，当且仅当非负被除数的低位全零。
-            let low_width = u32::try_from(bits - 1).unwrap();
-            let low = dividend.extract(low_width - 1, 0);
-            let zero = Ast::mk_bv_u64(context, low_width, 0);
-            let test = low.mk_eq(&zero);
+            // 正二次幂的余数为零，当且仅当掩码 d - 1 保留的被除数低位全零。
+            let test = if single {
+                let low_width = u32::try_from(bits - 1).unwrap();
+                dividend.extract(low_width - 1, 0).mk_eq(&Ast::mk_bv_u64(context, low_width, 0))
+            } else {
+                let one = Ast::mk_bv_u64(context, width, 1);
+                dividend.mk_bvand(&divisor.mk_bvsub(&one)).mk_eq(&Ast::mk_bv_u64(context, width, 0))
+            };
             if seen.insert(test.z3_ast) {
                 assumptions.push(test);
             }
+        }
+        if stopping() {
+            return SingletonOutcome::Stopped;
         }
         SingletonOutcome::Assumptions(assumptions)
     }

@@ -74,6 +74,9 @@ pub(super) unsafe fn zero_remainder_operands(ctx: Z3_context, equality: Z3_app) 
     let (mut app, mut kind) = rewrite::application(ctx, rem)?;
     // 符号扩展和零扩展都保留与零相等的条件。
     while kind == DeclKind::SIGN_EXT as u32 || kind == DeclKind::ZERO_EXT as u32 {
+        if crate::executor::program_control::stopping() {
+            return None;
+        }
         (app, kind) = rewrite::application(ctx, Z3_get_app_arg(ctx, app, 0))?;
     }
     let signed = match kind {
