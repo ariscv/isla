@@ -1018,6 +1018,81 @@ fn ordinary_anchor_queries_reuse_the_shared_dag_across_anchors_and_appends() {
 }
 
 #[test]
+fn subgraph_substitution_caches_fold_ops_across_shared_boolean_roots() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let b = solver.declare_const(Ty::Bool, info);
+    let p = solver.declare_const(Ty::Bool, info);
+    let b = solver.translate_exp(&Var(b));
+    let p = solver.translate_exp(&Var(p));
+    let shared = b.mk_not();
+    let roots = [shared.mk_and(&p), shared.mk_or(&p)];
+    let from = [b.z3_ast];
+    let mut dependencies = rewrites::InputDependencies::new(from.into_iter().enumerate());
+    let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
+
+    for (value, expected_truths, classifications, rebuilds) in
+        [(false, [None, Some(true)], 3, 3), (true, [Some(false), None], 0, 3), (true, [Some(false), None], 0, 0)]
+    {
+        let value = Ast::mk_bool(&ctx, value);
+        let to = [value.z3_ast];
+        let replacements = [(from[0], to[0])];
+        projection::FOLD_OP_CLASSIFICATIONS.set(0);
+        projection::FOLD_BOOL_VALUE_CALLS.set(0);
+        SUBGRAPH_REBUILDS.set(0);
+        for (root, expected_truth) in roots.iter().zip(expected_truths) {
+            let expected = root.substitute_many(&from, &to).unwrap();
+            let (actual, truth) = rewrites.substitute(root, &replacements, &mut dependencies, true).unwrap();
+            assert_eq!(truth, expected_truth);
+            assert_eq!(actual.z3_ast, expected.z3_ast);
+        }
+        assert_eq!(projection::FOLD_OP_CLASSIFICATIONS.get(), classifications);
+        assert_eq!(SUBGRAPH_REBUILDS.get(), rebuilds);
+        assert_eq!(projection::FOLD_BOOL_VALUE_CALLS.get(), 0);
+    }
+}
+
+#[test]
+fn subgraph_substitution_classifies_ite_and_equalities_only_when_folding() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let c = solver.declare_const(Ty::Bool, info);
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let c = solver.translate_exp(&Var(c));
+    let x = solver.translate_exp(&Var(x));
+    let y = solver.translate_exp(&Var(y));
+    let on = Ast::mk_bool(&ctx, true);
+    let off = Ast::mk_bool(&ctx, false);
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let root = c.ite(&x.mk_eq(&one), &x.mk_eq(&two));
+    let from = [c.z3_ast, x.z3_ast];
+    let mut dependencies = rewrites::InputDependencies::new(from.into_iter().enumerate());
+    let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
+
+    for (fold, guard, value, expected_truth, classifications) in [
+        (false, &on, &one, None, 0),
+        (true, &on, &one, Some(true), 3),
+        (true, &on, &two, Some(false), 0),
+        (true, &off, &two, Some(true), 0),
+        (true, &off, &one, Some(false), 0),
+        (true, &off, &y, None, 0),
+    ] {
+        let to = [guard.z3_ast, value.z3_ast];
+        let replacements = [(from[0], to[0]), (from[1], to[1])];
+        projection::FOLD_OP_CLASSIFICATIONS.set(0);
+        let expected = root.substitute_many(&from, &to).unwrap();
+        let (actual, truth) = rewrites.substitute(&root, &replacements, &mut dependencies, fold).unwrap();
+        assert_eq!(truth, expected_truth);
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        assert_eq!(projection::FOLD_OP_CLASSIFICATIONS.get(), classifications);
+    }
+}
+
+#[test]
 fn subgraph_substitution_reuses_ordered_arguments_across_values() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);

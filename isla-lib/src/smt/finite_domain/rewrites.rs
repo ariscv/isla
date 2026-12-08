@@ -2,7 +2,8 @@
 use super::*;
 use crate::executor::stats::memory_stats::map_bytes;
 use prefix_index::ProjectionAsts;
-use projection::{ast_children, AstChildren};
+use projection::{ast_children, AstChildren, FoldOp};
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::mem::size_of;
 use std::num::NonZeroUsize;
@@ -416,7 +417,7 @@ impl<'ctx> Rewrites<'ctx> {
 }
 
 enum DepShape {
-    Application(Z3_app, Range<usize>),
+    Application { native: Z3_app, children: Range<usize>, fold_op: Cell<FoldOp> },
     Leaf,
     Opaque,
 }
@@ -486,7 +487,12 @@ impl InputDependencies {
                         self.children.extend_from_slice(&pending_children[first_child..]);
                     }
                     pending_children.truncate(first_child);
-                    (self.nodes.entry(node), mask, DepShape::Application(app, start..self.children.len()))
+                    let shape = DepShape::Application {
+                        native: app,
+                        children: start..self.children.len(),
+                        fold_op: Cell::new(FoldOp::Unknown),
+                    };
+                    (self.nodes.entry(node), mask, shape)
                 }
                 Step::Visit(node) => {
                     let entry = self.nodes.entry(node);
@@ -545,6 +551,7 @@ impl InputDependencies {
 /// 同一证明内共享原生改写。预算花完后，当前根仍用原有的逐根工作表。
 pub(super) struct SubgraphRewrites<'ctx> {
     asts: ProjectionAsts<'ctx>,
+    bool_literals: Option<[Ast<'ctx>; 2]>,
     by_fold: [ahash::AHashMap<Vec<Replacement>, usize>; 2],
     tables: Vec<ByNode>,
     remaining: usize,
@@ -556,6 +563,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         const SUBGRAPH_BUDGET: usize = 262_144;
         Self {
             asts: ProjectionAsts::new(ctx),
+            bool_literals: None,
             by_fold: Default::default(),
             tables: Vec::new(),
             remaining: SUBGRAPH_BUDGET,
@@ -586,7 +594,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         let fold = fold_booleans && original.ctx.has_unbounded_rewriting();
         enum Step<'a> {
             Visit(Z3_ast, &'a DepNode),
-            Rebuild(Z3_ast, Z3_app, usize, Option<usize>),
+            Rebuild(Z3_ast, Z3_app, &'a Cell<FoldOp>, usize, Option<usize>),
         }
         struct Argument {
             raw: Z3_ast,
@@ -653,9 +661,8 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                     }
                     let raw = unsafe {
                         match &dependency.shape {
-                            DepShape::Application(app, children) => {
-                                let app = *app;
-                                pending.push(Step::Rebuild(node, app, arguments.len(), table));
+                            DepShape::Application { native, children, fold_op } => {
+                                pending.push(Step::Rebuild(node, *native, fold_op, arguments.len(), table));
                                 for &child in &dependencies.children[children.clone()] {
                                     let dependency = dependencies.node(child).filter(|dep| dep.mask & active != 0);
                                     arguments.push(Argument {
@@ -679,7 +686,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                     };
                     (node, table, Rebuilt { raw, truth: None })
                 }
-                Step::Rebuild(node, app, start, table) => unsafe {
+                Step::Rebuild(node, app, fold_op, start, table) => unsafe {
                     // 子应用已弹出自己的参数，只留下当前应用的原始子项。
                     let children = &mut arguments[start..];
                     let args = if children.len() <= inline_args.len() {
@@ -701,12 +708,26 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                     }
                     let count = children.len().try_into().expect("应用子项数须能表示为 u32");
                     let truth = if fold {
+                        let mut kind = fold_op.get();
+                        if kind == FoldOp::Unknown {
+                            kind = FoldOp::classify(z3, app);
+                            fold_op.set(kind);
+                        }
+                        let [true_ast, false_ast] = self.bool_literals.get_or_insert_with(|| {
+                            [Ast::mk_bool(original.ctx, true), Ast::mk_bool(original.ctx, false)]
+                        });
                         projection::fold_bool(
                             z3,
-                            app,
+                            kind,
                             count,
                             |i| args[i],
-                            |i| children[i].truth.or_else(|| projection::literal_bool(z3, args[i])),
+                            |i| {
+                                children[i].truth.or_else(|| match args[i] {
+                                    raw if raw == true_ast.z3_ast => Some(true),
+                                    raw if raw == false_ast.z3_ast => Some(false),
+                                    _ => None,
+                                })
+                            },
                         )
                     } else {
                         None

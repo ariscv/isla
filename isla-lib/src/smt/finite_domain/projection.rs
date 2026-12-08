@@ -14,6 +14,8 @@ pub(super) enum AstChildren {
 #[cfg(test)]
 thread_local! {
     pub(super) static AST_CHILDREN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FOLD_OP_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FOLD_BOOL_VALUE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {
@@ -382,7 +384,7 @@ impl AnchorProjection {
                 let args: Vec<_> = children.map(|k| rebuilt.get(&k).map_or(k, |(a, _)| a.z3_ast)).collect();
                 let folded = fold_bool(
                     z3,
-                    app,
+                    FoldOp::classify(z3, app),
                     arity,
                     |i| args[i],
                     |i| {
@@ -413,7 +415,9 @@ pub(super) fn is_literal_shape(ast: &Ast) -> bool {
     }
 }
 
-pub(super) unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> {
+unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> {
+    #[cfg(test)]
+    FOLD_BOOL_VALUE_CALLS.set(FOLD_BOOL_VALUE_CALLS.get() + 1);
     match Z3_get_bool_value(z3, node) {
         Z3_L_TRUE => Some(true),
         Z3_L_FALSE => Some(false),
@@ -421,37 +425,66 @@ pub(super) unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> 
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FoldOp {
+    Unknown,
+    Not,
+    And,
+    Or,
+    Ite,
+    Eq,
+    Other,
+}
+
+impl FoldOp {
+    pub(super) unsafe fn classify(z3: Z3_context, app: Z3_app) -> Self {
+        #[cfg(test)]
+        FOLD_OP_CLASSIFICATIONS.set(FOLD_OP_CLASSIFICATIONS.get() + 1);
+        match rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app)) {
+            kind if kind == DeclKind::NOT as u32 => Self::Not,
+            kind if kind == DeclKind::AND as u32 => Self::And,
+            kind if kind == DeclKind::OR as u32 => Self::Or,
+            kind if kind == DeclKind::ITE as u32 => Self::Ite,
+            kind if kind == DeclKind::EQ as u32 => Self::Eq,
+            _ => Self::Other,
+        }
+    }
+}
+
 // 只折叠 Z3 化简器直接消去的常量布尔运算。未判定时保留原始代入式。
 pub(super) unsafe fn fold_bool(
     z3: Z3_context,
-    app: Z3_app,
+    kind: FoldOp,
     count: u32,
     arg: impl Fn(usize) -> Z3_ast,
     child: impl Fn(usize) -> Option<bool>,
 ) -> Option<bool> {
-    let kind = rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app));
-    if kind == DeclKind::EQ as u32 {
-        if arg(0) == arg(1) {
-            return Some(true);
-        }
-        if rewrite::is_bitvector_numeral(z3, arg(0)) && rewrite::is_bitvector_numeral(z3, arg(1)) {
-            return Some(false);
-        }
-    } else if kind == DeclKind::NOT as u32 {
-        return child(0).map(|b| !b);
-    } else if kind == DeclKind::ITE as u32 {
-        return child(if child(0)? { 1 } else { 2 });
-    } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
-        let absorbing = kind == DeclKind::OR as u32;
-        let mut all_constant = true;
-        for i in 0..count as usize {
-            match child(i) {
-                Some(b) if b == absorbing => return Some(b),
-                None => all_constant = false,
-                _ => (),
+    match kind {
+        FoldOp::Eq => {
+            if arg(0) == arg(1) {
+                return Some(true);
             }
+            if rewrite::is_bitvector_numeral(z3, arg(0)) && rewrite::is_bitvector_numeral(z3, arg(1)) {
+                return Some(false);
+            }
+            None
         }
-        return all_constant.then_some(!absorbing);
+        FoldOp::Not => child(0).map(|b| !b),
+        FoldOp::Ite => child(if child(0)? { 1 } else { 2 }),
+        FoldOp::And | FoldOp::Or => {
+            let absorbing = kind == FoldOp::Or;
+            let mut all_constant = true;
+            for i in 0..count as usize {
+                match child(i) {
+                    Some(b) if b == absorbing => return Some(b),
+                    None => all_constant = false,
+                    _ => (),
+                }
+            }
+            all_constant.then_some(!absorbing)
+        }
+        FoldOp::Other => None,
+        FoldOp::Unknown => panic!("折叠前必须分类应用运算"),
     }
-    None
 }
