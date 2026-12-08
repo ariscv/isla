@@ -271,10 +271,19 @@ impl<'ctx> Bank<'ctx> {
                 if let Some(&target) = terms.last() {
                     let targets = repairs.get_or_init(|| repair_targets(self.ctx, target, try_disjuncts));
                     for target in targets {
-                        let model = repair_equality(target, *source, &mut 48, |model, _| {
+                        let field = BitfieldValue::from_target(target);
+                        let model = repair_equality(target, *source, None, &mut 48, |model, budget| {
                             attempts += 1;
                             // 单个析取项只提供试值，全体断言和原始分支条件仍须为真。
-                            (evaluate_bool(self.ctx, model.model, root.z3_ast, true) == Some(true)).then_some(model)
+                            if evaluate_bool(self.ctx, model.model, root.z3_ast, true) == Some(true) {
+                                return Some(model);
+                            }
+                            let field = field.as_ref()?;
+                            let premise = first_violated_premise(&root, model.model)?;
+                            try_joint_bitfield(self.ctx, premise, model.model, field, budget, |trial| {
+                                attempts += 1;
+                                (evaluate_bool(self.ctx, trial.model, root.z3_ast, true) == Some(true)).then_some(trial)
+                            })
                         });
                         if let Some(model) = model {
                             let method = if targets.len() == 1 { "repair_eq_field" } else { "repair_eq_disjunct" };
@@ -707,6 +716,75 @@ mod tests {
     }
 
     #[test]
+    fn repair_joint_overlapping_bitfield_avoids_forbidden_combination() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let cfg = solver.declare_bitvector(8, SourceLoc::unknown());
+        let cfg = solver.translate_exp(&Exp::Var(cfg));
+        let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+        let source = fixed_model(&ctx, &[(&cfg, &zero)]);
+        let target = cfg.extract(4, 4).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+        let before = test_query_count();
+        let mut bank = Bank::new(&ctx);
+        bank.remember(source.model);
+        for hi in [4, 5] {
+            let field = cfg.extract(hi, 3);
+            let allowed = field.mk_eq(&Ast::mk_bv_u64(&ctx, hi - 2, 2)).mk_not();
+            let premise = Ast::mk_bool(&ctx, false).mk_or(&allowed);
+            // 位段跨过锁定位两侧时，两个剩余位都要翻转。
+            let keep = if hi == 5 { cfg.extract(5, 5).mk_eq(&cfg.extract(3, 3)) } else { Ast::mk_bool(&ctx, true) };
+            let expected = field.mk_eq(&Ast::mk_bv_u64(&ctx, hi - 2, (1 << (hi - 2)) - 1));
+            let (_, result) = bank.prove(&[keep.z3_ast, premise.z3_ast, target.z3_ast], false);
+            let result = result.expect("目标试值应联合调整相交位段");
+            unsafe {
+                let root = keep.mk_and(&premise).mk_and(&target);
+                assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, source.model, cfg.mk_eq(&zero).z3_ast, false), Some(true));
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_premise_skips_branches_conflicting_with_target_bitfield() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |width| {
+            let sym = solver.declare_bitvector(width, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(sym))
+        };
+        let (cfg, addr, base) = (declare(8), declare(64), declare(64));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 64, value);
+        let source = fixed_model(&ctx, &[(&cfg, &Ast::mk_bv_u64(&ctx, 8, 0)), (&addr, &bv(32)), (&base, &bv(0))]);
+        let mode = |value| cfg.extract(4, 3).mk_eq(&Ast::mk_bv_u64(&ctx, 2, value));
+        let end = addr.mk_bvadd(&bv(8));
+        let range = end.mk_bvule(&base);
+        let branches = [mode(0), mode(1).mk_and(&range), mode(3).mk_and(&range)];
+        let target = cfg.extract(4, 4).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+        let allowed = mode(2).mk_not();
+        let before = test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let arms = branches.each_ref().map(|branch| branch.z3_ast);
+            let disjunction = owned_ast(&ctx, Z3_mk_or(z3, 3, arms.as_ptr()));
+            let conditional = mode(0).ite(&Ast::mk_bool(&ctx, true), &mode(1).ite(&range, &branches[2]));
+            for premise in [disjunction, conditional] {
+                let root = owned_ast(&ctx, Z3_mk_and(z3, 3, [premise.z3_ast, allowed.z3_ast, target.z3_ast].as_ptr()));
+                assert_eq!(evaluate_bool(&ctx, source.model, premise.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, source.model, range.z3_ast, false), Some(false));
+                let result = repair_compound(&root, source.model, target.z3_ast, true)
+                    .expect("应保留目标位并修好兼容支路中的区间比较");
+                assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, result.model, branches[2].z3_ast, false), Some(true));
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn repair_equality_unwraps_bitvector_ite_eq_and_neq() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -769,7 +847,7 @@ mod tests {
         let mut budget = 47;
         unsafe {
             assert_eq!(evaluate_bool(&ctx, source.model, goal.z3_ast, false), Some(false));
-            let result = repair_equality(&goal, source.model, &mut budget, |copy, _| Some(copy))
+            let result = repair_equality(&goal, source.model, None, &mut budget, |copy, _| Some(copy))
                 .expect("应在预算内修好四层嵌套位向量 ITE 的等式");
             assert_eq!(evaluate_bool(&ctx, result.model, goal.z3_ast, false), Some(true));
             assert_eq!(evaluate_bool(&ctx, result.model, x.mk_eq(&one).z3_ast, false), Some(true));
@@ -895,7 +973,7 @@ mod tests {
             let mut budget = 1;
             unsafe {
                 assert_eq!(evaluate_bool(&ctx, source.model, goal.z3_ast, false), Some(false));
-                let repaired = repair_equality(&goal, source.model, &mut budget, |copy, _| Some(copy))
+                let repaired = repair_equality(&goal, source.model, None, &mut budget, |copy, _| Some(copy))
                     .expect("应在一步内反推位段等式");
                 assert_eq!(budget, 0);
                 assert_eq!(evaluate_bool(&ctx, repaired.model, goal.z3_ast, false), Some(true));
@@ -928,7 +1006,7 @@ mod tests {
             for goal in [outer.extract(15, 8).mk_eq(&bv(8, 0)), outer.mk_eq(&bv(16, 5))] {
                 let mut budget = 2;
                 unsafe {
-                    let repaired = repair_equality(&goal, source.model, &mut budget, |copy, _| {
+                    let repaired = repair_equality(&goal, source.model, None, &mut budget, |copy, _| {
                         assert_eq!(evaluate_bool(&ctx, copy.model, goal.z3_ast, false), Some(true));
                         Some(copy)
                     })
@@ -967,7 +1045,7 @@ mod tests {
             assert_eq!(evaluate_bool(&ctx, source.model, premise.z3_ast, true), Some(true));
             assert_eq!(evaluate_bool(&ctx, after_flip.model, premise.z3_ast, true), Some(false));
             let mut budget = 1;
-            let result = repair_equality(&premise, after_flip.model, &mut budget, |trial, _| {
+            let result = repair_equality(&premise, after_flip.model, None, &mut budget, |trial, _| {
                 (evaluate_bool(&ctx, trial.model, root.z3_ast, true) == Some(true)).then_some(trial)
             })
             .expect("翻转一位后应在一步内修好布尔定义");
@@ -2045,6 +2123,186 @@ fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast
     targets
 }
 
+struct BitfieldValue<'ctx> {
+    decl: Z3_func_decl,
+    lo: u32,
+    hi: u32,
+    value: Ast<'ctx>,
+}
+
+impl<'ctx> BitfieldValue<'ctx> {
+    unsafe fn from_equality(ctx: &'ctx Context, app: Z3_app) -> Option<Self> {
+        let (field, literal, _) = arithmetic::bitvector_constant_operand(ctx.z3_ctx, app)?;
+        let (decl, lo, hi) = bitfield(ctx, field, 0)?;
+        Some(Self { decl, lo, hi, value: owned_ast(ctx, literal) })
+    }
+
+    unsafe fn from_target(target: &Ast<'ctx>) -> Option<Self> {
+        let ctx = target.ctx;
+        let z3 = ctx.z3_ctx;
+        let (app, kind) = application(z3, target.z3_ast)?;
+        if kind == DeclKind::EQ as u32 {
+            return Self::from_equality(ctx, app);
+        }
+        if kind != DeclKind::NOT as u32 {
+            return None;
+        }
+        let (app, kind) = application(z3, Z3_get_app_arg(z3, app, 0))?;
+        if kind != DeclKind::EQ as u32 {
+            return None;
+        }
+        let mut field = Self::from_equality(ctx, app)?;
+        if field.hi != field.lo {
+            return None;
+        }
+        field.value = field.value.mk_bvnot();
+        Some(field)
+    }
+
+    fn overlap(&self, other: &Self) -> Option<(u32, u32)> {
+        let lo = self.lo.max(other.lo);
+        let hi = self.hi.min(other.hi);
+        (self.decl == other.decl && lo <= hi).then_some((lo, hi))
+    }
+
+    /// 只在锁定位足以反证该支路时跳过，未锁定位仍可试值。
+    unsafe fn conflicts(&self, model: Z3_model, term: Z3_ast, positive: bool) -> bool {
+        if program_control::stopping() {
+            return false;
+        }
+        let ctx = self.value.ctx;
+        let z3 = ctx.z3_ctx;
+        let Some((app, kind)) = application(z3, term) else { return false };
+        let arg = |index| Z3_get_app_arg(z3, app, index);
+        if kind == DeclKind::NOT as u32 {
+            return self.conflicts(model, arg(0), !positive);
+        }
+        if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
+            let require_all = positive == (kind == DeclKind::AND as u32);
+            for index in 0..Z3_get_app_num_args(z3, app) {
+                if program_control::stopping() {
+                    return false;
+                }
+                if self.conflicts(model, arg(index), positive) == require_all {
+                    return require_all;
+                }
+            }
+            return !require_all;
+        }
+        if kind == DeclKind::ITE as u32 {
+            return (self.conflicts(model, arg(0), true) || self.conflicts(model, arg(1), positive))
+                && (self.conflicts(model, arg(0), false) || self.conflicts(model, arg(2), positive));
+        }
+        if kind != DeclKind::EQ as u32 {
+            return false;
+        }
+        let Some(other) = Self::from_equality(ctx, app) else { return false };
+        let Some((lo, hi)) = self.overlap(&other) else { return false };
+        if !positive && (lo != other.lo || hi != other.hi) {
+            return false;
+        }
+        let fixed = self.value.extract(hi - self.lo, lo - self.lo);
+        let required = other.value.extract(hi - other.lo, lo - other.lo);
+        evaluate_bool(ctx, model, fixed.mk_eq(&required).z3_ast, false) == Some(!positive)
+    }
+}
+
+unsafe fn first_violated_premise(root: &Ast<'_>, model: Z3_model) -> Option<Z3_ast> {
+    let z3 = root.ctx.z3_ctx;
+    let (app, kind) = application(z3, root.z3_ast)?;
+    if kind != DeclKind::AND as u32 {
+        return (evaluate_bool(root.ctx, model, root.z3_ast, false) == Some(false)).then_some(root.z3_ast);
+    }
+    for index in (0..Z3_get_app_num_args(z3, app)).rev() {
+        if program_control::stopping() {
+            return None;
+        }
+        let premise = Z3_get_app_arg(z3, app, index);
+        if evaluate_bool(root.ctx, model, premise, false) == Some(false) {
+            return Some(premise);
+        }
+    }
+    None
+}
+
+/// 保留已试出的目标位，只翻转首个违例前提中相交排斥位段的剩余位。
+unsafe fn try_joint_bitfield<'ctx>(
+    ctx: &'ctx Context,
+    premise: Z3_ast,
+    model: Z3_model,
+    locked: &BitfieldValue<'ctx>,
+    budget: &mut usize,
+    mut accept: impl FnMut(ModelCopy<'ctx>) -> Option<ModelCopy<'ctx>>,
+) -> Option<ModelCopy<'ctx>> {
+    if *budget == 0 || program_control::stopping() {
+        return None;
+    }
+    let z3 = ctx.z3_ctx;
+    let mut pending = vec![(premise, true)];
+    let mut seen = HashSet::new();
+    while let Some((term, positive)) = pending.pop() {
+        if *budget == 0 || program_control::stopping() {
+            return None;
+        }
+        if !seen.insert((term, positive)) {
+            continue;
+        }
+        let Some((app, kind)) = application(z3, term) else { continue };
+        let arg = |index| Z3_get_app_arg(z3, app, index);
+        if kind == DeclKind::NOT as u32 {
+            pending.push((arg(0), !positive));
+        } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
+            for index in (0..Z3_get_app_num_args(z3, app)).rev() {
+                if program_control::stopping() {
+                    return None;
+                }
+                pending.push((arg(index), positive));
+            }
+        } else if kind == DeclKind::ITE as u32 {
+            if let Some(side) = evaluate_bool(ctx, model, arg(0), false) {
+                pending.push((arg(if side { 1 } else { 2 }), positive));
+            }
+        } else if !positive && kind == DeclKind::EQ as u32 {
+            let Some(forbidden) = BitfieldValue::from_equality(ctx, app) else { continue };
+            let Some((lo, hi)) = locked.overlap(&forbidden) else { continue };
+            let extra = (lo - forbidden.lo) + (forbidden.hi - hi);
+            if !(1..=2).contains(&extra) || evaluate_bool(ctx, model, term, false) != Some(true) {
+                continue;
+            }
+            let value = Z3_model_get_const_interp(z3, model, locked.decl);
+            assert!(!value.is_null(), "已核验的目标位段必须有模型解释");
+            let value = owned_ast(ctx, value);
+            let width = value.bv_width().expect("目标位段的容器必须是位向量");
+            let one = Ast::mk_bv_u64(ctx, width, 1);
+            let mut masks = (forbidden.lo..lo)
+                .chain(hi + 1..=forbidden.hi)
+                .map(|bit| one.mk_bvshl(&Ast::mk_bv_u64(ctx, width, bit.into())));
+            let first = masks.next().unwrap();
+            let flips = if let Some(second) = masks.next() {
+                [Some(first.clone()), Some(second.clone()), Some(first.mk_bvor(&second))]
+            } else {
+                [Some(first), None, None]
+            };
+            for flip in flips.into_iter().flatten() {
+                if program_control::stopping() {
+                    return None;
+                }
+                *budget = budget.checked_sub(1)?;
+                let candidate = value.mk_bvxor(&flip);
+                let candidate = concretize_bv(ctx, model, candidate.z3_ast)?;
+                let copy = copy_constants(ctx, model);
+                Z3_add_const_interp(z3, copy.model, locked.decl, candidate.z3_ast);
+                if evaluate_bool(ctx, copy.model, premise, false) == Some(true) {
+                    if let Some(found) = accept(copy) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 沿布尔结构组合叶节点试值。每次改动只作用于模型副本，最终核验完整前提。
 unsafe fn repair_compound<'ctx>(
     root: &Ast<'ctx>,
@@ -2053,15 +2311,34 @@ unsafe fn repair_compound<'ctx>(
     repair_premises: bool,
 ) -> Option<ModelCopy<'ctx>> {
     let ctx = root.ctx;
-    let z3 = ctx.z3_ctx;
+    let locked = BitfieldValue::from_target(&owned_ast(ctx, target));
     let mut budget = 48;
     let mut rejected = None;
-    let mut verify = |copy: ModelCopy<'ctx>, _: &mut usize| {
+    let mut verify = |copy: ModelCopy<'ctx>, budget: &mut usize| {
         if evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true) {
             return Some(copy);
         }
-        if repair_premises && rejected.is_none() && evaluate_bool(ctx, copy.model, target, false) == Some(true) {
-            rejected = Some(copy);
+        if (repair_premises || locked.is_some())
+            && rejected.is_none()
+            && evaluate_bool(ctx, copy.model, target, false) == Some(true)
+        {
+            let premise = first_violated_premise(root, copy.model);
+            if let Some((locked, premise)) = locked.as_ref().zip(premise) {
+                if let Some(result) = try_joint_bitfield(ctx, premise, copy.model, locked, budget, |trial| {
+                    if evaluate_bool(ctx, trial.model, root.z3_ast, true) == Some(true) {
+                        return Some(trial);
+                    }
+                    if repair_premises && rejected.is_none() {
+                        rejected = Some((trial, Some(premise), None));
+                    }
+                    None
+                }) {
+                    return Some(result);
+                }
+            }
+            if repair_premises && rejected.is_none() {
+                rejected = Some((copy, None, premise));
+            }
         }
         None
     };
@@ -2078,39 +2355,25 @@ unsafe fn repair_compound<'ctx>(
         if evaluate_bool(ctx, copy.model, target, true) == Some(true) {
             verify(copy, &mut budget)
         } else {
-            search(ctx, copy.model, vec![(target, true)], &mut budget, &mut verify)
+            search(ctx, copy.model, vec![(target, true)], None, &mut budget, &mut verify)
         }
     } else {
-        search(ctx, source, vec![(target, true)], &mut budget, &mut verify)
+        search(ctx, source, vec![(target, true)], None, &mut budget, &mut verify)
     };
     if result.is_some() {
         return result;
     }
 
     // 先试完只改目标的候选，再在保留目标的前提下修补失败的断言。
-    let mut copy = rejected?;
-    let premises = Z3_to_app(z3, root.z3_ast);
+    let (mut copy, jointly_repaired, mut violated) = rejected?;
     let mut budget = 16;
-    let mut repaired_premises = Vec::new();
+    let mut repaired_premises: Vec<_> = jointly_repaired.into_iter().collect();
     for _ in 0..2 {
         if budget == 0 || program_control::stopping() {
             return None;
         }
-        let mut violated = None;
-        for index in (0..Z3_get_app_num_args(z3, premises)).rev() {
-            if program_control::stopping() {
-                return None;
-            }
-            let candidate = Z3_get_app_arg(z3, premises, index);
-            if !repaired_premises.contains(&candidate)
-                && evaluate_bool(ctx, copy.model, candidate, false) == Some(false)
-            {
-                violated = Some(candidate);
-                break;
-            }
-        }
-        let premise = violated?;
-        copy = search(ctx, copy.model, vec![(premise, true)], &mut budget, &mut |trial, _| {
+        let premise = violated.take().or_else(|| first_violated_premise(root, copy.model))?;
+        copy = search(ctx, copy.model, vec![(premise, true)], locked.as_ref(), &mut budget, &mut |trial, _| {
             if evaluate_bool(ctx, trial.model, premise, true) != Some(true)
                 || evaluate_bool(ctx, trial.model, target, false) != Some(true)
             {
@@ -2135,6 +2398,7 @@ unsafe fn search<'ctx>(
     ctx: &'ctx Context,
     model: Z3_model,
     mut pending: Vec<(Z3_ast, bool)>,
+    locked: Option<&BitfieldValue<'ctx>>,
     budget: &mut usize,
     accept: &mut dyn FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
@@ -2157,9 +2421,12 @@ unsafe fn search<'ctx>(
                     if *budget == 0 || program_control::stopping() {
                         return None;
                     }
+                    if locked.is_some_and(|field| field.conflicts(model, child.0, child.1)) {
+                        continue;
+                    }
                     let mut trial = pending.clone();
                     trial.push(child);
-                    if let Some(found) = search(ctx, model, trial, budget, accept) {
+                    if let Some(found) = search(ctx, model, trial, locked, budget, accept) {
                         return Some(found);
                     }
                 }
@@ -2168,19 +2435,30 @@ unsafe fn search<'ctx>(
         } else if kind == DeclKind::ITE as u32 {
             let current = evaluate_bool(ctx, model, arg(0), false).unwrap_or(true);
             return [current, !current].into_iter().find_map(|side| {
+                let branch = arg(if side { 1 } else { 2 });
+                if program_control::stopping()
+                    || locked.is_some_and(|field| {
+                        field.conflicts(model, arg(0), side) || field.conflicts(model, branch, positive)
+                    })
+                {
+                    return None;
+                }
                 let mut trial = pending.clone();
-                trial.push((arg(if side { 1 } else { 2 }), positive));
+                trial.push((branch, positive));
                 trial.push((arg(0), side));
-                search(ctx, model, trial, budget, accept)
+                search(ctx, model, trial, locked, budget, accept)
             });
         } else if evaluate_bool(ctx, model, term, false) != Some(positive) {
+            if locked.is_some_and(|field| field.conflicts(model, term, positive)) {
+                return None;
+            }
             let term = owned_ast(ctx, term);
             let goal = if positive { term } else { term.mk_not() };
-            return repair_leaf(&goal, model, budget, |copy, budget| {
+            return repair_leaf(&goal, model, locked, budget, |copy, budget| {
                 if pending.is_empty() {
                     accept(copy, budget)
                 } else {
-                    search(ctx, copy.model, pending.clone(), budget, accept)
+                    search(ctx, copy.model, pending.clone(), locked, budget, accept)
                 }
             });
         }
@@ -2191,18 +2469,20 @@ unsafe fn search<'ctx>(
 unsafe fn repair_leaf<'ctx>(
     goal: &Ast<'ctx>,
     source: Z3_model,
+    locked: Option<&BitfieldValue<'ctx>>,
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
-    repair_equality(goal, source, budget, &mut accept)
-        .or_else(|| repair_zero_remainder(goal, source, budget, &mut accept))
-        .or_else(|| repair_bv_inequality(goal, source, budget, accept))
+    repair_equality(goal, source, locked, budget, &mut accept)
+        .or_else(|| repair_zero_remainder(goal, source, locked, budget, &mut accept))
+        .or_else(|| repair_bv_inequality(goal, source, locked, budget, accept))
 }
 
 /// 二次幂除数的余数是否为零，只取决于被除数的低位。
 unsafe fn repair_zero_remainder<'ctx>(
     goal: &Ast<'ctx>,
     source: Z3_model,
+    locked: Option<&BitfieldValue<'ctx>>,
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
@@ -2244,7 +2524,7 @@ unsafe fn repair_zero_remainder<'ctx>(
     let dividend = owned_ast(ctx, dividend);
     let slice = if checked_bits == hi - lo + 1 { dividend } else { dividend.extract(checked_bits - 1, 0) };
     let desired = slice.mk_eq(&Ast::mk_bv_u64(ctx, checked_bits, u64::from(!positive)));
-    repair_equality(&desired, source, budget, |copy, budget| {
+    repair_equality(&desired, source, locked, budget, |copy, budget| {
         if evaluate_bool(ctx, copy.model, goal.z3_ast, true) == Some(true) {
             accept(copy, budget)
         } else {
@@ -2368,6 +2648,7 @@ unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, free
 unsafe fn repair_bv_inequality<'ctx>(
     goal: &Ast<'ctx>,
     source: Z3_model,
+    locked: Option<&BitfieldValue<'ctx>>,
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
@@ -2429,8 +2710,14 @@ unsafe fn repair_bv_inequality<'ctx>(
         }
     }
 
+    if let Some(locked) = locked {
+        declarations.sort_by_key(|decl| *decl == locked.decl);
+    }
     let mut try_value = |decl, mut value: Ast<'ctx>, budget: &mut usize| {
         *budget = budget.checked_sub(1)?;
+        if let Some(locked) = locked.filter(|field| field.decl == decl) {
+            value = replace_bv_slice(&value, locked.lo, locked.value.clone());
+        }
         if !value.simplify() {
             return None;
         }
@@ -2469,8 +2756,11 @@ unsafe fn repair_bv_inequality<'ctx>(
         }
     }
 
-    let scaled =
+    let mut scaled =
         [(lhs, rhs), (rhs, lhs)].map(|(operand, other)| (scaled_bv_decl(ctx, source, operand, uninterpreted), other));
+    if let Some(locked) = locked {
+        scaled.sort_by_key(|(operand, _)| operand.is_some_and(|operand| operand.decl == locked.decl));
+    }
     for (operand, other) in scaled {
         if program_control::stopping() {
             return None;
@@ -2535,6 +2825,7 @@ unsafe fn repair_bv_inequality<'ctx>(
 unsafe fn repair_equality<'ctx>(
     target: &Ast<'ctx>,
     source: Z3_model,
+    locked: Option<&BitfieldValue<'ctx>>,
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
@@ -2616,13 +2907,16 @@ unsafe fn repair_equality<'ctx>(
             if *budget == 0 || program_control::stopping() {
                 return None;
             }
+            if locked.is_some_and(|field| field.conflicts(source, condition, side)) {
+                continue;
+            }
             let branch = owned_ast(ctx, Z3_get_app_arg(z3, ite, if side { 1 } else { 2 }));
             let branch_equality = branch.mk_eq(&other);
             let pending = vec![(branch_equality.z3_ast, positive), (condition, side)];
             // 余量足够时为切换分支预留四步，供守卫和分支等式各检查一次、试值一次。
             let switch_reserve = if side == current && *budget > 6 { 4 } else { 0 };
             let mut remaining = *budget - switch_reserve;
-            let result = search(ctx, source, pending, &mut remaining, &mut verify_composite);
+            let result = search(ctx, source, pending, locked, &mut remaining, &mut verify_composite);
             *budget = remaining + switch_reserve;
             if result.is_some() {
                 return result;
@@ -2659,13 +2953,15 @@ unsafe fn repair_equality<'ctx>(
             }
             if positive {
                 let pending = parts.iter().rev().map(|part| (part.z3_ast, true)).collect();
-                return search(ctx, source, pending, budget, &mut verify_composite);
+                return search(ctx, source, pending, locked, budget, &mut verify_composite);
             }
             for part in parts {
                 if *budget == 0 || program_control::stopping() {
                     return None;
                 }
-                if let Some(model) = search(ctx, source, vec![(part.z3_ast, false)], budget, &mut verify_composite) {
+                if let Some(model) =
+                    search(ctx, source, vec![(part.z3_ast, false)], locked, budget, &mut verify_composite)
+                {
                     return Some(model);
                 }
             }
@@ -2673,25 +2969,32 @@ unsafe fn repair_equality<'ctx>(
         }
     }
     let Some((decl, lo, hi)) = bitfield(ctx, field, 0) else {
-        return repair_affine_bitfield_equality(target, field, &literal, positive, source, budget, accept);
+        return repair_affine_bitfield_equality(target, field, &literal, positive, source, locked, budget, accept);
     };
     let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
     let field_width = hi - lo + 1;
     assert_eq!(literal.bv_width(), Some(field_width));
     let base = Z3_model_get_const_interp(z3, source, decl);
     let base = if base.is_null() { Ast::mk_bv_u64(ctx, width, 0) } else { owned_ast(ctx, base) };
+    let locked = locked.filter(|field| field.decl == decl);
     let mut try_field = |value: Ast<'ctx>, budget: &mut usize| {
         if program_control::stopping() {
             return None;
         }
         *budget = budget.checked_sub(1)?;
         let mut value = replace_bv_slice(&base, lo, value);
+        if let Some(locked) = locked {
+            value = replace_bv_slice(&value, locked.lo, locked.value.clone());
+        }
         if !value.simplify() {
             return None;
         }
         assert!(rewrite::is_bitvector_numeral(z3, value.z3_ast), "位段试值化简后必须是数值");
         let copy = copy_constants(ctx, source);
         Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
+        if locked.is_some() && evaluate_bool(ctx, copy.model, target.z3_ast, false) != Some(true) {
+            return None;
+        }
         accept(copy, budget)
     };
     if positive {
@@ -2739,6 +3042,7 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
     literal: &Ast<'ctx>,
     positive: bool,
     source: Z3_model,
+    locked: Option<&BitfieldValue<'ctx>>,
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
@@ -2829,6 +3133,9 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
                 let base = if current.is_null() { Ast::mk_bv_u64(ctx, decl_width, 0) } else { owned_ast(ctx, current) };
                 let slice = desired_inner.extract(output_lo + len - 1, output_lo);
                 let mut value = replace_bv_slice(&base, start, slice);
+                if let Some(locked) = locked.filter(|field| field.decl == decl) {
+                    value = replace_bv_slice(&value, locked.lo, locked.value.clone());
+                }
                 if !value.simplify() {
                     return None;
                 }
@@ -2912,7 +3219,7 @@ unsafe fn affine_input_fields(ctx: &Context, inner: Z3_ast, width: u32) -> Vec<(
 }
 
 unsafe fn bitfield(ctx: &Context, ast: Z3_ast, depth: usize) -> Option<(Z3_func_decl, u32, u32)> {
-    if depth >= 16 || Z3_get_ast_kind(ctx.z3_ctx, ast) != AstKind::App {
+    if depth >= 16 || program_control::stopping() || Z3_get_ast_kind(ctx.z3_ctx, ast) != AstKind::App {
         return None;
     }
     let app = Z3_to_app(ctx.z3_ctx, ast);
