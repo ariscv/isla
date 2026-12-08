@@ -8,9 +8,14 @@ use finite_domain::DefinitionInputs;
 
 #[derive(Clone)]
 pub(super) struct EntryExp {
-    owner: Rc<dyn Any>,
+    owner: Arc<dyn Any + Send + Sync>,
     exp: *const Exp<Sym>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<EntryExp>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Option<EntryExp>>() == 24);
 
 impl Deref for EntryExp {
     type Target = Exp<Sym>;
@@ -25,13 +30,13 @@ impl EntryExp {
     pub(super) fn guard(&self) -> Self {
         let (_, guard) = abbreviation_parts(self);
         // 右式和根表达式属于同一个封存事件。
-        Self { owner: Rc::clone(&self.owner), exp: guard }
+        Self { owner: Arc::clone(&self.owner), exp: guard }
     }
 
     pub(super) fn ite_condition(&self) -> Self {
         let Exp::Ite(condition, ..) = &**self else { unreachable!("复合守卫必须来自 ITE") };
         // 守卫子表达式与整条定义由同一封存事件保活。
-        Self { owner: Rc::clone(&self.owner), exp: condition.as_ref() }
+        Self { owner: Arc::clone(&self.owner), exp: condition.as_ref() }
     }
 }
 
@@ -143,7 +148,7 @@ impl TraceHeadReplayCache {
     /// 调用方保证每个事件的编号与缓存对应，且同一编号的 owner 保活该事件。
     unsafe fn replay<'a, B: 'a>(
         &'a self,
-        mut owner: impl FnMut(usize) -> Rc<dyn Any>,
+        mut owner: impl FnMut(usize) -> Arc<dyn Any + Send + Sync>,
         events: impl Iterator<Item = (usize, &'a Event<B>)>,
         append: &mut impl FnMut(&Event<B>, Option<EntryExpression<'_>>, Option<DefinitionInputs>),
     ) {
@@ -207,8 +212,7 @@ impl<B: BV> ReplayBlock<'_, B> {
         match self {
             Self::Head(head) => {
                 let cache = head.replay_cache.get_or_init(|| TraceHeadReplayCache::new(head.events.iter()));
-                let pinned_head = OnceCell::<Rc<dyn Any>>::new();
-                let owner = |_| Rc::clone(pinned_head.get_or_init(|| Rc::new(Arc::clone(head))));
+                let owner = |_| Arc::clone(head) as Arc<dyn Any + Send + Sync>;
                 // 事件借自封存头的 Vec，写入时需经 Arc 写时复制。
                 unsafe { cache.replay(owner, head.events.iter().enumerate().skip(start), append) };
             }
@@ -218,7 +222,7 @@ impl<B: BV> ReplayBlock<'_, B> {
                     .replay_cache
                     .get_or_init(|| TraceHeadReplayCache::new(frozen.events.iter().map(Arc::as_ref)));
                 // indexed_events 返回事件在源块中的编号，按编号保活选中的事件。
-                let owner = |index| -> Rc<dyn Any> { Rc::new(Arc::clone(&frozen.events[index])) };
+                let owner = |index| Arc::clone(&frozen.events[index]) as Arc<dyn Any + Send + Sync>;
                 unsafe { cache.replay(owner, block.indexed_events().skip(start), append) };
             }
         }
@@ -884,6 +888,50 @@ mod tests {
         assert_eq!(old_block.strong_count(), 0);
         assert_eq!(skipped_weak.strong_count(), 0);
         replay.finish();
+    }
+
+    #[test]
+    fn projected_entry_exp_owner_is_direct_event_arc() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut parent = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let input = parent.declare_const(Ty::Bool, info);
+        let base = parent.arm_entry_checkpoint();
+        let event = Arc::new(Event::<B64>::Smt(Def::Assert(Var(input)), DefAttrs::default(), info));
+        let event_weak = Arc::downgrade(&event);
+        assert_eq!(Arc::strong_count(&event), 1);
+
+        let mut blocks = error_snapshot::SnapshotBlocks::default();
+        let mut trace = Trace::new();
+        trace.checkpoints = base.num;
+        trace.tail = Arc::clone(&base.trace);
+        trace.projected = blocks.project(std::slice::from_ref(&event), &[0b1]);
+        let point = trace.checkpoint(base.next_var);
+        assert_eq!(Arc::strong_count(&event), 2);
+
+        let mut replay = ArmReplay::new(&ctx);
+        let (solver, count) = replay.restore(point);
+        assert_eq!(count, 2);
+        assert_eq!(Arc::strong_count(&event), 3);
+        let exp = &solver.arm_entry_z3.desired[0].exp;
+        let owned_event = exp.owner.as_ref().downcast_ref::<Event<B64>>().unwrap();
+        assert!(std::ptr::eq(owned_event, event.as_ref()));
+        let held = exp.clone();
+        assert_eq!(Arc::strong_count(&event), 4);
+
+        drop(blocks);
+        drop(trace);
+        drop(event);
+        replay.finish();
+        // finish 保留入口前缀，恢复到基准检查点后只剩独立持有的表达式。
+        let (_, count) = replay.restore(base);
+        assert_eq!(count, 0);
+        assert_eq!(event_weak.strong_count(), 1);
+        assert_eq!(&*held, &Var(input));
+        replay.finish();
+        drop(held);
+        assert_eq!(event_weak.strong_count(), 0);
     }
 
     #[test]

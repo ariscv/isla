@@ -24,6 +24,9 @@ pub(super) struct ConstBinding<'ctx> {
     pub(super) ctor_test: Option<Box<(Sym, Name, Rc<()>)>>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ConstBinding<'_>>() == 128);
+
 impl<'ctx> ConstBinding<'ctx> {
     fn empty(ctx: &'ctx Context) -> Self {
         Self {
