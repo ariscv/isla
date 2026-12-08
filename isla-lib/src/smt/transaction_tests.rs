@@ -2039,6 +2039,49 @@ fn nested_transactions_share_frozen_event_payloads_and_rewind() {
 }
 
 #[test]
+fn arm_error_snapshot_spans_bitmap_words_after_sealing_and_rollback() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let root = solver.start_transaction();
+    let arm = solver.new_logical_arm(None);
+    solver.with_logical_arm(arm, |solver| {
+        let event = |label| Event::Instr(Val::I64(label));
+        let labels = |point: &Checkpoint<B64>| {
+            point
+                .trace()
+                .as_ref()
+                .unwrap()
+                .local_events()
+                .map(|event| match event {
+                    Event::Instr(Val::I64(label)) => *label,
+                    _ => panic!("错误叶含有意外事件 {event:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        for i in 0..63 {
+            solver.add_event(event(i));
+        }
+        let prefix = solver.arm_error_snapshot(arm).0;
+        assert_eq!(labels(&prefix), (0..63).collect::<Vec<_>>());
+
+        solver.add_event(event(63));
+        let savepoint = solver.start_transaction();
+        solver.add_event(event(64));
+        solver.add_event(event(65));
+        let old = solver.arm_error_snapshot(arm).0;
+        solver.rollback_transaction(savepoint);
+        solver.add_event(event(99));
+        solver.add_event(event(100));
+        let new = solver.arm_error_snapshot(arm).0;
+
+        assert_eq!(labels(&old), (0..=65).collect::<Vec<_>>());
+        assert_eq!(labels(&new), (0..=63).chain([99, 100]).collect::<Vec<_>>());
+    });
+    solver.rollback_transaction(root);
+}
+
+#[test]
 fn arm_error_snapshots_freeze_rewritten_and_reused_slots() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -3016,6 +3059,95 @@ fn error_leaf_freezes_keep_reads_after_each_ordering_barrier() {
             solver.rollback_transaction(root);
         }
     }
+}
+
+#[test]
+fn error_leaf_projects_sibling_reads_and_restores_arm_entry() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let g = solver.declare_const(Ty::Bool, loc);
+    let guard = Var(g);
+    let read = Event::ReadReg(Name::from_u32(40), vec![], Val::I64(7));
+    let memory = Event::ReadMem {
+        value: Val::Bits(B64::new(19, 8)),
+        read_kind: Val::Unit,
+        address: Val::Bits(B64::from_u64(8)),
+        bytes: 1,
+        tag_value: None,
+        opts: ReadOpts::default(),
+        region: "RAM",
+    };
+    solver.cycle_count();
+    solver.add_event(memory.clone());
+
+    let root = solver.start_transaction();
+    let sibling = solver.new_logical_arm(None);
+    let active = solver.new_logical_arm(None);
+    solver.with_logical_arm(sibling, |solver| {
+        solver.start_transaction_with_guard(Some(guard.clone()));
+        solver.add_region_register_read(read.clone(), 0);
+        solver.define_const(Bool(true), loc);
+        solver.commit_transaction();
+    });
+    let sibling_read = solver.transaction_events[0].clone();
+    let entry = solver.with_logical_arm(active, |solver| {
+        solver.start_transaction_with_guard(Some(guard.clone()));
+        solver.add_region_register_read(read.clone(), 0);
+        solver.commit_transaction();
+        let first_active_read = solver.transaction_events[2].clone();
+        solver.add_event(Event::Fork(0, g, 0, loc));
+        solver.add_event(Event::Merge(0, 2, loc));
+        solver.add_event_with_guard(memory, Some(guard.clone()));
+        solver.cycle_count();
+        solver.start_transaction_with_guard(Some(guard.clone()));
+        solver.add_region_register_read(read, 0);
+        solver.commit_transaction();
+        let second_active_read = solver.transaction_events[7].clone();
+        solver.with_transaction_condition(&guard, |solver| {
+            let mut reads = Vec::new();
+            let (point, memory_guards) = solver.freeze_arm_error(active, Some(&mut reads));
+            let trace = point.trace().as_ref().unwrap();
+            let events: Vec<_> = trace.local_events().collect();
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    Event::ReadReg(..),
+                    Event::Smt(DefineConst(..), ..),
+                    Event::Fork(..),
+                    Event::Merge(..),
+                    Event::ReadMem { .. },
+                    Event::Cycle,
+                    Event::ReadReg(..),
+                    Event::Smt(Assert(assertion), ..),
+                ] if assertion == &guard
+            ));
+            assert!(std::ptr::eq(events[0], sibling_read.as_ref()));
+            assert!(!std::ptr::eq(events[0], first_active_read.as_ref()));
+            assert!(std::ptr::eq(events[6], second_active_read.as_ref()));
+            let guards = |entries: &[(usize, Arc<EventGuard>)]| {
+                entries.iter().map(|(offset, node)| (*offset, node.expression().clone())).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                guards(trace.local_event_guards()),
+                [(0, guard.clone()), (4, guard.clone()), (6, guard.clone())]
+            );
+            assert_eq!(guards(&memory_guards), [(1, guard.clone())]);
+            assert_eq!(reads, [Some(0), Some(0)]);
+            assert_eq!(point.cycles, 2);
+            solver.complementary_arm_entry(g)
+        })
+    });
+    solver.rollback_transaction(root);
+
+    let worker_ctx = Context::new(Config::new());
+    let mut replay = arm_replay::ArmReplay::new(&worker_ctx);
+    let (worker, _) = replay.restore_entry(entry);
+    assert_eq!(worker.get_cycle_count(), 2);
+    assert_eq!(worker.check_sat_with(&guard, loc), Sat);
+    assert_eq!(worker.check_sat_with(&Not(Box::new(guard)), loc), Unsat);
+    replay.finish();
 }
 
 #[test]

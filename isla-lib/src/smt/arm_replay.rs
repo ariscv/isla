@@ -751,7 +751,7 @@ mod tests {
         let mut trace = Trace::new();
         trace.checkpoints = base.num;
         trace.tail = Arc::clone(&base.trace);
-        trace.projected = error_snapshot::SnapshotBlocks::default().project(&events, &[true]);
+        trace.projected = error_snapshot::SnapshotBlocks::default().project(&events, &[0b1]);
         trace.head.push(Event::Smt(Def::DefineConst(output, Var(projected)), DefAttrs::default(), info));
         let point = trace.checkpoint(base.next_var);
 
@@ -799,10 +799,9 @@ mod tests {
         let kept = Arc::new(Event::Smt(Def::Assert(Var(input)), DefAttrs::default(), info));
         let skipped = Arc::new(Event::Cycle);
         let skipped_weak = Arc::downgrade(&skipped);
-        let left =
-            error_snapshot::SnapshotBlocks::default().project(&[skipped, Arc::clone(&kept)], &[false, true]).unwrap();
+        let left = error_snapshot::SnapshotBlocks::default().project(&[skipped, Arc::clone(&kept)], &[0b10]).unwrap();
         let old_block = Arc::downgrade(left.frozen());
-        let right = error_snapshot::SnapshotBlocks::default().project(&[kept], &[true]).unwrap();
+        let right = error_snapshot::SnapshotBlocks::default().project(&[kept], &[0b1]).unwrap();
         assert!(!Arc::ptr_eq(left.frozen(), right.frozen()));
         let point = |selection| {
             let mut trace = Trace::new();
@@ -941,8 +940,8 @@ mod tests {
             Arc::new(Event::Cycle),
         ];
         let mut blocks = error_snapshot::SnapshotBlocks::default();
-        let left = blocks.project(&events, &[true, true, true, false]).unwrap();
-        let right = blocks.project(&events, &[true, false, true, true]).unwrap();
+        let left = blocks.project(&events, &[0b0111]).unwrap();
+        let right = blocks.project(&events, &[0b1101]).unwrap();
         assert!(Arc::ptr_eq(left.frozen(), right.frozen()));
         assert!(left.frozen().replay_cache.get().is_none());
         let point = |selection| {

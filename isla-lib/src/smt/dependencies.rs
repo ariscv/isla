@@ -145,7 +145,7 @@ mod tests {
         let target = source.define_const(Exp::Var(input), info);
         let unused = source.define_const(Exp::Not(Box::new(Exp::Var(input))), info);
         let events = &source.transaction_events;
-        let projected = error_snapshot::SnapshotBlocks::default().project(events, &[true, true]);
+        let projected = error_snapshot::SnapshotBlocks::default().project(events, &[0b11]);
         let mut trace = Trace::new();
         trace.checkpoints = entry.num;
         trace.projected = projected;

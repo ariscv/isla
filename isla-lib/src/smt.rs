@@ -4341,7 +4341,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub fn cycle_count(&mut self) {
         self.cycles += 1;
         self.add_event(Event::Cycle);
-        self.logical_arms.mark_cycle(self.transaction_events.len());
+        self.logical_arms.mark_cycle(&self.transaction_events);
     }
 
     pub fn get_cycle_count(&self) -> i128 {
@@ -4459,9 +4459,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.push(&event);
             }
+            self.logical_arms.record_event(&event);
             self.transaction_events.push(event);
             self.transaction_event_guards.push(None);
-            self.logical_arms.record_event();
         } else if let Some(prefix) = &mut self.finite_prefix {
             // 即使失效保存点不记录 SMT 事件，add_event_internal 仍可能修改符号绑定。
             prefix.invalidate_candidates();

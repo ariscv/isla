@@ -803,9 +803,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 不再无条件加入所有正常结果断言，避免后续约束掩盖前面的错误。
         let events = &self.transaction_events[state.event_start..];
         let selected: Vec<_> = events
-            .iter()
-            .map(Arc::as_ref)
-            .map(|event| matches!(event, Event::Smt(def, attrs, _) if !matches!(def, Def::Assert(_)) || attrs.is_abbreviation()))
+            .chunks(error_snapshot::BLOCK)
+            .map(|chunk| {
+                chunk.iter().enumerate().fold(0u64, |mask, (index, event)| {
+                    if matches!(event.as_ref(), Event::Smt(def, attrs, _) if !matches!(def, Def::Assert(_)) || attrs.is_abbreviation()) {
+                        mask | (1 << index)
+                    } else {
+                        mask
+                    }
+                })
+            })
             .collect();
         let projected = error_snapshot::SnapshotBlocks::default().project(events, &selected);
         let facts = state

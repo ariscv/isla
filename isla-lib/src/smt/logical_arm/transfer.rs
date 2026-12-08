@@ -88,7 +88,7 @@ impl<B: BV> Solver<'_, B> {
                 if let Some(sym) = item.event.defines() {
                     solver.next_var = solver.next_var.max(sym.id.checked_add(1).expect("错误叶符号编号溢出"));
                 }
-                solver.logical_arms.record_event();
+                solver.logical_arms.record_event(&item.event);
                 if let Some(n) = item.register_read_occurrence {
                     assert!(matches!(item.event.as_ref(), Event::ReadReg(..)));
                     solver.logical_arms.mark_register_read(n);
@@ -96,7 +96,7 @@ impl<B: BV> Solver<'_, B> {
                 solver.transaction_events.push(item.event);
                 solver.transaction_event_guards.push(item.guard);
                 if item.cycle {
-                    solver.logical_arms.mark_cycle(solver.transaction_events.len());
+                    solver.logical_arms.mark_cycle(&solver.transaction_events);
                 }
             }
             solver.transaction_conditions.extend(conditions);
@@ -132,7 +132,9 @@ impl<B: BV> Solver<'_, B> {
             self.add_buffered_event(event);
             owner.arm = Some(owner.arm.map_or(parent, |arm| mapped.get(arm)));
             self.cycles += i128::from(owner.cycle);
-            *self.logical_arms.owners.last_mut().unwrap() = owner;
+            let recorded = self.logical_arms.owners.last_mut().unwrap();
+            debug_assert_eq!(recorded.flags, owner.flags, "片内事件重放必须保持类别");
+            *recorded = owner;
             *self.transaction_event_guards.last_mut().unwrap() = guard;
         }
         self.replay_mode = replay_mode;
