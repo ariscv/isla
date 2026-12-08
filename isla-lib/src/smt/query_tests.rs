@@ -1486,6 +1486,29 @@ fn repeated_field_witness_skips_an_expired_caller_budget() {
 }
 
 #[test]
+fn extended_zero_remainder_recognition_stops_on_request() {
+    in_default_process("extended_zero_remainder_recognition_stops_on_request", || {
+        use crate::executor::program_control::{CheckScope, ProgramControl};
+
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let input = solver.declare_bitvector(8, SourceLoc::unknown());
+        let dividend = solver.translate_exp(&Var(input));
+        let divisor = Ast::mk_bv_u64(&ctx, 8, 3);
+        let remainder = dividend.mk_bvurem(&divisor).zero_extend(8).sign_extend(16);
+        let equality = remainder.mk_eq(&Ast::mk_bv_u64(&ctx, 32, 0));
+        assert!(equality.divisibility_operands().is_some());
+
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(equality.divisibility_operands().is_none(), "收到停止信号后应退出余数扩展链的识别");
+        drop(checks);
+        drop(control);
+    });
+}
+
+#[test]
 fn repeated_field_witness_stops_before_a_native_query() {
     in_default_process("repeated_field_witness_stops_before_a_native_query", || {
         use crate::executor::program_control::{CheckScope, ProgramControl};

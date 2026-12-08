@@ -707,6 +707,175 @@ mod tests {
     }
 
     #[test]
+    fn repair_equality_unwraps_bitvector_ite_eq_and_neq() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |width| {
+            let symbol = solver.declare_bitvector(width, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let cfg = declare(8);
+        let addr = declare(64);
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        let cond = cfg.extract(4, 4).mk_eq(&bv(1, 1));
+        let high = addr.extract(63, 9).mk_concat(&bv(9, 0x1ff));
+        let low = addr.extract(63, 10).mk_concat(&bv(10, 0));
+        let nonzero = cond.ite(&high, &low).mk_eq(&bv(64, 0)).mk_not();
+        let nested = cfg.extract(0, 0).mk_eq(&bv(1, 1)).ite(&low, &high);
+        let equality = bv(64, 0x1400).mk_eq(&cond.ite(&high, &nested));
+        let initial_cfg = cfg.mk_eq(&bv(8, 3));
+        let initial_addr = addr.mk_eq(&bv(64, 0x55));
+        let source = fixed_model(&ctx, &[(&cfg, &bv(8, 3)), (&addr, &bv(64, 0x55))]);
+        let before = test_query_count();
+        for (goal, premise, expected_cfg, expected_addr) in [
+            (&nonzero, &initial_cfg, 3, 0xffff_ffff_ffff_fc55),
+            (&nonzero, &initial_addr, 0x13, 0x55),
+            (&equality, &initial_cfg, 3, 0x1455),
+        ] {
+            let root = premise.mk_and(goal);
+            unsafe {
+                assert_eq!(evaluate_bool(&ctx, source.model, root.z3_ast, true), Some(false));
+                let result = repair_compound(&root, source.model, goal.z3_ast, true)
+                    .expect("应沿位向量 ITE 的分支修好等式及其否定");
+                assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, true), Some(true));
+                let expected = cfg.mk_eq(&bv(8, expected_cfg)).mk_and(&addr.mk_eq(&bv(64, expected_addr)));
+                assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, true), Some(true));
+                let initial = initial_cfg.mk_and(&initial_addr);
+                assert_eq!(evaluate_bool(&ctx, source.model, initial.z3_ast, true), Some(true));
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_equality_deep_nested_bitvector_ite_does_not_exhaust_budget() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x = solver.declare_bitvector(8, SourceLoc::unknown());
+        let x = solver.translate_exp(&Exp::Var(x));
+        let guard = Ast::mk_bool(&ctx, true);
+        let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+        let one = Ast::mk_bv_u64(&ctx, 8, 1);
+        let mut nested = x.clone();
+        for _ in 0..4 {
+            nested = guard.ite(&nested, &zero);
+            assert!(nested.rewrite_kind(DeclKind::ITE));
+        }
+        let goal = nested.mk_eq(&one);
+        let source = fixed_model(&ctx, &[(&x, &zero)]);
+        let before = test_query_count();
+        let mut budget = 47;
+        unsafe {
+            assert_eq!(evaluate_bool(&ctx, source.model, goal.z3_ast, false), Some(false));
+            let result = repair_equality(&goal, source.model, &mut budget, |copy, _| Some(copy))
+                .expect("应在预算内修好四层嵌套位向量 ITE 的等式");
+            assert_eq!(evaluate_bool(&ctx, result.model, goal.z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, x.mk_eq(&one).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, x.mk_eq(&zero).z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_coupled_premises_preserves_previously_repaired_premise() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x = solver.declare_bitvector(8, SourceLoc::unknown());
+        let x = solver.translate_exp(&Exp::Var(x));
+        let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let target = solver.translate_exp(&Exp::Var(flag));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let lower = bv(0).mk_bvult(&x);
+        let upper = x.mk_bvult(&bv(0x80));
+        let source = fixed_model(&ctx, &[(&x, &bv(0xff)), (&target, &Ast::mk_bool(&ctx, true))]);
+        let root =
+            unsafe { owned_ast(&ctx, Z3_mk_and(ctx.z3_ctx, 3, [lower.z3_ast, upper.z3_ast, target.z3_ast].as_ptr())) };
+        let before = test_query_count();
+        unsafe {
+            assert_eq!(evaluate_bool(&ctx, source.model, lower.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, upper.z3_ast, true), Some(false));
+            let result =
+                repair_compound(&root, source.model, target.z3_ast, true).expect("修好区间下界时应保留已修好的上界");
+            assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, x.mk_eq(&bv(1)).z3_ast, true), Some(true));
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_affine_bitfield_handles_nary_bvadd() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = || {
+            let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let a = declare();
+        let b = declare();
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        let mut sum = bv(8, 1).mk_bvadd(&a).mk_bvadd(&b);
+        assert!(sum.simplify());
+        assert!(sum.rewrite_kind(DeclKind::BADD));
+        assert_eq!(sum.rewrite_args().len(), 3);
+        let goal = sum.extract(7, 4).mk_eq(&bv(4, 0xa));
+        let source = fixed_model(&ctx, &[(&a, &bv(8, 2)), (&b, &bv(8, 3))]);
+        let before = test_query_count();
+        for (premise, expected_a, expected_b) in [(b.mk_eq(&bv(8, 3)), 0xa2, 3), (a.mk_eq(&bv(8, 2)), 2, 0xa3)] {
+            let root = premise.mk_and(&goal);
+            unsafe {
+                assert_eq!(evaluate_bool(&ctx, source.model, root.z3_ast, true), Some(false));
+                let result = repair_compound(&root, source.model, goal.z3_ast, true)
+                    .expect("应从扁平加法反推写入其中一个操作数");
+                assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, true), Some(true));
+                let expected = a.mk_eq(&bv(8, expected_a)).mk_and(&b.mk_eq(&bv(8, expected_b)));
+                assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, true), Some(true));
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_leaf_clears_low_bits_for_power_of_two_remainder() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |width| {
+            let symbol = solver.declare_bitvector(width, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let x = declare(12);
+        let w = declare(8);
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        let divisor = w.sign_extend(8);
+        let signed = unsafe { owned_ast(&ctx, Z3_mk_bvsrem(ctx.z3_ctx, x.zero_extend(4).z3_ast, divisor.z3_ast)) };
+        let unsigned = x.extract(10, 1).sign_extend(6).mk_bvurem(&divisor);
+        let before = test_query_count();
+        for (remainder, initial, aligned, unaligned) in [(signed, 0x105, 0x100, 0x101), (unsigned, 0x90b, 0x901, 0x903)]
+        {
+            let equality = remainder.mk_eq(&bv(16, 0));
+            for (goal, initial, expected) in
+                [(equality.clone(), initial, aligned), (equality.mk_not(), aligned, unaligned)]
+            {
+                let premise = w.mk_eq(&bv(8, 8));
+                let root = premise.mk_and(&goal);
+                let source = fixed_model(&ctx, &[(&x, &bv(12, initial)), (&w, &bv(8, 8))]);
+                unsafe {
+                    assert_eq!(evaluate_bool(&ctx, source.model, root.z3_ast, true), Some(false));
+                    let result = repair_compound(&root, source.model, goal.z3_ast, true)
+                        .expect("应试清或置位被除数自由位段的低位");
+                    assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, true), Some(true));
+                    assert_eq!(evaluate_bool(&ctx, result.model, x.mk_eq(&bv(12, expected)).z3_ast, true), Some(true));
+                }
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn repairs_extract_bvadd_const_equality() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -939,6 +1108,17 @@ unsafe fn evaluate_bool(ctx: &Context, model: Z3_model, ast: Z3_ast, completion:
         _ => None,
     }
 }
+
+unsafe fn concretize_bv(ctx: &Context, model: Z3_model, ast: Z3_ast) -> Option<Ast<'_>> {
+    let z3 = ctx.z3_ctx;
+    let mut result = std::ptr::null_mut();
+    if !z3_timeout::program_call(z3, || Z3_model_eval(z3, model, ast, false, &mut result))? {
+        return None;
+    }
+    assert!(!result.is_null(), "位向量求值成功必须给出 AST");
+    rewrite::is_bitvector_numeral(z3, result).then(|| owned_ast(ctx, result))
+}
+
 unsafe fn missing_scalars(ctx: &Context, model: Z3_model, root: Z3_ast) -> Option<Vec<Z3_func_decl>> {
     let mut pending = vec![root];
     let mut seen = HashSet::new();
@@ -1911,24 +2091,39 @@ unsafe fn repair_compound<'ctx>(
     let mut copy = rejected?;
     let premises = Z3_to_app(z3, root.z3_ast);
     let mut budget = 16;
+    let mut repaired_premises = Vec::new();
     for _ in 0..2 {
+        if budget == 0 || program_control::stopping() {
+            return None;
+        }
         let mut violated = None;
         for index in (0..Z3_get_app_num_args(z3, premises)).rev() {
             if program_control::stopping() {
                 return None;
             }
             let candidate = Z3_get_app_arg(z3, premises, index);
-            if evaluate_bool(ctx, copy.model, candidate, false) == Some(false) {
+            if !repaired_premises.contains(&candidate)
+                && evaluate_bool(ctx, copy.model, candidate, false) == Some(false)
+            {
                 violated = Some(candidate);
                 break;
             }
         }
         let premise = violated?;
         copy = search(ctx, copy.model, vec![(premise, true)], &mut budget, &mut |trial, _| {
-            (evaluate_bool(ctx, trial.model, premise, true) == Some(true)
-                && evaluate_bool(ctx, trial.model, target, false) == Some(true))
-            .then_some(trial)
+            if evaluate_bool(ctx, trial.model, premise, true) != Some(true)
+                || evaluate_bool(ctx, trial.model, target, false) != Some(true)
+            {
+                return None;
+            }
+            for &repaired in &repaired_premises {
+                if program_control::stopping() || evaluate_bool(ctx, trial.model, repaired, false) != Some(true) {
+                    return None;
+                }
+            }
+            Some(trial)
         })?;
+        repaired_premises.push(premise);
         if evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true) {
             return Some(copy);
         }
@@ -1999,7 +2194,63 @@ unsafe fn repair_leaf<'ctx>(
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
-    repair_equality(goal, source, budget, &mut accept).or_else(|| repair_bv_inequality(goal, source, budget, accept))
+    repair_equality(goal, source, budget, &mut accept)
+        .or_else(|| repair_zero_remainder(goal, source, budget, &mut accept))
+        .or_else(|| repair_bv_inequality(goal, source, budget, accept))
+}
+
+/// 二次幂除数的余数是否为零，只取决于被除数的低位。
+unsafe fn repair_zero_remainder<'ctx>(
+    goal: &Ast<'ctx>,
+    source: Z3_model,
+    budget: &mut usize,
+    mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
+) -> Option<ModelCopy<'ctx>> {
+    if *budget == 0 || program_control::stopping() {
+        return None;
+    }
+    let ctx = goal.ctx;
+    let z3 = ctx.z3_ctx;
+    let (equality, positive) = if goal.rewrite_kind(DeclKind::NOT) {
+        let not = Z3_to_app(z3, goal.z3_ast);
+        (Z3_get_app_arg(z3, not, 0), false)
+    } else {
+        (goal.z3_ast, true)
+    };
+    let (app, kind) = application(z3, equality)?;
+    if kind != DeclKind::EQ as u32 {
+        return None;
+    }
+    let (signed, mut dividend, divisor) = arithmetic::zero_remainder_operands(z3, app)?;
+    let concrete_divisor = concretize_bv(ctx, source, divisor)?;
+    let width = concrete_divisor.bv_width().expect("余数除数必须是位向量");
+    let bits = CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(z3, concrete_divisor.z3_ast)).to_bytes();
+    let [b'1', low_bits @ ..] = bits else { return None };
+    if low_bits.is_empty() || (signed && bits.len() == width as usize) || low_bits.iter().any(|&bit| bit != b'0') {
+        return None;
+    }
+    let low_width = u32::try_from(low_bits.len()).unwrap();
+    while let Some((app, kind)) = application(z3, dividend) {
+        if program_control::stopping() {
+            return None;
+        }
+        if kind != DeclKind::ZERO_EXT as u32 && kind != DeclKind::SIGN_EXT as u32 {
+            break;
+        }
+        dividend = Z3_get_app_arg(z3, app, 0);
+    }
+    let (_, lo, hi) = bitfield(ctx, dividend, 0)?;
+    let checked_bits = if positive { low_width.min(hi - lo + 1) } else { 1 };
+    let dividend = owned_ast(ctx, dividend);
+    let slice = if checked_bits == hi - lo + 1 { dividend } else { dividend.extract(checked_bits - 1, 0) };
+    let desired = slice.mk_eq(&Ast::mk_bv_u64(ctx, checked_bits, u64::from(!positive)));
+    repair_equality(&desired, source, budget, |copy, budget| {
+        if evaluate_bool(ctx, copy.model, goal.z3_ast, true) == Some(true) {
+            accept(copy, budget)
+        } else {
+            None
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2017,6 +2268,9 @@ unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, free
     let mut low_ignored_bits = 0u32;
     let mut evaluation_model = None;
     for _ in 0..16 {
+        if program_control::stopping() {
+            return None;
+        }
         let (app, kind) = application(z3, node)?;
         let arg = |index| Z3_get_app_arg(z3, app, index);
         match kind {
@@ -2067,6 +2321,9 @@ unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, free
                 let mut lo_const_width = 0;
                 let mut lo_const_zero = true;
                 for index in 0..Z3_get_app_num_args(z3, app) {
+                    if program_control::stopping() {
+                        return None;
+                    }
                     let part = arg(index);
                     if Z3_is_numeral_ast(z3, part) {
                         let zero = CStr::from_ptr(Z3_get_numeral_string(z3, part)) == c"0";
@@ -2114,6 +2371,9 @@ unsafe fn repair_bv_inequality<'ctx>(
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
+    if *budget == 0 || program_control::stopping() {
+        return None;
+    }
     let ctx = goal.ctx;
     let z3 = ctx.z3_ctx;
     let (mut app, mut kind) = application(z3, goal.z3_ast)?;
@@ -2138,6 +2398,9 @@ unsafe fn repair_bv_inequality<'ctx>(
     let mut seen = HashSet::new();
     let mut declarations = Vec::new();
     for _ in 0..256 {
+        if program_control::stopping() {
+            return None;
+        }
         let Some(node) = pending.pop_front() else {
             break;
         };
@@ -2209,15 +2472,11 @@ unsafe fn repair_bv_inequality<'ctx>(
     let scaled =
         [(lhs, rhs), (rhs, lhs)].map(|(operand, other)| (scaled_bv_decl(ctx, source, operand, uninterpreted), other));
     for (operand, other) in scaled {
+        if program_control::stopping() {
+            return None;
+        }
         let Some(ScaledBvDecl { decl, shift, low_ignored_bits }) = operand else { continue };
-        let mut concrete = std::ptr::null_mut();
-        if !z3_timeout::program_call(z3, || Z3_model_eval(z3, source, other, false, &mut concrete))? {
-            continue;
-        }
-        if !Z3_is_numeral_ast(z3, concrete) {
-            continue;
-        }
-        let other = owned_ast(ctx, concrete);
+        let Some(other) = concretize_bv(ctx, source, other) else { continue };
         let other_width = other.bv_width().expect("比较的对端必须是位向量");
         let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
         let shifted = if shift == 0 { other } else { other.mk_bvlshr(&Ast::mk_bv_u64(ctx, other_width, shift.into())) };
@@ -2235,6 +2494,9 @@ unsafe fn repair_bv_inequality<'ctx>(
     }
 
     for decl in declarations {
+        if program_control::stopping() {
+            return None;
+        }
         let current = Z3_model_get_const_interp(z3, source, decl);
         if current.is_null() || !Z3_is_numeral_ast(z3, current) {
             continue;
@@ -2276,12 +2538,18 @@ unsafe fn repair_equality<'ctx>(
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
+    if *budget == 0 || program_control::stopping() {
+        return None;
+    }
     let ctx = target.ctx;
     let z3 = ctx.z3_ctx;
     let mut goal = target.z3_ast;
     let mut positive = true;
     let (mut app, mut kind) = application(z3, goal)?;
     while kind == DeclKind::NOT as u32 {
+        if program_control::stopping() {
+            return None;
+        }
         goal = Z3_get_app_arg(z3, app, 0);
         (app, kind) = application(z3, goal)?;
         positive = !positive;
@@ -2305,6 +2573,9 @@ unsafe fn repair_equality<'ctx>(
     if Z3_get_sort_kind(z3, Z3_get_sort(z3, a)) == SortKind::Bool {
         let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
         for (symbol, expr) in [(a, b), (b, a)] {
+            if *budget == 0 || program_control::stopping() {
+                return None;
+            }
             let Some((app, kind)) = application(z3, symbol) else { continue };
             if kind != free || Z3_get_app_num_args(z3, app) != 0 {
                 continue;
@@ -2323,14 +2594,84 @@ unsafe fn repair_equality<'ctx>(
         }
         return None;
     }
-    let (field, literal) = if rewrite::is_bitvector_numeral(z3, b) {
-        (a, b)
-    } else if rewrite::is_bitvector_numeral(z3, a) {
-        (b, a)
-    } else {
+    if Z3_get_sort_kind(z3, Z3_get_sort(z3, a)) != SortKind::BV {
         return None;
+    }
+    let mut verify_composite = |copy: ModelCopy<'ctx>, budget: &mut usize| {
+        if evaluate_bool(ctx, copy.model, target.z3_ast, true) == Some(true) {
+            accept(copy, budget)
+        } else {
+            None
+        }
     };
+    for (field, other) in [(a, b), (b, a)] {
+        let Some((ite, kind)) = application(z3, field) else { continue };
+        if kind != DeclKind::ITE as u32 {
+            continue;
+        }
+        let condition = Z3_get_app_arg(z3, ite, 0);
+        let current = evaluate_bool(ctx, source, condition, false).unwrap_or(true);
+        let other = owned_ast(ctx, other);
+        for side in [current, !current] {
+            if *budget == 0 || program_control::stopping() {
+                return None;
+            }
+            let branch = owned_ast(ctx, Z3_get_app_arg(z3, ite, if side { 1 } else { 2 }));
+            let branch_equality = branch.mk_eq(&other);
+            let pending = vec![(branch_equality.z3_ast, positive), (condition, side)];
+            // 余量足够时为切换分支预留四步，供守卫和分支等式各检查一次、试值一次。
+            let switch_reserve = if side == current && *budget > 6 { 4 } else { 0 };
+            let mut remaining = *budget - switch_reserve;
+            let result = search(ctx, source, pending, &mut remaining, &mut verify_composite);
+            *budget = remaining + switch_reserve;
+            if result.is_some() {
+                return result;
+            }
+        }
+        return None;
+    }
+    let (field, literal, _) = arithmetic::bitvector_constant_operand(z3, app)?;
     let literal = owned_ast(ctx, literal);
+    if let Some((concat, kind)) = application(z3, field) {
+        if kind == DeclKind::CONCAT as u32 {
+            let mut end = literal.bv_width().expect("拼接等式的字面量必须是位向量");
+            let mut parts = Vec::new();
+            for index in 0..Z3_get_app_num_args(z3, concat) {
+                if program_control::stopping() {
+                    return None;
+                }
+                let part = owned_ast(ctx, Z3_get_app_arg(z3, concat, index));
+                let lo = end - part.bv_width().expect("拼接项必须是位向量");
+                let mut desired = literal.extract(end - 1, lo);
+                if !desired.simplify() {
+                    return None;
+                }
+                end = lo;
+                if rewrite::is_bitvector_numeral(z3, part.z3_ast) {
+                    if Z3_is_eq_ast(z3, part.z3_ast, desired.z3_ast) {
+                        continue;
+                    }
+                    if positive {
+                        return None;
+                    }
+                }
+                parts.push(part.mk_eq(&desired));
+            }
+            if positive {
+                let pending = parts.iter().rev().map(|part| (part.z3_ast, true)).collect();
+                return search(ctx, source, pending, budget, &mut verify_composite);
+            }
+            for part in parts {
+                if *budget == 0 || program_control::stopping() {
+                    return None;
+                }
+                if let Some(model) = search(ctx, source, vec![(part.z3_ast, false)], budget, &mut verify_composite) {
+                    return Some(model);
+                }
+            }
+            return None;
+        }
+    }
     let Some((decl, lo, hi)) = bitfield(ctx, field, 0) else {
         return repair_affine_bitfield_equality(target, field, &literal, positive, source, budget, accept);
     };
@@ -2340,6 +2681,9 @@ unsafe fn repair_equality<'ctx>(
     let base = Z3_model_get_const_interp(z3, source, decl);
     let base = if base.is_null() { Ast::mk_bv_u64(ctx, width, 0) } else { owned_ast(ctx, base) };
     let mut try_field = |value: Ast<'ctx>, budget: &mut usize| {
+        if program_control::stopping() {
+            return None;
+        }
         *budget = budget.checked_sub(1)?;
         let mut value = replace_bv_slice(&base, lo, value);
         if !value.simplify() {
@@ -2403,65 +2747,102 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
     let (outer, lo) = extract_bitfield(z3, field).map_or((field, 0), |(outer, lo, _)| (outer, lo));
     let (app, kind) = application(z3, outer)?;
     let subtract = kind == DeclKind::BSUB as u32;
-    if (!subtract && kind != DeclKind::BADD as u32) || Z3_get_app_num_args(z3, app) != 2 {
+    if !subtract && kind != DeclKind::BADD as u32 {
         return None;
     }
-    let left = Z3_get_app_arg(z3, app, 0);
-    let right = Z3_get_app_arg(z3, app, 1);
-    let (inner, offset) = if rewrite::is_bitvector_numeral(z3, right) {
-        (left, right)
-    } else if !subtract && rewrite::is_bitvector_numeral(z3, left) {
-        (right, left)
-    } else {
+    if *budget == 0 || program_control::stopping() {
         return None;
-    };
+    }
     let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, outer));
-    let inputs = affine_input_fields(ctx, inner, width);
-    if inputs.is_empty() || *budget == 0 || program_control::stopping() {
-        return None;
-    }
-
-    let mut concrete_outer = std::ptr::null_mut();
-    let evaluated = z3_timeout::program_call(z3, || Z3_model_eval(z3, source, outer, false, &mut concrete_outer))?;
-    assert!(!evaluated || !concrete_outer.is_null(), "外层位向量求值成功必须给出 AST");
-    let base = if evaluated && rewrite::is_bitvector_numeral(z3, concrete_outer) {
-        owned_ast(ctx, concrete_outer)
+    let arity = Z3_get_app_num_args(z3, app);
+    let (base_offset, operands) = if arity == 2 {
+        let (inner, offset, offset_on_left) = arithmetic::bitvector_constant_operand(z3, app)?;
+        if subtract && offset_on_left {
+            return None;
+        }
+        (owned_ast(ctx, offset), vec![(inner, None)])
     } else {
-        Ast::mk_bv_u64(ctx, width, 0)
-    };
-    let desired = if positive {
-        literal.clone()
-    } else {
-        let field_width = literal.bv_width().expect("等式字面量必须是位向量");
-        literal.mk_bvxor(&Ast::mk_bv_u64(ctx, field_width, 1))
-    };
-    let desired_outer = replace_bv_slice(&base, lo, desired);
-    let zero_low = (lo > 0).then(|| replace_bv_slice(&desired_outer, 0, Ast::mk_bv_u64(ctx, lo, 0)));
-    let offset = owned_ast(ctx, offset);
-    for desired_outer in [Some(desired_outer), zero_low].into_iter().flatten() {
-        let desired_inner = if subtract { desired_outer.mk_bvadd(&offset) } else { desired_outer.mk_bvsub(&offset) };
-        for &(decl, start, len, output_lo) in &inputs {
+        assert!(!subtract && arity >= 3, "仿射位段的加减法操作数个数异常");
+        let mut operands = Vec::new();
+        let mut sum = Ast::mk_bv_u64(ctx, width, 0);
+        let mut unknown = None;
+        for index in 0..arity {
             if *budget == 0 || program_control::stopping() {
                 return None;
             }
-            let current = Z3_model_get_const_interp(z3, source, decl);
-            let decl_width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
-            let base = if current.is_null() { Ast::mk_bv_u64(ctx, decl_width, 0) } else { owned_ast(ctx, current) };
-            let slice = desired_inner.extract(output_lo + len - 1, output_lo);
-            let mut value = replace_bv_slice(&base, start, slice);
-            if !value.simplify() {
-                return None;
-            }
-            assert!(rewrite::is_bitvector_numeral(z3, value.z3_ast), "仿射位段试值化简后必须是数值");
-            if value.z3_ast == current {
+            let operand = Z3_get_app_arg(z3, app, index);
+            if rewrite::is_bitvector_numeral(z3, operand) {
+                sum = sum.mk_bvadd(&owned_ast(ctx, operand));
                 continue;
             }
-            *budget -= 1;
-            let copy = copy_constants(ctx, source);
-            Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
-            if evaluate_bool(ctx, copy.model, target.z3_ast, true) == Some(true) {
-                if let Some(model) = accept(copy, budget) {
-                    return Some(model);
+            if let Some(value) = concretize_bv(ctx, source, operand) {
+                sum = sum.mk_bvadd(&value);
+                operands.push((operand, Some(value)));
+            } else if unknown.replace(operand).is_some() {
+                return None;
+            }
+        }
+        if !sum.simplify() {
+            return None;
+        }
+        let operands = if let Some(operand) = unknown { vec![(operand, None)] } else { operands };
+        (sum, operands)
+    };
+    let mut outer_candidates = None;
+    for (inner, concrete_operand) in operands {
+        if *budget == 0 || program_control::stopping() {
+            return None;
+        }
+        let inputs = affine_input_fields(ctx, inner, width);
+        if inputs.is_empty() {
+            continue;
+        }
+        if program_control::stopping() {
+            return None;
+        }
+        // 只为当前可试值的操作数构造偏移。尚无具体值的操作数已从总和中排除。
+        let offset = concrete_operand.as_ref().map(|value| base_offset.mk_bvsub(value));
+        let offset = offset.as_ref().unwrap_or(&base_offset);
+        let (desired_outer, zero_low) = outer_candidates.get_or_insert_with(|| {
+            let base = concretize_bv(ctx, source, outer).unwrap_or_else(|| Ast::mk_bv_u64(ctx, width, 0));
+            let desired = if positive {
+                literal.clone()
+            } else {
+                let field_width = literal.bv_width().expect("等式字面量必须是位向量");
+                literal.mk_bvxor(&Ast::mk_bv_u64(ctx, field_width, 1))
+            };
+            let desired_outer = replace_bv_slice(&base, lo, desired);
+            let zero_low = (lo > 0).then(|| replace_bv_slice(&desired_outer, 0, Ast::mk_bv_u64(ctx, lo, 0)));
+            (desired_outer, zero_low)
+        });
+        for desired_outer in std::iter::once(&*desired_outer).chain(zero_low.as_ref()) {
+            if *budget == 0 || program_control::stopping() {
+                return None;
+            }
+            let desired_inner = if subtract { desired_outer.mk_bvadd(offset) } else { desired_outer.mk_bvsub(offset) };
+            for &(decl, start, len, output_lo) in &inputs {
+                if *budget == 0 || program_control::stopping() {
+                    return None;
+                }
+                let current = Z3_model_get_const_interp(z3, source, decl);
+                let decl_width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
+                let base = if current.is_null() { Ast::mk_bv_u64(ctx, decl_width, 0) } else { owned_ast(ctx, current) };
+                let slice = desired_inner.extract(output_lo + len - 1, output_lo);
+                let mut value = replace_bv_slice(&base, start, slice);
+                if !value.simplify() {
+                    return None;
+                }
+                assert!(rewrite::is_bitvector_numeral(z3, value.z3_ast), "仿射位段试值化简后必须是数值");
+                if value.z3_ast == current {
+                    continue;
+                }
+                *budget -= 1;
+                let copy = copy_constants(ctx, source);
+                Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
+                if evaluate_bool(ctx, copy.model, target.z3_ast, true) == Some(true) {
+                    if let Some(model) = accept(copy, budget) {
+                        return Some(model);
+                    }
                 }
             }
         }
@@ -2508,6 +2889,9 @@ unsafe fn affine_input_fields(ctx: &Context, inner: Z3_ast, width: u32) -> Vec<(
         if kind == DeclKind::CONCAT as u32 {
             let mut offset = bv_width(node);
             for i in 0..Z3_get_app_num_args(z3, app) {
+                if program_control::stopping() {
+                    return Vec::new();
+                }
                 let part = arg(i);
                 let width = bv_width(part);
                 offset -= width;
