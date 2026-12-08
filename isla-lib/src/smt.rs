@@ -4891,7 +4891,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .map(|group| query.select_obligation_group(group));
         if let Some(selection) = &selection {
             assumptions.pop().unwrap();
-            assumptions.extend(selection.iter().map(|term| term.z3_ast));
+            assumptions.extend(selection.assumptions.iter().map(|term| term.z3_ast));
         }
         let native_assumptions = query.assumptions(&assumptions);
         let augmented;
@@ -4926,6 +4926,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return Error(z3_timeout_error(SmtOperation::CheckSatAssuming, info, started.elapsed(), limit, dump));
             }
         };
+        let result = match z3_result {
+            Z3_L_TRUE => Sat,
+            Z3_L_FALSE => Unsat,
+            Z3_L_UNDEF => Error(query.failure(info, check_elapsed, resource_budget)),
+            _ => panic!("Z3 返回无效的求解结果：{z3_result}"),
+        };
+        if let Some(selection) =
+            selection.as_ref().filter(|_| result != Sat && result != Error(SmtError::ProgramStopped))
+        {
+            query.deactivate_selectors(&selection.selectors);
+        }
         self.slow_query_finish(slow_query, query.z3_solver, Some(exp), info, z3_result);
         if let Some(profile) = budget_profile {
             profile.finish(z3_result);
@@ -4952,14 +4963,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             eprintln!("{point}");
         }
-        let result = if z3_result == Z3_L_TRUE {
-            Sat
-        } else if z3_result == Z3_L_FALSE {
-            Unsat
-        } else {
-            Error(query.failure(info, check_elapsed, resource_budget))
-        };
-
         self.record_check_result(&result, query.z3_solver);
         if reusable_range && result == Unsat {
             // 保留同一路径近期复用的反例，限制跨长循环持有的 AST 数量。
