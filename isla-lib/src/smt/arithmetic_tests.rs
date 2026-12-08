@@ -19,6 +19,54 @@ fn variable<'ctx>(solver: &mut Solver<'ctx, B64>, width: u32) -> Ast<'ctx> {
 }
 
 #[test]
+fn mk_bvmul_ite_power_of_two_rewrites_to_shifts() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let value = variable(&mut solver, 128);
+    let [guard, inner_guard] = std::array::from_fn(|_| {
+        let symbol = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        solver.translate_exp(&Exp::Var(symbol))
+    });
+    let bv = |bits| Ast::mk_bv_u64(&context, 128, bits);
+    let shift = |bits| value.mk_bvshl(&bv(bits));
+    let wide_power = Ast::mk_bv(&context, 128, &(0..128).map(|bit| bit == 127).collect::<Vec<_>>());
+    for (factor, on_left, expected) in [
+        (guard.ite(&bv(2), &bv(8)), false, guard.ite(&shift(1), &shift(3))),
+        (guard.ite(&bv(0), &bv(4)), true, guard.ite(&bv(0), &shift(2))),
+        (
+            guard.ite(&bv(1), &inner_guard.ite(&bv(4), &wide_power)),
+            false,
+            guard.ite(&value, &inner_guard.ite(&shift(2), &shift(127))),
+        ),
+    ] {
+        let (left, right) = if on_left { (&factor, &value) } else { (&value, &factor) };
+        let original = z3_binary_op!(Z3_mk_bvmul, left, right);
+        let rewritten = left.mk_bvmul(right);
+        assert_eq!(rewritten.z3_ast, expected.z3_ast);
+        prove_equal(&solver, &original, &rewritten);
+    }
+
+    let mut factor = bv(4);
+    let mut expected = shift(2);
+    for _ in 0..7 {
+        let symbol = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let guard = solver.translate_exp(&Exp::Var(symbol));
+        factor = guard.ite(&bv(2), &factor);
+        expected = guard.ite(&shift(1), &expected);
+    }
+    let original = z3_binary_op!(Z3_mk_bvmul, value, factor);
+    let rewritten = value.mk_bvmul(&factor);
+    assert_eq!(rewritten.z3_ast, expected.z3_ast);
+    prove_equal(&solver, &original, &rewritten);
+
+    for factor in [guard.ite(&bv(3), &bv(8)), guard.ite(&bv(2), &factor)] {
+        let original = z3_binary_op!(Z3_mk_bvmul, value, factor);
+        assert_eq!(value.mk_bvmul(&factor).z3_ast, original.z3_ast);
+    }
+}
+
+#[test]
 fn signed_remainder_symbolic_power_of_two_is_equivalent() {
     configure_tastic(Tactic::Qfaufbv);
     for width in [1, 4, 8] {
