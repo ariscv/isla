@@ -11,6 +11,12 @@ const OR: u32 = DeclKind::OR as u32;
 const EQ: u32 = DeclKind::EQ as u32;
 const ITE: u32 = DeclKind::ITE as u32;
 
+#[cfg(test)]
+thread_local! {
+    static OR_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAIR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy)]
 struct Comparison {
     left: Z3_ast,
@@ -89,7 +95,13 @@ impl<'ctx> OverlapTarget<'ctx> {
     }
 
     /// 与有限域共用前缀遍历，仅在否定的析取及其必真子项中寻找配对。
-    pub(in crate::smt) unsafe fn collect(&self, root: Z3_app, op: u32, pairs: &mut Vec<Overlap>) {
+    pub(in crate::smt) unsafe fn collect(
+        &self,
+        root: Z3_app,
+        op: u32,
+        seen: &mut AHashSet<Z3_app>,
+        pairs: &mut Vec<Overlap>,
+    ) {
         let ctx = self.goal.ctx.z3_ctx;
         if let Some(other) = Comparison::strict(ctx, root, op, false) {
             pairs.extend(self.comparison.pair(ctx, other));
@@ -102,7 +114,6 @@ impl<'ctx> OverlapTarget<'ctx> {
                 return;
             }
             let mut pending = vec![app];
-            let mut seen = AHashSet::new();
             while let Some(or) = pending.pop() {
                 if stopping() {
                     return;
@@ -110,6 +121,8 @@ impl<'ctx> OverlapTarget<'ctx> {
                 if !seen.insert(or) {
                     continue;
                 }
+                #[cfg(test)]
+                OR_EXPANSIONS.set(OR_EXPANSIONS.get() + 1);
                 for i in 0..Z3_get_app_num_args(ctx, or) {
                     if stopping() {
                         return;
@@ -188,6 +201,7 @@ unsafe fn literal_power(ctx: Z3_context, node: Z3_ast) -> Option<u32> {
         .then(|| u32::try_from(binary.len() - 1).unwrap())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::smt) struct Overlap {
     start: Z3_ast,
     middle: Z3_ast,
@@ -204,6 +218,8 @@ impl Overlap {
         derived: &[Ast<'_>],
         domain_power: impl Fn(Z3_ast) -> Option<u32>,
     ) -> Option<Ast<'ctx>> {
+        #[cfg(test)]
+        PAIR_CHECKS.set(PAIR_CHECKS.get() + 1);
         let ctx = context.z3_ctx;
         let step = zero_base(ctx, self.step);
         let power = |term| literal_power(ctx, term).or_else(|| domain_power(term));
@@ -222,13 +238,33 @@ impl Overlap {
                 return Some(excluded());
             }
             let aligned = |app| self.start_aligned(ctx, bits, app);
-            let start_aligned = condition.is_some_and(|guard| self.alignment_guard(ctx, term, bits, guard))
-                || derived
-                    .iter()
-                    .any(|ast| !stopping() && ast.rewrite_kind(DeclKind::EQ) && aligned(Z3_to_app(ctx, ast.z3_ast)))
-                || leaves.iter().any(|&(app, op)| !stopping() && op == EQ && aligned(app))
-                || zero_suffix_condition(context, self.start, bits, leaves)
+            let mut start_aligned = condition.is_some_and(|guard| self.alignment_guard(ctx, term, bits, guard));
+            if !start_aligned {
+                for ast in derived {
+                    if stopping() {
+                        return None;
+                    }
+                    if ast.rewrite_kind(DeclKind::EQ) && aligned(Z3_to_app(ctx, ast.z3_ast)) {
+                        start_aligned = true;
+                        break;
+                    }
+                }
+            }
+            if !start_aligned {
+                for &(app, op) in leaves {
+                    if stopping() {
+                        return None;
+                    }
+                    if op == EQ && aligned(app) {
+                        start_aligned = true;
+                        break;
+                    }
+                }
+            }
+            if !start_aligned {
+                start_aligned = zero_suffix_condition(context, self.start, bits, leaves)
                     .is_some_and(|condition| condition.get_bool_value() == Some(true));
+            }
             if !start_aligned || stopping() {
                 return None;
             }
@@ -240,7 +276,13 @@ impl Overlap {
         if let Some((app, ITE)) = application(ctx, step) {
             let guard = Z3_get_app_arg(ctx, app, 0);
             let yes = check(Z3_get_app_arg(ctx, app, 1), Some(guard));
+            if stopping() {
+                return None;
+            }
             let no = check(Z3_get_app_arg(ctx, app, 2), None);
+            if stopping() {
+                return None;
+            }
             match (yes, no) {
                 (None, None) => None,
                 (Some(yes), Some(no)) if yes.z3_ast == no.z3_ast => Some(yes),
@@ -402,7 +444,19 @@ unsafe fn zero_suffix_condition<'ctx>(
         }
     }
     let guard = guard?;
-    let known = leaves.iter().find_map(|&(app, op)| guard_value(z3, guard, app, op));
+    let mut known = None;
+    for &(app, op) in leaves {
+        if stopping() {
+            return None;
+        }
+        if let Some(truth) = guard_value(z3, guard, app, op) {
+            known = Some(truth);
+            break;
+        }
+    }
+    if stopping() {
+        return None;
+    }
     let branch_zero = |truth| {
         let numeral = Ast::mk_bool(ctx, truth);
         suffix
@@ -461,4 +515,46 @@ unsafe fn guard_value(ctx: Z3_context, guard: Z3_ast, mut app: Z3_app, mut op: u
     };
     let mask = (BigUint::from(1u8) << (guard_hi - guard_lo + 1)) - 1u8;
     Some(((read(known) >> (guard_lo - lo)) & mask) == read(expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::smt::finite_domain::singleton::{boolean_proof_assumptions, SingletonOutcome};
+
+    #[test]
+    fn shared_negated_disjunctions_expand_once_and_check_each_overlap_once() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let start = solver.declare_bitvector(8, info);
+        let middle = solver.declare_bitvector(8, info);
+        let step = solver.declare_bitvector(8, info);
+        let start = solver.translate_exp(&Exp::Var(start));
+        let middle = solver.translate_exp(&Exp::Var(middle));
+        let step = solver.translate_exp(&Exp::Var(step));
+        let end = start.mk_bvadd(&step);
+        let goal = start.mk_bvult(&middle);
+        let target = OverlapTarget::new(&goal).unwrap();
+        let mut boolean = || {
+            let sym = solver.declare_const(smtlib::Ty::Bool, info);
+            solver.translate_exp(&Exp::Var(sym))
+        };
+        // 两个比较在否定后都表示 middle < end。
+        let shared = middle.mk_bvuge(&end).mk_or(&end.mk_bvule(&middle)).mk_or(&boolean()).mk_or(&boolean());
+        let premise = shared
+            .mk_or(&boolean())
+            .mk_not()
+            .mk_and(&shared.mk_or(&boolean()).mk_not())
+            .mk_and(&shared.mk_or(&boolean()).mk_not())
+            .mk_and(&shared.mk_or(&boolean()).mk_not());
+
+        OR_EXPANSIONS.set(0);
+        PAIR_CHECKS.set(0);
+        let outcome = boolean_proof_assumptions(&ctx, [premise.z3_ast], Some(&target));
+        assert!(matches!(outcome, SingletonOutcome::Assumptions(assumptions) if assumptions.is_empty()));
+        // 共享项三个析取节点，四个外层析取各有一个节点。
+        assert_eq!((OR_EXPANSIONS.get(), PAIR_CHECKS.get()), (7, 1));
+    }
 }

@@ -7690,6 +7690,7 @@ mod tests {
         #[test]
         fn wide_anybits_after_diamond() {
             use crate::bitvector::b129::B129;
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             for enabled in [false, true] {
                 let branch = test_name(1910);
                 let bits = test_name(1911);
