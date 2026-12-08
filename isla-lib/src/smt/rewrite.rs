@@ -136,6 +136,113 @@ unsafe fn bitvector_width(z3: Z3_context, node: Z3_ast) -> u32 {
     Z3_get_bv_sort_size(z3, Z3_get_sort(z3, node))
 }
 
+/// 返回从最高位起必为零的连续位数下界。
+unsafe fn leading_zeros_lower_bound(z3: Z3_context, node: Z3_ast, depth: u8) -> u32 {
+    if depth == 0 {
+        return 0;
+    }
+    let Some((app, kind)) = application(z3, node) else { return 0 };
+    let width = bitvector_width(z3, node);
+    let arg = |i| Z3_get_app_arg(z3, app, i);
+    let count = || Z3_get_app_num_args(z3, app);
+    let lower_bound = |child| leading_zeros_lower_bound(z3, child, depth - 1);
+    match kind {
+        k if k == DeclKind::BNUM as u32 => {
+            let bits = CStr::from_ptr(Z3_get_numeral_binary_string(z3, node)).to_bytes();
+            if bits.iter().all(|&bit| bit == b'0') {
+                width
+            } else {
+                width.saturating_sub(bits.len() as u32)
+            }
+        }
+        k if k == DeclKind::ZERO_EXT as u32 => {
+            let child = arg(0);
+            (width - bitvector_width(z3, child)).saturating_add(lower_bound(child)).min(width)
+        }
+        k if k == DeclKind::CONCAT as u32 => {
+            let mut zeros = 0;
+            for i in 0..count() {
+                let child = arg(i);
+                let child_zeros = lower_bound(child);
+                zeros += child_zeros;
+                if child_zeros != bitvector_width(z3, child) {
+                    break;
+                }
+            }
+            zeros.min(width)
+        }
+        k if k == DeclKind::BMUL as u32 && count() == 2 => {
+            let (lhs, rhs) = (arg(0), arg(1));
+            let (constant, value) = if is_bitvector_numeral(z3, lhs) {
+                (lhs, rhs)
+            } else if is_bitvector_numeral(z3, rhs) {
+                (rhs, lhs)
+            } else {
+                return 0;
+            };
+            let bits = CStr::from_ptr(Z3_get_numeral_binary_string(z3, constant)).to_bytes();
+            if bits.iter().all(|&bit| bit == b'0') {
+                return width;
+            }
+            // 二的幂相当于左移。其余常量按其二进制位数给出乘积增长的保守上界。
+            let power_of_two = bits[0] == b'1' && bits[1..].iter().all(|&bit| bit == b'0');
+            let growth = bits.len() as u32 - u32::from(power_of_two);
+            lower_bound(value).saturating_sub(growth)
+        }
+        k if (k == DeclKind::BSHL as u32 || k == DeclKind::BLSHR as u32) && count() == 2 => {
+            let amount = arg(1);
+            if !is_bitvector_numeral(z3, amount) {
+                return 0;
+            }
+            let mut shift = 0;
+            // 无法用 u64 表示的非负常量必大于位宽，两种逻辑移位均得到零。
+            if !Z3_get_numeral_uint64(z3, amount, &mut shift) || shift >= u64::from(width) {
+                return width;
+            }
+            let zeros = lower_bound(arg(0));
+            if k == DeclKind::BSHL as u32 {
+                zeros.saturating_sub(shift as u32)
+            } else {
+                zeros.saturating_add(shift as u32).min(width)
+            }
+        }
+        k if k == DeclKind::BAND as u32 => (0..count()).map(|i| lower_bound(arg(i))).max().unwrap(),
+        k if k == DeclKind::BOR as u32 || k == DeclKind::BXOR as u32 => {
+            (0..count()).map(|i| lower_bound(arg(i))).min().unwrap()
+        }
+        k if k == DeclKind::BADD as u32 && count() == 2 => {
+            let (lhs, rhs) = (lower_bound(arg(0)), lower_bound(arg(1)));
+            if lhs == width || rhs == width {
+                lhs.min(rhs)
+            } else {
+                lhs.min(rhs).saturating_sub(1)
+            }
+        }
+        k if k == DeclKind::ITE as u32 => lower_bound(arg(1)).min(lower_bound(arg(2))),
+        _ => 0,
+    }
+}
+
+enum BvConstSign {
+    Zero,
+    Positive,
+    Negative,
+}
+
+unsafe fn bv_const_sign(z3: Z3_context, node: Z3_ast) -> Option<BvConstSign> {
+    if !is_bitvector_numeral(z3, node) {
+        return None;
+    }
+    let bits = CStr::from_ptr(Z3_get_numeral_binary_string(z3, node)).to_bytes();
+    Some(if bits.iter().all(|&bit| bit == b'0') {
+        BvConstSign::Zero
+    } else if bits.len() as u32 == bitvector_width(z3, node) && bits[0] == b'1' {
+        BvConstSign::Negative
+    } else {
+        BvConstSign::Positive
+    })
+}
+
 unsafe fn sign_bit(ctx: &Context, base: Z3_ast, width: u32) -> (Ast<'_>, Ast<'_>) {
     Z3_inc_ref(ctx.z3_ctx, base);
     let base = Ast { ctx, z3_ast: base };
@@ -205,14 +312,18 @@ unsafe fn sign_extension_base(z3: Z3_context, node: Z3_ast) -> Option<(Z3_ast, O
 }
 
 /// 只访问新构造节点。子节点已从同一个翻译入口通过，DefineConst 的 AST
-/// 也保留这些结果；不反复遍历展开后的历史 DAG。只有分配 ITE 相等判断时
-/// 访问其数据 DAG，记忆化键为两操作数的 AST，结果持有引用直到整次展开结束。
+/// 也保留这些结果。有符号比较只在固定深度内分析前导零。分配 ITE 相等判断时
+/// 以两操作数的 AST 为记忆化键，结果持有引用直到整次展开结束。
 pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
     if !rules.enabled() {
         return ast;
     }
     let z3 = ast.ctx.z3_ctx;
     unsafe {
+        const SLEQ: u32 = DeclKind::SLEQ as u32;
+        const SLT: u32 = DeclKind::SLT as u32;
+        const SGEQ: u32 = DeclKind::SGEQ as u32;
+        const SGT: u32 = DeclKind::SGT as u32;
         let Some((app, kind)) = application(z3, ast.z3_ast) else { return ast };
         let arg = |i| Z3_get_app_arg(z3, app, i);
         match kind {
@@ -243,6 +354,22 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
                 if let Some(sign) = sign_bound(ast.ctx, value, constant) {
                     hit(2);
                     return sign.mk_eq(&Ast::mk_bv_u64(ast.ctx, 1, 0));
+                }
+            }
+            SLEQ | SLT | SGEQ | SGT if rules.0 & 4 != 0 => {
+                // 交换操作数处理大于等于，再用小于等于的补集处理严格比较。
+                let (lhs, rhs) = if matches!(kind, SLT | SGEQ) { (arg(1), arg(0)) } else { (arg(0), arg(1)) };
+                let negated = matches!(kind, SLT | SGT);
+                let non_negative = |node| leading_zeros_lower_bound(z3, node, 8) >= 1;
+                if matches!(bv_const_sign(z3, lhs), Some(BvConstSign::Zero | BvConstSign::Negative))
+                    && non_negative(rhs)
+                {
+                    hit(2);
+                    return Ast::mk_bool(ast.ctx, !negated);
+                }
+                if matches!(bv_const_sign(z3, rhs), Some(BvConstSign::Negative)) && non_negative(lhs) {
+                    hit(2);
+                    return Ast::mk_bool(ast.ctx, negated);
                 }
             }
             _ => (),
