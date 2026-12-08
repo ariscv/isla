@@ -456,6 +456,15 @@ impl<B> Trace<B> {
             };
             return prefix + self.projected.as_ref().map_or(0, |s| s.len) + shared;
         }
+        if let (Some(left), Some(right)) = (&self.projected, &other.projected) {
+            let matched = error_snapshot::Segment::common_prefix(left, right);
+            if matched < left.len.min(right.len) {
+                return prefix + matched;
+            }
+            let left = left.iter_from(matched).chain(self.head_slice());
+            let right = right.iter_from(matched).chain(other.head_slice());
+            return prefix + matched + left.zip(right).take_while(|(a, b)| std::ptr::eq(*a, *b)).count();
+        }
         prefix + self.local_events().zip(other.local_events()).take_while(|(a, b)| std::ptr::eq(*a, *b)).count()
     }
 }
@@ -1064,6 +1073,68 @@ mod tests {
     }
 
     #[test]
+    fn common_arm_events_skips_shared_projection_ancestor_and_matching_blocks() {
+        let block = error_snapshot::BLOCK;
+        let events: Vec<_> = (0..3 * block).map(|_| Arc::new(Event::<B64>::Cycle)).collect();
+        let mut blocks = error_snapshot::SnapshotBlocks::default();
+        let left = blocks.project(&events, &[0b101, 0b1010, 0b011]).unwrap();
+        // 临时投影替换中间块的缓存条目，使右臂独立创建同掩码段。
+        let detour = blocks.project(&events, &[0b101, 0b0101, 0b011]).unwrap();
+        let right = blocks.project(&events, &[0b101, 0b1010, 0b101]).unwrap();
+        let (left_middle, right_middle) = (left.blocks().nth(1).unwrap(), right.blocks().nth(1).unwrap());
+        assert!(!std::ptr::eq(left_middle, right_middle));
+        assert!(Arc::ptr_eq(left_middle.frozen(), right_middle.frozen()));
+        assert!(std::ptr::eq(left.blocks().nth(2).unwrap(), right.blocks().nth(2).unwrap()));
+        drop(detour);
+
+        let check = |left: &Trace<B64>, right: &Trace<B64>, expected| {
+            let baseline = left.local_events().zip(right.local_events()).take_while(|(a, b)| std::ptr::eq(*a, *b));
+            assert_eq!(baseline.count(), expected);
+            assert_eq!(left.common_arm_events(right), expected);
+            assert_eq!(right.common_arm_events(left), expected);
+        };
+        let trace = |projection| {
+            let mut trace = Trace::new();
+            trace.projected = projection;
+            trace
+        };
+        check(&trace(Some(left)), &trace(Some(right)), 5);
+
+        let mut left = trace(blocks.project(&events, &[0b101, 0, 0]));
+        let moved = [Arc::clone(&events[1]), Arc::clone(&events[0]), Arc::clone(&events[2])];
+        let mut right = trace(error_snapshot::SnapshotBlocks::default().project(&moved, &[0b110]));
+        assert!(!Arc::ptr_eq(left.projected.as_ref().unwrap().frozen(), right.projected.as_ref().unwrap().frozen()));
+        left.head.push(Event::Cycle);
+        let left = left.seal();
+        right.sealed_head = left.sealed_head.clone();
+        check(&left, &right, 3);
+
+        right.projected = blocks.project(&events, &[0b101, 0b010, 0]);
+        check(&left, &right, 2);
+        right.projected = None;
+        check(&left, &right, 0);
+
+        let prefix = left.sealed_head.clone();
+        let mut left = left;
+        left.head_prefix = prefix.clone();
+        right.head_prefix = prefix;
+        assert_eq!(left.head_events().zip(right.head_events()).take_while(|(a, b)| std::ptr::eq(*a, *b)).count(), 1);
+        assert_eq!(left.common_arm_events(&right), 1);
+    }
+
+    #[test]
+    fn common_arm_events_distinguishes_value_equal_distinct_event_allocations() {
+        let trace = || {
+            let mut trace = Trace::new();
+            trace.projected = error_snapshot::SnapshotBlocks::default().project(&[Arc::new(Event::<B64>::Cycle)], &[1]);
+            trace
+        };
+        let (left, right) = (trace(), trace());
+        assert_eq!(left.local_events().zip(right.local_events()).take_while(|(a, b)| std::ptr::eq(*a, *b)).count(), 0);
+        assert_eq!(left.common_arm_events(&right), 0);
+    }
+
+    #[test]
     fn entry_projection_shares_cache_across_masks() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -1144,7 +1215,7 @@ mod tests {
         let mut selection = solver.live_branch_selection(&Var(guard), true);
         assert_eq!(solver.select_join_symbol(variable, &mut selection), input);
         replay.finish();
-        let (solver, count) = replay.restore(right_point);
+        let (solver, count) = replay.restore(right_point.clone());
         assert_eq!(count, 3);
         assert!(std::ptr::eq(&*solver.arm_entry_z3.desired[0].exp, exp));
         let prefix = solver.finite_prefix.as_ref().unwrap();
@@ -1160,6 +1231,9 @@ mod tests {
         assert!(solver.has_join_choice(complex));
         let mut selection = solver.live_branch_selection(&Var(guard), true);
         assert_eq!(solver.select_join_symbol(complex, &mut selection), input);
+        replay.finish();
+        let (_, count) = replay.restore(right_point);
+        assert_eq!(count, 0);
         replay.finish();
     }
 }
