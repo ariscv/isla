@@ -1,6 +1,7 @@
 //! 从原生布尔查询的必真合取项中提取单值有限域和取余零测试。
 use crate::executor::program_control::stopping;
 use crate::smt::arithmetic::{bitvector_constant_operand, zero_remainder_operands};
+use crate::smt::prefix_range::{Overlap, OverlapTarget};
 use crate::smt::rewrite::{
     application, bitvector_width, extract_bitfield, is_bitvector_numeral, sign_extension_base,
     Z3_get_numeral_binary_string,
@@ -193,6 +194,7 @@ pub(in crate::smt) enum SingletonOutcome<'ctx> {
 pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     context: &'ctx Context,
     terms: impl IntoIterator<Item = Z3_ast>,
+    overlap: Option<&OverlapTarget<'ctx>>,
 ) -> SingletonOutcome<'ctx> {
     let ctx = context.z3_ctx;
     let mut pending = Vec::new();
@@ -207,8 +209,10 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     }
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let mut visited_conjunctions = AHashSet::new();
+    let mut visited_disjunctions = AHashSet::new();
     let mut leaves = Vec::new();
     let mut domains = AHashMap::<Z3_ast, Domain>::new();
+    let mut pairs = Vec::<Overlap>::new();
     unsafe {
         while let Some(term) = pending.pop() {
             if stopping() {
@@ -225,6 +229,9 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                     }
                 }
                 continue;
+            }
+            if let Some(overlap) = overlap {
+                overlap.collect(app, kind, &mut visited_disjunctions, &mut pairs);
             }
             if matches!(kind, EQ | OR) {
                 let bound = domain(ctx, app, kind, free);
@@ -246,88 +253,125 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                     }
                 }
             }
-            if matches!(kind, EQ | NOT | SLT | SLEQ | SGT | SGEQ | ULT | ULEQ | UGT | UGEQ) {
+            if matches!(kind, EQ | NOT | SLT | SLEQ | SGT | SGEQ | ULT | ULEQ | UGT | UGEQ)
+                || overlap.is_some() && kind == DeclKind::ITE as u32
+            {
                 leaves.push((app, kind));
             }
         }
-        if domains.is_empty() {
+        if stopping() {
+            return SingletonOutcome::Stopped;
+        }
+        if domains.is_empty() && pairs.is_empty() {
             return SingletonOutcome::Assumptions(Vec::new());
         }
-        for &(app, kind) in &leaves {
-            if stopping() {
-                return SingletonOutcome::Stopped;
-            }
-            filter(ctx, app, kind, &mut domains);
-        }
-        // 保持假设顺序可复现。字面量已有原生引用，无须重建任意宽度常量。
-        let mut fixed = Vec::new();
-        for (&symbol, domain) in &domains {
-            if stopping() {
-                return SingletonOutcome::Stopped;
-            }
-            match domain.candidates.as_slice() {
-                [] => return SingletonOutcome::Contradiction,
-                [candidate] if !domain.direct => fixed.push((Z3_get_ast_id(ctx, symbol), symbol, candidate.numeral)),
-                _ => (),
-            }
-        }
-        fixed.sort_unstable_by_key(|&(id, _, _)| id);
-        let mut assumptions = Vec::with_capacity(fixed.len());
-        for (_, symbol, numeral) in fixed {
-            if stopping() {
-                return SingletonOutcome::Stopped;
-            }
-            assumptions.push(owned_ast(context, Z3_mk_eq(ctx, symbol, numeral)));
-        }
-
+        let mut assumptions = Vec::new();
         let mut seen = AHashSet::new();
-        for (app, kind) in leaves {
+        if !domains.is_empty() {
+            for &(app, kind) in &leaves {
+                if stopping() {
+                    return SingletonOutcome::Stopped;
+                }
+                filter(ctx, app, kind, &mut domains);
+            }
+            // 保持假设顺序可复现。字面量已有原生引用，无须重建任意宽度常量。
+            let mut fixed = Vec::new();
+            for (&symbol, domain) in &domains {
+                if stopping() {
+                    return SingletonOutcome::Stopped;
+                }
+                match domain.candidates.as_slice() {
+                    [] => return SingletonOutcome::Contradiction,
+                    [candidate] if !domain.direct => {
+                        fixed.push((Z3_get_ast_id(ctx, symbol), symbol, candidate.numeral))
+                    }
+                    _ => (),
+                }
+            }
+            fixed.sort_unstable_by_key(|&(id, _, _)| id);
+            assumptions.reserve(fixed.len());
+            for (_, symbol, numeral) in fixed {
+                if stopping() {
+                    return SingletonOutcome::Stopped;
+                }
+                assumptions.push(owned_ast(context, Z3_mk_eq(ctx, symbol, numeral)));
+            }
+
+            for &(app, kind) in &leaves {
+                if stopping() {
+                    return SingletonOutcome::Stopped;
+                }
+                if kind != EQ {
+                    continue;
+                }
+                let Some((signed, dividend, divisor)) = zero_remainder_operands(ctx, app) else { continue };
+                let mut divisor = owned_ast(context, divisor);
+                // 缩窄余数的低位截取可化简为自由符号或更窄的扩展。
+                if divisor.rewrite_kind(DeclKind::EXTRACT) && !divisor.simplify_small() {
+                    return SingletonOutcome::Stopped;
+                }
+                let (symbol, sign_extend) = extended_symbol(ctx, divisor.z3_ast, &domains);
+                let Some(domain) = domains.get(&symbol) else { continue };
+                let width = bitvector_width(ctx, divisor.z3_ast);
+                let symbol_width = bitvector_width(ctx, symbol);
+                let mut power_bits = width - u32::from(signed);
+                if sign_extend && width > symbol_width {
+                    // 源符号位置位时，扩展会增加置位数。
+                    power_bits = symbol_width - 1;
+                }
+                let all_powers = domain.candidates.iter().all(|candidate| {
+                    !stopping() && candidate.value.bits() <= u64::from(power_bits) && candidate.value.count_ones() == 1
+                });
+                if stopping() {
+                    return SingletonOutcome::Stopped;
+                }
+                let single = domain.candidates.len() == 1;
+                let bits = domain.candidates[0].value.bits();
+                if !all_powers || (single && bits == 1) {
+                    continue;
+                }
+                let mut dividend = owned_ast(context, dividend);
+                if dividend.rewrite_kind(DeclKind::EXTRACT) && !dividend.simplify_small() {
+                    return SingletonOutcome::Stopped;
+                }
+                // 正二次幂的余数为零，当且仅当掩码 d - 1 保留的被除数低位全零。
+                let test = if single {
+                    let low_width = u32::try_from(bits - 1).unwrap();
+                    dividend.extract(low_width - 1, 0).mk_eq(&Ast::mk_bv_u64(context, low_width, 0))
+                } else {
+                    let one = Ast::mk_bv_u64(context, width, 1);
+                    dividend.mk_bvand(&divisor.mk_bvsub(&one)).mk_eq(&Ast::mk_bv_u64(context, width, 0))
+                };
+                if seen.insert(test.z3_ast) {
+                    assumptions.push(test);
+                }
+            }
+        }
+        let domain_power = |term| {
+            let domain = domains.get(&term)?;
+            let mut power = 0;
+            for candidate in &domain.candidates {
+                if stopping() || candidate.value.count_ones() != 1 {
+                    return None;
+                }
+                power = power.max(u32::try_from(candidate.value.bits() - 1).unwrap());
+            }
+            Some(power)
+        };
+        let mut seen_pairs = AHashSet::new();
+        for pair in pairs {
             if stopping() {
                 return SingletonOutcome::Stopped;
             }
-            if kind != EQ {
+            if !seen_pairs.insert(pair) {
                 continue;
             }
-            let Some((signed, dividend, divisor)) = zero_remainder_operands(ctx, app) else { continue };
-            let mut divisor = owned_ast(context, divisor);
-            // 缩窄余数的低位截取可化简为自由符号或更窄的扩展。
-            if divisor.rewrite_kind(DeclKind::EXTRACT) && !divisor.simplify_small() {
-                return SingletonOutcome::Stopped;
-            }
-            let (symbol, sign_extend) = extended_symbol(ctx, divisor.z3_ast, &domains);
-            let Some(domain) = domains.get(&symbol) else { continue };
-            let width = bitvector_width(ctx, divisor.z3_ast);
-            let symbol_width = bitvector_width(ctx, symbol);
-            let mut power_bits = width - u32::from(signed);
-            if sign_extend && width > symbol_width {
-                // 源符号位置位时，扩展会增加置位数。
-                power_bits = symbol_width - 1;
-            }
-            let all_powers = domain.candidates.iter().all(|candidate| {
-                !stopping() && candidate.value.bits() <= u64::from(power_bits) && candidate.value.count_ones() == 1
-            });
-            if stopping() {
-                return SingletonOutcome::Stopped;
-            }
-            let single = domain.candidates.len() == 1;
-            let bits = domain.candidates[0].value.bits();
-            if !all_powers || (single && bits == 1) {
-                continue;
-            }
-            let mut dividend = owned_ast(context, dividend);
-            if dividend.rewrite_kind(DeclKind::EXTRACT) && !dividend.simplify_small() {
-                return SingletonOutcome::Stopped;
-            }
-            // 正二次幂的余数为零，当且仅当掩码 d - 1 保留的被除数低位全零。
-            let test = if single {
-                let low_width = u32::try_from(bits - 1).unwrap();
-                dividend.extract(low_width - 1, 0).mk_eq(&Ast::mk_bv_u64(context, low_width, 0))
-            } else {
-                let one = Ast::mk_bv_u64(context, width, 1);
-                dividend.mk_bvand(&divisor.mk_bvsub(&one)).mk_eq(&Ast::mk_bv_u64(context, width, 0))
-            };
-            if seen.insert(test.z3_ast) {
-                assumptions.push(test);
+            if let Some(condition) = pair.necessary_condition(context, &leaves, &assumptions, domain_power) {
+                match condition.get_bool_value() {
+                    Some(false) => return SingletonOutcome::Contradiction,
+                    None if seen.insert(condition.z3_ast) => assumptions.push(condition),
+                    _ => (),
+                }
             }
         }
         if stopping() {

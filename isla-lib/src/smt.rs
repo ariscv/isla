@@ -4700,6 +4700,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let group_target =
             matches!(purpose, query::QueryPurpose::ExitObligationGroup).then(|| target.as_ref().unwrap().clone());
         let mut ast = target.unwrap_or_else(|| self.translate_exp(exp));
+        let overlap = if matches!(purpose, query::QueryPurpose::BooleanProof) {
+            prefix_range::OverlapTarget::new(&ast)
+        } else {
+            None
+        };
         if !ast.simplify() {
             return SmtResult::Error(SmtError::ProgramStopped);
         }
@@ -4786,7 +4791,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let derived = if matches!(purpose, query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility) {
             let terms = self.native_assertion_asts().chain(assumptions.iter().copied());
-            match finite_domain::singleton::boolean_proof_assumptions(self.ctx, terms) {
+            match finite_domain::singleton::boolean_proof_assumptions(self.ctx, terms, overlap.as_ref()) {
                 finite_domain::singleton::SingletonOutcome::Assumptions(derived) => derived,
                 finite_domain::singleton::SingletonOutcome::Contradiction => {
                     if crate::executor::program_control::stopping() {

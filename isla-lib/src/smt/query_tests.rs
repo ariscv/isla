@@ -1653,6 +1653,137 @@ fn prefix_range_counts_high_zero_extract_as_bound() {
 }
 
 #[test]
+fn prefix_range_refutes_both_strict_overlaps_with_a_selected_step() {
+    in_default_process("prefix_range_refutes_both_strict_overlaps_with_a_selected_step", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let bits = |value, width| Box::new(smtlib::bits64(value, width));
+        let d = Var(solver.declare_bitvector(12, info));
+        let w = Var(solver.declare_bitvector(12, info));
+        let flag = Var(solver.declare_const(Ty::Bool, info));
+        let p = Var(solver.declare_bitvector(9, info));
+        let p = Ite(
+            Box::new(flag),
+            Box::new(Concat(Box::new(p.clone()), bits(7, 3))),
+            Box::new(Concat(Box::new(p), bits(0, 3))),
+        );
+        let mask = Bvxor(Box::new(p.clone()), Box::new(Bvadd(Box::new(p.clone()), bits(1, 12))));
+        let lo = Bvnot(Box::new(Bvor(Box::new(Bvnot(Box::new(p))), Box::new(mask.clone()))));
+        let scale = |value| Bvmul(bits(4, 24), Box::new(ZeroExtend(12, Box::new(value))));
+        let lo = scale(lo);
+        let hi = Bvadd(bits(4, 24), Box::new(Bvadd(Box::new(lo.clone()), Box::new(scale(mask)))));
+        let align = Eq(
+            Box::new(Bvsrem(
+                Box::new(ZeroExtend(1, Box::new(d.clone()))),
+                Box::new(ZeroExtend(1, Box::new(w.clone()))),
+            )),
+            bits(0, 13),
+        );
+        let step = Ite(Box::new(align), Box::new(w.clone()), bits(1, 12));
+        let finish = Bvadd(Box::new(ZeroExtend(12, Box::new(d.clone()))), Box::new(ZeroExtend(12, Box::new(step))));
+        let d = Concat(bits(0, 12), Box::new(d));
+        solver
+            .assert(Or(Box::new(Eq(Box::new(w.clone()), bits(4, 12))), Box::new(Eq(Box::new(w.clone()), bits(8, 12)))));
+        solver.assert(Bvugt(Box::new(w), bits(4, 12)));
+        let transaction = solver.start_transaction();
+        let le = |a, b| Box::new(Bvsle(Box::new(a), Box::new(b)));
+        solver.assert(Not(Box::new(Or(le(finish.clone(), lo.clone()), le(hi.clone(), d.clone())))));
+        let goals = [Not(le(lo, d)), Not(le(finish, hi))];
+        let before = z3_timeout::test_query_count();
+        for goal in &goals {
+            assert_eq!(solver.check_sat_with_for_bool(goal, info), Unsat);
+        }
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        solver.rollback_transaction(transaction);
+        assert_eq!(solver.check_sat_with_for_bool(&goals[0], info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+    });
+}
+
+#[test]
+fn prefix_range_refutes_overlap_with_a_symbolically_shifted_start() {
+    in_default_process("prefix_range_refutes_overlap_with_a_symbolically_shifted_start", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let bits = |value, width| Box::new(smtlib::bits64(value, width));
+        let amount = Var(solver.declare_bitvector(12, info));
+        let shifted = SignExtend(12, Box::new(Bvadd(Box::new(amount.clone()), bits(8, 12))));
+        let shift = Bvadd(Box::new(Bvsub(bits(4, 24), Box::new(SignExtend(12, Box::new(amount))))), Box::new(shifted));
+        let payload = Var(solver.declare_bitvector(24, info));
+        let active = Var(solver.declare_const(Ty::Bool, info));
+        let part = Ite(Box::new(active), Box::new(Bvshl(Box::new(payload), Box::new(shift))), bits(0, 24));
+        let aligned = |n| Concat(Box::new(Var(n)), bits(0, 3));
+        let start_input = solver.declare_bitvector(21, info);
+        let end_input = solver.declare_bitvector(21, info);
+        let start = Bvor(Box::new(part), Box::new(aligned(start_input)));
+        let middle = aligned(end_input);
+        let end = Bvadd(Box::new(start.clone()), bits(8, 24));
+        solver.assert(Bvult(Box::new(start), Box::new(middle.clone())));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_bool(&Bvult(Box::new(middle), Box::new(end)), info), Unsat);
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+    });
+}
+
+#[test]
+fn prefix_range_derives_the_only_guard_that_permits_overlap() {
+    in_default_process("prefix_range_derives_the_only_guard_that_permits_overlap", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let bits = |value, width| Box::new(smtlib::bits64(value, width));
+        let flag = Var(solver.declare_const(Ty::Bool, info));
+        let d = Var(solver.declare_bitvector(9, info));
+        let b = Var(solver.declare_bitvector(9, info));
+        let start = Concat(Box::new(d), bits(0, 3));
+        let suffix = Ite(Box::new(flag.clone()), bits(4, 3), bits(0, 3));
+        let middle = Concat(Box::new(b), Box::new(suffix));
+        let end = Bvadd(Box::new(start.clone()), bits(8, 12));
+        let premise = Bvult(Box::new(start), Box::new(middle.clone()));
+        let goal = Bvult(Box::new(middle), Box::new(end));
+        let raw_goal = solver.translate_exp(&goal);
+        let overlap = prefix_range::OverlapTarget::new(&raw_goal).unwrap();
+        let raw_premise = solver.translate_exp(&premise);
+        let finite_domain::singleton::SingletonOutcome::Assumptions(conditions) =
+            finite_domain::singleton::boolean_proof_assumptions(&ctx, [raw_premise.z3_ast], Some(&overlap))
+        else {
+            panic!("条件区间仍可满足");
+        };
+        let [condition] = conditions.as_slice() else { panic!("应推导出唯一的必要守卫") };
+        let mut condition = condition.clone();
+        assert_eq!(condition.simplify_small(), true);
+        assert_eq!(condition.z3_ast, solver.translate_exp(&flag).z3_ast);
+        solver.assert(premise);
+        assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+    });
+}
+
+#[test]
+fn prefix_range_preserves_satisfiable_strict_overlaps() {
+    in_default_process("prefix_range_preserves_satisfiable_strict_overlaps", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        // 不同的低位余量与补码负步长都可以容纳严格区间内点。
+        for (start, middle, step) in [(8, 12, 8), (12, 16, 8), (128, 192, 128)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let bv = |n| Box::new(smtlib::bits64(n, 8));
+            let d = Var(solver.declare_bitvector(8, info));
+            let b = Var(solver.declare_bitvector(8, info));
+            solver.assert_eq(d.clone(), *bv(start));
+            solver.assert_eq(b.clone(), *bv(middle));
+            solver.assert(Bvslt(Box::new(d.clone()), Box::new(b.clone())));
+            let end = Bvadd(Box::new(d), bv(step));
+            let goal = Bvslt(Box::new(b), Box::new(end));
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+        }
+    });
+}
+
+#[test]
 fn prefix_range_visits_all_children_of_wide_boolean_terms() {
     in_default_process("prefix_range_visits_all_children_of_wide_boolean_terms", || {
         let ctx = Context::new(Config::new());

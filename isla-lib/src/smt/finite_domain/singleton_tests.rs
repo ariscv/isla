@@ -7,7 +7,7 @@ fn variable<'ctx>(solver: &mut Solver<'ctx, B64>, width: u32) -> Ast<'ctx> {
 }
 
 fn infer<'ctx>(ctx: &'ctx Context, terms: &[&Ast<'ctx>]) -> Result<Vec<Ast<'ctx>>, ()> {
-    match singleton::boolean_proof_assumptions(ctx, terms.iter().map(|term| term.z3_ast)) {
+    match singleton::boolean_proof_assumptions(ctx, terms.iter().map(|term| term.z3_ast), None) {
         singleton::SingletonOutcome::Assumptions(assumptions) => Ok(assumptions),
         singleton::SingletonOutcome::Contradiction => Err(()),
         singleton::SingletonOutcome::Stopped => panic!("测试未触发程序停止"),
