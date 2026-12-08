@@ -46,47 +46,53 @@ impl Ast<'_> {
     }
 }
 
-impl<'ctx> Ast<'ctx> {
-    /// 等于零的位向量余数。核对原生表达式，以兼容不同 Z3 版本的内部余数编号。
-    pub(super) fn divisibility_operands(&self) -> Option<(Self, Self)> {
-        if !self.rewrite_kind(DeclKind::EQ) {
-            return None;
-        }
-        let args = self.rewrite_args();
-        let width = args[0].bv_width()?;
-        let zero = Self::mk_bv_u64(self.ctx, width, 0);
-        let rem = if args[0].z3_ast == zero.z3_ast {
-            &args[1]
-        } else if args[1].z3_ast == zero.z3_ast {
-            &args[0]
-        } else {
-            return None;
-        };
-        let signed = unsafe {
-            let ctx = self.ctx.z3_ctx;
-            let (app, _) = rewrite::application(ctx, rem.z3_ast)?;
-            if Z3_get_app_num_args(ctx, app) != 2 {
-                return None;
-            }
+/// 返回带位向量常量的二元项及常量是否在左侧。
+pub(super) unsafe fn bitvector_constant_operand(ctx: Z3_context, app: Z3_app) -> Option<(Z3_ast, Z3_ast, bool)> {
+    let left = Z3_get_app_arg(ctx, app, 0);
+    let right = Z3_get_app_arg(ctx, app, 1);
+    if rewrite::is_bitvector_numeral(ctx, right) {
+        Some((left, right, false))
+    } else if rewrite::is_bitvector_numeral(ctx, left) {
+        Some((right, left, true))
+    } else {
+        None
+    }
+}
+
+/// 等于零的内建位向量余数，依次返回符号类型、被除数和除数。
+pub(super) unsafe fn zero_remainder_operands(ctx: Z3_context, equality: Z3_app) -> Option<(bool, Z3_ast, Z3_ast)> {
+    let (rem, constant, _) = bitvector_constant_operand(ctx, equality)?;
+    let (app, kind) = rewrite::application(ctx, rem)?;
+    let signed = match kind {
+        k if k == DeclKind::BSREM as u32 => true,
+        k if k == DeclKind::BUREM as u32 => false,
+        // 内部余数的编号随 Z3 版本变化。只在内建位向量声明范围内按名称识别。
+        k if (DeclKind::BNUM as u32..DeclKind::PR_UNDEF as u32).contains(&k) => {
             let name = Z3_get_decl_name(ctx, Z3_get_app_decl(ctx, app));
-            if Z3_get_symbol_kind(ctx, name) != SymbolKind::String {
-                return None;
-            }
             match CStr::from_ptr(Z3_get_symbol_string(ctx, name)).to_bytes() {
-                b"bvsrem" | b"bvsrem_i" => true,
-                b"bvurem" | b"bvurem_i" => false,
+                b"bvsrem_i" => true,
+                b"bvurem_i" => false,
                 _ => return None,
             }
-        };
-        let [value, divisor]: [Self; 2] = rem.rewrite_args().try_into().ok().expect("已核对余数的两个操作数");
-        if value.bv_width() != Some(width) || divisor.bv_width() != Some(width) {
-            return None;
         }
-        let mut builtin = if signed { z3_binary_op!(Z3_mk_bvsrem, value, divisor) } else { value.mk_bvurem(&divisor) };
-        if builtin.z3_ast != rem.z3_ast && (!builtin.simplify_native() || builtin.z3_ast != rem.z3_ast) {
-            return None;
+        _ => return None,
+    };
+    let mut value = 0;
+    (Z3_get_numeral_uint64(ctx, constant, &mut value) && value == 0)
+        .then(|| (signed, Z3_get_app_arg(ctx, app, 0), Z3_get_app_arg(ctx, app, 1)))
+}
+
+impl<'ctx> Ast<'ctx> {
+    pub(super) fn divisibility_operands(&self) -> Option<(Self, Self)> {
+        let ctx = self.ctx.z3_ctx;
+        unsafe {
+            let (app, kind) = rewrite::application(ctx, self.z3_ast)?;
+            if kind != DeclKind::EQ as u32 {
+                return None;
+            }
+            let (_, value, divisor) = zero_remainder_operands(ctx, app)?;
+            Some((witness_shadow::owned_ast(self.ctx, value), witness_shadow::owned_ast(self.ctx, divisor)))
         }
-        Some((value, divisor))
     }
 
     pub(super) fn mk_bvsrem(&self, divisor: &Self) -> Self {

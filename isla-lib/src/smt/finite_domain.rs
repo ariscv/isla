@@ -12,6 +12,9 @@ mod prefix_index;
 mod projection;
 mod rewrites;
 mod scalar;
+pub(super) mod singleton;
+#[cfg(test)]
+mod singleton_tests;
 use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache, TraceEventLookup};
 pub(super) use prefix_index::{DefinitionInputs, PrefixIndex, TraceEvents, BUFFERED};
 use projection::{AnchorProjection, ProjectedFact, ProjectionPurpose};

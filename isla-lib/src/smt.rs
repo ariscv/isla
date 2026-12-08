@@ -4790,6 +4790,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
+        let derived = if matches!(purpose, query::QueryPurpose::BooleanProof) {
+            let terms = self.native_assertion_asts().chain(assumptions.iter().copied());
+            match finite_domain::singleton::boolean_proof_assumptions(self.ctx, terms) {
+                Ok(derived) => derived,
+                Err(()) => {
+                    self.record_check_result(&Unsat, self.z3_solver);
+                    self.performance_info.assign_cost(exp);
+                    return Unsat;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
         if fresh_prefix_solver {
             if let Some(result) = self.refute_prefix_arithmetic(&ast, &assumptions[..pending.len()], info) {
@@ -4880,13 +4893,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             assumptions.pop().unwrap();
             assumptions.extend(selection.iter().map(|term| term.z3_ast));
         }
+        let native_assumptions = query.assumptions(&assumptions);
+        let augmented;
+        let native_assumptions = if derived.is_empty() {
+            native_assumptions
+        } else {
+            // 快照也只在本次检查接收推论，原生和可复用查询的断言都保持原样。
+            augmented =
+                native_assumptions.iter().copied().chain(derived.iter().map(|term| term.z3_ast)).collect::<Vec<_>>();
+            &augmented
+        };
         let check_started = Instant::now();
-        let native = timeout_Z3_solver_check_assumptions(
-            self.ctx.z3_ctx,
-            query.z3_solver,
-            query.assumptions(&assumptions),
-            info,
-        );
+        let native = timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, native_assumptions, info);
         let check_elapsed = check_started.elapsed();
         if let Some(depth0) = depth0 {
             depth0.finish(native.unwrap_or(Z3_L_UNDEF));

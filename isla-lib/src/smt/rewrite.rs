@@ -132,12 +132,12 @@ impl<'ctx> Ast<'ctx> {
     }
 }
 
-unsafe fn bitvector_width(z3: Z3_context, node: Z3_ast) -> u32 {
+pub(super) unsafe fn bitvector_width(z3: Z3_context, node: Z3_ast) -> u32 {
     Z3_get_bv_sort_size(z3, Z3_get_sort(z3, node))
 }
 
 /// 返回从最高位起必为零的连续位数下界。
-unsafe fn leading_zeros_lower_bound(z3: Z3_context, node: Z3_ast, depth: u8) -> u32 {
+pub(super) unsafe fn leading_zeros_lower_bound(z3: Z3_context, node: Z3_ast, depth: u8) -> u32 {
     if depth == 0 {
         return 0;
     }
@@ -282,7 +282,7 @@ unsafe fn repeated_concat_bit(z3: Z3_context, mut node: Z3_ast, bit: Z3_ast) -> 
     true
 }
 
-unsafe fn sign_extension_base(z3: Z3_context, node: Z3_ast) -> Option<(Z3_ast, Option<Z3_ast>)> {
+pub(super) unsafe fn sign_extension_base(z3: Z3_context, node: Z3_ast) -> Option<(Z3_ast, Option<Z3_ast>)> {
     let (mut app, kind) = application(z3, node)?;
     if kind == DeclKind::SIGN_EXT as u32 {
         return Some((Z3_get_app_arg(z3, app, 0), None));
