@@ -127,13 +127,8 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
                 let mut nodes = BITFIELD_TRAVERSAL_MAX_NODES;
                 if let Some(found) =
                     invert_value(ctx, source, value, desired, &bits, &mut nodes, &mut budget, &mut |copy| {
-                        if evaluate_bool(ctx, copy.model, self.target.z3_ast, true) == Some(true)
-                            && evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true)
-                        {
-                            Some(copy)
-                        } else {
-                            None
-                        }
+                        let copy = verify_or_complete_array_reads(ctx, copy, self.target.z3_ast)?;
+                        verify_or_complete_array_reads(ctx, copy, root.z3_ast)
                     })
                 {
                     return Some(found);

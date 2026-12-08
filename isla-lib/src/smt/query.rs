@@ -217,7 +217,7 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast], allow_
 }
 
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
-unsafe fn flatten_connective(ctx: Z3_context, roots: &[Z3_ast], connective: DeclKind) -> Vec<Z3_ast> {
+pub(super) unsafe fn flatten_connective(ctx: Z3_context, roots: &[Z3_ast], connective: DeclKind) -> Vec<Z3_ast> {
     let mut pending: Vec<_> = roots.iter().rev().copied().collect();
     let mut visited = ahash::AHashSet::new();
     let mut terms = Vec::new();
