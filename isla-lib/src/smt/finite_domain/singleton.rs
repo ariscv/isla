@@ -1,7 +1,7 @@
 //! 从原生布尔查询的必真合取项中提取单值有限域和取余零测试。
 use crate::executor::program_control::stopping;
 use crate::smt::arithmetic::{bitvector_constant_operand, zero_remainder_operands};
-use crate::smt::prefix_range::{Overlap, OverlapTarget};
+use crate::smt::prefix_range::{GuardedLeaves, Overlap, OverlapTarget};
 use crate::smt::rewrite::{
     application, bitvector_width, extract_bitfield, is_bitvector_numeral, sign_extension_base,
     Z3_get_numeral_binary_string,
@@ -213,6 +213,8 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     let mut leaves = Vec::new();
     let mut domains = AHashMap::<Z3_ast, Domain>::new();
     let mut pairs = Vec::<Overlap>::new();
+    let mut guarded_leaves = Vec::new();
+    let mut seen_guarded = AHashSet::new();
     unsafe {
         while let Some(term) = pending.pop() {
             if stopping() {
@@ -232,6 +234,9 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             }
             if let Some(overlap) = overlap {
                 overlap.collect(app, kind, &mut visited_disjunctions, &mut pairs);
+                if kind == DeclKind::ITE as u32 && seen_guarded.insert(app) {
+                    guarded_leaves.push(app);
+                }
             }
             if matches!(kind, EQ | OR) {
                 let bound = domain(ctx, app, kind, free);
@@ -359,6 +364,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             Some(power)
         };
         let mut seen_pairs = AHashSet::new();
+        let mut guarded_leaves = GuardedLeaves::new(&guarded_leaves);
         for pair in pairs {
             if stopping() {
                 return SingletonOutcome::Stopped;
@@ -366,7 +372,11 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             if !seen_pairs.insert(pair) {
                 continue;
             }
-            if let Some(condition) = pair.necessary_condition(context, &leaves, &assumptions, domain_power) {
+            let condition = pair.necessary_condition(context, &leaves, &assumptions, &mut guarded_leaves, domain_power);
+            if stopping() {
+                return SingletonOutcome::Stopped;
+            }
+            if let Some(condition) = condition {
                 match condition.get_bool_value() {
                     Some(false) => return SingletonOutcome::Contradiction,
                     None if seen.insert(condition.z3_ast) => assumptions.push(condition),

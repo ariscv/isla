@@ -5,7 +5,7 @@ use super::arithmetic::bitvector_constant_operand;
 use super::rewrite::{application, bitvector_width, extract_bitfield};
 use super::*;
 use crate::executor::program_control::stopping;
-pub(super) use overlap::{Overlap, OverlapTarget};
+pub(super) use overlap::{GuardedLeaves, Overlap, OverlapTarget};
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn refute_prefix_arithmetic(
