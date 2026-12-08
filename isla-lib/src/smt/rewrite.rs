@@ -98,6 +98,23 @@ pub(super) unsafe fn is_bitvector_numeral(ctx: Z3_context, node: Z3_ast) -> bool
     application(ctx, node).is_some_and(|(_, kind)| kind == DeclKind::BNUM as u32)
 }
 
+pub(super) unsafe fn bitvector_numeral_u128(z3: Z3_context, ast: Z3_ast) -> Option<u128> {
+    if !is_bitvector_numeral(z3, ast) {
+        return None;
+    }
+    let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, ast));
+    if width > 128 {
+        return None;
+    }
+    let mut value = 0;
+    if width <= 64 {
+        assert!(Z3_get_numeral_uint64(z3, ast, &mut value), "至多 64 位的位向量字面量必须能转换为 u64");
+        return Some(value.into());
+    }
+    let text = CStr::from_ptr(Z3_get_numeral_string(z3, ast)).to_str().expect("位向量字面量必须是 UTF-8");
+    Some(text.parse().expect("至多 128 位的位向量字面量必须能转换为 u128"))
+}
+
 /// 返回截取的操作数、低位索引和高位索引。
 pub(super) unsafe fn extract_bitfield(ctx: Z3_context, ast: Z3_ast) -> Option<(Z3_ast, u32, u32)> {
     let (app, kind) = application(ctx, ast)?;

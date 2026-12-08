@@ -1,4 +1,5 @@
 //! 未认证的候选关系构造。保留 Z3 AST 后端，但不把未检查登记为 SAT。
+use super::rewrite::bitvector_numeral_u128;
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -174,7 +175,7 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn structural_i128(&mut self, sym: Sym) -> Option<i128> {
         let mut ast = self.translate_exp(&Exp::Var(sym));
         ast.simplify();
-        let bits = unsafe { numeral(self.ctx, ast.z3_ast)? };
+        let bits = unsafe { bitvector_numeral_u128(self.ctx.z3_ctx, ast.z3_ast)? };
         let width = self.length(sym)?;
         if width == 128 {
             Some(bits as i128)
@@ -342,23 +343,6 @@ impl<'ctx> Ast<'ctx> {
     }
 }
 
-unsafe fn numeral(ctx: &Context, ast: Z3_ast) -> Option<u128> {
-    if !rewrite::is_bitvector_numeral(ctx.z3_ctx, ast) {
-        return None;
-    }
-    let sort = Z3_get_sort(ctx.z3_ctx, ast);
-    let width = Z3_get_bv_sort_size(ctx.z3_ctx, sort);
-    if width > 128 {
-        return None;
-    }
-    let mut value = 0;
-    if width <= 64 {
-        return Z3_get_numeral_uint64(ctx.z3_ctx, ast, &mut value).then_some(value as u128);
-    }
-    let text = CStr::from_ptr(Z3_get_numeral_string(ctx.z3_ctx, ast)).to_str().ok()?;
-    text.parse().ok()
-}
-
 #[derive(Clone, Copy)]
 struct BitvectorRange {
     min: i128,
@@ -422,7 +406,7 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
             bounds.insert(ast, Some(with_signed((range.min, range.max))));
             continue;
         }
-        if let Some(value) = numeral(ctx, ast) {
+        if let Some(value) = bitvector_numeral_u128(z3, ast) {
             let signed = ((value << (128 - width)) as i128) >> (128 - width);
             bounds.insert(ast, Some(with_signed((signed, signed))));
             continue;
@@ -433,7 +417,7 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
         };
         let arg = |index| Z3_get_app_arg(z3, app, index);
         let arity = Z3_get_app_num_args(z3, app);
-        if !children_ready && kind == DeclKind::CONCAT as u32 && numeral(ctx, arg(0)).is_none() {
+        if !children_ready && kind == DeclKind::CONCAT as u32 && bitvector_numeral_u128(z3, arg(0)).is_none() {
             Z3_inc_ref(z3, ast);
             let concat = Ast { ctx, z3_ast: ast };
             if let Some((base, _)) = concat.sign_extension_parts() {
@@ -444,7 +428,7 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
             }
         }
         let negated = if kind == DeclKind::BMUL as u32 && arity == 2 {
-            (0..2).find(|&index| numeral(ctx, arg(1 - index)) == Some(mask))
+            (0..2).find(|&index| bitvector_numeral_u128(z3, arg(1 - index)) == Some(mask))
         } else {
             None
         };
@@ -542,7 +526,7 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
                     (min >= full.min && max <= full.max).then(|| with_signed((min, max)))
                 }
                 k if k == DeclKind::BSHL as u32 => {
-                    let shift = numeral(ctx, arg(1))?;
+                    let shift = bitvector_numeral_u128(z3, arg(1))?;
                     if shift >= u128::from(width) {
                         return Some(with_signed((0, 0)));
                     }
@@ -584,7 +568,7 @@ unsafe fn structural_comparison(ctx: &Context, ast: Z3_ast) -> Option<bool> {
     let right = Z3_get_app_arg(z3, app, 1);
     let result = match kind {
         k if k == DeclKind::ULT as u32 || k == DeclKind::ULEQ as u32 => {
-            let limit = numeral(ctx, right)?;
+            let limit = bitvector_numeral_u128(z3, right)?;
             let bound = bitvector_range(ctx, left)?.unsigned_upper;
             (bound < limit || (k == DeclKind::ULEQ as u32 && bound == limit)).then_some(true)
         }

@@ -1,5 +1,5 @@
 //! 独立模型副本的见证求值；只有完整前提为真才证明SAT，不能据此判断UNSAT。
-use super::rewrite::{application, extract_bitfield, sort_kind_raw};
+use super::rewrite::{application, bitvector_numeral_u128, extract_bitfield, sort_kind_raw};
 use super::*;
 use crate::executor::program_control;
 
@@ -1163,6 +1163,145 @@ mod tests {
                 assert_eq!(evaluate_bool(&ctx, result.model, hi.mk_eq(&bv(64, expected_hi)).z3_ast, true), Some(true));
                 assert_eq!(evaluate_bool(&ctx, source.model, hi_var.mk_eq(&bv(64, initial)).z3_ast, true), Some(true));
             }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_bv_inequality_inverts_affine_bvadd_with_ite_offset() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let symbol = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let mode = declare(Ty::Bool);
+        let addr = declare(Ty::BitVec(64));
+        let begin = declare(Ty::BitVec(64));
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        let offset = mode.ite(&bv(128, 8), &bv(128, 4));
+        let end = addr.zero_extend(64).mk_bvadd(&offset);
+        let start =
+            unsafe { owned_ast(&ctx, Z3_mk_bvmul(ctx.z3_ctx, bv(128, 4).z3_ast, begin.zero_extend(64).z3_ast)) };
+        let goal = end.mk_bvsle(&start).mk_not();
+        let before = test_query_count();
+        for (active, expected) in [(true, 121), (false, 125)] {
+            let concrete_mode = Ast::mk_bool(&ctx, active);
+            let source = fixed_model(&ctx, &[(&mode, &concrete_mode), (&addr, &bv(64, 100)), (&begin, &bv(64, 32))]);
+            let premise = mode
+                .mk_eq(&concrete_mode)
+                .mk_and(&begin.mk_eq(&bv(64, 32)))
+                .mk_and(&addr.mk_bvule(&bv(64, expected + 4)));
+            let root = premise.mk_and(&goal);
+            unsafe {
+                assert_eq!(evaluate_bool(&ctx, source.model, goal.z3_ast, false), Some(false));
+                let result = repair_compound(&root, source.model, goal.z3_ast, false)
+                    .expect("应减去活跃 ITE 加数，修出严格有符号下界");
+                assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, result.model, addr.mk_eq(&bv(64, expected)).z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, source.model, addr.mk_eq(&bv(64, 100)).z3_ast, false), Some(true));
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_bv_inequality_inverts_nary_bvadd_and_bvsub_unsigned() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = || {
+            let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let a = declare();
+        let b = declare();
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let mut sum = a.mk_bvadd(&b).mk_bvadd(&bv(3));
+        assert!(sum.simplify());
+        assert!(sum.rewrite_kind(DeclKind::BADD));
+        assert_eq!(sum.rewrite_args().len(), 3);
+        let difference = a.mk_bvsub(&b);
+        let bound = bv(16);
+        let before = test_query_count();
+        for (goal, initial_a, initial_b, expected_a, expected_b) in [
+            (sum.mk_bvule(&bound), 40, 8, 5, 8),
+            (sum.mk_bvult(&bound), 40, 8, 4, 8),
+            (sum.mk_bvule(&bound).mk_not(), 2, 8, 6, 8),
+            (sum.mk_bvult(&bound).mk_not(), 2, 8, 5, 8),
+            (difference.mk_bvule(&bound), 40, 8, 24, 8),
+            (difference.mk_bvult(&bound), 40, 8, 40, 25),
+            (difference.mk_bvule(&bound).mk_not(), 40, 30, 40, 23),
+            (difference.mk_bvult(&bound).mk_not(), 40, 30, 40, 24),
+            (a.mk_bvadd(&bv(250)).mk_bvule(&bv(3)), 2, 8, 9, 8),
+        ] {
+            let source = fixed_model(&ctx, &[(&a, &bv(initial_a)), (&b, &bv(initial_b))]);
+            let [premise_a, premise_b] =
+                [(&a, initial_a, expected_a), (&b, initial_b, expected_b)].map(|(symbol, initial, expected)| {
+                    bv(initial.min(expected)).mk_bvule(symbol).mk_and(&symbol.mk_bvule(&bv(initial.max(expected))))
+                });
+            let premise = premise_a.mk_and(&premise_b);
+            let expected = a.mk_eq(&bv(expected_a)).mk_and(&b.mk_eq(&bv(expected_b)));
+            let root = premise.mk_and(&goal);
+            unsafe {
+                assert_eq!(evaluate_bool(&ctx, source.model, premise.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, source.model, goal.z3_ast, false), Some(false));
+                let result =
+                    repair_compound(&root, source.model, goal.z3_ast, false).expect("应按无符号边界反演加数或减数");
+                assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, false), Some(true));
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_bv_inequality_checks_affine_wraparound_and_shared_symbol() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+        let x = solver.translate_exp(&Exp::Var(symbol));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let source = fixed_model(&ctx, &[(&x, &bv(40))]);
+        let wrapped = x.mk_bvadd(&bv(13));
+        let before = test_query_count();
+        unsafe {
+            let goal = wrapped.mk_bvult(&x);
+            let impossible = x.mk_bvule(&bv(242)).mk_and(&goal);
+            assert!(repair_compound(&impossible, source.model, goal.z3_ast, true).is_none());
+            let impossible = wrapped.mk_bvult(&x.mk_bvadd(&bv(13)));
+            assert!(repair_compound(&impossible, source.model, impossible.z3_ast, true).is_none());
+            let possible = x.mk_eq(&bv(250)).mk_and(&goal);
+            let result = repair_compound(&possible, source.model, goal.z3_ast, true);
+            assert!(result.is_some_and(|model| evaluate_bool(&ctx, model.model, possible.z3_ast, false) == Some(true)));
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn repair_bv_inequality_preserves_bits_outside_affine_field() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_bitvector(16, SourceLoc::unknown());
+        let x = solver.translate_exp(&Exp::Var(symbol));
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        let source = fixed_model(&ctx, &[(&x, &bv(16, 0xa1bb))]);
+        let field = x.extract(11, 4).mk_concat(&bv(2, 1)).sign_extend(118);
+        let sum = field.mk_bvadd(&bv(128, 3));
+        let goal = bv(128, 112).mk_bvneg().mk_bvsge(&sum).mk_not().mk_not();
+        let expected = x.mk_eq(&bv(16, 0xae3b));
+        let premise = x.extract(15, 12).mk_eq(&bv(4, 0xa)).mk_and(&x.extract(3, 0).mk_eq(&bv(4, 0xb)));
+        let root = premise.mk_and(&goal);
+        let before = test_query_count();
+        unsafe {
+            assert_eq!(evaluate_bool(&ctx, source.model, goal.z3_ast, false), Some(false));
+            let result = repair_compound(&root, source.model, goal.z3_ast, false)
+                .expect("应保留位段外的位，并按有符号边界反演 128 位偏移");
+            assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, false), Some(true));
         }
         assert_eq!(test_query_count() - before, 0);
     }
@@ -2641,111 +2780,92 @@ unsafe fn repair_zero_remainder<'ctx>(
 #[derive(Clone, Copy)]
 struct ScaledBvDecl {
     decl: Z3_func_decl,
-    shift: u32,
-    low_ignored_bits: u32,
+    input_lo: u32,
+    output_lo: u32,
+    field_width: u32,
 }
 
-/// 沿活跃分支识别自由常量、零扩展、二次幂缩放与对齐的低位替换。
-unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, free: u32) -> Option<ScaledBvDecl> {
+/// 沿活跃分支查找自由位段，以及它在比较操作数中的位置。
+unsafe fn scaled_bv_decl(
+    ctx: &Context,
+    source: Z3_model,
+    mut node: Z3_ast,
+    free: u32,
+    max_width: u32,
+) -> Option<ScaledBvDecl> {
     let z3 = ctx.z3_ctx;
-    let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, node));
-    let mut shift = 0u32;
-    let mut low_ignored_bits = 0u32;
+    let width = |term| Z3_get_bv_sort_size(z3, Z3_get_sort(z3, term));
+    let mut input_lo = 0;
+    let mut output_lo = 0;
+    let mut field_width = width(node);
     let mut evaluation_model = None;
     for _ in 0..16 {
-        if program_control::stopping() {
+        let node_width = width(node);
+        if node_width > max_width || program_control::stopping() {
             return None;
         }
         let (app, kind) = application(z3, node)?;
         let arg = |index| Z3_get_app_arg(z3, app, index);
-        match kind {
-            k if k == free && Z3_get_app_num_args(z3, app) == 0 => {
-                let decl = Z3_get_app_decl(z3, app);
-                let decl_width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
-                return (shift < width && low_ignored_bits < decl_width).then_some(ScaledBvDecl {
-                    decl,
-                    shift,
-                    low_ignored_bits,
-                });
-            }
-            k if k == DeclKind::ZERO_EXT as u32 => node = arg(0),
+        if kind == free && Z3_get_app_num_args(z3, app) == 0 {
+            return Some(ScaledBvDecl { decl: Z3_get_app_decl(z3, app), input_lo, output_lo, field_width });
+        }
+        if kind == DeclKind::EXTRACT as u32 {
+            let (inner, lo, _) = extract_bitfield(z3, node).unwrap();
+            input_lo += lo;
+            node = inner;
+            continue;
+        }
+        let (inner, offset) = match kind {
+            k if k == DeclKind::ZERO_EXT as u32 || k == DeclKind::SIGN_EXT as u32 => (arg(0), 0),
             k if k == DeclKind::ITE as u32 => {
                 // 模型补全可能添加解释，只在副本上完成。
                 let model = evaluation_model.get_or_insert_with(|| copy_constants(ctx, source));
                 let active = evaluate_bool(ctx, model.model, arg(0), true)?;
-                node = arg(if active { 1 } else { 2 });
+                (arg(if active { 1 } else { 2 }), 0)
             }
             k if k == DeclKind::BSHL as u32 => {
                 let mut distance = 0;
                 if !Z3_is_numeral_ast(z3, arg(1)) || !Z3_get_numeral_uint64(z3, arg(1), &mut distance) {
                     return None;
                 }
-                let distance = u32::try_from(distance).ok()?;
-                shift = shift.checked_add(distance)?;
-                low_ignored_bits = low_ignored_bits.saturating_sub(distance);
-                node = arg(0);
+                (arg(0), u32::try_from(distance).ok()?)
             }
             k if k == DeclKind::BMUL as u32 && Z3_get_app_num_args(z3, app) == 2 => {
-                let (factor, operand) = if Z3_is_numeral_ast(z3, arg(0)) { (arg(0), arg(1)) } else { (arg(1), arg(0)) };
-                if !Z3_is_numeral_ast(z3, factor) {
-                    return None;
-                }
+                let (operand, factor, _) = arithmetic::bitvector_constant_operand(z3, app)?;
                 let text = CStr::from_ptr(Z3_get_numeral_string(z3, factor));
                 let factor = num_bigint::BigUint::parse_bytes(text.to_bytes(), 10).expect("位向量乘数应为十进制整数");
                 let distance = factor.trailing_zeros()?;
                 if factor.bits() != distance + 1 {
                     return None;
                 }
-                let distance = u32::try_from(distance).ok()?;
-                shift = shift.checked_add(distance)?;
-                low_ignored_bits = low_ignored_bits.saturating_sub(distance);
-                node = operand;
+                (operand, u32::try_from(distance).ok()?)
             }
             k if k == DeclKind::CONCAT as u32 => {
                 let mut operand = None;
-                let mut lo_const_width = 0;
-                let mut lo_const_zero = true;
+                let mut offset = node_width;
                 for index in 0..Z3_get_app_num_args(z3, app) {
                     if program_control::stopping() {
                         return None;
                     }
                     let part = arg(index);
-                    if Z3_is_numeral_ast(z3, part) {
-                        let zero = CStr::from_ptr(Z3_get_numeral_string(z3, part)) == c"0";
-                        if operand.is_some() {
-                            lo_const_width += Z3_get_bv_sort_size(z3, Z3_get_sort(z3, part));
-                            lo_const_zero &= zero;
-                        } else if !zero {
-                            return None;
-                        }
-                    } else if operand.replace(part).is_some() {
+                    offset -= width(part);
+                    if !rewrite::is_bitvector_numeral(z3, part) && operand.replace((part, offset)).is_some() {
                         return None;
                     }
                 }
-                let operand = operand?;
-                if let Some((extract, kind)) = application(z3, operand) {
-                    if kind == DeclKind::EXTRACT as u32 {
-                        let decl = Z3_get_app_decl(z3, extract);
-                        let hi = u32::try_from(Z3_get_decl_int_parameter(z3, decl, 0)).unwrap();
-                        let lo = u32::try_from(Z3_get_decl_int_parameter(z3, decl, 1)).unwrap();
-                        let inner = Z3_get_app_arg(z3, extract, 0);
-                        if lo == lo_const_width && hi + 1 == Z3_get_bv_sort_size(z3, Z3_get_sort(z3, inner)) {
-                            // 拼接恢复了高位的原有位置，只替换最低的 lo 位。
-                            low_ignored_bits = low_ignored_bits.max(lo);
-                            node = inner;
-                            continue;
-                        }
-                    }
-                }
-                if !lo_const_zero {
-                    return None;
-                }
-                shift = shift.checked_add(lo_const_width)?;
-                low_ignored_bits = low_ignored_bits.saturating_sub(lo_const_width);
-                node = operand;
+                operand?
             }
             _ => return None,
+        };
+        let start = input_lo.max(offset);
+        let end = (input_lo + field_width).min(offset.saturating_add(width(inner)));
+        if start >= end {
+            return None;
         }
+        output_lo += start - input_lo;
+        input_lo = start - offset;
+        field_width = end - start;
+        node = inner;
     }
     None
 }
@@ -2763,10 +2883,12 @@ unsafe fn repair_bv_inequality<'ctx>(
     let ctx = goal.ctx;
     let z3 = ctx.z3_ctx;
     let (mut app, mut kind) = application(z3, goal.z3_ast)?;
+    let mut positive = true;
     for _ in 0..4 {
         if kind != DeclKind::NOT as u32 {
             break;
         }
+        positive = !positive;
         (app, kind) = application(z3, Z3_get_app_arg(z3, app, 0))?;
     }
     let signed = if [DeclKind::SLEQ, DeclKind::SLT, DeclKind::SGEQ, DeclKind::SGT].map(|op| op as u32).contains(&kind) {
@@ -2819,6 +2941,9 @@ unsafe fn repair_bv_inequality<'ctx>(
         declarations.sort_by_key(|decl| *decl == locked.decl);
     }
     let mut try_value = |decl, mut value: Ast<'ctx>, budget: &mut usize| {
+        if program_control::stopping() {
+            return None;
+        }
         *budget = budget.checked_sub(1)?;
         if let Some(locked) = locked.filter(|field| field.decl == decl) {
             value = replace_bv_slice(&value, locked.lo, locked.value.clone());
@@ -2861,29 +2986,174 @@ unsafe fn repair_bv_inequality<'ctx>(
         }
     }
 
+    let sides = [(lhs, rhs), (rhs, lhs)];
     let mut scaled =
-        [(lhs, rhs), (rhs, lhs)].map(|(operand, other)| (scaled_bv_decl(ctx, source, operand, uninterpreted), other));
+        sides.map(|(operand, other)| (scaled_bv_decl(ctx, source, operand, uninterpreted, u32::MAX), other));
     if let Some(locked) = locked {
         scaled.sort_by_key(|(operand, _)| operand.is_some_and(|operand| operand.decl == locked.decl));
     }
-    for (operand, other) in scaled {
-        if program_control::stopping() {
+    let mut try_scaled = |field: ScaledBvDecl, boundary: Ast<'ctx>, budget: &mut usize| {
+        if *budget == 0 || program_control::stopping() {
             return None;
         }
-        let Some(ScaledBvDecl { decl, shift, low_ignored_bits }) = operand else { continue };
-        let Some(other) = concretize_bv(ctx, source, other) else { continue };
-        let other_width = other.bv_width().expect("比较的对端必须是位向量");
+        let ScaledBvDecl { decl, input_lo, output_lo, field_width } = field;
+        let boundary = if output_lo == 0 && boundary.bv_width() == Some(field_width) {
+            boundary
+        } else {
+            boundary.extract(output_lo + field_width - 1, output_lo)
+        };
+        let one = Ast::mk_bv_u64(ctx, field_width, 1);
         let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
-        let shifted = if shift == 0 { other } else { other.mk_bvlshr(&Ast::mk_bv_u64(ctx, other_width, shift.into())) };
-        let boundary = if width < other_width { shifted.extract(width - 1, 0) } else { shifted };
-        let step_shift = if low_ignored_bits < width { low_ignored_bits } else { 0 };
-        let step = Ast::mk_bv_u64(ctx, width, 1).mk_bvshl(&Ast::mk_bv_u64(ctx, width, step_shift.into()));
-        for value in [boundary.clone(), boundary.mk_bvsub(&step), boundary.mk_bvadd(&step)] {
+        let base = if field_width != width {
+            let current = Z3_model_get_const_interp(z3, source, decl);
+            if current.is_null() {
+                return None;
+            }
+            Some(owned_ast(ctx, current))
+        } else {
+            None
+        };
+        for mut value in [boundary.clone(), boundary.mk_bvsub(&one), boundary.mk_bvadd(&one)] {
+            if *budget == 0 || program_control::stopping() {
+                return None;
+            }
+            if let Some(base) = &base {
+                value = replace_bv_slice(base, input_lo, value);
+            }
             if let Some(result) = try_value(decl, value, budget) {
                 return Some(result);
             }
+        }
+        None
+    };
+    for (operand, other) in scaled {
+        if *budget == 0 || program_control::stopping() {
+            return None;
+        }
+        let Some(operand) = operand else { continue };
+        let Some(other) = concretize_bv(ctx, source, other) else { continue };
+        if let Some(result) = try_scaled(operand, other, budget) {
+            return Some(result);
+        }
+    }
+
+    let small_bv_eval_term = |root: Z3_ast| -> bool {
+        let mut seen = ahash::AHashSet::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if program_control::stopping() || !seen.insert(node) {
+                if program_control::stopping() {
+                    return false;
+                }
+                continue;
+            }
+            if seen.len() > 64 {
+                return false;
+            }
+            let sort = Z3_get_sort(z3, node);
+            if crate::smt::rewrite::sort_kind_raw(z3, sort) == SortKind::BV as u32
+                && Z3_get_bv_sort_size(z3, sort) > 128
+            {
+                return false;
+            }
+            if let Some((app, _)) = application(z3, node) {
+                let arity = Z3_get_app_num_args(z3, app);
+                if seen.len() + pending.len() + arity as usize > 128 {
+                    return false;
+                }
+                for i in 0..arity {
+                    pending.push(Z3_get_app_arg(z3, app, i));
+                }
+            }
+        }
+        true
+    };
+    let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, lhs));
+    if width <= 128 {
+        let strict = [DeclKind::ULT, DeclKind::SLT, DeclKind::UGT, DeclKind::SGT].map(|op| op as u32).contains(&kind);
+        let less = [DeclKind::ULT, DeclKind::SLT, DeclKind::ULEQ, DeclKind::SLEQ].map(|op| op as u32).contains(&kind);
+        let strict = strict == positive;
+        let less = less == positive;
+        let sign = if signed { 1u128 << (width - 1) } else { 0 };
+        let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
+        for ((operand, other), less) in sides.into_iter().zip([less, !less]) {
             if *budget == 0 || program_control::stopping() {
                 return None;
+            }
+            let Some((app, kind)) = application(z3, operand) else { continue };
+            let subtract = kind == DeclKind::BSUB as u32;
+            if !subtract && kind != DeclKind::BADD as u32 {
+                continue;
+            }
+            let arity = Z3_get_app_num_args(z3, app);
+            let arg = |index| Z3_get_app_arg(z3, app, index);
+            let mut desired = None;
+            'operands: for index in 0..arity {
+                if *budget == 0 || program_control::stopping() {
+                    return None;
+                }
+                *budget -= 1;
+                let Some(field) = scaled_bv_decl(ctx, source, arg(index), uninterpreted, 128) else { continue };
+                if *budget == 0 || program_control::stopping() {
+                    return None;
+                }
+                let boundary = if let Some(value) = desired {
+                    value
+                } else {
+                    if !small_bv_eval_term(other) {
+                        break;
+                    }
+                    let Some(concrete_bound) = concretize_bv(ctx, source, other) else { break };
+                    let bound = bitvector_numeral_u128(z3, concrete_bound.z3_ast).unwrap();
+                    // 翻转符号位后，有符号比较的顺序与无符号顺序相同。
+                    let ordered = bound ^ sign;
+                    let boundary = match (strict, less) {
+                        (true, true) if ordered > 0 => ordered - 1,
+                        (true, false) if ordered < mask => ordered + 1,
+                        (true, _) => break,
+                        (false, _) => ordered,
+                    } ^ sign;
+                    desired = Some(boundary);
+                    boundary
+                };
+                let mut offset = 0u128;
+                for other_index in (0..index).chain(index + 1..arity) {
+                    if *budget == 0 || program_control::stopping() {
+                        return None;
+                    }
+                    *budget -= 1;
+                    let term = arg(other_index);
+                    let concrete = if let Some(bits) = bitvector_numeral_u128(z3, term) {
+                        bits
+                    } else {
+                        if !small_bv_eval_term(term) {
+                            continue 'operands;
+                        }
+                        let Some(value) = concretize_bv(ctx, source, term) else { continue 'operands };
+                        bitvector_numeral_u128(z3, value.z3_ast).unwrap()
+                    };
+                    offset = if subtract && other_index == 1 {
+                        offset.wrapping_sub(concrete)
+                    } else {
+                        offset.wrapping_add(concrete)
+                    };
+                }
+                // 减数系数为 -1，回填时还需取反。截取原位宽即模 2^width。
+                let inverse =
+                    if subtract && index == 1 { offset.wrapping_sub(boundary) } else { boundary.wrapping_sub(offset) };
+                let inverse = inverse & mask;
+                if *budget == 0 || program_control::stopping() {
+                    return None;
+                }
+                let boundary = if let Ok(value) = u64::try_from(inverse) {
+                    Ast::mk_bv_u64(ctx, width, value)
+                } else {
+                    let bits: [bool; 128] = std::array::from_fn(|index| (inverse >> index) & 1 != 0);
+                    Ast::mk_bv(ctx, width, &bits)
+                };
+                if let Some(result) = try_scaled(field, boundary, budget) {
+                    return Some(result);
+                }
             }
         }
     }
@@ -2902,8 +3172,8 @@ unsafe fn repair_bv_inequality<'ctx>(
         let low_ignored_bits = scaled
             .iter()
             .filter_map(|(operand, _)| *operand)
-            .filter(|operand| operand.decl == decl && operand.low_ignored_bits < width)
-            .map(|operand| operand.low_ignored_bits)
+            .filter(|operand| operand.decl == decl)
+            .map(|operand| operand.input_lo)
             .min()
             .unwrap_or(0);
         let candidates: Vec<_> = if low_ignored_bits == 0 {
