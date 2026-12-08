@@ -534,13 +534,13 @@ impl<'ctx> Ast<'ctx> {
         if old.is_empty() {
             return Some(self.clone());
         }
-        #[cfg(test)]
-        PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
-        assert_eq!(old.len(), new.len());
         unsafe {
             let z3 = self.ctx.z3_ctx;
             if checks_enabled() && Z3_is_app(z3, self.z3_ast) && Z3_get_app_num_args(z3, Z3_to_app(z3, self.z3_ast)) > 0
             {
+                #[cfg(test)]
+                PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
+                assert_eq!(old.len(), new.len());
                 // Z3 5.4 的 expr_safe_replace 不检查取消。复用逐节点代入，量词仍交给 Z3 处理绑定。
                 let replacements: Vec<_> = old.iter().copied().zip(new.iter().copied()).collect();
                 // self 持有的根活过下方的一次性改写表。
@@ -552,12 +552,20 @@ impl<'ctx> Ast<'ctx> {
                     .substitute(self, &replacements, &mut dependencies, false)
                     .map(|(ast, _)| ast);
             }
-            let z3_ast = z3_timeout::program_call(z3, || {
-                Z3_substitute(z3, self.z3_ast, old.len().try_into().unwrap(), old.as_ptr(), new.as_ptr())
-            })?;
-            Z3_inc_ref(self.ctx.z3_ctx, z3_ast);
-            Some(Self { z3_ast, ctx: self.ctx })
+            Self::substitute_many_native(self.ctx, self.z3_ast, old, new)
         }
+    }
+
+    // 调用方须保活根和替换对中的 AST，且它们都属于 ctx。
+    unsafe fn substitute_many_native(ctx: &'ctx Context, root: Z3_ast, old: &[Z3_ast], new: &[Z3_ast]) -> Option<Self> {
+        #[cfg(test)]
+        PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
+        assert_eq!(old.len(), new.len());
+        let z3 = ctx.z3_ctx;
+        let z3_ast = z3_timeout::program_call(z3, || {
+            Z3_substitute(z3, root, old.len().try_into().unwrap(), old.as_ptr(), new.as_ptr())
+        })?;
+        Some(witness_shadow::owned_ast(ctx, z3_ast))
     }
 
     fn finite_bits(&mut self) -> Option<Exp<Sym>> {
