@@ -1,5 +1,8 @@
 //! 大型前缀组的必要算术条件。弱化目标无解即可排除整组。
+use super::arithmetic::bitvector_constant_operand;
+use super::rewrite::{bitvector_width, extract_bitfield};
 use super::*;
+use crate::executor::program_control::stopping;
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn refute_prefix_arithmetic(
@@ -20,11 +23,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut dividends: HashMap<_, Ast<'ctx>> = HashMap::new();
         let mut divisor_exception = None;
         while let Some((term, required)) = pending.pop() {
+            if stopping() {
+                return Some(Error(SmtError::ProgramStopped));
+            }
             if !seen.insert((term.z3_ast, required)) {
                 continue;
-            }
-            if crate::executor::program_control::stopping() {
-                return Some(Error(SmtError::ProgramStopped));
             }
             let Some(kind) = term.rewrite_decl_kind() else { continue };
             if kind == DeclKind::NOT as u32 {
@@ -33,32 +36,46 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             let conjunction = kind == DeclKind::AND as u32;
             if (conjunction && required) || (kind == DeclKind::OR as u32 && !required) {
-                pending.extend(term.rewrite_args().into_iter().map(|child| (child, required)));
+                for child in term.rewrite_args() {
+                    if stopping() {
+                        return Some(Error(SmtError::ProgramStopped));
+                    }
+                    pending.push((child, required));
+                }
                 continue;
             }
             if divisor_exception.is_none() {
                 if let Some((value, divisor)) = term.divisibility_operands() {
                     if let Some(other) = dividends.get(&(divisor.z3_ast, !required)) {
                         let width = divisor.bv_width().unwrap();
-                        let mut bits = width.saturating_sub(2);
-                        while bits > 0 {
+                        // 保留符号位，使正二次幂判据适用于两种余数运算。
+                        let mut upper = width.saturating_sub(2);
+                        let mut shared = 0;
+                        let mut bits = upper;
+                        while shared < upper {
+                            if stopping() {
+                                return Some(Error(SmtError::ProgramStopped));
+                            }
                             let mut left = value.extract(bits - 1, 0);
                             let mut right = other.extract(bits - 1, 0);
                             if !left.simplify_native() || !right.simplify_native() {
                                 return Some(Error(SmtError::ProgramStopped));
                             }
                             if left.z3_ast == right.z3_ast {
-                                // 对 0 < d = 2^j <= 2^bits，整除性仅取决于共同低位。
-                                // 保留符号位使正二幂判据对有符号与无符号余数同时有效。
-                                let zero = Ast::mk_bv_u64(self.ctx, width, 0);
-                                let one = Ast::mk_bv_u64(self.ctx, width, 1);
-                                let limit = one.mk_bvshl(&Ast::mk_bv_u64(self.ctx, width, u64::from(bits)));
-                                let multiple_bits = divisor.mk_bvand(&divisor.mk_bvsub(&one)).mk_eq(&zero).mk_not();
-                                divisor_exception =
-                                    Some(divisor.mk_eq(&zero).mk_or(&multiple_bits).mk_or(&divisor.mk_bvugt(&limit)));
-                                break;
+                                shared = bits;
+                            } else {
+                                upper = bits - 1;
                             }
-                            bits /= 2;
+                            bits = shared + (upper - shared).div_ceil(2);
+                        }
+                        if shared > 0 {
+                            // 对 0 < d = 2^j <= 2^shared，整除性仅取决于共同低位。
+                            let zero = Ast::mk_bv_u64(self.ctx, width, 0);
+                            let one = Ast::mk_bv_u64(self.ctx, width, 1);
+                            let limit = one.mk_bvshl(&Ast::mk_bv_u64(self.ctx, width, u64::from(shared)));
+                            let multiple_bits = divisor.mk_bvand(&divisor.mk_bvsub(&one)).mk_eq(&zero).mk_not();
+                            divisor_exception =
+                                Some(divisor.mk_eq(&zero).mk_or(&multiple_bits).mk_or(&divisor.mk_bvugt(&limit)));
                         }
                     }
                     dividends.entry((divisor.z3_ast, required)).or_insert(value);
@@ -76,7 +93,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 DeclKind::UGT,
             ]
             .iter()
-            .any(|&comparison| kind == comparison as u32);
+            .any(|&comparison| kind == comparison as u32)
+                || kind == DeclKind::EQ as u32
+                    && unsafe {
+                        let ctx = self.ctx.z3_ctx;
+                        bitvector_constant_operand(ctx, Z3_to_app(ctx, term.z3_ast)).is_some_and(
+                            |(operand, constant, _)| {
+                                let Some((source, _, hi)) = extract_bitfield(ctx, operand) else { return false };
+                                // 最高位开始的截取等于零，对应源表达式的无符号上界。
+                                let mut value = 0;
+                                hi == bitvector_width(ctx, source) - 1
+                                    && Z3_get_numeral_uint64(ctx, constant, &mut value)
+                                    && value == 0
+                            },
+                        )
+                    };
             if !(excluded || bound) {
                 continue;
             }
@@ -88,15 +119,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             has_exclusion |= excluded;
             conditions.push(if required { term } else { term.mk_not() });
         }
+        if stopping() {
+            return Some(Error(SmtError::ProgramStopped));
+        }
         let (name, query, assumptions) = if let Some(exception) = &divisor_exception {
             let query = self.with_witness_terms(transaction, |terms| {
-                let small: Vec<_> = terms
-                    .iter()
-                    .copied()
-                    .filter(|&term| unsafe { !self.bounded_ast_nodes(vec![term], 65).1 })
-                    .collect();
-                self.query_from_assertions(&small)
+                let mut small = Vec::new();
+                for &term in terms {
+                    if stopping() {
+                        return None;
+                    }
+                    if unsafe { !self.bounded_ast_nodes(vec![term], 65).1 } {
+                        small.push(term);
+                    }
+                }
+                Some(self.query_from_assertions(&small))
             });
+            let Some(query) = query else { return Some(Error(SmtError::ProgramStopped)) };
             ("prefix_divisibility_refutation", query, vec![exception.z3_ast])
         } else if has_bound && has_exclusion {
             (
@@ -110,7 +149,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         query.set_timeout_ms(300);
         let _scope = crate::executor::stats::region_progress::QueryScope::enter(name);
         let result = timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &assumptions, info);
-        if crate::executor::program_control::stopping() {
+        if stopping() {
             return Some(Error(SmtError::ProgramStopped));
         }
         matches!(result, Ok(Z3_L_FALSE)).then_some(Unsat)
