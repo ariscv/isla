@@ -1,6 +1,7 @@
 //! 从原生布尔查询的必真合取项中提取单值有限域和取余零测试。
 use crate::executor::program_control::stopping;
 use crate::smt::arithmetic::{bitvector_constant_operand, zero_remainder_operands};
+use crate::smt::prefix_range::{Overlap, OverlapTarget};
 use crate::smt::rewrite::{
     application, bitvector_width, extract_bitfield, is_bitvector_numeral, sign_extension_base,
     Z3_get_numeral_binary_string,
@@ -193,6 +194,7 @@ pub(in crate::smt) enum SingletonOutcome<'ctx> {
 pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     context: &'ctx Context,
     terms: impl IntoIterator<Item = Z3_ast>,
+    overlap: Option<&OverlapTarget<'ctx>>,
 ) -> SingletonOutcome<'ctx> {
     let ctx = context.z3_ctx;
     let mut pending = Vec::new();
@@ -209,6 +211,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     let mut visited_conjunctions = AHashSet::new();
     let mut leaves = Vec::new();
     let mut domains = AHashMap::<Z3_ast, Domain>::new();
+    let mut pairs = Vec::<Overlap>::new();
     unsafe {
         while let Some(term) = pending.pop() {
             if stopping() {
@@ -225,6 +228,9 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                     }
                 }
                 continue;
+            }
+            if let Some(overlap) = overlap {
+                overlap.collect(app, kind, &mut pairs);
             }
             if matches!(kind, EQ | OR) {
                 let bound = domain(ctx, app, kind, free);
@@ -246,11 +252,13 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                     }
                 }
             }
-            if matches!(kind, EQ | NOT | SLT | SLEQ | SGT | SGEQ | ULT | ULEQ | UGT | UGEQ) {
+            if matches!(kind, EQ | NOT | SLT | SLEQ | SGT | SGEQ | ULT | ULEQ | UGT | UGEQ)
+                || overlap.is_some() && kind == DeclKind::ITE as u32
+            {
                 leaves.push((app, kind));
             }
         }
-        if domains.is_empty() {
+        if domains.is_empty() && pairs.is_empty() {
             return SingletonOutcome::Assumptions(Vec::new());
         }
         for &(app, kind) in &leaves {
@@ -281,7 +289,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
         }
 
         let mut seen = AHashSet::new();
-        for (app, kind) in leaves {
+        for &(app, kind) in &leaves {
             if stopping() {
                 return SingletonOutcome::Stopped;
             }
@@ -328,6 +336,29 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             };
             if seen.insert(test.z3_ast) {
                 assumptions.push(test);
+            }
+        }
+        let domain_power = |term| {
+            let domain = domains.get(&term)?;
+            let mut power = 0;
+            for candidate in &domain.candidates {
+                if stopping() || candidate.value.count_ones() != 1 {
+                    return None;
+                }
+                power = power.max(u32::try_from(candidate.value.bits() - 1).unwrap());
+            }
+            Some(power)
+        };
+        for pair in pairs {
+            if stopping() {
+                return SingletonOutcome::Stopped;
+            }
+            if let Some(condition) = pair.necessary_condition(context, &leaves, &assumptions, domain_power) {
+                match condition.get_bool_value() {
+                    Some(false) => return SingletonOutcome::Contradiction,
+                    None if seen.insert(condition.z3_ast) => assumptions.push(condition),
+                    _ => (),
+                }
             }
         }
         if stopping() {

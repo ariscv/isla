@@ -1,8 +1,11 @@
 //! 大型前缀组的必要算术条件。弱化目标无解即可排除整组。
+mod overlap;
+
 use super::arithmetic::bitvector_constant_operand;
 use super::rewrite::{application, bitvector_width, extract_bitfield};
 use super::*;
 use crate::executor::program_control::stopping;
+pub(super) use overlap::{Overlap, OverlapTarget};
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn refute_prefix_arithmetic(
