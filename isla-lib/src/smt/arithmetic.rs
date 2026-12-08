@@ -212,9 +212,31 @@ impl<'ctx> Ast<'ctx> {
 
     fn matches_extension(&self, child: &Self, extra: u32, signed: bool) -> bool {
         let ctx = self.ctx.z3_ctx;
+        if !signed {
+            // 零扩展常见形态为 ZERO_EXT 或 CONCAT(0, child)，纯 AST 匹配可避开受限化简步数错误。
+            if let Some((app, kind)) = unsafe { rewrite::application(ctx, self.z3_ast) } {
+                if kind == DeclKind::ZERO_EXT as u32 && unsafe { Z3_get_app_arg(ctx, app, 0) } == child.z3_ast {
+                    return true;
+                }
+                if kind == DeclKind::CONCAT as u32 && unsafe { Z3_get_app_num_args(ctx, app) } == 2 {
+                    let prefix = unsafe { Z3_get_app_arg(ctx, app, 0) };
+                    let suffix = unsafe { Z3_get_app_arg(ctx, app, 1) };
+                    if suffix == child.z3_ast && unsafe { rewrite::is_bitvector_numeral(ctx, prefix) } {
+                        let bits =
+                            unsafe { CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(ctx, prefix)).to_bytes() };
+                        if bits.iter().all(|&bit| bit == b'0') {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         let mut rebuilt = if signed { child.sign_extend(extra) } else { child.zero_extend(extra) };
         if unsafe { Z3_is_eq_ast(ctx, self.z3_ast, rebuilt.z3_ast) } {
             return true;
+        }
+        if !self.ctx.has_unbounded_rewriting() {
+            return false;
         }
         // DefineConst已把sign_extend化成concat并传播extract到ITE。
         // 以同一原生化简器重建后严格比较AST，不按操作符显示名猜测类型/值域。
@@ -285,14 +307,18 @@ impl<'ctx> Ast<'ctx> {
         (base.z3_ast == Self::mk_bv_u64(self.ctx, width, 1).z3_ast).then_some(shift)
     }
 
-    // 只有所有值臂都能消去除法时才保留原守卫重建 ITE。每个共享节点只改写一次。
+    // 只有所有值臂都能消去除法时才保留原守卫重建 ITE。每个共享节点只改写一次，并限制不同节点数。
     fn rewrite_power_of_two_division(&self, rewrite_leaf: impl Fn(&Self) -> Option<Self>) -> Option<Self> {
         if !self.rewrite_kind(DeclKind::ITE) {
             return rewrite_leaf(self);
         }
+        const MAX_ITE_NODES: usize = 32;
         let mut quotients = HashMap::<Z3_ast, Self>::new();
         let mut pending = vec![self.clone()];
         while let Some(divisor) = pending.last() {
+            if quotients.len() + pending.len() > MAX_ITE_NODES {
+                return None;
+            }
             let quotient = if divisor.rewrite_kind(DeclKind::ITE) {
                 let [guard, yes, no]: [Self; 3] =
                     divisor.rewrite_args().try_into().ok().expect("ITE 应有守卫和两个值臂");
