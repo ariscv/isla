@@ -615,7 +615,7 @@ impl AstEvaluator<'_> {
                 if !Z3_is_app(z3, root) {
                     return None;
                 }
-                let app = Z3_to_app(z3, root);
+                let app = super::projection::ast_as_app_unchecked(z3, root);
                 if Z3_get_app_num_args(z3, app) != 0
                     || rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app))
                         != self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3)

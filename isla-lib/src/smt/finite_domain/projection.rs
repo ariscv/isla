@@ -1,4 +1,5 @@
 //! 单锚点投影的依赖索引、稀疏代入和布尔常量折叠。
+pub(super) use super::super::rewrite::ast_as_app_unchecked;
 use super::*;
 use prefix_index::ProjectionAsts;
 use std::collections::hash_map::Entry;
@@ -17,14 +18,6 @@ thread_local! {
     pub(super) static FOLD_OP_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FOLD_BOOL_VALUE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DURING_DEPENDENCY_PROPAGATION: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
-}
-
-/// 调用方须已确认 `Z3_is_app(z3, node)` 为真。Z3 的 `Z3_to_app` 对应用节点只做指针类型转换。
-#[inline]
-pub(super) unsafe fn ast_as_app_unchecked(z3: Z3_context, node: Z3_ast) -> Z3_app {
-    let app = node.cast();
-    debug_assert_eq!(app, Z3_to_app(z3, node));
-    app
 }
 
 pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {

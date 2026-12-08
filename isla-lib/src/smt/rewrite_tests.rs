@@ -23,6 +23,40 @@ pub(super) fn equivalent(context: &Context, a: &Ast, b: &Ast) {
 }
 
 #[test]
+fn application_and_rewrite_args_cast_matches_z3_to_app() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let z3 = ctx.z3_ctx;
+    let a = Ast::mk_bv_u64(&ctx, 8, 3);
+    let b = Ast::mk_bv_u64(&ctx, 8, 5);
+    let sum = a.mk_bvadd(&b);
+    let eq = a.mk_eq(&b);
+    let not = eq.mk_not();
+    let cases: [(&Ast, DeclKind, &[Z3_ast]); 4] = [
+        (&a, DeclKind::BNUM, &[]),
+        (&sum, DeclKind::BADD, &[a.z3_ast, b.z3_ast]),
+        (&eq, DeclKind::EQ, &[a.z3_ast, b.z3_ast]),
+        (&not, DeclKind::NOT, &[eq.z3_ast]),
+    ];
+    for (term, kind, expected_args) in cases {
+        unsafe {
+            assert_eq!(rewrite::application(z3, term.z3_ast), Some((Z3_to_app(z3, term.z3_ast), kind as u32)));
+        }
+        let args = term.rewrite_args().into_iter().map(|arg| arg.z3_ast).collect::<Vec<_>>();
+        assert_eq!(args, expected_args);
+    }
+
+    let mut solver = Solver::<B64>::new(&ctx);
+    let local = variable(&mut solver, 8);
+    let body = local.mk_eq(&a);
+    unsafe {
+        let bound = Z3_to_app(z3, local.z3_ast);
+        let quantified = Z3_mk_forall_const(z3, 0, 1, &bound, 0, ptr::null(), body.z3_ast);
+        assert_eq!(rewrite::application(z3, quantified), None);
+    }
+}
+
+#[test]
 fn mask_identity_all_symbolic_values_and_operand_orders() {
     configure_tastic(Tactic::Qfaufbv);
     for width in [1, 2, 3, 8, 64, 128] {
