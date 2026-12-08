@@ -7,7 +7,6 @@ use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::mem::size_of;
 use std::num::NonZeroUsize;
-use std::ops::Range;
 
 type Replacement = (Z3_ast, Z3_ast);
 #[derive(Clone, Copy)]
@@ -22,6 +21,7 @@ type ByAssertion = HashMap<Z3_ast, Narrowed>;
 #[cfg(test)]
 thread_local! {
     pub(super) static SUBGRAPH_ARGUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static AFTER_SUBGRAPH_REBUILD: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 #[inline]
@@ -416,15 +416,85 @@ impl<'ctx> Rewrites<'ctx> {
     }
 }
 
-enum DepShape {
-    Application { native: Z3_app, children: Range<usize>, fold_op: Cell<FoldOp> },
-    Leaf,
-    Opaque,
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct DepChild(Z3_ast);
+
+impl DepChild {
+    fn new(ast: Z3_ast, index: Option<NonZeroUsize>) -> Self {
+        if let Some(index) = index {
+            // 编号只用于下标。Rust 的 Vec 长度在 isize::MAX 以内，左移一位后仍能表示。
+            Self(ptr::without_provenance_mut(((index.get() - 1) << 1) | 1))
+        } else {
+            assert!(!ast.is_null() && ast.addr() & 1 == 0, "Z3 子项指针必须对齐");
+            Self(ast)
+        }
+    }
+
+    #[inline]
+    fn index(self) -> Option<usize> {
+        let addr = self.0.addr();
+        (addr & 1 != 0).then_some(addr >> 1)
+    }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<DepChild>() == 8);
 
 struct DepNode {
     mask: u128,
-    shape: DepShape,
+    ast: Z3_ast,
+    children_start: usize,
+    result_ast: Cell<Z3_ast>,
+    num_args: u32,
+    fold_op: Cell<FoldOp>,
+    result_truth: Cell<u8>,
+    result_flags: Cell<u8>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<DepNode>() == 48);
+
+impl DepNode {
+    // 不透明节点没有子项，用无法成为 Vec 下标的值区分普通叶节点。
+    const OPAQUE: usize = usize::MAX;
+
+    fn children<'a>(&self, edges: &'a [DepChild]) -> &'a [DepChild] {
+        &edges[self.children_start..self.children_start + self.num_args as usize]
+    }
+
+    fn truth(&self) -> Option<bool> {
+        match self.result_truth.get() {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => panic!("无效的改写真值编码"),
+        }
+    }
+}
+
+struct DirtyResults<'a> {
+    apps: &'a [DepNode],
+    dirty: Vec<usize>,
+}
+
+impl DirtyResults<'_> {
+    fn write(&mut self, index: usize, result: Rebuilt) {
+        let node = &self.apps[index];
+        debug_assert!(node.result_ast.get().is_null() && !result.raw.is_null());
+        self.dirty.push(index);
+        node.result_truth.set(result.truth.map_or(0, |truth| 1 + u8::from(truth)));
+        node.result_flags.set(u8::from(result.raw != node.ast));
+        node.result_ast.set(result.raw);
+    }
+}
+
+impl Drop for DirtyResults<'_> {
+    fn drop(&mut self) {
+        for &index in &self.dirty {
+            self.apps[index].result_ast.set(ptr::null_mut());
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -438,8 +508,8 @@ pub(super) enum RootLifetime {
 pub(super) struct InputDependencies {
     anchors: ahash::AHashMap<Z3_ast, (u128, bool)>,
     nodes: ahash::AHashMap<Z3_ast, Option<NonZeroUsize>>,
-    nonzero_nodes: Vec<DepNode>,
-    children: Vec<Z3_ast>,
+    apps: Vec<DepNode>,
+    children: Vec<DepChild>,
     root_lifetime: RootLifetime,
 }
 
@@ -470,90 +540,102 @@ impl InputDependencies {
             *mask |= arithmetic::input_bit(index);
             *always_replaced |= required;
         }
-        Self { anchors, nodes: Default::default(), nonzero_nodes: Vec::new(), children: Vec::new(), root_lifetime }
-    }
-
-    fn node(&self, raw: Z3_ast) -> Option<&DepNode> {
-        self.nodes[&raw].map(|index| &self.nonzero_nodes[index.get() - 1])
+        Self { anchors, nodes: Default::default(), apps: Vec::new(), children: Vec::new(), root_lifetime }
     }
 
     pub(super) fn mask(&mut self, root: Z3_ast, z3: Z3_context) -> Option<u128> {
-        if let Some(index) = self.nodes.get(&root) {
-            return Some(index.map_or(0, |index| self.nonzero_nodes[index.get() - 1].mask));
+        let index = self.index(root, z3)?;
+        Some(index.map_or(0, |index| self.apps[index.get() - 1].mask))
+    }
+
+    // 外层 None 表示中断，内层 None 表示该节点的依赖掩码为零。
+    fn index(&mut self, root: Z3_ast, z3: Z3_context) -> Option<Option<NonZeroUsize>> {
+        if let Some(&index) = self.nodes.get(&root) {
+            return Some(index);
         }
         enum Step {
             Visit(Z3_ast),
-            Merge(Z3_ast, Z3_app, usize),
+            Merge(Z3_ast, u32, u128),
         }
         let single_anchor = self.anchors.len() == 1;
         let mut pending = vec![Step::Visit(root)];
         let mut pending_children = Vec::new();
-        let mut masks = Vec::new();
+        let mut completed: Vec<Option<NonZeroUsize>> = Vec::new();
         while let Some(step) = pending.pop() {
             if stopping() {
                 return None;
             }
-            let (entry, mask, shape) = match step {
-                Step::Merge(node, app, arity) => {
-                    // 合并栈上的本节点及其子项掩码。只有非零掩码应用才保留有序子项。
-                    let first_mask = masks.len() - arity - 1;
-                    let mask = masks[first_mask..].iter().fold(0, |union, child| union | child);
-                    masks.truncate(first_mask);
-                    let first_child = pending_children.len() - arity;
+            let (entry, ast, mask, children_start, num_args) = match step {
+                Step::Merge(node, arity, own_mask) => {
+                    let first_index = completed.len() - arity as usize;
+                    let indices = &completed[first_index..];
+                    let mask =
+                        indices.iter().flatten().fold(own_mask, |union, index| union | self.apps[index.get() - 1].mask);
+                    let first_child = pending_children.len() - arity as usize;
                     let start = self.children.len();
                     if mask != 0 {
-                        self.children.extend_from_slice(&pending_children[first_child..]);
+                        // 子项按逆序访问，保存边时恢复原有实参顺序。
+                        self.children.extend(
+                            pending_children[first_child..]
+                                .iter()
+                                .zip(indices.iter().rev())
+                                .map(|(&child, &index)| DepChild::new(child, index)),
+                        );
                     }
+                    completed.truncate(first_index);
                     pending_children.truncate(first_child);
-                    let shape = DepShape::Application {
-                        native: app,
-                        children: start..self.children.len(),
-                        fold_op: Cell::new(FoldOp::Unknown),
-                    };
-                    (self.nodes.entry(node), mask, shape)
+                    (self.nodes.entry(node), node, mask, start, arity)
                 }
                 Step::Visit(node) => {
                     let entry = self.nodes.entry(node);
                     if let Entry::Occupied(entry) = &entry {
-                        masks.push(entry.get().map_or(0, |index| self.nonzero_nodes[index.get() - 1].mask));
+                        completed.push(*entry.get());
                         continue;
                     }
                     let (mut mask, required) = self.anchors.get(&node).copied().unwrap_or_default();
                     // 同时代入在命中的节点处结束。该锚点生效时，无需记录它后代的依赖。
-                    let shape = if mask != 0 && (required || single_anchor) {
-                        DepShape::Leaf
+                    let start = if mask != 0 && (required || single_anchor) {
+                        0
                     } else {
                         unsafe {
                             match ast_children(z3, node) {
                                 AstChildren::Application(app, arity) => {
                                     let start = pending_children.len();
                                     pending_children.extend((0..arity).map(|i| subgraph_argument(z3, app, i)));
-                                    masks.push(mask);
-                                    pending.push(Step::Merge(node, app, arity as usize));
+                                    pending.push(Step::Merge(node, arity, mask));
                                     pending.extend(pending_children[start..].iter().copied().map(Step::Visit));
                                     continue;
                                 }
-                                AstChildren::Leaf => DepShape::Leaf,
+                                AstChildren::Leaf => 0,
                                 // 量词的绑定深度和模式交给 Z3 按替换表处理。
                                 AstChildren::Opaque => {
                                     mask = u128::MAX;
-                                    DepShape::Opaque
+                                    DepNode::OPAQUE
                                 }
                             }
                         }
                     };
-                    (entry, mask, shape)
+                    (entry, node, mask, start, 0)
                 }
             };
             let Entry::Vacant(entry) = entry else { panic!("依赖节点只能登记一次") };
             let index = (mask != 0).then(|| {
-                self.nonzero_nodes.push(DepNode { mask, shape });
-                NonZeroUsize::new(self.nonzero_nodes.len()).unwrap()
+                self.apps.push(DepNode {
+                    mask,
+                    ast,
+                    children_start,
+                    result_ast: Cell::new(ptr::null_mut()),
+                    num_args,
+                    fold_op: Cell::new(FoldOp::Unknown),
+                    result_truth: Cell::new(0),
+                    result_flags: Cell::new(0),
+                });
+                NonZeroUsize::new(self.apps.len()).unwrap()
             });
             entry.insert(index);
-            masks.push(mask);
+            completed.push(index);
         }
-        Some(masks.pop().expect("根节点必须已有依赖掩码"))
+        Some(completed.pop().expect("根节点必须已有依赖记录"))
     }
 
     fn replacement_mask(&self, replacements: &[Replacement]) -> u128 {
@@ -566,7 +648,7 @@ impl InputDependencies {
     }
 }
 
-/// 同一证明内共享原生改写。预算花完后，当前根仍用原有的逐根工作表。
+/// 同一证明内共享原生改写，逐根结果由依赖索引记录。
 pub(super) struct SubgraphRewrites<'ctx> {
     asts: ProjectionAsts<'ctx>,
     bool_literals: Option<[Ast<'ctx>; 2]>,
@@ -610,19 +692,17 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         let z3 = original.ctx.z3_ctx;
         let root = original.z3_ast;
         let active = dependencies.replacement_mask(replacements);
-        let root_mask = dependencies.mask(root, z3)? & active;
-        if root_mask == 0 {
+        let root_index = dependencies
+            .index(root, z3)?
+            .map(|index| index.get() - 1)
+            .filter(|&index| dependencies.apps[index].mask & active != 0);
+        let Some(root_index) = root_index else {
             return (!stopping()).then(|| (original.clone(), None));
-        }
+        };
         let fold = fold_booleans && original.ctx.has_unbounded_rewriting();
-        enum Step<'a> {
-            Visit(Z3_ast, &'a DepNode),
-            Rebuild(Z3_ast, Z3_app, &'a Cell<FoldOp>, usize, Option<usize>),
-        }
-        struct Argument {
-            raw: Z3_ast,
-            affected: bool,
-            truth: Option<bool>,
+        enum Step {
+            Visit(usize),
+            Rebuild(usize, Option<usize>),
         }
         let table_indices = &mut self.by_fold[usize::from(fold)];
         // 一项替换时，任何受影响的子式都使用同一张表。
@@ -636,22 +716,26 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         let retain_original = dependencies.root_lifetime == RootLifetime::MayDropBeforeCache;
         let scratch = ProjectionAsts::new(original.ctx);
         let mut groups = ahash::AHashMap::new();
-        let mut done: ByNode = ahash::AHashMap::new();
-        let root_dependency = dependencies.node(root).expect("受影响根必须已有非零依赖掩码");
-        let mut pending = vec![Step::Visit(root, root_dependency)];
-        let mut arguments = Vec::new();
+        let apps = &dependencies.apps;
+        // 借用槽须在 scratch 释放其 AST 引用前失效。
+        let mut results = DirtyResults { apps, dirty: Vec::new() };
+        let mut pending = vec![Step::Visit(root_index)];
         let mut inline_args = [ptr::null_mut(); 8];
         let mut wide_args = Vec::new();
         while let Some(step) = pending.pop() {
             if stopping() {
                 return None;
             }
-            let (node, table, result) = match step {
-                Step::Visit(node, dependency) => {
-                    let Entry::Vacant(entry) = done.entry(node) else { continue };
+            let (index, table, result) = match step {
+                Step::Visit(index) => {
+                    let dependency = &apps[index];
+                    if !dependency.result_ast.get().is_null() {
+                        continue;
+                    }
+                    let node = dependency.ast;
                     // 命中父节点即结束，恒等替换也遮住其后代。新值不再参与本次代入。
                     if let Some(&(_, to)) = replacements.iter().find(|&&(from, _)| from == node) {
-                        entry.insert(Rebuilt { raw: to, truth: None });
+                        results.write(index, Rebuilt { raw: to, truth: None });
                         continue;
                     }
                     let table = single_table.or_else(|| {
@@ -679,40 +763,38 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                             }
                         })
                     });
-                    if let Some(&cached) = table.and_then(|index| self.tables[index].get(&node)) {
-                        entry.insert(cached);
+                    if let Some(&cached) = table.and_then(|table_index| self.tables[table_index].get(&node)) {
+                        results.write(index, cached);
+                        continue;
+                    }
+                    if dependency.num_args != 0 {
+                        pending.push(Step::Rebuild(index, table));
+                        for child in dependency.children(&dependencies.children) {
+                            if let Some(child_index) = child.index() {
+                                if apps[child_index].mask & active != 0 {
+                                    pending.push(Step::Visit(child_index));
+                                }
+                            }
+                        }
                         continue;
                     }
                     let raw = unsafe {
-                        match &dependency.shape {
-                            DepShape::Application { native, children, fold_op } => {
-                                pending.push(Step::Rebuild(node, *native, fold_op, arguments.len(), table));
-                                for &child in &dependencies.children[children.clone()] {
-                                    let dependency = dependencies.node(child).filter(|dep| dep.mask & active != 0);
-                                    arguments.push(Argument {
-                                        raw: child,
-                                        affected: dependency.is_some(),
-                                        truth: None,
-                                    });
-                                    if let Some(dependency) = dependency {
-                                        pending.push(Step::Visit(child, dependency));
-                                    }
-                                }
-                                continue;
-                            }
-                            DepShape::Opaque if Z3_get_ast_kind(z3, node) == AstKind::Quantifier => {
-                                let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
-                                scratch.retain(node);
-                                scratch.keep(scratch.get(node).substitute_many(&from, &to)?)
-                            }
-                            DepShape::Leaf | DepShape::Opaque => node,
+                        if dependency.children_start == DepNode::OPAQUE
+                            && Z3_get_ast_kind(z3, node) == AstKind::Quantifier
+                        {
+                            let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
+                            scratch.retain(node);
+                            scratch.keep(scratch.get(node).substitute_many(&from, &to)?)
+                        } else {
+                            node
                         }
                     };
-                    (node, table, Rebuilt { raw, truth: None })
+                    (index, table, Rebuilt { raw, truth: None })
                 }
-                Step::Rebuild(node, app, fold_op, start, table) => unsafe {
-                    // 子应用已弹出自己的参数，只留下当前应用的原始子项。
-                    let children = &mut arguments[start..];
+                Step::Rebuild(index, table) => unsafe {
+                    let dependency = &apps[index];
+                    let node = dependency.ast;
+                    let children = dependency.children(&dependencies.children);
                     let args = if children.len() <= inline_args.len() {
                         &mut inline_args[..children.len()]
                     } else {
@@ -720,22 +802,27 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                         &mut wide_args[..]
                     };
                     let mut changed = false;
-                    for (arg, child) in args.iter_mut().zip(children.iter_mut()) {
-                        if child.affected {
-                            let known = done[&child.raw];
-                            *arg = known.raw;
-                            child.truth = known.truth;
-                            changed |= known.raw != child.raw;
+                    for (arg, &child) in args.iter_mut().zip(children) {
+                        if let Some(child_index) = child.index() {
+                            let child = &apps[child_index];
+                            let raw = child.result_ast.get();
+                            if raw.is_null() {
+                                assert_eq!(child.mask & active, 0, "受影响的子项必须已有改写结果");
+                                *arg = child.ast;
+                            } else {
+                                *arg = raw;
+                                changed |= child.result_flags.get() != 0;
+                            }
                         } else {
-                            *arg = child.raw;
+                            *arg = child.0;
                         }
                     }
-                    let count = children.len().try_into().expect("应用子项数须能表示为 u32");
+                    let count = dependency.num_args;
                     let truth = if fold {
-                        let mut kind = fold_op.get();
+                        let mut kind = dependency.fold_op.get();
                         if kind == FoldOp::Unknown {
-                            kind = FoldOp::classify(z3, app);
-                            fold_op.set(kind);
+                            kind = FoldOp::classify(z3, Z3_to_app(z3, node));
+                            dependency.fold_op.set(kind);
                         }
                         let [true_ast, false_ast] = self.bool_literals.get_or_insert_with(|| {
                             [Ast::mk_bool(original.ctx, true), Ast::mk_bool(original.ctx, false)]
@@ -746,21 +833,31 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                             count,
                             |i| args[i],
                             |i| {
-                                children[i].truth.or_else(|| match args[i] {
-                                    raw if raw == true_ast.z3_ast => Some(true),
-                                    raw if raw == false_ast.z3_ast => Some(false),
-                                    _ => None,
-                                })
+                                children[i]
+                                    .index()
+                                    .and_then(|child_index| {
+                                        let child = &apps[child_index];
+                                        if child.result_ast.get().is_null() {
+                                            None
+                                        } else {
+                                            child.truth()
+                                        }
+                                    })
+                                    .or_else(|| match args[i] {
+                                        raw if raw == true_ast.z3_ast => Some(true),
+                                        raw if raw == false_ast.z3_ast => Some(false),
+                                        _ => None,
+                                    })
                             },
                         )
                     } else {
                         None
                     };
                     let raw = if changed { Z3_update_term(z3, node, count, args.as_ptr()) } else { node };
-                    arguments.truncate(start);
-                    (node, table, Rebuilt { raw, truth })
+                    (index, table, Rebuilt { raw, truth })
                 },
             };
+            let node = apps[index].ast;
             if let Some(index) = table.filter(|_| self.remaining != 0) {
                 if retain_original {
                     self.asts.retain(node);
@@ -775,12 +872,39 @@ impl<'ctx> SubgraphRewrites<'ctx> {
             }
             #[cfg(test)]
             SUBGRAPH_REBUILDS.set(SUBGRAPH_REBUILDS.get() + 1);
-            done.insert(node, result);
+            results.write(index, result);
+            #[cfg(test)]
+            if let Some(hook) = AFTER_SUBGRAPH_REBUILD.take() {
+                hook();
+            }
         }
-        let result = done[&root];
         (!stopping()).then(|| {
-            unsafe { Z3_inc_ref(z3, result.raw) };
-            (Ast { ctx: original.ctx, z3_ast: result.raw }, result.truth)
+            let node = &apps[root_index];
+            let raw = node.result_ast.get();
+            assert!(!raw.is_null(), "受影响的根必须已有改写结果");
+            unsafe { Z3_inc_ref(z3, raw) };
+            (Ast { ctx: original.ctx, z3_ast: raw }, node.truth())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dep_child_keeps_the_original_pointer_or_a_dense_index() {
+        let ctx = Context::new(Config::new());
+        let ast = Ast::mk_bool(&ctx, true);
+        let child = DepChild::new(ast.z3_ast, None);
+        assert_eq!(child.index(), None);
+        assert_eq!(child.0, ast.z3_ast);
+        assert_eq!(unsafe { Z3_get_bool_value(ctx.z3_ctx, child.0) }, Z3_L_TRUE);
+
+        for (number, index) in [(1, 0), (41, 40), (isize::MAX as usize, isize::MAX as usize - 1)] {
+            let child = DepChild::new(ast.z3_ast, Some(NonZeroUsize::new(number).unwrap()));
+            assert_eq!(child.index(), Some(index));
+            assert_eq!(child.0.addr() & 1, 1);
+        }
     }
 }

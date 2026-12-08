@@ -1104,6 +1104,156 @@ fn ordinary_anchor_queries_reuse_the_shared_dag_across_anchors_and_appends() {
 }
 
 #[test]
+fn subgraph_substitution_rebuilds_a_shared_child_once_without_a_shared_table() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let x = solver.translate_exp(&Var(symbol));
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let seven = Ast::mk_bv_u64(&ctx, 8, 7);
+    let shared = x.mk_bvadd(&one);
+    let root = shared.mk_bvadd(&shared);
+    let mut dependencies = rewrites::InputDependencies::new([(0, x.z3_ast)].into_iter());
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+    subgraphs.set_remaining_budget(0);
+
+    SUBGRAPH_REBUILDS.set(0);
+    let (actual, truth) = subgraphs.substitute(&root, &[(x.z3_ast, seven.z3_ast)], &mut dependencies, false).unwrap();
+    let sum = seven.mk_bvadd(&one);
+    assert_eq!(actual.z3_ast, sum.mk_bvadd(&sum).z3_ast);
+    assert_eq!(truth, None);
+    assert_eq!(SUBGRAPH_REBUILDS.get(), 2);
+    assert_eq!(subgraphs.retained_ast_count(), 0);
+}
+
+#[test]
+fn subgraph_substitution_clears_results_between_active_masks() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [x, y] = std::array::from_fn(|_| {
+        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+        solver.translate_exp(&Var(symbol))
+    });
+    let [one, two, three] = [1, 2, 3].map(|n| Ast::mk_bv_u64(&ctx, 8, n));
+    let left = x.mk_eq(&one);
+    let right = y.mk_eq(&two);
+    let root = left.mk_and(&right);
+    let mut dependencies = rewrites::InputDependencies::new([x.z3_ast, y.z3_ast].into_iter().enumerate());
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+    subgraphs.set_remaining_budget(0);
+
+    let z3 = ctx.z3_ctx;
+    assert_eq!(dependencies.mask(x.z3_ast, z3), Some(1));
+    assert_eq!(dependencies.mask(y.z3_ast, z3), Some(2));
+    assert_eq!(dependencies.mask(root.z3_ast, z3), Some(3));
+    for (from, to, expected, expected_truth) in
+        [(&x, &one, one.mk_eq(&one).mk_and(&right), None), (&y, &three, left.mk_and(&three.mk_eq(&two)), Some(false))]
+    {
+        SUBGRAPH_REBUILDS.set(0);
+        let (actual, truth) =
+            subgraphs.substitute(&root, &[(from.z3_ast, to.z3_ast)], &mut dependencies, true).unwrap();
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        assert_eq!(truth, expected_truth);
+        assert_eq!(SUBGRAPH_REBUILDS.get(), 2);
+    }
+}
+
+#[test]
+fn subgraph_substitution_identity_anchor_shadows_its_descendants() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let x = solver.translate_exp(&Var(symbol));
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let seven = Ast::mk_bv_u64(&ctx, 8, 7);
+    let sum = x.mk_bvadd(&one);
+    let root = sum.mk_bvadd(&x);
+    let mut dependencies = rewrites::InputDependencies::new([x.z3_ast, sum.z3_ast].into_iter().enumerate());
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+
+    let pairs = [(x.z3_ast, seven.z3_ast), (sum.z3_ast, sum.z3_ast)];
+    SUBGRAPH_REBUILDS.set(0);
+    let (actual, truth) = subgraphs.substitute(&root, &pairs, &mut dependencies, false).unwrap();
+    assert_eq!(actual.z3_ast, sum.mk_bvadd(&seven).z3_ast);
+    assert_eq!(truth, None);
+    assert_eq!(SUBGRAPH_REBUILDS.get(), 1);
+}
+
+#[test]
+fn subgraph_substitution_clears_results_after_stop_or_panic() {
+    use crate::executor::program_control::{interrupted, CheckScope, ProgramControl};
+    const NAME: &str =
+        "smt::finite_domain::incremental_rewrite_tests::subgraph_substitution_clears_results_after_stop_or_panic";
+    // 程序中断处理器属于整个进程，与其他测试隔离。
+    if std::env::var_os("ISLA_TEST_SUBGRAPH_INTERRUPT_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("ISLA_TEST_SUBGRAPH_INTERRUPT_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        return;
+    }
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let x = solver.translate_exp(&Var(symbol));
+    let [one, seven, eight] = [1, 7, 8].map(|n| Ast::mk_bv_u64(&ctx, 8, n));
+    let root = x.mk_bvadd(&one).mk_eq(&eight);
+    let mut dependencies = rewrites::InputDependencies::new([(0, x.z3_ast)].into_iter());
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+    subgraphs.set_remaining_budget(0);
+    let pairs = [(x.z3_ast, seven.z3_ast)];
+
+    {
+        let _control = ProgramControl::install();
+        let _scope = CheckScope::enter(true);
+        rewrites::AFTER_SUBGRAPH_REBUILD.set(Some(|| assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0)));
+        SUBGRAPH_REBUILDS.set(0);
+        assert!(subgraphs.substitute(&root, &pairs, &mut dependencies, true).is_none());
+        assert!(interrupted());
+        assert_eq!(SUBGRAPH_REBUILDS.get(), 1);
+    }
+    SUBGRAPH_REBUILDS.set(0);
+    rewrites::AFTER_SUBGRAPH_REBUILD.set(Some(|| panic!("重建后的测试 panic")));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        subgraphs.substitute(&root, &pairs, &mut dependencies, true)
+    }));
+    let Err(payload) = panicked else { panic!("测试钩子必须触发 panic") };
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"重建后的测试 panic"));
+    assert_eq!(SUBGRAPH_REBUILDS.get(), 1);
+
+    SUBGRAPH_REBUILDS.set(0);
+    let (actual, truth) = subgraphs.substitute(&root, &[(x.z3_ast, eight.z3_ast)], &mut dependencies, true).unwrap();
+    assert_eq!(actual.z3_ast, eight.mk_bvadd(&one).mk_eq(&eight).z3_ast);
+    assert_eq!(truth, None);
+    assert_eq!(SUBGRAPH_REBUILDS.get(), 2);
+}
+
+#[test]
+fn subgraph_substitution_owns_a_replacement_returned_at_the_root() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let actual = {
+        let root = solver.translate_exp(&Var(symbol));
+        let value = Ast::mk_bv_u64(&ctx, 8, 9).mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 5));
+        let mut dependencies = rewrites::InputDependencies::new([(0, root.z3_ast)].into_iter());
+        let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+        let (actual, truth) =
+            subgraphs.substitute(&root, &[(root.z3_ast, value.z3_ast)], &mut dependencies, false).unwrap();
+        assert_eq!(truth, None);
+        actual
+    };
+    assert!(matches!(
+        unsafe { projection::ast_children(ctx.z3_ctx, actual.z3_ast) },
+        projection::AstChildren::Application(_, 2)
+    ));
+    let expected = Ast::mk_bv_u64(&ctx, 8, 9).mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 5));
+    assert_eq!(actual.z3_ast, expected.z3_ast);
+}
+
+#[test]
 fn subgraph_substitution_caches_fold_ops_across_shared_boolean_roots() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
