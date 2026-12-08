@@ -394,6 +394,7 @@ impl<B: BV> Checkpoint<B> {
         let mut pure_symbols = HashSet::new();
         let mut events = Vec::new();
         let mut event_guards = Vec::new();
+        let mut memory_events = 0;
         if let Some(trace) = self.trace.as_ref().as_ref() {
             let events_with_guards: Vec<_> = trace.events_with_guard_nodes_rev().collect();
             for (event, guard) in events_with_guards.into_iter().rev() {
@@ -419,6 +420,7 @@ impl<B: BV> Checkpoint<B> {
                     if let Some(guard) = guard {
                         event_guards.push((events.len(), guard.clone()));
                     }
+                    memory_events += usize::from(event.is_memory_read_or_write());
                     events.push(event);
                 }
             }
@@ -435,6 +437,7 @@ impl<B: BV> Checkpoint<B> {
                     head_prefix: None,
                     projected: None,
                     tail: Arc::new(None),
+                    memory_events,
                 }
                 .seal(),
             )),
@@ -568,8 +571,8 @@ impl<B: BV> Checkpoint<B> {
     pub fn with_assertion(&self, assertion: Exp<Sym>, info: SourceLoc) -> Self {
         let mut trace = Trace::new();
         trace.checkpoints = self.num;
-        trace.tail = self.trace.clone();
-        trace.head.push(Event::Smt(Def::Assert(assertion), DefAttrs::default(), info));
+        trace.set_tail(self.trace.clone());
+        trace.push_event(Event::Smt(Def::Assert(assertion), DefAttrs::default(), info));
         let mut point = trace.checkpoint(self.next_var);
         point.cycles = self.cycles;
         point
@@ -624,7 +627,7 @@ impl<B: BV> Checkpoint<B> {
                 // 已封存的段只复制链接，事件、守卫和投影继续共享。
                 let mut segment = (*segment).clone();
                 segment.checkpoints = num;
-                segment.tail = trace;
+                segment.set_tail(trace);
                 trace = Arc::new(Some(segment));
                 num += 1;
             }
@@ -865,6 +868,12 @@ pub(crate) struct ArmSuffixEvent<B> {
     pub(crate) cycle: bool,
 }
 
+impl<B> Event<B> {
+    pub fn is_memory_read_or_write(&self) -> bool {
+        matches!(self, Event::ReadMem { .. } | Event::WriteMem { .. })
+    }
+}
+
 impl<B: BV> Event<B> {
     fn defines_const(&self, sym: Sym) -> bool {
         matches!(self, Event::Smt(Def::DefineConst(v, _) | Def::DeclareConst(v, _), _, _) if *v == sym)
@@ -973,10 +982,6 @@ impl<B: BV> Event<B> {
         matches!(self, Event::Abstract { name, .. } if names.contains(name))
     }
 
-    pub fn is_memory_read_or_write(&self) -> bool {
-        matches!(self, Event::ReadMem { .. } | Event::WriteMem { .. })
-    }
-
     pub fn is_memory_read(&self) -> bool {
         matches!(self, Event::ReadMem { .. })
     }
@@ -1060,6 +1065,8 @@ pub struct Trace<B> {
     head_prefix: Option<Arc<TraceHead<B>>>,
     projected: Option<Arc<error_snapshot::Segment<B>>>,
     tail: Arc<Option<Trace<B>>>,
+    // 含共享前缀、投影、本地事件和整条尾链的访存事件总数。
+    memory_events: usize,
 }
 
 impl<B> Drop for Trace<B> {
@@ -1080,6 +1087,7 @@ impl<B> Drop for Trace<B> {
 pub(crate) struct TraceHead<B> {
     pub(crate) events: Vec<Event<B>>,
     pub(crate) event_guards: Vec<(usize, Arc<EventGuard>)>,
+    memory_events: usize,
     memory_events_before_arm: usize,
     replay_cache: OnceLock<arm_replay::TraceHeadReplayCache>,
 }
@@ -1089,6 +1097,7 @@ impl<B: Clone> Clone for TraceHead<B> {
         Self {
             events: self.events.clone(),
             event_guards: self.event_guards.clone(),
+            memory_events: self.memory_events,
             memory_events_before_arm: self.memory_events_before_arm,
             replay_cache: OnceLock::new(),
         }
@@ -1096,6 +1105,31 @@ impl<B: Clone> Clone for TraceHead<B> {
 }
 
 impl<B> Trace<B> {
+    fn unsealed_head_memory_events(&self) -> usize {
+        self.memory_events
+            - self.tail.as_ref().as_ref().map_or(0, |tail| tail.memory_events)
+            - self.head_prefix.as_ref().map_or(0, |prefix| prefix.memory_events)
+            - self.projected.as_ref().map_or(0, |segment| segment.memory_events)
+            - self.sealed_head.as_ref().map_or(0, |head| head.memory_events)
+    }
+
+    fn set_tail(&mut self, tail: Arc<Option<Trace<B>>>) {
+        self.memory_events -= self.tail.as_ref().as_ref().map_or(0, |tail| tail.memory_events);
+        self.memory_events += tail.as_ref().as_ref().map_or(0, |tail| tail.memory_events);
+        self.tail = tail;
+    }
+
+    fn set_projected(&mut self, projected: Option<Arc<error_snapshot::Segment<B>>>) {
+        self.memory_events -= self.projected.as_ref().map_or(0, |segment| segment.memory_events);
+        self.memory_events += projected.as_ref().map_or(0, |segment| segment.memory_events);
+        self.projected = projected;
+    }
+
+    fn push_event(&mut self, event: Event<B>) {
+        self.memory_events += usize::from(event.is_memory_read_or_write());
+        self.head.push(event);
+    }
+
     fn head_slice(&self) -> &[Event<B>] {
         self.sealed_head.as_ref().map_or(&self.head, |head| &head.events)
     }
@@ -1140,6 +1174,7 @@ impl<B> Trace<B> {
     fn seal_head(&mut self) {
         if !self.head.is_empty() || !self.event_guards.is_empty() {
             self.sealed_head = Some(Arc::new(TraceHead {
+                memory_events: self.unsealed_head_memory_events(),
                 events: mem::take(&mut self.head),
                 event_guards: mem::take(&mut self.event_guards),
                 memory_events_before_arm: 0,
@@ -1165,7 +1200,8 @@ impl<B: BV> Trace<B> {
             }
             if trace.projected.iter().flat_map(|s| s.iter()).any(defines_sym) {
                 // 回放后的属性改写只作用于这条迹；其余错误叶仍持有冻结段。
-                let mut head: Vec<_> = trace.projected.take().unwrap().iter().cloned().collect();
+                let projected = trace.projected.take().unwrap();
+                let mut head: Vec<_> = projected.iter().cloned().collect();
                 let Event::Smt(_, attrs, _) = head.iter_mut().rev().find(|e| defines_sym(e)).unwrap() else {
                     unreachable!()
                 };
@@ -1174,6 +1210,7 @@ impl<B: BV> Trace<B> {
                     Some(head) => {
                         let head = Arc::make_mut(head);
                         head.replay_cache.take();
+                        head.memory_events += projected.memory_events;
                         &mut head.events
                     }
                     None => &mut trace.head,
@@ -1204,6 +1241,7 @@ impl<B: BV> Trace<B> {
             head_prefix: None,
             projected: None,
             tail: Arc::new(None),
+            memory_events: 0,
         }
     }
 
@@ -1217,6 +1255,7 @@ impl<B: BV> Trace<B> {
                 head_prefix: self.head_prefix.take(),
                 projected: self.projected.take(),
                 tail: self.tail.clone(),
+                memory_events: self.memory_events,
             }
             .seal(),
         ));
@@ -1228,6 +1267,12 @@ impl<B: BV> Trace<B> {
     fn events_rev(&self) -> impl Iterator<Item = &Event<B>> {
         std::iter::successors(Some(self), |trace| trace.tail.as_ref().as_ref())
             .flat_map(|trace| trace.head_events().rev())
+    }
+
+    pub(super) fn memory_events_count(&self) -> usize {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(self.memory_events, self.events_rev().filter(|e| e.is_memory_read_or_write()).count());
+        self.memory_events
     }
 
     fn record_event_guards<'a>(
@@ -4467,7 +4512,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if let Some(guard) = guard {
             self.trace.event_guards.push((self.trace.head.len(), EventGuard::new(guard)));
         }
-        self.trace.head.push(event);
+        self.trace.push_event(event);
     }
 
     /// 在活动事务中重放并保存已经展开执行值的事件。片后缀和错误叶可共同持有它。
@@ -4618,7 +4663,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         self.trace.checkpoints = num;
-        self.trace.tail = trace;
+        self.trace.set_tail(trace);
         Ok(())
     }
 
@@ -5449,17 +5494,15 @@ mod tests {
             solver.add_event_with_guard(Event::WriteReg(right, vec![], Val::I64(value)), Some(Var(input)));
         };
         write_slots(&mut solver, 7);
-        let mut sibling = solver.trace.clone();
         let prefix = Arc::new(TraceHead {
+            memory_events: solver.trace.unsealed_head_memory_events(),
             events: mem::take(&mut solver.trace.head),
             event_guards: mem::take(&mut solver.trace.event_guards),
             memory_events_before_arm: 0,
             replay_cache: OnceLock::new(),
         });
-        solver.trace.head_prefix = Some(prefix.clone());
-        sibling.head.clear();
-        sibling.event_guards.clear();
-        sibling.head_prefix = Some(prefix);
+        solver.trace.head_prefix = Some(prefix);
+        let sibling = solver.trace.clone();
         write_slots(&mut solver, 9);
         let first = checkpoint(&mut solver);
         solver.trace = sibling;
@@ -6758,11 +6801,11 @@ mod tests {
                 // 与原接法逐项比较。事件和守卫走消费者使用的有序迭代器。
                 let mut old_first = source_first.clone();
                 old_first.checkpoints = original.num;
-                old_first.tail = original.trace.clone();
+                old_first.set_tail(original.trace.clone());
                 Arc::make_mut(old_first.sealed_head.as_mut().unwrap());
                 let mut old = source.clone();
                 old.checkpoints = original.num + 1;
-                old.tail = Arc::new(Some(old_first));
+                old.set_tail(Arc::new(Some(old_first)));
                 Arc::make_mut(old.sealed_head.as_mut().unwrap());
                 for ((actual, actual_guard), (expected, expected_guard)) in
                     first.events_with_guards_rev().zip(old.events_with_guards_rev())
@@ -7327,7 +7370,14 @@ impl<B> Trace<B> {
         events: Vec<Event<B>>,
         event_guards: Vec<(usize, Arc<EventGuard>)>,
     ) -> Arc<TraceHead<B>> {
-        Arc::new(TraceHead { events, event_guards, memory_events_before_arm: 0, replay_cache: OnceLock::new() })
+        let memory_events = events.iter().filter(|event| event.is_memory_read_or_write()).count();
+        Arc::new(TraceHead {
+            events,
+            event_guards,
+            memory_events,
+            memory_events_before_arm: 0,
+            replay_cache: OnceLock::new(),
+        })
     }
     pub(crate) fn from_path_cache_parts(
         checkpoints: usize,
@@ -7336,7 +7386,11 @@ impl<B> Trace<B> {
         head_prefix: Option<Arc<TraceHead<B>>>,
         tail: Arc<Option<Trace<B>>>,
     ) -> Self {
-        Self { checkpoints, head, event_guards, sealed_head: None, head_prefix, projected: None, tail }.seal()
+        let memory_events = head.iter().filter(|event| event.is_memory_read_or_write()).count()
+            + head_prefix.as_ref().map_or(0, |prefix| prefix.memory_events)
+            + tail.as_ref().as_ref().map_or(0, |tail| tail.memory_events);
+        Self { checkpoints, head, event_guards, sealed_head: None, head_prefix, projected: None, tail, memory_events }
+            .seal()
     }
 }
 

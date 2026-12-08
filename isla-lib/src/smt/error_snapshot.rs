@@ -15,6 +15,7 @@ pub(super) struct Segment<B> {
     frozen: Arc<FrozenBlock<B>>,
     selected: u64,
     pub(super) len: usize,
+    pub(super) memory_events: usize,
 }
 
 // 不同的投影掩码共享事件地址和重放缓存。
@@ -22,6 +23,7 @@ pub(super) struct Segment<B> {
 pub(super) struct FrozenBlock<B> {
     pub(super) events: Vec<Arc<Event<B>>>,
     pub(super) replay_cache: OnceLock<TraceHeadReplayCache>,
+    memory_events: u64,
 }
 
 struct SelectedIndices(u64);
@@ -90,7 +92,8 @@ impl<B> Segment<B> {
     }
 
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
-        self.iter_from(0)
+        let chunks: Vec<_> = self.blocks().collect();
+        chunks.into_iter().rev().flat_map(|block| block.indexed_events().map(|(_, event)| event))
     }
 
     pub(super) fn iter_from(&self, offset: usize) -> impl DoubleEndedIterator<Item = &Event<B>> {
@@ -182,7 +185,15 @@ impl<B> Segment<B> {
                 tip = Some(block.clone());
             } else if mask != 0 {
                 let len = tip.as_ref().map_or(0, |parent| parent.len) + mask.count_ones() as usize;
-                tip = Some(Arc::new(Self { previous: tip, frozen: block.frozen.clone(), selected: mask, len }));
+                let memory_events = tip.as_ref().map_or(0, |parent| parent.memory_events)
+                    + (mask & block.frozen.memory_events).count_ones() as usize;
+                tip = Some(Arc::new(Self {
+                    previous: tip,
+                    frozen: block.frozen.clone(),
+                    selected: mask,
+                    len,
+                    memory_events,
+                }));
             }
         }
         tip
@@ -309,12 +320,20 @@ impl<B: BV> SnapshotBlocks<B> {
                 }
             }
             let frozen = block.events.upgrade().unwrap_or_else(|| {
-                let items = Arc::new(FrozenBlock { events: events[range].to_vec(), replay_cache: OnceLock::new() });
+                let events = &events[range];
+                let memory_events = events
+                    .iter()
+                    .enumerate()
+                    .fold(0, |bits, (index, event)| bits | (u64::from(event.is_memory_read_or_write()) << index));
+                let items =
+                    Arc::new(FrozenBlock { events: events.to_vec(), replay_cache: OnceLock::new(), memory_events });
                 block.events = Arc::downgrade(&items);
                 items
             });
             let len = tip.as_ref().map_or(0, |p| p.len) + mask.count_ones() as usize;
-            let node = Arc::new(Segment { previous: tip, frozen, selected: mask, len });
+            let memory_events =
+                tip.as_ref().map_or(0, |p| p.memory_events) + (mask & frozen.memory_events).count_ones() as usize;
+            let node = Arc::new(Segment { previous: tip, frozen, selected: mask, len, memory_events });
             block.projection = Arc::downgrade(&node);
             tip = Some(node);
         }
@@ -326,6 +345,66 @@ impl<B: BV> SnapshotBlocks<B> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+    use crate::ir::{Name, Val};
+    use crate::smt::{smtlib, DefAttrs, ReadOpts, Sym, WriteOpts};
+    use crate::source_loc::SourceLoc;
+
+    #[test]
+    fn segment_memory_events_tracks_masks_and_select_rev() {
+        let read = Event::ReadMem {
+            value: Val::I64(1),
+            read_kind: Val::Unit,
+            address: Val::Bits(B64::from_u64(8)),
+            bytes: 1,
+            tag_value: None,
+            opts: ReadOpts::default(),
+            region: "读",
+        };
+        let write = Event::WriteMem {
+            value: Sym::from_u32(0),
+            write_kind: Val::Unit,
+            address: Val::Bits(B64::from_u64(8)),
+            data: Val::I64(2),
+            bytes: 1,
+            tag_value: None,
+            opts: WriteOpts::default(),
+            region: "写",
+        };
+        let events: Vec<_> = (0..2 * BLOCK + 1)
+            .map(|index| {
+                Arc::new(match index {
+                    0 | 64 | 128 => read.clone(),
+                    63 | 127 => write.clone(),
+                    1 | 65 => Event::ReadReg(Name::from_u32(0), vec![], Val::I64(0)),
+                    _ => Event::Smt(
+                        smtlib::Def::Assert(smtlib::Exp::Bool(true)),
+                        DefAttrs::default(),
+                        SourceLoc::unknown(),
+                    ),
+                })
+            })
+            .collect();
+        let mut blocks = SnapshotBlocks::default();
+        let projected = blocks.project(&events, &[0b110 | (1 << 63), 0b11, 1]).unwrap();
+        let check = |segment: &Segment<B64>, expected| {
+            assert_eq!(segment.memory_events, expected);
+            assert_eq!(segment.iter().filter(|event| event.is_memory_read_or_write()).count(), expected);
+        };
+        assert_eq!(projected.blocks().map(|block| block.memory_events).collect::<Vec<_>>(), [3, 2, 1]);
+        check(&projected, 3);
+
+        let remasked = blocks.project(&events, &[0b11, 1 << 63, 0]).unwrap();
+        check(&remasked, 2);
+        assert!(Arc::ptr_eq(projected.blocks().last().unwrap().frozen(), remasked.blocks().last().unwrap().frozen()));
+
+        let reads = projected.select_rev(Event::is_memory_read).unwrap();
+        check(&reads, 2);
+        assert_eq!(reads.blocks().map(|block| block.memory_events).collect::<Vec<_>>(), [2, 1]);
+        let registers = projected.select_rev(|event| matches!(event, Event::ReadReg(..))).unwrap();
+        check(&registers, 0);
+        assert!(Arc::ptr_eq(&projected, &projected.select_rev(|_| true).unwrap()));
+        assert!(projected.select_rev(|_| false).is_none());
+    }
 
     #[test]
     fn common_prefix_crosses_block_boundaries_with_different_masks() {

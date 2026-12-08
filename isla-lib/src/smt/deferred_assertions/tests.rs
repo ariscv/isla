@@ -99,6 +99,7 @@ fn verify_prefix(solver: &Solver<B64>) {
                 head_prefix: None,
                 projected: None,
                 tail: state.entry.trace.clone(),
+                memory_events: state.entry.trace.as_ref().as_ref().map_or(0, |trace| trace.memory_events),
             }
             .seal(),
         )),

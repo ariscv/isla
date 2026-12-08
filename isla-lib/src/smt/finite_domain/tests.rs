@@ -125,8 +125,8 @@ fn finite_domain_reads_frozen_definitions_across_sparse_blocks() {
         let projected = error_snapshot::SnapshotBlocks::default().project(&source.transaction_events, &selected);
         let mut projected_trace = Trace::new();
         projected_trace.checkpoints = entry.num;
-        projected_trace.projected = projected;
-        projected_trace.tail = entry.trace;
+        projected_trace.set_projected(projected);
+        projected_trace.set_tail(entry.trace);
         let point = Checkpoint {
             num: entry.num + 1,
             next_var: source.next_var,
@@ -175,12 +175,12 @@ fn finite_domain_checkpoint_replay_indexes_frozen_blocks_once() {
     // 首条断言在第五个冻结块，其余三条在后续检查点，均引用最旧块中的定义。
     let mut projected_trace = Trace::new();
     projected_trace.checkpoints = entry.num;
-    projected_trace.projected = projected;
-    projected_trace.tail = entry.trace;
+    projected_trace.set_projected(projected);
+    projected_trace.set_tail(entry.trace);
     let mut trace = Trace::new();
     trace.checkpoints = entry.num + 1;
     trace.head = vec![Event::Smt(Def::Assert(equality), DefAttrs::default(), location); 3];
-    trace.tail = Arc::new(Some(projected_trace));
+    trace.set_tail(Arc::new(Some(projected_trace)));
 
     error_snapshot::PROJECTED_BLOCK_VISITS.set(0);
     let replayed = Solver::<B64>::from_checkpoint(&context, trace.checkpoint(source.next_var));

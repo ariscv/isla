@@ -105,6 +105,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         head.extend(self.transaction_conditions.iter().cloned().map(|condition| {
             super::Event::Smt(super::Def::Assert(condition), super::DefAttrs::default(), super::SourceLoc::unknown())
         }));
+        let memory_events = head.iter().filter(|event| event.is_memory_read_or_write()).count()
+            + self.trace.tail.as_ref().as_ref().map_or(0, |tail| tail.memory_events);
         let trace = Arc::new(Some(
             Trace {
                 checkpoints: self.trace.checkpoints,
@@ -114,6 +116,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 head_prefix: None,
                 projected: None,
                 tail: self.trace.tail.clone(),
+                memory_events,
             }
             .seal(),
         ));
