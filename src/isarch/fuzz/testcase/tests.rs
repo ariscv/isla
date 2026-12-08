@@ -55,6 +55,68 @@ fn clear_pmp(sample: &mut Sample) {
 }
 
 #[test]
+fn replays_pmp_slots_concretized_by_initial_constraints() {
+    use crate::isarch::{samples, target::RV64};
+    use isla_lib::bitvector::b64::B64;
+    use isla_lib::executor::LocalFrame;
+    use isla_lib::ir::{Bindings, SharedState, Symtab, Ty, UVal, TOP_LEVEL_LET};
+    use isla_lib::register::RegisterBindings;
+    use isla_lib::smt::{Config, Context, Model, SmtResult, Solver};
+    use isla_lib::source_loc::SourceLoc;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    platform.pmp.grain = 0;
+    let mut symtab = Symtab::new();
+    let cfg = symtab.intern("zpmpcfg_n");
+    let addr = symtab.intern("zpmpaddr_n");
+    let entry = symtab.intern("zPmpEntry");
+    let bits = symtab.intern("zbits");
+    let mut shared = SharedState::<B64>::empty(symtab);
+    shared.type_info.structs.insert(entry, [(bits, Ty::Bits(8))].into_iter().collect());
+    shared.registers.insert(cfg, Ty::FixedVector(2, Box::new(Ty::Struct(entry))));
+    shared.registers.insert(addr, Ty::FixedVector(2, Box::new(Ty::Bits(64))));
+    let mut regs = RegisterBindings::new();
+    for (&name, ty) in &shared.registers {
+        regs.insert(name, false, UVal::Uninit(ty));
+    }
+    let rules = [
+        "= pmpcfg_n[0].bits #x18",
+        "= pmpaddr_n[0] #x0000000020000000",
+        "= pmpcfg_n[1].bits #x1f",
+        "= pmpaddr_n[1] #x000000003fffffff",
+    ]
+    .map(|rule| isla_lib::smt_parser::ExpParser::new().parse(rule).unwrap());
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::new(&ctx);
+    let info = SourceLoc::unknown();
+    regs.apply_constraints(&rules, &Bindings::default(), &shared, &mut solver, info).unwrap();
+
+    let mut frame = LocalFrame::new(TOP_LEVEL_LET, &[], &Ty::Unit, None, &[]);
+    frame.add_regs(&regs);
+    let path = samples::path(
+        &RV64::default(),
+        &regs,
+        &frame,
+        &shared,
+        &isla_lib::ir::Val::Unit,
+        &isla_lib::ir::Val::Unit,
+        &mut solver,
+    );
+    assert!(path.pre.values().all(isla_lib::ir::Val::is_concrete));
+    assert_eq!(solver.check_sat(info), SmtResult::Sat);
+    let concrete = path.materialize(&mut Model::new(&solver), &shared, "regression", 0, None).unwrap();
+    for name in ["pmpcfg_n", "pmpaddr_n"] {
+        sample.pre_registers.insert(name.into(), concrete.pre_registers[name].clone());
+    }
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.riscv().pmp_entries[0].cfg, 0x18);
+    assert_eq!(generated.riscv().pmp_entries[1].cfg, 0x1f);
+    assert!(generated.assembly.contains("    li t0, 0x20000000\n    csrw pmpaddr0, t0\n"));
+    assert!(generated.assembly.contains("    li t0, 0x1f18\n    csrw pmpcfg0, t0\n"));
+}
+
+#[test]
 fn replays_nontrivial_pmp_entries_with_rv64_packing() {
     let (mut sample, mut platform, _) = load("sv39-load-0");
     platform.pmp.grain = 0;

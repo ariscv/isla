@@ -75,7 +75,7 @@
 //! last written value.
 
 use ahash;
-use std::collections::{hash_map, HashMap, HashSet};
+use std::collections::{hash_map, BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::bitvector::BV;
@@ -83,7 +83,7 @@ use crate::error::ExecError;
 use crate::executor::stats::region_cost as cost;
 use crate::ir::*;
 use crate::primop_util::{ite_choice, symbolic};
-use crate::smt::{smtlib::Exp, Solver, Sym};
+use crate::smt::{smtlib, smtlib::Exp, Solver, Sym};
 use crate::source_loc::SourceLoc;
 use crate::zencode;
 
@@ -323,6 +323,194 @@ pub struct Iter<'a, 'ir, B> {
     iterator: hash_map::Iter<'a, Name, Register<'ir, B>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Projection {
+    Field(Name),
+    Index(u32),
+}
+
+fn constraint_location(reference: &Loc<String>, symtab: &Symtab) -> Result<(Name, Vec<Projection>), ExecError> {
+    let loc = symtab
+        .get_loc(reference)
+        .ok_or_else(|| ExecError::Unreachable(format!("初态约束引用不存在的位置 {reference}")))?;
+    let mut projections = Vec::new();
+    let mut root = &loc;
+    loop {
+        match root {
+            Loc::Id(name) => {
+                projections.reverse();
+                return Ok((*name, projections));
+            }
+            Loc::Field(parent, field) => {
+                projections.push(Projection::Field(*field));
+                root = parent;
+            }
+            Loc::Index(parent, index) => {
+                projections.push(Projection::Index(*index));
+                root = parent;
+            }
+            Loc::Addr(_) => panic!("初态约束不能读取地址位置"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct InitialEqualities<'a> {
+    constants: Vec<(&'a Loc<String>, Exp<Sym>)>,
+    children: BTreeMap<Projection, Self>,
+}
+
+impl InitialEqualities<'_> {
+    fn initialize<B: BV>(
+        &self,
+        ty: &Ty<Name>,
+        shared: &SharedState<B>,
+        solver: &mut Solver<B>,
+        info: SourceLoc,
+    ) -> Result<Val<B>, ExecError> {
+        if !self.constants.is_empty() {
+            let sort = match ty {
+                Ty::Bool => Some(smtlib::Ty::Bool),
+                Ty::Bit => Some(smtlib::Ty::BitVec(1)),
+                Ty::Bits(width) => Some(smtlib::Ty::BitVec(*width)),
+                Ty::I64 => Some(smtlib::Ty::BitVec(64)),
+                Ty::I128 => Some(smtlib::Ty::BitVec(128)),
+                _ => None,
+            };
+            return self.concrete_value(sort, Some(ty), solver, info);
+        }
+        let mut initialize_child = |projection, ty| match self.children.get(&projection) {
+            Some(equalities) => equalities.initialize(ty, shared, solver, info),
+            None => symbolic(ty, shared, solver, info),
+        };
+        match ty {
+            Ty::Struct(name) => {
+                let fields = &shared.type_info.structs[name];
+                for projection in self.children.keys() {
+                    if !matches!(projection, Projection::Field(field) if fields.contains_key(field)) {
+                        return Err(self.invalid_projection(info));
+                    }
+                }
+                let fields = fields
+                    .iter()
+                    .map(|(&field, ty)| Ok((field, initialize_child(Projection::Field(field), ty)?)))
+                    .collect::<Result<_, ExecError>>()?;
+                Ok(Val::Struct(fields))
+            }
+            Ty::FixedVector(size, ty) => {
+                for projection in self.children.keys() {
+                    if !matches!(projection, Projection::Index(index) if index < size) {
+                        return Err(self.invalid_projection(info));
+                    }
+                }
+                let values =
+                    (0..*size).map(|index| initialize_child(Projection::Index(index), ty)).collect::<Result<_, _>>()?;
+                Ok(Val::Vector(values))
+            }
+            _ => Err(self.invalid_projection(info)),
+        }
+    }
+
+    fn invalid_projection(&self, info: SourceLoc) -> ExecError {
+        let mut equalities = self;
+        while equalities.constants.is_empty() {
+            equalities = equalities.children.values().next().expect("位置树必须包含至少一条等式");
+        }
+        let reference = equalities.constants[0].0;
+        ExecError::Type(format!("初态约束引用无效字段或向量元素：{reference}"), info)
+    }
+
+    fn concrete_value<B: BV>(
+        &self,
+        sort: Option<smtlib::Ty>,
+        ty: Option<&Ty<Name>>,
+        solver: &mut Solver<B>,
+        info: SourceLoc,
+    ) -> Result<Val<B>, ExecError> {
+        let to_value = |constant: &Exp<Sym>| match constant {
+            Exp::Bool(value) => Val::Bool(*value),
+            Exp::Bits64(value) if ty == Some(&Ty::I64) => Val::I64(value.lower_u64() as i64),
+            Exp::Bits64(value) => Val::Bits(B::new(value.lower_u64(), value.len())),
+            Exp::Bits(bits) if ty == Some(&Ty::I64) => {
+                let Val::Bits(value) = Val::<B>::from_bits_slice(bits) else { unreachable!() };
+                Val::I64(value.lower_u64() as i64)
+            }
+            Exp::Bits(bits) if ty == Some(&Ty::I128) => Val::I128(crate::primop_util::i128_from_bits(bits)),
+            Exp::Bits(bits) => Val::from_bits_slice(bits),
+            _ => unreachable!("初态等式必须使用位向量或布尔常量"),
+        };
+        if !self.children.is_empty() {
+            return Err(self.invalid_projection(info));
+        }
+        for (reference, constant) in &self.constants {
+            if constant.infer_with(&|_| None, &|_| None) != sort {
+                return Err(ExecError::Type(format!("初态约束常量的类型或位宽与位置不符：{reference}"), info));
+            }
+        }
+        let concrete_value = to_value(&self.constants[0].1);
+        for (_, constant) in &self.constants[1..] {
+            if concrete_value != to_value(constant) {
+                solver.assert(Exp::Bool(false));
+            }
+        }
+        Ok(concrete_value)
+    }
+
+    fn concretize<B: BV>(
+        &self,
+        value: &mut Val<B>,
+        ty: Option<&Ty<Name>>,
+        shared: &SharedState<B>,
+        solver: &mut Solver<B>,
+        info: SourceLoc,
+    ) -> Result<bool, ExecError> {
+        if !self.constants.is_empty() {
+            let expression = crate::primop_util::smt_value(value, info)?;
+            let sort = expression.infer_with(&|symbol| solver.scalar_sort(symbol), &|_| None);
+            let concrete_value = self.concrete_value(sort, ty, solver, info)?;
+            let constant = self.constants[0].1.clone();
+            if value.is_symbolic() {
+                // 已有符号可能也由目标初始化、其他寄存器或求解器断言持有。
+                solver.assert_eq(expression, constant);
+                *value = concrete_value;
+                return Ok(true);
+            }
+            if *value != concrete_value {
+                let equality = Exp::Eq(Box::new(expression), Box::new(constant));
+                match solver.structural_bool(&equality) {
+                    Some(true) => (),
+                    Some(false) => solver.assert(Exp::Bool(false)),
+                    None => solver.assert(equality),
+                }
+            }
+            return Ok(false);
+        }
+        let mut changed = false;
+        for (projection, equalities) in &self.children {
+            let (child, child_ty) = match (projection, &mut *value) {
+                (Projection::Field(field), Val::Struct(fields)) => {
+                    let ty = match ty {
+                        Some(Ty::Struct(name)) => shared.type_info.structs[name].get(field),
+                        _ => None,
+                    };
+                    (fields.get_mut(field), ty)
+                }
+                (Projection::Index(index), Val::Vector(values)) => {
+                    let ty = match ty {
+                        Some(Ty::FixedVector(_, ty) | Ty::Vector(ty)) => Some(ty.as_ref()),
+                        _ => None,
+                    };
+                    (values.get_mut(*index as usize), ty)
+                }
+                _ => return Err(equalities.invalid_projection(info)),
+            };
+            let child = child.ok_or_else(|| equalities.invalid_projection(info))?;
+            changed |= equalities.concretize(child, child_ty, shared, solver, info)?;
+        }
+        Ok(changed)
+    }
+}
+
 impl<'ir, B: BV> RegisterBindings<'ir, B> {
     pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
         for register in cost::make_mut(&mut self.map).values_mut() {
@@ -551,7 +739,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         Ok(())
     }
 
-    /// 在当前寄存器符号上施加 SMT 配置约束，允许引用具体的顶层 let。
+    /// 具体化顶层常量等式，再施加其余配置初态约束。
     pub fn apply_constraints(
         &mut self,
         constraints: &[crate::smt::smtlib::Exp<Loc<String>>],
@@ -560,24 +748,81 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         solver: &mut Solver<B>,
         info: SourceLoc,
     ) -> Result<(), ExecError> {
+        let mut equalities = BTreeMap::<Name, InitialEqualities<'_>>::new();
+        let mut remaining = Vec::new();
         for constraint in constraints {
-            let assertion = constraint.map_var(&mut |reference| {
-                let loc = shared_state
-                    .symtab
-                    .get_loc(reference)
-                    .ok_or_else(|| ExecError::Unreachable(format!("初态约束引用不存在的位置 {reference}")))?;
-                let mut projections = Vec::new();
-                let mut root = &loc;
-                let name = loop {
-                    match root {
-                        Loc::Id(name) => break *name,
-                        Loc::Field(parent, _) | Loc::Index(parent, _) => {
-                            projections.push(root);
-                            root = parent;
+            solver.add_event(crate::smt::Event::Assume(constraint.clone()));
+            let mut pending = vec![constraint];
+            while let Some(term) = pending.pop() {
+                let (reference, constant) = match term {
+                    Exp::And(left, right) => {
+                        pending.push(right);
+                        pending.push(left);
+                        continue;
+                    }
+                    Exp::Eq(left, right) => match (left.as_ref(), right.as_ref()) {
+                        (Exp::Var(reference), constant) | (constant, Exp::Var(reference)) => (reference, constant),
+                        _ => {
+                            remaining.push(term);
+                            continue;
                         }
-                        Loc::Addr(_) => panic!("初态约束不能读取地址位置"),
+                    },
+                    _ => {
+                        remaining.push(term);
+                        continue;
                     }
                 };
+                let constant = match constant {
+                    Exp::Bits64(bits) => Exp::Bits64(*bits),
+                    Exp::Bits(bits) => Exp::Bits(bits.clone()),
+                    Exp::Bool(value) => Exp::Bool(*value),
+                    _ => {
+                        remaining.push(term);
+                        continue;
+                    }
+                };
+                let (name, projections) = constraint_location(reference, &shared_state.symtab)?;
+                if !self.contains_key(name) {
+                    remaining.push(term);
+                    continue;
+                }
+                let mut entry = equalities.entry(name).or_default();
+                for projection in projections {
+                    entry = entry.children.entry(projection).or_default();
+                }
+                entry.constants.push((reference, constant));
+            }
+        }
+
+        let mut concretized = HashSet::new();
+        for (name, equalities) in equalities {
+            let register = cost::make_mut(&mut self.map).get_mut(&name).unwrap();
+            if let RelaxedVal::Uninit(ty) = register.value {
+                let initial = equalities.initialize(ty, shared_state, solver, info)?;
+                register.write(initial);
+                concretized.insert(name);
+                continue;
+            }
+            register.read(shared_state, solver, info)?;
+            let RelaxedVal::Init { last_write, last_read, .. } = &mut register.value else { unreachable!() };
+            let same_read = last_read.as_ref() == Some(last_write);
+            let selected = if !register.relaxed || same_read { last_write } else { last_read.as_mut().unwrap() };
+            if !equalities.children.is_empty() && selected.contains_overlay_vector() {
+                crate::primop_util::materialize_overlays(selected, solver, info)?;
+            }
+            let ty = shared_state.registers.get(&name);
+            if equalities.concretize(selected, ty, shared_state, solver, info)? {
+                concretized.insert(name);
+            }
+            if same_read {
+                *last_read = Some(selected.clone());
+            }
+        }
+
+        for constraint in remaining {
+            let mut uses_concrete_initial_value = false;
+            let assertion = constraint.map_var(&mut |reference| {
+                let (name, projections) = constraint_location(reference, &shared_state.symtab)?;
                 let (mut value, is_let) = match self.get(name, shared_state, solver, info)? {
                     Some(value) => (value, false),
                     None => match lets.get(&name) {
@@ -595,10 +840,10 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
                     crate::primop_util::materialize_overlays(&mut projected, solver, info)?;
                     value = &projected;
                 }
-                for projection in projections.into_iter().rev() {
+                for projection in projections {
                     value = match (projection, value) {
-                        (Loc::Field(_, field), Val::Struct(members)) => members.get(field),
-                        (Loc::Index(_, index), Val::Vector(values)) => values.get(*index as usize),
+                        (Projection::Field(field), Val::Struct(members)) => members.get(&field),
+                        (Projection::Index(index), Val::Vector(values)) => values.get(index as usize),
                         _ => None,
                     }
                     .ok_or_else(|| ExecError::Type(format!("初态约束引用无效字段或向量元素：{reference}"), info))?;
@@ -606,9 +851,19 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
                 if is_let && value.is_symbolic() {
                     return Err(ExecError::Type(format!("初态约束需要具体的顶层 let：{reference}"), info));
                 }
+                uses_concrete_initial_value |= concretized.contains(&name) && value.is_concrete();
                 crate::primop_util::smt_value(value, info)
             })?;
-            solver.add_event(crate::smt::Event::Assume(constraint.clone()));
+            if uses_concrete_initial_value {
+                match solver.structural_bool(&assertion) {
+                    Some(true) => continue,
+                    Some(false) => {
+                        solver.assert(Exp::Bool(false));
+                        continue;
+                    }
+                    None => (),
+                }
+            }
             solver.assert(assertion);
         }
         Ok(())
@@ -720,5 +975,224 @@ impl<B: BV> RegisterBindings<'_, B> {
                     }
                 })
                 .sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+    use crate::smt::{smtlib, Config, Context, Event, SmtResult};
+
+    fn constraints(rules: &[&str]) -> Vec<Exp<Loc<String>>> {
+        rules.iter().map(|rule| crate::smt_parser::ExpParser::new().parse(rule).unwrap()).collect()
+    }
+
+    fn fixture() -> (SharedState<'static, B64>, [Name; 6]) {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let names = ["zr", "zrecord", "zarray", "zflag", "zfield", "zwidth"].map(|name| symtab.intern(name));
+        let [r, record, array, flag, field, width] = names;
+        let mut shared = SharedState::empty(symtab);
+        shared.type_info.structs.insert(record, [(field, Ty::Bool)].into_iter().collect());
+        shared.type_info.structs.insert(array, [(field, Ty::Bits(8))].into_iter().collect());
+        shared.registers.extend([
+            (r, Ty::Bits(8)),
+            (record, Ty::Struct(record)),
+            (array, Ty::FixedVector(2, Box::new(Ty::Struct(array)))),
+            (flag, Ty::Bool),
+            (width, Ty::Bits(68)),
+        ]);
+        (shared, names)
+    }
+
+    fn smt_defs<'a>(solver: &'a Solver<B64>) -> Vec<&'a smtlib::Def> {
+        solver
+            .trace()
+            .to_vec()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Smt(def, ..) => Some(def),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn register_initial_equalities_concretize_before_other_constraints() {
+        let (shared, [r, record, array, flag, field, width]) = fixture();
+        let mut regs = RegisterBindings::new();
+        for (&name, ty) in &shared.registers {
+            regs.insert(name, name == record, UVal::Uninit(ty));
+        }
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let info = SourceLoc::unknown();
+        regs.apply_constraints(
+            &constraints(&[
+                "or (not flag) (= ((_ extract 7 4) array[1].field) #xa)",
+                "and (= r #x34) (and (= #xab array[1].field) (= record.field true))",
+                "= flag true",
+                "= width #x90000000000000005",
+            ]),
+            &Bindings::default(),
+            &shared,
+            &mut solver,
+            info,
+        )
+        .unwrap();
+        assert_eq!(regs.get_last_if_initialized(r), Some(&Val::Bits(B64::new(0x34, 8))));
+        let Val::Struct(fields) = regs.get(record, &shared, &mut solver, info).unwrap().unwrap() else { panic!() };
+        assert_eq!(fields[&field], Val::Bool(true));
+        assert!(!regs.has_old_writes(record));
+        let Some(Val::Vector(slots)) = regs.get_last_if_initialized(array) else { panic!() };
+        let Val::Struct(fixed) = &slots[1] else { panic!() };
+        assert_eq!(fixed[&field], Val::Bits(B64::new(0xab, 8)));
+        let Val::Struct(free) = &slots[0] else { panic!() };
+        let Val::Symbolic(free) = free[&field] else { panic!() };
+        assert_eq!(regs.get_last_if_initialized(flag), Some(&Val::Bool(true)));
+        assert_eq!(
+            regs.get_last_if_initialized(width),
+            Some(&Val::MixedBits(vec![
+                BitsSegment::Concrete(B64::new(0x9000_0000_0000_0000, 64)),
+                BitsSegment::Concrete(B64::new(5, 4)),
+            ])),
+        );
+        assert!(
+            matches!(smt_defs(&solver).as_slice(), [smtlib::Def::DeclareConst(symbol, smtlib::Ty::BitVec(8))] if *symbol == free)
+        );
+        let mut smt = Vec::new();
+        solver.write_smtlib(&mut smt).unwrap();
+        let smt = String::from_utf8(smt).unwrap();
+        assert!(!smt.contains("(declare-"));
+        assert!(!smt.contains("(assert "));
+        assert_eq!(solver.check_sat(info), SmtResult::Sat);
+    }
+
+    #[test]
+    fn register_initial_equalities_preserve_conflicts() {
+        let (shared, [r, ..]) = fixture();
+        let info = SourceLoc::unknown();
+        let context = Context::new(Config::new());
+        for initial in [UVal::Uninit(&shared.registers[&r]), UVal::Init(Val::Bits(B64::new(1, 8)))] {
+            let mut regs = RegisterBindings::new();
+            regs.insert(r, false, initial);
+            let mut solver = Solver::new(&context);
+            regs.apply_constraints(
+                &constraints(&["= r #x01", "= r #x01", "= r #x02"]),
+                &Bindings::default(),
+                &shared,
+                &mut solver,
+                info,
+            )
+            .unwrap();
+            assert_eq!(regs.get_last_if_initialized(r), Some(&Val::Bits(B64::new(1, 8))));
+            assert!(matches!(smt_defs(&solver).as_slice(), [smtlib::Def::Assert(Exp::Bool(false))]));
+            assert_eq!(solver.check_candidate_sat(info), Some(SmtResult::Unsat));
+        }
+    }
+
+    #[test]
+    fn register_initial_equalities_reject_incompatible_locations() {
+        let (shared, [r, _, array, flag, ..]) = fixture();
+        let context = Context::new(Config::new());
+        for rule in ["= r #x1", "= flag #b1", "= array[2].field #x00"] {
+            let mut regs = RegisterBindings::new();
+            for name in [r, array, flag] {
+                regs.insert(name, false, UVal::Uninit(&shared.registers[&name]));
+            }
+            let mut solver = Solver::new(&context);
+            let result = regs.apply_constraints(
+                &constraints(&[rule]),
+                &Bindings::default(),
+                &shared,
+                &mut solver,
+                SourceLoc::unknown(),
+            );
+            assert!(matches!(result, Err(ExecError::Type(..))));
+        }
+    }
+
+    #[test]
+    fn register_initial_equalities_preserve_integer_values_and_export_format() {
+        use crate::fmtval::FmtVal;
+        use crate::smt::Model;
+
+        let (mut shared, _) = fixture();
+        let signed = shared.symtab.intern("zsigned");
+        let wide = shared.symtab.intern("zwide_signed");
+        shared.registers.extend([(signed, Ty::I64), (wide, Ty::I128)]);
+        let mut regs = RegisterBindings::new();
+        for name in [signed, wide] {
+            regs.insert(name, false, UVal::Uninit(&shared.registers[&name]));
+        }
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let info = SourceLoc::unknown();
+        regs.apply_constraints(
+            &constraints(&["= signed #xffffffffffffffff", "= wide_signed #x80000000000000000000000000000000"]),
+            &Bindings::default(),
+            &shared,
+            &mut solver,
+            info,
+        )
+        .unwrap();
+        assert!(smt_defs(&solver).is_empty());
+        assert_eq!(solver.check_sat(info), SmtResult::Sat);
+        let mut model = Model::new(&solver);
+        let value = regs.get_last_if_initialized(signed).unwrap();
+        assert_eq!(*value, Val::I64(-1));
+        assert_eq!(FmtVal::from_val(value, &mut model).unwrap().to_str(&shared), "64'hffff_ffff_ffff_ffff");
+        let value = regs.get_last_if_initialized(wide).unwrap();
+        assert_eq!(*value, Val::I128(i128::MIN));
+        assert_eq!(
+            FmtVal::from_val(value, &mut model).unwrap().to_str(&shared),
+            "128'h8000_0000_0000_0000_0000_0000_0000_0000"
+        );
+    }
+
+    #[test]
+    fn register_initial_equalities_keep_prior_symbol_uses_consistent() {
+        let (shared, [r, ..]) = fixture();
+        let info = SourceLoc::unknown();
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let sym = solver.declare_bitvector(8, info);
+        solver.assert_eq(Exp::Var(sym), smtlib::bits64(2, 8));
+        let mut regs = RegisterBindings::new();
+        regs.insert(r, true, UVal::Init(Val::Symbolic(sym)));
+        regs.apply_constraints(&constraints(&["= r #x01"]), &Bindings::default(), &shared, &mut solver, info).unwrap();
+        assert_eq!(regs.get_last_if_initialized(r), Some(&Val::Bits(B64::new(1, 8))));
+        regs.forget_last_reads();
+        assert_eq!(regs.get(r, &shared, &mut solver, info).unwrap(), Some(&Val::Bits(B64::new(1, 8))));
+        assert_eq!(solver.check_sat(info), SmtResult::Unsat);
+    }
+
+    #[test]
+    fn register_initial_equalities_leave_conditional_locations_and_lets_unchanged() {
+        let (shared, [r, _, _, flag, ..]) = fixture();
+        let mut regs = RegisterBindings::new();
+        regs.insert(r, false, UVal::Uninit(&shared.registers[&r]));
+        let mut lets = Bindings::default();
+        lets.insert(flag, UVal::Init(Val::Bool(true)));
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let info = SourceLoc::unknown();
+        regs.apply_constraints(
+            &constraints(&[
+                "or (= r #x01) (= flag true)",
+                "not (= r #x03)",
+                "ite flag (= r #x02) (= r #x04)",
+                "= flag false",
+            ]),
+            &lets,
+            &shared,
+            &mut solver,
+            info,
+        )
+        .unwrap();
+        assert!(matches!(regs.get_last_if_initialized(r), Some(Val::Symbolic(_))));
+        assert!(matches!(lets.get(&flag), Some(UVal::Init(Val::Bool(true)))));
+        assert_eq!(solver.check_sat(info), SmtResult::Unsat);
     }
 }

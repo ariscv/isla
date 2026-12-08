@@ -1877,7 +1877,16 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     // target 的执行期初始化须先于首次 SAT 与 checkpoint，声明由后续所有路径共享。
     target.initialize_execution(&mut symbolic_regs, shared_state, &mut solver)?;
 
-    // 所有初态注入共用执行寄存器中的符号；先施加配置约束，再做首次可满足性检查和编码预检。
+    // 同步由目标记录且仍对应同一执行初值的前态。其他初态值由样本直接从寄存器表读取。
+    let pre_state = target.pre_state_mut();
+    let tracked: Vec<_> = if shared_state.initial_constraints.is_empty() {
+        Vec::new()
+    } else {
+        pre_state
+            .iter()
+            .filter_map(|(&name, value)| (symbolic_regs.get_last_if_initialized(name) == Some(value)).then_some(name))
+            .collect()
+    };
     symbolic_regs.apply_constraints(
         &shared_state.initial_constraints,
         lets,
@@ -1885,6 +1894,12 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         &mut solver,
         SourceLoc::unknown(),
     )?;
+    for name in tracked {
+        let value = symbolic_regs.get_last_if_initialized(name).unwrap();
+        if pre_state.get(&name) != Some(value) {
+            pre_state.insert(name, value.clone());
+        }
+    }
 
     // 先区分互相矛盾的前态与真正的空编码域，求解不确定仍作为错误传播。
     match solver.check_candidate_sat(SourceLoc::unknown()) {
@@ -4845,6 +4860,9 @@ mod tests {
             assert_eq!(data["summary"]["assertion-filtered-paths"], 0, "编码守卫必须在执行前排除非法载荷");
         }
         if matches!(mode, EncodingFixture::Impossible | EncodingFixture::Assertion) {
+            if matches!(mode, EncodingFixture::Impossible) {
+                assert_eq!(target.pre_state.get(&mstatus), Some(&Val::Bits(B64::zeros(64))));
+            }
             assert!(execution.error.is_none());
             assert_eq!(data["summary"]["status"], "not-applicable");
             assert_eq!(data["summary"]["reason"], "no-encoding-in-current-config");
