@@ -45,6 +45,7 @@ pub(super) fn branch_arm<'ir, B: BV>(
 }
 
 /// Some 表示本次前沿已关闭；None 表示调用栈需继续分开的片段，臂保存点仍打开。
+/// Err 返回前已回滚本臂保存点。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     tid: usize,
@@ -73,19 +74,18 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
         })
     };
     let result = if resuming { solver.with_region_resume_queries(advance) } else { advance(solver) };
-    if let Err(error) = &result {
-        if consumer && is_arm_execution_error(error) {
+    match result {
+        Ok(run) if !arm.region_arrivals.is_empty() => {
+            assert!(matches!(run, Run::Suspended), "只有区域挂起点可以交付未合并片段");
+            Ok(None)
+        }
+        Err(ref error) if consumer && arm.region_arrivals.is_empty() && is_arm_execution_error(error) => {
             let reach = arm.local_state.speculative_access.as_ref().unwrap().guard.as_ref().unwrap();
             buffer_error(error, reach, arm, task_id, fraction, stop, sink, state, solver);
             solver.commit_dead_transaction();
-            return Ok(Some(false));
+            Ok(Some(false))
         }
-    }
-    if arm.region_arrivals.is_empty() {
-        close_arm(result, tx, arm, shared, solver, info).map(Some)
-    } else {
-        assert!(matches!(result, Ok(Run::Suspended)), "只有区域挂起点可以交付未合并片段");
-        Ok(None)
+        result => close_arm(result, tx, arm, shared, solver, info).map(Some),
     }
 }
 
@@ -207,15 +207,15 @@ pub(super) fn close_arm<B: BV>(
             solver.commit_dead_transaction();
             Ok(false)
         }
-        Err(ExecError::EntryPrefixBoundary) => {
-            solver.rollback_transaction(tx);
-            Err(ExecError::EntryPrefixBoundary)
-        }
         Err(error) => {
-            diagnostics::execute_arm_error(arm.function_name, arm.pc, &error, &shared.symtab);
+            if !matches!(error, ExecError::EntryPrefixBoundary) {
+                diagnostics::execute_arm_error(arm.function_name, arm.pc, &error, &shared.symtab);
+            }
             solver.rollback_transaction(tx);
+            arm.region_arrivals.clear();
             Err(match error {
-                ExecError::SpeculativeReject { .. }
+                ExecError::EntryPrefixBoundary
+                | ExecError::SpeculativeReject { .. }
                 | ExecError::Smt(_)
                 | ExecError::Timeout
                 | ExecError::ProgramStopped => error,
