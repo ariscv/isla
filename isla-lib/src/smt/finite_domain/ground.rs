@@ -1,6 +1,7 @@
 //! 用 Isla 的位向量运算求值。查看原生 AST 时只读取节点和字面量，不构造代入式。
 use super::*;
 use crate::bitvector::b129::B129;
+use std::cell::Cell;
 use std::hash::Hash;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,13 +67,14 @@ enum Term<K> {
     Alias(K),
     Unary(Op, K),
     Binary(Op, K, K),
-    Ternary(Op, K, K, K),
+    Ite(K, K, K),
     Many(Op, Vec<K>),
 }
 
 enum Step<K> {
     Visit(K),
     Apply(K, Op, usize),
+    Select(K, K, K),
     Save(K),
 }
 
@@ -80,6 +82,7 @@ fn evaluate<K: Copy, I: Hash + Eq>(
     root: K,
     key: impl Fn(K) -> I,
     mut term: impl FnMut(K) -> Option<Term<K>>,
+    mut skip: impl FnMut(K),
 ) -> Option<Value> {
     let mut pending = vec![Step::Visit(root)];
     let mut values = Vec::new();
@@ -113,11 +116,9 @@ fn evaluate<K: Copy, I: Hash + Eq>(
                         pending.push(Step::Visit(b));
                         pending.push(Step::Visit(a));
                     }
-                    Term::Ternary(op, a, b, c) => {
-                        pending.push(Step::Apply(node, op, 3));
-                        pending.push(Step::Visit(c));
-                        pending.push(Step::Visit(b));
-                        pending.push(Step::Visit(a));
+                    Term::Ite(guard, yes, no) => {
+                        pending.push(Step::Select(node, yes, no));
+                        pending.push(Step::Visit(guard));
                     }
                     Term::Many(op, nodes) => {
                         pending.push(Step::Apply(node, op, nodes.len()));
@@ -131,6 +132,13 @@ fn evaluate<K: Copy, I: Hash + Eq>(
                 values.truncate(start);
                 memo.insert(key(node), Some(value));
                 values.push(value);
+            }
+            Step::Select(node, yes, no) => {
+                let guard = values.pop().expect("ITE 守卫必须已求值").boolean()?;
+                let (chosen, unchosen) = if guard { (yes, no) } else { (no, yes) };
+                skip(unchosen);
+                pending.push(Step::Save(node));
+                pending.push(Step::Visit(chosen));
             }
             Step::Save(node) => {
                 memo.insert(key(node), Some(*values.last().unwrap()));
@@ -153,12 +161,11 @@ impl Op {
             }
             return Some(Value::Bool(result));
         }
-        if matches!(self, Not | Eq | Neq | Ite) {
+        if matches!(self, Not | Eq | Neq) {
             return Some(match self {
                 Not => Value::Bool(!args[0].boolean()?),
                 Eq => Value::Bool(args[0] == args[1]),
                 Neq => Value::Bool(args[0] != args[1]),
-                Ite => args[if args[0].boolean()? { 1 } else { 2 }],
                 _ => unreachable!(),
             });
         }
@@ -252,6 +259,9 @@ impl Op {
     }
 
     fn accepts_arity(self, arity: u32) -> bool {
+        if matches!(self, Self::Ite) {
+            return arity == 3;
+        }
         match arity {
             0 => false,
             1 => matches!(
@@ -259,7 +269,6 @@ impl Op {
                 Self::Not | Self::Bvnot | Self::Bvneg | Self::Extract(..) | Self::ZeroExtend(_) | Self::SignExtend(_)
             ),
             2 => true,
-            3 if matches!(self, Self::Ite) => true,
             _ => self.accepts_many(),
         }
     }
@@ -312,7 +321,7 @@ fn eval_value<'a>(
                 Or(a, b) => binary(Op::Or, a, b),
                 Eq(a, b) => binary(Op::Eq, a, b),
                 Neq(a, b) => binary(Op::Neq, a, b),
-                Ite(a, b, c) => Some(Term::Ternary(Op::Ite, a, b, c)),
+                Ite(a, b, c) => Some(Term::Ite(a, b, c)),
                 Bvnot(a) => unary(Op::Bvnot, a),
                 Bvneg(a) => unary(Op::Bvneg, a),
                 Bvand(a, b) => binary(Op::Bvand, a, b),
@@ -342,6 +351,7 @@ fn eval_value<'a>(
                 _ => None,
             }
         },
+        |_| (),
     )
 }
 
@@ -423,20 +433,62 @@ impl<'a> AstEvaluator<'a> {
                 return None;
             }
         }
-        let mut changed = false;
-        let value = evaluate(
+        let changed = Cell::new(false);
+        let has_changes = replacements.iter().any(|&(anchor, value)| anchor != value);
+        let mut skipped = Vec::new();
+        let truth = evaluate(
             root,
             |node| node,
             |node| unsafe {
                 if let Some(&(_, value)) = replacements.iter().find(|&&(anchor, _)| anchor == node) {
                     // 同时替换以匹配的节点为边界，恒等替换也不向其子树继续代入。
-                    changed |= value != node;
+                    changed.set(changed.get() || value != node);
                     return self.constant(value).map(Term::Constant);
                 }
                 self.term(node, u32::MAX)
             },
-        )?;
-        Some((value.boolean()?, changed))
+            |node| {
+                if has_changes && !changed.get() {
+                    skipped.push(node);
+                }
+            },
+        )?
+        .boolean()?;
+        // 命中标记覆盖整个同时代入式。求值已命中时，无需检查跳过的子图。
+        let changed = changed.get() || (!skipped.is_empty() && self.skipped_replacements_hit(skipped, replacements)?);
+        Some((truth, changed))
+    }
+
+    fn skipped_replacements_hit(&self, mut pending: Vec<Z3_ast>, replacements: &[(Z3_ast, Z3_ast)]) -> Option<bool> {
+        let z3 = self.ctx.z3_ctx;
+        let mut seen = ahash::AHashSet::new();
+        while let Some(node) = pending.pop() {
+            if stopping() {
+                return None;
+            }
+            if !seen.insert(node) {
+                continue;
+            }
+            if let Some(&(_, value)) = replacements.iter().find(|&&(anchor, _)| anchor == node) {
+                if value != node {
+                    return Some(true);
+                }
+                continue;
+            }
+            unsafe {
+                match projection::ast_children(z3, node) {
+                    projection::AstChildren::Application(app, arity) => {
+                        pending.extend((0..arity).map(|i| Z3_get_app_arg(z3, app, i)));
+                    }
+                    projection::AstChildren::Opaque if Z3_get_ast_kind(z3, node) == AstKind::Quantifier => {
+                        // 量词体内的绑定变量会移位，无法仅凭顶层 AST 指针判断命中，安全退出快速路径。
+                        return None;
+                    }
+                    projection::AstChildren::Leaf | projection::AstChildren::Opaque => (),
+                }
+            }
+        }
+        Some(false)
     }
 
     unsafe fn constant(&self, node: Z3_ast) -> Option<Value> {
@@ -500,7 +552,7 @@ impl<'a> AstEvaluator<'a> {
         Some(match arity {
             1 => Term::Unary(op, arg(0)),
             2 => Term::Binary(op, arg(0), arg(1)),
-            3 if matches!(op, Op::Ite) => Term::Ternary(op, arg(0), arg(1), arg(2)),
+            3 if matches!(op, Op::Ite) => Term::Ite(arg(0), arg(1), arg(2)),
             n => Term::Many(op, (0..n).map(arg).collect()),
         })
     }
@@ -522,7 +574,7 @@ impl AstEvaluator<'_> {
             match unsafe { self.term(node, u32::MAX) } {
                 Some(Term::Constant(_)) => (),
                 Some(Term::Alias(value) | Term::Unary(_, value)) => pending.push(value),
-                Some(Term::Binary(_, a, b) | Term::Ternary(Op::Ite, _, a, b)) => pending.extend([a, b]),
+                Some(Term::Binary(_, a, b) | Term::Ite(_, a, b)) => pending.extend([a, b]),
                 Some(Term::Many(_, values)) => pending.extend(values),
                 _ => return false,
             }
@@ -586,7 +638,7 @@ impl AstEvaluator<'_> {
             Term::Constant(v) => Some(v),
             Term::Alias(node) => value(node),
             Term::Unary(op, a) => op.apply(&[value(a)?]),
-            Term::Ternary(Op::Ite, cond, a, b) => {
+            Term::Ite(cond, a, b) => {
                 let chosen = if a == b || value(cond)?.boolean()? { a } else { b };
                 value(chosen)
             }
@@ -605,7 +657,6 @@ impl AstEvaluator<'_> {
                 let args: Vec<_> = nodes.into_iter().map(value).collect::<Option<_>>()?;
                 op.apply(&args)
             }
-            Term::Ternary(..) => None,
         }
     }
 }

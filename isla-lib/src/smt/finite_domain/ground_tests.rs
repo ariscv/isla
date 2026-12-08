@@ -1,4 +1,4 @@
-use super::ground::{eval_assertion, fold_shallow, AstEvaluator};
+use super::ground::{eval_assertion, eval_projected, fold_shallow, AstEvaluator};
 use super::*;
 use std::rc::Rc;
 use Exp::*;
@@ -295,6 +295,58 @@ fn ground_assertions_match_z3_for_thousands_of_assignments() {
             );
         }
     }
+}
+
+#[test]
+fn evaluate_ite_short_circuits_unselected_symbolic_branch() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let c = solver.declare_const(Ty::Bool, loc);
+    let x = solver.declare_bitvector(8, loc);
+    let guard = solver.translate_exp(&Var(c));
+    let free = solver.translate_exp(&Var(x));
+    let four = Ast::mk_bv_u64(&ctx, 8, 4);
+    let seven = Ast::mk_bv_u64(&ctx, 8, 7);
+    let evaluator = AstEvaluator::new(&ctx);
+
+    for (truth, value, chosen, unchosen) in [(true, 4, &four, &seven), (false, 7, &seven, &four)] {
+        let literal = bits64(value, 8);
+        let concrete_guard = Bool(truth);
+        let (yes, no) = if truth { (literal.clone(), Var(x)) } else { (Var(x), literal.clone()) };
+        let ite = Ite(Box::new(Var(c)), Box::new(yes), Box::new(no));
+        assert_eq!(eval_projected(&ite, |sym| (sym == c).then_some(&concrete_guard)), Some(literal));
+
+        let boolean = Ast::mk_bool(&ctx, truth);
+        let original = if truth { guard.ite(chosen, &free) } else { guard.ite(&free, chosen) };
+        let assertion = original.mk_eq(chosen);
+        let replacements = [(guard.z3_ast, boolean.z3_ast)];
+        let before = projection::AST_CHILDREN_VISITS.get();
+        assert_eq!(evaluator.evaluate(assertion.z3_ast, &replacements), Some((true, true)));
+        assert_eq!(evaluator.evaluate(original.mk_eq(unchosen).z3_ast, &replacements), Some((false, true)));
+        assert_eq!(evaluator.evaluate(assertion.z3_ast, &[]), None);
+        assert_eq!(projection::AST_CHILDREN_VISITS.get(), before, "守卫命中后无需检查未选臂的替换依赖");
+
+        let rewrites = rewrites::Rewrites::new(&ctx);
+        let mut dependencies = rewrites::InputDependencies::new(std::iter::once((0, guard.z3_ast)));
+        let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+        let before = (SUBGRAPH_SUBSTITUTIONS.get(), SUBGRAPH_REBUILDS.get(), AST_SIMPLIFY_CALLS.get());
+        let (unchanged, truth, residual) =
+            rewrites.narrow(&replacements, &assertion, &mut dependencies, &mut subgraphs).unwrap();
+        assert_eq!((unchanged, truth, residual.get_bool_value()), (false, Some(true), Some(true)));
+        assert_eq!((SUBGRAPH_SUBSTITUTIONS.get(), SUBGRAPH_REBUILDS.get(), AST_SIMPLIFY_CALLS.get()), before);
+    }
+
+    let truth = Ast::mk_bool(&ctx, true);
+    let unchosen = free.mk_bvadd(&seven);
+    let assertion = truth.ite(&four, &unchosen).mk_eq(&four);
+    assert_eq!(evaluator.evaluate(assertion.z3_ast, &[]), Some((true, false)));
+    assert_eq!(evaluator.evaluate(assertion.z3_ast, &[(free.z3_ast, four.z3_ast)]), Some((true, true)));
+    let blocked = [(unchosen.z3_ast, unchosen.z3_ast), (free.z3_ast, four.z3_ast)];
+    assert_eq!(evaluator.evaluate(assertion.z3_ast, &blocked), Some((true, false)));
+    let replaced = [(unchosen.z3_ast, seven.z3_ast), (free.z3_ast, four.z3_ast)];
+    assert_eq!(evaluator.evaluate(assertion.z3_ast, &replaced), Some((true, true)));
 }
 
 #[test]

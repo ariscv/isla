@@ -169,14 +169,14 @@ enum Projection<'a> {
 
 impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
     fn build(&mut self, exp: &Formula) -> Option<Node> {
-        self.build_definition(exp, None)
+        self.build_definition(exp, false)
     }
 
     fn build_for_projection(&mut self, exp: &Formula, refute: bool) -> Option<Node> {
         let root = self.build(exp);
         if root.is_none() && refute {
             self.width_bounds = true;
-            return self.build(exp);
+            return self.build_definition(exp, true);
         }
         root
     }
@@ -281,7 +281,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         Rc::new(Expression(Kind::Input(index)))
     }
 
-    fn build_definition(&mut self, exp: &Formula, output: Option<Sym>) -> Option<Node> {
+    fn build_definition(&mut self, exp: &Formula, width_refutation: bool) -> Option<Node> {
         use Exp::*;
         enum Step<'a> {
             Visit(&'a Formula, Option<Sym>),
@@ -295,7 +295,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             Select(&'a Formula, Node, Node),
         }
         let mode = usize::from(self.width_bounds);
-        let mut pending = vec![Step::Visit(exp, output)];
+        let mut pending = vec![Step::Visit(exp, None)];
         let mut result: Option<Node> = None;
         while let Some(step) = pending.pop() {
             if stopping() {
@@ -343,8 +343,10 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                             Bvsub(a, b) => (Binary::Bvsub, a, b),
                             Bvmul(a, b) => (Binary::Bvmul, a, b),
                             Bvsdiv(a, b) => (Binary::Bvsdiv, a, b),
-                            Bvsrem(a, b) if self.loop_inputs => (Binary::Bvsrem, a, b),
-                            Bvashr(a, b) if self.loop_inputs => (Binary::Bvashr, a, b),
+                            Bvsrem(a, b) => (Binary::Bvsrem, a, b),
+                            // 算术右移可枚举已有的有限候选。位宽补全反证沿用原构图范围，
+                            // 避免仅凭窄字段的位宽展开地址定义，提前消去待认证的分支。
+                            Bvashr(a, b) if !width_refutation => (Binary::Bvashr, a, b),
                             Bvshl(a, b) => (Binary::Bvshl, a, b),
                             Bvand(a, b) => (Binary::Bvand, a, b),
                             Bvor(a, b) => (Binary::Bvor, a, b),
