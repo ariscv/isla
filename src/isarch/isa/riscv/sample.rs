@@ -286,7 +286,9 @@ fn pmp_allows_m_harness_fetch(entries: &[PmpEntry], address_bits: u8, grain: u8,
                 if cfg & 0x80 != 0 && (start < begin || end > range_end || cfg & 5 != 5) {
                     return false;
                 }
-                if start >= begin && end <= range_end {
+                // 只有已锁定(L=1)且允许 R+X 的完整覆盖条目才能在 trap_handler 执行 pmp_clear 后继续遮挡后续条目；
+                // 未锁定(L=0)条目会在 pmp_clear 写 0 时失效，必须继续检查其后可能暴露出来的 L=1 条目，避免锁死测试桩代码页。
+                if cfg & 0x80 != 0 && start >= begin && end <= range_end {
                     return true;
                 }
             }

@@ -1658,3 +1658,26 @@ fn clears_unmodeled_mstatus_mdt_and_sdt_bits_on_replay() {
     assert_eq!(generated.riscv().status & ((1u64 << 42) | (1u64 << 24)), 0);
     assert_eq!(generated.riscv().status & ((1u64 << 19) | (1u64 << 18)), (1u64 << 19) | (1u64 << 18));
 }
+
+#[test]
+fn rejects_locked_pmp_entry_exposed_after_clearing_unlocked_entry() {
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    platform.pmp.entries = 16;
+    platform.pmp.address_bits = 46;
+    platform.pmp.grain = 10;
+    let mut cfgs = vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 16];
+    let mut addrs = vec![json!({"bits": format!("{:064b}", 0u64)}); 16];
+    // pmp8: L=0, A=NAPOT 全空间 R/W/X（payload 时遮住 pmp9，但 trap_handler pmp_clear 会将其清零）；
+    // pmp9: L=1, A=NAPOT 全空间 RWX=0（pmp_clear 后暴露并锁死 trap_handler 代码页）。
+    cfgs[8] = json!({"struct": {"bits": {"bits": format!("{:08b}", 0x1fu8)}}});
+    addrs[8] = json!({"bits": format!("{:064b}", 0x3fff_ffff_ffffu64)});
+    cfgs[9] = json!({"struct": {"bits": {"bits": format!("{:08b}", 0x98u8)}}});
+    addrs[9] = json!({"bits": format!("{:064b}", 0x3fff_ffff_ffffu64)});
+    sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector": cfgs}));
+    sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector": addrs}));
+    let err = generate(&sample, &platform, EntryMode::Mprv).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "锁定(L=1)的 PMP 条目禁止 M 态测试桩取指或读初值表（原因：L=1 对 M 态同样生效，缺少 R/X 会在进入 payload 前锁死测试桩并制造假差分失败）"
+    );
+}
