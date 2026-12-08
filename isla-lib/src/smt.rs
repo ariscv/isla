@@ -733,6 +733,10 @@ impl DefAttrs {
         Self { attrs: self.attrs | 8 }
     }
 
+    fn is_join_choice(self) -> bool {
+        self.attrs & 8 != 0
+    }
+
     fn is_guard_abbreviation(self) -> bool {
         self.attrs & 16 != 0
     }
@@ -3925,12 +3929,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         EnumId { id }
     }
 
-    fn add_internal(&mut self, def: &Def, info: SourceLoc, entry: Option<arm_replay::EntryExpression<'_>>) {
+    fn add_internal(
+        &mut self,
+        def: &Def,
+        info: SourceLoc,
+        entry: Option<(arm_replay::EntryExpression<'_>, &mut join_selection::EntrySelectorIndex<'ctx>)>,
+    ) {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::Definitions,
         );
         let _ = &cost_scope;
-        if entry.as_ref().is_some_and(|entry| entry.has_floating_point) {
+        if entry.as_ref().is_some_and(|(entry, _)| entry.has_floating_point) {
             self.floating_point_seen.set(true);
         }
         match &def {
@@ -3939,7 +3948,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let (symbol, guard) = abbreviation_parts(exp);
                     // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
                     let mut metadata = self.decls[&symbol].join.clone();
-                    if let Some(entry) = &entry {
+                    if let Some((entry, _)) = &entry {
                         let frozen = entry.direct_inputs.contains(&symbol).then(|| self.frozen_choice_operand(symbol));
                         metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
                     } else {
@@ -3966,7 +3975,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 // 活动保存点只缓冲断言，查询通过 assumptions 看到它们；
                 // Z3 push/pop 只承载臂条件，回滚不会留下臂内约束。
-                if let Some(entry) = entry {
+                if let Some((entry, _)) = entry {
                     self.defer_arm_entry_assertion(entry.exp);
                 } else if self.savepoints.is_empty() {
                     self.z3_assert(exp)
@@ -4019,17 +4028,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                 }
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
-                let join = self.def_attrs.attrs & 8 != 0;
-                let binding = if let Some(entry) = entry {
+                let binding = if let Some((entry, selector_index)) = entry {
                     let previous = self.decls.contains_key(v) && entry.direct_inputs.contains(v);
                     let frozen = previous.then(|| self.frozen_choice_operand(*v));
                     let rebinding =
                         frozen.as_ref().map(|operand| arm_replay::EntryRebinding::Constant(*v, operand.native.clone()));
-                    let exp = entry.exp;
-                    let mut binding = ConstBinding::deferred(self.ctx, exp.clone(), rebinding);
-                    binding.join = self.defer_join_metadata(*v, &exp, join, frozen);
+                    let metadata = self.defer_join_metadata(*v, &entry, frozen, selector_index);
+                    let mut binding = ConstBinding::deferred(self.ctx, entry.exp, rebinding);
+                    binding.join = metadata;
                     binding
                 } else {
+                    let join = self.def_attrs.is_join_choice();
                     let relation = self.choice_relation(exp, join);
                     let ast = self.definition_ast(exp);
                     let keep_replay = self.replay_mode == ReplayMode::ArmEntry && self.replay_assertions.is_some();
@@ -4332,7 +4341,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.cycles
     }
 
-    fn add_event_internal(&mut self, event: &Event<B>, entry: Option<arm_replay::EntryExpression<'_>>) {
+    fn add_event_internal(
+        &mut self,
+        event: &Event<B>,
+        entry: Option<(arm_replay::EntryExpression<'_>, &mut join_selection::EntrySelectorIndex<'ctx>)>,
+    ) {
         if let Event::Smt(def, attrs, info) = event {
             #[cfg(test)]
             REPLAY_SMT_EVENTS.set(REPLAY_SMT_EVENTS.get() + 1);
