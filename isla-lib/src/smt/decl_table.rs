@@ -223,8 +223,9 @@ impl<'ctx> DeclTable<'ctx> {
     pub(super) fn pop(&mut self, sym: Sym) {
         let (last, _) = self.slots.last().expect("撤销的常量绑定必须存在");
         assert_eq!(*last, sym, "常量绑定必须按首次插入的逆序撤销");
-        self.pages.pop(sym, self.slots.len() - 1);
-        self.slots.pop().unwrap();
+        let last_index = self.slots.len() - 1;
+        self.pages.pop(sym, last_index);
+        self.slots.truncate(last_index);
     }
 
     pub(super) fn len(&self) -> usize {

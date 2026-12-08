@@ -27,12 +27,29 @@ impl EntryExp {
         // 右式和根表达式属于同一个封存事件。
         Self { owner: Rc::clone(&self.owner), exp: guard }
     }
+
+    pub(super) fn ite_condition(&self) -> Self {
+        let Exp::Ite(condition, ..) = &**self else { unreachable!("复合守卫必须来自 ITE") };
+        // 守卫子表达式与整条定义由同一封存事件保活。
+        Self { owner: Rc::clone(&self.owner), exp: condition.as_ref() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum JoinReplayShape {
+    None,
+    Relation,
+    VariableGuard,
+    ComplexGuard,
 }
 
 pub(super) struct EntryExpression<'a> {
     pub(super) exp: EntryExp,
     pub(super) has_floating_point: bool,
     pub(super) direct_inputs: &'a [Sym],
+    pub(super) join_shape: JoinReplayShape,
+    pub(super) guard_symbol: Sym,
 }
 
 #[derive(Debug)]
@@ -40,7 +57,13 @@ struct EventReplayMeta {
     input_start: usize,
     input_end: usize,
     has_floating_point: bool,
+    join_shape: JoinReplayShape,
+    // 只在 VariableGuard 时读取。
+    guard_symbol: Sym,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<EventReplayMeta>() == 24);
 
 #[derive(Debug)]
 pub(super) struct TraceHeadReplayCache {
@@ -55,8 +78,33 @@ impl TraceHeadReplayCache {
         let events = events
             .map(|event| {
                 let input_start = inputs.len();
+                let mut join_shape = JoinReplayShape::None;
+                let mut guard_symbol = Sym::from_u32(0);
                 let has_floating_point = match event {
-                    Event::Smt(Def::DefineConst(_, exp), ..) => Some(exp),
+                    Event::Smt(Def::DefineConst(_, exp), attrs, _) => {
+                        use Exp::*;
+                        join_shape = match exp {
+                            Var(symbol) if attrs.is_join_choice() => {
+                                guard_symbol = *symbol;
+                                JoinReplayShape::VariableGuard
+                            }
+                            Ite(condition, ..) if attrs.is_join_choice() => match condition.as_ref() {
+                                Var(symbol) => {
+                                    guard_symbol = *symbol;
+                                    JoinReplayShape::VariableGuard
+                                }
+                                _ => JoinReplayShape::ComplexGuard,
+                            },
+                            Var(_) | Not(_) | And(..) | Or(..) => JoinReplayShape::Relation,
+                            Eq(left, right) | Neq(left, right)
+                                if [left, right].iter().any(|exp| matches!(exp.as_ref(), Bits64(_) | Bits(_))) =>
+                            {
+                                JoinReplayShape::Relation
+                            }
+                            _ => JoinReplayShape::None,
+                        };
+                        Some(exp)
+                    }
                     Event::Smt(Def::Assert(exp), attrs, _) if attrs.is_abbreviation() => {
                         Some(abbreviation_parts(exp).1)
                     }
@@ -82,7 +130,7 @@ impl TraceHeadReplayCache {
                     },
                 );
                 let input_end = inputs.len();
-                EventReplayMeta { input_start, input_end, has_floating_point }
+                EventReplayMeta { input_start, input_end, has_floating_point, join_shape, guard_symbol }
             })
             .collect();
         Self { events, inputs: inputs.into() }
@@ -120,7 +168,16 @@ impl TraceHeadReplayCache {
                             DefinitionInputs::Replay { symbols, range }
                         }
                     });
-                    (Some(EntryExpression { exp, has_floating_point: meta.has_floating_point, direct_inputs }), inputs)
+                    (
+                        Some(EntryExpression {
+                            exp,
+                            has_floating_point: meta.has_floating_point,
+                            direct_inputs,
+                            join_shape: meta.join_shape,
+                            guard_symbol: meta.guard_symbol,
+                        }),
+                        inputs,
+                    )
                 }
                 _ => (None, None),
             };
@@ -527,6 +584,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         solver.replay_mode = ReplayMode::ArmEntry;
         solver.arm_entry_z3.replaying = true;
         let trace_events = new.last().copied().map(finite_domain::TraceEvents::new);
+        let mut selector_index = join_selection::EntrySelectorIndex::default();
         for (index, trace) in new.iter().enumerate().skip(segment) {
             let mut i = if index == segment { offset } else { 0 };
             let mut start = i;
@@ -543,7 +601,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
                     };
                     (perf.vars.edge_count(), binding)
                 };
-                solver.add_event_internal(event, entry);
+                solver.add_event_internal(event, entry.map(|entry| (entry, &mut selector_index)));
                 #[cfg(feature = "smtperf")]
                 if binding.is_some() || solver.performance_info.vars.edge_count() != edges {
                     self.performance_undo.push(PerformanceUndo { event: self.marks.len(), edges, binding });
@@ -578,6 +636,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
                 }
             }
         }
+        drop(selector_index);
         drop(trace_events);
         solver.replay_mode = ReplayMode::None;
         self.undo = std::mem::take(&mut solver.declaration_undo);
@@ -865,7 +924,7 @@ mod tests {
             assert!(std::ptr::eq(&*solver.arm_entry_z3.desired[0].exp, assertion));
             assert!(solver.floating_point_seen.get());
             let handles: Vec<_> = solver.decls[&output].join.test_entry_expressions().collect();
-            assert_eq!(handles.len(), 3);
+            assert_eq!(handles.len(), 2);
             assert!(handles.iter().all(|exp| std::ptr::eq(&***exp, definition)));
             let cached = head.replay_cache.get().unwrap();
             let prefix = solver.finite_prefix.as_ref().unwrap();
@@ -965,6 +1024,8 @@ mod tests {
         let input = parent.declare_const(Ty::Bool, info);
         let guard = parent.declare_const(Ty::Bool, info);
         let output = parent.fresh();
+        let variable = parent.fresh();
+        let complex = parent.fresh();
         let base = parent.arm_entry_checkpoint();
         let events = [
             Arc::new(Event::Cycle),
@@ -974,11 +1035,24 @@ mod tests {
                 DefAttrs { attrs: 16 },
                 info,
             )),
+            Arc::new(Event::Smt(
+                Def::DefineConst(variable, Ite(Box::new(Var(guard)), Box::new(Var(input)), Box::new(Var(guard)))),
+                DefAttrs::default().join_choice(),
+                info,
+            )),
+            Arc::new(Event::Smt(
+                Def::DefineConst(
+                    complex,
+                    Ite(Box::new(Not(Box::new(Var(guard)))), Box::new(Var(guard)), Box::new(Var(input))),
+                ),
+                DefAttrs::default().join_choice(),
+                info,
+            )),
             Arc::new(Event::Cycle),
         ];
         let mut blocks = error_snapshot::SnapshotBlocks::default();
-        let left = blocks.project(&events, &[0b0111]).unwrap();
-        let right = blocks.project(&events, &[0b1101]).unwrap();
+        let left = blocks.project(&events, &[0b001111]).unwrap();
+        let right = blocks.project(&events, &[0b110101]).unwrap();
         assert!(Arc::ptr_eq(left.frozen(), right.frozen()));
         assert!(left.frozen().replay_cache.get().is_none());
         let point = |selection| {
@@ -992,18 +1066,52 @@ mod tests {
         let right_point = point(right);
         let mut replay = ArmReplay::new(&ctx);
         let (solver, count) = replay.restore(left_point);
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
         let Event::Smt(Def::Assert(exp), ..) = events[2].as_ref() else { unreachable!() };
         let deferred = solver.decls[&guard].join.test_entry_expressions().next().unwrap();
         assert!(std::ptr::eq(&**deferred, abbreviation_parts(exp).1));
-        let dependency = left.frozen().replay_cache.get().unwrap().inputs.as_ptr();
-        assert!(std::ptr::eq(solver.finite_prefix.as_ref().unwrap().test_inputs(output).unwrap().as_ptr(), dependency));
+        let cache = left.frozen().replay_cache.get().unwrap();
+        let zero = Sym::from_u32(0);
+        assert_eq!(
+            cache
+                .events
+                .iter()
+                .map(|meta| (meta.join_shape, meta.guard_symbol, &cache.inputs[meta.input_start..meta.input_end]))
+                .collect::<Vec<_>>(),
+            [
+                (JoinReplayShape::None, zero, &[][..]),
+                (JoinReplayShape::Relation, zero, &[input][..]),
+                (JoinReplayShape::None, zero, &[input][..]),
+                (JoinReplayShape::VariableGuard, guard, &[guard, input][..]),
+                (JoinReplayShape::ComplexGuard, zero, &[guard, input][..]),
+                (JoinReplayShape::None, zero, &[][..]),
+            ]
+        );
+        let prefix = solver.finite_prefix.as_ref().unwrap();
+        assert_eq!(prefix.test_inputs(output), Some(&[input][..]));
+        assert_eq!(prefix.test_inputs(variable), Some(&[guard, input][..]));
+        assert!(std::ptr::eq(prefix.test_inputs(output).unwrap().as_ptr(), cache.inputs.as_ptr()));
+        assert!(!solver.has_join_selector(output));
+        assert!(solver.has_join_choice(variable));
+        let mut selection = solver.live_branch_selection(&Var(guard), true);
+        assert_eq!(solver.select_join_symbol(variable, &mut selection), input);
         replay.finish();
         let (solver, count) = replay.restore(right_point);
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
         assert!(std::ptr::eq(&*solver.arm_entry_z3.desired[0].exp, exp));
-        assert_eq!(solver.finite_prefix.as_ref().unwrap().test_inputs(output), None);
-        assert!(solver.finite_prefix.as_ref().unwrap().test_users(input).is_empty());
+        let prefix = solver.finite_prefix.as_ref().unwrap();
+        assert_eq!(prefix.test_inputs(output), None);
+        assert_eq!(prefix.test_inputs(variable), None);
+        assert_eq!(prefix.test_inputs(complex), Some(&[guard, input][..]));
+        assert_eq!(prefix.test_users(input), [complex]);
+        let meta = &cache.events[4];
+        assert!(std::ptr::eq(
+            prefix.test_inputs(complex).unwrap().as_ptr(),
+            cache.inputs[meta.input_start..meta.input_end].as_ptr()
+        ));
+        assert!(solver.has_join_choice(complex));
+        let mut selection = solver.live_branch_selection(&Var(guard), true);
+        assert_eq!(solver.select_join_symbol(complex, &mut selection), input);
         replay.finish();
     }
 }
