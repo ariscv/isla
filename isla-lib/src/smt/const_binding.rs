@@ -96,12 +96,30 @@ impl<'ctx> ConstBinding<'ctx> {
     }
 
     pub(super) fn raw_ast(&self) -> Ast<'ctx> {
-        let z3_ast = self.replay_ast.get();
-        if z3_ast.is_null() {
-            return self.current_ast();
-        }
+        let z3_ast = self.raw_z3_ast();
         unsafe { Z3_inc_ref(self.ctx.z3_ctx, z3_ast) };
         Ast { ctx: self.ctx, z3_ast }
+    }
+
+    /// 借用重放句柄。调用方须保活绑定，且在使用期间不得触发绑定修改。
+    pub(super) fn raw_z3_ast(&self) -> Z3_ast {
+        let z3_ast = self.replay_ast.get();
+        if !z3_ast.is_null() {
+            return z3_ast;
+        }
+        let value = self.value.get();
+        assert!(!value.is_null(), "读取当前 AST 前必须翻译定义");
+        value
+    }
+
+    /// 借用已化简句柄。调用方须保活绑定，且在使用期间不得触发绑定修改。
+    pub(super) fn settled_z3_ast(&self) -> Option<Z3_ast> {
+        if self.pending.get() {
+            return None;
+        }
+        let value = self.value.get();
+        assert!(!value.is_null(), "读取当前 AST 前必须翻译定义");
+        Some(value)
     }
 
     pub(super) fn current_ast(&self) -> Ast<'ctx> {
@@ -270,6 +288,73 @@ mod tests {
         assert!(!binding.pending.get());
         assert_eq!(binding.raw_ast().z3_ast, raw.z3_ast);
         assert_eq!(binding.ast().z3_ast, value.z3_ast);
+    }
+
+    #[test]
+    fn translate_borrowed_vars_preserves_replay_settled_and_pending_semantics() {
+        use crate::bitvector::b64::B64;
+        use crate::smt::{Model, SmtDumpRequest, SmtResult, SourceLoc};
+
+        configure_tastic(Tactic::Qfaufbv);
+        let mut config = Config::new();
+        config.set_param_value("model", "true");
+        let ctx = Context::new(config);
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let [settled, pending, current_only, root] = std::array::from_fn(|_| solver.fresh());
+        solver.bind_constant(settled, ConstBinding::new(bv(4).mk_bvadd(&bv(5)), true, true));
+        solver.bind_constant(pending, ConstBinding::new(bv(1).mk_bvadd(&bv(2)).mk_bvadd(&bv(3)), true, true));
+        solver.bind_constant(current_only, ConstBinding::new(bv(2).mk_bvadd(&bv(3)).mk_bvadd(&bv(5)), true, false));
+        solver.bind_constant(root, ConstBinding::new(bv(173), false, false));
+        assert!(!solver.decls[&settled].pending.get());
+        assert!(solver.decls[&pending].pending.get());
+        assert!(solver.decls[&current_only].pending.get());
+
+        let var = |symbol| Box::new(Exp::Var(symbol));
+        let exp = Exp::Bvadd(
+            Box::new(Exp::Bvadd(var(pending), var(settled))),
+            Box::new(Exp::Bvadd(var(pending), var(current_only))),
+        );
+        let replayed = solver.translate_exp_with_replay(&exp, true);
+        let rebindings = [EntryRebinding::Constant(settled, bv(21))];
+        let rebound = solver.translate_exp_with_rebindings(&exp, true, &rebindings);
+        assert!(solver.decls[&pending].pending.get());
+        assert!(solver.decls[&current_only].pending.get());
+
+        let normal = solver.translate_exp_with_replay(&exp, false);
+        assert!(!solver.decls[&pending].pending.get());
+        assert!(!solver.decls[&current_only].pending.get());
+        let replayed_after_read = solver.translate_exp_with_replay(&exp, true);
+        let raw_pending = bv(1).mk_bvadd(&bv(2)).mk_bvadd(&bv(3));
+        let raw_current_only = bv(2).mk_bvadd(&bv(3)).mk_bvadd(&bv(5));
+        let expected_replay =
+            raw_pending.mk_bvadd(&bv(4).mk_bvadd(&bv(5))).mk_bvadd(&raw_pending.mk_bvadd(&raw_current_only));
+        assert_eq!(replayed.z3_ast, expected_replay.z3_ast);
+        assert_eq!(
+            rebound.z3_ast,
+            raw_pending.mk_bvadd(&bv(21)).mk_bvadd(&raw_pending.mk_bvadd(&raw_current_only)).z3_ast
+        );
+        assert_eq!(normal.z3_ast, bv(6).mk_bvadd(&bv(9)).mk_bvadd(&bv(6).mk_bvadd(&bv(10))).z3_ast);
+        assert_eq!(
+            replayed_after_read.z3_ast,
+            raw_pending.mk_bvadd(&bv(4).mk_bvadd(&bv(5))).mk_bvadd(&raw_pending.mk_bvadd(&bv(10))).z3_ast
+        );
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        let mut model = Model::new(&solver);
+        for (ast, expected) in [(replayed, 31), (rebound, 43), (normal, 31), (replayed_after_read, 31)] {
+            let value =
+                model.get_ast(ast, SmtDumpRequest::GetValues { expressions: vec![exp.clone()] }).unwrap().unwrap_exp();
+            assert_eq!(value, Exp::Bits64(B64::new(expected, 8)));
+        }
+        drop(model);
+
+        let owned_root = solver.translate_exp_with_replay(&Exp::Var(root), false);
+        let root_rebindings = [EntryRebinding::Constant(root, bv(187))];
+        let rebound_root = solver.translate_exp_with_rebindings(&Exp::Var(root), false, &root_rebindings);
+        drop(root_rebindings);
+        drop(solver);
+        assert_eq!(owned_root.get_numeral_u64().unwrap(), 173);
+        assert_eq!(rebound_root.get_numeral_u64().unwrap(), 187);
     }
 
     #[test]
