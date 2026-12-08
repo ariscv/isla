@@ -313,7 +313,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Exp::App(sym, ..) => function && *sym == symbol,
             _ => false,
         };
-        for (&sym, binding) in &self.decls {
+        for &(sym, ref binding) in self.decls.iter() {
             if binding.is_deferred() && binding.deferred_exp().subexpressions().any(references) {
                 self.translate_deferred_bindings(sym);
             }
@@ -917,6 +917,43 @@ mod tests {
         assert!(matches!(&*selector, Ite(..)));
         drop(selector);
         assert!(source.upgrade().is_none());
+    }
+
+    #[test]
+    fn projected_siblings_reuse_constant_symbols() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut parent = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = parent.define_const(smtlib::bits64(2, 8), info);
+        let t = parent.fresh();
+        let y = parent.fresh();
+        let base = parent.arm_entry_checkpoint();
+
+        let add = |input, offset| Bvadd(Box::new(Var(input)), Box::new(smtlib::bits64(offset, 8)));
+        let define = |symbol, exp| Arc::new(Event::Smt(Def::DefineConst(symbol, exp), DefAttrs::default(), info));
+        let events = [define(t, add(x, 1)), define(y, add(t, 1)), define(t, add(x, 3)), define(y, add(t, 1))];
+        let mut blocks = error_snapshot::SnapshotBlocks::default();
+        let mut point = |mask| {
+            let mut trace = Trace::new();
+            trace.checkpoints = base.num;
+            trace.tail = Arc::clone(&base.trace);
+            trace.projected = Some(blocks.project(&events, &[mask]).unwrap());
+            trace.checkpoint(base.next_var)
+        };
+        let left = point(0b0011);
+        let right = point(0b1100);
+
+        let mut replay = ArmReplay::new(&ctx);
+        let initial_translations = ARM_ENTRY_CONST_TRANSLATIONS.get();
+        let observations = [left.clone(), right, left].map(|point| {
+            let (solver, count) = replay.restore(point);
+            let value = solver.structural_i128(y);
+            let translations = ARM_ENTRY_CONST_TRANSLATIONS.get() - initial_translations;
+            replay.finish();
+            (count, value, translations)
+        });
+        assert_eq!(observations, [(3, Some(4), 3), (2, Some(6), 5), (2, Some(4), 7)]);
     }
 
     #[test]

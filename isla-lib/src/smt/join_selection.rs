@@ -425,7 +425,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(super) fn freeze_join_metadata(&self, symbol: Sym, references: impl Fn(&Exp<Sym>) -> bool, replacing: bool) {
-        for (&dependent, binding) in &self.decls {
+        for &(dependent, ref binding) in self.decls.iter() {
             if let Some(Relation::Deferred(relation)) = &binding.join.relation {
                 if relation.value.get().is_none() && relation.exp.subexpressions().any(&references) {
                     self.resolve_choice_relation(dependent, ChoiceInputs::default());

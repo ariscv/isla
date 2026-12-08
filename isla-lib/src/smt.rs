@@ -55,7 +55,6 @@ use z3_sys::*;
 use std::time::{Duration, Instant};
 
 use std::cell::{Cell, RefCell};
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryInto;
 use std::error::Error as StdError;
@@ -1784,10 +1783,12 @@ macro_rules! z3_float_binary_op {
 mod arithmetic;
 mod arm_replay;
 mod const_binding;
+mod decl_table;
 mod join_selection;
 mod loop_exit;
 pub(crate) use arm_replay::{ArmEntry, ArmReplay};
 use const_binding::ConstBinding;
+use decl_table::DeclTable;
 pub(crate) use join_selection::BranchSelection;
 pub(crate) use loop_exit::LoopExitSlice;
 pub mod rewrite;
@@ -2550,7 +2551,7 @@ pub struct Solver<'ctx, B> {
     next_var: u32,
     def_attrs: DefAttrs,
     cycles: i128,
-    decls: HashMap<Sym, ConstBinding<'ctx>>,
+    decls: DeclTable<'ctx>,
     sail_bitvectors: HashSet<Sym>,
     func_decls: HashMap<Sym, FuncDecl<'ctx>>,
     enums: Enums<'ctx>,
@@ -3564,7 +3565,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 def_attrs: DefAttrs::default(),
                 cycles: 0,
                 trace: Trace::new(),
-                decls: HashMap::new(),
+                decls: DeclTable::default(),
                 sail_bitvectors: HashSet::new(),
                 func_decls: HashMap::new(),
                 enums: Enums::new(ctx),
@@ -4224,20 +4225,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn bind_constant(&mut self, sym: Sym, binding: ConstBinding<'ctx>) {
-        let previous = match self.decls.entry(sym) {
-            Entry::Vacant(slot) => {
-                slot.insert(binding);
-                if self.tracks_declarations() {
-                    self.declaration_undo.ops.push(DeclarationUndoOp::RemoveConstant(sym));
-                }
-                return;
+        let Err(binding) = self.decls.try_insert(sym, binding) else {
+            if self.tracks_declarations() {
+                self.declaration_undo.ops.push(DeclarationUndoOp::RemoveConstant(sym));
             }
-            Entry::Occupied(_) => {
-                // 冻结时需要读取完整声明表，释放槽位借用后再替换旧绑定。
-                self.freeze_arm_entry_binding(sym, false);
-                std::mem::replace(self.decls.get_mut(&sym).unwrap(), binding)
-            }
+            return;
         };
+        // 冻结时读取完整声明表，随后原位替换旧绑定。
+        self.freeze_arm_entry_binding(sym, false);
+        let previous = std::mem::replace(self.decls.get_mut(&sym).unwrap(), binding);
         // 改绑可能改变缓冲断言的含义，清除已有见证。
         self.invalidate_deferred_prefix();
         self.knowledge.constrain();
