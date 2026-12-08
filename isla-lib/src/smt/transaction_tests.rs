@@ -1784,6 +1784,79 @@ fn smt_savepoint_snapshots_only_declaration_changes_and_restores_nested_rebindin
     assert!(!solver.is_sail_bitvector(added));
 }
 
+#[test]
+fn sparse_constant_bindings_restore_through_nested_savepoints() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [zero, high, other] = [0, u32::MAX, 4096].map(Sym::from_u32);
+    let bind = |solver: &mut Solver<B64>, sym, value| {
+        solver.bind_constant(sym, ConstBinding::new(Ast::mk_bv_u64(solver.ctx, 8, value), false, false));
+    };
+    let values = |solver: &mut Solver<B64>| {
+        [zero, high, other].map(|sym| solver.decls.contains_key(&sym).then(|| solver.structural_i128(sym).unwrap()))
+    };
+
+    bind(&mut solver, zero, 3);
+    let outer = solver.start_transaction();
+    bind(&mut solver, high, 9);
+    bind(&mut solver, zero, 5);
+    let inner = solver.start_transaction();
+    bind(&mut solver, high, 7);
+    bind(&mut solver, other, 11);
+    assert_eq!(values(&mut solver), [Some(5), Some(7), Some(11)]);
+    assert_eq!(solver.decls.len(), 3);
+    assert_eq!(solver.decls.page_allocations(), (1, 2, 7));
+
+    solver.rollback_transaction(inner);
+    assert_eq!(values(&mut solver), [Some(5), Some(9), None]);
+    assert_eq!(solver.decls.len(), 2);
+    assert_eq!(solver.decls.page_allocations(), (1, 1, 4));
+
+    solver.rollback_transaction(outer);
+    assert_eq!(values(&mut solver), [Some(3), None, None]);
+    assert_eq!(solver.decls.len(), 1);
+    assert_eq!(solver.decls.page_allocations(), (1, 0, 0));
+}
+
+#[test]
+fn sparse_constant_pages_are_reclaimed_after_each_rollback() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let bind = |solver: &mut Solver<B64>, id| {
+        solver.bind_constant(Sym::from_u32(id), ConstBinding::new(Ast::mk_bv_u64(solver.ctx, 8, 1), false, false));
+    };
+
+    let inline = solver.start_transaction();
+    for page in 0..8 {
+        bind(&mut solver, page << 8);
+    }
+    solver.rollback_transaction(inline);
+    assert_eq!(solver.decls.len(), 0);
+    assert_eq!(solver.decls.page_allocations(), (8, 0, 0));
+
+    for id in [2048, 1 << 14, 1 << 20, 1 << 26, u32::MAX - 255] {
+        let outer = solver.start_transaction();
+        bind(&mut solver, id);
+        assert_eq!(solver.decls.page_allocations(), (8, 1, 4));
+
+        let inner = solver.start_transaction();
+        bind(&mut solver, id + 1);
+        bind(&mut solver, id ^ 256);
+        assert_eq!(solver.decls.page_allocations(), (8, 2, 4));
+        solver.rollback_transaction(inner);
+        assert_eq!(solver.decls.page_allocations(), (8, 1, 4));
+        assert_eq!(solver.structural_i128(Sym::from_u32(id)), Some(1));
+        assert!(!solver.decls.contains_key(&Sym::from_u32(id + 1)));
+        assert!(!solver.decls.contains_key(&Sym::from_u32(id ^ 256)));
+
+        solver.rollback_transaction(outer);
+        assert_eq!(solver.decls.len(), 0);
+        assert_eq!(solver.decls.page_allocations(), (8, 0, 0));
+    }
+}
+
 fn arm_error_snapshot_fixture() -> (Checkpoint<B64>, Checkpoint<B64>, Sym) {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

@@ -440,9 +440,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let undo = &mut self.declaration_undo;
         while undo.len() > len {
             match undo.ops.pop().unwrap() {
-                DeclarationUndoOp::RemoveConstant(sym) => restore_binding(&mut self.decls, sym, None),
+                DeclarationUndoOp::RemoveConstant(sym) => self.decls.pop(sym),
                 DeclarationUndoOp::RestoreConstant(sym) => {
-                    restore_binding(&mut self.decls, sym, Some(undo.constants.pop().unwrap()));
+                    *self.decls.get_mut(&sym).unwrap() = undo.constants.pop().unwrap();
                 }
                 DeclarationUndoOp::RemoveFunction(sym) => restore_binding(&mut self.func_decls, sym, None),
                 DeclarationUndoOp::RestoreFunction(sym) => {
@@ -469,7 +469,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             crate::executor::stats::region_cost::count(
                 crate::executor::stats::region_cost::Category::Release,
                 self.decls.len() + self.func_decls.len() + self.sail_bitvectors.len(),
-                self.decls.capacity() * std::mem::size_of::<(Sym, ConstBinding<'ctx>)>(),
+                self.decls.heap_bytes(),
             );
         }
 
@@ -1448,11 +1448,14 @@ impl<B: BV> Solver<'_, B> {
     ) -> crate::executor::stats::memory_stats::SolverMemory {
         use crate::executor::stats::memory_stats::{event_heap_bytes, exp_heap_bytes, map_bytes, SolverMemory};
         use std::mem::{size_of, size_of_val};
-        let mut layers = vec![
-            serde_json::json!({"layer":0,"decls_capacity":self.decls.capacity(),"sail_bitvectors_capacity":self.sail_bitvectors.capacity(),"func_decls_capacity":self.func_decls.capacity()}),
-        ];
+        let mut layers = vec![serde_json::json!({
+            "layer": 0,
+            "decls_capacity": self.decls.capacity(),
+            "sail_bitvectors_capacity": self.sail_bitvectors.capacity(),
+            "func_decls_capacity": self.func_decls.capacity(),
+        })];
         let mut bytes = size_of_val(self)
-            + map_bytes::<Sym, ConstBinding>(self.decls.capacity())
+            + self.decls.heap_bytes()
             + self.sail_bitvectors.capacity() * size_of::<Sym>()
             + map_bytes::<Sym, FuncDecl>(self.func_decls.capacity());
         let mut models = usize::from(self.stashed_model.is_some());
