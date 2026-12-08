@@ -529,7 +529,11 @@ impl<'ctx> Ast<'ctx> {
             {
                 // Z3 5.4 的 expr_safe_replace 不检查取消。复用逐节点代入，量词仍交给 Z3 处理绑定。
                 let replacements: Vec<_> = old.iter().copied().zip(new.iter().copied()).collect();
-                let mut dependencies = rewrites::InputDependencies::new(old.iter().copied().enumerate());
+                // self 持有的根活过下方的一次性改写表。
+                let mut dependencies = rewrites::InputDependencies::with_root_lifetime(
+                    old.iter().copied().enumerate(),
+                    rewrites::RootLifetime::OutlivesCache,
+                );
                 return rewrites::SubgraphRewrites::new(self.ctx)
                     .substitute(self, &replacements, &mut dependencies, false)
                     .map(|(ast, _)| ast);

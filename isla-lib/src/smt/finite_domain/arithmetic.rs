@@ -1015,7 +1015,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 serde_json::json!({"kind":"loop_refutation_roots", "window":window, "start":start, "count":ordinary - start})
             );
         }
-        // 准备被取消或跳过断言时，依赖索引可能已记录子项。先销毁索引再释放断言根。
+        // 准备被取消或跳过断言时，依赖索引可能已记录子项。
+        // 断言根与守卫根须活过依赖索引及下方的 subgraphs，供二者借用原始节点。
         let mut assertion_roots = Vec::new();
         let mut facts = None;
         let mut dependencies: Option<(HashSet<usize>, rewrites::InputDependencies)> = None;
@@ -1062,6 +1063,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let (reachable, required) = root.input_sets(batch_refutation);
                 let dependencies = rewrites::InputDependencies::with_required(
                     reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast, required.contains(&i))),
+                    rewrites::RootLifetime::OutlivesCache,
                 );
                 (reachable, dependencies)
             });
@@ -1152,6 +1154,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let replacements: Vec<_> = anchors.iter().copied().zip(values.iter().copied()).collect();
             let mut local_replacements = HashMap::new();
             let rewrites = prefix.index.rewrites.for_assertion(true);
+            // 绑定根每轮释放，共享改写表须持有入表的原始节点。
             let mut binding_dependencies =
                 rewrites::InputDependencies::new(free_replacements.iter().map(|&(from, _)| from).enumerate());
             // 派生输入必须满足其定义。先用同组自由输入检查绑定，矛盾组无需访问路径断言。

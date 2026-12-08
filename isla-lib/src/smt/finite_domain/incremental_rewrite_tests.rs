@@ -271,14 +271,18 @@ fn joint_substitution_keeps_descendants_of_optional_anchors() {
     let both = [(x.z3_ast, one.z3_ast), (parent.z3_ast, two.z3_ast)];
     let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
 
-    let mut required =
-        rewrites::InputDependencies::with_required([(0, x.z3_ast, true), (1, parent.z3_ast, true)].into_iter());
+    let mut required = rewrites::InputDependencies::with_required(
+        [(0, x.z3_ast, true), (1, parent.z3_ast, true)].into_iter(),
+        rewrites::RootLifetime::MayDropBeforeCache,
+    );
     assert_eq!(required.mask(root.z3_ast, ctx.z3_ctx), Some(2));
     let (actual, _) = subgraphs.substitute(&root, &both, &mut required, false).unwrap();
     assert_eq!(actual.z3_ast, two.mk_eq(&y).z3_ast);
 
-    let mut optional =
-        rewrites::InputDependencies::with_required([(0, x.z3_ast, true), (1, parent.z3_ast, false)].into_iter());
+    let mut optional = rewrites::InputDependencies::with_required(
+        [(0, x.z3_ast, true), (1, parent.z3_ast, false)].into_iter(),
+        rewrites::RootLifetime::MayDropBeforeCache,
+    );
     assert_eq!(optional.mask(root.z3_ast, ctx.z3_ctx), Some(3));
     let (actual, _) = subgraphs.substitute(&root, &both[..1], &mut optional, false).unwrap();
     assert_eq!(actual.z3_ast, root.substitute(&x, &one).unwrap().z3_ast);
@@ -971,7 +975,10 @@ fn joint_rewrites_keep_shared_descendants_across_the_old_cache_limit() {
     let shared = &level[0];
     let roots: Vec<_> = (1..=3).map(|i| shared.mk_eq(&Ast::mk_bv_u64(&ctx, 32, i))).collect();
     let replacements = [(input.z3_ast, value.z3_ast)];
-    let mut dependencies = rewrites::InputDependencies::new([(0, input.z3_ast)].into_iter());
+    let mut dependencies = rewrites::InputDependencies::with_root_lifetime(
+        [(0, input.z3_ast)].into_iter(),
+        rewrites::RootLifetime::OutlivesCache,
+    );
     let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
     let mut expected_residual = Ast::mk_bool(&ctx, true);
     let mut actual_residual = expected_residual.clone();
@@ -1049,6 +1056,41 @@ fn subgraph_substitution_reuses_ordered_arguments_across_values() {
 }
 
 #[test]
+fn subgraph_substitution_borrows_proof_roots_and_shared_children() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let x = solver.translate_exp(&Var(symbol));
+    let seven = Ast::mk_bv_u64(&ctx, 8, 7);
+    let sum = x.mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 1));
+    let roots = [8, 9].map(|n| sum.mk_eq(&Ast::mk_bv_u64(&ctx, 8, n)));
+    drop(sum);
+    let mut dependencies = rewrites::InputDependencies::with_root_lifetime(
+        [(0, x.z3_ast)].into_iter(),
+        rewrites::RootLifetime::OutlivesCache,
+    );
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+
+    let mut retained = Vec::new();
+    let mut rebuilt = Vec::new();
+    for (root, value) in [(&roots[0], &seven), (&roots[1], &seven), (&roots[0], &x)] {
+        let before = SUBGRAPH_REBUILDS.get();
+        let pairs = [(x.z3_ast, value.z3_ast)];
+        let (actual, truth) = subgraphs.substitute(root, &pairs, &mut dependencies, false).unwrap();
+        retained.push(subgraphs.retained_ast_count());
+        rebuilt.push(SUBGRAPH_REBUILDS.get() - before);
+        let expected = unsafe { Z3_substitute(ctx.z3_ctx, root.z3_ast, 1, &x.z3_ast, &value.z3_ast) };
+        assert_eq!(actual.z3_ast, expected);
+        assert_eq!(truth, None);
+        if value.z3_ast == x.z3_ast {
+            assert_eq!(actual.z3_ast, root.z3_ast);
+        }
+    }
+    assert_eq!(rebuilt, [2, 1, 2]);
+    assert_eq!(retained, [4, 5, 5]);
+}
+
+#[test]
 fn subgraph_substitution_returns_an_owned_ast_after_indexes_drop() {
     for budget in [None, Some(2)] {
         let ctx = Context::new(native_config());
@@ -1082,6 +1124,44 @@ fn subgraph_substitution_returns_an_owned_ast_after_indexes_drop() {
         let difference = actual.mk_eq(&expected).mk_not();
         assert_eq!(unsafe { Z3_solver_check_assumptions(z3, solver.z3_solver, 1, &difference.z3_ast) }, Z3_L_FALSE);
     }
+}
+
+#[test]
+fn subgraph_substitution_retains_temporary_roots_and_hands_off_results() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let x = solver.translate_exp(&Var(symbol));
+    let (hit, scratch) = {
+        let seven = Ast::mk_bv_u64(&ctx, 8, 7);
+        let pairs = [(x.z3_ast, seven.z3_ast)];
+        let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+        subgraphs.set_remaining_budget(3);
+        let mut retained = Vec::new();
+        let mut rebuilt = Vec::new();
+        let mut substitute = |n| {
+            let root = x.mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 1)).mk_eq(&Ast::mk_bv_u64(&ctx, 8, n));
+            let mut dependencies = rewrites::InputDependencies::new([(0, x.z3_ast)].into_iter());
+            let before = SUBGRAPH_REBUILDS.get();
+            let (actual, truth) = subgraphs.substitute(&root, &pairs, &mut dependencies, false).unwrap();
+            retained.push(subgraphs.retained_ast_count());
+            rebuilt.push(SUBGRAPH_REBUILDS.get() - before);
+            assert_eq!(truth, None);
+            actual
+        };
+        drop(substitute(8));
+        let hit = substitute(8);
+        let scratch = substitute(9);
+        assert_eq!(rebuilt, [2, 0, 1]);
+        assert_eq!(retained, [6, 6, 6]);
+        (hit, scratch)
+    };
+    drop(x);
+
+    let sum = Ast::mk_bv_u64(&ctx, 8, 7).mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 1));
+    let [expected_hit, expected_scratch] = [8, 9].map(|n| sum.mk_eq(&Ast::mk_bv_u64(&ctx, 8, n)));
+    assert_eq!(hit.z3_ast, expected_hit.z3_ast);
+    assert_eq!(scratch.z3_ast, expected_scratch.z3_ast);
 }
 
 #[test]
