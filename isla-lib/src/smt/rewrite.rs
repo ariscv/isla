@@ -95,6 +95,18 @@ pub(super) unsafe fn is_bitvector_numeral(ctx: Z3_context, node: Z3_ast) -> bool
     application(ctx, node).is_some_and(|(_, kind)| kind == DeclKind::BNUM as u32)
 }
 
+/// 返回截取的操作数、低位索引和高位索引。
+pub(super) unsafe fn extract_bitfield(ctx: Z3_context, ast: Z3_ast) -> Option<(Z3_ast, u32, u32)> {
+    let (app, kind) = application(ctx, ast)?;
+    if kind != DeclKind::EXTRACT as u32 {
+        return None;
+    }
+    let decl = Z3_get_app_decl(ctx, app);
+    let hi = u32::try_from(Z3_get_decl_int_parameter(ctx, decl, 0)).unwrap();
+    let lo = u32::try_from(Z3_get_decl_int_parameter(ctx, decl, 1)).unwrap();
+    Some((Z3_get_app_arg(ctx, app, 0), lo, hi))
+}
+
 impl<'ctx> Ast<'ctx> {
     pub(super) fn rewrite_decl_kind(&self) -> Option<u32> {
         unsafe { application(self.ctx.z3_ctx, self.z3_ast).map(|(_, kind)| kind) }
