@@ -4891,7 +4891,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .map(|group| query.select_obligation_group(group));
         if let Some(selection) = &selection {
             assumptions.pop().unwrap();
-            assumptions.extend(selection.iter().map(|term| term.z3_ast));
+            assumptions.extend(selection.assumptions.iter().map(|term| term.z3_ast));
         }
         let native_assumptions = query.assumptions(&assumptions);
         let augmented;
@@ -4910,7 +4910,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             depth0.finish(native.unwrap_or(Z3_L_UNDEF));
         }
         let z3_result = match native {
-            Ok(result) => result,
+            Ok(result) => {
+                if let Some(selection) = selection.as_ref().filter(|_| result != Z3_L_TRUE) {
+                    query.deactivate_selectors(&selection.selectors);
+                }
+                result
+            }
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 if let Some(profile) = budget_profile {
                     profile.finish(Z3_L_UNDEF);

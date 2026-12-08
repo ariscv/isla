@@ -1063,20 +1063,24 @@ fn exit_obligations_check_groups_until_an_earlier_violation_is_sat() {
 }
 
 #[test]
-fn exit_obligations_continue_after_recoverable_unknown() {
+fn exit_obligations_propagate_four_group_results() {
     configure_tastic(Tactic::Qfaufbv);
     let info = SourceLoc::unknown();
-    for (validation, counterexample, queries, selectors) in
-        [(false, true, 2, &[16, 16][..]), (false, false, 3, &[16, 16, 16][..]), (true, true, 1, &[16][..])]
-    {
+    for (validation, counterexample, first, expected, selectors) in [
+        (false, None, None, Some(Unsat), &[16, 16, 16, 1][..]),
+        (false, Some(48), None, Some(Sat), &[16, 16, 16, 1][..]),
+        (false, Some(48), Some(Z3_L_UNDEF), Some(Sat), &[16, 16, 16, 1][..]),
+        (false, None, Some(Z3_L_UNDEF), None, &[16, 16, 16, 1][..]),
+        (true, Some(48), Some(Z3_L_UNDEF), None, &[16][..]),
+    ] {
         let mut config = Config::new();
         config.validation = validation;
         let ctx = Context::new(config);
         let mut solver = Solver::<B64>::new(&ctx);
-        let conditions: Vec<_> = (0..48)
+        let conditions: Vec<_> = (0..49)
             .map(|index| {
                 let condition = Exp::Var(solver.declare_const(Ty::Bool, info));
-                if index != 16 || !counterexample {
+                if Some(index) != counterexample {
                     solver.assert(condition.clone());
                 }
                 condition
@@ -1090,15 +1094,14 @@ fn exit_obligations_continue_after_recoverable_unknown() {
 
             let before = z3_timeout::test_query_count();
             // 第一组在选择子启用后注入 UNDEF，其余组执行真实查询。
-            let result =
-                test_queries::with_results([Some(Z3_L_UNDEF)], || solver.check_deferred_assertions(info)).unwrap();
-            if counterexample && !validation {
-                assert_eq!(result, Sat);
+            let result = test_queries::with_results([first], || solver.check_deferred_assertions(info)).unwrap();
+            if let Some(expected) = expected {
+                assert_eq!(result, expected);
             } else {
                 assert!(matches!(result, Error(SmtError::Z3Unknown(_))), "{result:?}");
             }
-            assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), 48);
-            assert_eq!(z3_timeout::test_query_count() - before, queries);
+            assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), 49);
+            assert_eq!(z3_timeout::test_query_count() - before, selectors.len());
             assert_eq!(query::take_test_obligation_selectors(), selectors);
             solver.rollback_transaction(root);
         });

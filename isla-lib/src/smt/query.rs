@@ -320,6 +320,11 @@ pub(super) struct QuerySolver<'ctx> {
     independent: bool,
 }
 
+pub(super) struct ObligationGroupSelection<'ctx> {
+    pub(super) assumptions: Vec<Ast<'ctx>>,
+    pub(super) selectors: Vec<Ast<'ctx>>,
+}
+
 const ARM_ERROR_BATCH_SIZE: usize = 64;
 
 pub(crate) struct ArmErrorQueries<'ctx, B> {
@@ -491,8 +496,18 @@ impl<'ctx> QuerySolver<'ctx> {
         unsafe { witness_shadow::owned_ast(ctx, Z3_mk_or(ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr())) }
     }
 
+    /// 一次性选择子固定为假后，其蕴含式恒真。
+    pub(super) fn deactivate_selectors(&self, selectors: &[Ast<'ctx>]) {
+        let ctx = self.ctx.z3_ctx;
+        for selector in selectors {
+            unsafe {
+                Z3_solver_assert(ctx, self.z3_solver, Z3_mk_not(ctx, selector.z3_ast));
+            }
+        }
+    }
+
     /// 每项通过独立的选择子单向启用。组内公共前提与选择子的析取共同作为假设。
-    pub(super) fn select_obligation_group(&self, target: &Ast<'ctx>) -> Vec<Ast<'ctx>> {
+    pub(super) fn select_obligation_group(&self, target: &Ast<'ctx>) -> ObligationGroupSelection<'ctx> {
         let (prefix, alternatives) = if target.rewrite_kind(DeclKind::AND) {
             let [prefix, alternatives]: [Ast; 2] = target.rewrite_args().try_into().ok().unwrap();
             (Some(prefix), alternatives)
@@ -507,7 +522,8 @@ impl<'ctx> QuerySolver<'ctx> {
         let selected = self.selector_disjunction(&selectors);
         #[cfg(test)]
         TEST_OBLIGATION_SELECTORS.with_borrow_mut(|groups| groups.push(selected.rewrite_args().len()));
-        prefix.into_iter().chain(std::iter::once(selected)).collect()
+        let assumptions = prefix.into_iter().chain(std::iter::once(selected)).collect();
+        ObligationGroupSelection { assumptions, selectors }
     }
 
     fn check_arm_error<B: BV>(&self, verifier: &Solver<B>, target: &Exp<Sym>, info: SourceLoc) -> SmtResult {
@@ -529,6 +545,9 @@ impl<'ctx> QuerySolver<'ctx> {
             }
         };
         let elapsed = started.elapsed();
+        if result != Z3_L_TRUE {
+            self.deactivate_selectors(std::slice::from_ref(&selector));
+        }
         verifier.slow_query_finish(slow, native, Some(target), info, result);
         match result {
             Z3_L_TRUE => Sat,
@@ -768,6 +787,104 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    fn native_assertions(ctx: &Context, solver: Z3_solver) -> Vec<Ast<'_>> {
+        let z3 = ctx.z3_ctx;
+        unsafe {
+            let assertions = Z3_solver_get_assertions(z3, solver);
+            Z3_ast_vector_inc_ref(z3, assertions);
+            let terms = (0..Z3_ast_vector_size(z3, assertions))
+                .map(|index| witness_shadow::owned_ast(ctx, Z3_ast_vector_get(z3, assertions, index)))
+                .collect();
+            Z3_ast_vector_dec_ref(z3, assertions);
+            terms
+        }
+    }
+
+    #[test]
+    fn obligation_groups_deactivate_each_old_selector_and_preserve_the_sat_model() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (first_result, conflict) in [(None, true), (Some(Z3_L_UNDEF), false)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let native = solver.z3_solver;
+            let [left, right, guard, violation] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+            let choices = Exp::Or(Box::new(Exp::Var(left)), Box::new(Exp::Var(right)));
+            solver.assert(if conflict { Exp::Not(Box::new(choices.clone())) } else { Exp::Var(left) });
+            let first = Exp::And(Box::new(Exp::Var(guard)), Box::new(choices));
+            let target = solver.translate_exp(&first);
+            let result = test_queries::with_results([first_result], || {
+                solver.check_sat_with_target(&first, info, QueryPurpose::ExitObligationGroup, Some(target))
+            });
+            assert_eq!(z3_timeout::last_solver_query(), (native as usize, 2));
+            if conflict {
+                assert_eq!(result, Unsat);
+            } else {
+                assert!(result.is_unknown(), "{result:?}");
+            }
+
+            let assertions = native_assertions(&ctx, native);
+            assert_eq!(assertions.len(), 5);
+            let inactive: Vec<_> = assertions[1..3]
+                .iter()
+                .map(|implies| {
+                    assert!(implies.rewrite_kind(DeclKind::IMPLIES));
+                    implies.rewrite_args()[0].mk_not()
+                })
+                .collect();
+            assert_eq!(assertions[3].z3_ast, inactive[0].z3_ast);
+            assert_eq!(assertions[4].z3_ast, inactive[1].z3_ast);
+
+            let choices = Exp::Or(Box::new(Exp::Var(violation)), Box::new(Exp::Not(Box::new(Exp::Var(guard)))));
+            let second = Exp::And(Box::new(Exp::Var(guard)), Box::new(choices));
+            let target = solver.translate_exp(&second);
+            assert_eq!(
+                solver.check_sat_with_target(&second, info, QueryPurpose::ExitObligationGroup, Some(target.clone())),
+                Sat
+            );
+            assert_eq!(z3_timeout::last_solver_query(), (native as usize, 2));
+            assert_eq!(native_assertions(&ctx, native).len(), 7);
+            assert_eq!(solver.cached_bool_value(&second).unwrap(), Some(true));
+            assert_eq!(
+                witness_shadow::verify_query_formulas(
+                    &ctx,
+                    native,
+                    &[target, inactive[0].clone(), inactive[1].clone()]
+                ),
+                [true, true, true]
+            );
+        }
+    }
+
+    #[test]
+    fn arm_error_deactivates_the_unsat_selector_and_preserves_the_next_sat_model() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut source = Solver::<B64>::new(&ctx);
+        let guard = Exp::Var(source.declare_const(Ty::Bool, info));
+        let dead = Exp::Not(Box::new(guard.clone()));
+        source.assert(guard.clone());
+        let mut replay = ArmErrorReplay::new(&ctx);
+        let point = source.checkpoint_snapshot();
+        let verifier = replay.restore(&point);
+        let query = source.query_from_assertions(&[]);
+        let native = query.z3_solver;
+        assert_eq!(query.check_arm_error(verifier, &dead, info), Unsat);
+        assert_eq!(z3_timeout::last_solver_query(), (native as usize, 1));
+        let assertions = native_assertions(&ctx, native);
+        assert_eq!(assertions.len(), 2);
+        assert!(assertions[0].rewrite_kind(DeclKind::IMPLIES));
+        let inactive = assertions[0].rewrite_args()[0].mk_not();
+        assert_eq!(assertions[1].z3_ast, inactive.z3_ast);
+
+        assert_eq!(query.check_arm_error(verifier, &guard, info), Sat);
+        assert_eq!(z3_timeout::last_solver_query(), (native as usize, 1));
+        assert_eq!(native_assertions(&ctx, native).len(), 3);
+        let guard = verifier.translate_exp(&guard);
+        assert_eq!(witness_shadow::verify_query_formulas(&ctx, native, &[guard, inactive]), [true, true]);
+    }
 
     // SMT配置在进程内固定；沿用隔离子进程测试，避免其他回归先选Qfaufbv。
     fn default_tactic_child(name: &str) -> bool {
