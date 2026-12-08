@@ -26,6 +26,171 @@ fn forall_eq<'ctx>(free: &Ast<'ctx>, local: &Ast<'ctx>) -> Ast<'ctx> {
 }
 
 #[test]
+fn shared_overlay_substitute_handles_parent_optional_and_identity_anchors() {
+    use crate::executor::program_control::CheckScope;
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [x, y] = std::array::from_fn(|_| solver.declare_bitvector(8, SourceLoc::unknown()));
+    let fun = solver.fresh();
+    solver.add(Def::DeclareFun(fun, vec![Ty::BitVec(8); 2], Ty::BitVec(8)));
+    let call = |left, right| solver.translate_exp(&App(fun, vec![left, right]));
+    let add_y = |left| Bvadd(Box::new(left), Box::new(Var(y)));
+    let parent = add_y(Var(x));
+    let root = call(parent.clone(), Var(x));
+    let parent_ast = solver.translate_exp(&parent);
+    let x_ast = solver.translate_exp(&Var(x));
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let mut deps = rewrites::InputDependencies::with_required(
+        [(0, parent_ast.z3_ast, false), (1, x_ast.z3_ast, true)].into_iter(),
+        rewrites::RootLifetime::OutlivesCache,
+    );
+    assert_eq!(deps.mask(parent_ast.z3_ast, ctx.z3_ctx), Some(3));
+    let shared = rewrites::SubgraphRewrites::new(&ctx);
+    let _scope = CheckScope::enter(true);
+    for (pairs, expected) in [
+        (vec![(parent_ast.z3_ast, two.z3_ast), (x_ast.z3_ast, one.z3_ast)], call(bits64(2, 8), bits64(1, 8))),
+        (vec![(x_ast.z3_ast, one.z3_ast)], call(add_y(bits64(1, 8)), bits64(1, 8))),
+        (vec![(parent_ast.z3_ast, parent_ast.z3_ast), (x_ast.z3_ast, one.z3_ast)], call(parent, bits64(1, 8))),
+    ] {
+        let (from, to): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
+        let actual = root.substitute_many_with_shared(&from, &to, &pairs, &deps, &shared).unwrap();
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        assert!(deps.result_slots().all(|slot| slot == (ptr::null_mut(), 0)));
+    }
+}
+
+#[test]
+fn shared_overlay_substitute_preserves_leaf_var_quantifier_and_cancel() {
+    use crate::executor::program_control::{interrupted, CheckScope, ProgramControl};
+    const NAME: &str = concat!(
+        "smt::finite_domain::incremental_rewrite_tests::",
+        "shared_overlay_substitute_preserves_leaf_var_quantifier_and_cancel"
+    );
+    // 程序中断处理器属于整个进程。
+    if std::env::var_os("ISLA_TEST_SHARED_OVERLAY_INTERRUPT_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("ISLA_TEST_SHARED_OVERLAY_INTERRUPT_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [x, local] = std::array::from_fn(|_| {
+        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+        solver.translate_exp(&Var(symbol))
+    });
+    let z3 = ctx.z3_ctx;
+    let bound = unsafe {
+        let sort = Z3_get_sort(z3, x.z3_ast);
+        witness_shadow::owned_ast(&ctx, Z3_mk_bound(z3, 0, sort))
+    };
+    let [one, seven, eight] = [1, 7, 8].map(|n| Ast::mk_bv_u64(&ctx, 8, n));
+    let quantified = forall_eq(&x, &local);
+    let replaced = forall_eq(&seven, &local);
+    let nested = x.mk_bvadd(&one).mk_eq(&eight).mk_and(&quantified);
+    let expected = seven.mk_bvadd(&one).mk_eq(&eight).mk_and(&replaced);
+    let mut deps = rewrites::InputDependencies::new([(0, x.z3_ast)].into_iter());
+    assert_eq!(deps.mask(quantified.z3_ast, z3), Some(u128::MAX));
+    let shared = rewrites::SubgraphRewrites::new(&ctx);
+    let from = [x.z3_ast];
+    let to = [seven.z3_ast];
+    let pairs = [(from[0], to[0])];
+    let replace =
+        |root: &Ast<'_>| root.substitute_many_with_shared(&from, &to, &pairs, &deps, &shared).map(|ast| ast.z3_ast);
+
+    for checks in [false, true] {
+        let _scope = CheckScope::enter(checks);
+        for (root, wanted) in [(&x, &seven), (&bound, &bound), (&quantified, &replaced), (&nested, &expected)] {
+            assert_eq!(replace(root), Some(wanted.z3_ast));
+        }
+    }
+    {
+        let _control = ProgramControl::install();
+        let _scope = CheckScope::enter(true);
+        SUBGRAPH_REBUILDS.set(0);
+        rewrites::AFTER_SUBGRAPH_REBUILD.set(Some(|shared_deps| {
+            assert!(shared_deps.result_slots().all(|slot| slot == (ptr::null_mut(), 0)));
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        }));
+        assert!(replace(&nested).is_none());
+        assert!(interrupted());
+        assert_eq!(SUBGRAPH_REBUILDS.get(), 1);
+        assert_eq!(nested.substitute_many_with_shared(&[], &[], &[], &deps, &shared).unwrap().z3_ast, nested.z3_ast);
+    }
+    assert!(deps.result_slots().all(|slot| slot == (ptr::null_mut(), 0)));
+    let _scope = CheckScope::enter(true);
+    rewrites::AFTER_SUBGRAPH_REBUILD.set(Some(|_| panic!("共享子图重建后的测试 panic")));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replace(&nested)));
+    let Err(payload) = panicked else { panic!("测试钩子必须触发 panic") };
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"共享子图重建后的测试 panic"));
+    assert!(deps.result_slots().all(|slot| slot == (ptr::null_mut(), 0)));
+    assert_eq!(replace(&nested), Some(expected.z3_ast));
+    assert!(deps.result_slots().all(|slot| slot == (ptr::null_mut(), 0)));
+}
+
+#[test]
+fn shared_overlay_substitute_reuses_indexed_subgraph_with_zero_shared_growth() {
+    use crate::executor::program_control::CheckScope;
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [x, y, z] = std::array::from_fn(|_| solver.declare_bitvector(8, SourceLoc::unknown()));
+    let p = solver.fresh();
+    solver.add(Def::DeclareFun(p, vec![Ty::BitVec(8)], Ty::BitVec(8)));
+    let outer = std::array::from_fn::<_, 2, _>(|_| {
+        let g = solver.fresh();
+        solver.add(Def::DeclareFun(g, vec![Ty::BitVec(8); 2], Ty::BitVec(8)));
+        g
+    });
+    let p = |arg| App(p, vec![arg]);
+    let px = solver.translate_exp(&p(Var(x)));
+    let py = solver.translate_exp(&p(Var(y)));
+    let x_ast = solver.translate_exp(&Var(x));
+    let z_ast = solver.translate_exp(&Var(z));
+    let seven = Ast::mk_bv_u64(&ctx, 8, 7);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let pairs = [(x_ast.z3_ast, seven.z3_ast), (z_ast.z3_ast, two.z3_ast)];
+    let mut deps = rewrites::InputDependencies::new([(0, x_ast.z3_ast), (1, z_ast.z3_ast)].into_iter());
+    assert_eq!(deps.mask(px.z3_ast, ctx.z3_ctx), Some(1));
+    assert_eq!(deps.mask(py.z3_ast, ctx.z3_ctx), Some(0));
+    let mut shared = rewrites::SubgraphRewrites::new(&ctx);
+    let _scope = CheckScope::enter(true);
+    for (i, arg, expected_arg, visits, rebuilds) in [(0, p(Var(y)), p(Var(y)), 1, 2), (1, Var(z), bits64(2, 8), 2, 1)] {
+        if i == 1 {
+            // 第二轮的共享子式只依赖 x，命中按有效代入项登记的改写。
+            shared.substitute(&px, &pairs[..1], &mut deps, false).unwrap();
+        }
+        let pairs = &pairs[..=i];
+        let (from, to): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
+        let gx = App(outer[i], vec![p(Var(x)), arg]);
+        let root = solver.translate_exp(&gx);
+        let expected = solver.translate_exp(&App(outer[i], vec![p(bits64(7, 8)), expected_arg]));
+        let masks = deps.cached_mask_count();
+        let sizes = deps.index_storage_sizes();
+        let retained = shared.retained_ast_count();
+        assert_eq!(retained, [0, 4][i]);
+        projection::AST_CHILDREN_VISITS.set(0);
+        SUBGRAPH_REBUILDS.set(0);
+        let actual = root.substitute_many_with_shared(&from, &to, pairs, &deps, &shared).unwrap();
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        assert_eq!(deps.cached_mask_count() - masks, 0);
+        assert_eq!(deps.index_storage_sizes(), sizes);
+        assert_eq!(shared.retained_ast_count() - retained, 0);
+        assert_eq!(projection::AST_CHILDREN_VISITS.get(), visits);
+        assert_eq!(SUBGRAPH_REBUILDS.get(), rebuilds);
+        assert!(deps.result_slots().all(|slot| slot == (ptr::null_mut(), 0)));
+    }
+}
+
+#[test]
 fn ast_as_app_unchecked_matches_z3_to_app_for_apps() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);

@@ -9,7 +9,7 @@ use std::mem::size_of;
 use std::num::NonZeroUsize;
 use witness_shadow::owned_ast;
 
-type Replacement = (Z3_ast, Z3_ast);
+pub(super) type Replacement = (Z3_ast, Z3_ast);
 #[derive(Clone, Copy)]
 struct Rebuilt {
     raw: Z3_ast,
@@ -475,6 +475,56 @@ impl DepNode {
             _ => panic!("无效的改写真值编码"),
         }
     }
+
+    fn substitute_leaf<'ctx>(
+        &self,
+        ctx: &'ctx Context,
+        replacements: &[Replacement],
+    ) -> Option<(Z3_ast, Option<Ast<'ctx>>)> {
+        unsafe {
+            if self.children_start == Self::OPAQUE && Z3_get_ast_kind(ctx.z3_ctx, self.ast) == AstKind::Quantifier {
+                let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
+                // 输入根保活量词及其子式。
+                let owned = Ast::substitute_many_native(ctx, self.ast, &from, &to)?;
+                let raw = owned.z3_ast;
+                Some((raw, (raw != self.ast).then_some(owned)))
+            } else {
+                Some((self.ast, None))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RewriteArguments {
+    inline: [Z3_ast; 8],
+    wide: Vec<Z3_ast>,
+}
+
+impl RewriteArguments {
+    fn prepare(
+        &mut self,
+        children: &[DepChild],
+        mut resolve: impl FnMut(usize) -> (Z3_ast, bool),
+    ) -> (&[Z3_ast], bool) {
+        let args = if children.len() <= self.inline.len() {
+            &mut self.inline[..children.len()]
+        } else {
+            self.wide.resize(children.len(), ptr::null_mut());
+            &mut self.wide[..]
+        };
+        let mut changed = false;
+        for (arg, &child) in args.iter_mut().zip(children) {
+            if let Some(index) = child.index() {
+                let (raw, child_changed) = resolve(index);
+                *arg = raw;
+                changed |= child_changed;
+            } else {
+                *arg = child.0;
+            }
+        }
+        (args, changed)
+    }
 }
 
 struct DirtyResults<'a> {
@@ -540,21 +590,31 @@ pub(super) enum RootLifetime {
 // 索引借用调用方持有的根及其子项。取模碰撞只多标记依赖，不漏掉实际的替换。
 pub(super) struct InputDependencies {
     anchors: ahash::AHashMap<Z3_ast, (u128, bool)>,
+    index: DependencyIndex,
+    root_lifetime: RootLifetime,
+}
+
+#[derive(Default)]
+struct DependencyIndex {
     nodes: ahash::AHashMap<Z3_ast, Option<NonZeroUsize>>,
     apps: Vec<DepNode>,
     children: Vec<DepChild>,
-    root_lifetime: RootLifetime,
 }
 
 impl InputDependencies {
     #[cfg(test)]
     pub(super) fn result_slots(&self) -> impl Iterator<Item = (Z3_ast, u8)> + '_ {
-        self.apps.iter().map(|node| (node.result_ast.get(), node.result_flags.get()))
+        self.index.apps.iter().map(|node| (node.result_ast.get(), node.result_flags.get()))
     }
 
     #[cfg(test)]
     pub(super) fn cached_mask_count(&self) -> usize {
-        self.nodes.len()
+        self.index.nodes.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn index_storage_sizes(&self) -> (usize, usize, usize) {
+        (self.index.nodes.len(), self.index.apps.len(), self.index.children.len())
     }
 
     pub(super) fn new(inputs: impl Iterator<Item = (usize, Z3_ast)>) -> Self {
@@ -578,24 +638,49 @@ impl InputDependencies {
             *mask |= arithmetic::input_bit(index);
             *always_replaced |= required;
         }
-        Self { anchors, nodes: Default::default(), apps: Vec::new(), children: Vec::new(), root_lifetime }
+        Self { anchors, index: DependencyIndex::default(), root_lifetime }
     }
 
     pub(super) fn mask(&mut self, root: Z3_ast, z3: Z3_context) -> Option<u128> {
-        let index = self.index(root, z3)?;
-        Some(index.map_or(0, |index| self.apps[index.get() - 1].mask))
+        let index = self.index.scan::<false>(root, z3, &self.anchors, None)?;
+        Some(index.map_or(0, |index| self.index.apps[index.get() - 1].mask))
     }
 
+    fn replacement_mask(&self, replacements: &[Replacement]) -> u128 {
+        replacements.iter().fold(0, |mask, (from, _)| mask | self.anchors[from].0)
+    }
+
+    fn replacements_for_mask(&self, replacements: &[Replacement], mask: u128) -> Vec<Replacement> {
+        replacements.iter().copied().filter(|(from, _)| self.anchors[from].0 & mask != 0).collect()
+    }
+
+    fn affected(&mut self, original: &Ast, replacements: &[Replacement]) -> Option<bool> {
+        let active = self.replacement_mask(replacements);
+        Some(self.mask(original.z3_ast, original.ctx.z3_ctx)? & active != 0)
+    }
+}
+
+impl DependencyIndex {
     // 外层 None 表示中断，内层 None 表示该节点的依赖掩码为零。
-    fn index(&mut self, root: Z3_ast, z3: Z3_context) -> Option<Option<NonZeroUsize>> {
-        if let Some(&index) = self.nodes.get(&root) {
+    fn scan<const OVERLAY: bool>(
+        &mut self,
+        root: Z3_ast,
+        z3: Z3_context,
+        anchors: &ahash::AHashMap<Z3_ast, (u128, bool)>,
+        shared: Option<&Self>,
+    ) -> Option<Option<NonZeroUsize>> {
+        let shared = OVERLAY.then(|| shared.expect("局部依赖扫描必须提供共享索引"));
+        let shared_nodes = shared.map(|index| &index.nodes);
+        let shared_apps = shared.map_or(&[][..], |index| index.apps.as_slice());
+        let offset = shared_apps.len();
+        if let Some(&index) = shared_nodes.and_then(|nodes| nodes.get(&root)).or_else(|| self.nodes.get(&root)) {
             return Some(index);
         }
         enum Step {
             Visit(Z3_ast),
             Merge(Z3_ast, u32, u128),
         }
-        let single_anchor = self.anchors.len() == 1;
+        let single_anchor = anchors.len() == 1;
         let mut pending = vec![Step::Visit(root)];
         let mut pending_children = Vec::new();
         let mut completed: Vec<Option<NonZeroUsize>> = Vec::new();
@@ -607,8 +692,12 @@ impl InputDependencies {
                 Step::Merge(node, arity, own_mask) => {
                     let first_index = completed.len() - arity as usize;
                     let indices = &completed[first_index..];
-                    let mask =
-                        indices.iter().flatten().fold(own_mask, |union, index| union | self.apps[index.get() - 1].mask);
+                    let mask = indices.iter().flatten().fold(own_mask, |union, index| {
+                        let index = index.get() - 1;
+                        let child =
+                            if OVERLAY && index < offset { &shared_apps[index] } else { &self.apps[index - offset] };
+                        union | child.mask
+                    });
                     let first_child = pending_children.len() - arity as usize;
                     let start = self.children.len();
                     if mask != 0 {
@@ -625,12 +714,17 @@ impl InputDependencies {
                     (self.nodes.entry(node), node, mask, start, arity)
                 }
                 Step::Visit(node) => {
+                    if let Some(&index) = shared_nodes.and_then(|nodes| nodes.get(&node)) {
+                        // 即使掩码为零，已有的共享记录也足以结束此子图的扫描。
+                        completed.push(index);
+                        continue;
+                    }
                     let entry = self.nodes.entry(node);
                     if let Entry::Occupied(entry) = &entry {
                         completed.push(*entry.get());
                         continue;
                     }
-                    let (mut mask, required) = self.anchors.get(&node).copied().unwrap_or_default();
+                    let (mut mask, required) = anchors.get(&node).copied().unwrap_or_default();
                     // 同时代入在命中的节点处结束。该锚点生效时，无需记录它后代的依赖。
                     let start = if mask != 0 && (required || single_anchor) {
                         0
@@ -668,21 +762,13 @@ impl InputDependencies {
                     result_truth: Cell::new(0),
                     result_flags: Cell::new(0),
                 });
-                NonZeroUsize::new(self.apps.len()).unwrap()
+                // 局部编号接在共享编号之后，共享边与局部边可使用相同的表示。
+                NonZeroUsize::new(offset + self.apps.len()).unwrap()
             });
             entry.insert(index);
             completed.push(index);
         }
         Some(completed.pop().expect("根节点必须已有依赖记录"))
-    }
-
-    fn replacement_mask(&self, replacements: &[Replacement]) -> u128 {
-        replacements.iter().fold(0, |mask, (from, _)| mask | self.anchors[from].0)
-    }
-
-    fn affected(&mut self, original: &Ast, replacements: &[Replacement]) -> Option<bool> {
-        let active = self.replacement_mask(replacements);
-        Some(self.mask(original.z3_ast, original.ctx.z3_ctx)? & active != 0)
     }
 }
 
@@ -718,6 +804,119 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         self.asts.retained_count()
     }
 
+    pub(super) fn substitute_once(
+        &self,
+        original: &Ast<'ctx>,
+        replacements: &[Replacement],
+        shared_deps: &InputDependencies,
+    ) -> Option<Ast<'ctx>> {
+        let ctx = original.ctx;
+        let z3 = ctx.z3_ctx;
+        let active = shared_deps.replacement_mask(replacements);
+        let shared = &shared_deps.index;
+        let mut local = DependencyIndex::default();
+        let root_index = local.scan::<true>(original.z3_ast, z3, &shared_deps.anchors, Some(shared))?;
+        let offset = shared.apps.len();
+        let dependency = |index: usize| {
+            if index < offset {
+                (&shared.apps[index], shared.children.as_slice())
+            } else {
+                (&local.apps[index - offset], local.children.as_slice())
+            }
+        };
+        let Some(root_index) = root_index.map(|index| index.get() - 1).filter(|&i| dependency(i).0.mask & active != 0)
+        else {
+            return (!stopping()).then(|| original.clone());
+        };
+
+        enum Step {
+            Visit(usize),
+            Rebuild(usize),
+        }
+        let table_indices = &self.by_fold[0];
+        let full_table = table_indices.get(replacements).copied();
+        let mut groups = ahash::AHashMap::new();
+        // 每个临时改写结果由本次调用拥有。共享节点的 Cell 全程保持原状。
+        let mut results: ahash::AHashMap<usize, (Z3_ast, Option<Ast<'ctx>>)> = ahash::AHashMap::new();
+        let mut args = RewriteArguments::default();
+        let mut pending = vec![Step::Visit(root_index)];
+        while let Some(step) = pending.pop() {
+            if stopping() {
+                return None;
+            }
+            let (index, raw, owned) = match step {
+                Step::Visit(index) => {
+                    if results.contains_key(&index) {
+                        continue;
+                    }
+                    let (node, edges) = dependency(index);
+                    // 即使是恒等替换，也在命中锚点时结束遍历。
+                    if let Some(&(_, to)) = replacements.iter().find(|&&(from, _)| from == node.ast) {
+                        results.insert(index, (to, None));
+                        continue;
+                    }
+                    if index < offset && !table_indices.is_empty() {
+                        let mask = node.mask & active;
+                        let table = if mask == active {
+                            full_table
+                        } else {
+                            *groups.entry(mask).or_insert_with(|| {
+                                let relevant = shared_deps.replacements_for_mask(replacements, mask);
+                                table_indices.get(&relevant).copied()
+                            })
+                        };
+                        if let Some(cached) = table.and_then(|i| self.tables[i].get(&node.ast)) {
+                            results.insert(index, (cached.raw, None));
+                            continue;
+                        }
+                    }
+                    if node.num_args != 0 {
+                        pending.push(Step::Rebuild(index));
+                        pending.extend(
+                            node.children(edges)
+                                .iter()
+                                .filter_map(|child| child.index())
+                                .filter(|&i| dependency(i).0.mask & active != 0)
+                                .map(Step::Visit),
+                        );
+                        continue;
+                    }
+                    let (raw, owned) = node.substitute_leaf(ctx, replacements)?;
+                    (index, raw, owned)
+                }
+                Step::Rebuild(index) => {
+                    let (node, edges) = dependency(index);
+                    let (args, changed) = args.prepare(node.children(edges), |child| {
+                        let child_ast = dependency(child).0;
+                        if let Some(&(raw, _)) = results.get(&child) {
+                            (raw, raw != child_ast.ast)
+                        } else {
+                            assert_eq!(child_ast.mask & active, 0, "受影响的子项必须已有改写结果");
+                            (child_ast.ast, false)
+                        }
+                    });
+                    let owned = changed.then(|| unsafe {
+                        let raw = Z3_update_term(z3, node.ast, node.num_args, args.as_ptr());
+                        owned_ast(ctx, raw)
+                    });
+                    (index, owned.as_ref().map_or(node.ast, |ast| ast.z3_ast), owned)
+                }
+            };
+            results.insert(index, (raw, owned));
+            #[cfg(test)]
+            {
+                SUBGRAPH_REBUILDS.set(SUBGRAPH_REBUILDS.get() + 1);
+                if let Some(hook) = AFTER_SUBGRAPH_REBUILD.take() {
+                    hook(shared_deps);
+                }
+            }
+        }
+        (!stopping()).then(|| {
+            let (raw, owned) = results.remove(&root_index).expect("受影响的根必须已有改写结果");
+            owned.unwrap_or_else(|| unsafe { owned_ast(ctx, raw) })
+        })
+    }
+
     pub(super) fn substitute(
         &mut self,
         original: &Ast<'ctx>,
@@ -731,9 +930,10 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         let root = original.z3_ast;
         let active = dependencies.replacement_mask(replacements);
         let root_index = dependencies
-            .index(root, z3)?
+            .index
+            .scan::<false>(root, z3, &dependencies.anchors, None)?
             .map(|index| index.get() - 1)
-            .filter(|&index| dependencies.apps[index].mask & active != 0);
+            .filter(|&index| dependencies.index.apps[index].mask & active != 0);
         let Some(root_index) = root_index else {
             return (!stopping()).then(|| (original.clone(), None));
         };
@@ -750,11 +950,11 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         }
         let retain_original = dependencies.root_lifetime == RootLifetime::MayDropBeforeCache;
         let mut groups = ahash::AHashMap::new();
-        let apps = &dependencies.apps;
+        let apps = &dependencies.index.apps;
+        let edges = &dependencies.index.children;
         let mut results = DirtyResults { z3, apps, dirty: Vec::new() };
         let mut pending = vec![Step::Visit(root_index)];
-        let mut inline_args = [ptr::null_mut(); 8];
-        let mut wide_args = Vec::new();
+        let mut args = RewriteArguments::default();
         while let Some(step) = pending.pop() {
             if stopping() {
                 return None;
@@ -774,11 +974,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                     let table = single_table.or_else(|| {
                         let mask = dependency.mask & active;
                         *groups.entry(mask).or_insert_with(|| {
-                            let local = replacements
-                                .iter()
-                                .copied()
-                                .filter(|(from, _)| dependencies.anchors[from].0 & mask != 0)
-                                .collect::<Vec<_>>();
+                            let local = dependencies.replacements_for_mask(replacements, mask);
                             match table_indices.entry(local) {
                                 Entry::Occupied(entry) => Some(*entry.get()),
                                 Entry::Vacant(entry) if self.remaining > entry.key().len() => {
@@ -802,7 +998,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                     }
                     if dependency.num_args != 0 {
                         pending.push(Step::Rebuild(index, table));
-                        for child in dependency.children(&dependencies.children) {
+                        for child in dependency.children(edges) {
                             if let Some(child_index) = child.index() {
                                 if apps[child_index].mask & active != 0 {
                                     pending.push(Step::Visit(child_index));
@@ -811,47 +1007,23 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                         }
                         continue;
                     }
-                    let (raw, owned) = unsafe {
-                        if dependency.children_start == DepNode::OPAQUE
-                            && Z3_get_ast_kind(z3, node) == AstKind::Quantifier
-                        {
-                            let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
-                            // 输入根保活量词及其子式。
-                            let owned = Ast::substitute_many_native(original.ctx, node, &from, &to)?;
-                            let raw = owned.z3_ast;
-                            (raw, (raw != node).then_some(owned))
-                        } else {
-                            (node, None)
-                        }
-                    };
+                    let (raw, owned) = dependency.substitute_leaf(original.ctx, replacements)?;
                     (index, table, Rebuilt { raw, truth: None }, owned)
                 }
                 Step::Rebuild(index, table) => unsafe {
                     let dependency = &apps[index];
                     let node = dependency.ast;
-                    let children = dependency.children(&dependencies.children);
-                    let args = if children.len() <= inline_args.len() {
-                        &mut inline_args[..children.len()]
-                    } else {
-                        wide_args.resize(children.len(), ptr::null_mut());
-                        &mut wide_args[..]
-                    };
-                    let mut changed = false;
-                    for (arg, &child) in args.iter_mut().zip(children) {
-                        if let Some(child_index) = child.index() {
-                            let child = &apps[child_index];
-                            let raw = child.result_ast.get();
-                            if raw.is_null() {
-                                assert_eq!(child.mask & active, 0, "受影响的子项必须已有改写结果");
-                                *arg = child.ast;
-                            } else {
-                                *arg = raw;
-                                changed |= child.result_flags.get() & DepNode::FLAG_CHANGED != 0;
-                            }
+                    let children = dependency.children(edges);
+                    let (args, changed) = args.prepare(children, |child_index| {
+                        let child = &apps[child_index];
+                        let raw = child.result_ast.get();
+                        if raw.is_null() {
+                            assert_eq!(child.mask & active, 0, "受影响的子项必须已有改写结果");
+                            (child.ast, false)
                         } else {
-                            *arg = child.0;
+                            (raw, child.result_flags.get() & DepNode::FLAG_CHANGED != 0)
                         }
-                    }
+                    });
                     let count = dependency.num_args;
                     let truth = if fold {
                         let mut kind = dependency.fold_op.get();
