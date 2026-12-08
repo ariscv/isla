@@ -238,21 +238,29 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                 continue;
             }
             let Some((true, dividend, divisor)) = zero_remainder_operands(ctx, app) else { continue };
-            let (symbol, sign_extend) = extended_symbol(ctx, divisor, &domains);
+            let mut divisor = owned_ast(context, divisor);
+            // 缩窄余数的低位截取可化简为自由符号或更窄的扩展。
+            if divisor.rewrite_kind(DeclKind::EXTRACT) && !divisor.simplify_small() {
+                return SingletonOutcome::Stopped;
+            }
+            let (symbol, sign_extend) = extended_symbol(ctx, divisor.z3_ast, &domains);
             let Some(domain) = domains.get(&symbol) else { continue };
             let value = &domain.candidates[0].value;
             let bits = value.bits();
-            let width = bitvector_width(ctx, if sign_extend { symbol } else { divisor });
-            if bits < 2
-                || bits >= u64::from(width)
-                || value.count_ones() != 1
-                || leading_zeros_lower_bound(ctx, dividend, 8) == 0
-            {
+            let width = bitvector_width(ctx, if sign_extend { symbol } else { divisor.z3_ast });
+            if bits < 2 || bits >= u64::from(width) || value.count_ones() != 1 {
+                continue;
+            }
+            let mut dividend = owned_ast(context, dividend);
+            if dividend.rewrite_kind(DeclKind::EXTRACT) && !dividend.simplify_small() {
+                return SingletonOutcome::Stopped;
+            }
+            if leading_zeros_lower_bound(ctx, dividend.z3_ast, 8) == 0 {
                 continue;
             }
             // 正二次幂的有符号余数为零，当且仅当非负被除数的低位全零。
             let low_width = u32::try_from(bits - 1).unwrap();
-            let low = owned_ast(context, dividend).extract(low_width - 1, 0);
+            let low = dividend.extract(low_width - 1, 0);
             let zero = Ast::mk_bv_u64(context, low_width, 0);
             let test = low.mk_eq(&zero);
             if seen.insert(test.z3_ast) {

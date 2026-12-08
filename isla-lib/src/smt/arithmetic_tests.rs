@@ -57,6 +57,103 @@ fn signed_remainder_128_bit_boundaries_are_equivalent() {
 }
 
 #[test]
+fn signed_remainder_of_extended_operands_is_equivalent() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let value = variable(&mut solver, 8);
+    let divisor = variable(&mut solver, 8).sign_extend(8);
+    for (dividend, width) in [(value.zero_extend(8), 9), (value.sign_extend(8), 8)] {
+        let original = z3_binary_op!(Z3_mk_bvsrem, dividend, divisor);
+        let left = dividend.extract(width - 1, 0);
+        let right = divisor.extract(width - 1, 0);
+        let remainder = z3_binary_op!(Z3_mk_bvsrem, left, right);
+        let expected = if width == 9 { remainder.zero_extend(16 - width) } else { remainder.sign_extend(16 - width) };
+        let rewritten = dividend.mk_bvsrem(&divisor);
+        assert_eq!(rewritten.z3_ast, expected.z3_ast, "有符号余数应缩窄为 {width} 位");
+        prove_equal(&solver, &original, &rewritten);
+    }
+}
+
+#[test]
+fn signed_remainder_of_extended_operands_handles_fixed_boundaries() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    for (value, divisor, unsigned, expected) in [
+        (0, 128, true, 0),
+        (255, 0, true, 255),
+        (255, 255, true, 0),
+        (255, 128, true, 127),
+        (128, 0, false, 0xff80),
+        (128, 255, false, 0),
+        (129, 128, false, 0xff81),
+    ] {
+        let value = Ast::mk_bv_u64(&context, 8, value);
+        let dividend = if unsigned { value.zero_extend(8) } else { value.sign_extend(8) };
+        let divisor = Ast::mk_bv_u64(&context, 8, divisor).sign_extend(8);
+        let mut rewritten = dividend.mk_bvsrem(&divisor);
+        rewritten.simplify_native();
+        assert_eq!(rewritten.z3_ast, Ast::mk_bv_u64(&context, 16, expected).z3_ast);
+    }
+}
+
+#[test]
+fn signed_remainder_of_extended_64_bit_operands_uses_65_bits() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let value = variable(&mut solver, 64).zero_extend(64);
+    let divisor = variable(&mut solver, 64).sign_extend(64);
+    let left = value.extract(64, 0);
+    let right = divisor.extract(64, 0);
+    let expected = z3_binary_op!(Z3_mk_bvsrem, left, right).zero_extend(63);
+    assert_eq!(value.mk_bvsrem(&divisor).z3_ast, expected.z3_ast);
+}
+
+#[test]
+fn signed_remainder_keeps_full_width_when_either_operand_requires_it() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let wide = variable(&mut solver, 128);
+    let other_wide = variable(&mut solver, 128);
+    let nearly_wide = variable(&mut solver, 127).zero_extend(1);
+    let narrow = variable(&mut solver, 64).sign_extend(64);
+    for (value, divisor) in [(&wide, &other_wide), (&wide, &narrow), (&nearly_wide, &narrow), (&narrow, &nearly_wide)] {
+        let original = z3_binary_op!(Z3_mk_bvsrem, value, divisor);
+        assert_eq!(value.mk_bvsrem(divisor).z3_ast, original.z3_ast);
+    }
+}
+
+#[test]
+fn signed_remainder_of_constants_uses_their_effective_signed_widths() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let value = variable(&mut solver, 3).sign_extend(13);
+    for (bits, width) in [(3, 3), (9, 5), (0xfffd, 3), (0xfff7, 5)] {
+        let divisor = Ast::mk_bv_u64(&context, 16, bits);
+        let left = value.extract(width - 1, 0);
+        let right = divisor.extract(width - 1, 0);
+        let expected = z3_binary_op!(Z3_mk_bvsrem, left, right).sign_extend(16 - width);
+        let rewritten = value.mk_bvsrem(&divisor);
+        assert_eq!(rewritten.z3_ast, expected.z3_ast);
+        prove_equal(&solver, &z3_binary_op!(Z3_mk_bvsrem, value, divisor), &rewritten);
+    }
+    let divisor = variable(&mut solver, 3).sign_extend(13);
+    for (bits, unsigned) in [(0, true), (3, true), (0xfffc, false), (0xffff, false)] {
+        let value = Ast::mk_bv_u64(&context, 16, bits);
+        let left = value.extract(2, 0);
+        let right = divisor.extract(2, 0);
+        let remainder = z3_binary_op!(Z3_mk_bvsrem, left, right);
+        let expected = if unsigned { remainder.zero_extend(13) } else { remainder.sign_extend(13) };
+        let rewritten = value.mk_bvsrem(&divisor);
+        assert_eq!(rewritten.z3_ast, expected.z3_ast);
+        prove_equal(&solver, &z3_binary_op!(Z3_mk_bvsrem, value, divisor), &rewritten);
+    }
+}
+
+#[test]
 fn signed_remainder_nested_ite_divisor_is_equivalent() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
