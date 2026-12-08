@@ -24,6 +24,39 @@ pub(super) struct FrozenBlock<B> {
     pub(super) replay_cache: OnceLock<TraceHeadReplayCache>,
 }
 
+struct SelectedIndices(u64);
+
+impl Iterator for SelectedIndices {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let index = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(index)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.0.count_ones() as usize;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for SelectedIndices {
+    fn next_back(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let index = BLOCK - 1 - self.0.leading_zeros() as usize;
+        self.0 ^= 1 << index;
+        Some(index)
+    }
+}
+
+impl ExactSizeIterator for SelectedIndices {}
+
 impl<B> Drop for Segment<B> {
     fn drop(&mut self) {
         let mut previous = self.previous.take();
@@ -35,8 +68,9 @@ impl<B> Drop for Segment<B> {
 }
 
 impl<B> Segment<B> {
-    fn indices(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        (0..self.frozen.events.len()).filter(|i| self.selected & (1 << i) != 0)
+    fn indices(&self) -> SelectedIndices {
+        debug_assert!(BLOCK - self.selected.leading_zeros() as usize <= self.frozen.events.len());
+        SelectedIndices(self.selected)
     }
 
     pub(super) fn frozen(&self) -> &Arc<FrozenBlock<B>> {
@@ -47,7 +81,7 @@ impl<B> Segment<B> {
         self.selected.count_ones() as usize
     }
 
-    pub(super) fn indexed_events(&self) -> impl DoubleEndedIterator<Item = (usize, &Event<B>)> {
+    pub(super) fn indexed_events(&self) -> impl DoubleEndedIterator<Item = (usize, &Event<B>)> + ExactSizeIterator {
         self.indices().map(|i| (i, self.frozen.events[i].as_ref()))
     }
 
@@ -56,8 +90,78 @@ impl<B> Segment<B> {
     }
 
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
-        let chunks: Vec<_> = self.blocks().collect();
-        chunks.into_iter().rev().flat_map(|s| s.indexed_events().map(|(_, event)| event))
+        self.iter_from(0)
+    }
+
+    pub(super) fn iter_from(&self, offset: usize) -> impl DoubleEndedIterator<Item = &Event<B>> {
+        let chunks: Vec<_> = self.blocks().take_while(|block| block.len > offset).collect();
+        chunks.into_iter().rev().flat_map(move |block| {
+            let start = block.len - block.selected_len();
+            block.indexed_events().skip(offset.saturating_sub(start)).map(|(_, event)| event)
+        })
+    }
+
+    pub(super) fn common_prefix(left: &Arc<Self>, right: &Arc<Self>) -> usize {
+        if Arc::ptr_eq(left, right) {
+            return left.len;
+        }
+
+        let (mut left, mut right) = (Some(left), Some(right));
+        let (mut left_suffix, mut right_suffix) = (Vec::new(), Vec::new());
+        let mut matched = loop {
+            let (left_len, right_len) = (left.map_or(0, |block| block.len), right.map_or(0, |block| block.len));
+            if left_len == right_len {
+                if left_len == 0 {
+                    break 0;
+                }
+                if Arc::ptr_eq(left.unwrap(), right.unwrap()) {
+                    break left_len;
+                }
+            }
+            // 累计长度沿祖先严格递减，只收集共享祖先之后的块。
+            if left_len >= right_len {
+                let block = left.unwrap();
+                left_suffix.push(block.as_ref());
+                left = block.previous.as_ref();
+            }
+            if right_len >= left_len {
+                let block = right.unwrap();
+                right_suffix.push(block.as_ref());
+                right = block.previous.as_ref();
+            }
+        };
+
+        let (mut left, mut right) = (left_suffix.into_iter().rev(), right_suffix.into_iter().rev());
+        let (mut a, mut b) = (left.next(), right.next());
+        let (mut rem_a, mut rem_b) = (a.map_or(0, |block| block.selected), b.map_or(0, |block| block.selected));
+        while let (Some(a_block), Some(b_block)) = (a, b) {
+            if rem_a == a_block.selected
+                && rem_b == b_block.selected
+                && rem_a == rem_b
+                && Arc::ptr_eq(a_block.frozen(), b_block.frozen())
+            {
+                matched += rem_a.count_ones() as usize;
+                (rem_a, rem_b) = (0, 0);
+            } else {
+                let a_event = a_block.frozen.events[rem_a.trailing_zeros() as usize].as_ref();
+                let b_event = b_block.frozen.events[rem_b.trailing_zeros() as usize].as_ref();
+                if !std::ptr::eq(a_event, b_event) {
+                    return matched;
+                }
+                matched += 1;
+                rem_a &= rem_a - 1;
+                rem_b &= rem_b - 1;
+            }
+            if rem_a == 0 {
+                a = left.next();
+                rem_a = a.map_or(0, |block| block.selected);
+            }
+            if rem_b == 0 {
+                b = right.next();
+                rem_b = b.map_or(0, |block| block.selected);
+            }
+        }
+        matched
     }
 
     /// 按逆时间判定依赖，重建按原顺序重放的投影。
@@ -215,5 +319,33 @@ impl<B: BV> SnapshotBlocks<B> {
             tip = Some(node);
         }
         tip
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+
+    #[test]
+    fn common_prefix_crosses_block_boundaries_with_different_masks() {
+        let events: Vec<_> = (0..2 * BLOCK + 1).map(|_| Arc::new(Event::<B64>::Cycle)).collect();
+        let left = SnapshotBlocks::default().project(&events, &[1 | (1 << 63), 1, 1]).unwrap();
+        let moved = [Arc::clone(&events[0]), Arc::clone(&events[63]), Arc::clone(&events[64])];
+        let right = SnapshotBlocks::default().project(&moved, &[0b111]).unwrap();
+        assert_eq!(Segment::common_prefix(&left, &right), 3);
+        assert_eq!(Segment::common_prefix(&right, &left), 3);
+        assert_eq!(Segment::common_prefix(&left, &left), 4);
+        assert_eq!(
+            left.iter_from(1).map(std::ptr::from_ref).collect::<Vec<_>>(),
+            [63, 64, 128].map(|index| Arc::as_ptr(&events[index]))
+        );
+        assert_eq!(left.iter_from(3).count(), 1);
+        assert!(std::ptr::eq(left.iter_from(3).next().unwrap(), events[128].as_ref()));
+        assert_eq!(left.iter_from(4).count(), 0);
+        let mut indices = left.blocks().last().unwrap().indices();
+        assert_eq!(indices.next_back(), Some(63));
+        assert_eq!(indices.next(), Some(0));
+        assert_eq!(indices.next_back(), None);
     }
 }
