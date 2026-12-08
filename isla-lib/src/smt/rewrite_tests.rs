@@ -391,8 +391,8 @@ fn multiplication_reuses_exact_implicit_extension_checks() {
     let mut solver = Solver::<B64>::new(&ctx);
     let a = variable(&mut solver, 8);
     let b = variable(&mut solver, 8);
-    let mut a = a.zero_extend(8);
-    let mut b = b.zero_extend(8);
+    let mut a = a.zero_extend(24);
+    let mut b = b.zero_extend(24);
     a.simplify();
     b.simplify();
     let expected = a.mk_bvmul(&b);
@@ -401,6 +401,46 @@ fn multiplication_reuses_exact_implicit_extension_checks() {
         assert_eq!(a.mk_bvmul(&b).z3_ast, expected.z3_ast);
     }
     assert_eq!(AST_SIMPLIFY_CALLS.get(), 0);
+}
+
+#[test]
+fn multiplication_skips_extension_simplification_when_product_cannot_narrow() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = variable(&mut solver, 8);
+    let y = variable(&mut solver, 8);
+    let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+    let left = zero.mk_concat(&x);
+    let calls = [Ast::mk_bv_u64(&ctx, 16, 3), zero.mk_concat(&y)].map(|right| {
+        let expected = raw_product(&left, &right);
+        let before = AST_SIMPLIFY_CALLS.get();
+        assert_eq!(left.mk_bvmul(&right).z3_ast, expected.z3_ast);
+        AST_SIMPLIFY_CALLS.get() - before
+    });
+    assert_eq!(calls, [0, 0]);
+}
+
+#[test]
+fn multiplication_preserves_implicit_mixed_extensions_when_product_can_narrow() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = variable(&mut solver, 8);
+    let y = variable(&mut solver, 8);
+    let mut left = x.sign_extend(24);
+    let mut right = y.zero_extend(24);
+    assert!(left.simplify_native());
+    assert!(right.simplify_native());
+    assert!(left.rewrite_kind(DeclKind::CONCAT));
+    assert!(right.rewrite_kind(DeclKind::CONCAT));
+
+    let product = left.mk_bvmul(&right);
+    let expected = raw_product(&left.extract(15, 0), &right.extract(15, 0)).sign_extend(16);
+    assert_eq!(product.z3_ast, expected.z3_ast);
+    let bindings = [(x, Ast::mk_bv_u64(&ctx, 8, 0x80)), (y, Ast::mk_bv_u64(&ctx, 8, 0x03))];
+    let concrete = product.substitute_and_simplify(&bindings).expect("固定代入应能完成化简");
+    assert_eq!(concrete.get_numeral_u64().unwrap(), 0xffff_fe80);
 }
 
 #[test]

@@ -113,7 +113,8 @@ impl<'ctx> Ast<'ctx> {
 }
 
 impl<'ctx> Ast<'ctx> {
-    fn extended_source_width(&self, signed: bool) -> Option<u32> {
+    // 末子项由原操作数保活，读取候选时无需增加引用。
+    fn extension_source(&self, width: u32) -> Option<(Z3_ast, u32)> {
         unsafe {
             let ctx = self.ctx.z3_ctx;
             let (app, _) = rewrite::application(ctx, self.z3_ast)?;
@@ -127,23 +128,27 @@ impl<'ctx> Ast<'ctx> {
                 return None;
             }
             let source = Z3_get_bv_sort_size(ctx, child_sort);
-            let width = Z3_get_bv_sort_size(ctx, Z3_get_sort(ctx, self.z3_ast));
             // 一位有符号数的除零结果+1无法在一位内表示，保留原编码。
-            if source < 2 || source >= width {
-                return None;
-            }
-            Z3_inc_ref(ctx, child);
-            let child = Ast { z3_ast: child, ctx: self.ctx };
-            let mut rebuilt =
-                if signed { child.sign_extend(width - source) } else { child.zero_extend(width - source) };
-            if Z3_is_eq_ast(ctx, self.z3_ast, rebuilt.z3_ast) {
-                return Some(source);
-            }
-            // DefineConst已把sign_extend化成concat并传播extract到ITE。
-            // 以同一原生化简器重建后严格比较AST，不按操作符显示名猜测类型/值域。
-            rebuilt.simplify_small();
-            Z3_is_eq_ast(ctx, self.z3_ast, rebuilt.z3_ast).then_some(source)
+            (2..width).contains(&source).then_some((child, source))
         }
+    }
+
+    fn matches_extension(&self, child: &Self, extra: u32, signed: bool) -> bool {
+        let ctx = self.ctx.z3_ctx;
+        let mut rebuilt = if signed { child.sign_extend(extra) } else { child.zero_extend(extra) };
+        if unsafe { Z3_is_eq_ast(ctx, self.z3_ast, rebuilt.z3_ast) } {
+            return true;
+        }
+        // DefineConst已把sign_extend化成concat并传播extract到ITE。
+        // 以同一原生化简器重建后严格比较AST，不按操作符显示名猜测类型/值域。
+        rebuilt.simplify_small();
+        unsafe { Z3_is_eq_ast(ctx, self.z3_ast, rebuilt.z3_ast) }
+    }
+
+    fn signed_extended_source_width(&self, width: u32) -> Option<u32> {
+        let (child, source) = self.extension_source(width)?;
+        let child = unsafe { witness_shadow::owned_ast(self.ctx, child) };
+        self.matches_extension(&child, width - source, true).then_some(source)
     }
 
     pub(super) fn mk_bvmul(&self, rhs: &Self) -> Self {
@@ -151,20 +156,28 @@ impl<'ctx> Ast<'ctx> {
         let width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, self.z3_ast)) };
         let rhs_width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, rhs.z3_ast)) };
         assert_eq!(width, rhs_width, "乘法操作数位宽必须一致");
-        let left = self
-            .extended_source_width(true)
-            .map(|w| (w, true))
-            .or_else(|| self.extended_source_width(false).map(|w| (w, false)));
-        let right = rhs
-            .extended_source_width(true)
-            .map(|w| (w, true))
-            .or_else(|| rhs.extended_source_width(false).map(|w| (w, false)));
-        let (Some((left_source, left_signed)), Some((right_source, right_signed))) = (left, right) else {
+        let (Some((left_child, left_source)), Some((right_child, right_source))) =
+            (self.extension_source(width), rhs.extension_source(width))
+        else {
             return z3_binary_op!(Z3_mk_bvmul, self, rhs);
         };
         if left_source >= width - right_source {
             return z3_binary_op!(Z3_mk_bvmul, self, rhs);
         }
+        let signedness = |operand: &Self, child, source| {
+            let child = unsafe { witness_shadow::owned_ast(operand.ctx, child) };
+            let extra = width - source;
+            if operand.matches_extension(&child, extra, true) {
+                Some(true)
+            } else {
+                operand.matches_extension(&child, extra, false).then_some(false)
+            }
+        };
+        let (Some(left_signed), Some(right_signed)) =
+            (signedness(self, left_child, left_source), signedness(rhs, right_child, right_source))
+        else {
+            return z3_binary_op!(Z3_mk_bvmul, self, rhs);
+        };
         let product_width = left_source + right_source;
         let left = self.extract(product_width - 1, 0);
         let right = rhs.extract(product_width - 1, 0);
@@ -249,7 +262,7 @@ impl<'ctx> Ast<'ctx> {
             return quotient;
         }
         let (Some(left_source), Some(right_source)) =
-            (self.extended_source_width(true), rhs.extended_source_width(true))
+            (self.signed_extended_source_width(width), rhs.signed_extended_source_width(width))
         else {
             return z3_binary_op!(Z3_mk_bvsdiv, self, rhs);
         };
