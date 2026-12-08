@@ -2052,18 +2052,6 @@ impl<'ctx> Ast<'ctx> {
         z3_binary_op!(Z3_mk_bvsub, self, rhs)
     }
 
-    fn mk_bvudiv(&self, rhs: &Ast<'ctx>) -> Self {
-        z3_binary_op!(Z3_mk_bvudiv, self, rhs)
-    }
-
-    fn mk_bvurem(&self, rhs: &Ast<'ctx>) -> Self {
-        z3_binary_op!(Z3_mk_bvurem, self, rhs)
-    }
-
-    fn mk_bvsmod(&self, rhs: &Ast<'ctx>) -> Self {
-        z3_binary_op!(Z3_mk_bvsmod, self, rhs)
-    }
-
     fn mk_bvult(&self, rhs: &Ast<'ctx>) -> Self {
         z3_binary_op!(Z3_mk_bvult, self, rhs)
     }

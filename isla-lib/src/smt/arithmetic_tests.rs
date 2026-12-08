@@ -219,6 +219,125 @@ fn signed_remainder_nested_ite_divisor_is_equivalent() {
 }
 
 #[test]
+fn is_power_of_two_or_zero_recognizes_zero_concat_ite_and_extract() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let value = variable(&mut solver, 8);
+    let bv = |width, bits| Ast::mk_bv_u64(&context, width, bits);
+    let guard = value.mk_bvslt(&bv(8, 0));
+    let choice = guard.ite(&bv(4, 2), &bv(4, 4));
+    let concat = bv(4, 0).mk_concat(&choice);
+    let mut shared = concat.clone();
+    for _ in 0..8 {
+        shared = guard.ite(&shared, &shared);
+    }
+    for divisor in [concat, choice.zero_extend(4), choice.extract(1, 1).zero_extend(7), shared] {
+        let mask = divisor.mk_bvsub(&bv(8, 1));
+        let expected = guard.ite(&value.mk_bvneg().mk_bvand(&mask).mk_bvneg(), &value.mk_bvand(&mask));
+        let rewritten = value.mk_bvsrem(&divisor);
+        assert_eq!(rewritten.z3_ast, expected.z3_ast);
+        prove_equal(&solver, &z3_binary_op!(Z3_mk_bvsrem, value, divisor), &rewritten);
+    }
+
+    let multiple = choice.mk_concat(&bv(4, 1));
+    let original = z3_binary_op!(Z3_mk_bvsrem, value, multiple);
+    assert_eq!(value.mk_bvsrem(&multiple).z3_ast, original.z3_ast);
+}
+
+#[test]
+fn mk_bvurem_and_mk_bvudiv_power_of_two_and_narrowing() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let value = variable(&mut solver, 8);
+    let shift = variable(&mut solver, 8);
+    let bv = |bits| Ast::mk_bv_u64(&context, 8, bits);
+    let zero = bv(0);
+    let one = bv(1);
+    let ones = zero.mk_bvnot();
+    let power = one.mk_bvshl(&shift);
+    let guard = value.mk_bvslt(&zero);
+    for (divisor, expected_quotient) in [
+        (bv(8), value.mk_bvlshr(&bv(3))),
+        (bv(128), value.mk_bvlshr(&bv(7))),
+        (power.clone(), power.mk_eq(&zero).ite(&ones, &value.mk_bvlshr(&shift))),
+        (guard.ite(&bv(2), &bv(8)), guard.ite(&value.mk_bvlshr(&one), &value.mk_bvlshr(&bv(3)))),
+        (guard.ite(&zero, &bv(8)), guard.ite(&ones, &value.mk_bvlshr(&bv(3)))),
+    ] {
+        let remainder = value.mk_bvurem(&divisor);
+        assert_eq!(remainder.z3_ast, value.mk_bvand(&divisor.mk_bvsub(&one)).z3_ast);
+        prove_equal(&solver, &z3_binary_op!(Z3_mk_bvurem, value, divisor), &remainder);
+        let quotient = value.mk_bvudiv(&divisor);
+        assert_eq!(quotient.z3_ast, expected_quotient.z3_ast);
+        prove_equal(&solver, &z3_binary_op!(Z3_mk_bvudiv, value, divisor), &quotient);
+    }
+    for shift in [7, 8, 255] {
+        let divisor = one.mk_bvshl(&bv(shift));
+        let mut quotient = bv(255).mk_bvudiv(&divisor);
+        let mut remainder = bv(255).mk_bvurem(&divisor);
+        assert!(quotient.simplify_native() && remainder.simplify_native());
+        let (expected_quotient, expected_remainder) = if shift == 7 { (1, 127) } else { (255, 255) };
+        assert_eq!(quotient.z3_ast, bv(expected_quotient).z3_ast);
+        assert_eq!(remainder.z3_ast, bv(expected_remainder).z3_ast);
+    }
+
+    let mut left = variable(&mut solver, 3).zero_extend(5);
+    let mut right = variable(&mut solver, 4).zero_extend(4);
+    for simplify in [false, true] {
+        if simplify {
+            assert!(left.simplify_native() && right.simplify_native());
+        }
+        for (dividend, divisor) in [(&left, &right), (&left, &bv(9)), (&bv(13), &right)] {
+            let left_narrow = dividend.extract(3, 0);
+            let right_narrow = divisor.extract(3, 0);
+            let expected_remainder = z3_binary_op!(Z3_mk_bvurem, left_narrow, right_narrow).zero_extend(4);
+            let expected_quotient = right_narrow
+                .mk_eq(&Ast::mk_bv_u64(&context, 4, 0))
+                .ite(&ones, &z3_binary_op!(Z3_mk_bvudiv, left_narrow, right_narrow).zero_extend(4));
+            let remainder = dividend.mk_bvurem(divisor);
+            let quotient = dividend.mk_bvudiv(divisor);
+            assert_eq!(remainder.z3_ast, expected_remainder.z3_ast);
+            assert_eq!(quotient.z3_ast, expected_quotient.z3_ast);
+            prove_equal(&solver, &z3_binary_op!(Z3_mk_bvurem, dividend, divisor), &remainder);
+            prove_equal(&solver, &z3_binary_op!(Z3_mk_bvudiv, dividend, divisor), &quotient);
+        }
+    }
+    let bit = variable(&mut solver, 1).zero_extend(7);
+    let other_bit = variable(&mut solver, 1).zero_extend(7);
+    let quotient = bit.mk_bvudiv(&other_bit);
+    assert!(quotient.rewrite_kind(DeclKind::ITE));
+    prove_equal(&solver, &z3_binary_op!(Z3_mk_bvudiv, bit, other_bit), &quotient);
+
+    let extended_zero = Ast::mk_bv_u64(&context, 4, 0).zero_extend(4);
+    let mut quotient = extended_zero.mk_bvudiv(&extended_zero);
+    assert!(quotient.simplify_native());
+    assert_eq!(quotient.z3_ast, bv(255).z3_ast);
+    let general = guard.ite(&bv(2), &bv(3));
+    assert_eq!(value.mk_bvudiv(&general).z3_ast, z3_binary_op!(Z3_mk_bvudiv, value, general).z3_ast);
+}
+
+#[test]
+fn mk_bvsmod_positive_power_of_two_uses_mask() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let bv = |bits| Ast::mk_bv_u64(&context, 8, bits);
+    let value = variable(&mut solver, 8);
+    for divisor in [bv(1), bv(8), bv(64)] {
+        let rewritten = value.mk_bvsmod(&divisor);
+        assert_eq!(rewritten.z3_ast, value.mk_bvand(&divisor.mk_bvsub(&bv(1))).z3_ast);
+        prove_equal(&solver, &z3_binary_op!(Z3_mk_bvsmod, value, divisor), &rewritten);
+    }
+    let mut negative = bv(249).mk_bvsmod(&bv(8));
+    assert!(negative.simplify_native());
+    assert_eq!(negative.z3_ast, bv(1).z3_ast);
+    for divisor in [bv(0), bv(3), bv(128), bv(248)] {
+        assert_eq!(value.mk_bvsmod(&divisor).z3_ast, z3_binary_op!(Z3_mk_bvsmod, value, divisor).z3_ast);
+    }
+}
+
+#[test]
 fn general_divisors_keep_original_encoding() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

@@ -210,10 +210,47 @@ fn signed_power_of_two_constant_divisors_and_structural_bounds() {
 
         let mut minimum = bv(1).mk_bvshl(&bv(u64::from(width - 1)));
         assert!(minimum.simplify_native());
-        for divisor in [bv(0), bv(3), minimum, bv(3).mk_bvshl(&x), x.clone()] {
+        for divisor in [bv(0), minimum] {
+            let rewritten = x.mk_bvsdiv(&divisor);
+            assert_division_free(&rewritten);
+            prove(&context, &[], &z3_binary_op!(Z3_mk_bvsdiv, x, divisor), &rewritten);
+        }
+        for divisor in [bv(3), bv(3).mk_bvshl(&x), x.clone()] {
             let original = z3_binary_op!(Z3_mk_bvsdiv, x, divisor);
             assert_eq!(x.mk_bvsdiv(&divisor).z3_ast, original.z3_ast);
         }
+    }
+}
+
+#[test]
+fn mk_bvsdiv_rewrites_ite_power_of_two_and_negative_power_of_two() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let x = variable(&mut solver, 8);
+    let y = variable(&mut solver, 8);
+    let bv = |bits| Ast::mk_bv_u64(&context, 8, bits);
+    let guard = y.mk_eq(&bv(0));
+    let mut shared = guard.ite(&bv(2), &bv(8));
+    for _ in 0..8 {
+        shared = guard.ite(&shared, &shared);
+    }
+    for divisor in [guard.ite(&bv(2), &bv(8)), guard.ite(&bv(0), &bv(248)), shared, bv(248), bv(128), bv(255)] {
+        let rewritten = x.mk_bvsdiv(&divisor);
+        assert_division_free(&rewritten);
+        if divisor.rewrite_kind(DeclKind::ITE) {
+            assert!(rewritten.rewrite_kind(DeclKind::ITE));
+            assert_eq!(rewritten.rewrite_args()[0].z3_ast, guard.z3_ast);
+        }
+        prove(&context, &[], &z3_binary_op!(Z3_mk_bvsdiv, x, divisor), &rewritten);
+    }
+    let minimum = bv(128);
+    let mut quotient = minimum.mk_bvsdiv(&bv(255));
+    assert!(quotient.simplify_native());
+    assert_eq!(quotient.z3_ast, minimum.z3_ast);
+
+    for divisor in [bv(253), guard.ite(&bv(2), &bv(3))] {
+        assert_eq!(x.mk_bvsdiv(&divisor).z3_ast, z3_binary_op!(Z3_mk_bvsdiv, x, divisor).z3_ast);
     }
 }
 
@@ -275,29 +312,67 @@ fn signed_extended_division_preserves_zero_divisor_signs() {
 }
 
 #[test]
-fn signed_division_does_not_infer_signed_range_from_zero_extension() {
+fn signed_division_of_zero_extensions_reserves_a_sign_bit() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
-    for width in [1, 8, 32] {
-        let x = variable(&mut solver, width);
-        let y = variable(&mut solver, width);
-        let left = if width == 32 {
-            x
-        } else if width == 1 {
-            x.sign_extend(31)
-        } else {
-            x.zero_extend(24)
-        };
-        let right = if width == 32 {
-            y
-        } else if width == 1 {
-            y.sign_extend(31)
-        } else {
-            y.zero_extend(24)
-        };
+    let left = variable(&mut solver, 5).zero_extend(11);
+    let right = variable(&mut solver, 5).zero_extend(11);
+    let lhs = left.extract(5, 0);
+    let rhs = right.extract(5, 0);
+    let expected = z3_binary_op!(Z3_mk_bvsdiv, lhs, rhs).sign_extend(10);
+    let rewritten = left.mk_bvsdiv(&right);
+    assert_eq!(rewritten.z3_ast, expected.z3_ast);
+    prove(&context, &[], &z3_binary_op!(Z3_mk_bvsdiv, left, right), &rewritten);
+
+    for (width, sign_extend) in [(1, true), (15, false), (16, false)] {
+        let [left, right] = [variable(&mut solver, width), variable(&mut solver, width)].map(|term| {
+            if width == 16 {
+                term
+            } else if sign_extend {
+                term.sign_extend(16 - width)
+            } else {
+                term.zero_extend(16 - width)
+            }
+        });
         let original = z3_binary_op!(Z3_mk_bvsdiv, left, right);
-        assert!(unsafe { Z3_is_eq_ast(context.z3_ctx, original.z3_ast, left.mk_bvsdiv(&right).z3_ast) });
+        assert_eq!(left.mk_bvsdiv(&right).z3_ast, original.z3_ast);
+    }
+}
+
+#[test]
+fn mk_bvsdiv_narrows_mixed_zero_and_sign_extension() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    for (source, width) in [(4, 16), (64, 128)] {
+        let a = variable(&mut solver, source);
+        let b = variable(&mut solver, source);
+        let left = a.zero_extend(width - source);
+        let right = b.sign_extend(width - source);
+        let x = left.extract(source, 0);
+        let y = right.extract(source, 0);
+        let expected = z3_binary_op!(Z3_mk_bvsdiv, x, y).sign_extend(width - source - 1);
+        let original = z3_binary_op!(Z3_mk_bvsdiv, left, right);
+        let rewritten = left.mk_bvsdiv(&right);
+        assert_eq!(rewritten.z3_ast, expected.z3_ast);
+        if source < 64 {
+            prove(&context, &[], &original, &rewritten);
+        } else {
+            let bv = |bits| Ast::mk_bv_u64(&context, 64, bits);
+            for (a_bits, b_bits, expected) in [
+                (0, 0, -1),
+                (u64::MAX, 0, -1),
+                (u64::MAX, u64::MAX, -(u64::MAX as i128)),
+                (u64::MAX, 1 << 63, -1),
+                (u64::MAX, i64::MAX as u64, 2),
+            ] {
+                let specialize = |term| substitute(&substitute(term, &a, &bv(a_bits)), &b, &bv(b_bits));
+                let actual = specialize(&rewritten);
+                prove(&context, &[], &specialize(&original), &actual);
+                prove(&context, &[], &actual, &solver.translate_exp(&crate::primop_util::smt_i128(expected)));
+            }
+        }
     }
 }
 
