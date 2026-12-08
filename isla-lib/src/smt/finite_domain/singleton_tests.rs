@@ -18,6 +18,12 @@ fn asts(terms: &[Ast<'_>]) -> Vec<Z3_ast> {
     terms.iter().map(|term| term.z3_ast).collect()
 }
 
+fn simplify_assumptions(terms: &mut [Ast<'_>]) {
+    for term in terms {
+        assert!(term.simplify_native());
+    }
+}
+
 #[test]
 fn singleton_domain_filters_nested_disjunction_and_conjunction() {
     configure_tastic(Tactic::Qfaufbv);
@@ -119,8 +125,12 @@ fn singleton_domain_rewrites_nonnegative_remainder_zero_test() {
     let divisor = w.sign_extend(64);
     let remainder = dividend.mk_bvsrem(&divisor);
     let low_zero = dividend.extract(2, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 3, 0));
+    let mut expected = [low_zero.clone()];
+    simplify_assumptions(&mut expected);
     for rem_zero in [remainder.mk_eq(&zero), zero.mk_eq(&remainder)] {
-        assert_eq!(asts(&infer(&ctx, &[&fixed, &rem_zero]).unwrap()), [low_zero.z3_ast]);
+        let mut assumptions = infer(&ctx, &[&fixed, &rem_zero]).unwrap();
+        simplify_assumptions(&mut assumptions);
+        assert_eq!(asts(&assumptions), asts(&expected));
         equivalent(&ctx, &fixed.mk_and(&rem_zero), &fixed.mk_and(&low_zero));
         // 析取中的余数等式只在分支成立时生效。
         assert!(infer(&ctx, &[&fixed, &rem_zero.mk_or(&low_zero.mk_not())]).unwrap().is_empty());
@@ -144,11 +154,14 @@ fn singleton_domain_recognizes_native_simplified_extensions() {
     assert!(lower.simplify_native());
     let mut dividend = x.zero_extend(8);
     assert!(dividend.simplify_native());
-    let expected = dividend.extract(2, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 3, 0));
+    let mut expected = [eight, dividend.extract(2, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 3, 0))];
+    simplify_assumptions(&mut expected);
     for divisor in [w.sign_extend(8), w.zero_extend(8)] {
         let mut rem_zero = dividend.mk_bvsrem(&divisor).mk_eq(&Ast::mk_bv_u64(&ctx, 16, 0));
         assert!(rem_zero.simplify_native());
-        assert_eq!(asts(&infer(&ctx, &[&domain, &lower, &rem_zero]).unwrap()), [eight.z3_ast, expected.z3_ast]);
+        let mut assumptions = infer(&ctx, &[&domain, &lower, &rem_zero]).unwrap();
+        simplify_assumptions(&mut assumptions);
+        assert_eq!(asts(&assumptions), asts(&expected));
     }
 }
 

@@ -62,7 +62,11 @@ pub(super) unsafe fn bitvector_constant_operand(ctx: Z3_context, app: Z3_app) ->
 /// 等于零的内建位向量余数，依次返回符号类型、被除数和除数。
 pub(super) unsafe fn zero_remainder_operands(ctx: Z3_context, equality: Z3_app) -> Option<(bool, Z3_ast, Z3_ast)> {
     let (rem, constant, _) = bitvector_constant_operand(ctx, equality)?;
-    let (app, kind) = rewrite::application(ctx, rem)?;
+    let (mut app, mut kind) = rewrite::application(ctx, rem)?;
+    // 符号扩展和零扩展都保留与零相等的条件。
+    while kind == DeclKind::SIGN_EXT as u32 || kind == DeclKind::ZERO_EXT as u32 {
+        (app, kind) = rewrite::application(ctx, Z3_get_app_arg(ctx, app, 0))?;
+    }
     let signed = match kind {
         k if k == DeclKind::BSREM as u32 => true,
         k if k == DeclKind::BUREM as u32 => false,
@@ -96,10 +100,27 @@ impl<'ctx> Ast<'ctx> {
     }
 
     pub(super) fn mk_bvsrem(&self, divisor: &Self) -> Self {
+        let width = unsafe { rewrite::bitvector_width(self.ctx.z3_ctx, self.z3_ast) };
         if !divisor.is_power_of_two_or_zero() {
-            return z3_binary_op!(Z3_mk_bvsrem, self, divisor);
+            let (Some((left_width, left_nonnegative)), Some((right_width, _))) =
+                (self.effective_signed_width(width), divisor.effective_signed_width(width))
+            else {
+                return z3_binary_op!(Z3_mk_bvsrem, self, divisor);
+            };
+            let narrow = left_width.max(right_width);
+            if narrow >= width {
+                return z3_binary_op!(Z3_mk_bvsrem, self, divisor);
+            }
+            let left = self.extract(narrow - 1, 0);
+            let right = divisor.extract(narrow - 1, 0);
+            let remainder = z3_binary_op!(Z3_mk_bvsrem, left, right);
+            // 余数的符号随被除数，除零时为被除数，最小负数除以 -1 时为零。
+            return if left_nonnegative {
+                remainder.zero_extend(width - narrow)
+            } else {
+                remainder.sign_extend(width - narrow)
+            };
         }
-        let width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, self.z3_ast)) };
         let zero = Ast::mk_bv_u64(self.ctx, width, 0);
         let one = Ast::mk_bv_u64(self.ctx, width, 1);
         let mask = divisor.mk_bvsub(&one);
@@ -113,6 +134,26 @@ impl<'ctx> Ast<'ctx> {
 }
 
 impl<'ctx> Ast<'ctx> {
+    /// 返回精确表示操作数所需的有符号位宽，以及操作数是否必为非负。
+    fn effective_signed_width(&self, width: u32) -> Option<(u32, bool)> {
+        if let Some(source) = self.extended_source_width(true) {
+            return Some((source, false));
+        }
+        if let Some(source) = self.extended_source_width(false) {
+            // 为零扩展来源保留一位符号位。
+            return (source + 1 < width).then_some((source + 1, true));
+        }
+        if !self.rewrite_kind(DeclKind::BNUM) {
+            return None;
+        }
+        let bits =
+            unsafe { CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(self.ctx.z3_ctx, self.z3_ast)).to_bytes() };
+        let negative = bits.len() as u32 == width && bits[0] == b'1';
+        let significant_bits =
+            if negative { bits.len() - bits.iter().take_while(|&&bit| bit == b'1').count() } else { bits.len() };
+        Some((((significant_bits + 1) as u32).max(2), !negative))
+    }
+
     fn extended_source_width(&self, signed: bool) -> Option<u32> {
         unsafe {
             let ctx = self.ctx.z3_ctx;
