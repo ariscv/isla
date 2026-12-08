@@ -5,43 +5,52 @@ impl Ast<'_> {
     fn is_power_of_two_or_zero(&self) -> bool {
         unsafe {
             let ctx = self.ctx.z3_ctx;
-            let width = Z3_get_bv_sort_size(ctx, Z3_get_sort(ctx, self.z3_ast));
-            let zero = Ast::mk_bv_u64(self.ctx, width, 0);
-            let one = Ast::mk_bv_u64(self.ctx, width, 1);
-            let shift = zero.mk_bvshl(&zero);
-            let choice = Ast::mk_bool(self.ctx, false).ite(&zero, &one);
-            let shift_decl = Z3_get_app_decl(ctx, Z3_to_app(ctx, shift.z3_ast));
-            let choice_decl = Z3_get_app_decl(ctx, Z3_to_app(ctx, choice.z3_ast));
             let mut pending = vec![self.z3_ast];
+            let mut visited = HashSet::new();
             // 只限制优化识别成本，不限制执行或求解；未识别的表达式沿用原编码。
-            for _ in 0..32 {
-                let Some(node) = pending.pop() else { return true };
-                if Z3_is_numeral_ast(ctx, node) {
-                    Z3_inc_ref(ctx, node);
-                    let constant = Ast { z3_ast: node, ctx: self.ctx };
-                    let mut masked = constant.mk_bvand(&constant.mk_bvsub(&one));
-                    masked.simplify();
-                    if !Z3_is_eq_ast(ctx, masked.z3_ast, zero.z3_ast) {
-                        return false;
-                    }
-                } else if Z3_get_ast_kind(ctx, node) == AstKind::App {
-                    let app = Z3_to_app(ctx, node);
-                    let declaration = Z3_get_app_decl(ctx, app);
-                    // 核对实际内建声明，不能把同名未解释函数当移位或条件表达式；
-                    // 现用Z3与z3-sys的DeclKind枚举不兼容，沿用内建声明比较。
-                    if Z3_is_eq_func_decl(ctx, declaration, shift_decl) {
-                        pending.push(Z3_get_app_arg(ctx, app, 0));
-                    } else if Z3_is_eq_func_decl(ctx, declaration, choice_decl) {
-                        pending.push(Z3_get_app_arg(ctx, app, 1));
-                        pending.push(Z3_get_app_arg(ctx, app, 2));
-                    } else {
-                        return false;
-                    }
-                } else {
+            while let Some(node) = pending.pop() {
+                if !visited.insert(node) {
+                    continue;
+                }
+                if visited.len() > 32 {
                     return false;
                 }
+                let Some((app, kind)) = rewrite::application(ctx, node) else { return false };
+                match kind {
+                    k if k == DeclKind::BNUM as u32 => {
+                        let bits = CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(ctx, node)).to_bytes();
+                        if bits[1..].contains(&b'1') {
+                            return false;
+                        }
+                    }
+                    k if [DeclKind::BSHL as u32, DeclKind::ZERO_EXT as u32, DeclKind::EXTRACT as u32].contains(&k) => {
+                        pending.push(Z3_get_app_arg(ctx, app, 0));
+                    }
+                    k if k == DeclKind::ITE as u32 => {
+                        pending.push(Z3_get_app_arg(ctx, app, 1));
+                        pending.push(Z3_get_app_arg(ctx, app, 2));
+                    }
+                    k if k == DeclKind::CONCAT as u32 => {
+                        let mut nonzero = None;
+                        for i in 0..Z3_get_app_num_args(ctx, app) {
+                            let child = Z3_get_app_arg(ctx, app, i);
+                            let mut bits = 0;
+                            if rewrite::is_bitvector_numeral(ctx, child)
+                                && Z3_get_numeral_uint64(ctx, child, &mut bits)
+                                && bits == 0
+                            {
+                                continue;
+                            }
+                            if nonzero.replace(child).is_some() {
+                                return false;
+                            }
+                        }
+                        pending.extend(nonzero);
+                    }
+                    _ => return false,
+                }
             }
-            pending.is_empty()
+            true
         }
     }
 }
@@ -87,6 +96,15 @@ pub(super) unsafe fn zero_remainder_operands(ctx: Z3_context, equality: Z3_app) 
 }
 
 impl<'ctx> Ast<'ctx> {
+    fn division_width(&self, divisor: &Self) -> u32 {
+        let ctx = self.ctx.z3_ctx;
+        assert_eq!(ctx, divisor.ctx.z3_ctx, "除余操作数必须属于同一上下文");
+        let width = unsafe { rewrite::bitvector_width(ctx, self.z3_ast) };
+        let divisor_width = unsafe { rewrite::bitvector_width(ctx, divisor.z3_ast) };
+        assert_eq!(width, divisor_width, "除余操作数位宽必须一致");
+        width
+    }
+
     pub(super) fn divisibility_operands(&self) -> Option<(Self, Self)> {
         let ctx = self.ctx.z3_ctx;
         unsafe {
@@ -100,7 +118,7 @@ impl<'ctx> Ast<'ctx> {
     }
 
     pub(super) fn mk_bvsrem(&self, divisor: &Self) -> Self {
-        let width = unsafe { rewrite::bitvector_width(self.ctx.z3_ctx, self.z3_ast) };
+        let width = self.division_width(divisor);
         if !divisor.is_power_of_two_or_zero() {
             let (Some((left_width, left_nonnegative)), Some((right_width, _))) =
                 (self.effective_signed_width(width), divisor.effective_signed_width(width))
@@ -136,7 +154,8 @@ impl<'ctx> Ast<'ctx> {
 impl<'ctx> Ast<'ctx> {
     /// 返回精确表示操作数所需的有符号位宽，以及操作数是否必为非负。
     fn effective_signed_width(&self, width: u32) -> Option<(u32, bool)> {
-        if let Some((child, source)) = self.extension_source(width) {
+        // 一位有符号数的除零结果 +1 无法在一位内表示。
+        if let Some((child, source)) = self.extension_source(width, 2) {
             let child = unsafe { witness_shadow::owned_ast(self.ctx, child) };
             let extra = width - source;
             if self.matches_extension(&child, extra, true) {
@@ -159,8 +178,21 @@ impl<'ctx> Ast<'ctx> {
         Some((((significant_bits + 1) as u32).max(2), !negative))
     }
 
+    fn effective_unsigned_width(&self, width: u32) -> Option<u32> {
+        if let Some((child, source)) = self.extension_source(width, 1) {
+            let child = unsafe { witness_shadow::owned_ast(self.ctx, child) };
+            return self.matches_extension(&child, width - source, false).then_some(source);
+        }
+        if !self.rewrite_kind(DeclKind::BNUM) {
+            return None;
+        }
+        let bits =
+            unsafe { CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(self.ctx.z3_ctx, self.z3_ast)).to_bytes() };
+        Some(bits.len() as u32)
+    }
+
     // 末子项由原操作数保活，读取候选时无需增加引用。
-    fn extension_source(&self, width: u32) -> Option<(Z3_ast, u32)> {
+    fn extension_source(&self, width: u32, min_source: u32) -> Option<(Z3_ast, u32)> {
         unsafe {
             let ctx = self.ctx.z3_ctx;
             let (app, _) = rewrite::application(ctx, self.z3_ast)?;
@@ -170,12 +202,11 @@ impl<'ctx> Ast<'ctx> {
             }
             let child = Z3_get_app_arg(ctx, app, count - 1);
             let child_sort = Z3_get_sort(ctx, child);
-            if Z3_get_sort_kind(ctx, child_sort) != SortKind::BV {
+            if rewrite::sort_kind_raw(ctx, child_sort) != SortKind::BV as u32 {
                 return None;
             }
             let source = Z3_get_bv_sort_size(ctx, child_sort);
-            // 一位有符号数的除零结果+1无法在一位内表示，保留原编码。
-            (2..width).contains(&source).then_some((child, source))
+            (min_source..width).contains(&source).then_some((child, source))
         }
     }
 
@@ -191,19 +222,13 @@ impl<'ctx> Ast<'ctx> {
         unsafe { Z3_is_eq_ast(ctx, self.z3_ast, rebuilt.z3_ast) }
     }
 
-    fn signed_extended_source_width(&self, width: u32) -> Option<u32> {
-        let (child, source) = self.extension_source(width)?;
-        let child = unsafe { witness_shadow::owned_ast(self.ctx, child) };
-        self.matches_extension(&child, width - source, true).then_some(source)
-    }
-
     pub(super) fn mk_bvmul(&self, rhs: &Self) -> Self {
         assert_eq!(self.ctx.z3_ctx, rhs.ctx.z3_ctx, "乘法操作数必须属于同一上下文");
         let width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, self.z3_ast)) };
         let rhs_width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, rhs.z3_ast)) };
         assert_eq!(width, rhs_width, "乘法操作数位宽必须一致");
         let (Some((left_child, left_source)), Some((right_child, right_source))) =
-            (self.extension_source(width), rhs.extension_source(width))
+            (self.extension_source(width, 2), rhs.extension_source(width, 2))
         else {
             return z3_binary_op!(Z3_mk_bvmul, self, rhs);
         };
@@ -237,31 +262,76 @@ impl<'ctx> Ast<'ctx> {
         }
     }
 
+    // 有符号负 2 的幂在二进制补码中是连续的高位 1，后接若干个 0。
+    fn power_of_two_literal(&self, width: u32, signed: bool) -> Option<(u64, bool)> {
+        if !self.rewrite_kind(DeclKind::BNUM) {
+            return None;
+        }
+        let ctx = self.ctx.z3_ctx;
+        let bits = unsafe { CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(ctx, self.z3_ast)).to_bytes() };
+        if bits[0] != b'1' {
+            return None;
+        }
+        let negative = signed && bits.len() == width as usize;
+        let ones = if negative { bits.iter().take_while(|&&bit| bit == b'1').count() } else { 1 };
+        bits[ones..].iter().all(|&bit| bit == b'0').then_some(((bits.len() - ones) as u64, negative))
+    }
+
+    fn power_of_two_shift(&self, width: u32) -> Option<Self> {
+        if !self.rewrite_kind(DeclKind::BSHL) {
+            return None;
+        }
+        let [base, shift]: [Self; 2] = self.rewrite_args().try_into().ok().expect("左移应有两个操作数");
+        (base.z3_ast == Self::mk_bv_u64(self.ctx, width, 1).z3_ast).then_some(shift)
+    }
+
+    // 只有所有值臂都能消去除法时才保留原守卫重建 ITE。每个共享节点只改写一次。
+    fn rewrite_power_of_two_division(&self, rewrite_leaf: impl Fn(&Self) -> Option<Self>) -> Option<Self> {
+        if !self.rewrite_kind(DeclKind::ITE) {
+            return rewrite_leaf(self);
+        }
+        let mut quotients = HashMap::<Z3_ast, Self>::new();
+        let mut pending = vec![self.clone()];
+        while let Some(divisor) = pending.last() {
+            let quotient = if divisor.rewrite_kind(DeclKind::ITE) {
+                let [guard, yes, no]: [Self; 3] =
+                    divisor.rewrite_args().try_into().ok().expect("ITE 应有守卫和两个值臂");
+                let Some(yes_quotient) = quotients.get(&yes.z3_ast) else {
+                    pending.push(yes);
+                    continue;
+                };
+                let Some(no_quotient) = quotients.get(&no.z3_ast) else {
+                    pending.push(no);
+                    continue;
+                };
+                guard.ite(yes_quotient, no_quotient)
+            } else {
+                rewrite_leaf(divisor)?
+            };
+            quotients.insert(divisor.z3_ast, quotient);
+            pending.pop();
+        }
+        Some(quotients.remove(&self.z3_ast).expect("已遍历的 ITE 应有商"))
+    }
+
     fn signed_division_by_power_of_two(&self, divisor: &Self, width: u32) -> Option<Self> {
         let bv = |value| Self::mk_bv_u64(self.ctx, width, value);
-        let (shift, sign_bit_index) = match divisor.rewrite_decl_kind()? {
-            kind if kind == DeclKind::BNUM as u32 => {
-                // 正除数为 2 的幂时只有一个置位，且该位低于符号位。
-                let bits = unsafe {
-                    CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(self.ctx.z3_ctx, divisor.z3_ast)).to_bytes()
-                };
-                if bits.len() >= width as usize || bits[0] != b'1' || !bits[1..].iter().all(|&bit| bit == b'0') {
-                    return None;
+        let (shift, sign_bit_index, negative_divisor) =
+            if let Some((exponent, negative)) = divisor.power_of_two_literal(width, true) {
+                if exponent == 0 {
+                    // 位向量取负保留最小负数除以 -1 的模溢出结果。
+                    return Some(if negative { self.mk_bvneg() } else { self.clone() });
                 }
-                if bits.len() == 1 {
-                    return Some(self.clone());
+                if negative && exponent == u64::from(width - 1) {
+                    return Some(self.mk_eq(divisor).ite(&bv(1), &bv(0)));
                 }
-                (bv((bits.len() - 1) as u64), None)
-            }
-            kind if kind == DeclKind::BSHL as u32 => {
-                let [base, shift]: [Self; 2] = divisor.rewrite_args().try_into().ok().expect("左移应有两个操作数");
-                if base.z3_ast != bv(1).z3_ast {
-                    return None;
-                }
-                (shift, Some(bv(u64::from(width - 1))))
-            }
-            _ => return None,
-        };
+                (bv(exponent), None, negative)
+            } else if let Some(shift) = divisor.power_of_two_shift(width) {
+                (shift, Some(bv(u64::from(width - 1))), false)
+            } else {
+                let zero = bv(0);
+                return (divisor.z3_ast == zero.z3_ast).then(|| self.mk_bvslt(&zero).ite(&bv(1), &bv(1).mk_bvneg()));
+            };
 
         let unbounded = self.ctx.has_unbounded_rewriting();
         let zero = bv(0);
@@ -275,9 +345,14 @@ impl<'ctx> Ast<'ctx> {
         let negative = self.mk_bvslt(&zero);
         let logical = self.mk_bvlshr(&shift);
         // 绝对值按无符号位向量右移。INT_MIN 取负后位模式不变，仍表示正确的无符号幅值。
-        // 移位量为零时，两个符号分支都返回原值。
-        let quotient =
-            if nonnegative { logical } else { negative.ite(&self.mk_bvneg().mk_bvlshr(&shift).mk_bvneg(), &logical) };
+        let positive_quotient = if negative_divisor { logical.mk_bvneg() } else { logical };
+        let quotient = if nonnegative {
+            positive_quotient
+        } else {
+            let magnitude = self.mk_bvneg().mk_bvlshr(&shift);
+            let negative_quotient = if negative_divisor { magnitude } else { magnitude.mk_bvneg() };
+            negative.ite(&negative_quotient, &positive_quotient)
+        };
 
         let Some(sign_bit_index) = sign_bit_index else { return Some(quotient) };
         let mut positive_divisor = shift.mk_bvult(&sign_bit_index);
@@ -297,24 +372,81 @@ impl<'ctx> Ast<'ctx> {
         Some(positive_divisor.ite(&quotient, &shift.mk_eq(&sign_bit_index).ite(&by_minimum, &by_zero)))
     }
 
+    fn narrow_unsigned_operands(&self, divisor: &Self, width: u32) -> Option<(Self, Self, u32)> {
+        let narrow = self.effective_unsigned_width(width)?.max(divisor.effective_unsigned_width(width)?);
+        (narrow < width).then(|| (self.extract(narrow - 1, 0), divisor.extract(narrow - 1, 0), narrow))
+    }
+
+    pub(super) fn mk_bvurem(&self, divisor: &Self) -> Self {
+        let width = self.division_width(divisor);
+        if divisor.is_power_of_two_or_zero() {
+            let one = Self::mk_bv_u64(self.ctx, width, 1);
+            // 除数为零时掩码全 1，余数为被除数。
+            return self.mk_bvand(&divisor.mk_bvsub(&one));
+        }
+        let Some((left, right, narrow)) = self.narrow_unsigned_operands(divisor, width) else {
+            return z3_binary_op!(Z3_mk_bvurem, self, divisor);
+        };
+        z3_binary_op!(Z3_mk_bvurem, left, right).zero_extend(width - narrow)
+    }
+
+    pub(super) fn mk_bvudiv(&self, divisor: &Self) -> Self {
+        let width = self.division_width(divisor);
+        let bv = |value| Self::mk_bv_u64(self.ctx, width, value);
+        let zero = bv(0);
+        if let Some(quotient) = divisor.rewrite_power_of_two_division(|leaf| {
+            if let Some((exponent, _)) = leaf.power_of_two_literal(width, false) {
+                Some(self.mk_bvlshr(&bv(exponent)))
+            } else if let Some(shift) = leaf.power_of_two_shift(width) {
+                Some(leaf.mk_eq(&zero).ite(&zero.mk_bvnot(), &self.mk_bvlshr(&shift)))
+            } else {
+                (leaf.z3_ast == zero.z3_ast).then(|| zero.mk_bvnot())
+            }
+        }) {
+            return quotient;
+        }
+        let Some((left, right, narrow)) = self.narrow_unsigned_operands(divisor, width) else {
+            return z3_binary_op!(Z3_mk_bvudiv, self, divisor);
+        };
+        let quotient = z3_binary_op!(Z3_mk_bvudiv, left, right).zero_extend(width - narrow);
+        // 窄除以零产生的全 1 零扩展后少了高位，必须在原位宽生成全 1。
+        right.mk_eq(&Self::mk_bv_u64(self.ctx, narrow, 0)).ite(&zero.mk_bvnot(), &quotient)
+    }
+
+    pub(super) fn mk_bvsmod(&self, divisor: &Self) -> Self {
+        let width = self.division_width(divisor);
+        if let Some((_, false)) = divisor.power_of_two_literal(width, true) {
+            let one = Self::mk_bv_u64(self.ctx, width, 1);
+            return self.mk_bvand(&divisor.mk_bvsub(&one));
+        }
+        z3_binary_op!(Z3_mk_bvsmod, self, divisor)
+    }
+
     pub(super) fn mk_bvsdiv(&self, rhs: &Self) -> Self {
-        assert_eq!(self.ctx.z3_ctx, rhs.ctx.z3_ctx, "有符号除法操作数必须属于同一上下文");
-        let width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, self.z3_ast)) };
-        let rhs_width = unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, rhs.z3_ast)) };
-        assert_eq!(width, rhs_width, "有符号除法操作数位宽必须一致");
+        let width = self.division_width(rhs);
         // 在 Z3 构造并化简原生 bvsdiv 之前改写，避免同一节点后来变成 bvsdiv_i。
-        if let Some(quotient) = self.signed_division_by_power_of_two(rhs, width) {
+        if let Some(quotient) =
+            rhs.rewrite_power_of_two_division(|leaf| self.signed_division_by_power_of_two(leaf, width))
+        {
             rewrite::record_sdiv_pow2();
             return quotient;
         }
-        let (Some(left_source), Some(right_source)) =
-            (self.signed_extended_source_width(width), rhs.signed_extended_source_width(width))
+        let (Some((left_width, left_nonnegative)), Some((right_width, right_nonnegative))) =
+            (self.effective_signed_width(width), rhs.effective_signed_width(width))
         else {
             return z3_binary_op!(Z3_mk_bvsdiv, self, rhs);
         };
-        let source = left_source.max(right_source);
+        let source = left_width.max(right_width);
+        if source >= width {
+            return z3_binary_op!(Z3_mk_bvsdiv, self, rhs);
+        }
         let left = self.extract(source - 1, 0);
         let right = rhs.extract(source - 1, 0);
+        // 除零的 ±1 在至少两位内都能表示，结果统一符号扩展。
+        let quotient = z3_binary_op!(Z3_mk_bvsdiv, left, right).sign_extend(width - source);
+        if left_nonnegative || right_nonnegative || left_width < source {
+            return quotient;
+        }
         let one = Ast::mk_bv_u64(self.ctx, source, 1);
         let shift = Ast::mk_bv_u64(self.ctx, source, u64::from(source - 1));
         let minimum = one.mk_bvshl(&shift);
@@ -323,8 +455,6 @@ impl<'ctx> Ast<'ctx> {
         let positive =
             Ast::mk_bv_u64(self.ctx, width, 1).mk_bvshl(&Ast::mk_bv_u64(self.ctx, width, u64::from(source - 1)));
         // 宽除法的MIN/-1为正的2^(n-1)，不能先在n位溢出再符号扩展。
-        // 其余商（含SMT除零的±1）都能在n>=2位表示，故窄除法后符号扩展恒等。
-        let quotient = z3_binary_op!(Z3_mk_bvsdiv, left, right).sign_extend(width - source);
         overflow.ite(&positive, &quotient)
     }
 }
