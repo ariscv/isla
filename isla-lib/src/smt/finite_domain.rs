@@ -93,14 +93,25 @@ fn resolve_guard<'a, 'prefix: 'a, B: BV>(
     }
 }
 
-fn direct_inputs(exp: &Exp<Sym>) -> Box<[Sym]> {
-    let mut seen = ahash::AHashSet::new();
-    exp.subexpressions()
-        .filter_map(|exp| match exp {
-            Exp::Var(sym) if seen.insert(*sym) => Some(*sym),
-            _ => None,
-        })
-        .collect()
+fn append_direct_inputs(exp: &Exp<Sym>, inputs: &mut Vec<Sym>) -> std::ops::Range<usize> {
+    const LINEAR_INPUT_LIMIT: usize = 32;
+    let start = inputs.len();
+    let mut seen: Option<ahash::AHashSet<Sym>> = None;
+    // 函数应用的实参由子表达式遍历覆盖。函数声明与自由常量声明分别绑定。
+    for term in exp.subexpressions() {
+        let Exp::Var(sym) = term else { continue };
+        let new = match &mut seen {
+            Some(seen) => seen.insert(*sym),
+            None => !inputs[start..].contains(sym),
+        };
+        if new {
+            inputs.push(*sym);
+            if inputs.len() - start == LINEAR_INPUT_LIMIT {
+                seen = Some(inputs[start..].iter().copied().collect());
+            }
+        }
+    }
+    start..inputs.len()
 }
 
 fn implies_equality<B: BV>(
@@ -686,7 +697,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }));
             }
             let Some(candidates) = &mut prepared[index] else { continue };
-            let anchor = self.translate_exp(subject);
+            let ast = self.translate_exp(subject);
+            let anchor = prefix.branch_anchor(self, &ast);
             let mut result = None;
             let mut undecided = false;
             let mut anchor_dependency = None;
@@ -696,19 +708,29 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     return None;
                 }
                 let value = self.translate_exp(&candidate.value);
-                if *candidate.excluded.get_or_insert_with(|| prefix.excludes_branch_candidate(self, &anchor, &value)) {
+                let excluded = match candidate.excluded {
+                    Some(excluded) => excluded,
+                    None => {
+                        let excluded = prefix.excludes_branch_candidate(self, &anchor, &value);
+                        if stopping() {
+                            return None;
+                        }
+                        *candidate.excluded.insert(excluded)
+                    }
+                };
+                if excluded {
                     continue;
                 }
                 let depends_on_anchor = match anchor_dependency {
                     Some(found) => found,
                     None => {
-                        let found = projection::may_contain_anchor(&predicate, &anchor)?;
+                        let found = projection::may_contain_anchor(&predicate, &ast)?;
                         anchor_dependency = Some(found);
                         found
                     }
                 };
                 let truth = if depends_on_anchor {
-                    predicate.substitute(&anchor, &value)?.structural_bool()
+                    predicate.substitute(&ast, &value)?.structural_bool()
                 } else {
                     *independent_truth.get_or_insert_with(|| predicate.clone().structural_bool())
                 };
@@ -1165,7 +1187,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             bool_atoms.push(negative);
         }
         let mut cache = prefix.index.projection.borrow_mut();
-        prefix.translate_projection_suffix(self, &mut cache);
+        if prefix.translate_projection_suffix(self, &mut cache).is_none() {
+            return FiniteDomain::Unknown;
+        }
         let ProjectionCache {
             assertions,
             visible_assertions,
@@ -1186,7 +1210,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .iter()
             .rev()
             .map(|&index| (assertions[index].unwrap(), false))
-            .chain(guards.iter().map(|&key| (key, true)))
+            .chain(guards.iter().map(|key| (key.expect("完整投影必须已翻译全部守卫"), true)))
         {
             let facts = if is_guard { &mut *active } else { &mut *ordinary };
             if stopping() {

@@ -665,20 +665,32 @@ fn first_read_terminal_choices_release_their_branches() {
         solver.translate_exp(&Exp::Var(sym))
     });
     let [x, y, z, w] = std::array::from_fn(|_| variable(&mut solver, 8));
-    let left = ConstBinding::new(a.ite(&x, &y), true, false).ast();
-    let right = ConstBinding::new(b.ite(&z, &w), true, false).ast();
-    let cut = c.ite(&left, &right).extract(2, 0);
-    // 两个内层 ITE 仍被引用时，原生 extract 保持在树根。
-    let kept = ConstBinding::new(cut.clone(), true, false).ast();
-    assert_eq!(kept.z3_ast, cut.z3_ast);
-    drop((left, right));
-    // 释放内层引用后必须重新运行原生 extract，允许它下推到叶端。
-    let freed = ConstBinding::new(cut.clone(), true, false).ast();
-    let mut reference = cut.clone();
-    reference.simplify_native();
-    assert_ne!(kept.z3_ast, freed.z3_ast);
-    assert_eq!(reference.z3_ast, freed.z3_ast);
-    equivalent(&ctx, &cut, &freed);
+    let [x_slice, y_slice, z_slice, w_slice] = [&x, &y, &z, &w].map(|leaf| leaf.extract(2, 0));
+    let expected = c.ite(&a.ite(&x_slice, &y_slice), &b.ite(&z_slice, &w_slice));
+    for release in [0, 1] {
+        let mut arms = [Some(a.ite(&x, &y)), Some(b.ite(&z, &w))];
+        let cut = c.ite(arms[0].as_ref().unwrap(), arms[1].as_ref().unwrap()).extract(2, 0);
+        let kept = ConstBinding::new(cut.clone(), true, false);
+        let freed = ConstBinding::new(cut.clone(), true, false);
+        assert_eq!(kept.raw_ast().z3_ast, freed.raw_ast().z3_ast);
+
+        let before = AST_SIMPLIFY_CALLS.get();
+        assert_eq!(kept.ast().z3_ast, cut.z3_ast);
+        assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 1);
+        let before = AST_SIMPLIFY_CALLS.get();
+        assert_eq!(kept.ast().z3_ast, cut.z3_ast);
+        assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+
+        drop(arms[release].take());
+        let before = AST_SIMPLIFY_CALLS.get();
+        let actual = freed.ast();
+        assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 1);
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        let before = AST_SIMPLIFY_CALLS.get();
+        assert_eq!(freed.ast().z3_ast, expected.z3_ast);
+        assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+        equivalent(&ctx, &cut, &actual);
+    }
 }
 
 #[test]
