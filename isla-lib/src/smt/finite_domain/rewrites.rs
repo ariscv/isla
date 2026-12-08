@@ -856,7 +856,8 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                     let truth = if fold {
                         let mut kind = dependency.fold_op.get();
                         if kind == FoldOp::Unknown {
-                            kind = FoldOp::classify(z3, Z3_to_app(z3, node));
+                            // 仅应用节点在依赖索引中记录非零参数个数。
+                            kind = FoldOp::classify(z3, projection::ast_as_app_unchecked(z3, node));
                             dependency.fold_op.set(kind);
                         }
                         let [true_ast, false_ast] = self.bool_literals.get_or_insert_with(|| {

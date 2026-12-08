@@ -19,11 +19,19 @@ thread_local! {
     pub(super) static DURING_DEPENDENCY_PROPAGATION: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
+/// 调用方须已确认 `Z3_is_app(z3, node)` 为真。Z3 的 `Z3_to_app` 对应用节点只做指针类型转换。
+#[inline]
+pub(super) unsafe fn ast_as_app_unchecked(z3: Z3_context, node: Z3_ast) -> Z3_app {
+    let app = node.cast();
+    debug_assert_eq!(app, Z3_to_app(z3, node));
+    app
+}
+
 pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {
     #[cfg(test)]
     AST_CHILDREN_VISITS.set(AST_CHILDREN_VISITS.get() + 1);
     if Z3_is_app(z3, node) {
-        let app = Z3_to_app(z3, node);
+        let app = ast_as_app_unchecked(z3, node);
         match Z3_get_app_num_args(z3, app) {
             0 => AstChildren::Leaf,
             arity => AstChildren::Application(app, arity),
@@ -76,7 +84,7 @@ pub(super) fn required_free_input(
         }
         unsafe {
             if Z3_is_app(z3, node) {
-                let app = Z3_to_app(z3, node);
+                let app = ast_as_app_unchecked(z3, node);
                 let count = Z3_get_app_num_args(z3, app);
                 if count == 0 {
                     let decl = Z3_get_app_decl(z3, app);
@@ -432,9 +440,12 @@ impl AnchorProjection {
 pub(super) fn is_literal_shape(ast: &Ast) -> bool {
     unsafe {
         let z3 = ast.ctx.z3_ctx;
-        let atom =
-            if ast.rewrite_kind(DeclKind::NOT) { Z3_get_app_arg(z3, Z3_to_app(z3, ast.z3_ast), 0) } else { ast.z3_ast };
-        Z3_is_app(z3, atom) && Z3_get_app_num_args(z3, Z3_to_app(z3, atom)) == 0
+        let atom = if ast.rewrite_kind(DeclKind::NOT) {
+            Z3_get_app_arg(z3, ast_as_app_unchecked(z3, ast.z3_ast), 0)
+        } else {
+            ast.z3_ast
+        };
+        Z3_is_app(z3, atom) && Z3_get_app_num_args(z3, ast_as_app_unchecked(z3, atom)) == 0
     }
 }
 

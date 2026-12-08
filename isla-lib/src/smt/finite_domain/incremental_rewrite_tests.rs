@@ -25,6 +25,30 @@ fn forall_eq<'ctx>(free: &Ast<'ctx>, local: &Ast<'ctx>) -> Ast<'ctx> {
     }
 }
 
+#[test]
+fn ast_as_app_unchecked_matches_z3_to_app_for_apps() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let [x, y] = std::array::from_fn(|_| {
+        let sym = solver.declare_bitvector(8, info);
+        solver.translate_exp(&Var(sym))
+    });
+    let sum = x.mk_bvadd(&y);
+    let quantified = forall_eq(&x, &y);
+    let z3 = ctx.z3_ctx;
+    unsafe {
+        for (node, arity) in [(x.z3_ast, 0), (sum.z3_ast, 2)] {
+            assert!(Z3_is_app(z3, node));
+            let app = projection::ast_as_app_unchecked(z3, node);
+            assert_eq!(app, Z3_to_app(z3, node));
+            assert_eq!(Z3_get_app_num_args(z3, app), arity);
+        }
+        assert!(!Z3_is_app(z3, quantified.z3_ast));
+        assert!(matches!(projection::ast_children(z3, quantified.z3_ast), projection::AstChildren::Opaque));
+    }
+}
+
 fn reference_narrow<'ctx>(original: &Ast<'ctx>, replacements: &[(Z3_ast, Z3_ast)]) -> (bool, Option<bool>, Ast<'ctx>) {
     let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
     let mut residual = original.substitute_many(&from, &to).unwrap();
