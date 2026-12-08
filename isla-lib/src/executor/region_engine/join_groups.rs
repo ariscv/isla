@@ -159,12 +159,17 @@ struct Fold<'ir, B> {
 
 enum Output<'ir, B> {
     Complete { sides: [Option<usize>; 2], pair: Option<PreparedPair<'ir, B>> },
-    Groups { nodes: Vec<usize>, reason: SpeculativeRejectReason },
+    Groups { nodes: Vec<usize>, reason: Option<SpeculativeRejectReason> },
 }
 
 pub(in crate::executor) enum Joined<'ir, B> {
     Complete { arms: Vec<Option<LocalFrame<'ir, B>>>, pair: Option<PreparedPair<'ir, B>> },
-    Groups { frames: Vec<(LocalFrame<'ir, B>, bool)>, reason: SpeculativeRejectReason },
+    Groups { frames: Vec<(LocalFrame<'ir, B>, bool)>, reason: Option<SpeculativeRejectReason> },
+}
+
+pub(in crate::executor) struct IdleJoin<'a> {
+    pub(in crate::executor) slots: &'a dyn Fn() -> usize,
+    pub(in crate::executor) reserve: &'a mut dyn FnMut(usize) -> bool,
 }
 
 pub(in crate::executor) struct JoinPlan<'ir, B> {
@@ -443,6 +448,7 @@ impl<'ir, B: BV> JoinPlan<'ir, B> {
         mut arrivals: Vec<Arrival<'ir, B>>,
         condition: impl Into<Option<Sym>>,
         keep_separate: bool,
+        idle_join: Option<IdleJoin<'_>>,
         base: &LocalFrame<'ir, B>,
         region: &Region,
         state: &TaskState<B>,
@@ -463,11 +469,11 @@ impl<'ir, B: BV> JoinPlan<'ir, B> {
             shared,
             info,
         };
-        let output = if arrivals.len() <= 2 {
+        let mut output = if arrivals.len() <= 2 {
             match planner.complete(condition.into()) {
                 Ok(output) => output,
                 Err(ExecError::SpeculativeReject { reason, .. }) if keep_separate && is_join_rejection(reason) => {
-                    Output::Groups { nodes: vec![0, 1], reason }
+                    Output::Groups { nodes: vec![0, 1], reason: Some(reason) }
                 }
                 Err(error) => return Err(error),
             }
@@ -481,9 +487,26 @@ impl<'ir, B: BV> JoinPlan<'ir, B> {
                 if !keep_separate {
                     return Err(error);
                 }
-                Output::Groups { nodes, reason }
+                Output::Groups { nodes, reason: Some(reason) }
             }
         };
+        if let (Some(idle), Output::Complete { pair, .. }) = (idle_join, &output) {
+            let siblings = arrivals.len().saturating_sub(1);
+            if siblings != 0 && siblings <= (idle.slots)() {
+                // 只根据原计划真正会生成的状态定义判断，守卫和历史事件本身不算分歧。
+                let choices = pair.iter().chain(planner.folds.iter().map(|fold| &fold.prepared.pair));
+                if choices.flat_map(|pair| &pair.operations).any(|operation| match operation {
+                    Operation::Define(_, exp, _, true, _) => matches!(exp.as_ref(), smtlib::Exp::Ite(..)),
+                    Operation::GuardedValue => true,
+                    _ => false,
+                }) && (idle.reserve)(siblings)
+                {
+                    planner.folds.clear();
+                    planner.terms.discard(0);
+                    output = Output::Groups { nodes: (0..arrivals.len()).collect(), reason: None };
+                }
+            }
+        }
         let groups = match &output {
             Output::Complete { .. } => 1,
             Output::Groups { nodes, .. } => nodes.len(),

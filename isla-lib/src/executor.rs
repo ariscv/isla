@@ -1422,6 +1422,14 @@ enum SpecialResult {
 trait ForkSink<'ir, 'task, B: BV> {
     fn submit(&self, task: Task<'ir, 'task, B>);
 
+    fn idle_worker_slots(&self) -> usize {
+        0
+    }
+
+    fn reserve_join_slots(&self, _: usize) -> Option<JoinReservation<'_, 'ir, 'task, B>> {
+        None
+    }
+
     fn arm_scheduler(&self) -> Option<region_arm::Scheduler<'_, 'ir, B>> {
         None
     }
@@ -1434,6 +1442,32 @@ trait ForkSink<'ir, 'task, B: BV> {
     /// 错误叶跟随祖先区域事务，直到根区域提交才进入任务队列。
     fn submit_consumer_error(&self, task: Task<'ir, 'task, B>) {
         self.submit(task);
+    }
+}
+
+struct JoinReservation<'a, 'ir, 'task, B: BV> {
+    remaining: usize,
+    submit: Box<dyn Fn(Task<'ir, 'task, B>) + 'a>,
+    release: Box<dyn Fn(usize) + 'a>,
+}
+
+impl<'ir, 'task, B: BV> JoinReservation<'_, 'ir, 'task, B> {
+    fn submit(&mut self, task: Task<'ir, 'task, B>) -> bool {
+        if task.discard_on_stop() {
+            return false;
+        }
+        assert!(self.remaining != 0, "汇合组必须持有一个预留名额");
+        self.remaining -= 1;
+        (self.submit)(task);
+        true
+    }
+}
+
+impl<B: BV> Drop for JoinReservation<'_, '_, '_, B> {
+    fn drop(&mut self) {
+        if self.remaining != 0 {
+            (self.release)(self.remaining);
+        }
     }
 }
 
@@ -1464,6 +1498,28 @@ where
 {
     fn submit(&self, task: Task<'ir, 'task, B>) {
         self.runtime.submit(self.scope, task);
+    }
+
+    fn idle_worker_slots(&self) -> usize {
+        self.runtime.idle_worker_slots.load(Ordering::Relaxed)
+    }
+
+    fn reserve_join_slots(&self, count: usize) -> Option<JoinReservation<'_, 'ir, 'task, B>> {
+        if self.state.stopping() || !self.runtime.try_reserve_join_slots(count) {
+            return None;
+        }
+        Some(JoinReservation {
+            remaining: count,
+            submit: Box::new(|task| self.runtime.submit_reserved_join(self.scope, task)),
+            release: Box::new(|count| {
+                let (_, failed) = {
+                    let mut permits = self.runtime.permits.lock().unwrap();
+                    permits.active -= count;
+                    self.runtime.refill(self.scope, &mut permits, false)
+                };
+                WorkerQueue::cancel_failed_starts(failed);
+            }),
+        })
     }
 
     fn arm_scheduler(&self) -> Option<region_arm::Scheduler<'_, 'ir, B>> {
@@ -1563,6 +1619,8 @@ struct MultiRuntime<'ir, 'task, 'collector, B: BV, R> {
     limit: usize,
     timeout: PathTimeout,
     permits: Mutex<ThreadPermits<'ir, 'task, B>>,
+    // 只用于快速排除；预留前在同一把名额锁下重新核对。
+    idle_worker_slots: AtomicUsize,
     // 交付单元在唤醒父线程时发布请求，无需反向取得名额锁。
     resume_requests: Arc<AtomicUsize>,
     next_tid: AtomicUsize,
@@ -1592,6 +1650,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                 pending_tasks: 0,
                 queued_tasks: VecDeque::new(),
             }),
+            idle_worker_slots: AtomicUsize::new(if limit > 1 { limit } else { 0 }),
             resume_requests: Arc::new(AtomicUsize::new(0)),
             next_tid: AtomicUsize::new(if use_pool { limit } else { 0 }),
             workers: use_pool.then(|| WorkerQueue::new(limit)),
@@ -1631,7 +1690,53 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             return false;
         }
         permits.active += 1;
+        self.publish_idle_slots(&permits);
         true
+    }
+
+    fn publish_idle_slots(&self, permits: &ThreadPermits<'ir, 'task, B>) {
+        if self.limit > 1 {
+            let idle = self.limit.saturating_sub(permits.active + permits.queued_tasks.len());
+            self.idle_worker_slots.store(idle, Ordering::Relaxed);
+        }
+    }
+
+    fn try_reserve_join_slots(&self, count: usize) -> bool {
+        assert!(count != 0);
+        let mut permits = self.permits.lock().unwrap();
+        if self.limit <= 1
+            || count > self.limit.saturating_sub(permits.active + permits.queued_tasks.len())
+            || self.resume_requests.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        permits.active += count;
+        self.publish_idle_slots(&permits);
+        true
+    }
+
+    fn submit_reserved_join<'scope, 'env>(
+        self: &Arc<Self>,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        task: Task<'ir, 'task, B>,
+    ) where
+        'ir: 'scope,
+        'task: 'scope,
+        'collector: 'scope,
+    {
+        self.shared_state.execution_stats.record_task_fork(&task);
+        self.shared_state.execution_stats.task_submitted();
+        let (_, failed) = {
+            let mut permits = self.permits.lock().unwrap();
+            permits.pending_tasks += 1;
+            if let Some(workers) = &self.workers {
+                workers.push(WorkerJob::Task(task));
+            } else {
+                self.spawn_task_without_pool(scope, task);
+            }
+            self.refill(scope, &mut permits, false)
+        };
+        WorkerQueue::cancel_failed_starts(failed);
     }
 
     fn spawn_task_without_pool<'scope, 'env>(
@@ -1794,6 +1899,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
         if queued_before != permits.queued_tasks.len() {
             self.shared_state.execution_stats.task_queue_changed(permits.queued_tasks.len());
         }
+        self.publish_idle_slots(permits);
         if self.resume_requests.load(Ordering::Acquire) != 0 && permits.active < self.limit {
             self.resume_cv.notify_all();
         }
@@ -3052,6 +3158,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                         }
                                         region_merge::RegionResult::Rejected => (),
                                         region_merge::RegionResult::GuardedExits
+                                        | region_merge::RegionResult::DeferredJoin
                                         | region_merge::RegionResult::VerifiedPrefix(_) => {
                                             unreachable!("区域必须发布分组出口")
                                         }
@@ -14031,6 +14138,7 @@ fn zcaller(za, zb) {
             region_merge::RegionResult::Dead | region_merge::RegionResult::Rejected => None,
             region_merge::RegionResult::Suspended
             | region_merge::RegionResult::GuardedExits
+            | region_merge::RegionResult::DeferredJoin
             | region_merge::RegionResult::VerifiedPrefix(_)
             | region_merge::RegionResult::Separate { .. } => {
                 panic!("最外层不能挂起区域片段")

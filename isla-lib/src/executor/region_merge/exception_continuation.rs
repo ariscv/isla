@@ -366,6 +366,7 @@ pub(super) fn finish_catch<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Size
         &catcher.region,
         false,
         restored.region_execution.is_none(),
+        None,
         &caller,
         arms,
         &mut restored,

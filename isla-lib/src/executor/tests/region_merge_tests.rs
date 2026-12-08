@@ -1201,7 +1201,10 @@ pub(super) fn check_region_rejection_locations_and_timeout() {
     assert_eq!(regions.region(0), Err(crate::ir::regions::RegionRejection::HasBackEdge));
 }
 
-fn policy_limits(shared: &SharedState<B64>, rules: Vec<(Name, crate::config::MergeMode)>) -> ExecutionLimits {
+pub(super) fn policy_limits(
+    shared: &SharedState<B64>,
+    rules: Vec<(Name, crate::config::MergeMode)>,
+) -> ExecutionLimits {
     use crate::config::{ExecutionLimitsConfig, MergePolicyConfig, MergePolicySelectorConfig};
     let config = ExecutionLimitsConfig {
         path_merge: crate::config::PathMergeConfig {

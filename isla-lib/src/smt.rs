@@ -5035,6 +5035,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &self.trace
     }
 
+    pub(crate) fn published_assertion_count(&self) -> usize {
+        self.native_assertions.len()
+    }
+
     pub fn check_sat(&mut self, info: SourceLoc) -> SmtResult {
         self.check_sat_for_exit(info, false, None, None)
     }

@@ -13,17 +13,22 @@ pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     fraction: &mut Fraction,
     stop: Option<&'task StopConditions>,
     sink: &S,
+    reservation: Option<&mut JoinReservation<'_, 'ir, 'task, B>>,
     state: &'task TaskState<B>,
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) {
     let cut = matches!(outcome, RegionResult::VerifiedPrefix(_));
+    assert_eq!(reservation.is_some(), matches!(outcome, RegionResult::DeferredJoin));
     let dead_cut = cut && frame.region_arrivals.is_empty();
     let grouped = !dead_cut
         && matches!(
             outcome,
-            RegionResult::GuardedExits | RegionResult::Separate { .. } | RegionResult::VerifiedPrefix(_)
+            RegionResult::GuardedExits
+                | RegionResult::Separate { .. }
+                | RegionResult::DeferredJoin
+                | RegionResult::VerifiedPrefix(_)
         );
     let records = (cut && diagnostics::enabled()).then(|| prefix_commit::record_count(frame, record_start));
     if dead_cut {
@@ -46,7 +51,20 @@ pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         publish_arm_errors(frame, pending, solver, fraction, sink, shared);
     }
     if grouped {
-        publish_join_groups(frame, record_start, cut, task_id, fraction, stop, sink, state, shared, solver, info);
+        publish_join_groups(
+            frame,
+            record_start,
+            cut,
+            task_id,
+            fraction,
+            stop,
+            sink,
+            reservation,
+            state,
+            shared,
+            solver,
+            info,
+        );
     } else if frame.region_execution.is_none() && !dead_cut {
         publish_committed_records(frame, record_start, task_id, shared, solver);
     }
@@ -74,6 +92,7 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     fraction: &mut Fraction,
     stop: Option<&'task StopConditions>,
     sink: &S,
+    mut reservation: Option<&mut JoinReservation<'_, 'ir, 'task, B>>,
     state: &'task TaskState<B>,
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
@@ -85,6 +104,7 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     assert!(count > 0);
     let owners: Vec<_> = groups.iter().map(|group| group.region_arm.expect("每个汇合组必须拥有逻辑臂")).collect();
     if frame.region_execution.is_some() {
+        assert!(reservation.is_none(), "只有根汇合可以派发至预留名额");
         assert!(solver.commit_region_groups(&owners, &shared.execution_stats).is_none(), "父区域必须持有事务");
         return;
     }
@@ -102,6 +122,10 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let effects =
         solver.commit_region_groups(&owners, &shared.execution_stats).expect("普通任务的检查点需要已发布的组");
     let fork_bits = usize::BITS - (count - 1).leading_zeros();
+    let mut dispatched = 0;
+    if let Some(reservation) = &reservation {
+        assert_eq!(reservation.remaining, count - 1);
+    }
     for (index, ((mut group, effects), selector)) in groups.into_iter().zip(effects).zip(selectors).enumerate() {
         let guard = Var(selector);
         group.region_arm = None;
@@ -137,7 +161,7 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         } else {
             let frozen = super::trace_fork_frame_with_branch_condition!(&group, group.pc, guard.clone());
             fraction.halve();
-            sink.submit(Task {
+            let task = Task {
                 id: task_id,
                 fraction: fraction.clone(),
                 frame: frozen,
@@ -145,8 +169,16 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 fork_cond: Some((smtlib::Def::Assert(guard), fork.expect("多个汇合组必须有分叉事件"))),
                 state,
                 stop_conditions: stop,
-            });
+            };
+            if let Some(reservation) = reservation.as_deref_mut() {
+                dispatched += usize::from(reservation.submit(task));
+            } else {
+                sink.submit(task);
+            }
         }
+    }
+    if reservation.is_some() {
+        shared.execution_stats.idle_join_dispatched(dispatched);
     }
 }
 
