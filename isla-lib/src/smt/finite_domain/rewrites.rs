@@ -427,12 +427,20 @@ struct DepNode {
     shape: DepShape,
 }
 
-// 根由本次联合查询持有，索引借用根的应用和子项。取模碰撞只多标记依赖，不漏掉实际的替换。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootLifetime {
+    MayDropBeforeCache,
+    // 调用方必须持有所有经此索引访问的根，直至共享改写表释放。
+    OutlivesCache,
+}
+
+// 索引借用调用方持有的根及其子项。取模碰撞只多标记依赖，不漏掉实际的替换。
 pub(super) struct InputDependencies {
     anchors: ahash::AHashMap<Z3_ast, (u128, bool)>,
     nodes: ahash::AHashMap<Z3_ast, Option<NonZeroUsize>>,
     nonzero_nodes: Vec<DepNode>,
     children: Vec<Z3_ast>,
+    root_lifetime: RootLifetime,
 }
 
 impl InputDependencies {
@@ -442,17 +450,27 @@ impl InputDependencies {
     }
 
     pub(super) fn new(inputs: impl Iterator<Item = (usize, Z3_ast)>) -> Self {
-        Self::with_required(inputs.map(|(index, anchor)| (index, anchor, false)))
+        Self::with_root_lifetime(inputs, RootLifetime::MayDropBeforeCache)
     }
 
-    pub(super) fn with_required(inputs: impl Iterator<Item = (usize, Z3_ast, bool)>) -> Self {
+    pub(super) fn with_root_lifetime(
+        inputs: impl Iterator<Item = (usize, Z3_ast)>,
+        root_lifetime: RootLifetime,
+    ) -> Self {
+        Self::with_required(inputs.map(|(index, anchor)| (index, anchor, false)), root_lifetime)
+    }
+
+    pub(super) fn with_required(
+        inputs: impl Iterator<Item = (usize, Z3_ast, bool)>,
+        root_lifetime: RootLifetime,
+    ) -> Self {
         let mut anchors = ahash::AHashMap::new();
         for (index, anchor, required) in inputs {
             let (mask, always_replaced) = anchors.entry(anchor).or_insert((0, false));
             *mask |= arithmetic::input_bit(index);
             *always_replaced |= required;
         }
-        Self { anchors, nodes: Default::default(), nonzero_nodes: Vec::new(), children: Vec::new() }
+        Self { anchors, nodes: Default::default(), nonzero_nodes: Vec::new(), children: Vec::new(), root_lifetime }
     }
 
     fn node(&self, raw: Z3_ast) -> Option<&DepNode> {
@@ -575,6 +593,11 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         self.remaining = budget;
     }
 
+    #[cfg(test)]
+    pub(super) fn retained_ast_count(&self) -> usize {
+        self.asts.retained_count()
+    }
+
     pub(super) fn substitute(
         &mut self,
         original: &Ast<'ctx>,
@@ -610,6 +633,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                 (Ast { ctx: original.ctx, z3_ast: cached.raw }, cached.truth)
             });
         }
+        let retain_original = dependencies.root_lifetime == RootLifetime::MayDropBeforeCache;
         let scratch = ProjectionAsts::new(original.ctx);
         let mut groups = ahash::AHashMap::new();
         let mut done: ByNode = ahash::AHashMap::new();
@@ -738,7 +762,9 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                 },
             };
             if let Some(index) = table.filter(|_| self.remaining != 0) {
-                self.asts.retain(node);
+                if retain_original {
+                    self.asts.retain(node);
+                }
                 if result.raw != node {
                     self.asts.retain(result.raw);
                 }
