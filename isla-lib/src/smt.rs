@@ -4793,11 +4793,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let derived = if matches!(purpose, query::QueryPurpose::BooleanProof) {
             let terms = self.native_assertion_asts().chain(assumptions.iter().copied());
             match finite_domain::singleton::boolean_proof_assumptions(self.ctx, terms) {
-                Ok(derived) => derived,
-                Err(()) => {
+                finite_domain::singleton::SingletonOutcome::Assumptions(derived) => derived,
+                finite_domain::singleton::SingletonOutcome::Contradiction => {
+                    if crate::executor::program_control::stopping() {
+                        return Error(SmtError::ProgramStopped);
+                    }
                     self.record_check_result(&Unsat, self.z3_solver);
                     self.performance_info.assign_cost(exp);
                     return Unsat;
+                }
+                finite_domain::singleton::SingletonOutcome::Stopped => {
+                    return Error(SmtError::ProgramStopped);
                 }
             }
         } else {

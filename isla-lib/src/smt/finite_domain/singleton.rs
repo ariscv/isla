@@ -152,11 +152,20 @@ unsafe fn filter(ctx: Z3_context, mut app: Z3_app, mut kind: u32, domains: &mut 
     });
 }
 
+pub(in crate::smt) enum SingletonOutcome<'ctx> {
+    Assumptions(Vec<Ast<'ctx>>),
+    Contradiction,
+    Stopped,
+}
+
 /// 所有输出都由本次查询的合取式蕴涵，空域表示该合取式已经矛盾。
 pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     context: &'ctx Context,
     terms: impl IntoIterator<Item = Z3_ast>,
-) -> Result<Vec<Ast<'ctx>>, ()> {
+) -> SingletonOutcome<'ctx> {
+    if crate::executor::program_control::stopping() {
+        return SingletonOutcome::Stopped;
+    }
     let ctx = context.z3_ctx;
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let mut pending: Vec<_> = terms.into_iter().collect();
@@ -165,6 +174,9 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     let mut domains = AHashMap::<Z3_ast, Domain>::new();
     unsafe {
         while let Some(term) = pending.pop() {
+            if crate::executor::program_control::stopping() {
+                return SingletonOutcome::Stopped;
+            }
             let Some((app, kind)) = application(ctx, term) else { continue };
             if kind == AND {
                 if visited_conjunctions.insert(term) {
@@ -184,7 +196,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                         })
                         .or_insert(bound);
                     if current.candidates.is_empty() {
-                        return Err(());
+                        return SingletonOutcome::Contradiction;
                     }
                 }
             }
@@ -193,17 +205,20 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             }
         }
         if domains.is_empty() {
-            return Ok(Vec::new());
+            return SingletonOutcome::Assumptions(Vec::new());
         }
         for &(app, kind) in &leaves {
+            if crate::executor::program_control::stopping() {
+                return SingletonOutcome::Stopped;
+            }
             filter(ctx, app, kind, &mut domains);
         }
         if domains.values().any(|domain| domain.candidates.is_empty()) {
-            return Err(());
+            return SingletonOutcome::Contradiction;
         }
         domains.retain(|_, domain| domain.candidates.len() == 1);
         if domains.is_empty() {
-            return Ok(Vec::new());
+            return SingletonOutcome::Assumptions(Vec::new());
         }
 
         // 保持假设顺序可复现。字面量已有原生引用，无须重建任意宽度常量。
@@ -216,6 +231,9 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
 
         let mut seen = AHashSet::new();
         for (app, kind) in leaves {
+            if crate::executor::program_control::stopping() {
+                return SingletonOutcome::Stopped;
+            }
             if kind != EQ {
                 continue;
             }
@@ -241,6 +259,6 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                 assumptions.push(test);
             }
         }
-        Ok(assumptions)
+        SingletonOutcome::Assumptions(assumptions)
     }
 }

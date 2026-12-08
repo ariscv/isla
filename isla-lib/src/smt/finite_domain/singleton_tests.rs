@@ -7,7 +7,11 @@ fn variable<'ctx>(solver: &mut Solver<'ctx, B64>, width: u32) -> Ast<'ctx> {
 }
 
 fn infer<'ctx>(ctx: &'ctx Context, terms: &[&Ast<'ctx>]) -> Result<Vec<Ast<'ctx>>, ()> {
-    singleton::boolean_proof_assumptions(ctx, terms.iter().map(|term| term.z3_ast))
+    match singleton::boolean_proof_assumptions(ctx, terms.iter().map(|term| term.z3_ast)) {
+        singleton::SingletonOutcome::Assumptions(assumptions) => Ok(assumptions),
+        singleton::SingletonOutcome::Contradiction => Err(()),
+        singleton::SingletonOutcome::Stopped => panic!("测试未触发程序停止"),
+    }
 }
 
 fn asts(terms: &[Ast<'_>]) -> Vec<Z3_ast> {
