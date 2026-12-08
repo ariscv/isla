@@ -1761,6 +1761,68 @@ fn prefix_range_derives_the_only_guard_that_permits_overlap() {
 }
 
 #[test]
+fn prefix_range_refutes_overlap_inside_a_guarded_mask_interval() {
+    in_default_process("prefix_range_refutes_overlap_inside_a_guarded_mask_interval", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (width, expected, native_checks) in [(12, Unsat, 0), (11, Sat, 1)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let bits = |value, width| Box::new(smtlib::bits64(value, width));
+            let boolean = |value| Box::new(Bool(value));
+            let cfg = Var(solver.declare_bitvector(5, info));
+            let word = Var(solver.declare_bitvector(8, info));
+            let address = Var(solver.declare_bitvector(5, info));
+            let mask = Var(solver.declare_bitvector(8, info));
+            let field = |hi, lo| Box::new(Extract(hi, lo, Box::new(cfg.clone())));
+            let selected = Eq(field(3, 3), bits(1, 1));
+            let excluded = |value| Not(Box::new(Eq(field(3, 2), bits(value, 2))));
+            let clip = |hi, lo, low, width| Concat(Box::new(Extract(hi, lo, Box::new(word.clone()))), bits(low, width));
+            let narrowed = clip(7, 2, 3, 2);
+            let unselected = clip(7, 3, 0, 3);
+            let flag = Eq(Box::new(Extract(0, 0, Box::new(Bvlshr(field(3, 2), bits(1, 2))))), bits(1, 1));
+            let previous = Ite(
+                Box::new(Not(Box::new(flag))),
+                Box::new(Bvand(Box::new(word.clone()), bits(0xf8, 8))),
+                Box::new(Bvor(Box::new(word.clone()), bits(3, 8))),
+            );
+            let clip_low = Bvand(Box::new(previous), Box::new(Bvnot(Box::new(mask.clone()))));
+            let wide = |value| ZeroExtend(width - 8, Box::new(value));
+            let scale = |value| Bvmul(bits(4, width), Box::new(value));
+            let left = scale(wide(clip_low.clone()));
+            let right = scale(Bvadd(Box::new(wide(clip_low)), Box::new(Bvadd(Box::new(wide(mask)), bits(1, width)))));
+            let start = Concat(bits(0, width - 8), Box::new(Concat(Box::new(address), bits(0, 3))));
+            let end = Bvadd(Box::new(start.clone()), bits(8, width));
+            let middle = scale(wide(Ite(Box::new(selected), Box::new(narrowed), Box::new(unselected))));
+            let le = |lhs, rhs| Bvsle(Box::new(lhs), Box::new(rhs));
+            let disjoint = Ite(Box::new(le(end.clone(), left)), boolean(true), Box::new(le(right, start.clone())));
+            let guarded = Ite(
+                Box::new(excluded(0)),
+                Box::new(Ite(
+                    Box::new(excluded(1)),
+                    Box::new(Ite(Box::new(disjoint), boolean(true), boolean(false))),
+                    boolean(true),
+                )),
+                boolean(true),
+            );
+            solver.assert(Not(Box::new(le(end, middle.clone()))));
+            let goal = Not(Box::new(le(middle, start)));
+            let transaction = solver.start_transaction();
+            solver.assert(guarded);
+            let before = z3_timeout::test_query_count();
+            // 11 位有符号上界可回绕。x = 3、m = 255 时，上界成为 -1024，
+            // D = 8、B = 12、E = 16 仍满足夹逼与前缀。
+            assert_eq!(solver.check_sat_with_for_bool(&goal, info), expected);
+            assert_eq!(z3_timeout::test_query_count() - before, native_checks);
+            if width == 12 {
+                solver.rollback_transaction(transaction);
+                assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+                assert_eq!(z3_timeout::test_query_count() - before, 1);
+            }
+        }
+    });
+}
+
+#[test]
 fn prefix_range_preserves_satisfiable_strict_overlaps() {
     in_default_process("prefix_range_preserves_satisfiable_strict_overlaps", || {
         let ctx = Context::new(Config::new());

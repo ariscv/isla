@@ -6,6 +6,8 @@ use crate::smt::rewrite::is_bitvector_numeral;
 use ahash::AHashSet;
 use num_bigint::BigUint;
 
+mod exclusion;
+
 const NOT: u32 = DeclKind::NOT as u32;
 const OR: u32 = DeclKind::OR as u32;
 const EQ: u32 = DeclKind::EQ as u32;
@@ -67,7 +69,7 @@ impl Comparison {
         } else {
             return None;
         };
-        Some(Overlap { start, middle, step, signed: self.signed })
+        Some(Overlap { start, middle, end, step, signed: self.signed })
     }
 }
 
@@ -205,6 +207,7 @@ unsafe fn literal_power(ctx: Z3_context, node: Z3_ast) -> Option<u32> {
 pub(in crate::smt) struct Overlap {
     start: Z3_ast,
     middle: Z3_ast,
+    end: Z3_ast,
     step: Z3_ast,
     signed: bool,
 }
@@ -216,6 +219,7 @@ impl Overlap {
         context: &'ctx Context,
         leaves: &[(Z3_app, u32)],
         derived: &[Ast<'_>],
+        guarded_leaves: &mut Option<&[Z3_app]>,
         domain_power: impl Fn(Z3_ast) -> Option<u32>,
     ) -> Option<Ast<'ctx>> {
         #[cfg(test)]
@@ -224,7 +228,7 @@ impl Overlap {
         let step = zero_base(ctx, self.step);
         let power = |term| literal_power(ctx, term).or_else(|| domain_power(term));
         let excluded = || Ast::mk_bool(context, false);
-        let check = |term, condition: Option<Z3_ast>| {
+        let mut check = |term, condition: Option<Z3_ast>| {
             let term = zero_base(ctx, term);
             if is_zero(ctx, term) {
                 return Some(excluded());
@@ -269,7 +273,11 @@ impl Overlap {
                 return None;
             }
             let aligned = zero_suffix_condition(context, self.middle, bits, leaves)?;
-            Some(if aligned.get_bool_value() == Some(true) { excluded() } else { aligned.mk_not() })
+            Some(if aligned.get_bool_value() == Some(true) || self.guard_excluded(context, &aligned, guarded_leaves) {
+                excluded()
+            } else {
+                aligned.mk_not()
+            })
         };
         // 正步长回绕时右端点小于左端点。未回绕时，两个同余点之间
         // 的最小正距离至少为 2^bits，严格夹逼的宽度不超过这个距离。
@@ -506,15 +514,21 @@ unsafe fn guard_value(ctx: Z3_context, guard: Z3_ast, mut app: Z3_app, mut op: u
     let (bitfield, expected, _) = bitvector_constant_operand(ctx, guard_app)?;
     let (base, lo, hi) = extract_bitfield(ctx, value)?;
     let (guard_base, guard_lo, guard_hi) = extract_bitfield(ctx, bitfield)?;
-    if base != guard_base || guard_lo < lo || guard_hi > hi {
+    let low = lo.max(guard_lo);
+    let high = hi.min(guard_hi);
+    if base != guard_base || low > high {
         return None;
     }
     let read = |node| {
         let text = CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(ctx, node)).to_bytes();
         BigUint::parse_bytes(text, 2).expect("位向量字面量必须是二进制整数")
     };
-    let mask = (BigUint::from(1u8) << (guard_hi - guard_lo + 1)) - 1u8;
-    Some(((read(known) >> (guard_lo - lo)) & mask) == read(expected))
+    let mask = (BigUint::from(1u8) << (high - low + 1)) - 1u8;
+    if ((read(known) >> (low - lo)) & &mask) != ((read(expected) >> (low - guard_lo)) & mask) {
+        Some(false)
+    } else {
+        (lo <= guard_lo && guard_hi <= hi).then_some(true)
+    }
 }
 
 #[cfg(test)]

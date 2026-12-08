@@ -213,6 +213,8 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     let mut leaves = Vec::new();
     let mut domains = AHashMap::<Z3_ast, Domain>::new();
     let mut pairs = Vec::<Overlap>::new();
+    let mut guarded_leaves = Vec::new();
+    let mut seen_guarded = AHashSet::new();
     unsafe {
         while let Some(term) = pending.pop() {
             if stopping() {
@@ -232,6 +234,9 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             }
             if let Some(overlap) = overlap {
                 overlap.collect(app, kind, &mut visited_disjunctions, &mut pairs);
+                if kind == DeclKind::ITE as u32 && seen_guarded.insert(app) {
+                    guarded_leaves.push(app);
+                }
             }
             if matches!(kind, EQ | OR) {
                 let bound = domain(ctx, app, kind, free);
@@ -359,6 +364,8 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             Some(power)
         };
         let mut seen_pairs = AHashSet::new();
+        // 所有区间配对共用一次条件断言检查，避免配对数乘上前缀长度。
+        let mut guarded_leaves = Some(guarded_leaves.as_slice());
         for pair in pairs {
             if stopping() {
                 return SingletonOutcome::Stopped;
@@ -366,7 +373,9 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             if !seen_pairs.insert(pair) {
                 continue;
             }
-            if let Some(condition) = pair.necessary_condition(context, &leaves, &assumptions, domain_power) {
+            if let Some(condition) =
+                pair.necessary_condition(context, &leaves, &assumptions, &mut guarded_leaves, domain_power)
+            {
                 match condition.get_bool_value() {
                     Some(false) => return SingletonOutcome::Contradiction,
                     None if seen.insert(condition.z3_ast) => assumptions.push(condition),
