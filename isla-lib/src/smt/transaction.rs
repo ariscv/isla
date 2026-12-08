@@ -1448,16 +1448,14 @@ impl<B: BV> Solver<'_, B> {
     ) -> crate::executor::stats::memory_stats::SolverMemory {
         use crate::executor::stats::memory_stats::{event_heap_bytes, exp_heap_bytes, map_bytes, SolverMemory};
         use std::mem::{size_of, size_of_val};
-        let decls_heap_bytes = self.decls.heap_bytes();
         let mut layers = vec![serde_json::json!({
             "layer": 0,
             "decls_capacity": self.decls.capacity(),
-            "decls_heap_bytes": decls_heap_bytes,
             "sail_bitvectors_capacity": self.sail_bitvectors.capacity(),
             "func_decls_capacity": self.func_decls.capacity(),
         })];
         let mut bytes = size_of_val(self)
-            + decls_heap_bytes
+            + self.decls.heap_bytes()
             + self.sail_bitvectors.capacity() * size_of::<Sym>()
             + map_bytes::<Sym, FuncDecl>(self.func_decls.capacity());
         let mut models = usize::from(self.stashed_model.is_some());

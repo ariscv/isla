@@ -1,31 +1,67 @@
 //! 常量绑定按首次插入顺序存放，符号编号通过分页索引定位槽位。
 use super::{ConstBinding, Sym};
-use std::cell::Cell;
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 use std::ops::Index;
 
 const PAGE_BITS: usize = 8;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
 const INLINE_PAGES: usize = 8;
 const EMPTY_SLOT: u32 = u32::MAX;
-type Page = [Cell<u32>; PAGE_SIZE];
+type Page = [u32; PAGE_SIZE];
 
 const DIRECTORY_BITS: usize = 6;
 const DIRECTORY_SIZE: usize = 1 << DIRECTORY_BITS;
 // 页号的 24 位均分到四层目录。稀疏编号只分配到达目标页的目录节点。
-type SparsePages = Directory<Directory<Directory<Directory<Page>>>>;
+type SparsePages = Directory<Directory<Directory<Directory<SparsePage>>>>;
 
-struct Directory<T>([Option<Box<T>>; DIRECTORY_SIZE]);
+struct SparsePage {
+    slots: Page,
+    live: u16,
+}
+
+impl Default for SparsePage {
+    fn default() -> Self {
+        Self { slots: [EMPTY_SLOT; PAGE_SIZE], live: 0 }
+    }
+}
+
+struct Directory<T> {
+    entries: [Option<Box<T>>; DIRECTORY_SIZE],
+    children: u8,
+}
 
 impl<T> Default for Directory<T> {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| None))
+        Self { entries: std::array::from_fn(|_| None), children: 0 }
     }
 }
 
 impl<T> Directory<T> {
-    fn heap_bytes(&self, child_bytes: impl Fn(&T) -> usize) -> usize {
-        size_of::<Self>() + self.0.iter().flatten().map(|child| child_bytes(child)).sum::<usize>()
+    fn child_or_create(&mut self, index: usize, heap_bytes: &mut usize) -> &mut T
+    where
+        T: Default,
+    {
+        self.entries[index].get_or_insert_with(|| {
+            let child = Box::default();
+            self.children += 1;
+            *heap_bytes += size_of::<T>();
+            child
+        })
+    }
+
+    fn remove_child(&mut self, index: usize, heap_bytes: &mut usize) -> bool {
+        drop(self.entries[index].take().expect("回收的目录子项必须存在"));
+        *heap_bytes -= size_of::<T>();
+        self.children = self.children.checked_sub(1).expect("目录子项计数必须为正");
+        self.children == 0
+    }
+
+    #[cfg(test)]
+    fn allocations(&self, child_allocations: impl Fn(&T) -> (usize, usize)) -> (usize, usize) {
+        self.entries.iter().flatten().fold((0, 1), |(pages, directories), child| {
+            let (child_pages, child_directories) = child_allocations(child);
+            (pages + child_pages, directories + child_directories)
+        })
     }
 }
 
@@ -33,6 +69,7 @@ impl<T> Directory<T> {
 struct DeclPages {
     inline: [Option<Box<Page>>; INLINE_PAGES],
     sparse: Option<Box<SparsePages>>,
+    heap_bytes: usize,
 }
 
 impl DeclPages {
@@ -40,41 +77,95 @@ impl DeclPages {
         std::array::from_fn(|depth| (page >> ((3 - depth) * DIRECTORY_BITS)) & (DIRECTORY_SIZE - 1))
     }
 
-    fn slot(&self, sym: Sym) -> Option<&Cell<u32>> {
+    fn slot(&self, sym: Sym) -> Option<u32> {
         let id = sym.id as usize;
         let page = id >> PAGE_BITS;
         let entries = if page < INLINE_PAGES {
             self.inline[page].as_deref()?
         } else {
             let [a, b, c, d] = Self::sparse_path(page);
-            self.sparse.as_deref()?.0[a].as_deref()?.0[b].as_deref()?.0[c].as_deref()?.0[d].as_deref()?
+            &self.sparse.as_deref()?.entries[a].as_deref()?.entries[b].as_deref()?.entries[c].as_deref()?.entries[d]
+                .as_deref()?
+                .slots
         };
-        Some(&entries[id & (PAGE_SIZE - 1)])
+        Some(entries[id & (PAGE_SIZE - 1)])
     }
 
-    fn slot_or_create(&mut self, sym: Sym) -> &Cell<u32> {
+    fn try_insert(&mut self, sym: Sym, index: usize) -> bool {
         let id = sym.id as usize;
         let page = id >> PAGE_BITS;
-        let entries = if page < INLINE_PAGES {
-            &mut self.inline[page]
-        } else {
-            let [a, b, c, d] = Self::sparse_path(page);
-            let root = self.sparse.get_or_insert_with(Box::default);
-            let second = root.0[a].get_or_insert_with(Box::default);
-            let third = second.0[b].get_or_insert_with(Box::default);
-            let fourth = third.0[c].get_or_insert_with(Box::default);
-            &mut fourth.0[d]
-        };
-        &entries.get_or_insert_with(|| Box::new(std::array::from_fn(|_| Cell::new(EMPTY_SLOT))))[id & (PAGE_SIZE - 1)]
+        let offset = id & (PAGE_SIZE - 1);
+        let heap_bytes = &mut self.heap_bytes;
+        if page < INLINE_PAGES {
+            let entries = self.inline[page].get_or_insert_with(|| {
+                let entries = Box::new([EMPTY_SLOT; PAGE_SIZE]);
+                *heap_bytes += size_of::<Page>();
+                entries
+            });
+            return Self::try_assign(&mut entries[offset], index);
+        }
+
+        let [a, b, c, d] = Self::sparse_path(page);
+        let root = self.sparse.get_or_insert_with(|| {
+            let root = Box::default();
+            *heap_bytes += size_of::<SparsePages>();
+            root
+        });
+        let second = root.child_or_create(a, heap_bytes);
+        let third = second.child_or_create(b, heap_bytes);
+        let fourth = third.child_or_create(c, heap_bytes);
+        let sparse_page = fourth.child_or_create(d, heap_bytes);
+        if !Self::try_assign(&mut sparse_page.slots[offset], index) {
+            return false;
+        }
+        sparse_page.live += 1;
+        true
     }
 
-    fn heap_bytes(&self) -> usize {
-        self.inline.iter().flatten().count() * size_of::<Page>()
-            + self.sparse.as_deref().map_or(0, |root| {
-                root.heap_bytes(|second| {
-                    second.heap_bytes(|third| third.heap_bytes(|fourth| fourth.heap_bytes(size_of_val)))
-                })
-            })
+    fn try_assign(slot: &mut u32, index: usize) -> bool {
+        if *slot != EMPTY_SLOT {
+            return false;
+        }
+        assert!(index < EMPTY_SLOT as usize, "常量绑定槽号耗尽");
+        *slot = index as u32;
+        true
+    }
+
+    fn pop(&mut self, sym: Sym, index: usize) {
+        let id = sym.id as usize;
+        let page = id >> PAGE_BITS;
+        let offset = id & (PAGE_SIZE - 1);
+        if page < INLINE_PAGES {
+            // 保留直接寻址页，供兄弟臂复用。
+            Self::clear_slot(&mut self.inline[page].as_deref_mut().unwrap()[offset], index);
+            return;
+        }
+
+        let [a, b, c, d] = Self::sparse_path(page);
+        let root = self.sparse.as_deref_mut().unwrap();
+        let second = root.entries[a].as_deref_mut().unwrap();
+        let third = second.entries[b].as_deref_mut().unwrap();
+        let fourth = third.entries[c].as_deref_mut().unwrap();
+        let sparse_page = fourth.entries[d].as_deref_mut().unwrap();
+        Self::clear_slot(&mut sparse_page.slots[offset], index);
+        sparse_page.live = sparse_page.live.checked_sub(1).expect("稀疏页绑定计数必须为正");
+
+        let heap_bytes = &mut self.heap_bytes;
+        // 子项释放后，仅当父节点变空时才继续向上回收。
+        if sparse_page.live == 0
+            && fourth.remove_child(d, heap_bytes)
+            && third.remove_child(c, heap_bytes)
+            && second.remove_child(b, heap_bytes)
+            && root.remove_child(a, heap_bytes)
+        {
+            self.sparse = None;
+            *heap_bytes -= size_of::<SparsePages>();
+        }
+    }
+
+    fn clear_slot(slot: &mut u32, index: usize) {
+        assert_eq!(*slot as usize, index, "常量绑定槽号必须指向末尾");
+        *slot = EMPTY_SLOT;
     }
 }
 
@@ -85,8 +176,26 @@ pub(super) struct DeclTable<'ctx> {
 }
 
 impl<'ctx> DeclTable<'ctx> {
+    #[cfg(test)]
+    pub(super) fn page_allocations(&self) -> (usize, usize, usize) {
+        let inline = self.pages.inline.iter().flatten().count();
+        let (sparse, directories) = self.pages.sparse.as_deref().map_or((0, 0), |root| {
+            root.allocations(|second| {
+                second.allocations(|third| third.allocations(|fourth| fourth.allocations(|_| (1, 0))))
+            })
+        });
+        assert_eq!(
+            self.heap_bytes(),
+            self.slots.capacity() * size_of::<(Sym, ConstBinding<'ctx>)>()
+                + inline * size_of::<Page>()
+                + sparse * size_of::<SparsePage>()
+                + directories * size_of::<SparsePages>()
+        );
+        (inline, sparse, directories)
+    }
+
     fn slot_index(&self, sym: Sym) -> Option<usize> {
-        let slot = self.pages.slot(sym)?.get();
+        let slot = self.pages.slot(sym)?;
         (slot != EMPTY_SLOT).then_some(slot as usize)
     }
 
@@ -104,24 +213,17 @@ impl<'ctx> DeclTable<'ctx> {
     }
 
     pub(super) fn try_insert(&mut self, sym: Sym, binding: ConstBinding<'ctx>) -> Result<(), ConstBinding<'ctx>> {
-        let slot = self.pages.slot_or_create(sym);
-        if slot.get() != EMPTY_SLOT {
+        if !self.pages.try_insert(sym, self.slots.len()) {
             return Err(binding);
         }
-        let index = self.slots.len();
-        assert!(index < EMPTY_SLOT as usize, "常量绑定槽号耗尽");
         self.slots.push((sym, binding));
-        slot.set(index as u32);
         Ok(())
     }
 
     pub(super) fn pop(&mut self, sym: Sym) {
         let (last, _) = self.slots.last().expect("撤销的常量绑定必须存在");
         assert_eq!(*last, sym, "常量绑定必须按首次插入的逆序撤销");
-        let slot = self.pages.slot(sym).unwrap();
-        assert_eq!(slot.get() as usize, self.slots.len() - 1, "常量绑定槽号必须指向末尾");
-        // 保留已分配的页，切换兄弟臂时可重新使用同一编号。
-        slot.set(EMPTY_SLOT);
+        self.pages.pop(sym, self.slots.len() - 1);
         self.slots.pop().unwrap();
     }
 
@@ -138,7 +240,7 @@ impl<'ctx> DeclTable<'ctx> {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<(Sym, ConstBinding<'ctx>)>() + self.pages.heap_bytes()
+        self.slots.capacity() * size_of::<(Sym, ConstBinding<'ctx>)>() + self.pages.heap_bytes
     }
 }
 
