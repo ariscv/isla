@@ -23,6 +23,17 @@ fn remaining_class_limit(class_limit: Option<usize>, exported: usize) -> Option<
     class_limit.map(|limit| limit.checked_sub(exported).expect("初始 corpus 守卫类数不得超过上限"))
 }
 
+fn per_path_class_limit(remaining: usize, remaining_paths: usize) -> usize {
+    assert!(remaining_paths > 0, "剩余路径数必须大于零");
+    remaining.div_ceil(remaining_paths)
+}
+
+fn order_paths_normal_first<T>(items: &[T], is_normal: impl Fn(&T) -> bool) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    indices.sort_by_key(|&index| !is_normal(&items[index]));
+    indices
+}
+
 fn canonicalize_generated_class_ids(
     samples: &mut [Sample],
     rows: &[Option<Value>],
@@ -213,13 +224,18 @@ pub fn run<B: BV>(
         let mut exported = 0;
         let mut stopped_by_class_limit = false;
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
-        for resident in &paths {
+        let ordered = order_paths_normal_first(&paths, |resident| {
+            resident.path.terminal == isla_lib::executor::samples::Terminal::Normal
+        });
+        for (position, &path_index) in ordered.iter().enumerate() {
+            let resident = &paths[path_index];
             if let Some(remaining) = remaining_class_limit(options.class_limit, exported) {
                 if remaining == 0 {
                     stopped_by_class_limit = true;
                     break;
                 }
-                limits.merge_enumeration.path_cap = Some(remaining);
+                let remaining_paths = ordered.len() - position;
+                limits.merge_enumeration.path_cap = Some(per_path_class_limit(remaining, remaining_paths));
             }
             let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
             let enumeration = match crate::isarch::samples::export_cached_path(
@@ -547,6 +563,10 @@ fn 初始_corpus_类数上限按剩余额度精确分配() {
     assert_eq!(remaining_class_limit(Some(3), 0), Some(3));
     assert_eq!(remaining_class_limit(Some(3), 2), Some(1));
     assert_eq!(remaining_class_limit(Some(3), 3), Some(0));
+    assert_eq!(per_path_class_limit(32, 14), 3);
+    assert_eq!(per_path_class_limit(4, 14), 1);
+    assert_eq!(per_path_class_limit(10, 5), 2);
+    assert_eq!(order_paths_normal_first(&[false, true, false, true], |&normal| normal), vec![1, 3, 0, 2]);
     assert!(!isla_lib::config::MergeEnumerationConfig::default().bounded_class_dfs);
 }
 
