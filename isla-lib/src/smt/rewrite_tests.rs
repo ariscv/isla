@@ -278,6 +278,36 @@ fn sign_bound_preserves_concat_leaf_order_and_exact_bounds() {
 }
 
 #[test]
+fn sign_extension_base_handles_shared_concat_and_stopping() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::sign_extension_base_handles_shared_concat_and_stopping"))
+    {
+        return;
+    }
+    use crate::executor::program_control::{CheckScope, ProgramControl};
+
+    configure_tastic(Tactic::Default);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let base = variable(&mut solver, 8);
+    let sign = base.extract(7, 7);
+    let small = sign.mk_concat(&base);
+    {
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert_eq!(unsafe { rewrite::sign_extension_base(ctx.z3_ctx, small.z3_ast) }, None);
+        drop(checks);
+        drop(control);
+    }
+    let shared = (0..26).fold(sign.clone(), |prefix, _| prefix.mk_concat(&prefix));
+    let wide = shared.mk_concat(&base);
+    assert_eq!(
+        unsafe { rewrite::sign_extension_base(ctx.z3_ctx, wide.z3_ast) },
+        Some((base.z3_ast, Some(sign.z3_ast)))
+    );
+}
+
+#[test]
 fn sign_bound_wide_exact_bounds_keep_the_same_sign_ast() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

@@ -1,5 +1,7 @@
 //! 不依赖路径前提的 AST 等价改写，有 SMT 与无 SMT 共用。
 use super::*;
+use crate::executor::program_control::stopping;
+use ahash::AHashSet;
 use serde::{Deserialize, Deserializer};
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,7 +125,7 @@ impl<'ctx> Ast<'ctx> {
         }
     }
 
-    unsafe fn rewrite_child(&self, app: Z3_app, i: u32) -> Self {
+    pub(super) unsafe fn rewrite_child(&self, app: Z3_app, i: u32) -> Self {
         let z3_ast = Z3_get_app_arg(self.ctx.z3_ctx, app, i);
         Z3_inc_ref(self.ctx.z3_ctx, z3_ast);
         Ast { ctx: self.ctx, z3_ast }
@@ -272,8 +274,14 @@ unsafe fn concat_application(z3: Z3_context, node: Z3_ast) -> Option<Z3_app> {
 }
 
 // 把最宽的子树留到循环末尾，递归处理的子树至多为当前位宽的一半。
-unsafe fn repeated_concat_bit(z3: Z3_context, mut node: Z3_ast, bit: Z3_ast) -> bool {
-    while node != bit {
+unsafe fn repeated_concat_bit(z3: Z3_context, mut node: Z3_ast, bit: Z3_ast, visited: &mut AHashSet<Z3_ast>) -> bool {
+    loop {
+        if stopping() {
+            return false;
+        }
+        if node == bit || !visited.insert(node) {
+            return true;
+        }
         let Some(app) = concat_application(z3, node) else { return false };
         let count = Z3_get_app_num_args(z3, app);
         let mut largest = Z3_get_app_arg(z3, app, 0);
@@ -285,13 +293,12 @@ unsafe fn repeated_concat_bit(z3: Z3_context, mut node: Z3_ast, bit: Z3_ast) -> 
                 std::mem::swap(&mut largest, &mut next);
                 width = next_width;
             }
-            if !repeated_concat_bit(z3, next, bit) {
+            if !repeated_concat_bit(z3, next, bit, visited) {
                 return false;
             }
         }
         node = largest;
     }
-    true
 }
 
 pub(super) unsafe fn sign_extension_base(z3: Z3_context, node: Z3_ast) -> Option<(Z3_ast, Option<Z3_ast>)> {
@@ -306,15 +313,22 @@ pub(super) unsafe fn sign_extension_base(z3: Z3_context, node: Z3_ast) -> Option
     // 拼接最左侧的叶子必须是一位，其余高位叶子必须与它相同。
     let mut prefix = Z3_get_app_arg(z3, app, 0);
     while let Some(inner) = concat_application(z3, prefix) {
+        if stopping() {
+            return None;
+        }
         prefix = Z3_get_app_arg(z3, inner, 0);
     }
     if bitvector_width(z3, prefix) != 1 {
         return None;
     }
+    let mut visited = AHashSet::new();
     loop {
+        if stopping() {
+            return None;
+        }
         let last = Z3_get_app_num_args(z3, app) - 1;
         for i in 0..last {
-            if !repeated_concat_bit(z3, Z3_get_app_arg(z3, app, i), prefix) {
+            if !repeated_concat_bit(z3, Z3_get_app_arg(z3, app, i), prefix, &mut visited) {
                 return None;
             }
         }

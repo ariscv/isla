@@ -134,27 +134,41 @@ unsafe fn filter(ctx: Z3_context, mut app: Z3_app, mut kind: u32, domains: &mut 
     let width = bitvector_width(ctx, operand);
     let symbol_width = bitvector_width(ctx, symbol);
     let rhs = numeral_value(ctx, constant);
-    let extension_mask = sign_extend.then(|| (BigUint::from(1u8) << width) - (BigUint::from(1u8) << symbol_width));
-    let slice = slice.map(|(_, lo, hi)| (lo, (BigUint::from(1u8) << (hi - lo + 1)) - 1u8));
+    let extension_mask =
+        (slice.is_none() && sign_extend).then(|| (BigUint::from(1u8) << width) - (BigUint::from(1u8) << symbol_width));
+    let slice = slice.map(|(_, lo, hi)| {
+        let slice_width = hi - lo + 1;
+        let source_width = symbol_width.saturating_sub(lo).min(slice_width);
+        let source_limit = BigUint::from(1u8) << source_width;
+        let fill_mask =
+            (sign_extend && source_width < slice_width).then(|| (BigUint::from(1u8) << slice_width) - &source_limit);
+        (lo, source_limit - 1u8, fill_mask)
+    });
     domain.candidates.retain(|candidate| {
         if stopping() {
             return true;
         }
-        let extended;
-        let lhs =
-            if let Some(mask) = extension_mask.as_ref().filter(|_| candidate.value.bit(u64::from(symbol_width - 1))) {
+        let msb_is_one = sign_extend && candidate.value.bit(u64::from(symbol_width - 1));
+        let order = if let Some((lo, source_mask, fill_mask)) = &slice {
+            let mut value = (&candidate.value >> lo) & source_mask;
+            if let Some(mask) = fill_mask.as_ref().filter(|_| msb_is_one) {
+                value |= mask;
+            }
+            value.cmp(&rhs)
+        } else {
+            let extended;
+            let lhs = if let Some(mask) = extension_mask.as_ref().filter(|_| msb_is_one) {
                 extended = &candidate.value + mask;
                 &extended
             } else {
                 &candidate.value
             };
-        let order = if let Some((lo, mask)) = &slice {
-            ((lhs >> lo) & mask).cmp(&rhs)
-        } else if matches!(kind, SLT | SLEQ | SGT | SGEQ) {
-            let sign = u64::from(width - 1);
-            rhs.bit(sign).cmp(&lhs.bit(sign)).then_with(|| lhs.cmp(&rhs))
-        } else {
-            lhs.cmp(&rhs)
+            if matches!(kind, SLT | SLEQ | SGT | SGEQ) {
+                let sign = u64::from(width - 1);
+                rhs.bit(sign).cmp(&lhs.bit(sign)).then_with(|| lhs.cmp(&rhs))
+            } else {
+                lhs.cmp(&rhs)
+            }
         };
         let order = if swapped { order.reverse() } else { order };
         let holds = match kind {

@@ -1630,6 +1630,38 @@ fn prefix_range_counts_high_zero_extract_as_bound() {
 }
 
 #[test]
+fn prefix_range_visits_all_children_of_wide_boolean_terms() {
+    in_default_process("prefix_range_visits_all_children_of_wide_boolean_terms", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let word = solver.declare_bitvector(8, info);
+        let word = solver.translate_exp(&Var(word));
+        let numeral = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let bound = word.mk_bvule(&numeral(15));
+        let excluded = word.mk_bvule(&numeral(31)).mk_and(&word.mk_bvuge(&numeral(0)));
+        let complement = bound.mk_not();
+        let violation = excluded.mk_not();
+        let arity = 1024;
+        let neutral = Ast::mk_bool(&ctx, true);
+        let mut args = vec![neutral.z3_ast; arity];
+        args[0] = bound.z3_ast;
+        args[arity - 1] = violation.z3_ast;
+        let and = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_and(ctx.z3_ctx, arity as u32, args.as_ptr())) };
+        let neutral = Ast::mk_bool(&ctx, false);
+        args.fill(neutral.z3_ast);
+        args[0] = complement.z3_ast;
+        args[arity - 1] = excluded.z3_ast;
+        let or = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_or(ctx.z3_ctx, arity as u32, args.as_ptr())) };
+        for goal in [and, or.mk_not()] {
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.refute_prefix_arithmetic(&goal, &[], info), Some(Unsat));
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+        }
+    });
+}
+
+#[test]
 fn prefix_range_divisibility_does_not_skip_four_shared_low_bits() {
     in_default_process("prefix_range_divisibility_does_not_skip_four_shared_low_bits", || {
         let ctx = Context::new(Config::new());

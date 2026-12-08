@@ -1,6 +1,6 @@
 //! 大型前缀组的必要算术条件。弱化目标无解即可排除整组。
 use super::arithmetic::bitvector_constant_operand;
-use super::rewrite::{bitvector_width, extract_bitfield};
+use super::rewrite::{application, bitvector_width, extract_bitfield};
 use super::*;
 use crate::executor::program_control::stopping;
 
@@ -15,6 +15,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
 
+        let ctx = self.ctx.z3_ctx;
         let mut pending = vec![(goal.clone(), true)];
         let mut seen = HashSet::new();
         let mut conditions = Vec::new();
@@ -29,18 +30,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if !seen.insert((term.z3_ast, required)) {
                 continue;
             }
-            let Some(kind) = term.rewrite_decl_kind() else { continue };
+            let Some((app, kind)) = (unsafe { application(ctx, term.z3_ast) }) else { continue };
             if kind == DeclKind::NOT as u32 {
-                pending.push((term.rewrite_args().pop().unwrap(), !required));
+                pending.push((unsafe { term.rewrite_child(app, 0) }, !required));
                 continue;
             }
             let conjunction = kind == DeclKind::AND as u32;
             if (conjunction && required) || (kind == DeclKind::OR as u32 && !required) {
-                for child in term.rewrite_args() {
+                for i in 0..unsafe { Z3_get_app_num_args(ctx, app) } {
                     if stopping() {
                         return Some(Error(SmtError::ProgramStopped));
                     }
-                    pending.push((child, required));
+                    pending.push((unsafe { term.rewrite_child(app, i) }, required));
                 }
                 continue;
             }
@@ -96,17 +97,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .any(|&comparison| kind == comparison as u32)
                 || kind == DeclKind::EQ as u32
                     && unsafe {
-                        let ctx = self.ctx.z3_ctx;
-                        bitvector_constant_operand(ctx, Z3_to_app(ctx, term.z3_ast)).is_some_and(
-                            |(operand, constant, _)| {
-                                let Some((source, _, hi)) = extract_bitfield(ctx, operand) else { return false };
-                                // 最高位开始的截取等于零，对应源表达式的无符号上界。
-                                let mut value = 0;
-                                hi == bitvector_width(ctx, source) - 1
-                                    && Z3_get_numeral_uint64(ctx, constant, &mut value)
-                                    && value == 0
-                            },
-                        )
+                        bitvector_constant_operand(ctx, app).is_some_and(|(operand, constant, _)| {
+                            let Some((source, _, hi)) = extract_bitfield(ctx, operand) else { return false };
+                            // 最高位开始的截取等于零，对应源表达式的无符号上界。
+                            let mut value = 0;
+                            hi == bitvector_width(ctx, source) - 1
+                                && Z3_get_numeral_uint64(ctx, constant, &mut value)
+                                && value == 0
+                        })
                     };
             if !(excluded || bound) {
                 continue;

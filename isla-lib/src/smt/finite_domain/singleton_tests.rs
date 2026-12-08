@@ -101,6 +101,31 @@ fn singleton_filter_handles_z3_extract_bound() {
 }
 
 #[test]
+fn singleton_filter_extracts_narrow_slices_from_wide_extensions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let word = variable(&mut solver, 8);
+    let low = word.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 0x45));
+    let high = word.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 0xa5));
+    let domain = low.mk_or(&high);
+    let width = 1 << 26;
+    let signed = word.sign_extend(width - 8);
+    let unsigned = word.zero_extend(width - 8);
+    for (slice, bits, expected) in [
+        (signed.extract(width - 1, width - 3), 0b111, &high),
+        (signed.extract(9, 6), 0b0001, &low),
+        (signed.extract(9, 6), 0b1110, &high),
+        (unsigned.extract(9, 6), 0b0010, &high),
+        (signed.extract(5, 2), 0b0001, &low),
+    ] {
+        let value = Ast::mk_bv_u64(&ctx, slice.bv_width().unwrap(), bits);
+        let predicate = value.mk_eq(&slice);
+        assert_eq!(asts(&infer(&ctx, &[&domain, &predicate]).unwrap()), [expected.z3_ast]);
+    }
+}
+
+#[test]
 fn singleton_domain_intersects_bounds_and_limits_disjunction_size() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
