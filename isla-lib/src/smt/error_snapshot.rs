@@ -2,7 +2,7 @@
 use super::{arm_replay::TraceHeadReplayCache, Event, BV};
 use std::sync::{Arc, OnceLock, Weak};
 
-const BLOCK: usize = u64::BITS as usize;
+pub(super) const BLOCK: usize = u64::BITS as usize;
 
 #[cfg(test)]
 thread_local! {
@@ -167,9 +167,10 @@ impl<B: BV> SnapshotBlocks<B> {
         }
     }
 
-    pub(super) fn project(&mut self, events: &[Arc<Event<B>>], selected: &[bool]) -> Option<Arc<Segment<B>>> {
-        assert_eq!(events.len(), selected.len());
+    pub(super) fn project(&mut self, events: &[Arc<Event<B>>], selected: &[u64]) -> Option<Arc<Segment<B>>> {
+        assert_eq!(events.len().div_ceil(BLOCK), selected.len());
         let mut end = self.0.last().map_or(0, |block| block.end);
+        assert!(end <= events.len(), "缓冲缩短时必须截断冻结块");
         while end < events.len() {
             end = (end + BLOCK).min(events.len());
             self.0.push(Block { end, events: Weak::new(), projection: Weak::new() });
@@ -179,9 +180,15 @@ impl<B: BV> SnapshotBlocks<B> {
         let mut start = 0;
         for block in &mut self.0 {
             let range = start..block.end;
+            let word = start / BLOCK;
+            let shift = start % BLOCK;
+            let len = range.len();
             start = block.end;
-            let mask =
-                selected[range.clone()].iter().enumerate().fold(0, |bits, (i, &keep)| bits | ((keep as u64) << i));
+            let mut mask = selected[word] >> shift;
+            if shift + len > BLOCK {
+                mask |= selected[word + 1] << (BLOCK - shift);
+            }
+            mask &= u64::MAX >> (BLOCK - len);
             if mask == 0 {
                 continue;
             }

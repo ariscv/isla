@@ -15,11 +15,43 @@ impl LogicalArm {
 }
 
 #[derive(Clone, Copy, Default)]
-struct EffectOwner {
+pub(super) struct EffectOwner {
     arm: Option<LogicalArm>,
-    cycle: bool,
-    register_read: Option<NonZeroUsize>,
+    pub(super) register_read: Option<NonZeroUsize>,
+    pub(super) cycle: bool,
     discarded: bool,
+    flags: u8,
+}
+
+impl EffectOwner {
+    const SMT: u8 = 1 << 0;
+    const TRACE_GUARD: u8 = 1 << 1;
+    const MEMORY: u8 = 1 << 2;
+    const REGISTER_READ: u8 = 1 << 3;
+
+    fn new<B: BV>(arm: Option<LogicalArm>, event: &Event<B>) -> Self {
+        let flags = u8::from(event.is_smt()) * Self::SMT
+            | u8::from(event.has_trace_guard()) * Self::TRACE_GUARD
+            | u8::from(event.is_memory_read_or_write()) * Self::MEMORY
+            | u8::from(event.is_read_reg()) * Self::REGISTER_READ;
+        Self { arm, flags, ..Self::default() }
+    }
+
+    pub(super) fn is_smt(&self) -> bool {
+        self.flags & Self::SMT != 0
+    }
+
+    pub(super) fn has_trace_guard(&self) -> bool {
+        self.flags & Self::TRACE_GUARD != 0
+    }
+
+    pub(super) fn is_memory_read_or_write(&self) -> bool {
+        self.flags & Self::MEMORY != 0
+    }
+
+    pub(super) fn is_register_read(&self) -> bool {
+        self.flags & Self::REGISTER_READ != 0
+    }
 }
 
 #[derive(Clone)]
@@ -42,17 +74,22 @@ pub(super) struct LogicalArms {
 }
 
 impl LogicalArms {
-    pub(super) fn record_event(&mut self) {
+    fn record_prefix<B: BV>(&mut self, events: &[Arc<Event<B>>]) {
+        assert!(self.owners.is_empty(), "公共前缀只登记一次");
+        self.owners.extend(events.iter().map(|event| EffectOwner::new(None, event)));
+    }
+
+    pub(super) fn record_event<B: BV>(&mut self, event: &Event<B>) {
         if !self.arms.is_empty() || !self.owners.is_empty() {
-            self.owners.push(EffectOwner { arm: self.active, ..EffectOwner::default() });
+            self.owners.push(EffectOwner::new(self.active, event));
         }
     }
 
-    pub(super) fn mark_cycle(&mut self, events_len: usize) {
-        if events_len != 0 {
+    pub(super) fn mark_cycle<B: BV>(&mut self, events: &[Arc<Event<B>>]) {
+        if !events.is_empty() {
             // 区域公共前缀也会产生周期，先登记它们，再分配逻辑臂。
             if self.owners.is_empty() {
-                self.owners.resize(events_len, EffectOwner::default());
+                self.record_prefix(events);
             }
             self.owners.last_mut().unwrap().cycle = true;
         }
@@ -84,9 +121,9 @@ impl LogicalArms {
         self.owners.truncate(events_len);
     }
 
-    pub(super) fn record_global_event(&mut self) {
+    pub(super) fn record_global_event<B: BV>(&mut self, event: &Event<B>) {
         if !self.arms.is_empty() || !self.owners.is_empty() {
-            self.owners.push(EffectOwner::default());
+            self.owners.push(EffectOwner::new(None, event));
         }
     }
 
@@ -123,11 +160,18 @@ impl LogicalArms {
         &self,
         arm: Option<LogicalArm>,
     ) -> impl Iterator<Item = (bool, bool, Option<NonZeroUsize>)> + '_ {
+        self.group_owners(arm).map(|(visible, owner)| (visible, owner.cycle, owner.register_read))
+    }
+
+    pub(super) fn group_owners(
+        &self,
+        arm: Option<LogicalArm>,
+    ) -> impl ExactSizeIterator<Item = (bool, &EffectOwner)> + '_ {
         let seen = arm.map(|arm| self.reachable(arm, |_, arm, pending| pending.extend(arm.parent)));
         self.owners.iter().map(move |owner| {
-            let selected =
+            let visible =
                 !owner.discarded && owner.arm.is_none_or(|id| seen.as_ref().is_none_or(|seen| seen[id.0.get() - 1]));
-            (selected, owner.cycle, owner.register_read)
+            (visible, owner)
         })
     }
 }
@@ -140,8 +184,8 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn new_logical_arm(&mut self, parent: Option<LogicalArm>) -> LogicalArm {
         assert!(!self.savepoints.is_empty(), "逻辑臂必须属于区域事务");
         assert!(parent.is_none_or(|id| id.0.get() <= self.logical_arms.arms.len()), "父臂必须已分配");
-        if self.logical_arms.arms.is_empty() {
-            self.logical_arms.owners.resize(self.transaction_events.len(), EffectOwner::default());
+        if self.logical_arms.arms.is_empty() && self.logical_arms.owners.is_empty() {
+            self.logical_arms.record_prefix(&self.transaction_events);
         }
         self.logical_arms.arms.push(Arm { parent, sources: Vec::new() });
         LogicalArm(NonZeroUsize::new(self.logical_arms.arms.len()).unwrap())
@@ -182,7 +226,7 @@ impl<B: BV> Solver<'_, B> {
 
     pub(super) fn discard_dead_transaction_effects(&mut self, start: usize) {
         if self.logical_arms.owners.is_empty() {
-            self.logical_arms.owners.resize(self.transaction_events.len(), EffectOwner::default());
+            self.logical_arms.record_prefix(&self.transaction_events);
         }
         self.discard_effects(|index, _| index >= start);
     }
@@ -193,14 +237,12 @@ impl<B: BV> Solver<'_, B> {
         assert_eq!(self.transaction_event_guards.len(), self.transaction_events.len(), "事件条件必须对齐");
         let savepoint = self.savepoints.last().expect("死臂必须在根提交前撤销").events_len;
         let mut removed_cycles = 0;
-        let remove: Vec<_> = self
-            .transaction_events
-            .iter()
-            .map(Arc::as_ref)
-            .zip(&mut journal.owners)
+        let remove: Vec<_> = journal
+            .owners
+            .iter_mut()
             .enumerate()
-            .map(|(index, (event, owner))| {
-                if !matches!(event, Event::Smt(..)) && discard(index, owner) {
+            .map(|(index, owner)| {
+                if !owner.is_smt() && discard(index, owner) {
                     assert!(index >= savepoint, "逻辑臂事件不能越过活动保存点");
                     if owner.register_read.is_some() {
                         // 保留原始位置供仍实际读取的臂使用，撤去死臂的读取条件。

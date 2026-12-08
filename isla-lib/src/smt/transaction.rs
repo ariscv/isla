@@ -4,6 +4,7 @@ use finite_domain::BUFFERED;
 use std::borrow::{Borrow, Cow};
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,12 +12,6 @@ mod event_guard;
 pub(crate) use event_guard::EventGuard;
 
 static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy)]
-enum RegisterReadProjection {
-    PublishedTrace,
-    ErrorLeaf,
-}
 
 enum EventFootprint {
     Definition(usize),
@@ -133,6 +128,29 @@ struct RegisterReadSelection<'events, B> {
     value: &'events Val<B>,
     first: usize,
     selected: Option<usize>,
+}
+
+type RegisterReadCandidates<'events, B> =
+    HashMap<(Name, &'events [Accessor], NonZeroUsize), Vec<RegisterReadSelection<'events, B>>>;
+
+impl<'events, B: BV> RegisterReadSelection<'events, B> {
+    fn at<'candidates>(
+        reads: &'candidates mut RegisterReadCandidates<'events, B>,
+        event: &'events Event<B>,
+        occurrence: NonZeroUsize,
+        index: usize,
+    ) -> &'candidates mut Self {
+        let Event::ReadReg(register, accessor, value) = event else {
+            unreachable!("只有寄存器读取拥有读取序号")
+        };
+        let candidates = reads.entry((*register, accessor.as_slice(), occurrence)).or_default();
+        if let Some(candidate) = candidates.iter().position(|entry| entry.value == value) {
+            &mut candidates[candidate]
+        } else {
+            candidates.push(Self { value, first: index, selected: None });
+            candidates.last_mut().unwrap()
+        }
+    }
 }
 
 // 独立持有保存点的模型引用，提交、回滚以及带活动保存点销毁 Solver 都会正确释放。
@@ -517,10 +535,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.push(&event);
             }
-            self.transaction_events.push(event);
             // 枚举 sort 是 Context 全局状态，不属于已回滚的分支臂。
+            self.logical_arms.record_global_event(&event);
+            self.transaction_events.push(event);
             self.transaction_event_guards.push(None);
-            self.logical_arms.record_global_event();
         }
         if self.savepoints.is_empty() {
             // 查询前缀只供活动区域复用；回滚后不能让辅助solver继续持有废弃AST。
@@ -706,7 +724,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 prefix.remove_suffix(BUFFERED, &self.transaction_events, 0);
             }
             if self.logical_arms.has_register_reads() {
-                let (mut reads, _) = self.project_register_reads(None, RegisterReadProjection::PublishedTrace);
+                let (mut reads, _) = self.project_register_reads(None);
                 let mut owners = self.logical_arms.group_events(None).enumerate();
                 self.transaction_events.retain(|_| {
                     let (index, (_, _, read)) = owners.next().unwrap();
@@ -792,43 +810,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     ) -> RegionGroupEffects<B> {
         let mut scan = stats.measure_merge_scan(crate::executor::stats::merge_scan::Kind::GroupTrace);
         let mut events = Vec::new();
-        let (cycles, inspected) =
-            self.visit_logical_arm(arm, RegisterReadProjection::PublishedTrace, |_, event, guard, _| {
-                events.push((guard.cloned(), event.clone()))
-            });
-        scan.items = inspected;
-        RegionGroupEffects { events, cycles }
-    }
-
-    /// 冻结或发布的迹包含逻辑臂的共同前缀，周期也从已发布迹的末尾起算。
-    fn visit_logical_arm(
-        &self,
-        arm: LogicalArm,
-        projection: RegisterReadProjection,
-        mut visit: impl FnMut(usize, &Event<B>, Option<&Arc<EventGuard>>, Option<usize>),
-    ) -> (i128, usize) {
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
         let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
-        let (mut reads, inspected) = self.project_register_reads(Some(arm), projection);
-        let inspected = inspected + self.transaction_events.len();
-        for (index, ((event, guard), (selected, cycle, read))) in self
+        let (mut reads, inspected) = self.project_register_reads(Some(arm));
+        scan.items = inspected + self.transaction_events.len();
+        for (index, ((event, guard), (selected, owner))) in self
             .transaction_events
             .iter()
             .map(Arc::as_ref)
             .zip(&self.transaction_event_guards)
-            .zip(self.logical_arms.group_events(Some(arm)))
+            .zip(self.logical_arms.group_owners(Some(arm)))
             .enumerate()
         {
-            cycles += i128::from(selected && cycle);
-            if read.is_some() {
+            cycles += i128::from(selected && owner.cycle);
+            if owner.register_read.is_some() {
                 if let Some(condition) = reads.remove(&index) {
-                    visit(index, event, condition.as_ref(), read.map(|n| n.get() - 1));
+                    events.push((condition, event.clone()));
                 }
-            } else if selected || matches!(event, Event::Smt(..)) {
-                visit(index, event, guard.as_ref(), None);
+            } else if selected || owner.is_smt() {
+                events.push((guard.clone(), event.clone()));
             }
         }
-        (cycles, inspected)
+        RegionGroupEffects { events, cycles }
     }
 
     pub(crate) fn add_region_register_read(&mut self, event: Event<B>, occurrence: usize) {
@@ -864,7 +867,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     solver.logical_arms.mark_register_read(occurrence);
                 }
                 if item.cycle {
-                    solver.logical_arms.mark_cycle(solver.transaction_events.len());
+                    solver.logical_arms.mark_cycle(&solver.transaction_events);
                 }
             }
         });
@@ -892,92 +895,55 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 同值同序号的读取可共用位置，前提是该位置已有守卫依赖，且经过的事件在守卫下不可见。
-    /// 错误叶的读取保留与所有已选非 SMT 事件的相对顺序。
-    fn project_register_reads(
-        &self,
-        arm: Option<LogicalArm>,
-        projection: RegisterReadProjection,
-    ) -> (HashMap<usize, Option<Arc<EventGuard>>>, usize) {
-        let mut reads: HashMap<_, Vec<RegisterReadSelection<'_, B>>> = HashMap::new();
+    fn project_register_reads(&self, arm: Option<LogicalArm>) -> (HashMap<usize, Option<Arc<EventGuard>>>, usize) {
+        let mut reads = RegisterReadCandidates::new();
         let mut projected = HashMap::<usize, Option<Arc<EventGuard>>>::new();
         let mut timeline = BTreeSet::new();
         let mut definitions: HashMap<_, _, ahash::RandomState> = HashMap::default();
-        for (index, ((event, guard), (selected, _, occurrence))) in self
+        for (index, ((event, guard), (selected, owner))) in self
             .transaction_events
             .iter()
             .map(Arc::as_ref)
             .zip(&self.transaction_event_guards)
-            .zip(self.logical_arms.group_events(arm))
+            .zip(self.logical_arms.group_owners(arm))
             .enumerate()
         {
-            let Some(occurrence) = occurrence else {
-                let barrier = match projection {
-                    RegisterReadProjection::PublishedTrace => {
-                        // 首次读取前的定义对所有候选位置都可见。
-                        if !reads.is_empty() {
-                            if let Some(symbol) = event.defines() {
-                                definitions.insert(symbol, index);
-                            }
-                        }
-                        event.has_trace_guard()
+            let Some(occurrence) = owner.register_read else {
+                // 首次读取前的定义对所有候选位置都可见。
+                if !reads.is_empty() && owner.is_smt() {
+                    if let Some(symbol) = event.defines() {
+                        definitions.insert(symbol, index);
                     }
-                    RegisterReadProjection::ErrorLeaf => !event.is_smt(),
-                };
-                if selected && barrier {
+                }
+                if selected && owner.has_trace_guard() {
                     timeline.insert(index);
                 }
                 continue;
             };
-            let Event::ReadReg(register, accessor, value) = event else {
-                unreachable!("只有寄存器读取拥有读取序号")
-            };
-            let candidates = reads.entry((*register, accessor.as_slice(), occurrence)).or_default();
-            let entry = if let Some(entry) = candidates.iter_mut().find(|entry| entry.value == value) {
-                entry
-            } else {
-                candidates.push(RegisterReadSelection { value, first: index, selected: None });
-                candidates.last_mut().unwrap()
-            };
+            let entry = RegisterReadSelection::at(&mut reads, event, occurrence, index);
             if !selected {
                 continue;
             }
             let earlier = entry.selected.unwrap_or(entry.first);
             let guard = guard.as_ref();
-            let can_share = match projection {
-                RegisterReadProjection::PublishedTrace => {
-                    // 析取后的守卫在较早位置使用，必须已经声明其常量和函数。
-                    let guard_available = earlier == index
-                        || guard.is_none_or(|guard| {
-                            guard
-                                .support()
-                                .all(|symbol| definitions.get(&symbol).is_none_or(|position| *position < earlier))
-                        });
-                    guard_available
-                        && timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
-                            let other =
-                                projected.get(previous).unwrap_or(&self.transaction_event_guards[*previous]).as_ref();
-                            match (guard, other) {
-                                (Some(guard), Some(other)) => {
-                                    self.structural_bool(&Exp::And(
-                                        Box::new(guard.expression().clone()),
-                                        Box::new(other.expression().clone()),
-                                    )) == Some(false)
-                                }
-                                _ => false,
-                            }
-                        })
-                }
-                RegisterReadProjection::ErrorLeaf => {
-                    // 同值保证读取的数据符号已可用。守卫为空或与较早位置相同，
-                    // 也就不需要晚于该位置的定义。
-                    timeline.last().is_none_or(|last| *last < earlier)
-                        && guard.is_none_or(|guard| {
-                            self.transaction_event_guards[earlier].as_ref().is_some_and(|other| {
-                                Arc::ptr_eq(guard, other) || guard.expression() == other.expression()
-                            })
-                        })
-                }
-            };
+            // 析取后的守卫在较早位置使用，必须已经声明其常量和函数。
+            let guard_available = earlier == index
+                || guard.is_none_or(|guard| {
+                    guard.support().all(|symbol| definitions.get(&symbol).is_none_or(|position| *position < earlier))
+                });
+            let can_share = guard_available
+                && timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
+                    let other = projected.get(previous).unwrap_or(&self.transaction_event_guards[*previous]).as_ref();
+                    match (guard, other) {
+                        (Some(guard), Some(other)) => {
+                            self.structural_bool(&Exp::And(
+                                Box::new(guard.expression().clone()),
+                                Box::new(other.expression().clone()),
+                            )) == Some(false)
+                        }
+                        _ => false,
+                    }
+                });
             let position = if can_share { earlier } else { index };
             projected
                 .entry(position)
@@ -1006,6 +972,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         arm: LogicalArm,
         mut read_occurrences: Option<&mut Vec<Option<usize>>>,
     ) -> (Checkpoint<B>, Vec<(usize, Arc<EventGuard>)>) {
+        use error_snapshot::BLOCK;
+
         assert_eq!(self.current_logical_arm(), Some(arm));
         let root = self.savepoints.first().expect("错误叶必须处于根保存点内");
         let prefix = root.arm_error_prefix.get_or_init(|| {
@@ -1020,29 +988,74 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     .count(),
             })
         });
-        let mut selected = vec![false; self.transaction_events.len()];
+        let len = self.transaction_events.len();
+        let owners = self.logical_arms.group_owners(Some(arm));
+        assert_eq!(owners.len(), len);
+        assert_eq!(self.transaction_event_guards.len(), len);
+        let mut selected = vec![0u64; len.div_ceil(BLOCK)];
+        let mut candidates = RegisterReadCandidates::new();
+        let mut last_effect = None;
         let mut event_guards = Vec::new();
         let mut guards = Vec::new();
-        let mut offset = 0;
+        let mut cycles = root.cycles;
         let mut memory_index = prefix.memory_events_before_arm;
-        let (cycles, _) =
-            self.visit_logical_arm(arm, RegisterReadProjection::ErrorLeaf, |index, event, guard, occurrence| {
-                if matches!(event, Event::ReadReg(..)) {
-                    if let Some(reads) = read_occurrences.as_deref_mut() {
-                        reads.push(occurrence);
-                    }
+        for (index, (visible, owner)) in owners.enumerate() {
+            if owner.is_smt() {
+                selected[index / BLOCK] |= 1 << (index % BLOCK);
+                continue;
+            }
+            let position = if let Some(occurrence) = owner.register_read {
+                let entry =
+                    RegisterReadSelection::at(&mut candidates, &self.transaction_events[index], occurrence, index);
+                if !visible {
+                    continue;
                 }
-                selected[index] = true;
-                let memory = event.is_memory_read_or_write();
-                if let Some(guard) = guard.filter(|_| event.has_trace_guard()) {
-                    if memory {
-                        guards.push((memory_index, guard.clone()));
-                    }
-                    event_guards.push((offset, guard.clone()));
+                let earlier = entry.selected.unwrap_or(entry.first);
+                // 同值的读取可越过 SMT 定义。较早槽位严格晚于上一个已选效果，
+                // 本次守卫为空或与原守卫相同时，重放也无需更晚的定义。
+                let can_share = last_effect.is_none_or(|last| last < earlier)
+                    && self.transaction_event_guards[index].as_ref().is_none_or(|guard| {
+                        self.transaction_event_guards[earlier]
+                            .as_ref()
+                            .is_some_and(|other| Arc::ptr_eq(guard, other) || guard.expression() == other.expression())
+                    });
+                let position = if can_share { earlier } else { index };
+                entry.selected = Some(position);
+                position
+            } else if visible {
+                index
+            } else {
+                continue;
+            };
+            last_effect = Some(position);
+            selected[position / BLOCK] |= 1 << (position % BLOCK);
+            cycles += i128::from(owner.cycle);
+            if owner.is_register_read() {
+                if let Some(reads) = read_occurrences.as_deref_mut() {
+                    reads.push(owner.register_read.map(|n| n.get() - 1));
                 }
-                memory_index += usize::from(memory);
-                offset += 1;
-            });
+            }
+            let memory = owner.is_memory_read_or_write();
+            // 复用槽位时沿用本臂读取的守卫。访存与读取序号均按已选效果的顺序交付。
+            if let Some(guard) = self.transaction_event_guards[index].as_ref().filter(|_| owner.has_trace_guard()) {
+                if memory {
+                    guards.push((memory_index, guard.clone()));
+                }
+                event_guards.push((position, guard.clone()));
+            }
+            memory_index += usize::from(memory);
+        }
+
+        // 守卫槽位严格递增，完整位图字只需计数一次。
+        let mut word = 0;
+        let mut preceding = 0;
+        for (index, _) in &mut event_guards {
+            let next_word = *index / BLOCK;
+            preceding += selected[word..next_word].iter().map(|bits| bits.count_ones() as usize).sum::<usize>();
+            word = next_word;
+            let lower = (1u64 << (*index % BLOCK)) - 1;
+            *index = preceding + (selected[word] & lower).count_ones() as usize;
+        }
         let projected = root.arm_error_blocks.borrow_mut().project(&self.transaction_events, &selected);
         let mut trace = Trace {
             checkpoints: self.trace.checkpoints,

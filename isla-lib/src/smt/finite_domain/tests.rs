@@ -120,7 +120,8 @@ fn finite_domain_reads_frozen_definitions_across_sparse_blocks() {
         let entry = checkpoint(&mut source);
         source.start_transaction();
         let symbols: Vec<_> = (0..=256).map(|value| source.define_bitvector(bits64(value, 16), location)).collect();
-        let selected: Vec<_> = (0..=256).map(|i| i % 64 == 0 || i == 193).collect();
+        // 每字选首位，另外选槽位 193，也就是第四字的第二位。
+        let selected = [1, 1, 1, 0b11, 1];
         let projected = error_snapshot::SnapshotBlocks::default().project(&source.transaction_events, &selected);
         let mut projected_trace = Trace::new();
         projected_trace.checkpoints = entry.num;
@@ -169,7 +170,7 @@ fn finite_domain_checkpoint_replay_indexes_frozen_blocks_once() {
     }
     let equality = Exp::Eq(Box::new(Exp::Var(input)), Box::new(Exp::Var(oldest)));
     source.assert(equality.clone());
-    let selected: Vec<_> = (0..=256).map(|i| i % 64 == 0).collect();
+    let selected = [1; 5];
     let projected = error_snapshot::SnapshotBlocks::default().project(&source.transaction_events, &selected);
     // 首条断言在第五个冻结块，其余三条在后续检查点，均引用最旧块中的定义。
     let mut projected_trace = Trace::new();
