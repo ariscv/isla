@@ -193,6 +193,8 @@ impl FmtVal {
     pub fn from_val<B: BV>(val: &Val<B>, model: &mut Model<'_, B>) -> Result<Self, ExecError> {
         let fmt_val = match val {
             Val::Symbolic(sym) => Self::from_model_val(&model.get_var(*sym)?),
+            Val::I64(value) => Self::from_exp(&crate::primop_util::smt_i64(*value)),
+            Val::I128(value) => Self::from_exp(&crate::primop_util::smt_i128(*value)),
             Val::Bits(bv) => Some(Self::from_bv(*bv)),
             Val::Bool(bit) => Some(Self::from_bool(*bit)),
             Val::Enum(member) => Some(FmtVal::Enum(*member)),
