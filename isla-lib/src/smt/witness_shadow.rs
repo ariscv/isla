@@ -3004,14 +3004,15 @@ unsafe fn repair_bv_inequality<'ctx>(
         };
         let one = Ast::mk_bv_u64(ctx, field_width, 1);
         let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
-        let base = (field_width != width).then(|| {
+        let base = if field_width != width {
             let current = Z3_model_get_const_interp(z3, source, decl);
             if current.is_null() {
-                Ast::mk_bv_u64(ctx, width, 0)
-            } else {
-                owned_ast(ctx, current)
+                return None;
             }
-        });
+            Some(owned_ast(ctx, current))
+        } else {
+            None
+        };
         for mut value in [boundary.clone(), boundary.mk_bvsub(&one), boundary.mk_bvadd(&one)] {
             if *budget == 0 || program_control::stopping() {
                 return None;
@@ -3036,6 +3037,37 @@ unsafe fn repair_bv_inequality<'ctx>(
         }
     }
 
+    let small_bv_eval_term = |root: Z3_ast| -> bool {
+        let mut seen = ahash::AHashSet::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if program_control::stopping() || !seen.insert(node) {
+                if program_control::stopping() {
+                    return false;
+                }
+                continue;
+            }
+            if seen.len() > 64 {
+                return false;
+            }
+            let sort = Z3_get_sort(z3, node);
+            if crate::smt::rewrite::sort_kind_raw(z3, sort) == SortKind::BV as u32
+                && Z3_get_bv_sort_size(z3, sort) > 128
+            {
+                return false;
+            }
+            if let Some((app, _)) = application(z3, node) {
+                let arity = Z3_get_app_num_args(z3, app);
+                if seen.len() + pending.len() + arity as usize > 128 {
+                    return false;
+                }
+                for i in 0..arity {
+                    pending.push(Z3_get_app_arg(z3, app, i));
+                }
+            }
+        }
+        true
+    };
     let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, lhs));
     if width <= 128 {
         let strict = [DeclKind::ULT, DeclKind::SLT, DeclKind::UGT, DeclKind::SGT].map(|op| op as u32).contains(&kind);
@@ -3068,6 +3100,9 @@ unsafe fn repair_bv_inequality<'ctx>(
                 let boundary = if let Some(value) = desired {
                     value
                 } else {
+                    if !small_bv_eval_term(other) {
+                        break;
+                    }
                     let Some(concrete_bound) = concretize_bv(ctx, source, other) else { break };
                     let bound = bitvector_numeral_u128(z3, concrete_bound.z3_ast).unwrap();
                     // 翻转符号位后，有符号比较的顺序与无符号顺序相同。
@@ -3091,6 +3126,9 @@ unsafe fn repair_bv_inequality<'ctx>(
                     let concrete = if let Some(bits) = bitvector_numeral_u128(z3, term) {
                         bits
                     } else {
+                        if !small_bv_eval_term(term) {
+                            continue 'operands;
+                        }
                         let Some(value) = concretize_bv(ctx, source, term) else { continue 'operands };
                         bitvector_numeral_u128(z3, value.z3_ast).unwrap()
                     };
