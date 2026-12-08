@@ -7,6 +7,10 @@ fn variable<'ctx>(solver: &mut Solver<'ctx, B64>, width: u32) -> Ast<'ctx> {
     solver.translate_exp(&Exp::Var(sym))
 }
 
+fn raw_product<'ctx>(a: &Ast<'ctx>, b: &Ast<'ctx>) -> Ast<'ctx> {
+    z3_binary_op!(Z3_mk_bvmul, a, b)
+}
+
 pub(super) fn equivalent(context: &Context, a: &Ast, b: &Ast) {
     unsafe {
         let solver = Z3_mk_solver(context.z3_ctx);
@@ -61,6 +65,94 @@ fn sign_bound_exhaustive_small_widths_and_rejected_boundaries() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn sign_bound_folds_non_negative_signed_comparisons() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = variable(&mut solver, 64);
+    let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+    let zero = bv(128, 0);
+    let negative = Ast::mk_bv(&ctx, 128, &[true; 128]);
+    let extended = bv(64, 0).mk_concat(&x);
+    let rules = BvRewrite::parse("sign-bound").unwrap();
+    let disabled = BvRewrite::parse("false").unwrap();
+    for (input, expected) in [
+        (zero.mk_bvsle(&extended), true),
+        (zero.mk_bvsle(&raw_product(&bv(128, 4), &extended)), true),
+        (zero.mk_bvsle(&raw_product(&extended, &bv(128, 5))), true),
+        (zero.mk_bvsle(&raw_product(&bv(128, 4), &x.zero_extend(64)).mk_bvadd(&bv(128, 8))), true),
+        (extended.mk_bvslt(&zero), false),
+        (extended.mk_bvsge(&negative), true),
+        (negative.mk_bvsgt(&extended), false),
+        (extended.mk_bvsle(&negative), false),
+        (negative.mk_bvslt(&extended), true),
+        (negative.mk_bvsge(&extended), false),
+        (extended.mk_bvsgt(&negative), true),
+    ] {
+        let result = apply(input.clone(), rules);
+        assert_eq!(result.z3_ast, Ast::mk_bool(&ctx, expected).z3_ast);
+        assert_eq!(apply(input.clone(), disabled).z3_ast, input.z3_ast);
+        equivalent(&ctx, &input, &result);
+    }
+
+    for input in [
+        bv(64, 0).mk_bvsle(&x),
+        bv(65, 0).mk_bvsle(&raw_product(&bv(65, 4), &bv(1, 0).mk_concat(&x))),
+        bv(66, 0).mk_bvsle(&raw_product(&bv(66, 5), &bv(2, 0).mk_concat(&x))),
+        bv(128, 1).mk_bvsle(&extended),
+        extended.mk_bvsle(&zero),
+        zero.mk_bvslt(&extended),
+        zero.mk_bvsge(&extended),
+        extended.mk_bvsgt(&zero),
+    ] {
+        assert_eq!(apply(input.clone(), rules).z3_ast, input.z3_ast);
+    }
+}
+
+#[test]
+fn sign_bound_propagates_through_shifts_bitwise_operations_and_ite() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = variable(&mut solver, 128);
+    let bv = |value| Ast::mk_bv_u64(&ctx, 128, value);
+    let wide_shift = Ast::mk_bv(&ctx, 128, &(0..128).map(|i| i == 64).collect::<Vec<_>>());
+    let term = x.mk_bvand(&bv(1));
+    let guard = x.mk_eq(&bv(0));
+    let rules = BvRewrite::parse("sign-bound").unwrap();
+    for value in [
+        x.mk_bvshl(&wide_shift),
+        x.mk_bvlshr(&wide_shift),
+        x.mk_bvlshr(&bv(1)),
+        term.mk_bvshl(&bv(126)),
+        term.mk_bvor(&bv(2)),
+        term.mk_bvxor(&bv(2)),
+        term.mk_bvadd(&bv(0)),
+        guard.ite(&term, &bv(2)),
+        raw_product(&x, &bv(0)),
+        bv(0).mk_concat(&term).mk_concat(&x),
+    ] {
+        let zero = Ast::mk_bv_u64(&ctx, value.bv_width().unwrap(), 0);
+        let input = zero.mk_bvsle(&value);
+        let result = apply(input.clone(), rules);
+        assert_eq!(result.z3_ast, Ast::mk_bool(&ctx, true).z3_ast);
+        equivalent(&ctx, &input, &result);
+    }
+
+    for value in [
+        x.mk_bvlshr(&x),
+        term.mk_bvshl(&bv(127)),
+        term.mk_bvor(&x),
+        term.mk_bvxor(&x),
+        guard.ite(&term, &x),
+        (0..8).fold(term, |value, _| value.mk_bvor(&bv(0))),
+    ] {
+        let input = bv(0).mk_bvsle(&value);
+        assert_eq!(apply(input.clone(), rules).z3_ast, input.z3_ast);
     }
 }
 
