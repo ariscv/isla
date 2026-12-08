@@ -749,6 +749,36 @@ mod tests {
     }
 
     #[test]
+    fn repair_equality_deep_nested_bitvector_ite_does_not_exhaust_budget() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x = solver.declare_bitvector(8, SourceLoc::unknown());
+        let x = solver.translate_exp(&Exp::Var(x));
+        let guard = Ast::mk_bool(&ctx, true);
+        let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+        let one = Ast::mk_bv_u64(&ctx, 8, 1);
+        let mut nested = x.clone();
+        for _ in 0..4 {
+            nested = guard.ite(&nested, &zero);
+            assert!(nested.rewrite_kind(DeclKind::ITE));
+        }
+        let goal = nested.mk_eq(&one);
+        let source = fixed_model(&ctx, &[(&x, &zero)]);
+        let before = test_query_count();
+        let mut budget = 47;
+        unsafe {
+            assert_eq!(evaluate_bool(&ctx, source.model, goal.z3_ast, false), Some(false));
+            let result = repair_equality(&goal, source.model, &mut budget, |copy, _| Some(copy))
+                .expect("应在预算内修好四层嵌套位向量 ITE 的等式");
+            assert_eq!(evaluate_bool(&ctx, result.model, goal.z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, x.mk_eq(&one).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, x.mk_eq(&zero).z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn repair_coupled_premises_preserves_previously_repaired_premise() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -2589,11 +2619,11 @@ unsafe fn repair_equality<'ctx>(
             let branch = owned_ast(ctx, Z3_get_app_arg(z3, ite, if side { 1 } else { 2 }));
             let branch_equality = branch.mk_eq(&other);
             let pending = vec![(branch_equality.z3_ast, positive), (condition, side)];
-            // 活跃分支的位段可能有多个试值，给另一分支留出同一预算内的搜索机会。
-            let allowance = if side == current { budget.div_ceil(2) } else { *budget };
-            let mut remaining = allowance;
+            // 余量足够时为切换分支预留四步，供守卫和分支等式各检查一次、试值一次。
+            let switch_reserve = if side == current && *budget > 6 { 4 } else { 0 };
+            let mut remaining = *budget - switch_reserve;
             let result = search(ctx, source, pending, &mut remaining, &mut verify_composite);
-            *budget -= allowance - remaining;
+            *budget = remaining + switch_reserve;
             if result.is_some() {
                 return result;
             }
@@ -2725,19 +2755,19 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
     }
     let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, outer));
     let arity = Z3_get_app_num_args(z3, app);
-    let candidates = if arity == 2 {
+    let (base_offset, operands) = if arity == 2 {
         let (inner, offset, offset_on_left) = arithmetic::bitvector_constant_operand(z3, app)?;
         if subtract && offset_on_left {
             return None;
         }
-        vec![(inner, owned_ast(ctx, offset))]
+        (owned_ast(ctx, offset), vec![(inner, None)])
     } else {
         assert!(!subtract && arity >= 3, "仿射位段的加减法操作数个数异常");
         let mut operands = Vec::new();
         let mut sum = Ast::mk_bv_u64(ctx, width, 0);
         let mut unknown = None;
         for index in 0..arity {
-            if program_control::stopping() {
+            if *budget == 0 || program_control::stopping() {
                 return None;
             }
             let operand = Z3_get_app_arg(z3, app, index);
@@ -2747,7 +2777,7 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
             }
             if let Some(value) = concretize_bv(ctx, source, operand) {
                 sum = sum.mk_bvadd(&value);
-                operands.push((operand, value));
+                operands.push((operand, Some(value)));
             } else if unknown.replace(operand).is_some() {
                 return None;
             }
@@ -2755,21 +2785,11 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
         if !sum.simplify() {
             return None;
         }
-        if let Some(operand) = unknown {
-            vec![(operand, sum)]
-        } else {
-            let mut candidates = Vec::new();
-            for (operand, value) in operands {
-                if program_control::stopping() {
-                    return None;
-                }
-                candidates.push((operand, sum.mk_bvsub(&value)));
-            }
-            candidates
-        }
+        let operands = if let Some(operand) = unknown { vec![(operand, None)] } else { operands };
+        (sum, operands)
     };
     let mut outer_candidates = None;
-    for (inner, offset) in candidates {
+    for (inner, concrete_operand) in operands {
         if *budget == 0 || program_control::stopping() {
             return None;
         }
@@ -2777,6 +2797,12 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
         if inputs.is_empty() {
             continue;
         }
+        if program_control::stopping() {
+            return None;
+        }
+        // 只为当前可试值的操作数构造偏移。尚无具体值的操作数已从总和中排除。
+        let offset = concrete_operand.as_ref().map(|value| base_offset.mk_bvsub(value));
+        let offset = offset.as_ref().unwrap_or(&base_offset);
         let (desired_outer, zero_low) = outer_candidates.get_or_insert_with(|| {
             let base = concretize_bv(ctx, source, outer).unwrap_or_else(|| Ast::mk_bv_u64(ctx, width, 0));
             let desired = if positive {
@@ -2790,11 +2816,10 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
             (desired_outer, zero_low)
         });
         for desired_outer in std::iter::once(&*desired_outer).chain(zero_low.as_ref()) {
-            if program_control::stopping() {
+            if *budget == 0 || program_control::stopping() {
                 return None;
             }
-            let desired_inner =
-                if subtract { desired_outer.mk_bvadd(&offset) } else { desired_outer.mk_bvsub(&offset) };
+            let desired_inner = if subtract { desired_outer.mk_bvadd(offset) } else { desired_outer.mk_bvsub(offset) };
             for &(decl, start, len, output_lo) in &inputs {
                 if *budget == 0 || program_control::stopping() {
                     return None;
