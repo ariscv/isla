@@ -4862,6 +4862,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return result;
         }
 
+        let snapshot_requested = purpose.requests_snapshot(self, &ast);
+        let flat_eligible = match purpose {
+            query::QueryPurpose::General | query::QueryPurpose::BranchFeasibility => true,
+            // 小布尔目标连续复用同一前缀时，沿用现有复杂度门槛，保留增量学习。
+            query::QueryPurpose::BooleanProof => snapshot_requested,
+            _ => false,
+        };
+        let flat_query = if flat_eligible {
+            match self.flat_query(&assumptions, &derived, info) {
+                Ok(Some(query::FlatQuery::VerifiedSat)) => {
+                    self.knowledge.literal = dedup::literal(exp);
+                    self.performance_info.assign_cost(exp);
+                    return Sat;
+                }
+                Ok(Some(query::FlatQuery::Complete(query))) => Some(query),
+                Ok(None) => None,
+                Err(error) => return Error(error),
+            }
+        } else {
+            None
+        };
+        let flat = flat_query.is_some();
         let prefix_search = if fresh_prefix_solver {
             match query::HEAVY_QUERIES.acquire() {
                 Ok(search) => Some(search),
@@ -4876,7 +4898,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             None
         };
         let lowered = sat_query.is_some();
-        let query = if let Some(query) = sat_query {
+        let query = if let Some(query) = flat_query.or(sat_query) {
             query
         } else if fresh_prefix_solver {
             if crate::executor::stats::region_progress::needs_footprint() {
@@ -4886,7 +4908,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let _setup = WorkTimer::start(WorkKind::QuerySetup);
             self.independent_query(&assumptions)
         } else {
-            self.query_solver(&assumptions, pending.len(), purpose.requests_snapshot(self, &ast))
+            self.query_solver(&assumptions, pending.len(), snapshot_requested)
         };
         let diagnostic_dump = self.diagnostic_query_dump(exp);
         // 已降低的完整查询只运行一次，诊断也不再补做同上下文对照或局部求解。
@@ -4913,7 +4935,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let native_assumptions = query.assumptions(&assumptions);
         let augmented;
-        let native_assumptions = if derived.is_empty() {
+        let native_assumptions = if flat || derived.is_empty() {
             native_assumptions
         } else {
             // 快照也只在本次检查接收推论，原生和可复用查询的断言都保持原样。
@@ -5053,11 +5075,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        let sat_query = control.and_then(|_| self.sat_lowering_query(None, &assumptions));
+        let flat_query = match self.flat_query(&assumptions, &[], info) {
+            Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,
+            Ok(Some(query::FlatQuery::Complete(query))) => Some(query),
+            Ok(None) => None,
+            Err(error) => return Error(error),
+        };
+        let sat_query =
+            if flat_query.is_none() { control.and_then(|_| self.sat_lowering_query(None, &assumptions)) } else { None };
         let lowered = sat_query.is_some();
         // 已有错误叶来自具体控制片时，汇合后的正常域要同时覆盖这些互斥片。
         // 完整前提一次装入，避免增量假设使位向量首查失去预处理。
-        let query = sat_query.unwrap_or_else(|| {
+        let query = flat_query.or(sat_query).unwrap_or_else(|| {
             if partitioned_errors && !self.incremental_checks && SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
                 if crate::executor::stats::region_progress::needs_footprint() {
                     self.profile_query_footprint(&assumptions);

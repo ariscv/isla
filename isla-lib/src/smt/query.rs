@@ -160,15 +160,15 @@ fn large_query_dag(ctx: Z3_context, roots: &[Z3_ast]) -> bool {
     false
 }
 
-/// 识别可降低的完整公式，并记录是否需要消除枚举值 ITE。
-unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast]) -> Option<bool> {
+/// 识别可降低的完整公式，统计共享节点并记录是否需要消除枚举值 ITE。
+unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast], allow_array: bool) -> Option<(usize, bool)> {
     let ctx = context.z3_ctx;
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let boolean_ops = DeclKind::TRUE as u32..=DeclKind::IMPLIES as u32;
     let bitvector_ops = DeclKind::BNUM as u32..DeclKind::PR_UNDEF as u32;
     let enum_ops = DeclKind::DT_CONSTRUCTOR as u32..=DeclKind::DT_IS as u32;
     let mut pending = assertions.to_vec();
-    let mut visited = HashSet::new();
+    let mut visited = ahash::AHashSet::new();
     let mut enums = HashSet::new();
     let mut enum_ite = false;
     while let Some(node) = pending.pop() {
@@ -192,7 +192,7 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast]) -> Opt
         }
         let arity = Z3_get_app_num_args(ctx, app);
         match kind {
-            kind if kind == DeclKind::SELECT as u32 && arity == 2 => {
+            kind if allow_array && kind == DeclKind::SELECT as u32 && arity == 2 => {
                 // bvarray2uf 可直接转换对自由位向量数组的读取。其它位置的数组类型由常规遍历排除。
                 let array = Z3_get_app_arg(ctx, app, 0);
                 let (array_app, array_kind) = rewrite::application(ctx, array)?;
@@ -213,7 +213,26 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast]) -> Opt
             _ => return None,
         }
     }
-    Some(enum_ite)
+    Some((visited.len(), enum_ite))
+}
+
+/// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
+unsafe fn flatten_connective(ctx: Z3_context, roots: &[Z3_ast], connective: DeclKind) -> Vec<Z3_ast> {
+    let mut pending: Vec<_> = roots.iter().rev().copied().collect();
+    let mut visited = ahash::AHashSet::new();
+    let mut terms = Vec::new();
+    while let Some(term) = pending.pop() {
+        if !visited.insert(term) {
+            continue;
+        }
+        match rewrite::application(ctx, term) {
+            Some((app, kind)) if kind == connective as u32 => {
+                pending.extend((0..Z3_get_app_num_args(ctx, app)).rev().map(|i| Z3_get_app_arg(ctx, app, i)));
+            }
+            _ => terms.push(term),
+        }
+    }
+    terms
 }
 
 unsafe fn new_sat_lowering_solver(ctx: Z3_context, enum_ite: bool) -> Z3_solver {
@@ -318,6 +337,11 @@ pub(super) struct QuerySolver<'ctx> {
     ctx: &'ctx Context,
     pub(super) z3_solver: Z3_solver,
     independent: bool,
+}
+
+pub(super) enum FlatQuery<'ctx> {
+    VerifiedSat,
+    Complete(QuerySolver<'ctx>),
 }
 
 pub(super) struct ObligationGroupSelection<'ctx> {
@@ -588,6 +612,116 @@ impl Drop for QuerySolver<'_> {
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
+    /// 为大前缀首查准备无作用域求解器。只有通过原式核验的试片可以交付 Sat。
+    pub(super) fn flat_query(
+        &mut self,
+        assumptions: &[Z3_ast],
+        derived: &[Ast<'ctx>],
+        info: SourceLoc,
+    ) -> Result<Option<FlatQuery<'ctx>>, SmtError> {
+        use crate::executor::program_control::stopping;
+
+        const MIN_DAG_NODES: usize = 2000;
+        const MIN_DISJUNCTS: usize = 8;
+        const SLICE_ATTEMPTS: usize = 4;
+        const SLICE_TIMEOUT_MS: u32 = 250;
+        const SLICE_TOTAL_BUDGET: Duration = Duration::from_millis(500);
+
+        let config = SMT_CONFIG.get().unwrap();
+        if config.tactic != Tactic::Default
+            || self.incremental_checks
+            || self.ctx.config.proof
+            || self.ctx.config.unsat_core
+        {
+            return Ok(None);
+        }
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        let (mut complete, _) = self.region_query_complete(assumptions, false);
+        complete.extend(derived.iter().map(|ast| ast.z3_ast));
+        let ctx = self.ctx.z3_ctx;
+        let Some((nodes, enum_ite)) = (unsafe { sat_lowering_fragment(self.ctx, &complete, false) }) else {
+            return Ok(None);
+        };
+        if nodes < MIN_DAG_NODES {
+            return Ok(None);
+        }
+        if crate::executor::stats::region_progress::needs_footprint() {
+            self.profile_query_footprint(assumptions);
+        }
+
+        // 显式查询预算优先，仍可对完整公式使用无作用域检查。
+        if self.ctx.config.rlimit.is_none()
+            && self.ctx.config.native_timeout.is_none()
+            && configured_smt_operation_timeout().is_none()
+        {
+            let slice = {
+                let _setup = WorkTimer::start(WorkKind::QuerySetup);
+                let mut conjuncts = unsafe { flatten_connective(ctx, &complete, DeclKind::AND) };
+                let mut largest = Vec::new();
+                let mut selected = 0;
+                for (index, &term) in conjuncts.iter().enumerate() {
+                    if unsafe { rewrite::application(ctx, term) }.is_some_and(|(_, kind)| kind == DeclKind::OR as u32) {
+                        let disjuncts = unsafe { flatten_connective(ctx, &[term], DeclKind::OR) };
+                        if disjuncts.len() > largest.len() {
+                            selected = index;
+                            largest = disjuncts;
+                        }
+                    }
+                }
+                if largest.len() >= MIN_DISJUNCTS {
+                    conjuncts.remove(selected);
+                    largest.retain(|&term| unsafe { Z3_get_bool_value(ctx, term) } != Z3_L_FALSE);
+                    largest.sort_by_cached_key(|&term| unsafe { self.bounded_ast_nodes(vec![term], usize::MAX).0 });
+                    Some((conjuncts, largest))
+                } else {
+                    None
+                }
+            };
+            if let Some((conjuncts, arms)) = slice {
+                let started = Instant::now();
+                for arm in arms.into_iter().take(SLICE_ATTEMPTS) {
+                    if stopping() {
+                        return Err(SmtError::ProgramStopped);
+                    }
+                    let remaining = SLICE_TOTAL_BUDGET.saturating_sub(started.elapsed()).as_millis();
+                    if remaining == 0 {
+                        break;
+                    }
+                    let query = {
+                        let _setup = WorkTimer::start(WorkKind::QuerySetup);
+                        unsafe {
+                            let solver = new_sat_lowering_solver(ctx, enum_ite);
+                            set_z3_solver_seed(ctx, solver, self.seed.value().map(|seed| (config.seed_param, seed)));
+                            Z3_solver_assert(ctx, solver, arm);
+                            QuerySolver::with_assertions(self.ctx, solver, &conjuncts)
+                        }
+                    };
+                    query.set_timeout_ms(remaining.min(u128::from(SLICE_TIMEOUT_MS)) as u32);
+                    let result = timeout_Z3_solver_check(ctx, query.z3_solver, &[], info);
+                    if stopping() {
+                        return Err(SmtError::ProgramStopped);
+                    }
+                    if result.ok() == Some(Z3_L_TRUE) {
+                        let verified = witness_shadow::verify_complete_query(self.ctx, query.z3_solver, &complete);
+                        if stopping() {
+                            return Err(SmtError::ProgramStopped);
+                        }
+                        if verified {
+                            self.record_check_result(&Sat, query.z3_solver);
+                            return Ok(Some(FlatQuery::VerifiedSat));
+                        }
+                    }
+                }
+            }
+        }
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        Ok(Some(FlatQuery::Complete(self.query_from_assertions(&complete))))
+    }
+
     pub(super) fn query_solver(
         &mut self,
         assumptions: &[Z3_ast],
@@ -707,7 +841,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if target.is_none() && !large_query_dag(ctx, assertions) {
                 return None;
             }
-            let enum_ite = sat_lowering_fragment(self.ctx, assertions)?;
+            let (_, enum_ite) = sat_lowering_fragment(self.ctx, assertions, true)?;
             let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
             set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
             Some(QuerySolver::with_assertions(self.ctx, z3_solver, assertions))

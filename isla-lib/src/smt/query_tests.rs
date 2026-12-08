@@ -26,6 +26,141 @@ fn in_default_process(name: &str, test: impl FnOnce()) {
     in_tactic_process(name, Tactic::Default, test);
 }
 
+fn flat_query_prefix(solver: &mut Solver<B64>, info: SourceLoc) -> Sym {
+    let first = solver.declare_bitvector(16, info);
+    solver.assert_eq(Var(first), smtlib::bits64(513, 16));
+    for value in 0..704 {
+        let symbol = solver.declare_bitvector(16, info);
+        solver.assert_eq(Var(symbol), smtlib::bits64(value, 16));
+    }
+    first
+}
+
+fn flat_query_choices(solver: &mut Solver<B64>, info: SourceLoc) -> ([Sym; 4], [Sym; 4]) {
+    let short = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+    let long = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+    // 把较贵的项放到前面，要求按 DAG 大小选择试片。
+    let disjunction = long
+        .iter()
+        .map(|&symbol| Eq(Box::new(Var(symbol)), Box::new(smtlib::bits64(42, 8))))
+        .chain(short.map(Var))
+        .reduce(|lhs, rhs| Or(Box::new(lhs), Box::new(rhs)))
+        .unwrap();
+    solver.assert(disjunction);
+    (short, long)
+}
+
+#[test]
+fn large_positive_disjunction_delivers_the_first_verified_slice() {
+    in_default_process("large_positive_disjunction_delivers_the_first_verified_slice", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        let (short, _) = flat_query_choices(&mut solver, info);
+        let guard = solver.declare_const(Ty::Bool, info);
+        let buffered = solver.declare_const(Ty::Bool, info);
+        let target = solver.declare_const(Ty::Bool, info);
+        let tx = solver.start_transaction_with_guard(Some(Var(guard)));
+        solver.assert(Var(buffered));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with(&Var(target), info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
+        assert_eq!(z3_timeout::last_solver_query().1, 0);
+        let mut model = Model::new(&solver);
+        assert_eq!(model.get_var(prefix).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+        for symbol in [short[0], guard, buffered, target] {
+            assert_eq!(model.get_var(symbol).unwrap().unwrap_exp(), Bool(true));
+        }
+        drop(model);
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with(&Not(Box::new(Var(guard))), info), Sat);
+    });
+}
+
+#[test]
+fn exhausted_disjunction_slices_check_the_full_formula() {
+    in_default_process("exhausted_disjunction_slices_check_the_full_formula", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (last_value, expected) in [(42, Sat), (41, Unsat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            flat_query_prefix(&mut solver, info);
+            let (short, long) = flat_query_choices(&mut solver, info);
+            let tx = solver.start_transaction();
+            for symbol in short {
+                solver.assert(Not(Box::new(Var(symbol))));
+            }
+            for symbol in &long[..3] {
+                solver.assert_eq(Var(*symbol), smtlib::bits64(41, 8));
+            }
+            solver.assert_eq(Var(long[3]), smtlib::bits64(last_value, 8));
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat(info), expected);
+            assert_eq!(z3_timeout::test_query_count() - before, 5);
+            assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
+            assert_eq!(z3_timeout::last_solver_query().1, 0);
+            if last_value == 42 {
+                let mut model = Model::new(&solver);
+                assert_eq!(model.get_var(long[3]).unwrap().unwrap_exp(), smtlib::bits64(42, 8));
+                for symbol in short {
+                    assert_eq!(model.get_var(symbol).unwrap().unwrap_exp(), Bool(false));
+                }
+            }
+            solver.rollback_transaction(tx);
+        }
+    });
+}
+
+#[test]
+fn flat_query_leaves_small_array_and_quantified_queries_on_the_existing_path() {
+    in_default_process("flat_query_leaves_small_array_and_quantified_queries_on_the_existing_path", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for theory in ["small", "array", "quantifier"] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            if theory != "small" {
+                flat_query_prefix(&mut solver, info);
+            }
+            flat_query_choices(&mut solver, info);
+            if theory == "array" {
+                let array_ty = Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8)));
+                let a = solver.declare_const(array_ty.clone(), info);
+                let b = solver.declare_const(array_ty, info);
+                solver.assert_eq(Var(a), Var(b));
+            }
+            if theory == "quantifier" {
+                unsafe {
+                    let z3 = ctx.z3_ctx;
+                    let sort = Z3_mk_bool_sort(z3);
+                    let name = Z3_mk_string_symbol(z3, c"p".as_ptr());
+                    let bound = witness_shadow::owned_ast(&ctx, Z3_mk_bound(z3, 0, sort));
+                    let exists = Z3_mk_exists(z3, 0, 0, ptr::null(), 1, &sort, &name, bound.z3_ast);
+                    solver.assert_native(witness_shadow::owned_ast(&ctx, exists));
+                }
+            }
+            let target = solver.declare_const(Ty::Bool, info);
+            assert_eq!(solver.check_sat_with(&Var(target), info), Sat);
+            assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1), "{theory}");
+        }
+    });
+}
+
+#[test]
+fn small_boolean_proof_reuses_incremental_solver_with_large_prefix() {
+    in_default_process("small_boolean_proof_reuses_incremental_solver_with_large_prefix", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        flat_query_choices(&mut solver, info);
+        let target = solver.declare_const(Ty::Bool, info);
+        assert_eq!(solver.check_sat_with_for_bool(&Var(target), info), Sat);
+        assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1));
+    });
+}
+
 #[cfg(feature = "smt-thread-interrupt")]
 #[test]
 fn z3_timeout_is_unlimited_without_configuration() {
