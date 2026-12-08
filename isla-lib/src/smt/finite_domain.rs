@@ -536,7 +536,9 @@ impl<'ctx> Ast<'ctx> {
         }
         unsafe {
             let z3 = self.ctx.z3_ctx;
-            if checks_enabled() && Z3_is_app(z3, self.z3_ast) && Z3_get_app_num_args(z3, Z3_to_app(z3, self.z3_ast)) > 0
+            if checks_enabled()
+                && Z3_is_app(z3, self.z3_ast)
+                && Z3_get_app_num_args(z3, projection::ast_as_app_unchecked(z3, self.z3_ast)) > 0
             {
                 #[cfg(test)]
                 PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
