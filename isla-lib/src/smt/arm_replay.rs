@@ -707,7 +707,7 @@ mod tests {
             assert_eq!(prefix.test_inputs(output), Some(&[second, first][..]));
             assert_eq!(prefix.test_inputs(next), Some(&[second][..]));
             assert_eq!(prefix.test_users(first), [output]);
-            assert_eq!(prefix.test_users(second), [output, next]);
+            assert_eq!(prefix.test_users(second), [next, output]);
         };
         let check_rewound = |solver: &Solver<B64>| {
             let prefix = solver.finite_prefix.as_ref().unwrap();
@@ -873,7 +873,7 @@ mod tests {
             let inputs = prefix.test_inputs(output).unwrap();
             assert_eq!(inputs, [input, other]);
             assert!(std::ptr::eq(inputs.as_ptr(), cached.inputs.as_ptr()));
-            assert_eq!(prefix.test_users(input), [initial, output]);
+            assert_eq!(prefix.test_users(input), [output, initial]);
             assert_eq!(prefix.test_users(other), [output]);
         };
         let barrier = std::sync::Barrier::new(2);
