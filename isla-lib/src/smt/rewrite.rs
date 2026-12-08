@@ -1,5 +1,6 @@
 //! 不依赖路径前提的 AST 等价改写，有 SMT 与无 SMT 共用。
 use super::*;
+use num_bigint::BigUint;
 use serde::{Deserialize, Deserializer};
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -213,13 +214,29 @@ pub(super) unsafe fn leading_zeros_lower_bound(z3: Z3_context, node: Z3_ast, dep
         k if k == DeclKind::BOR as u32 || k == DeclKind::BXOR as u32 => {
             (0..count()).map(|i| lower_bound(arg(i))).min().unwrap()
         }
-        k if k == DeclKind::BADD as u32 && count() == 2 => {
-            let (lhs, rhs) = (lower_bound(arg(0)), lower_bound(arg(1)));
-            if lhs == width || rhs == width {
-                lhs.min(rhs)
-            } else {
-                lhs.min(rhs).saturating_sub(1)
+        k if k == DeclKind::BADD as u32 => {
+            let arity = count();
+            if arity == 2 {
+                let (lhs, rhs) = (lower_bound(arg(0)), lower_bound(arg(1)));
+                return if lhs == width || rhs == width { lhs.min(rhs) } else { lhs.min(rhs).saturating_sub(1) };
             }
+            assert!(arity >= 2, "位向量加法至少应有两个操作数");
+            // 若加数至多占 b 位，其无符号值至多为 2^b - 1。先对整数上界求和，
+            // 上界达到结果位宽时，仅凭这些上界无法保证任何前导零。
+            let mut upper_sum = BigUint::default();
+            for i in 0..arity {
+                let bits = width - lower_bound(arg(i));
+                if bits == width {
+                    return 0;
+                }
+                if bits != 0 {
+                    upper_sum += (BigUint::from(1u8) << bits) - 1u8;
+                    if upper_sum.bits() >= u64::from(width) {
+                        return 0;
+                    }
+                }
+            }
+            width - upper_sum.bits() as u32
         }
         k if k == DeclKind::ITE as u32 => lower_bound(arg(1)).min(lower_bound(arg(2))),
         _ => 0,
@@ -652,11 +669,12 @@ impl Ast<'_> {
     }
 
     pub(super) fn zero_extension_slice(&self, hi: u32, lo: u32) -> Option<Self> {
-        if !self.rewrite_kind(DeclKind::ZERO_EXT) || hi < lo || hi >= self.bv_width()? {
+        let width = self.bv_width()?;
+        if hi < lo || hi >= width {
             return None;
         }
-        let base = self.rewrite_args().remove(0);
-        (lo >= base.bv_width()?).then(|| Ast::mk_bv_u64(self.ctx, hi - lo + 1, 0))
+        let zeros = unsafe { leading_zeros_lower_bound(self.ctx.z3_ctx, self.z3_ast, 8) };
+        (lo >= width - zeros).then(|| Ast::mk_bv_u64(self.ctx, hi - lo + 1, 0))
     }
 
     /// 两条臂都是叶子时，先复用选择条件的化简。不缓存 ITE 本身：
