@@ -1377,10 +1377,19 @@ pub(super) fn verify_query_formulas(ctx: &Context, query: Z3_solver, formulas: &
     }
 }
 
-pub(super) fn verify_complete_query(ctx: &Context, query: Z3_solver, terms: &[Z3_ast]) -> bool {
+pub(super) fn verify_complete_query(
+    ctx: &Context,
+    query: Z3_solver,
+    terms: &[Z3_ast],
+    original_target: Option<&Ast<'_>>,
+) -> bool {
     unsafe {
         let model = query_model(ctx, query);
-        terms.iter().all(|&term| evaluate_bool(ctx, model.model, term, true) == Some(true))
+        terms
+            .iter()
+            .copied()
+            .chain(original_target.map(|target| target.z3_ast))
+            .all(|term| evaluate_bool(ctx, model.model, term, true) == Some(true))
     }
 }
 

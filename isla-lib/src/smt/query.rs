@@ -617,6 +617,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &mut self,
         assumptions: &[Z3_ast],
         derived: &[Ast<'ctx>],
+        original_target: Option<&Ast<'ctx>>,
         info: SourceLoc,
     ) -> Result<Option<FlatQuery<'ctx>>, SmtError> {
         use crate::executor::program_control::stopping;
@@ -646,6 +647,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         if nodes < MIN_DAG_NODES {
             return Ok(None);
+        }
+        {
+            // Z3 的 tactic 求解器还会读取当前全局不可满足核配置。
+            let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
+            if unsafe { z3_global_bool(c"unsat_core") } {
+                return Ok(None);
+            }
         }
         if crate::executor::stats::region_progress::needs_footprint() {
             self.profile_query_footprint(assumptions);
@@ -680,6 +688,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             };
             if let Some((conjuncts, arms)) = slice {
+                let global_timeout_ms = {
+                    let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
+                    let mut value = ptr::null();
+                    let milliseconds = unsafe {
+                        assert!(Z3_global_param_get(c"timeout".as_ptr(), &mut value), "Z3 缺少全局 timeout 参数");
+                        CStr::from_ptr(value).to_str().unwrap().parse::<u32>().expect("Z3 全局 timeout 必须是毫秒数")
+                    };
+                    // Z3 用 0 或 u32::MAX 表示无限时。
+                    if milliseconds == 0 {
+                        u32::MAX
+                    } else {
+                        milliseconds
+                    }
+                };
                 let started = Instant::now();
                 for arm in arms.into_iter().take(SLICE_ATTEMPTS) {
                     if stopping() {
@@ -698,13 +720,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             QuerySolver::with_assertions(self.ctx, solver, &conjuncts)
                         }
                     };
-                    query.set_timeout_ms(remaining.min(u128::from(SLICE_TIMEOUT_MS)) as u32);
+                    query.set_timeout_ms(remaining.min(u128::from(global_timeout_ms.min(SLICE_TIMEOUT_MS))) as u32);
                     let result = timeout_Z3_solver_check(ctx, query.z3_solver, &[], info);
                     if stopping() {
                         return Err(SmtError::ProgramStopped);
                     }
                     if result.ok() == Some(Z3_L_TRUE) {
-                        let verified = witness_shadow::verify_complete_query(self.ctx, query.z3_solver, &complete);
+                        let verified = witness_shadow::verify_complete_query(
+                            self.ctx,
+                            query.z3_solver,
+                            &complete,
+                            original_target,
+                        );
                         if stopping() {
                             return Err(SmtError::ProgramStopped);
                         }

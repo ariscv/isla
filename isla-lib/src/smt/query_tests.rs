@@ -63,8 +63,9 @@ fn large_positive_disjunction_delivers_the_first_verified_slice() {
         let target = solver.declare_const(Ty::Bool, info);
         let tx = solver.start_transaction_with_guard(Some(Var(guard)));
         solver.assert(Var(buffered));
+        let goal = Not(Box::new(Not(Box::new(Var(target)))));
         let before = z3_timeout::test_query_count();
-        assert_eq!(solver.check_sat_with(&Var(target), info), Sat);
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
         assert_eq!(z3_timeout::test_query_count() - before, 1);
         assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
         assert_eq!(z3_timeout::last_solver_query().1, 0);
@@ -76,6 +77,45 @@ fn large_positive_disjunction_delivers_the_first_verified_slice() {
         drop(model);
         solver.rollback_transaction(tx);
         assert_eq!(solver.check_sat_with(&Not(Box::new(Var(guard))), info), Sat);
+    });
+}
+
+#[test]
+fn flat_query_respects_global_unsat_core_enabled_after_context_creation() {
+    in_default_process("flat_query_respects_global_unsat_core_enabled_after_context_creation", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        flat_query_choices(&mut solver, info);
+        let target = solver.declare_const(Ty::Bool, info);
+
+        assert!(!ctx.config.unsat_core);
+        global_set_param_value("unsat_core", "true");
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with(&Var(target), info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1));
+    });
+}
+
+#[test]
+fn flat_query_rejects_a_slice_that_does_not_satisfy_the_original_target() {
+    in_default_process("flat_query_rejects_a_slice_that_does_not_satisfy_the_original_target", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        flat_query_choices(&mut solver, info);
+        let target = solver.declare_const(Ty::Bool, info);
+        let target = solver.translate_exp(&Var(target));
+        // 模拟不等价的化简，确认满足试片的模型不能绕过对原始目标的核验。
+        let original_target = target.mk_not();
+        let before = z3_timeout::test_query_count();
+        let result = solver.flat_query(&[target.z3_ast], &[], Some(&original_target), info).unwrap();
+        assert!(matches!(result, Some(query::FlatQuery::Complete(_))));
+        assert_eq!(z3_timeout::test_query_count() - before, 4);
+        assert!(!solver.has_stashed_model());
     });
 }
 

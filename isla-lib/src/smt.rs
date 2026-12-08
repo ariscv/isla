@@ -4712,7 +4712,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let translation = WorkTimer::start(WorkKind::TargetTranslate);
         let group_target =
             matches!(purpose, query::QueryPurpose::ExitObligationGroup).then(|| target.as_ref().unwrap().clone());
-        let mut ast = target.unwrap_or_else(|| self.translate_exp(exp));
+        let original_target = target.unwrap_or_else(|| self.translate_exp(exp));
+        let mut ast = original_target.clone();
         let overlap = if matches!(purpose, query::QueryPurpose::BooleanProof) {
             prefix_range::OverlapTarget::new(&ast)
         } else {
@@ -4722,9 +4723,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return SmtResult::Error(SmtError::ProgramStopped);
         }
         drop(translation);
+        let unsimplified_target = (original_target.z3_ast != ast.z3_ast).then_some(&original_target);
         if let Some(value) = ast.get_bool_value() {
             let result = if value {
-                self.check_sat(info)
+                self.check_sat_for_exit(info, false, None, unsimplified_target)
             } else {
                 self.last_check_sat = false;
                 self.asserts_since_check = 0;
@@ -4870,7 +4872,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             _ => false,
         };
         let flat_query = if flat_eligible {
-            match self.flat_query(&assumptions, &derived, info) {
+            match self.flat_query(&assumptions, &derived, unsimplified_target, info) {
                 Ok(Some(query::FlatQuery::VerifiedSat)) => {
                     self.knowledge.literal = dedup::literal(exp);
                     self.performance_info.assign_cost(exp);
@@ -4897,7 +4899,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             None
         };
-        let lowered = sat_query.is_some();
+        let lowered = flat || sat_query.is_some();
         let query = if let Some(query) = flat_query.or(sat_query) {
             query
         } else if fresh_prefix_solver {
@@ -5027,10 +5029,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn check_sat(&mut self, info: SourceLoc) -> SmtResult {
-        self.check_sat_for_exit(info, false, None)
+        self.check_sat_for_exit(info, false, None, None)
     }
 
-    fn check_sat_for_exit(&mut self, info: SourceLoc, partitioned_errors: bool, control: Option<Sym>) -> SmtResult {
+    fn check_sat_for_exit(
+        &mut self,
+        info: SourceLoc,
+        partitioned_errors: bool,
+        control: Option<Sym>,
+        original_target: Option<&Ast<'ctx>>,
+    ) -> SmtResult {
         if self.no_smt() {
             return Error(self.no_smt_cannot_continue("model_or_general_query", info));
         }
@@ -5075,7 +5083,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        let flat_query = match self.flat_query(&assumptions, &[], info) {
+        let flat_query = match self.flat_query(&assumptions, &[], original_target, info) {
             Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,
             Ok(Some(query::FlatQuery::Complete(query))) => Some(query),
             Ok(None) => None,
@@ -5083,7 +5091,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         let sat_query =
             if flat_query.is_none() { control.and_then(|_| self.sat_lowering_query(None, &assumptions)) } else { None };
-        let lowered = sat_query.is_some();
+        let lowered = flat_query.is_some() || sat_query.is_some();
         // 已有错误叶来自具体控制片时，汇合后的正常域要同时覆盖这些互斥片。
         // 完整前提一次装入，避免增量假设使位向量首查失去预处理。
         let query = flat_query.or(sat_query).unwrap_or_else(|| {
