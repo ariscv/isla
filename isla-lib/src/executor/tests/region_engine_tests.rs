@@ -1,5 +1,6 @@
 //! 共享单臂关闭边界的行为契约：先固定旧递归行为，再抽取实现。
 use super::*;
+use crate::error::SmtError;
 use crate::executor::region_engine;
 
 #[test]
@@ -60,6 +61,79 @@ fn engine_close_rejects_execution_error_without_dropping_arm() {
         Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::IncompatibleState, .. })
     ));
     assert_eq!(solver.transaction_depth(), 1);
+}
+
+#[test]
+fn engine_advance_stops_with_unmerged_arrivals() {
+    use std::time::{Duration, Instant};
+
+    if !crate::run_in_test_process(concat!(module_path!(), "::engine_advance_stops_with_unmerged_arrivals")) {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = empty_shared_state();
+    let mut frame = make_frame(vec![Instr::End]);
+    let mut arrival = frame.clone();
+    arrival.region_merge_records.push(super::merge_history_tests::record(1));
+    frame.region_arrivals.push(arrival);
+    let tx = solver.start_transaction_with_guard(Some(smtlib::Exp::Bool(true)));
+    solver.cycle_count();
+
+    let mut control = program_control::ProgramControl::install();
+    let state = TaskState::new().with_program_control();
+    control.set_timeout(Instant::now() - Duration::from_secs(1), Duration::from_millis(1));
+    let queue = Worker::new_lifo();
+    let result = region_engine::advance_arm(
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &SingleForkSink { queue: &queue },
+        &mut frame,
+        &state,
+        &shared,
+        &mut solver,
+        false,
+        tx,
+        info(),
+    );
+    assert!(matches!(result, Err(ExecError::ProgramStopped)));
+    assert_eq!(solver.transaction_depth(), 0);
+    assert_eq!(solver.get_cycle_count(), 0);
+    assert!(frame.region_arrivals.is_empty());
+    assert!(frame.region_merge_records.is_empty());
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn engine_close_propagates_smt_stop_with_unmerged_arrivals() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = empty_shared_state();
+    let mut frame = make_frame(vec![Instr::End]);
+    frame.region_arrivals.push(frame.clone());
+    let parent = solver.start_transaction();
+    solver.cycle_count();
+    let tx = solver.start_transaction_with_guard(Some(smtlib::Exp::Bool(true)));
+    solver.cycle_count();
+    let result = region_engine::close_arm(
+        Err(ExecError::Smt(SmtError::ProgramStopped)),
+        tx,
+        &mut frame,
+        &shared,
+        &mut solver,
+        info(),
+    );
+    assert!(matches!(result, Err(ExecError::Smt(SmtError::ProgramStopped))));
+    assert_eq!(solver.transaction_depth(), 1);
+    assert_eq!(solver.get_cycle_count(), 1);
+    assert!(frame.region_arrivals.is_empty());
+    solver.rollback_transaction(parent);
+    assert_eq!(solver.transaction_depth(), 0);
 }
 
 #[test]
