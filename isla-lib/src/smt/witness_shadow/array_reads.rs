@@ -33,7 +33,8 @@ unsafe fn verify_unresolved(ctx: &Context, source: Z3_model, root: Z3_ast) -> Op
     if evaluate_bool(ctx, model.model, root, true) == Some(true) {
         return Some(model);
     }
-    complete_array_reads(ctx, source, root, Some(model))
+    drop(model);
+    complete_array_reads(ctx, source, root, None)
 }
 
 pub(super) unsafe fn complete_array_reads<'ctx>(
@@ -48,11 +49,7 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
     let mut assignments = HashMap::new();
     let mut reads = Vec::new();
     for part in query::flatten_connective(z3, &[root], DeclKind::AND) {
-        let mut residual = std::ptr::null_mut();
-        if !z3_timeout::program_call(z3, || Z3_model_eval(z3, source, part, false, &mut residual))? {
-            return None;
-        }
-        assert!(!residual.is_null(), "模型求值成功必须给出 AST");
+        let residual = evaluate_ast(ctx, source, part, false)?;
         match Z3_get_bool_value(z3, residual) {
             Z3_L_TRUE => continue,
             Z3_L_FALSE => return None,
@@ -94,6 +91,13 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
         Z3_add_const_interp(z3, model.model, decl, array.z3_ast);
     }
     (evaluate_bool(ctx, model.model, root, true) == Some(true)).then_some(model)
+}
+
+pub(super) unsafe fn is_missing_concrete_read(ctx: &Context, source: Z3_model, residual: Z3_ast) -> bool {
+    let z3 = ctx.z3_ctx;
+    let residual = owned_ast(ctx, residual);
+    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+    concrete_read(z3, free, residual.z3_ast).is_some_and(|(decl, _, _)| !Z3_model_has_interp(z3, source, decl))
 }
 
 unsafe fn concrete_read(z3: Z3_context, free: u32, term: Z3_ast) -> Option<(Z3_func_decl, Z3_ast, Z3_ast)> {
