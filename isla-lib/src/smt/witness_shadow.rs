@@ -1886,8 +1886,14 @@ unsafe fn repair_compound<'ctx>(
         None
     };
 
+    if program_control::stopping() {
+        return None;
+    }
     // 池中的求解模型可能满足目标，却仍带有较旧的前提。只在副本上补全。
     let result = if repair_premises && evaluate_bool(ctx, source, target, false) != Some(false) {
+        if program_control::stopping() {
+            return None;
+        }
         let copy = copy_constants(ctx, source);
         if evaluate_bool(ctx, copy.model, target, true) == Some(true) {
             verify(copy, &mut budget)
