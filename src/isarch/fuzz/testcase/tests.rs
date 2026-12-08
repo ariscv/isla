@@ -1615,3 +1615,34 @@ fn cross_page_faults_stop_at_the_faulting_segment_and_deduplicate_shared_ptes() 
         1
     );
 }
+
+#[test]
+fn rejects_locked_pmp_entry_wrapping_harness_after_address_bits_mask() {
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    platform.pmp.entries = 16;
+    platform.pmp.address_bits = 46;
+    platform.pmp.grain = 10;
+    let mut cfgs = vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 16];
+    let mut addrs = vec![json!({"bits": format!("{:064b}", 0u64)}); 16];
+    // L=1, A=NAPOT, R/W/X=0；低 46 位叠加 grain=10 后全为 1，硬件截断后覆盖整个物理地址空间。
+    cfgs[0] = json!({"struct": {"bits": {"bits": format!("{:08b}", 0x98u8)}}});
+    addrs[0] = json!({"bits": format!("{:064b}", 0x3dff_ffff_ffff_ff54u64)});
+    sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector": cfgs}));
+    sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector": addrs}));
+    let err = generate(&sample, &platform, EntryMode::Mprv).unwrap_err();
+    assert_eq!(err.to_string(), "锁定(L=1)的 PMP 条目禁止 M 态测试桩取指");
+}
+
+#[test]
+fn clears_unmodeled_mstatus_mdt_and_sdt_bits_on_replay() {
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    let raw_status = (1u64 << 42) | (1u64 << 24) | (1u64 << 19) | (1u64 << 18);
+    sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"] = json!({"bits": format!("{raw_status:064b}")});
+    platform.csr_init["mstatus_mask"] = json!(0);
+    platform.csr_init["mstatus_value"] = json!(0);
+    platform.isla["scenario"]["mstatus_mask"] = json!(0);
+    platform.isla["scenario"]["mstatus_value"] = json!(0);
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.riscv().status & ((1u64 << 42) | (1u64 << 24)), 0);
+    assert_eq!(generated.riscv().status & ((1u64 << 19) | (1u64 << 18)), (1u64 << 19) | (1u64 << 18));
+}

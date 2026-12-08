@@ -204,23 +204,24 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &RiscvReplayConfig) -> R
     }
 }
 
-fn pmp_read_address(entry: PmpEntry, grain: u8) -> u64 {
+fn pmp_read_address(entry: PmpEntry, address_bits: u8, grain: u8) -> u64 {
+    let address = entry.address & ((1u64 << address_bits) - 1);
     if entry.cfg & 0x10 != 0 && grain >= 2 {
-        entry.address | u64::MAX >> (64 - (grain - 1))
+        address | u64::MAX >> (64 - (grain - 1))
     } else if entry.cfg & 0x10 == 0 && grain >= 1 {
-        entry.address & !(u64::MAX >> (64 - grain))
+        address & !(u64::MAX >> (64 - grain))
     } else {
-        entry.address
+        address
     }
 }
 
-fn pmp_range(entries: &[PmpEntry], index: usize, grain: u8) -> Option<(u128, u128)> {
+fn pmp_range(entries: &[PmpEntry], index: usize, address_bits: u8, grain: u8) -> Option<(u128, u128)> {
     let entry = entries[index];
-    let address = pmp_read_address(entry, grain);
+    let address = pmp_read_address(entry, address_bits, grain);
     match (entry.cfg >> 3) & 3 {
         0 => None,
         1 => {
-            let previous = if index == 0 { 0 } else { pmp_read_address(entries[index - 1], grain) };
+            let previous = if index == 0 { 0 } else { pmp_read_address(entries[index - 1], address_bits, grain) };
             let begin = u128::from(previous) * 4;
             let end = u128::from(address) * 4;
             (begin < end).then_some((begin, end))
@@ -235,11 +236,18 @@ fn pmp_range(entries: &[PmpEntry], index: usize, grain: u8) -> Option<(u128, u12
     }
 }
 
-fn pmp_allows_s_access(entries: &[PmpEntry], grain: u8, start: u64, bytes: u64, permission: u8) -> bool {
+fn pmp_allows_s_access(
+    entries: &[PmpEntry],
+    address_bits: u8,
+    grain: u8,
+    start: u64,
+    bytes: u64,
+    permission: u8,
+) -> bool {
     for address in (start..start.saturating_add(bytes)).step_by(bytes as usize) {
         let address = u128::from(address);
         for index in 0..entries.len() {
-            if let Some((begin, end)) = pmp_range(entries, index, grain) {
+            if let Some((begin, end)) = pmp_range(entries, index, address_bits, grain) {
                 if address < end && address + u128::from(bytes) > begin {
                     if address < begin || address + u128::from(bytes) > end || entries[index].cfg & permission == 0 {
                         return false;
@@ -255,15 +263,15 @@ fn pmp_allows_s_access(entries: &[PmpEntry], grain: u8, start: u64, bytes: u64, 
     true
 }
 
-fn pmp_allows_s_instruction_fetch(entries: &[PmpEntry], grain: u8, start: u64, end: u64) -> bool {
-    pmp_allows_s_access(entries, grain, start, end - start, 4)
+fn pmp_allows_s_instruction_fetch(entries: &[PmpEntry], address_bits: u8, grain: u8, start: u64, end: u64) -> bool {
+    pmp_allows_s_access(entries, address_bits, grain, start, end - start, 4)
 }
 
-fn pmp_allows_m_harness_fetch(entries: &[PmpEntry], grain: u8, start: u64, end: u64) -> bool {
+fn pmp_allows_m_harness_fetch(entries: &[PmpEntry], address_bits: u8, grain: u8, start: u64, end: u64) -> bool {
     let start = u128::from(start);
     let end = u128::from(end);
     for index in 0..entries.len() {
-        if let Some((begin, range_end)) = pmp_range(entries, index, grain) {
+        if let Some((begin, range_end)) = pmp_range(entries, index, address_bits, grain) {
             if start < range_end && end > begin {
                 let cfg = entries[index].cfg;
                 if cfg & 0x80 != 0 && (start < begin || end > range_end || cfg & 4 == 0) {
@@ -868,7 +876,9 @@ pub(super) fn prepare(
             {
                 break;
             }
-            if !pmp_allows_s_access(&pmp_entries, platform.pmp.grain, address, 8, 1) && matches!(cause, 5 | 7) {
+            if !pmp_allows_s_access(&pmp_entries, platform.pmp.address_bits, platform.pmp.grain, address, 8, 1)
+                && matches!(cause, 5 | 7)
+            {
                 break;
             }
             let pte = RiscvPte { bits: read_word(&memory, address)? };
@@ -929,7 +939,7 @@ pub(super) fn prepare(
         let mut table = root;
         for level in (2..levels).rev() {
             let address = pte_address(table, code_start, level);
-            if !pmp_allows_s_access(&pmp_entries, platform.pmp.grain, address, 8, 1) {
+            if !pmp_allows_s_access(&pmp_entries, platform.pmp.address_bits, platform.pmp.grain, address, 8, 1) {
                 return Err("S 态取指页表未被 PMP 允许读取".into());
             }
             if level == 2 {
@@ -974,18 +984,33 @@ pub(super) fn prepare(
         }
         writes.sort_by_key(|word| word.address);
     }
-    if mode == EntryMode::S && !pmp_allows_s_instruction_fetch(&pmp_entries, platform.pmp.grain, code_start, code_end) {
+    if mode == EntryMode::S
+        && !pmp_allows_s_instruction_fetch(
+            &pmp_entries,
+            platform.pmp.address_bits,
+            platform.pmp.grain,
+            code_start,
+            code_end,
+        )
+    {
         return Err("S 态取指代码窗口未被 PMP 允许执行".into());
     }
-    if !pmp_allows_m_harness_fetch(&pmp_entries, platform.pmp.grain, code_start, code_end) {
+    if !pmp_allows_m_harness_fetch(&pmp_entries, platform.pmp.address_bits, platform.pmp.grain, code_start, code_end) {
         return Err("锁定(L=1)的 PMP 条目禁止 M 态测试桩取指".into());
     }
+    // Sail-RISC-V 未建模 Smdbltrp/Ssdbltrp（mstatus.MDT=bit42、SDT=bit24 为保留位），
+    // 回放时清除这两个位，避免香山/NEMU 将正常异常劫持为双异常而跳过 mcause/mepc 写入。
+    const MSTATUS_UNMODELED_DBLTRP: u64 = (1 << 42) | (1 << 24);
     let status = match mode {
-        EntryMode::S => (status & !((3 << 11) | (1 << 3) | (1 << 17))) | (current_privilege_bits << 11),
-        EntryMode::Mprv if current_privilege != "Machine" => {
-            (status & !((3 << 11) | (1 << 3) | (1 << 17))) | (current_privilege_bits << 11) | (1 << 17)
+        EntryMode::S => {
+            (status & !((3 << 11) | (1 << 3) | (1 << 17) | MSTATUS_UNMODELED_DBLTRP)) | (current_privilege_bits << 11)
         }
-        EntryMode::Mprv => status & !(1 << 3),
+        EntryMode::Mprv if current_privilege != "Machine" => {
+            (status & !((3 << 11) | (1 << 3) | (1 << 17) | MSTATUS_UNMODELED_DBLTRP))
+                | (current_privilege_bits << 11)
+                | (1 << 17)
+        }
+        EntryMode::Mprv => status & !((1 << 3) | MSTATUS_UNMODELED_DBLTRP),
     };
     Ok(LoweredCase {
         registers,
