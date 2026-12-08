@@ -2778,6 +2778,87 @@ fn arm_entry_witness_does_not_bypass_conflicting_buffered_assertions() {
 }
 
 #[test]
+fn repair_retained_witness_with_already_true_target() {
+    in_default_process("repair_retained_witness_with_already_true_target", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for comparison in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let x = solver.declare_bitvector(8, info);
+            let y = solver.declare_bitvector(8, info);
+            let flag = solver.declare_const(Ty::Bool, info);
+            let var = |sym| Box::new(Var(sym));
+            let bits = |value, width| Box::new(smtlib::bits64(value, width));
+            let eq = |sym, value| Eq(var(sym), bits(value, 8));
+            let target = if comparison {
+                let scale = |sym| Box::new(Bvmul(bits(4, 128), Box::new(Concat(bits(0, 120), var(sym)))));
+                let sum = Bvadd(Box::new(Bvadd(scale(x), scale(y))), bits(4, 128));
+                let mask = Bvor(var(y), Box::new(Bvnot(Box::new(Bvxor(var(y), Box::new(Bvadd(var(y), bits(1, 8))))))));
+                let bound = Concat(bits(0, 120), Box::new(mask));
+                Bvsle(Box::new(sum), Box::new(bound))
+            } else {
+                Not(Box::new(Eq(Box::new(Extract(0, 0, var(x))), bits(1, 1))))
+            };
+            let seed = And(Box::new(And(Box::new(eq(x, 8)), Box::new(eq(y, 4)))), Box::new(Not(var(flag))));
+            assert_eq!(solver.check_sat_with(&seed, info), Sat);
+            assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
+            let transaction = solver.start_transaction_with_guard(Some(Var(flag)));
+            assert!(!solver.has_stashed_model());
+
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_bool(&target, info), Sat);
+            assert_eq!(z3_timeout::test_query_count() - before, 0, "比较表达式={comparison}");
+            for condition in [&target, &Var(flag), &eq(x, 8), &eq(y, 4)] {
+                assert_eq!(solver.cached_bool_value(condition).unwrap(), Some(true));
+            }
+
+            let blocked = solver.start_transaction();
+            solver.assert(Not(var(flag)));
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_bool(&target, info), Unsat);
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+            solver.rollback_transaction(blocked);
+            solver.rollback_transaction(transaction);
+        }
+    });
+}
+
+#[test]
+fn repair_bitfield_equality_respects_overlapping_premises() {
+    in_default_process("repair_bitfield_equality_respects_overlapping_premises", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (initial, forbidden, expected, positive) in [(0, 2, 24, true), (24, 1, 0, false)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let x = solver.declare_bitvector(8, info);
+            let extract = |hi, lo| Box::new(Extract(hi, lo, Box::new(Var(x))));
+            let eq = |value| Eq(Box::new(Var(x)), Box::new(smtlib::bits64(value, 8)));
+            let premise = Neq(extract(4, 3), Box::new(smtlib::bits64(forbidden, 2)));
+            solver.assert(premise.clone());
+            let transaction = solver.start_transaction();
+            assert_eq!(solver.check_sat_with(&eq(initial), info), Sat);
+            let bit = Eq(extract(4, 4), Box::new(smtlib::bits64(1, 1)));
+            let goal = if positive { bit } else { Not(Box::new(bit)) };
+            assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(false));
+
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+            assert_eq!(z3_timeout::test_query_count() - before, 0);
+            assert_eq!(solver.cached_bool_value(&eq(expected)).unwrap(), Some(true));
+            assert_eq!(solver.cached_bool_value(&premise).unwrap(), Some(true));
+
+            let blocked = solver.start_transaction();
+            solver.assert(Eq(extract(3, 3), Box::new(smtlib::bits64(u64::from(!positive), 1))));
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_bool(&goal, info), Unsat);
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+            solver.rollback_transaction(blocked);
+            solver.rollback_transaction(transaction);
+        }
+    });
+}
+
+#[test]
 fn repair_bv_inequality_uses_relative_scaled_boundary() {
     in_default_process("repair_bv_inequality_uses_relative_scaled_boundary", || {
         let ctx = Context::new(Config::new());

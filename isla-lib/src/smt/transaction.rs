@@ -650,8 +650,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
         let Some(Exp::Var(condition)) = savepoint.guard else { unreachable!("本地首臂必须有正文字守卫") };
-        let rebindings = self.declaration_undo[savepoint.declaration_undo_len..].iter().any(|entry| {
-            matches!(entry, DeclarationUndo::Constant(_, Some(_)) | DeclarationUndo::Function(_, Some(_)))
+        let rebindings = self.declaration_undo.ops[savepoint.declaration_undo_len..].iter().any(|entry| {
+            matches!(entry, DeclarationUndoOp::RestoreConstant(_) | DeclarationUndoOp::RestoreFunction(_))
         });
         (!rebindings).then_some((condition, false))
     }

@@ -271,20 +271,21 @@ impl<'ctx> Bank<'ctx> {
                 if let Some(&target) = terms.last() {
                     let targets = repairs.get_or_init(|| repair_targets(self.ctx, target, try_disjuncts));
                     for target in targets {
-                        if let Some(model) = repair_equality(self.ctx, *source, target.z3_ast) {
+                        let model = repair_equality(target, *source, &mut 48, |model, _| {
                             attempts += 1;
                             // 单个析取项只提供试值，全体断言和原始分支条件仍须为真。
-                            if evaluate_bool(self.ctx, model.model, root.z3_ast, true) == Some(true) {
-                                let method = if targets.len() == 1 { "repair_eq_field" } else { "repair_eq_disjunct" };
-                                return (
-                                    serde_json::json!({"sat_claim":true,"method":method,"attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
-                                    Some(model),
-                                );
-                            }
+                            (evaluate_bool(self.ctx, model.model, root.z3_ast, true) == Some(true)).then_some(model)
+                        });
+                        if let Some(model) = model {
+                            let method = if targets.len() == 1 { "repair_eq_field" } else { "repair_eq_disjunct" };
+                            return (
+                                serde_json::json!({"sat_claim":true,"method":method,"attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
+                                Some(model),
+                            );
                         }
                     }
                     if try_disjuncts {
-                        if let Some(model) = repair_compound(&root, *source, target) {
+                        if let Some(model) = repair_compound(&root, *source, target, false) {
                             return (
                                 serde_json::json!({"sat_claim":true,"method":"repair_compound_guard","attempts":attempts+1,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
                                 Some(model),
@@ -989,14 +990,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if Z3_model_get_num_funcs(self.ctx.z3_ctx, source) != 0 {
                 return None;
             }
-            // 池中候选可能来自旧约束或另一上下文。即使无需修改目标，也须在副本上补全并核验完整前提。
-            if Some(source) != current && evaluate_bool(self.ctx, source, target.z3_ast, false) != Some(false) {
-                let copy = copy_constants(self.ctx, source);
-                if evaluate_bool(self.ctx, copy.model, original.z3_ast, true) == Some(true) {
-                    return Some(copy);
-                }
-            }
-            repair_compound(original, source, target.z3_ast)
+            repair_compound(original, source, target.z3_ast, true)
         });
         if let Some(model) = model {
             self.install_witness(model);
@@ -1716,25 +1710,75 @@ fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast
 }
 
 /// 沿布尔结构组合叶节点试值。每次改动只作用于模型副本，最终核验完整前提。
-unsafe fn repair_compound<'ctx>(root: &Ast<'ctx>, source: Z3_model, target: Z3_ast) -> Option<ModelCopy<'ctx>> {
-    unsafe fn search<'ctx>(
-        root: &Ast<'ctx>,
-        model: Z3_model,
-        mut pending: Vec<(Z3_ast, bool)>,
-        budget: &mut usize,
-        edited: bool,
-    ) -> Option<ModelCopy<'ctx>> {
+unsafe fn repair_compound<'ctx>(
+    root: &Ast<'ctx>,
+    source: Z3_model,
+    target: Z3_ast,
+    repair_premises: bool,
+) -> Option<ModelCopy<'ctx>> {
+    let ctx = root.ctx;
+    let z3 = ctx.z3_ctx;
+    let mut budget = 48;
+    let mut rejected = None;
+    let mut verify = |copy: ModelCopy<'ctx>, _: &mut usize| {
+        if evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true) {
+            return Some(copy);
+        }
+        if repair_premises && rejected.is_none() && evaluate_bool(ctx, copy.model, target, false) == Some(true) {
+            rejected = Some(copy);
+        }
+        None
+    };
+
+    // 池中的求解模型可能满足目标，却仍带有较旧的前提。只在副本上补全。
+    let result = if repair_premises && evaluate_bool(ctx, source, target, false) != Some(false) {
+        let copy = copy_constants(ctx, source);
+        if evaluate_bool(ctx, copy.model, target, true) == Some(true) {
+            verify(copy, &mut budget)
+        } else {
+            search(ctx, copy.model, vec![(target, true)], &mut budget, &mut verify)
+        }
+    } else {
+        search(ctx, source, vec![(target, true)], &mut budget, &mut verify)
+    };
+    if result.is_some() {
+        return result;
+    }
+
+    // 先试完只改目标的候选，再在保留目标的前提下修补失败的断言。
+    let mut copy = rejected?;
+    let premises = Z3_to_app(z3, root.z3_ast);
+    let mut budget = 16;
+    for _ in 0..2 {
+        let premise = (0..Z3_get_app_num_args(z3, premises)).rev().find_map(|index| {
+            let premise = Z3_get_app_arg(z3, premises, index);
+            (evaluate_bool(ctx, copy.model, premise, false) == Some(false)).then_some(premise)
+        })?;
+        copy = search(ctx, copy.model, vec![(premise, true)], &mut budget, &mut |trial, _| {
+            (evaluate_bool(ctx, trial.model, premise, true) == Some(true)
+                && evaluate_bool(ctx, trial.model, target, false) == Some(true))
+            .then_some(trial)
+        })?;
+        if evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true) {
+            return Some(copy);
+        }
+    }
+    None
+}
+
+unsafe fn search<'ctx>(
+    ctx: &'ctx Context,
+    model: Z3_model,
+    mut pending: Vec<(Z3_ast, bool)>,
+    budget: &mut usize,
+    accept: &mut dyn FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
+) -> Option<ModelCopy<'ctx>> {
+    while let Some((term, positive)) = pending.pop() {
         *budget = budget.checked_sub(1)?;
-        if crate::executor::program_control::stopping() {
+        if program_control::stopping() {
             return None;
         }
-        let ctx = root.ctx;
         let z3 = ctx.z3_ctx;
-        let verify =
-            |copy: ModelCopy<'ctx>| (evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true)).then_some(copy);
-        let Some((term, positive)) = pending.pop() else {
-            return edited.then(|| copy_constants(ctx, model)).and_then(verify);
-        };
         let (app, kind) = application(z3, term)?;
         let arg = |index| Z3_get_app_arg(z3, app, index);
         if kind == DeclKind::NOT as u32 {
@@ -1747,7 +1791,7 @@ unsafe fn repair_compound<'ctx>(root: &Ast<'ctx>, source: Z3_model, target: Z3_a
                 return children.into_iter().find_map(|child| {
                     let mut trial = pending.clone();
                     trial.push(child);
-                    search(root, model, trial, budget, edited)
+                    search(ctx, model, trial, budget, accept)
                 });
             }
         } else if kind == DeclKind::ITE as u32 {
@@ -1756,23 +1800,21 @@ unsafe fn repair_compound<'ctx>(root: &Ast<'ctx>, source: Z3_model, target: Z3_a
                 let mut trial = pending.clone();
                 trial.push((arg(if side { 1 } else { 2 }), positive));
                 trial.push((arg(0), side));
-                search(root, model, trial, budget, edited)
+                search(ctx, model, trial, budget, accept)
             });
         } else if evaluate_bool(ctx, model, term, false) != Some(positive) {
             let term = owned_ast(ctx, term);
             let goal = if positive { term } else { term.mk_not() };
             return repair_leaf(&goal, model, budget, |copy, budget| {
                 if pending.is_empty() {
-                    verify(copy)
+                    accept(copy, budget)
                 } else {
-                    search(root, copy.model, pending.clone(), budget, true)
+                    search(ctx, copy.model, pending.clone(), budget, accept)
                 }
             });
         }
-        search(root, model, pending, budget, edited)
     }
-
-    search(root, source, vec![(target, true)], &mut 48, false)
+    accept(copy_constants(ctx, model), budget)
 }
 
 unsafe fn repair_leaf<'ctx>(
@@ -1781,10 +1823,7 @@ unsafe fn repair_leaf<'ctx>(
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
-    if let Some(copy) = repair_equality(goal.ctx, source, goal.z3_ast) {
-        return accept(copy, budget);
-    }
-    repair_bv_inequality(goal, source, budget, accept)
+    repair_equality(goal, source, budget, &mut accept).or_else(|| repair_bv_inequality(goal, source, budget, accept))
 }
 
 /// 识别只由自由常量、零扩展及二次幂缩放构成的操作数。
@@ -1985,78 +2024,92 @@ unsafe fn repair_bv_inequality<'ctx>(
     None
 }
 
-/// 只识别简单BV等式/不等式，不做搜索；试值后仍必须验证完整前提。
-unsafe fn repair_equality<'ctx>(ctx: &'ctx Context, source: Z3_model, target: Z3_ast) -> Option<ModelCopy<'ctx>> {
-    let mut goal = target;
+/// 按布尔文字或位段等式生成试值。对位段不等式优先试旧规则，再尝试保留其余位的单比特翻转。
+unsafe fn repair_equality<'ctx>(
+    target: &Ast<'ctx>,
+    source: Z3_model,
+    budget: &mut usize,
+    mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
+) -> Option<ModelCopy<'ctx>> {
+    let ctx = target.ctx;
+    let z3 = ctx.z3_ctx;
+    let mut goal = target.z3_ast;
     let mut positive = true;
-    for _ in 0..4 {
-        let app = application_named(ctx, goal, "not");
-        if let Some(app) = app {
-            if Z3_get_app_num_args(ctx.z3_ctx, app) != 1 {
-                return None;
-            }
-            goal = Z3_get_app_arg(ctx.z3_ctx, app, 0);
-            positive = !positive;
-        } else {
-            break;
-        }
+    let (mut app, mut kind) = application(z3, goal)?;
+    while kind == DeclKind::NOT as u32 {
+        goal = Z3_get_app_arg(z3, app, 0);
+        (app, kind) = application(z3, goal)?;
+        positive = !positive;
     }
-    let eq = application_named(ctx, goal, "=")?;
-    if Z3_get_app_num_args(ctx.z3_ctx, eq) != 2 {
+    let equality = kind == DeclKind::EQ as u32;
+    let boolean_constant = !equality
+        && Z3_get_app_num_args(z3, app) == 0
+        && kind == ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+    if (!equality && !boolean_constant) || evaluate_bool(ctx, source, target.z3_ast, false) == Some(true) {
         return None;
     }
-    let a = Z3_get_app_arg(ctx.z3_ctx, eq, 0);
-    let b = Z3_get_app_arg(ctx.z3_ctx, eq, 1);
-    let (field, literal) = if Z3_is_numeral_ast(ctx.z3_ctx, b) {
+    if boolean_constant {
+        *budget = budget.checked_sub(1)?;
+        let copy = copy_constants(ctx, source);
+        let value = Ast::mk_bool(ctx, positive);
+        Z3_add_const_interp(z3, copy.model, Z3_get_app_decl(z3, app), value.z3_ast);
+        return accept(copy, budget);
+    }
+    let a = Z3_get_app_arg(z3, app, 0);
+    let b = Z3_get_app_arg(z3, app, 1);
+    let (field, literal) = if rewrite::is_bitvector_numeral(z3, b) {
         (a, b)
-    } else if Z3_is_numeral_ast(ctx.z3_ctx, a) {
+    } else if rewrite::is_bitvector_numeral(z3, a) {
         (b, a)
     } else {
         return None;
     };
-    if evaluate_bool(ctx, source, target, false) == Some(true) {
-        return None;
-    }
     let (decl, lo, hi) = bitfield(ctx, field, 0)?;
-    let sort = Z3_get_range(ctx.z3_ctx, decl);
-    let width = Z3_get_bv_sort_size(ctx.z3_ctx, sort);
-    let literal_sort = Z3_get_sort(ctx.z3_ctx, literal);
-    if Z3_get_sort_kind(ctx.z3_ctx, literal_sort) != SortKind::BV
-        || Z3_get_bv_sort_size(ctx.z3_ctx, literal_sort) != hi - lo + 1
-    {
-        return None;
-    }
-    let base = Z3_model_get_const_interp(ctx.z3_ctx, source, decl);
-    let base = if base.is_null() {
-        owned_ast(ctx, Z3_mk_numeral(ctx.z3_ctx, b"0\0".as_ptr().cast(), sort))
-    } else {
-        owned_ast(ctx, base)
-    };
-    let mut value = if positive {
-        owned_ast(ctx, literal)
-    } else {
-        let zero = owned_ast(ctx, Z3_mk_numeral(ctx.z3_ctx, b"0\0".as_ptr().cast(), literal_sort));
-        if CStr::from_ptr(Z3_get_numeral_string(ctx.z3_ctx, literal)).to_bytes() == b"0" {
-            owned_ast(ctx, Z3_mk_bvnot(ctx.z3_ctx, zero.z3_ast))
-        } else {
-            zero
+    let width = Z3_get_bv_sort_size(z3, Z3_get_range(z3, decl));
+    let field_width = hi - lo + 1;
+    let literal = owned_ast(ctx, literal);
+    assert_eq!(literal.bv_width(), Some(field_width));
+    let base = Z3_model_get_const_interp(z3, source, decl);
+    let base = if base.is_null() { Ast::mk_bv_u64(ctx, width, 0) } else { owned_ast(ctx, base) };
+    let mut try_field = |mut value: Ast<'ctx>, budget: &mut usize| {
+        *budget = budget.checked_sub(1)?;
+        if lo > 0 {
+            value = value.mk_concat(&base.extract(lo - 1, 0));
         }
+        if hi + 1 < width {
+            value = base.extract(width - 1, hi + 1).mk_concat(&value);
+        }
+        if !value.simplify() {
+            return None;
+        }
+        assert!(rewrite::is_bitvector_numeral(z3, value.z3_ast), "位段试值化简后必须是数值");
+        let copy = copy_constants(ctx, source);
+        Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
+        accept(copy, budget)
     };
-    if lo > 0 {
-        let low = owned_ast(ctx, Z3_mk_extract(ctx.z3_ctx, lo - 1, 0, base.z3_ast));
-        value = owned_ast(ctx, Z3_mk_concat(ctx.z3_ctx, value.z3_ast, low.z3_ast));
+    if positive {
+        return try_field(literal, budget);
     }
-    if hi + 1 < width {
-        let high = owned_ast(ctx, Z3_mk_extract(ctx.z3_ctx, width - 1, hi + 1, base.z3_ast));
-        value = owned_ast(ctx, Z3_mk_concat(ctx.z3_ctx, high.z3_ast, value.z3_ast));
+    let zero = Ast::mk_bv_u64(ctx, field_width, 0);
+    let literal_is_zero = CStr::from_ptr(Z3_get_numeral_string(z3, literal.z3_ast)) == c"0";
+    let extreme = if literal_is_zero { zero.mk_bvnot() } else { zero };
+    if let Some(model) = try_field(extreme, budget) {
+        return Some(model);
     }
-    value.simplify();
-    if !Z3_is_numeral_ast(ctx.z3_ctx, value.z3_ast) {
+    if field_width == 1 {
         return None;
     }
-    let copy = copy_constants(ctx, source);
-    Z3_add_const_interp(ctx.z3_ctx, copy.model, decl, value.z3_ast);
-    Some(copy)
+    let one = Ast::mk_bv_u64(ctx, field_width, 1);
+    for bit in 0..field_width {
+        if *budget == 0 || program_control::stopping() {
+            break;
+        }
+        let mask = one.mk_bvshl(&Ast::mk_bv_u64(ctx, field_width, bit.into()));
+        if let Some(model) = try_field(literal.mk_bvxor(&mask), budget) {
+            return Some(model);
+        }
+    }
+    None
 }
 unsafe fn application_named(ctx: &Context, ast: Z3_ast, name: &str) -> Option<Z3_app> {
     if Z3_get_ast_kind(ctx.z3_ctx, ast) != AstKind::App {
