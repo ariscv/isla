@@ -2082,6 +2082,80 @@ mod tests {
     }
 
     #[test]
+    fn compound_witness_reserves_budget_to_revisit_satisfied_disjunction() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = || {
+            let symbol = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let a = declare();
+        let b = declare();
+        let flags: Vec<_> = (0..20).map(|_| declare()).collect();
+        let yes = Ast::mk_bool(&ctx, true);
+        let no = Ast::mk_bool(&ctx, false);
+        let rest = flags.iter().rev().cloned().reduce(|tail, flag| flag.mk_and(&tail)).unwrap();
+        let goal = a.mk_or(&b).mk_and(&b.mk_not().mk_and(&rest));
+        let bindings: Vec<_> =
+            [(&a, &no), (&b, &yes)].into_iter().chain(flags.iter().map(|flag| (flag, &yes))).collect();
+        let source = fixed_model(&ctx, &bindings);
+        let before = test_query_count();
+
+        unsafe {
+            let repaired = repair_compound(&goal, source.model, goal.z3_ast, true)
+                .expect("试探跳过析取失败后应有预算回溯并修好另一臂");
+            assert_eq!(evaluate_bool(&ctx, repaired.model, goal.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, a.z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, b.z3_ast, false), Some(false));
+            assert_eq!(evaluate_bool(&ctx, source.model, a.z3_ast, false), Some(false));
+            assert_eq!(evaluate_bool(&ctx, source.model, b.z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn premise_recomputes_boolean_definitions_after_later_guard_repair() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = || {
+            let symbol = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let target = declare();
+        let p = declare();
+        let d = declare();
+        let dependent = declare();
+        let first = declare();
+        let enabled = declare();
+        let yes = Ast::mk_bool(&ctx, true);
+        let no = Ast::mk_bool(&ctx, false);
+        let guard = target.ite(&p, &yes);
+        let d_definition = d.mk_eq(&target.mk_and(&p.mk_not()));
+        let dependent_definition = dependent.mk_eq(&d.mk_and(&enabled));
+        let first_definition = first.mk_eq(&target.mk_and(&enabled));
+        let root = guard.mk_and(&d_definition).mk_and(&dependent_definition).mk_and(&first_definition).mk_and(&target);
+        let source = fixed_model(
+            &ctx,
+            &[(&target, &no), (&p, &no), (&d, &no), (&dependent, &no), (&first, &no), (&enabled, &yes)],
+        );
+        let before = test_query_count();
+
+        unsafe {
+            let repaired = repair_compound(&root, source.model, target.z3_ast, true)
+                .expect("后续守卫翻转 p 时应同步重算 d 及其依赖定义");
+            assert_eq!(evaluate_bool(&ctx, repaired.model, root.z3_ast, true), Some(true));
+            for (term, value) in [(&target, true), (&p, true), (&d, false), (&dependent, false), (&first, true)] {
+                assert_eq!(evaluate_bool(&ctx, repaired.model, term.z3_ast, false), Some(value));
+                assert_eq!(evaluate_bool(&ctx, source.model, term.z3_ast, false), Some(false));
+            }
+            assert!(repair_compound(&root.mk_and(&dependent), source.model, target.z3_ast, true).is_none());
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn premise_repairs_boolean_dependencies_after_costly_guard() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -3704,20 +3778,17 @@ unsafe fn boolean_definition(ctx: &Context, term: Z3_ast, free: u32) -> Option<(
 
 /// 按断言顺序重算定义，使长依赖链共享一份候选模型。
 unsafe fn repair_boolean_definitions<'ctx>(
-    root: &Ast<'ctx>,
+    ctx: &'ctx Context,
     source: Z3_model,
-    premises: &[Z3_ast],
-    first: Z3_ast,
+    premises: impl IntoIterator<Item = Z3_ast>,
 ) -> Option<(ModelCopy<'ctx>, Vec<Z3_ast>)> {
-    let ctx = root.ctx;
     let z3 = ctx.z3_ctx;
     let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
-    boolean_definition(ctx, first, free)?;
     let mut candidate: Option<ModelCopy<'ctx>> = None;
     let mut changed = Vec::new();
     let yes = Ast::mk_bool(ctx, true);
     let no = Ast::mk_bool(ctx, false);
-    for &term in premises {
+    for term in premises {
         if program_control::stopping() {
             return None;
         }
@@ -3909,7 +3980,7 @@ unsafe fn repair_compound<'ctx>(
         if definition && repaired_definition && !recomputed_definitions {
             recomputed_definitions = true;
             let conjuncts = premises.get().expect("候选模型的查询前提必须已展开");
-            if let Some((trial, changed)) = repair_boolean_definitions(root, copy.model, conjuncts, premise) {
+            if let Some((trial, changed)) = repair_boolean_definitions(ctx, copy.model, conjuncts.iter().copied()) {
                 if let Some(verified) = verify_array_reads(ctx, trial.model, root.z3_ast) {
                     return Some(verified);
                 }
@@ -3927,6 +3998,18 @@ unsafe fn repair_compound<'ctx>(
             }
         }
         let mut accept_premise = |trial, _: &mut usize| {
+            let trial = verify_or_complete_array_reads(ctx, trial, premise)?;
+            if preserves_premises(trial.model) {
+                return Some(trial);
+            }
+            if !repaired_definition {
+                return None;
+            }
+            // 后续前提可能改动已修定义的依赖。按断言顺序在独立副本上同步重算，
+            // 再检查当前前提、目标和先前修好的前提。
+            let conjuncts = premises.get().expect("候选模型的查询前提必须已展开");
+            let definitions = conjuncts.iter().copied().filter(|term| repaired_premises.contains(term));
+            let (trial, _) = repair_boolean_definitions(ctx, trial.model, definitions)?;
             let trial = verify_or_complete_array_reads(ctx, trial, premise)?;
             preserves_premises(trial.model).then_some(trial)
         };
@@ -3970,13 +4053,14 @@ unsafe fn search<'ctx>(
         let (app, kind) = application(z3, term)?;
         let arg = |index| Z3_get_app_arg(z3, app, index);
         let connective = kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32;
-        if (connective || kind == DeclKind::ITE as u32)
-            && (!pending.is_empty() || (connective && Z3_get_app_num_args(z3, app) >= 4))
-            && evaluate_bool(ctx, model, term, false) == Some(positive)
-        {
-            // 先保留已成立的守卫。整式验真失败时回溯到各子项。
-            if let Some(found) = search(ctx, model, pending.clone(), locked, budget, accept) {
-                return Some(found);
+        if (connective || kind == DeclKind::ITE as u32) && evaluate_bool(ctx, model, term, false) == Some(positive) {
+            // 为验真失败后展开守卫保留四分之一余量，给宽守卫后的子项留下多数步数。
+            let reserve = budget.div_ceil(4);
+            let mut remaining = *budget - reserve;
+            let result = search(ctx, model, pending.clone(), locked, &mut remaining, accept);
+            *budget = remaining + reserve;
+            if result.is_some() {
+                return result;
             }
             if *budget == 0 {
                 return None;
