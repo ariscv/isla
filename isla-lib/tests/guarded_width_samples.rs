@@ -24,6 +24,7 @@ fn region_union_width_sample_round_trip() {
         result: guarded,
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: Default::default(),
     };
     let cached = path_cache::PathData::from(path);
     let json: path_cache::PathData<B64> = serde_json::from_slice(&serde_json::to_vec(&cached).unwrap()).unwrap();

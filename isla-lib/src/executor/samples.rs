@@ -11,7 +11,7 @@ use crate::source_loc::SourceLoc;
 use crate::zencode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
@@ -21,20 +21,20 @@ mod dag;
 #[path = "sample_fast.rs"]
 pub mod fast;
 #[cfg(test)]
-#[path = "sample_fast_tests.rs"]
-mod fast_tests;
-#[cfg(test)]
 #[path = "sample_memory_write_tests.rs"]
 mod memory_write_tests;
 #[path = "sample_mutation.rs"]
 pub mod mutation;
-#[cfg(test)]
-#[path = "sample_mutation_tests.rs"]
-mod mutation_tests;
 #[path = "sample_outputs.rs"]
 pub mod outputs;
 #[path = "sample_profile.rs"]
 pub mod profile;
+#[cfg(test)]
+#[path = "sample_fast_tests.rs"]
+mod sample_fast_tests;
+#[cfg(test)]
+#[path = "sample_mutation_tests.rs"]
+mod sample_mutation_tests;
 
 fn concrete_bits<B: BV>(value: B) -> Value {
     json!({"bits": (0..value.len()).rev().map(|i| if value.slice(i,1).unwrap().lower_u64()==1 {'1'} else {'0'}).collect::<String>()})
@@ -156,6 +156,14 @@ pub enum Terminal {
     },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExpectedStateChecks {
+    pub written_registers: BTreeSet<String>,
+    pub preserved_registers: BTreeSet<String>,
+    pub written_memory: BTreeSet<u64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
@@ -170,6 +178,8 @@ pub struct Sample {
     pub truncated: bool,
     pub pre_registers: BTreeMap<String, Value>,
     pub post_registers: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub checks: ExpectedStateChecks,
     /// 与 isa-state 同源的展示值，检查使用上面的保类型值。
     pub isa_state: BTreeMap<String, String>,
     pub pre_memory: Vec<MemoryCell>,
@@ -196,6 +206,8 @@ pub struct SamplePath<B: BV> {
     pub memory: Vec<Event<B>>,
     /// 主迹访存序号对应的读写条件；主迹保留并集，导出/成员检查仅绑定实际臂。
     pub memory_guards: BTreeMap<usize, Exp<Sym>>,
+    /// 每个受检查的寄存器对应至少一次写入发生的条件。
+    pub register_write_guards: BTreeMap<String, Exp<Sym>>,
 }
 
 fn sat<B: BV>(solver: &mut Solver<B>) -> Result<bool, ExecError> {
@@ -361,6 +373,22 @@ impl<B: BV> SamplePath<B> {
         Ok((materialized(result, model, shared)?, result.to_string(shared)))
     }
 
+    fn concretize_register_checks(&self, model: &mut Model<B>) -> Result<ExpectedStateChecks, ExecError> {
+        let mut checks = ExpectedStateChecks::default();
+        for (name, guard) in &self.register_write_guards {
+            let enabled = match guard {
+                Exp::Bool(enabled) => *enabled,
+                guard => model.concretize_guard(guard)?,
+            };
+            if enabled {
+                checks.written_registers.insert(name.clone());
+            } else if self.pre.contains_key(name) {
+                checks.preserved_registers.insert(name.clone());
+            }
+        }
+        Ok(checks)
+    }
+
     pub fn materialize(
         &self,
         model: &mut Model<B>,
@@ -393,6 +421,7 @@ impl<B: BV> SamplePath<B> {
                 Ok((name.clone(), value))
             })
             .collect::<Result<BTreeMap<_, _>, ExecError>>()?;
+        let mut checks = self.concretize_register_checks(model)?;
         let mut pre = BTreeMap::new();
         let mut post = BTreeMap::new();
         for index in self.memory_guards.keys() {
@@ -440,6 +469,9 @@ impl<B: BV> SamplePath<B> {
                 let address = address.wrapping_add(u64::from(offset));
                 pre.entry(address).or_insert(if read { Some(value) } else { None });
                 post.insert(address, Some(value));
+                if !read {
+                    checks.written_memory.insert(address);
+                }
             }
         }
         let cells = |map: BTreeMap<u64, Option<u8>>| {
@@ -456,6 +488,7 @@ impl<B: BV> SamplePath<B> {
             truncated: false,
             pre_registers,
             post_registers,
+            checks,
             isa_state: BTreeMap::new(),
             pre_memory: cells(pre),
             post_memory: cells(post),
@@ -464,8 +497,22 @@ impl<B: BV> SamplePath<B> {
         })
     }
 
+    fn accepts_encoding_input(&self, sample: &Sample) -> bool {
+        if sample.pre_registers.contains_key("$encoding") && !self.pre.contains_key("$encoding") {
+            static WARN_LEGACY_ENCODING: std::sync::Once = std::sync::Once::new();
+            WARN_LEGACY_ENCODING.call_once(|| {
+                eprintln!("缓存路径缺少 $encoding，无法匹配显式提供的机器码，请重建缓存");
+            });
+            return false;
+        }
+        true
+    }
+
     /// 在调用方的事务中绑定前态；与 J1 共用完全相同的读取绑定和可满足性检查。
     fn bind(&self, solver: &mut Solver<B>, shared: &SharedState<B>, sample: &Sample) -> Result<bool, ExecError> {
+        if !self.accepts_encoding_input(sample) {
+            return Ok(false);
+        }
         for (name, value) in &sample.pre_registers {
             let Some(reg) = self.pre.get(name) else {
                 continue;
@@ -634,6 +681,21 @@ impl<B: BV> SamplePath<B> {
             let mut checks = Vec::new();
             checks.push(Exp::Bool(self.terminal == sample.terminal));
             checks.push(equal(&self.result, &sample.result, shared, solver)?);
+            let ExpectedStateChecks { written_registers, preserved_registers, .. } = &sample.checks;
+            if written_registers
+                .iter()
+                .chain(preserved_registers)
+                .any(|name| !self.register_write_guards.contains_key(name))
+            {
+                return Ok(Some(false));
+            }
+            for (name, guard) in &self.register_write_guards {
+                let written = written_registers.contains(name);
+                if preserved_registers.contains(name) != (!written && self.pre.contains_key(name)) {
+                    return Ok(Some(false));
+                }
+                checks.push(if written { guard.clone() } else { Exp::Not(Box::new(guard.clone())).eval() });
+            }
             for (name, value) in &sample.post_registers {
                 if self.pre.get(name) == self.post.get(name) && sample.pre_registers.get(name) == Some(value) {
                     continue;
@@ -709,6 +771,7 @@ impl<B: BV> SamplePath<B> {
         };
         let pre_registers = registers(&self.pre)?;
         let post_registers = registers(&self.post)?;
+        let mut checks = self.concretize_register_checks(model)?;
         let mut pre = BTreeMap::new();
         let mut post = BTreeMap::new();
         for (address, value, commit, read) in self.accesses() {
@@ -725,6 +788,9 @@ impl<B: BV> SamplePath<B> {
             };
             pre.entry(address).or_insert(if read { Some(value) } else { None });
             post.insert(address, Some(value));
+            if !read {
+                checks.written_memory.insert(address);
+            }
         }
         let cells = |map: BTreeMap<u64, Option<u8>>| {
             map.into_iter().map(|(address, value)| MemoryCell { address, value, bytes: 1 }).collect()
@@ -740,6 +806,7 @@ impl<B: BV> SamplePath<B> {
             truncated: false,
             pre_registers,
             post_registers,
+            checks,
             isa_state: BTreeMap::new(),
             pre_memory: cells(pre),
             post_memory: cells(post),
@@ -1067,6 +1134,7 @@ mod tests {
             result: Val::Unit,
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let shared = SharedState::empty(crate::ir::Symtab::new());
         assert!(sat(&mut solver).unwrap());
@@ -1132,6 +1200,7 @@ mod tests {
             result: Val::Vector(vec![Val::SymBits { data, len, cap: 4 }]),
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         assert!(sat(&mut solver).unwrap());
         let sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
@@ -1152,6 +1221,7 @@ mod tests {
             result: Val::Unit,
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let shared = SharedState::empty(crate::ir::Symtab::new());
         assert!(sat(&mut solver).unwrap());
@@ -1209,6 +1279,7 @@ mod tests {
             result: Val::Bool(true),
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         assert!(sat(&mut solver).unwrap());
         let mut model = Model::new(&solver);
@@ -1245,6 +1316,7 @@ mod tests {
             result: Val::Symbolic(input),
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let shared = SharedState::empty(crate::ir::Symtab::new());
         assert!(sat(&mut solver).unwrap());
@@ -1295,6 +1367,7 @@ mod tests {
             result: Val::Unit,
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let shared = SharedState::empty(crate::ir::Symtab::new());
         assert!(sat(&mut solver).unwrap());
@@ -1329,6 +1402,7 @@ mod tests {
             result: Val::Symbolic(input),
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let shared = SharedState::empty(crate::ir::Symtab::new());
         assert!(sat(&mut solver).unwrap());
@@ -1358,6 +1432,7 @@ mod tests {
             result: Val::Symbolic(input),
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let shared = SharedState::empty(crate::ir::Symtab::new());
         assert!(sat(&mut solver).unwrap());
@@ -1400,6 +1475,7 @@ mod tests {
             result: Val::Symbolic(input),
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let shared = crate::ir::SharedState::empty(crate::ir::Symtab::new());
         assert!(sat(&mut solver).unwrap());
@@ -1455,6 +1531,7 @@ mod tests {
             post: BTreeMap::new(),
             result: Val::Unit,
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
             memory: vec![
                 Event::ReadMem {
                     value: Val::Symbolic(value),
@@ -1537,6 +1614,7 @@ mod tests {
             post: BTreeMap::new(),
             result: Val::Unit,
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
             memory: vec![
                 read(0),
                 Event::WriteMem {
@@ -1578,6 +1656,7 @@ mod tests {
             post: BTreeMap::from([("wide".into(), Val::Symbolic(data))]),
             result: Val::Symbolic(data),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
             memory: vec![Event::ReadMem {
                 value: Val::Symbolic(data),
                 read_kind: Val::Unit,
@@ -1613,11 +1692,12 @@ mod tests {
         };
         let path = SamplePath {
             terminal: Default::default(),
-            pre: BTreeMap::from([("g".into(), Val::Symbolic(guard))]),
-            post: BTreeMap::new(),
+            pre: BTreeMap::from([("g".into(), Val::Symbolic(guard)), ("same".into(), Val::Bool(false))]),
+            post: BTreeMap::from([("same".into(), Val::Bool(false))]),
             result: Val::Bool(true),
             memory: vec![read(0x1000, 7), read(0x1008, 9)],
             memory_guards: BTreeMap::from([(0, Exp::Var(guard)), (1, Exp::Not(Box::new(Exp::Var(guard))))]),
+            register_write_guards: BTreeMap::from([("same".into(), Exp::Var(guard))]),
         };
         let shared = crate::ir::SharedState::empty(crate::ir::Symtab::new());
         for direction in [false, true] {
@@ -1625,7 +1705,17 @@ mod tests {
             solver.assert(Exp::Eq(Box::new(Exp::Var(guard)), Box::new(Exp::Bool(direction))));
             assert!(sat(&mut solver).unwrap());
             let mut model = Model::new(&mut solver);
+            let before = crate::smt::path_smt_stats().solver_checks;
             let sample = path.materialize(&mut model, &shared, "merge", 1, None).unwrap();
+            assert_eq!(crate::smt::path_smt_stats().solver_checks - before, 0);
+            assert_eq!(
+                sample.checks.written_registers,
+                if direction { ["same".into()].into() } else { BTreeSet::new() }
+            );
+            assert_eq!(
+                sample.checks.preserved_registers,
+                if direction { BTreeSet::new() } else { ["same".into()].into() }
+            );
             let reference = path.materialize_per_byte(&mut model, &shared, "merge", 1, None).unwrap();
             assert_eq!(serde_json::to_vec(&sample).unwrap(), serde_json::to_vec(&reference).unwrap());
             drop(model);

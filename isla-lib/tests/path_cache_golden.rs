@@ -112,6 +112,7 @@ fn fixture() -> (SharedState<'static, B64>, Vec<Path>) {
         result: Val::Ctor(constructor, Box::new(Val::Enum(member))),
         memory: vec![read.clone(), write],
         memory_guards: BTreeMap::from([(0, Exp::Var(condition)), (1, Exp::Not(Box::new(Exp::Var(condition))))]),
+        register_write_guards: Default::default(),
     };
     let records = [(10, None, "root"), (20, Some(10), "then"), (30, Some(10), "else")]
         .into_iter()
@@ -153,6 +154,7 @@ fn fixture() -> (SharedState<'static, B64>, Vec<Path>) {
         result: Val::Bool(false),
         memory: vec![],
         memory_guards: BTreeMap::new(),
+        register_write_guards: Default::default(),
     };
     (
         shared,

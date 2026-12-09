@@ -85,6 +85,7 @@ fn fixture(duplicate: bool) -> (Vec<ResidentPath<B64>>, Vec<Sample>) {
                 region: "resident-fixture",
             }],
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let value = if duplicate && signature == 3 { 0 } else { signature };
         solver.assert(Exp::Eq(Box::new(Exp::Var(x)), Box::new(Exp::Bits64(B64::new(value, 8)))));

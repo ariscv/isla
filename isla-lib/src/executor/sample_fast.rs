@@ -182,6 +182,9 @@ impl FastFacts {
         for value in path.post.values() {
             post_condition = and(post_condition, dependencies.value(value));
         }
+        for guard in path.register_write_guards.values() {
+            post_condition = and(post_condition, dependencies.exp(guard));
+        }
         // 地址、活动条件、数据全部确定，便确定完整触碰范围与按事件顺序覆盖后的内存。
         for (address, data, commit, _) in path.accesses() {
             let active = and(dependencies.exp(&address), dependencies.exp(&data));
@@ -247,14 +250,11 @@ fn input_equal<B: BV>(
             input_equal(value, &input["value"], shared, solver)?
         }
         Val::Symbolic(_) | Val::MixedBits(_) => {
-            let right = if let Some(bits) = input.get("bits") {
-                Exp::Bits(
-                    crate::bitvector::bit_vector_from_str(&format!("#b{}", bits.as_str().unwrap()))
-                        .expect("样本位串无效"),
-                )
-            } else {
-                smt_value(&decode::<B>(input, shared), SourceLoc::unknown())?
-            };
+            if input.get("bits").is_some() {
+                // 复用完整绑定的位宽检查，避免把异宽位串交给 SMT 等式。
+                return equal(value, input, shared, solver);
+            }
+            let right = smt_value(&decode::<B>(input, shared), SourceLoc::unknown())?;
             Exp::Eq(Box::new(smt_value(value, SourceLoc::unknown())?), Box::new(right))
         }
         _ => unreachable!("快档前态必须已通过形状检查"),
@@ -295,12 +295,19 @@ impl<B: BV> SamplePath<B> {
         if !facts.is_complete() || !functional || reads_after_writes {
             return self.judge(solver, shared, input, records, signature, consume);
         }
+        if !self.accepts_encoding_input(input) {
+            return Ok(None);
+        }
         assert_eq!(solver.transaction_depth(), 0, "快档必须在路径结束后运行");
         let timing = profile::Span::new("fast_bind");
         let mut condition = Exp::Bool(true);
         for (name, value) in &input.pre_registers {
             if let Some(reg) = self.pre.get(name) {
-                condition = and(condition, input_equal(reg, value, shared, solver)?);
+                let eq = input_equal(reg, value, shared, solver)?;
+                if eq == Exp::Bool(false) {
+                    return Ok(None);
+                }
+                condition = and(condition, eq);
             }
         }
         // 一次绑定整次读取，等价于原来的逐字节析取；候选基址必须覆盖全部字节。
@@ -360,7 +367,7 @@ impl From<crate::executor::path_cache::Facts> for FastFacts {
 }
 
 #[cfg(test)]
-mod dependency_tests {
+mod sample_fast_dependency_tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::smt::smtlib::Ty;

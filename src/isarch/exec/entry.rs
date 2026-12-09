@@ -20,6 +20,7 @@ struct SharedGroup<B> {
 
 pub(super) struct Entry<B> {
     index: usize,
+    pub(super) width: u32,
     pub(super) checkpoint: Checkpoint<B>,
     group: Option<SharedGroup<B>>,
 }
@@ -150,12 +151,16 @@ impl Candidate {
     }
 }
 
-pub(super) fn entries<B: BV>(encodings: Vec<(Val<B>, Checkpoint<B>)>) -> Vec<Entry<B>> {
-    encodings.into_iter().enumerate().map(|(index, (_, checkpoint))| Entry { index, checkpoint, group: None }).collect()
+pub(super) fn entries<B: BV>(encodings: Vec<(u32, Checkpoint<B>)>) -> Vec<Entry<B>> {
+    encodings
+        .into_iter()
+        .enumerate()
+        .map(|(index, (width, checkpoint))| Entry { index, width, checkpoint, group: None })
+        .collect()
 }
 
 pub(super) fn plan<B: BV>(
-    encodings: Vec<(Val<B>, Checkpoint<B>)>,
+    encodings: Vec<(u32, Checkpoint<B>)>,
     base: &Checkpoint<B>,
     function: Name,
     arguments: &[Val<B>],
@@ -174,7 +179,12 @@ pub(super) fn plan<B: BV>(
     let mut differences = BTreeSet::new();
     for (index, lhs) in guards.iter().enumerate() {
         let Some(lhs) = lhs else { continue };
-        for rhs in guards[..index].iter().flatten() {
+        for rhs in guards[..index]
+            .iter()
+            .zip(&entries[..index])
+            .filter(|(_, entry)| entry.width == entries[index].width)
+            .filter_map(|(guard, _)| guard.as_ref())
+        {
             let mut differing: Vec<_> = lhs
                 .fixed
                 .iter()
@@ -189,16 +199,19 @@ pub(super) fn plan<B: BV>(
 
     let mut candidates = Vec::new();
     for deferred in differences {
-        let mut groups: Vec<(Exp<Sym>, Vec<usize>)> = Vec::new();
+        let mut groups: Vec<(u32, Exp<Sym>, Vec<usize>)> = Vec::new();
         for (index, guard) in guards.iter().enumerate() {
             let Some(residual) = guard.as_ref().and_then(|guard| guard.residual(&deferred)) else { continue };
-            if let Some((_, members)) = groups.iter_mut().find(|(guard, _)| same_domain(guard, &residual)) {
+            let width = entries[index].width;
+            if let Some((_, _, members)) =
+                groups.iter_mut().find(|(group_width, guard, _)| *group_width == width && same_domain(guard, &residual))
+            {
                 members.push(index);
             } else {
-                groups.push((residual, vec![index]));
+                groups.push((width, residual, vec![index]));
             }
         }
-        if groups.iter().all(|(_, members)| members.len() < 2) {
+        if groups.iter().all(|(_, _, members)| members.len() < 2) {
             continue;
         }
         let deferred = deferred.into_iter().map(Sym::from_u32).collect();
@@ -207,7 +220,7 @@ pub(super) fn plan<B: BV>(
             continue;
         }
         let resume_at = Arc::from(resume_at);
-        candidates.extend(groups.into_iter().filter_map(|(guard, members)| {
+        candidates.extend(groups.into_iter().filter_map(|(_, guard, members)| {
             (members.len() > 1).then(|| Candidate { guard, members, resume_at: Arc::clone(&resume_at), work })
         }));
     }
@@ -221,6 +234,7 @@ pub(super) fn plan<B: BV>(
         if members.len() < 2 {
             continue;
         }
+        let width = entries[members[0]].as_ref().unwrap().width;
         let mut prefix = base.with_assertion(guard, SourceLoc::unknown());
         let mut originals = members
             .iter()
@@ -232,7 +246,7 @@ pub(super) fn plan<B: BV>(
         prefix.reserve_shared_suffix(&mut originals);
         let index = members[0];
         let group = Some(SharedGroup { members, originals, resume_at });
-        entries[index] = Some(Entry { index, checkpoint: prefix, group });
+        entries[index] = Some(Entry { index, width, checkpoint: prefix, group });
     }
     entries.into_iter().flatten().collect()
 }

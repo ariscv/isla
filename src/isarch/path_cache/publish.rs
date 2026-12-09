@@ -259,6 +259,7 @@ pub fn save<B: BV>(
     let errors: ExplorationSummary = serde_json::from_value(summary.clone()).expect("缓存执行摘要字段无效");
     let manifest = Manifest {
         schema_version: CACHE_SCHEMA_VERSION,
+        encoding_schema_version: ENCODING_SCHEMA_VERSION,
         bit_width: B::MAX_WIDTH,
         batch_id,
         source: serde_json::from_value(source.clone()).expect("缓存来源记录字段无效"),

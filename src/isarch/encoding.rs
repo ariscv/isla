@@ -12,8 +12,14 @@ use isla_lib::smt::{checkpoint, Checkpoint, Config, Context, SmtResult, Solver};
 use isla_lib::source_loc::SourceLoc;
 use std::sync::Mutex;
 
+pub(super) struct Encoded<B> {
+    pub value: Val<B>,
+    pub width: u32,
+    pub checkpoint: Checkpoint<B>,
+}
+
 struct MappingPaths<B> {
-    encoded: Vec<(Val<B>, Checkpoint<B>)>,
+    encoded: Vec<Encoded<B>>,
     rejected: Vec<Checkpoint<B>>,
     error: Option<ExecError>,
 }
@@ -27,6 +33,7 @@ fn mapping_paths<B: BV>(
     lets: &Bindings<B>,
     start: Checkpoint<B>,
     execution: &Checkpoint<B>,
+    width_execution: &Checkpoint<B>,
     isolated: &Checkpoint<B>,
 ) -> Result<MappingPaths<B>, ExecError> {
     let paths = Mutex::new(MappingPaths { encoded: Vec::new(), rejected: Vec::new(), error: None });
@@ -67,8 +74,12 @@ fn mapping_paths<B: BV>(
             if matches!(&result, Ok((Run::Dead, _))) {
                 return;
             }
+            let rejected = matches!(&result, Err((error, frame))
+                if is_mapping_rejection(function_name, error, frame, shared_state));
             let candidate = checkpoint(&mut solver);
-            let combined = execution.with_suffix_from(isolated, &candidate);
+            // 拒绝域会交给下一宽度。只有该宽度的候选终态需要满足它的入口约束。
+            let base = if rejected { execution } else { width_execution };
+            let combined = base.with_suffix_from(isolated, &candidate);
             let ctx = Context::new(Config::new());
             // 可满足性只依赖断言，不需要为它重建未参与约束的终态运算。
             // 返回给最终状态求值的combined仍保留完整执行定义和事件。
@@ -93,14 +104,13 @@ fn mapping_paths<B: BV>(
                     function_name,
                     super::poison_diagnostic(&frame, shared_state)
                 ))),
-                Ok((Run::Finished(value), _)) => {
-                    length_bits(&value, &mut solver, SourceLoc::unknown()).map(|_| Some(value))
-                }
+                Ok((Run::Finished(value), _)) => length_bits(&value, &mut solver, SourceLoc::unknown())
+                    .map(|width| Some(Encoded { value, width, checkpoint: combined })),
                 Ok((Run::Exit | Run::Suspended, _)) => {
                     Err(ExecError::Unreachable(format!("{} 未正常返回编码", function_name)))
                 }
                 Err((error, frame)) => {
-                    if is_mapping_rejection(function_name, &error, &frame, shared_state) {
+                    if rejected {
                         paths.lock().expect("编码收集器锁中毒").rejected.push(candidate);
                         Ok(None)
                     } else {
@@ -111,7 +121,7 @@ fn mapping_paths<B: BV>(
             };
             let mut paths = paths.lock().expect("编码收集器锁中毒");
             match outcome {
-                Ok(Some(value)) => paths.encoded.push((value, combined)),
+                Ok(Some(encoding)) => paths.encoded.push(encoding),
                 Ok(None) => (),
                 Err(error) if paths.error.is_none() => paths.error = Some(error),
                 Err(_) => (),
@@ -128,17 +138,20 @@ fn mapping_paths<B: BV>(
     }
 }
 
-pub(super) fn encoding_paths<B: BV>(
+pub(super) fn encoding_paths<'a, 'ir: 'a, B: BV + 'a>(
     codecs: &[InstructionCodec],
     instruction: &Val<B>,
     shared_state: &SharedState<B>,
-    pre_regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
-    execution: Checkpoint<B>,
-) -> Result<Vec<(Val<B>, Checkpoint<B>)>, ExecError> {
+    execution: &Checkpoint<B>,
+    entry: impl Fn(u32) -> (&'a RegisterBindings<'ir, B>, &'a Checkpoint<B>),
+) -> Result<Vec<Encoded<B>>, ExecError> {
     let mut inputs = instruction.symbolic_variables();
-    for (_, reg) in pre_regs.iter() {
-        reg.collect_symbolic_variables(&mut inputs);
+    for codec in codecs {
+        let (pre_regs, _) = entry(codec.width);
+        for (_, reg) in pre_regs.iter() {
+            reg.collect_symbolic_variables(&mut inputs);
+        }
     }
     for value in lets.values() {
         if let UVal::Init(value) = value {
@@ -159,10 +172,24 @@ pub(super) fn encoding_paths<B: BV>(
     let mut pending = vec![isolated.clone()];
     // 编码按目标声明的顺序尝试，只有正常拒绝域继续到下一入口。
     for codec in codecs {
+        let (pre_regs, width_execution) = entry(codec.width);
         let mut rejected = Vec::new();
         for start in pending {
-            let paths =
-                mapping_paths(codec.encoder, instruction, shared_state, pre_regs, lets, start, &execution, &isolated)?;
+            let paths = mapping_paths(
+                codec.encoder,
+                instruction,
+                shared_state,
+                pre_regs,
+                lets,
+                start,
+                execution,
+                width_execution,
+                &isolated,
+            )?;
+            assert!(
+                paths.encoded.iter().all(|encoding| encoding.width == codec.width),
+                "编码器返回位宽与入口声明不一致"
+            );
             encoded.extend(paths.encoded);
             rejected.extend(paths.rejected);
         }
@@ -238,7 +265,8 @@ mod tests {
         );
         let regs = RegisterBindings::new();
         let lets = Bindings::default();
-        let encode = || encoding_paths(&INSTRUCTION_CODECS[..1], &Val::Unit, &shared, &regs, &lets, Checkpoint::new());
+        let base = Checkpoint::new();
+        let encode = || encoding_paths(&INSTRUCTION_CODECS[..1], &Val::Unit, &shared, &lets, &base, |_| (&regs, &base));
         let mut control = ProgramControl::install();
         let limit = Duration::from_secs(1);
         control.set_timeout(Instant::now() - limit, limit);
@@ -287,11 +315,12 @@ mod tests {
             (CURRENT_EXCEPTION, UVal::Init(Val::String(String::new()))),
             (THROW_LOCATION, UVal::Init(Val::String(String::new()))),
         ]);
-        let error =
-            encoding_paths(INSTRUCTION_CODECS, &Val::Unit, &shared, &RegisterBindings::new(), &lets, Checkpoint::new())
-                .err()
-                .unwrap()
-                .to_string();
+        let base = Checkpoint::new();
+        let regs = RegisterBindings::new();
+        let error = encoding_paths(INSTRUCTION_CODECS, &Val::Unit, &shared, &lets, &base, |_| (&regs, &base))
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("current_exception"), "{error}");
         assert!(error.contains("core/types.sail:61"), "{error}");
         assert!(error.contains("非法架构"), "{error}");
@@ -400,14 +429,12 @@ mod tests {
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
             let input = solver.declare_bitvector(2, loc);
-            let result = encoding_paths(
-                INSTRUCTION_CODECS,
-                &Val::Symbolic(input),
-                &shared,
-                &RegisterBindings::new(),
-                &Bindings::default(),
-                checkpoint(&mut solver),
-            );
+            let base = checkpoint(&mut solver);
+            let regs = RegisterBindings::new();
+            let result =
+                encoding_paths(INSTRUCTION_CODECS, &Val::Symbolic(input), &shared, &Bindings::default(), &base, |_| {
+                    (&regs, &base)
+                });
             if !matches!(mode, 0 | 3) {
                 assert!(matches!(result, Err(ExecError::MatchFailure(..))), "普通函数／缺少生成配对证据的错误必须传播");
                 continue;
@@ -415,7 +442,7 @@ mod tests {
             let paths = result.expect("嵌套Sail mapping的默认拒绝不得抹掉合法编码");
             assert_eq!(paths.len(), 2);
             let mut encoded = HashSet::new();
-            for (value, cp) in paths {
+            for Encoded { value, checkpoint: cp, .. } in paths {
                 let Val::Bits(bits) = value else { panic!("编码必须为位串") };
                 encoded.insert(bits.lower_u64());
                 let expected = if bits.lower_u64() == 0x13 { 0 } else { 1 };
@@ -437,6 +464,21 @@ mod tests {
 
     #[test]
     fn isolated_candidates_keep_only_full_execution_feasible_encodings() {
+        use isla_lib::smt::{enable_native_check_count, native_check_count};
+
+        let thread = std::thread::current();
+        let args = ["--exact", thread.name().unwrap(), "--nocapture"];
+        if !std::env::args().skip(1).eq(args) {
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+            assert!(
+                child.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        enable_native_check_count();
         isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
         let loc = SourceLoc::unknown();
         for mode in 0..3 {
@@ -486,6 +528,9 @@ mod tests {
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
             let condition = solver.declare_const(smtlib::Ty::Bool, loc);
+            let next_pc = solver.declare_bitvector(64, loc);
+            let sequential = |bytes: u64| smtlib::bits64(0x80001000 + bytes, 64);
+            solver.assert_eq(SmtExp::Var(next_pc), sequential(if rejected { 2 } else { 4 }));
             if unreachable_error {
                 solver.assert(SmtExp::Not(Box::new(SmtExp::Var(condition))));
             } else {
@@ -504,21 +549,46 @@ mod tests {
                     isolated.clone(),
                     &isolated,
                     &isolated,
+                    &isolated,
                 )
                 .unwrap();
                 assert_eq!(all_normal.encoded.len(), if rejected { 1 } else { 2 });
                 assert_eq!(all_normal.rejected.len(), if rejected { 1 } else { 0 });
             }
 
-            let result = encoding_paths(
-                INSTRUCTION_CODECS,
-                &input,
-                &shared,
-                &RegisterBindings::new(),
-                &Bindings::default(),
-                execution,
-            )
-            .unwrap();
+            let regs = RegisterBindings::new();
+            let before = native_check_count();
+            let baseline =
+                encoding_paths(INSTRUCTION_CODECS, &input, &shared, &Bindings::default(), &execution, |_| {
+                    (&regs, &execution)
+                })
+                .unwrap();
+            let baseline_checks = native_check_count() - before;
+            assert!(baseline_checks > 0);
+            let base_32 =
+                execution.with_assertion(SmtExp::Eq(Box::new(SmtExp::Var(next_pc)), Box::new(sequential(4))), loc);
+            let base_16 =
+                execution.with_assertion(SmtExp::Eq(Box::new(SmtExp::Var(next_pc)), Box::new(sequential(2))), loc);
+            let before = native_check_count();
+            let result =
+                encoding_paths(INSTRUCTION_CODECS, &input, &shared, &Bindings::default(), &execution, |width| {
+                    (&regs, if width == 32 { &base_32 } else { &base_16 })
+                })
+                .unwrap();
+            assert!(native_check_count() - before <= baseline_checks);
+            assert_eq!(baseline.len(), result.len());
+            if mode == 0 {
+                assert!(encoding_paths(
+                    &INSTRUCTION_CODECS[..1],
+                    &input,
+                    &shared,
+                    &Bindings::default(),
+                    &execution,
+                    |_| { (&regs, &base_16) }
+                )
+                .unwrap()
+                .is_empty());
+            }
             assert_eq!(result.len(), 1);
             let expected = if rejected {
                 B64::new(1, 16)
@@ -527,8 +597,8 @@ mod tests {
             } else {
                 B64::new(0x93, 32)
             };
-            assert!(matches!(&result[0].0, Val::Bits(bits) if *bits == expected));
-            let mut verified = Solver::from_checkpoint(&ctx, result.into_iter().next().unwrap().1);
+            assert!(matches!(&result[0].value, Val::Bits(bits) if *bits == expected));
+            let mut verified = Solver::from_checkpoint(&ctx, result.into_iter().next().unwrap().checkpoint);
             assert_eq!(verified.check_sat(loc), SmtResult::Sat);
         }
     }
@@ -607,6 +677,7 @@ mod tests {
                 baseline.clone(),
                 &baseline,
                 &baseline,
+                &baseline,
             )
             .unwrap();
             assert_eq!(all.encoded.len(), 3, "旧辅助域包含与原指令guard冲突的分支");
@@ -620,14 +691,16 @@ mod tests {
                 isolated.clone(),
                 &isolated,
                 &isolated,
+                &isolated,
             )
             .unwrap();
             assert_eq!(candidates.encoded.len(), 2);
-            let result = encoding_paths(INSTRUCTION_CODECS, &instruction, &shared, &regs, &lets, full).unwrap();
+            let result =
+                encoding_paths(INSTRUCTION_CODECS, &instruction, &shared, &lets, &full, |_| (&regs, &full)).unwrap();
             assert_eq!(result.len(), 2);
             let values: HashSet<_> = result
                 .into_iter()
-                .map(|(value, _)| match value {
+                .map(|encoding| match encoding.value {
                     Val::Bits(bits) => bits.lower_u64(),
                     other => panic!("预期编码位串，得到 {other:?}"),
                 })

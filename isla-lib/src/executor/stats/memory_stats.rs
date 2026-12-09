@@ -306,6 +306,11 @@ fn sample_path_bytes<B: BV>(path: &SamplePath<B>) -> usize {
         + path.memory.capacity() * size_of::<Event<B>>()
         + path.memory.iter().map(event_heap_bytes).sum::<usize>()
         + path.memory_guards.values().map(|g| size_of::<(usize, Exp<Sym>)>() + exp_heap_bytes(g)).sum::<usize>()
+        + path
+            .register_write_guards
+            .iter()
+            .map(|(name, guard)| size_of::<(String, Exp<Sym>)>() + name.capacity() + exp_heap_bytes(guard))
+            .sum::<usize>()
 }
 fn bindings_bytes<B: BV>(bindings: &crate::ir::Bindings<B>) -> usize {
     map_bytes::<crate::ir::Name, UVal<B>>(bindings.capacity())

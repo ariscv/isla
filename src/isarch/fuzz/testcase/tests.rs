@@ -2,6 +2,7 @@
 //! 比较寄存器初值、指令编码、cause/tval/rd、完整内存检查集合和出口布局。
 use super::*;
 use crate::isarch::fuzz::TestcaseOptions;
+use isla_lib::bitvector::BV;
 use serde_json::{json, Value};
 
 fn fixtures() -> PathBuf {
@@ -98,8 +99,10 @@ fn replays_pmp_slots_concretized_by_initial_constraints() {
         &RV64::default(),
         &regs,
         &frame,
+        0,
         &shared,
         &isla_lib::ir::Val::Unit,
+        &isla_lib::ir::Val::Bits(isla_lib::bitvector::b64::B64::new(0x00003003, 32)),
         &isla_lib::ir::Val::Unit,
         &mut solver,
     );

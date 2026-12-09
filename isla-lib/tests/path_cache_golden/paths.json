@@ -38,7 +38,8 @@
       "memory_guards":[
         [0,{"Var":3}],
         [1,{"Not":{"Var":3}}]
-      ]
+      ],
+      "register_write_guards":{}
     },
     "records":[
       {
@@ -114,7 +115,8 @@
         "Bool":false
       },
       "memory":[],
-      "memory_guards":[]
+      "memory_guards":[],
+      "register_write_guards":{}
     },
     "records":[],
     "facts":{

@@ -499,6 +499,10 @@ impl<'a, B: BV> PathValidator<'a, B> {
             assert!(*i < path.path.memory.len() as u64, "缓存访存条件索引越界");
             validator.exp(g);
         }
+        for (name, guard) in &path.path.register_write_guards {
+            assert!(path.path.post.contains_key(name), "缓存寄存器写回条件缺少对应后态");
+            validator.exp(guard);
+        }
         let records = path.records.iter().map(|r| (r.record_id, r)).collect::<HashMap<_, _>>();
         assert_eq!(records.len(), path.records.len(), "缓存记录编号重复");
         for record in &path.records {

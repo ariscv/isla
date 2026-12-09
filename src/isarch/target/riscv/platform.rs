@@ -13,6 +13,7 @@ pub struct RiscvPlatformConfig {
     pub(super) pmp: Option<PmpConfig>,
     pub(super) clint_enabled: Option<bool>,
     pub(super) page_table: Option<PageTableConfig>,
+    pub(super) payload_addr: Option<u64>,
 }
 
 impl RiscvPlatformConfig {
@@ -39,6 +40,12 @@ impl RiscvPlatformConfig {
             pmp: pmp::get_pmp_config(merged)?,
             clint_enabled: pmp::get_clint_enabled(merged)?,
             page_table: page_table_config::get_page_table_config(merged)?,
+            payload_addr: merged
+                .get("platform")
+                .and_then(|platform| platform.get("harness"))
+                .and_then(|harness| harness.get("payload_addr"))
+                .map(|address| isla_lib::config::parse_u64_value(address, "platform.harness.payload_addr"))
+                .transpose()?,
         })
     }
 

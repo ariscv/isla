@@ -24,6 +24,17 @@ pub struct PathData<B> {
     pub result: Val<B>,
     pub memory: Vec<Event<B>>,
     pub memory_guards: Vec<(u64, Exp)>,
+    #[serde(default)]
+    pub register_write_guards: BTreeMap<String, Exp>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LegacyPathData<B> {
+    pub terminal: crate::executor::samples::Terminal,
+    pub pre: BTreeMap<String, Val<B>>,
+    pub post: BTreeMap<String, Val<B>>,
+    pub result: Val<B>,
+    pub memory: Vec<Event<B>>,
+    pub memory_guards: Vec<(u64, Exp)>,
 }
 impl<B: BV> From<crate::executor::samples::SamplePath<B>> for PathData<B> {
     fn from(value: crate::executor::samples::SamplePath<B>) -> Self {
@@ -33,6 +44,11 @@ impl<B: BV> From<crate::executor::samples::SamplePath<B>> for PathData<B> {
             post: value.post.into_iter().map(|(n, v)| (n, v.into())).collect(),
             result: value.result.into(),
             memory: value.memory.into_iter().map(Into::into).collect(),
+            register_write_guards: value
+                .register_write_guards
+                .into_iter()
+                .map(|(name, guard)| (name, guard.into()))
+                .collect(),
             memory_guards: value.memory_guards.into_iter().map(|(i, g)| (i.try_into().unwrap(), g.into())).collect(),
         }
     }
@@ -45,6 +61,11 @@ impl<B: BV> From<PathData<B>> for crate::executor::samples::SamplePath<B> {
             post: value.post.into_iter().map(|(n, v)| (n, v.into())).collect(),
             result: value.result.into(),
             memory: value.memory.into_iter().map(Into::into).collect(),
+            register_write_guards: value
+                .register_write_guards
+                .into_iter()
+                .map(|(name, guard)| (name, guard.into()))
+                .collect(),
             memory_guards: value
                 .memory_guards
                 .into_iter()
@@ -182,11 +203,32 @@ impl<B> From<Record<B>> for crate::executor::RegionMergeRecord<B> {
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CachedPath<B> {
+pub struct CachedPath<B, P = PathData<B>> {
     pub signature: u64,
     pub checkpoint: CheckpointData,
-    pub path: PathData<B>,
+    pub path: P,
     pub records: Vec<Record<B>>,
     pub facts: Facts,
     pub pure_definitions: Vec<(u32, u32)>,
+}
+
+impl<B> From<CachedPath<B, LegacyPathData<B>>> for CachedPath<B> {
+    fn from(value: CachedPath<B, LegacyPathData<B>>) -> Self {
+        Self {
+            signature: value.signature,
+            checkpoint: value.checkpoint,
+            path: PathData {
+                terminal: value.path.terminal,
+                pre: value.path.pre,
+                post: value.path.post,
+                result: value.path.result,
+                memory: value.path.memory,
+                memory_guards: value.path.memory_guards,
+                register_write_guards: BTreeMap::new(),
+            },
+            records: value.records,
+            facts: value.facts,
+            pure_definitions: value.pure_definitions,
+        }
+    }
 }

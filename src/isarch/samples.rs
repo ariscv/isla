@@ -305,8 +305,10 @@ pub fn path<B: BV>(
     target: &dyn Target<B>,
     initial: &RegisterBindings<B>,
     frame: &LocalFrame<B>,
+    entry_event_count: usize,
     shared: &SharedState<B>,
     instruction: &Val<B>,
+    encoding: &Val<B>,
     result: &Val<B>,
     solver: &mut Solver<B>,
 ) -> SamplePath<B> {
@@ -318,15 +320,21 @@ pub fn path<B: BV>(
                 .map(|value| (isla_lib::zencode::decode(shared.symtab.to_str(*name)), value.clone()))
         })
         .collect();
+    let entry = target.instruction_entry_registers();
     for (name, value) in target.pre_state().iter() {
-        pre.insert(isla_lib::zencode::decode(shared.symtab.to_str(*name)), value.clone());
+        let name = isla_lib::zencode::decode(shared.symtab.to_str(*name));
+        if entry.as_ref().is_some_and(|entry| name == entry.next_pc && pre.contains_key(&name)) {
+            continue;
+        }
+        pre.insert(name, value.clone());
     }
     // 入口没有初始化的寄存器可能在执行途中首次读取。事件保存的是完整寄存器值，
     // 即使访问了字段也能补齐前态；写入之后的读取不得倒灌成输入。
     let trace = solver.trace().clone();
     let events: Vec<_> = trace.events_with_guards_rev().collect();
+    assert!(entry_event_count <= events.len(), "执行迹必须保留入口事件边界");
     let mut written = std::collections::HashMap::new();
-    for &(event, guard) in events.iter().rev() {
+    for &(event, guard) in events.iter().rev().skip(entry_event_count) {
         let (name, value) = match event {
             Event::WriteReg(name, ..) => {
                 let guard = guard.cloned().unwrap_or(Exp::Bool(true));
@@ -369,16 +377,23 @@ pub fn path<B: BV>(
         .filter(|event| event.is_memory_read_or_write())
         .cloned()
         .collect();
+    let mut register_write_guards = BTreeMap::new();
     let post = frame
         .regs()
         .iter()
         .filter_map(|(name, register)| {
-            register
-                .read_last_if_initialized()
-                .map(|value| (isla_lib::zencode::decode(shared.symtab.to_str(*name)), value.clone()))
+            let value = register.read_last_if_initialized()?;
+            let decoded = isla_lib::zencode::decode(shared.symtab.to_str(*name));
+            if let Some(guard) = written.remove(name) {
+                register_write_guards.insert(decoded.clone(), guard);
+            } else if pre.contains_key(&decoded) && !shared.untraced_registers.contains(name) {
+                register_write_guards.insert(decoded.clone(), Exp::Bool(false));
+            }
+            Some((decoded, value.clone()))
         })
         .collect();
     pre.insert("$instruction".into(), instruction.clone());
+    pre.insert("$encoding".into(), encoding.clone());
     // 注意（ATTENTION）：合并路径的内存读取为并集语义；需要精确内存读序列时不可信。
     // 按访存条件投影实际执行的读写。写后读取由样本校验按字节绑定最近一次写。
     let mut memory_guards: BTreeMap<_, _> = frame
@@ -415,6 +430,7 @@ pub fn path<B: BV>(
         result: result.clone(),
         memory,
         memory_guards,
+        register_write_guards,
     }
 }
 
@@ -529,7 +545,7 @@ mod tests {
             shared.registers.insert(register, Ty::Bits(8));
             initial.insert(register, false, UVal::Uninit(&Ty::Bits(8)));
         }
-        let frame = LocalFrame::new(TOP_LEVEL_LET, &[], &Ty::Unit, None, &[]);
+        let mut frame = LocalFrame::new(TOP_LEVEL_LET, &[], &Ty::Unit, None, &[]);
         let context = Context::new(Config::new());
         let mut solver = Solver::new(&context);
         let condition = solver.declare_const(smtlib::Ty::Bool, SourceLoc::unknown());
@@ -550,12 +566,35 @@ mod tests {
         solver.commit_transaction();
         solver.add_event(read(overwritten, 99));
         solver.commit_transaction();
+        for (register, value) in [
+            (left, Val::Guarded(condition, Box::new((bit(99), bit(34))))),
+            (right, Val::Guarded(condition, Box::new((bit(12), bit(99))))),
+            (overwritten, bit(99)),
+        ] {
+            frame.regs_mut().insert(register, false, UVal::Init(value));
+        }
         let target = super::super::target::RV64::<B64>::default();
-        let sample = path(&target, &initial, &frame, &shared, &Val::Unit, &Val::Unit, &mut solver);
+        let encoding = Val::Bits(B64::new(0x0085, 16));
+        let sample = path(&target, &initial, &frame, 0, &shared, &Val::Unit, &encoding, &Val::Unit, &mut solver);
         assert_eq!(
             sample.pre,
-            BTreeMap::from([("$instruction".into(), Val::Unit), ("left".into(), bit(34)), ("right".into(), bit(12)),])
+            BTreeMap::from([
+                ("$instruction".into(), Val::Unit),
+                ("$encoding".into(), encoding),
+                ("left".into(), bit(34)),
+                ("right".into(), bit(12)),
+            ])
         );
+        for (active, written, preserved) in [(true, "left", "right"), (false, "right", "left")] {
+            let tx = solver.start_transaction();
+            solver.assert_eq(Exp::Var(condition), Exp::Bool(active));
+            assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+            let concrete = sample.materialize(&mut Model::new(&solver), &shared, "merge", 0, None).unwrap();
+            assert_eq!(concrete.checks.written_registers, [written.into(), "overwritten".into()].into());
+            assert_eq!(concrete.checks.preserved_registers, [preserved.into()].into());
+            assert_eq!(concrete.post_registers[preserved], concrete.pre_registers[preserved]);
+            solver.rollback_transaction(tx);
+        }
     }
 
     #[test]
@@ -602,7 +641,17 @@ mod tests {
                 solver.add_event(Event::WriteReg(register, vec![], value));
             }
             let target = super::super::target::RV64::<B64>::default();
-            let sample = path(&target, &initial, &frame, &shared, &Val::Unit, &Val::Unit, &mut solver);
+            let sample = path(
+                &target,
+                &initial,
+                &frame,
+                0,
+                &shared,
+                &Val::Unit,
+                &Val::Bits(B64::new(0x0085, 16)),
+                &Val::Unit,
+                &mut solver,
+            );
             assert_eq!(sample.pre.get("lazy_input"), before.as_ref(), "懒初始化读取的原值必须进入样本前态");
             if write {
                 assert_eq!(sample.post["lazy_input"], Val::Bits(B64::new(7, 64)));
@@ -698,6 +747,7 @@ mod tests {
             result: Val::Unit,
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
         let mut model = Model::new(&solver);

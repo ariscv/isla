@@ -207,6 +207,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
             result: Val::Unit,
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         },
         records: Vec::new().into(),
         pure_definitions: Vec::new(),
@@ -370,6 +371,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
             result: value,
             memory: Vec::new(),
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         facts.push(FastFacts::analyze(&path, &mut solver, &[]).unwrap());
         paths.push(ResidentPath {
