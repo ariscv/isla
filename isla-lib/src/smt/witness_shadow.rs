@@ -1372,6 +1372,39 @@ mod tests {
     }
 
     #[test]
+    fn repairs_unassigned_boolean_definitions_in_dependency_order() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let symbol = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let word = declare(Ty::BitVec(8));
+        let inner = declare(Ty::Bool);
+        let outer = declare(Ty::Bool);
+        let yes = Ast::mk_bool(&ctx, true);
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        let target = word.extract(0, 0).mk_eq(&bv(1, 1)).mk_not();
+        let inner_definition = inner.mk_eq(&word.extract(7, 7).mk_eq(&bv(1, 1)));
+        let outer_definition = outer.mk_eq(&inner.mk_and(&target));
+        let root = inner_definition.mk_and(&outer_definition).mk_and(&target);
+        let source = fixed_model(&ctx, &[(&word, &bv(8, 0x81))]);
+        let before = test_query_count();
+
+        unsafe {
+            let result = repair_compound(&root, source.model, target.z3_ast, true)
+                .expect("应从模型已知的右式补齐缺失的布尔定义");
+            assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, inner.mk_eq(&yes).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, outer.mk_eq(&yes).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, word.mk_eq(&bv(8, 0x80)).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, inner.z3_ast, false), None);
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn repairs_violated_boolean_definition_equality() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -2870,6 +2903,47 @@ unsafe fn first_violated_premise(
     None
 }
 
+unsafe fn repairable_premise(
+    root: &Ast<'_>,
+    model: Z3_model,
+    premises: &std::cell::OnceCell<Vec<Z3_ast>>,
+) -> Option<Z3_ast> {
+    if let Some(violated) = first_violated_premise(root, model, premises) {
+        return Some(violated);
+    }
+    // 留存模型可能早于当前前提中的自由布尔常量。优先补齐右式已可求值的定义，
+    // 由后续重扫处理依赖这些常量的定义。
+    let ctx = root.ctx;
+    let z3 = ctx.z3_ctx;
+    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+    for &premise in premises.get().expect("查询前提必须已展开").iter().rev() {
+        if program_control::stopping() {
+            return None;
+        }
+        let Some((app, kind)) = application(z3, premise) else { continue };
+        if kind != DeclKind::EQ as u32 {
+            continue;
+        }
+        let a = Z3_get_app_arg(z3, app, 0);
+        let b = Z3_get_app_arg(z3, app, 1);
+        if Z3_get_sort_kind(z3, Z3_get_sort(z3, a)) != SortKind::Bool {
+            continue;
+        }
+        for (symbol, expr) in [(a, b), (b, a)] {
+            if let Some((constant, kind)) = application(z3, symbol) {
+                if kind == free
+                    && Z3_get_app_num_args(z3, constant) == 0
+                    && !Z3_model_has_interp(z3, model, Z3_get_app_decl(z3, constant))
+                    && evaluate_bool(ctx, model, expr, false).is_some()
+                {
+                    return Some(premise);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 保留已试出的目标位，只翻转首个违例前提中相交排斥位段的剩余位。
 unsafe fn try_joint_bitfield<'ctx>(
     ctx: &'ctx Context,
@@ -3024,7 +3098,7 @@ unsafe fn repair_compound<'ctx>(
     let mut budget = 16;
     let mut repaired_premises: Vec<_> = jointly_repaired.into_iter().collect();
     while budget > 0 && !program_control::stopping() {
-        let premise = violated.take().or_else(|| first_violated_premise(root, copy.model, &premises))?;
+        let premise = violated.take().or_else(|| repairable_premise(root, copy.model, &premises))?;
         copy = search(ctx, copy.model, vec![(premise, true)], locked.as_ref(), &mut budget, &mut |trial, _| {
             let trial = verify_or_complete_array_reads(ctx, trial, premise)?;
             if evaluate_bool(ctx, trial.model, target, false) != Some(true) {
@@ -3039,7 +3113,8 @@ unsafe fn repair_compound<'ctx>(
         })?;
         repaired_premises.push(premise);
         if let Some(verified) = verify_array_reads(ctx, copy.model, root.z3_ast) {
-            return Some(verified);
+            let verified = verify_or_complete_array_reads(ctx, verified, root.z3_ast)?;
+            return (evaluate_bool(ctx, verified.model, root.z3_ast, true) == Some(true)).then_some(verified);
         }
     }
     None
