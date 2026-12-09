@@ -99,6 +99,7 @@ fn replays_pmp_slots_concretized_by_initial_constraints() {
         &RV64::default(),
         &regs,
         &frame,
+        0,
         &shared,
         &isla_lib::ir::Val::Unit,
         &isla_lib::ir::Val::Bits(isla_lib::bitvector::b64::B64::new(0x00003003, 32)),

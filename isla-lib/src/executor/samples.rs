@@ -21,20 +21,20 @@ mod dag;
 #[path = "sample_fast.rs"]
 pub mod fast;
 #[cfg(test)]
-#[path = "sample_fast_tests.rs"]
-mod fast_tests;
-#[cfg(test)]
 #[path = "sample_memory_write_tests.rs"]
 mod memory_write_tests;
 #[path = "sample_mutation.rs"]
 pub mod mutation;
-#[cfg(test)]
-#[path = "sample_mutation_tests.rs"]
-mod mutation_tests;
 #[path = "sample_outputs.rs"]
 pub mod outputs;
 #[path = "sample_profile.rs"]
 pub mod profile;
+#[cfg(test)]
+#[path = "sample_fast_tests.rs"]
+mod sample_fast_tests;
+#[cfg(test)]
+#[path = "sample_mutation_tests.rs"]
+mod sample_mutation_tests;
 
 fn concrete_bits<B: BV>(value: B) -> Value {
     json!({"bits": (0..value.len()).rev().map(|i| if value.slice(i,1).unwrap().lower_u64()==1 {'1'} else {'0'}).collect::<String>()})
@@ -378,10 +378,7 @@ impl<B: BV> SamplePath<B> {
         for (name, guard) in &self.register_write_guards {
             let enabled = match guard {
                 Exp::Bool(enabled) => *enabled,
-                guard => match model.get_exp(guard)?.unwrap_exp() {
-                    Exp::Bool(enabled) => enabled,
-                    other => panic!("寄存器写入条件必须是布尔值：{other:?}"),
-                },
+                guard => model.concretize_guard(guard)?,
             };
             if enabled {
                 checks.written_registers.insert(name.clone());
@@ -500,8 +497,22 @@ impl<B: BV> SamplePath<B> {
         })
     }
 
+    fn accepts_encoding_input(&self, sample: &Sample) -> bool {
+        if sample.pre_registers.contains_key("$encoding") && !self.pre.contains_key("$encoding") {
+            static WARN_LEGACY_ENCODING: std::sync::Once = std::sync::Once::new();
+            WARN_LEGACY_ENCODING.call_once(|| {
+                eprintln!("缓存路径缺少 $encoding，无法匹配显式提供的机器码，请重建缓存");
+            });
+            return false;
+        }
+        true
+    }
+
     /// 在调用方的事务中绑定前态；与 J1 共用完全相同的读取绑定和可满足性检查。
     fn bind(&self, solver: &mut Solver<B>, shared: &SharedState<B>, sample: &Sample) -> Result<bool, ExecError> {
+        if !self.accepts_encoding_input(sample) {
+            return Ok(false);
+        }
         for (name, value) in &sample.pre_registers {
             let Some(reg) = self.pre.get(name) else {
                 continue;
@@ -670,6 +681,21 @@ impl<B: BV> SamplePath<B> {
             let mut checks = Vec::new();
             checks.push(Exp::Bool(self.terminal == sample.terminal));
             checks.push(equal(&self.result, &sample.result, shared, solver)?);
+            let ExpectedStateChecks { written_registers, preserved_registers, .. } = &sample.checks;
+            if written_registers
+                .iter()
+                .chain(preserved_registers)
+                .any(|name| !self.register_write_guards.contains_key(name))
+            {
+                return Ok(Some(false));
+            }
+            for (name, guard) in &self.register_write_guards {
+                let written = written_registers.contains(name);
+                if preserved_registers.contains(name) != (!written && self.pre.contains_key(name)) {
+                    return Ok(Some(false));
+                }
+                checks.push(if written { guard.clone() } else { Exp::Not(Box::new(guard.clone())).eval() });
+            }
             for (name, value) in &sample.post_registers {
                 if self.pre.get(name) == self.post.get(name) && sample.pre_registers.get(name) == Some(value) {
                     continue;

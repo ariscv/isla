@@ -421,6 +421,9 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
     let [left, right] = [(); 2].map(|()| solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc));
     let shared_mark = solver.declare_const(isla_lib::smt::smtlib::Ty::BitVec(128), loc);
     let base = checkpoint(&mut solver);
+    let mut symtab = Symtab::new();
+    let [execute, input, tag, left_field, right_field, _] = fixture_names(&mut symtab);
+    let [pc, next_pc, scratch] = ["zPC", "znextPC", "zx2"].map(|name| symtab.intern(name));
     let mut original_marks = Vec::new();
     let mut original_encodings = Vec::new();
     let encodings: Vec<_> = [(false, 0x0085), (true, 0x6004)]
@@ -430,7 +433,9 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
             let original_mark = solver.define_const(bits64(word, 128), loc);
             if a {
                 solver.mark_bitvector(original_mark);
+                solver.add_event(Event::WriteReg(scratch, vec![], Val::Bits(B64::new(2, 64))));
             }
+            solver.add_event(Event::WriteReg(scratch, vec![], Val::Bits(B64::new(1, 64))));
             original_marks.push(original_mark);
             original_encodings.push(Val::Symbolic(solver.define_bitvector(bits64(word, 16), loc)));
             solver.assert(literal(left, a));
@@ -438,9 +443,10 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
             (16, checkpoint(&mut solver))
         })
         .collect();
-    let mut symtab = Symtab::new();
-    let [execute, input, tag, left_field, right_field, _] = fixture_names(&mut symtab);
-    let [pc, next_pc] = ["zPC", "znextPC"].map(|name| symtab.intern(name));
+    let entry_event_counts: Vec<usize> = encodings
+        .iter()
+        .map(|(_, point)| point.trace().as_ref().unwrap().segment_event_counts().into_iter().sum())
+        .collect();
     let body = vec![
         Instr::Init(execute, Ty::Bits(8), IrExp::Call(Op::Bvnot, vec![IrExp::Bits(B64::new(0, 8))]), loc),
         Instr::Copy(Loc::Id(RETURN), IrExp::Id(input), loc),
@@ -459,10 +465,12 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
     let mut initial = LocalFrame::new(execute, &[(input, &Ty::Unit)], &Ty::Unit, None, &body);
     initial.regs_mut().insert(pc, false, UVal::Init(Val::Bits(B64::new(0x80001000, 64))));
     initial.regs_mut().insert(next_pc, false, UVal::Init(Val::Bits(B64::new(0x80001002, 64))));
+    initial.regs_mut().insert(scratch, false, UVal::Init(Val::Bits(B64::zeros(64))));
     let mut frame = entry.with_frame(initial.clone(), 2);
     let mut solver = Solver::from_checkpoint(&ctx, entry.checkpoint.clone());
     solver.mark_bitvector(shared_mark);
     let new_mark = solver.define_bitvector(bits64(7, 128), loc);
+    solver.add_event(Event::WriteReg(next_pc, vec![], Val::Bits(B64::new(0x80001002, 64))));
     let siblings = frame.restore_entries(&mut solver).unwrap();
     assert_eq!(siblings.len(), 1);
     assert_eq!(frame.encoding_root(), 0);
@@ -487,6 +495,7 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
             &crate::isarch::target::RV64::default(),
             initial.regs(),
             &frame,
+            entry_event_counts[frame.encoding_root()],
             &shared,
             &instruction,
             &original_encodings[frame.encoding_root()],
@@ -499,6 +508,8 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
         assert_eq!(sample.pre_registers["$encoding"]["bits"], expected);
         assert_eq!(sample.pre_registers["PC"]["bits"], format!("{:064b}", 0x80001000u64));
         assert_eq!(sample.pre_registers["nextPC"]["bits"], format!("{:064b}", 0x80001002u64));
+        assert_eq!(sample.checks.written_registers, ["nextPC".into()].into());
+        assert_eq!(sample.checks.preserved_registers, ["PC".into(), "x2".into()].into());
     }
 }
 
@@ -1116,15 +1127,11 @@ fn frozen_rv64_entry_groups() {
         let payload = super::super::symbolic_args_from_types(execute, name, &shared_state, &mut solver).unwrap();
         let args = [Val::Ctor(shared_state.symtab.lookup(name), Box::new(payload))];
         let base = checkpoint(&mut solver);
-        let encodings = super::super::encoding_paths(
-            target.instruction_codecs(),
-            &args[0],
-            &shared_state,
-            &initial_regs,
-            &lets,
-            base.clone(),
-        )
-        .unwrap();
+        let encodings =
+            super::super::encoding_paths(target.instruction_codecs(), &args[0], &shared_state, &lets, &base, |_| {
+                (&initial_regs, &base)
+            })
+            .unwrap();
         assert_eq!(encodings.len(), raw, "{name}");
         let planned = plan(
             encodings.into_iter().map(|encoding| (encoding.width, encoding.checkpoint)).collect(),

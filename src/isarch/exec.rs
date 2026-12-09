@@ -31,7 +31,7 @@ use isla_lib::source_loc::SourceLoc;
 use isla_lib::value_parser;
 use isla_lib::zencode;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -211,17 +211,13 @@ pub(crate) fn decode_register_bindings<'ir, B: BV>(
 }
 
 fn decode_fixed_instruction<'ir, B: BV + Send + Sync>(
-    codecs: &[InstructionCodec],
+    codec: &InstructionCodec,
     fixed: FixedInstruction,
     instruction_name: &str,
     shared_state: &'ir SharedState<'ir, B>,
     regs: &RegisterBindings<'ir, B>,
     lets: &Bindings<'ir, B>,
 ) -> Result<Val<B>, String> {
-    let codec = codecs
-        .iter()
-        .find(|codec| codec.width == fixed.width)
-        .ok_or_else(|| format!("目标没有 {} 位固定编码的译码入口", fixed.width))?;
     let decoded =
         concrete_function_result(codec.decoder, Val::Bits(B::new(fixed.bits, fixed.width)), shared_state, regs, lets)?;
     let Val::Ctor(ctor, _) = &decoded else {
@@ -1959,19 +1955,70 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     }
 
     let codecs = target.instruction_codecs();
+    let codecs = if let Some(fixed) = fixed_inputs.instruction {
+        let codec = codecs.iter().find(|codec| codec.width == fixed.width).ok_or_else(|| {
+            ExecError::Type(format!("目标没有 {} 位固定编码的译码入口", fixed.width), SourceLoc::command_line())
+        })?;
+        std::slice::from_ref(codec)
+    } else {
+        codecs
+    };
+    let mut entry_regs = BTreeMap::new();
+    let mut entry_assertions = BTreeMap::new();
+    let mut incompatible_widths = BTreeSet::new();
+    for codec in codecs {
+        let width = codec.width;
+        if entry_regs.contains_key(&width) {
+            continue;
+        }
+        let mut initial = symbolic_regs.clone();
+        if let Some((_, pc, next_pc)) = &entry_registers {
+            let Val::Bits(address) = symbolic_regs.get_last_if_initialized(*pc).unwrap() else {
+                panic!("模型入口 PC 必须是具体位向量");
+            };
+            let bytes = match width {
+                16 => 2,
+                32 => 4,
+                _ => panic!("单指令入口的编码位宽必须为 16 或 32"),
+            };
+            let sequential = Val::Bits(*address + B::new(bytes, address.len()));
+            if fixed_inputs.prestate.get(next_pc).is_some_and(|fixed| *fixed != sequential) {
+                if fixed_inputs.instruction.is_some() {
+                    return Err(ExecError::Type(
+                        "固定前态 nextPC 与单指令顺序地址不一致".into(),
+                        SourceLoc::command_line(),
+                    ));
+                }
+                incompatible_widths.insert(width);
+            }
+            if let Some((register, _)) = constrained_next_pc {
+                let loc = SourceLoc::unknown();
+                let constrained =
+                    symbolic_regs.get_last_if_initialized(register).expect("nextPC 初态约束必须绑定入口值");
+                if constrained != &sequential {
+                    let assertion =
+                        Exp::Eq(Box::new(smt_value(constrained, loc)?), Box::new(smt_value(&sequential, loc)?));
+                    entry_assertions.insert(width, assertion);
+                }
+            }
+            initial.assign(*next_pc, sequential, shared_state);
+        }
+        entry_regs.insert(width, initial);
+    }
+
     let execution_function = target.execution_function(&shared_state.symtab);
     let instruction = if let Some(fixed) = fixed_inputs.instruction {
-        decode_fixed_instruction(
-            codecs,
-            fixed,
-            instruction_name,
-            shared_state,
-            // 译码环境用初始具体表 + 钉值（见 decode_register_bindings 的根因说明），
-            // 不传主求解的 symbolic_regs——其中的符号声明只存在于主 solver。
-            &decode_register_bindings(regs, &fixed_inputs.prestate, shared_state, target.symbolic_csrs()),
-            lets,
-        )
-        .map_err(|error| ExecError::Type(error, SourceLoc::command_line()))?
+        // 独立译码求解器使用具体寄存器表，并沿用该宽度的 PC 与 nextPC。
+        let mut decode_regs =
+            decode_register_bindings(regs, &fixed_inputs.prestate, shared_state, target.symbolic_csrs());
+        if let Some((_, pc, next_pc)) = &entry_registers {
+            let initial = &entry_regs[&fixed.width];
+            for register in [*pc, *next_pc] {
+                decode_regs.assign(register, initial.get_last_if_initialized(register).unwrap().clone(), shared_state);
+            }
+        }
+        decode_fixed_instruction(&codecs[0], fixed, instruction_name, shared_state, &decode_regs, lets)
+            .map_err(|error| ExecError::Type(error, SourceLoc::command_line()))?
     } else {
         let ctor_name = shared_state.symtab.lookup(instruction_name);
         Val::<B>::Ctor(
@@ -1995,7 +2042,22 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     // 创建checkpoint，包含符号化变量
     let cp = checkpoint(&mut solver);
     // 复用真实编码映射的载荷和守卫；执行入口只接受当前配置中可编码的指令域。
-    let entry_encodings = encoding_paths(codecs, &fun_args[0], shared_state, &symbolic_regs, lets, cp.clone())?;
+    let entry_bases: BTreeMap<_, _> = entry_regs
+        .keys()
+        .map(|&width| {
+            let point = match entry_assertions.remove(&width) {
+                Some(assertion) => cp.with_assertion(assertion, SourceLoc::unknown()),
+                None => cp.clone(),
+            };
+            (width, point)
+        })
+        .collect();
+    let entry_encodings = encoding_paths(codecs, &fun_args[0], shared_state, lets, &cp, |width| {
+        (&entry_regs[&width], &entry_bases[&width])
+    })?;
+    if entry_encodings.iter().any(|encoding| incompatible_widths.contains(&encoding.width)) {
+        return Err(ExecError::Type("固定前态 nextPC 与单指令顺序地址不一致".into(), SourceLoc::command_line()));
+    }
     let encoding_roots = entry_encodings.len();
     if encoding_roots == 0 {
         let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
@@ -2018,55 +2080,13 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
 
     let root_encodings: Arc<[Val<B>]> = entry_encodings.iter().map(|encoding| encoding.value.clone()).collect();
     let root_widths: Vec<_> = entry_encodings.iter().map(|encoding| encoding.width).collect();
-    let mut entry_regs = BTreeMap::new();
-    let mut entry_assertions = BTreeMap::new();
-    for width in root_widths.iter().copied() {
-        if entry_regs.contains_key(&width) {
-            continue;
-        }
-        let mut initial = symbolic_regs.clone();
-        if let Some((_, pc, next_pc)) = &entry_registers {
-            let Val::Bits(address) = symbolic_regs.get_last_if_initialized(*pc).unwrap() else {
-                panic!("模型入口 PC 必须是具体位向量");
-            };
-            let bytes = match width {
-                16 => 2,
-                32 => 4,
-                _ => panic!("单指令入口的编码位宽必须为 16 或 32"),
-            };
-            let sequential = Val::Bits(*address + B::new(bytes, address.len()));
-            if let Some(fixed) = fixed_inputs.prestate.get(next_pc) {
-                if *fixed != sequential {
-                    return Err(ExecError::Type(
-                        "固定前态 nextPC 与单指令顺序地址不一致".into(),
-                        SourceLoc::command_line(),
-                    ));
-                }
-            }
-            if let Some((register, _)) = constrained_next_pc {
-                let loc = SourceLoc::unknown();
-                let constrained =
-                    symbolic_regs.get_last_if_initialized(register).expect("nextPC 初态约束必须绑定入口值");
-                if constrained != &sequential {
-                    let assertion =
-                        Exp::Eq(Box::new(smt_value(constrained, loc)?), Box::new(smt_value(&sequential, loc)?));
-                    entry_assertions.insert(width, assertion);
-                }
-            }
-            initial.assign(*next_pc, sequential, shared_state);
-        }
-        entry_regs.insert(width, initial);
-    }
-    let entry_checkpoints = entry_encodings
-        .into_iter()
+    let entry_event_counts: Vec<_> = entry_encodings
+        .iter()
         .map(|encoding| {
-            let mut point = encoding.checkpoint;
-            if let Some(assertion) = entry_assertions.get(&encoding.width) {
-                point = point.with_assertion(assertion.clone(), SourceLoc::unknown());
-            }
-            (encoding.width, point)
+            encoding.checkpoint.trace().as_ref().map_or(0, |trace| trace.segment_event_counts().into_iter().sum())
         })
         .collect();
+    let entry_checkpoints = entry_encodings.into_iter().map(|encoding| (encoding.width, encoding.checkpoint)).collect();
     let entries = if fixed_inputs.instruction.is_none()
         && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
     {
@@ -2208,6 +2228,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             target,
                             &entry_regs[&root_widths[frame.encoding_root()]],
                             frame,
+                            entry_event_counts[frame.encoding_root()],
                             shared_state,
                             &fun_args[0],
                             &root_encodings[frame.encoding_root()],
@@ -2353,6 +2374,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 target,
                                 &entry_regs[&root_widths[frame.encoding_root()]],
                                 frame,
+                                entry_event_counts[frame.encoding_root()],
                                 shared_state,
                                 &fun_args[0],
                                 &root_encodings[frame.encoding_root()],
@@ -2593,22 +2615,26 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 return;
                             }
                         }
-                        let encodings = match encoding_paths(
-                            codecs,
-                            &fun_args[0],
-                            shared_state,
-                            &symbolic_regs,
-                            lets,
-                            checkpoint(&mut solver),
-                        ) {
-                            Ok(paths) => paths,
-                            Err(error) => {
-                                trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
-                                log!(log::PATH_RESULT, &format!("clause{} 符号编码失败: {}", instruction_name, error));
-                                submit_trace(frame, &mut trace_diagnostics);
-                                return;
-                            }
-                        };
+                        let width = root_widths[frame.encoding_root()];
+                        let initial = &entry_regs[&width];
+                        let codecs = std::slice::from_ref(codecs.iter().find(|codec| codec.width == width).unwrap());
+                        let terminal = checkpoint(&mut solver);
+                        let encodings =
+                            match encoding_paths(codecs, &fun_args[0], shared_state, lets, &terminal, |_| {
+                                (initial, &terminal)
+                            }) {
+                                Ok(paths) => paths,
+                                Err(error) => {
+                                    trace_diagnostics =
+                                        error_recorder.record_error_diagnostic(&error, frame, shared_state);
+                                    log!(
+                                        log::PATH_RESULT,
+                                        &format!("clause{} 符号编码失败: {}", instruction_name, error)
+                                    );
+                                    submit_trace(frame, &mut trace_diagnostics);
+                                    return;
+                                }
+                            };
                         if encodings.is_empty() && !illegal_instruction {
                             let error = ExecError::Unreachable("当前执行路径不存在合法机器编码".to_string());
                             trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
@@ -2803,7 +2829,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                             }
                                             requested_instruction =
                                                 AssemGenJsonItem::instruction_text(&arg_val, shared_state);
-                                            let mut concrete_regs = symbolic_regs.clone();
+                                            let mut concrete_regs = initial.clone();
                                             for (name, value) in target.pre_state().iter() {
                                                 let concrete = match model.get_val(value) {
                                                     Ok(value) => value,
@@ -4290,6 +4316,15 @@ mod tests {
     }
 
     fn check_encoding_fixture_with_filter(mode: EncodingFixture, store: bool, filters: &[&str]) {
+        check_encoding_fixture_with_inputs(mode, store, filters, None);
+    }
+
+    fn check_encoding_fixture_with_inputs(
+        mode: EncodingFixture,
+        store: bool,
+        filters: &[&str],
+        fixed: Option<FixedInstruction>,
+    ) {
         use super::super::target::PreStateCtx;
         use isla_lib::executor::program_control::ProgramControl;
         use isla_lib::smt::{enable_native_check_count, native_check_count};
@@ -4488,6 +4523,8 @@ mod tests {
         ]);
         if matches!(mode, EncodingFixture::ExecuteAs) {
             use isla_lib::ir::Exp;
+            let [_, next_pc, _] = entry_registers.unwrap();
+            let scratch = symtab.intern("zx2");
             normal_body = vec![
                 Instr::Jump(Exp::Kind(requested, Box::new(Exp::Id(argument))), 2, source),
                 Instr::Goto(4),
@@ -4497,7 +4534,20 @@ mod tests {
                 Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0, 32)), source),
                 Instr::End,
             ];
-            compressed_body = vec![Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x0085, 16)), source), Instr::End];
+            compressed_body = vec![
+                Instr::PrimopBinary(
+                    Loc::Id(condition),
+                    isla_lib::primop::binary_primops::<B64>()["eq_bits"],
+                    Exp::Id(next_pc),
+                    Exp::Bits(B64::new(0x80001002, 64)),
+                    source,
+                ),
+                Instr::Jump(Exp::Id(condition), 3, source),
+                Instr::Exit(ExitCause::MatchFailure, source),
+                Instr::Copy(Loc::Id(scratch), Exp::Bits(B64::new(1, 64)), source),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x0085, 16)), source),
+                Instr::End,
+            ];
         }
         for body in [&mut normal_body, &mut compressed_body] {
             for instruction in body.iter_mut() {
@@ -4751,7 +4801,31 @@ mod tests {
         if let Some(registers) = entry_registers {
             defs.extend(registers.map(|name| Def::Register(name, Ty::Bits(64), vec![])));
         }
+        let scratch = matches!(mode, EncodingFixture::ExecuteAs).then(|| symtab.lookup("zx2"));
+        if let Some(scratch) = scratch {
+            defs.push(Def::Register(scratch, Ty::Bits(64), vec![]));
+        }
         add_fixture_decoders(&mut symtab, &mut defs, instruction, requested);
+        if matches!(mode, EncodingFixture::ExecuteAs) {
+            use isla_lib::ir::Exp;
+            let [_, next_pc, _] = entry_registers.unwrap();
+            let Def::Fn(_, _, decoder) = defs.last_mut().unwrap() else { unreachable!() };
+            decoder.splice(
+                0..0,
+                [
+                    Instr::Decl(condition, Ty::Bool, source),
+                    Instr::PrimopBinary(
+                        Loc::Id(condition),
+                        isla_lib::primop::binary_primops::<B64>()["eq_bits"],
+                        Exp::Id(next_pc),
+                        Exp::Bits(B64::new(0x80001002, 64)),
+                        source,
+                    ),
+                    Instr::Jump(Exp::Id(condition), 4, source),
+                    Instr::Exit(ExitCause::MatchFailure, source),
+                ],
+            );
+        }
         let mut shared = SharedState::new(
             symtab,
             &defs,
@@ -4769,6 +4843,9 @@ mod tests {
             regs.insert(pc, false, UVal::Init(Val::Bits(B64::new(0x80001000, 64))));
             regs.insert(next_pc, false, UVal::Init(Val::Bits(B64::new(0xff, 64))));
             regs.insert(link, false, UVal::Init(Val::Bits(B64::zeros(64))));
+        }
+        if let Some(scratch) = scratch {
+            regs.insert(scratch, false, UVal::Init(Val::Bits(B64::zeros(64))));
         }
         // 配置约束必须先于编码域判空；矛盾初态与空编码域使用不同路径。
         let expression = match mode {
@@ -4837,9 +4914,10 @@ mod tests {
                 .with_region_loop_analysis(true);
         }
         let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "output/terminal-collector-{}-{}-{store}",
+            "output/terminal-collector-{}-{}-{store}-{}",
             std::process::id(),
-            mode as u8
+            mode as u8,
+            fixed.is_some(),
         ));
         let mut options = super::super::samples::SampleOptions::default();
         options.filter_model_exceptions = filters.iter().map(|name| name.to_string()).collect();
@@ -4880,7 +4958,7 @@ mod tests {
             &limits,
             &reporter,
             None,
-            &FixedSolveInputs::default(),
+            &FixedSolveInputs { instruction: fixed, ..FixedSolveInputs::default() },
             None,
             None,
             None,
@@ -5059,13 +5137,18 @@ mod tests {
                     assert_eq!(sample.pre_registers["PC"], json!({"bits": format!("{:064b}", 0x80001000u64)}));
                     assert_eq!(sample.pre_registers["nextPC"], json!({"bits": format!("{sequential:064b}")}));
                     assert_eq!(sample.pre_registers["$instruction"]["ctor"], zencode::decode(&clause));
-                    assert!(sample.checks.preserved_registers.contains("PC"));
                     if matches!(mode, EncodingFixture::ExecuteAs) {
                         assert_eq!(
                             sample.post_registers["x1"],
                             json!({"bits": "0000000000000000000000000000000010000000000000000001000000000010"})
                         );
-                        assert!(sample.checks.written_registers.contains("x1"));
+                        assert_eq!(sample.checks.written_registers, ["mstatus".into(), "x1".into()].into());
+                        assert_eq!(
+                            sample.checks.preserved_registers,
+                            ["PC".into(), "nextPC".into(), "x2".into()].into()
+                        );
+                    } else {
+                        assert!(sample.checks.preserved_registers.contains("PC"));
                     }
                 }
                 let expected = if matches!(mode, EncodingFixture::Compressed) {
@@ -5190,6 +5273,16 @@ mod tests {
     #[test]
     fn collector_executes_execute_as_payload_without_resetting_state() {
         check_encoding_fixture(EncodingFixture::ExecuteAs);
+    }
+
+    #[test]
+    fn collector_decodes_fixed_compressed_at_the_sequential_pc() {
+        check_encoding_fixture_with_inputs(
+            EncodingFixture::ExecuteAs,
+            false,
+            &[],
+            Some(FixedInstruction { bits: 0x0085, width: 16 }),
+        );
     }
 
     #[test]

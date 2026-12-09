@@ -302,6 +302,7 @@ pub fn path<B: BV>(
     target: &dyn Target<B>,
     initial: &RegisterBindings<B>,
     frame: &LocalFrame<B>,
+    entry_event_count: usize,
     shared: &SharedState<B>,
     instruction: &Val<B>,
     encoding: &Val<B>,
@@ -328,8 +329,9 @@ pub fn path<B: BV>(
     // 即使访问了字段也能补齐前态；写入之后的读取不得倒灌成输入。
     let trace = solver.trace().clone();
     let events: Vec<_> = trace.events_with_guards_rev().collect();
+    assert!(entry_event_count <= events.len(), "执行迹必须保留入口事件边界");
     let mut written = std::collections::HashMap::new();
-    for &(event, guard) in events.iter().rev() {
+    for &(event, guard) in events.iter().rev().skip(entry_event_count) {
         let (name, value) = match event {
             Event::WriteReg(name, ..) => {
                 let guard = guard.cloned().unwrap_or(Exp::Bool(true));
@@ -546,7 +548,7 @@ mod tests {
         }
         let target = super::super::target::RV64::<B64>::default();
         let encoding = Val::Bits(B64::new(0x0085, 16));
-        let sample = path(&target, &initial, &frame, &shared, &Val::Unit, &encoding, &Val::Unit, &mut solver);
+        let sample = path(&target, &initial, &frame, 0, &shared, &Val::Unit, &encoding, &Val::Unit, &mut solver);
         assert_eq!(
             sample.pre,
             BTreeMap::from([
@@ -616,6 +618,7 @@ mod tests {
                 &target,
                 &initial,
                 &frame,
+                0,
                 &shared,
                 &Val::Unit,
                 &Val::Bits(B64::new(0x0085, 16)),

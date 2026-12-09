@@ -426,6 +426,7 @@ mod tests {
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
         let symbol = solver.declare_const(Ty::BitVec(8), SourceLoc::unknown());
+        let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
         target.pre_state_mut().insert(Name::from_u32(0), Val::Symbolic(symbol));
         target.bindings.push(("devices.timer.limit".into(), symbol));
         solver.add_event(smt::Event::Fork(
@@ -441,15 +442,18 @@ mod tests {
             path: SamplePath {
                 terminal: Default::default(),
                 pre: std::collections::BTreeMap::from([("value".into(), Val::Symbolic(symbol))]),
-                post: Default::default(),
+                post: std::collections::BTreeMap::from([("value".into(), Val::Symbolic(symbol))]),
                 result: Val::Bits(B64::new(7, 8)),
                 memory: vec![],
                 memory_guards: Default::default(),
-                register_write_guards: Default::default(),
+                register_write_guards: std::collections::BTreeMap::from([(
+                    "value".into(),
+                    smt::smtlib::Exp::Var(guard),
+                )]),
             },
             records: Vec::new().into(),
         }];
-        let facts = vec![Facts { guard_unique: true, post_unique: false, simple_pre: true }.into()];
+        let facts = vec![Facts { guard_unique: true, post_unique: true, simple_pre: true }.into()];
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "output/path-cache/unit-{}-{}",
             std::process::id(),
@@ -502,7 +506,7 @@ mod tests {
         let original: Value = serde_json::from_slice(&manifest).unwrap();
         for invalid in [
             json!([["devices.timer.limit", symbol.as_u32()], ["devices.timer.limit", symbol.as_u32()]]),
-            json!([["devices.timer.limit", symbol.as_u32() + 1]]),
+            json!([["devices.timer.limit", guard.as_u32() + 1]]),
         ] {
             let mut corrupted = original.clone();
             corrupted["model_bindings"] = invalid;
@@ -516,6 +520,15 @@ mod tests {
 
         let current_json = fs::read(directory.join("segments.json")).unwrap();
         let current_bin = fs::read(directory.join("segments.bin")).unwrap();
+        let mut previous = original.clone();
+        previous["encoding_schema_version"] = json!(1);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&previous).unwrap()).unwrap();
+        for encoding in [Encoding::Json, Encoding::Bin] {
+            let loaded =
+                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            assert!(!loaded.facts[0].post_unique);
+            assert_eq!(loaded.paths[0].path.register_write_guards.len(), 1);
+        }
         // 写出两种真实旧版布局，验证按清单版本选择二进制解码。
         let legacy_segments: Envelope<LegacyLinkedSegment<B64>> = serde_json::from_slice(&current_json).unwrap();
         let paths_json = fs::read(directory.join("paths.json")).unwrap();
@@ -534,6 +547,29 @@ mod tests {
                 load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
             assert_eq!(loaded.manifest.encoding_schema_version, 0);
             assert!(loaded.paths[0].path.register_write_guards.is_empty());
+            let resident = &loaded.paths[0];
+            let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
+            assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+            let mut sample =
+                resident.path.materialize(&mut smt::Model::new(&solver), &shared, "fork", 42, None).unwrap();
+            let facts = loaded.facts[0].clone().into();
+            for has_encoding in [false, true] {
+                if has_encoding {
+                    sample.pre_registers.insert("$encoding".into(), json!({"bits":"0000000010000101"}));
+                }
+                assert_eq!(
+                    resident.path.judge(&mut solver, &shared, &sample, &[], 42, |_, _| Ok(())).unwrap().is_some(),
+                    !has_encoding
+                );
+                assert_eq!(
+                    resident
+                        .path
+                        .classify(&mut solver, &shared, &sample, &[], 42, &facts, |_, _| Ok(()))
+                        .unwrap()
+                        .is_some(),
+                    !has_encoding
+                );
+            }
         }
         fs::write(directory.join("segments.json"), serde_json::to_vec(&legacy_segments).unwrap()).unwrap();
         fs::write(directory.join("segments.bin"), bincode::serialize(&legacy_segments).unwrap()).unwrap();
@@ -710,7 +746,7 @@ impl Stages {
 
 // schema 10 移除模型异常过滤统计，分片格式沿用既有布局。
 pub(super) const CACHE_SCHEMA_VERSION: u32 = 12;
-const ENCODING_SCHEMA_VERSION: u32 = 1;
+const ENCODING_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -1092,7 +1128,7 @@ fn load_inner<B: BV>(
                 .into_iter()
                 .map(Into::into)
                 .collect(),
-            ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
+            1 | ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
             version => panic!("缓存编码格式版本 {version} 不兼容，请重新生成缓存"),
         }
     };
@@ -1183,6 +1219,19 @@ fn load_inner<B: BV>(
     assert_eq!(segments.len(), rebuilt.len(), "缓存重建后的段数不同");
     for (expected, actual) in segments.iter().zip(rebuilt) {
         assert_eq!(*expected, actual, "缓存重建后的分段 DTO 不同");
+    }
+    if manifest.encoding_schema_version == 1 {
+        // 旧快档证明没有考虑条件写回。由普通认证重查这些路径的后态。
+        for (path, fact) in restored_paths.iter().zip(&mut facts) {
+            if path
+                .path
+                .register_write_guards
+                .values()
+                .any(|guard| !matches!(guard, isla_lib::smt::smtlib::Exp::Bool(_)))
+            {
+                fact.post_unique = false;
+            }
+        }
     }
     timing.rebuild_seconds = started.elapsed().as_secs_f64();
     stages.record(

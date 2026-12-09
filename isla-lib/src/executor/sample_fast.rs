@@ -182,6 +182,9 @@ impl FastFacts {
         for value in path.post.values() {
             post_condition = and(post_condition, dependencies.value(value));
         }
+        for guard in path.register_write_guards.values() {
+            post_condition = and(post_condition, dependencies.exp(guard));
+        }
         // 地址、活动条件、数据全部确定，便确定完整触碰范围与按事件顺序覆盖后的内存。
         for (address, data, commit, _) in path.accesses() {
             let active = and(dependencies.exp(&address), dependencies.exp(&data));
@@ -292,6 +295,9 @@ impl<B: BV> SamplePath<B> {
         if !facts.is_complete() || !functional || reads_after_writes {
             return self.judge(solver, shared, input, records, signature, consume);
         }
+        if !self.accepts_encoding_input(input) {
+            return Ok(None);
+        }
         assert_eq!(solver.transaction_depth(), 0, "快档必须在路径结束后运行");
         let timing = profile::Span::new("fast_bind");
         let mut condition = Exp::Bool(true);
@@ -361,7 +367,7 @@ impl From<crate::executor::path_cache::Facts> for FastFacts {
 }
 
 #[cfg(test)]
-mod dependency_tests {
+mod sample_fast_dependency_tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::smt::smtlib::Ty;

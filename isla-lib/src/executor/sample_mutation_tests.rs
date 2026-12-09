@@ -68,6 +68,7 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    solver.assert_eq(Exp::Extract(7, 2, Box::new(Exp::Var(x))), bits64(0, 6));
     let unused = solver.declare_bitvector(64, SourceLoc::unknown());
     let encoding = solver.define_bitvector(Exp::ZeroExtend(8, Box::new(Exp::Var(x))), SourceLoc::unknown());
     let g = solver.define_const(
@@ -98,27 +99,22 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
     let records = vec![super::tests::judge_record(4, g)];
     let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
     let mut random = || 0x34567890abcdef12;
-    let mut values = std::collections::BTreeSet::new();
-    for _ in 0..20 {
-        let changed = mutator.generate(&path, &mut solver, &shared, &parent, "1", false, &mut random).unwrap().unwrap();
-        let bits = changed.sample.pre_registers["x"]["bits"].as_str().unwrap().to_owned();
-        assert_ne!(bits, "00000001");
-        assert!(bits.ends_with('1'));
-        assert_eq!(changed.sample.pre_registers["$encoding"], json!({"bits":format!("00000000{bits}")}));
-        assert!(values.insert(bits));
-        assert_eq!(
-            changed.changes.iter().map(|change| change["field"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["pre.x"],
-            "类内变异只记录使用中的前态寄存器 x"
-        );
-        assert_eq!(
-            changed.sample.pre_registers["unused"], parent.pre_registers["unused"],
-            "不能用未使用寄存器制造取值多样性"
-        );
-        assert_eq!(solver.transaction_depth(), 0);
-        assert!(mutator.profile.queries > 0);
-        assert!(mutator.profile.query_seconds <= mutator.profile.total_seconds);
-    }
+    let changed = mutator.generate(&path, &mut solver, &shared, &parent, "1", false, &mut random).unwrap().unwrap();
+    assert_eq!(changed.sample.pre_registers["x"], json!({"bits":"00000011"}));
+    assert_eq!(changed.sample.pre_registers["$encoding"], json!({"bits":"0000000000000011"}));
+    assert_eq!(
+        changed.changes.iter().map(|change| change["field"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["pre.x"],
+        "类内变异只记录使用中的前态寄存器 x"
+    );
+    assert_eq!(
+        changed.sample.pre_registers["unused"], parent.pre_registers["unused"],
+        "不能用未使用寄存器制造取值多样性"
+    );
+    assert!(mutator.generate(&path, &mut solver, &shared, &parent, "1", false, &mut random).unwrap().is_none());
+    assert_eq!(solver.transaction_depth(), 0);
+    assert!(mutator.profile.queries > 0);
+    assert!(mutator.profile.query_seconds <= mutator.profile.total_seconds);
 }
 
 #[test]
