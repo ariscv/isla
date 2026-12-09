@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub struct SideConfig {
     pub name: String,
     pub executable: PathBuf,
+    #[serde(default)]
+    pub verilator_coverage: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]

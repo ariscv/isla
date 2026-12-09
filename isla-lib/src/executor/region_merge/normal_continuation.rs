@@ -40,7 +40,7 @@ pub(super) fn pause_pc<'ir, B: BV>(
     }) {
         return None;
     }
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |regions| {
         regions
             .normal_continuation(frame.pc, limits.filter_model_exceptions.is_empty() && !limits.filter_match_failures)
@@ -58,7 +58,7 @@ pub(super) fn crosses_pause<'ir, B: BV>(
     if mode != MergeMode::Adaptive || pause.function != frame.function_name || pause.depth != frame.backtrace.len() {
         return false;
     }
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     let loops = state.execution_limits.as_ref().unwrap().region_loop_analysis;
     region(frame, shared, summaries, loops).is_ok_and(|child| child.nodes.contains(&pause.pc))
 }
@@ -149,7 +149,7 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     } else if control && base.stack_call.is_some() && arrivals.len() > 1 {
         // 拆片入口已有的控制槽也可能在正常出口失活，例如保存段数的结构字段。
         callee_base = base.clone();
-        let summaries = state.effect_summaries(shared);
+        let summaries = shared.effect_summaries();
         with_function_regions(base, shared, summaries, true, |analysis| {
             callee_base.vars_mut().retain(|name, _| *name == RETURN || !analysis.slot_unused_at(pause.pc, *name));
         });

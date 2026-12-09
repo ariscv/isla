@@ -7,8 +7,8 @@ pub use config::{CliOverrides, PlatformConfig};
 pub use observation::{DifftestObservation, MismatchVerdict, SideObservation, SideStatus};
 pub use runners::{PlatformRunner, RegisteredRunner};
 
-use self::runners::{build_elf, BuildTools};
-use super::{difftest::cancelled_requested, io, testcase::Generated};
+use self::runners::{build_elf, BuildTools, ExecutionRequest, ExecutionResult};
+use super::{difftest::cancelled_requested, io, testcase::Generated, FeedbackSelection};
 use crate::isarch::isa::{riscv::Riscv64Isa, CaseGenerationError, Isa};
 use isla_lib::executor::samples::Sample;
 use observation::RunStatus;
@@ -166,7 +166,18 @@ impl Platform {
         &self.manifest
     }
 
-    pub fn run_case(&self, output: &Path, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
+    pub(super) fn supported_feedback(&self) -> Vec<&'static str> {
+        self.runner.supported_feedback()
+    }
+
+    pub fn run_case(
+        &self,
+        output: &Path,
+        index: usize,
+        sample: &Sample,
+        stop: &AtomicBool,
+        feedback: &FeedbackSelection,
+    ) -> ExecutionResult {
         std::fs::create_dir_all(output).unwrap();
         let directory = output.join(format!("input-{index:06}"));
         std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
@@ -185,9 +196,10 @@ impl Platform {
                 ("reason".into(), json!(reason)),
                 ("elf_sha256".into(), Value::Null),
             ]);
-            observation
+            ExecutionResult::new(index, observation)
         };
-        let observation = if stop.load(Ordering::SeqCst) || cancelled_requested() {
+        let cancelled = || stop.load(Ordering::SeqCst) || cancelled_requested();
+        let result = if cancelled() {
             failure("cancelled", "worker", "批次已取消".into(), RunStatus::Cancelled, None)
         } else {
             match self.isa.generate_case(sample) {
@@ -214,13 +226,29 @@ impl Platform {
                     }
                     Ok(prepared) => {
                         let generated = Generated { case, prepared };
-                        let run = || {
-                            let artifact = build_elf(&generated.prepared, &self.tools, &directory)?;
+                        let run = || -> Result<ExecutionResult, String> {
+                            let artifact = build_elf(&generated.prepared, &self.tools, &directory, Some(stop))?;
+                            if cancelled() {
+                                return Err("cancelled".into());
+                            }
                             self.runner.verify_elf(&artifact, &generated.case)?;
-                            self.runner.execute(sample, &generated.case, &artifact, &directory, stop)
+                            Ok(self.runner.execute(
+                                sample,
+                                &generated.case,
+                                &artifact,
+                                &directory,
+                                ExecutionRequest { submit_index: index, stop, feedback },
+                            ))
                         };
                         match run() {
-                            Ok(result) => result.observation,
+                            Ok(result) => result,
+                            Err(reason) if reason == "cancelled" => failure(
+                                "cancelled",
+                                "build",
+                                "ELF 构建已取消".into(),
+                                RunStatus::Cancelled,
+                                Some(&generated.expected),
+                            ),
                             Err(reason) => failure(
                                 "worker-error",
                                 "worker",
@@ -233,8 +261,7 @@ impl Platform {
                 },
             }
         };
-        let result = serde_json::to_value(observation).expect("观测必须能写成 JSON");
-        io::write_json(&directory.join("result.json"), &result);
+        io::write_json(&directory.join("result.json"), &result.observation);
         result
     }
 }

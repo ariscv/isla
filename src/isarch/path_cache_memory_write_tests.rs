@@ -49,6 +49,7 @@ fn guarded_memory_write_roundtrips_in_both_cache_encodings_and_judge() {
     let pc = Val::Bits(B64::new(0x80001000, 64));
     let next_pc = Val::Bits(B64::new(0x80001002, 64));
     let paths = [ResidentPath {
+        clause_id: String::new(),
         signature: 42,
         checkpoint: checkpoint(&mut solver),
         path: SamplePath {

@@ -6,9 +6,14 @@ use crate::primop::{self as effects, Effect};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static EFFECT_SUMMARY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 状态访问类型与宿主执行边界各自传播。
 #[derive(Clone, Debug)]
-pub(super) struct FunctionEffect {
+pub(crate) struct FunctionEffect {
     pub effect: Effect,
     pub non_returning: bool,
     pub(super) reads_tracked: bool,
@@ -59,15 +64,18 @@ pub(super) fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<
     }
 }
 
-impl<B: BV> TaskState<B> {
-    pub(super) fn effect_summaries(&self, shared: &SharedState<B>) -> &HashMap<Name, FunctionEffect> {
-        self.region_effect_summaries.get_or_init(|| function_effect_summaries(shared))
+impl<'ir, B: BV> SharedState<'ir, B> {
+    pub(crate) fn effect_summaries(&self) -> &HashMap<Name, FunctionEffect> {
+        self.region_effect_summaries.get_or_init(|| function_effect_summaries(self))
     }
 }
 
 /// 从格底 Pure 开始，按调用图的 SCC 逆拓扑序处理；分量内迭代到最小不动点。
 /// 递归边只传播已知效应。
-pub(super) fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, FunctionEffect> {
+fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, FunctionEffect> {
+    #[cfg(test)]
+    EFFECT_SUMMARY_BUILDS.with(|count| count.set(count.get() + 1));
+
     // 函数假设可以跳过实际函数体，原字面量返回不能代表这些调用的结果。
     let assumed: HashSet<_> =
         shared.function_assumptions.iter().map(|(function, _, _)| shared.symtab.lookup(function)).collect();

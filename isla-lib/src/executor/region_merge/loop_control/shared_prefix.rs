@@ -184,7 +184,7 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
         return Ok(None);
     };
     let plan = site.shared_prefix.get_or_init(|| {
-        let summaries = state.region_effect_summaries.get().expect("站点分析前已加载效应摘要");
+        let summaries = shared.effect_summaries();
         shared.function_regions.lock().unwrap()[&(base.function_name, true)].find_shared_prefix(
             site,
             &shared.type_info.structs,

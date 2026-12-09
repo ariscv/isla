@@ -24,8 +24,8 @@ const ULT: u32 = DeclKind::ULT as u32;
 const ULEQ: u32 = DeclKind::ULEQ as u32;
 const UGT: u32 = DeclKind::UGT as u32;
 const UGEQ: u32 = DeclKind::UGEQ as u32;
-const DOMAIN_LIMIT: usize = 16;
 
+#[derive(Clone)]
 struct Candidate {
     numeral: Z3_ast,
     value: BigUint,
@@ -34,6 +34,30 @@ struct Candidate {
 struct Domain {
     candidates: Vec<Candidate>,
     direct: bool,
+}
+
+#[cfg(test)]
+mod singleton_tests {
+    use super::*;
+    use crate::executor::program_control::{interrupted, stop_after_checks};
+
+    #[test]
+    fn budget_review_stops_during_candidate_intersection() {
+        let candidates = || Domain {
+            candidates: (1..=4096)
+                .map(|value| Candidate { numeral: value as Z3_ast, value: BigUint::from(value as u32) })
+                .collect(),
+            direct: false,
+        };
+        let symbol = std::ptr::null_mut();
+        let mut domains = AHashMap::from_iter([(symbol, candidates())]);
+        let bound = candidates();
+        stop_after_checks(64, || {
+            assert_eq!(intersect_domain(&mut domains, symbol, bound), None);
+            assert!(interrupted());
+        });
+        assert_eq!(domains[&symbol].candidates.len(), 4096);
+    }
 }
 
 /// 一次连续安装所见的必真断言。撤销或更换前缀后重新创建。
@@ -53,6 +77,7 @@ unsafe fn numeral_value(ctx: Z3_context, numeral: Z3_ast) -> BigUint {
 /// 只有每个析取分支都限制同一个自由符号时，才得到完整的候选上界。
 unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(Z3_ast, Domain)> {
     let mut pending = vec![(app, kind)];
+    let mut seen = AHashSet::new();
     let mut symbol = None;
     let mut numerals = Vec::new();
     while let Some((app, kind)) = pending.pop() {
@@ -60,10 +85,10 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
             return None;
         }
         if kind == OR {
-            let arity = Z3_get_app_num_args(ctx, app);
-            if numerals.len() + pending.len() + arity as usize > DOMAIN_LIMIT {
-                return None;
+            if !seen.insert(app) {
+                continue;
             }
+            let arity = Z3_get_app_num_args(ctx, app);
             for i in (0..arity).rev() {
                 if stopping() {
                     return None;
@@ -71,6 +96,9 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
                 pending.push(application(ctx, Z3_get_app_arg(ctx, app, i))?);
             }
         } else if kind == EQ {
+            if !seen.insert(app) {
+                continue;
+            }
             let (mut term, numeral, _) = bitvector_constant_operand(ctx, app)?;
             if let Some((extended, 0, hi)) = extract_bitfield(ctx, term) {
                 if let Some((extension, op)) = application(ctx, extended) {
@@ -138,17 +166,31 @@ unsafe fn extended_symbol(ctx: Z3_context, term: Z3_ast, domains: &AHashMap<Z3_a
     }
 }
 
-fn intersect_domain(domains: &mut AHashMap<Z3_ast, Domain>, symbol: Z3_ast, bound: Domain) -> bool {
-    let current = domains
-        .entry(symbol)
-        .and_modify(|known| {
-            known
-                .candidates
-                .retain(|candidate| bound.candidates.iter().any(|other| candidate.numeral == other.numeral));
+fn intersect_domain(domains: &mut AHashMap<Z3_ast, Domain>, symbol: Z3_ast, bound: Domain) -> Option<bool> {
+    use std::collections::hash_map::Entry;
+    match domains.entry(symbol) {
+        Entry::Occupied(mut entry) => {
+            let known = entry.get_mut();
+            let (smaller, larger) = if known.candidates.len() <= bound.candidates.len() {
+                (&known.candidates, &bound.candidates)
+            } else {
+                (&bound.candidates, &known.candidates)
+            };
+            let mut candidates = Vec::with_capacity(smaller.len());
+            for candidate in smaller {
+                if stopping() {
+                    return None;
+                }
+                if larger.binary_search_by_key(&candidate.numeral, |other| other.numeral).is_ok() {
+                    candidates.push(candidate.clone());
+                }
+            }
+            known.candidates = candidates;
             known.direct |= bound.direct;
-        })
-        .or_insert(bound);
-    !current.candidates.is_empty()
+            Some(!known.candidates.is_empty())
+        }
+        Entry::Vacant(entry) => Some(!entry.insert(bound).candidates.is_empty()),
+    }
 }
 
 struct RemainderPower<'ctx> {
@@ -257,14 +299,24 @@ pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item 
         let mut scanned = state.scanned;
         let facts = prefix_from(scanned).into_iter().chain(roots.iter().copied()).inspect(|_| scanned += 1);
         let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
-        query::visit_flattened_connective(ctx, facts, DeclKind::AND, &mut state.visited, |term| {
+        let scanned_all = query::visit_flattened_connective(ctx, facts, DeclKind::AND, &mut state.visited, |term| {
             if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
-                if let Some((symbol, bound)) = domain(ctx, app, kind, free) {
-                    state.contradictory = !intersect_domain(&mut state.bounds, symbol, bound);
+                let bound = domain(ctx, app, kind, free);
+                if stopping() {
+                    return None;
+                }
+                if let Some((symbol, bound)) = bound {
+                    state.contradictory = !intersect_domain(&mut state.bounds, symbol, bound)?;
                 }
             }
             (!state.contradictory).then_some(())
-        })?;
+        });
+        if stopping() {
+            // 重试须重读已登记为访问过的合取，其中可能还有尚未处理的分量。
+            *state = DivisorDomains::default();
+            return None;
+        }
+        scanned_all?;
         state.scanned = scanned;
         if state.bounds.is_empty() {
             return None;
@@ -457,8 +509,10 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                     return SingletonOutcome::Stopped;
                 }
                 if let Some((symbol, bound)) = bound {
-                    if !intersect_domain(&mut domains, symbol, bound) {
-                        return SingletonOutcome::Contradiction;
+                    match intersect_domain(&mut domains, symbol, bound) {
+                        Some(true) => (),
+                        Some(false) => return SingletonOutcome::Contradiction,
+                        None => return SingletonOutcome::Stopped,
                     }
                 }
             }

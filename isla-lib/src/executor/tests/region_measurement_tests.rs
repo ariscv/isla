@@ -43,7 +43,7 @@ fn regions_loop_merge_real_ir_measurement() {
         );
     }
     eprintln!("已核对 FVFTYPE 的 pc28821、pc29115；开始静态效应摘要");
-    let summaries = region_summary::function_effect_summaries(&shared);
+    let summaries = shared.effect_summaries();
     let terminals: Vec<_> =
         summaries.iter().filter_map(|(name, effect)| effect.non_returning.then_some(*name)).collect();
     eprintln!("静态效应摘要已完成");
@@ -112,7 +112,7 @@ fn regions_loop_merge_real_ir_measurement() {
                 // 与 try_region 的静态预检完全相同，按原始 pc 顺序检查区域全部节点。
                 for node in &region.nodes {
                     if let Some(rejection) =
-                        region_summary::instruction_effect(function, *node, &body[*node], &shared, &summaries)
+                        region_summary::instruction_effect(function, *node, &body[*node], &shared, summaries)
                     {
                         let callee = match &body[*node] {
                             Instr::Call(_, _, callee, _, _) => {

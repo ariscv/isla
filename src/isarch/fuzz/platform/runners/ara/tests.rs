@@ -1,7 +1,7 @@
 use super::*;
-use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform};
+use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform, FeedbackSelection};
 use crate::isarch::isa::riscv::RiscvVectorState;
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
 
 fn config() -> PlatformConfig {
     PlatformConfig::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_ara.toml").as_path(), None)
@@ -156,7 +156,7 @@ fn emits_and_verifies_the_shared_elf_layout() {
     assert!(prepared.assembly.contains("    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    sd a1, 0(t0)\n"));
     assert_eq!(prepared.linker_name, "ara.ld");
     let directory = work_dir("elf");
-    let linked = build_elf(&prepared, &platform.tools, &directory).unwrap();
+    let linked = build_elf(&prepared, &platform.tools, &directory, None).unwrap();
     assert_eq!(linked.symbols["_start"], 0x8000_0000);
     assert_eq!(linked.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(linked.symbols["after_test"], 0x8000_1004);
@@ -165,7 +165,7 @@ fn emits_and_verifies_the_shared_elf_layout() {
         assembly: prepared.assembly.replacen("after_test:\n", "after_test:\n    j _exit\n", 1),
         ..prepared
     };
-    let linked = build_elf(&bypass, &platform.tools, &directory).unwrap();
+    let linked = build_elf(&bypass, &platform.tools, &directory, None).unwrap();
     assert_eq!(runner.verify_elf(&linked, &case).unwrap_err(), "跳转绕过出口检查");
     let mut built = artifact(&directory);
     runner.elf_image(&built).unwrap();
@@ -302,7 +302,7 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
         assert_eq!(prepared.assembly.matches(sequence).count(), 1, "{sequence}");
     }
     let directory = work_dir("vector-elf");
-    let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory).unwrap();
+    let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory, None).unwrap();
     assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(runner.verify_elf(&built, &case), Ok(()));
     fs::remove_dir_all(directory).unwrap();
@@ -365,7 +365,9 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
         (vector_sample(2048, 0, 65), "other-failure", "unobserved", "unobserved", Some("init-trap")),
     ];
     for (index, (sample, bucket, side, outcome, reason)) in cases.into_iter().enumerate() {
-        let result = platform.run_case(&output, index, &sample, &AtomicBool::new(false));
+        let execution = platform.run_case(&output, index, &sample, &AtomicBool::new(false), &FeedbackSelection::None);
+        assert_eq!(execution.submit_index, index);
+        let result = serde_json::to_value(execution.observation).unwrap();
         assert_eq!(result["agree"], bucket == "agree", "{result:#}");
         assert_eq!(result["bucket"], bucket, "{result:#}");
         assert_eq!(result["isla_consistent_side"], side);
@@ -440,7 +442,9 @@ fn ara_classify_rd_and_memory_mismatch_verdicts() {
         }
         let run = directory.join(index.to_string());
         fs::create_dir(&run).unwrap();
-        let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap();
+        let request =
+            ExecutionRequest { submit_index: index, stop: &AtomicBool::new(false), feedback: &FeedbackSelection::None };
+        let result = runner.execute(&sample, &case, &built, &run, request);
         let observation = serde_json::to_value(result.observation).unwrap();
         assert_eq!(observation["agree"], false);
         assert_eq!(observation["bucket"], bucket);
@@ -483,6 +487,7 @@ fn executes_and_compares_observed_outcomes() {
     let mut settings = config();
     settings.dut.executable = directory.join("dut");
     settings.reference.executable = directory.join("reference");
+    settings.dut.verilator_coverage = true;
     let settings = Arc::new(settings);
     let runner = AraRunner::new(Arc::clone(&settings), &CliOverrides::default()).unwrap();
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
@@ -582,11 +587,17 @@ fn executes_and_compares_observed_outcomes() {
         for (path, checks, log, status) in [
             (
                 &settings.dut.executable,
-                "[ \"$4\" = 'ram,program.elf,elf' ] && [ -f program.elf ] || exit 99\n",
+                concat!(
+                    "[ \"$4\" = 'ram,program.elf,elf' ] && [ -f program.elf ] || exit 99\n",
+                    "if [ -n \"${ARA_COVERAGE_FILE:-}\" ]; then\n",
+                    "printf \"COVERAGE-3\\nC 'ara_point' 2\\n\" > \"$ARA_COVERAGE_FILE\"\n",
+                    "echo 'cycleCnt = 64, IPC = 1.5'\n",
+                    "fi\n",
+                ),
                 dut_log,
                 dut_code,
             ),
-            (&settings.reference.executable, "", ref_log, ref_code),
+            (&settings.reference.executable, "sleep 0.05\n", ref_log, ref_code),
         ] {
             let exit = if status == -15 { "kill -TERM $$".into() } else { format!("exit {status}") };
             std::fs::write(path, format!("#!/bin/sh\n{checks}printf '%s\\n' '{log}'\n{exit}\n")).unwrap();
@@ -603,7 +614,21 @@ fn executes_and_compares_observed_outcomes() {
         } else {
             ExpectedOutcome::SyncTrap { cause: isla, tval: None, partial_checks: Default::default() }
         };
-        let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap().observation;
+        let feedback = if index == 0 { FeedbackSelection::All } else { FeedbackSelection::None };
+        let request = ExecutionRequest { submit_index: index, stop: &AtomicBool::new(false), feedback: &feedback };
+        let mut execution = runner.execute(&sample, &case, &built, &run, request);
+        assert_eq!(execution.submit_index, index);
+        let mut expected_log = String::new();
+        if index == 0 {
+            expected_log.push_str("cycleCnt = 64, IPC = 1.5\n");
+            assert_eq!(execution.perf_counters, BTreeMap::from([("hardware_cycles".into(), 64)]));
+            assert_eq!(execution.read_coverage(), Some(BTreeMap::from([("ara_point".into(), 2)])));
+            assert_eq!(execution.observation.dut.evidence["perf_gauges"]["IPC"], json!([1.5]));
+        } else {
+            assert!(execution.perf_counters.is_empty());
+            assert!(execution.coverage_file.is_none());
+        }
+        let result = execution.observation;
         let ara_command = json!([settings.dut.executable, "-c", "2000000", "-l", "ram,program.elf,elf"]);
         assert_eq!(result.dut.evidence["command"], ara_command);
         assert_eq!(result.evidence["command"], ara_command);
@@ -619,9 +644,12 @@ fn executes_and_compares_observed_outcomes() {
         assert_eq!(result.evidence["exit_code"], json!(exit_code));
         assert_eq!(result.evidence["signal"], json!(signal));
         assert_eq!(result.evidence["log_complete"], true);
-        assert_eq!(result.evidence["elapsed"].is_f64(), true);
-        assert_eq!(result.evidence["elapsed"], result.dut.evidence["elapsed"]);
-        assert_eq!(fs::read_to_string(run.join("ara/run.log")).unwrap(), format!("{dut_log}\n"));
+        let elapsed = result.evidence["elapsed"].as_f64().unwrap();
+        let dut_elapsed = result.dut.evidence["elapsed"].as_f64().unwrap();
+        let spike_elapsed = result.reference.evidence["elapsed"].as_f64().unwrap();
+        assert!(spike_elapsed >= 0.05);
+        assert!(elapsed >= dut_elapsed + spike_elapsed);
+        assert_eq!(fs::read_to_string(run.join("ara/run.log")).unwrap(), format!("{expected_log}{dut_log}\n"));
         assert_eq!(
             result.reference.evidence["command"],
             json!([

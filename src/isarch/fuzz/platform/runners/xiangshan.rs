@@ -1,19 +1,20 @@
 //! 香山测试程序、ELF 出口验证与模拟器差分执行。
 use super::super::{observation::RunStatus, CliOverrides, DifftestObservation, PlatformConfig, SideObservation};
+use super::feedback::parse_perf;
 use super::process::{run_command, ProcessOutcome};
-use super::{elf, riscv, BuiltArtifact, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner};
+use super::{
+    elf, riscv, BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner,
+};
 use crate::isarch::fuzz::{difftest::cancelled_requested, io, options::EmuHost};
 use crate::isarch::isa::{riscv::EntryMode, CaseGenerationError, GeneratedCase};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fmt::Write,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
 };
 
 const GCC_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic", "-march=rv64gc", "-mabi=lp64d"];
@@ -32,6 +33,7 @@ pub struct XiangShanRunner {
     mismatch_rules: observe::MismatchRules,
     dut_name: String,
     ref_name: String,
+    verilator_coverage: bool,
 }
 
 impl XiangShanRunner {
@@ -80,6 +82,7 @@ impl XiangShanRunner {
             mismatch_rules: observe::MismatchRules::new(&allowed, &config.rules.known_bugs, overrides.known_bug_policy),
             dut_name: config.dut.name.clone(),
             ref_name: config.reference.name.clone(),
+            verilator_coverage: config.dut.verilator_coverage,
         })
     }
 }
@@ -125,6 +128,14 @@ mod tests {
 }
 
 impl PlatformRunner for XiangShanRunner {
+    fn supported_feedback(&self) -> Vec<&'static str> {
+        let mut channels = vec!["dut_native_perf"];
+        if self.verilator_coverage && matches!(self.host, EmuHost::Local) {
+            channels.push("verilator_cov");
+        }
+        channels
+    }
+
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
         let harness = riscv::prepare(case, self.entry_mode, None, true)?;
         let mut exits = String::from(
@@ -197,131 +208,157 @@ SECTIONS {{
         case: &GeneratedCase,
         built: &BuiltArtifact,
         directory: &Path,
-        stop: &AtomicBool,
-    ) -> Result<ExecutionResult, String> {
+        request: ExecutionRequest<'_>,
+    ) -> ExecutionResult {
+        let stop = request.stop;
+        let mut coverage_file = None;
+        let mut perf_counters = BTreeMap::new();
         let failure = |bucket: &str, reason: &str, status| {
-            DifftestObservation::from_sides(
+            let mut observation = DifftestObservation::from_sides(
                 sample.sample_id,
                 bucket.into(),
                 Some(&case.expected),
                 SideObservation::unobserved(&self.dut_name, "execute", reason),
                 SideObservation::unobserved(&self.ref_name, "execute", reason),
                 status,
-            )
-        };
-        if stop.load(Ordering::SeqCst) || cancelled_requested() {
-            let mut observation = failure("cancelled", "批次已取消", RunStatus::Cancelled);
-            observation.evidence.insert("phase".into(), json!("execute"));
-            return Ok(ExecutionResult { observation });
-        }
-        let digest = || {
-            std::fs::read(&built.elf)
-                .map(|bytes| {
-                    let mut digest = Sha256::new();
-                    digest.input(bytes);
-                    format!("{:x}", digest.result())
-                })
-                .map_err(|error| error.to_string())
-        };
-        let expected_hash = digest()?;
-        io::write_json(
-            &directory.join("case.json"),
-            &json!({"sample":sample,"expected":case.expected,"instruction_bytes":case.instruction_bytes,
-                "writes":case.memory_writes,"pte_addresses":case.riscv().pte_addresses,"symbols":built.symbols,"elf":built.elf,
-                "elf_sha256":expected_hash,"build_command":built.build_command,"host":self.host,"entry_mode":self.entry_mode}),
-        );
-        let probe = host::run(&self.host, &self.settings, built, &self.files, directory, stop)?;
-        let mut evidence = probe.outcome.evidence().as_object().unwrap().clone();
-        let log_path = directory.join("difftest.log");
-        evidence.extend(
-            json!({"command":probe.command,"returncode":probe.outcome.code(),
-            "elapsed":(probe.elapsed*1000.0).round()/1000.0,"log":log_path,
-            "expected_elf_sha256":expected_hash,"phase":"execute","host":self.host})
-            .as_object()
-            .unwrap()
-            .clone(),
-        );
-        if let Some(paths) = &probe.paths {
-            evidence.extend(serde_json::to_value(paths).unwrap().as_object().unwrap().clone());
-        }
-        let mut observation = if let Some(error) = probe.collection_error {
-            failure("worker-error", &error, RunStatus::InfraError(error.clone()))
-        } else if probe.outcome.cancelled {
-            evidence.insert("log_complete".into(), json!(log_path.is_file()));
-            failure("cancelled", "批次已取消，已清理进程树", RunStatus::Cancelled)
-        } else {
-            let bytes = std::fs::read(&log_path).map_err(|error| format!("读取完整差分日志失败：{error}"))?;
-            let log = String::from_utf8_lossy(&bytes);
-            evidence.insert("log_complete".into(), json!(true));
-            let actual_hash = digest()?;
-            let classified = classify::classify_log(
-                &log,
-                probe.outcome.code(),
-                &built.symbols,
-                Some(&actual_hash),
-                Some(&expected_hash),
             );
-            evidence.insert("elf_sha256".into(), json!(actual_hash));
-            let bucket = classified["bucket"].as_str().unwrap();
-            let mut observation = if classify::requires_observation(&classified) {
-                let trace_path = directory.join("native-nemu-trace.jsonl");
-                let trace = if trace_path.is_file() {
-                    std::fs::read_to_string(&trace_path)
-                        .map_err(|error| format!("读取独立 NEMU 追踪失败：{error}"))?
-                        .lines()
-                        .map(|line| serde_json::from_str(line).map_err(|error| format!("独立 NEMU 追踪损坏：{error}")))
-                        .collect::<Result<Vec<Value>, _>>()?
-                } else {
-                    Vec::new()
-                };
-                let (dut, reference) = observe::sides(
-                    &self.dut_name,
-                    &self.ref_name,
-                    &built.symbols,
-                    &case.instruction_bytes,
-                    &classified,
-                    &trace,
-                    &log,
-                );
-                let status = observe::status(&dut, &reference);
-                let mut observation = DifftestObservation::from_sides(
-                    sample.sample_id,
-                    bucket.into(),
-                    Some(&case.expected),
-                    dut,
-                    reference,
-                    status,
-                );
-                if bucket == "dut!=ref" {
-                    observation.agree = false;
-                }
-                observation.bucket = if observation.agree {
-                    "agree"
-                } else if bucket == "agree" {
-                    "three-way-mismatch"
-                } else {
-                    bucket
-                }
-                .into();
-                if !observation.agree && observation.status == RunStatus::Completed {
-                    self.mismatch_rules.apply(case, &mut observation);
-                }
-                observation
-            } else {
-                failure(bucket, bucket, RunStatus::InfraError(bucket.into()))
-            };
-            observation.evidence.extend(
-                classified
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .filter(|(key, _)| !matches!(key.as_str(), "agree" | "bucket"))
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
+            observation.evidence.insert("reason".into(), json!(reason));
             observation
         };
-        observation.evidence.extend(evidence);
-        Ok(ExecutionResult { observation })
+        let mut run = || -> Result<DifftestObservation, String> {
+            if stop.load(Ordering::SeqCst) || cancelled_requested() {
+                let mut observation = failure("cancelled", "批次已取消", RunStatus::Cancelled);
+                observation.evidence.insert("phase".into(), json!("execute"));
+                return Ok(observation);
+            }
+            let digest = || {
+                std::fs::read(&built.elf)
+                    .map(|bytes| {
+                        let mut digest = Sha256::new();
+                        digest.input(bytes);
+                        format!("{:x}", digest.result())
+                    })
+                    .map_err(|error| error.to_string())
+            };
+            let expected_hash = digest()?;
+            io::write_json(
+                &directory.join("case.json"),
+                &json!({"sample":sample,"expected":case.expected,"instruction_bytes":case.instruction_bytes,
+                    "writes":case.memory_writes,"pte_addresses":case.riscv().pte_addresses,"symbols":built.symbols,"elf":built.elf,
+                    "elf_sha256":expected_hash,"build_command":built.build_command,"host":self.host,"entry_mode":self.entry_mode}),
+            );
+            let coverage = (self.verilator_coverage
+                && matches!(self.host, EmuHost::Local)
+                && request.feedback.enabled("verilator_cov"))
+            .then(|| directory.join("coverage.dat"));
+            coverage_file.clone_from(&coverage);
+            let probe =
+                host::run(&self.host, &self.settings, built, &self.files, directory, stop, coverage.as_deref())?;
+            let mut evidence = probe.outcome.evidence().as_object().unwrap().clone();
+            let log_path = directory.join("difftest.log");
+            evidence.extend(
+                json!({"command":probe.command,"returncode":probe.outcome.code(),
+                "elapsed":(probe.elapsed*1000.0).round()/1000.0,"log":log_path,
+                "expected_elf_sha256":expected_hash,"phase":"execute","host":self.host})
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            if let Some(paths) = &probe.paths {
+                evidence.extend(serde_json::to_value(paths).unwrap().as_object().unwrap().clone());
+            }
+            let mut observation = if let Some(error) = probe.collection_error {
+                failure("worker-error", &error, RunStatus::InfraError(error.clone()))
+            } else if probe.outcome.cancelled {
+                evidence.insert("log_complete".into(), json!(log_path.is_file()));
+                failure("cancelled", "批次已取消，已清理进程树", RunStatus::Cancelled)
+            } else {
+                let bytes = std::fs::read(&log_path).map_err(|error| format!("读取完整差分日志失败：{error}"))?;
+                let log = String::from_utf8_lossy(&bytes);
+                evidence.insert("log_complete".into(), json!(true));
+                if request.feedback.enabled("dut_native_perf") {
+                    let (counters, gauges) = parse_perf(&log);
+                    perf_counters = counters;
+                    evidence.insert("perf_gauges".into(), json!(gauges));
+                }
+                let actual_hash = digest()?;
+                let classified = classify::classify_log(
+                    &log,
+                    probe.outcome.code(),
+                    &built.symbols,
+                    Some(&actual_hash),
+                    Some(&expected_hash),
+                );
+                evidence.insert("elf_sha256".into(), json!(actual_hash));
+                let bucket = classified["bucket"].as_str().unwrap();
+                let mut observation = if classify::requires_observation(&classified) {
+                    let trace_path = directory.join("native-nemu-trace.jsonl");
+                    let trace = if trace_path.is_file() {
+                        std::fs::read_to_string(&trace_path)
+                            .map_err(|error| format!("读取独立 NEMU 追踪失败：{error}"))?
+                            .lines()
+                            .map(|line| {
+                                serde_json::from_str(line).map_err(|error| format!("独立 NEMU 追踪损坏：{error}"))
+                            })
+                            .collect::<Result<Vec<Value>, _>>()?
+                    } else {
+                        Vec::new()
+                    };
+                    let (dut, reference) = observe::sides(
+                        &self.dut_name,
+                        &self.ref_name,
+                        &built.symbols,
+                        &case.instruction_bytes,
+                        &classified,
+                        &trace,
+                        &log,
+                    );
+                    let status = observe::status(&dut, &reference);
+                    let mut observation = DifftestObservation::from_sides(
+                        sample.sample_id,
+                        bucket.into(),
+                        Some(&case.expected),
+                        dut,
+                        reference,
+                        status,
+                    );
+                    if bucket == "dut!=ref" {
+                        observation.agree = false;
+                    }
+                    observation.bucket = if observation.agree {
+                        "agree"
+                    } else if bucket == "agree" {
+                        "three-way-mismatch"
+                    } else {
+                        bucket
+                    }
+                    .into();
+                    if !observation.agree && observation.status == RunStatus::Completed {
+                        self.mismatch_rules.apply(case, &mut observation);
+                    }
+                    observation
+                } else {
+                    failure(bucket, bucket, RunStatus::InfraError(bucket.into()))
+                };
+                observation.evidence.extend(
+                    classified
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .filter(|(key, _)| !matches!(key.as_str(), "agree" | "bucket"))
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
+                observation
+            };
+            observation.evidence.extend(evidence);
+            Ok(observation)
+        };
+        let observation = run().unwrap_or_else(|reason| {
+            let mut observation = failure("worker-error", &reason, RunStatus::InfraError(reason.clone()));
+            observation.evidence.extend([("phase".into(), json!("execute")), ("reason".into(), json!(reason))]);
+            observation
+        });
+        ExecutionResult { submit_index: request.submit_index, observation, coverage_file, perf_counters }
     }
 }
 
@@ -438,6 +475,7 @@ mod host {
         files: &Value,
         directory: &Path,
         stop: &AtomicBool,
+        coverage: Option<&Path>,
     ) -> Result<Probe, String> {
         let started = Instant::now();
         let observer = directory.join("observer.so");
@@ -469,6 +507,11 @@ mod host {
                     .stdin(Stdio::null())
                     .stdout(log.try_clone().unwrap())
                     .stderr(log);
+                if let Some(path) = coverage {
+                    command.env("XIANGSHAN_COVERAGE_FILE", path);
+                } else {
+                    command.env_remove("XIANGSHAN_COVERAGE_FILE");
+                }
                 let outcome = run_command(&mut command, Some(stop), Duration::from_secs(config.timeout))?;
                 let mut recorded = vec![paths.emu_path.display().to_string()];
                 recorded.extend(arguments);
@@ -482,6 +525,7 @@ mod host {
                 })
             }
             EmuHost::Scheduler { entry, config: scheduler_config, node, bundle, cores } => {
+                assert!(coverage.is_none(), "远端香山尚未声明覆盖文件采集能力");
                 let scheduler = entry.parent().expect("scheduler 入口缺少父目录");
                 let task_path = directory.join("scheduler-task.json");
                 let run = directory.join("scheduler-run");

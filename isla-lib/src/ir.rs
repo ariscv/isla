@@ -1671,6 +1671,9 @@ pub struct SharedState<'ir, B> {
         std::sync::Mutex<HashMap<Name, (Option<regions::loop_control::RecursiveControl>, bool)>>,
     /// 各函数中参与寄存器选择的参数，以及全局寄存器引用向量的静态长度。
     pub(crate) register_indices: std::sync::OnceLock<HashMap<Name, regions::loop_control::IndexParameters>>,
+    /// 全模型静态函数效应摘要，在模型定义冻结后惰性构建并跨任务共享。
+    pub(crate) region_effect_summaries:
+        std::sync::OnceLock<HashMap<Name, crate::executor::region_summary::FunctionEffect>>,
     pub(crate) register_banks: HashMap<Name, usize>,
     /// 可选执行统计；不随路径快照复制。
     pub execution_stats: std::sync::Arc<crate::executor::stats::ExecutionStats>,
@@ -1786,6 +1789,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             function_regions: std::sync::Mutex::new(HashMap::new()),
             recursive_controls: std::sync::Mutex::new(HashMap::new()),
             register_indices: Default::default(),
+            region_effect_summaries: std::sync::OnceLock::new(),
             register_banks: HashMap::new(),
             execution_stats: std::sync::Arc::new(crate::executor::stats::ExecutionStats::default()),
             functions: HashMap::default(),
@@ -1870,6 +1874,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             function_regions: std::sync::Mutex::new(HashMap::new()),
             recursive_controls: std::sync::Mutex::new(HashMap::new()),
             register_indices: Default::default(),
+            region_effect_summaries: std::sync::OnceLock::new(),
             register_banks,
             execution_stats: std::sync::Arc::new(crate::executor::stats::ExecutionStats::default()),
             functions,

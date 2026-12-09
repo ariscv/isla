@@ -129,6 +129,7 @@ mod tests {
             register_write_guards: Default::default(),
         };
         let paths = vec![ResidentPath {
+            clause_id: String::new(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
             path,
@@ -204,6 +205,7 @@ mod tests {
             "异常终态字段不得丢失"
         );
         let paths = vec![ResidentPath {
+            clause_id: String::new(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
             path,
@@ -326,6 +328,7 @@ mod tests {
         let mut solver = Solver::new(&context);
         let paths: Vec<_> = (0..4)
             .map(|index| ResidentPath {
+                clause_id: String::new(),
                 signature: index,
                 checkpoint: checkpoint(&mut solver),
                 path: SamplePath {
@@ -436,6 +439,7 @@ mod tests {
             isla_lib::source_loc::SourceLoc::unknown(),
         ));
         let paths = vec![ResidentPath {
+            clause_id: String::new(),
             pure_definitions: vec![],
             signature: 42,
             checkpoint: checkpoint(&mut solver),
@@ -1202,6 +1206,7 @@ fn load_inner<B: BV>(
         .map(|p| {
             facts.push(p.facts.clone());
             ResidentPath {
+                clause_id: manifest.clause.clone(),
                 signature: p.signature,
                 pure_definitions: p.pure_definitions.clone(),
                 checkpoint: reader.restore(&p.checkpoint),

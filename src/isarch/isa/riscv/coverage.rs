@@ -57,8 +57,28 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
         ("N", 63, 1),
     ];
     let mut feature = ValueCoverage::default();
-    let Ok(bytes) = instruction_encoding(sample) else { return feature };
-    let access = scalar_access(&bytes, &sample.pre_registers).expect("认证样本的标量访存前态不完整");
+    let pre = &sample.pre_registers;
+    let access = match instruction_encoding(sample) {
+        Ok(bytes) => scalar_access(&bytes, pre).expect("认证样本的标量访存前态不完整"),
+        Err(_)
+            if pre
+                .get("$instruction")
+                .is_some_and(|value| matches!(value["ctor"].as_str(), Some("LOAD" | "STORE"))) =>
+        {
+            return feature
+        }
+        Err(_) => None,
+    };
+    if access.is_none() {
+        if let Some(privilege) = pre.get("cur_privilege") {
+            let privilege = privilege["enum"].as_str().expect("特权级必须为具体枚举值");
+            feature.buckets.insert(format!("privilege:{privilege}"));
+        }
+        if let Some(outcome) = sample.result["ctor"].as_str() {
+            feature.buckets.insert(format!("outcome:{outcome}"));
+        }
+        return feature;
+    }
     let entries = walked_ptes(sample, platform, access).expect("认证样本的页表足迹无效");
     let Some(first) = entries.first() else { return feature };
     let root = first.table;

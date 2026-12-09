@@ -236,7 +236,7 @@ fn zreset_caller(zu) {
         vec![],
     );
     let frame = make_frame(vec![Instr::End]);
-    let summaries = region_summary::function_effect_summaries(&shared);
+    let summaries = shared.effect_summaries();
     let error = summaries[&function].rejection.clone().unwrap().error(&frame, RejectionStage::StaticAdmission);
     let record = assert_rejection_origin(&error, &shared, "static_reset", "reset_caller", 0, "static_admission");
     assert_eq!(record["primitive"], "test_config_primop");
@@ -356,8 +356,8 @@ fn deferred_recursion_requires_a_parent_that_can_split() {
     ]);
     caller.function_name = function;
     shared.functions.insert(function, (vec![], &Ty::Unit, caller.instrs));
-    let summaries = region_summary::function_effect_summaries(&shared);
-    let region = region_merge::region(&caller, &shared, &summaries, false).unwrap();
+    let summaries = shared.effect_summaries();
+    let region = region_merge::region(&caller, &shared, summaries, false).unwrap();
     let context = Context::new(Config::new());
 
     for max_path_depth in [None, Some(10)] {
@@ -1066,8 +1066,8 @@ fn admit_forced_region(
     let (args, result, body) = &shared.functions[&candidate];
     let mut frame = LocalFrame::new(candidate, args, result, None, body);
     frame.pc = 2;
-    let summaries = region_summary::function_effect_summaries(shared);
-    let region = region_merge::region(&frame, shared, &summaries, false)?;
+    let summaries = shared.effect_summaries();
+    let region = region_merge::region(&frame, shared, summaries, false)?;
     let cache = shared.function_regions.lock().unwrap();
     let successors = cache[&(candidate, false)].cfg().successors(5).map(|(target, _)| target).collect();
     Ok((region, successors))

@@ -156,8 +156,16 @@ impl Riscv64Isa {
 }
 
 impl SampleCodec for Riscv64Isa {
+    fn corpus_fixed_lists(&self) -> &[&str] {
+        &["pma_regions"]
+    }
+
+    fn corpus_ignored_registers(&self) -> &[&str] {
+        &["x0"]
+    }
+
     fn generate_case(&self, sample: &Sample) -> Result<GeneratedCase, CaseGenerationError> {
-        let config = self.replay.as_ref().expect("生成 case 需要 RISC-V 回放配置");
+        let config = self.replay.as_ref().expect("生成用例需要 RISC-V 回放配置");
         sample::generate_case(sample, config)
     }
 

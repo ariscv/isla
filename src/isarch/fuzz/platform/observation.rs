@@ -4,13 +4,14 @@ use serde_json::{Map, Value};
 
 use crate::isarch::isa::{ExpectedOutcome, Privilege};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SideStatus {
     Dut,
     Ref,
     Both,
     Neither,
+    #[default]
     Unobserved,
 }
 
@@ -135,6 +136,7 @@ pub enum MismatchCategory {
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct MismatchVerdict {
     pub category: MismatchCategory,
     pub filtered: bool,
@@ -148,6 +150,7 @@ pub struct MismatchVerdict {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DifftestObservation {
     pub sample_id: u64,
+    #[serde(default)]
     pub agree: bool,
     pub bucket: String,
     pub expected: Option<ExpectedOutcome>,
@@ -159,6 +162,7 @@ pub struct DifftestObservation {
     pub dut: SideObservation,
     pub reference: SideObservation,
     pub isla_consistent_side: SideStatus,
+    #[serde(default)]
     pub mismatch: MismatchVerdict,
     #[serde(flatten)]
     pub evidence: Map<String, Value>,

@@ -1,5 +1,5 @@
 use super::*;
-use runners::{BuiltArtifact, ExecutionResult, PreparedCase};
+use runners::{BuiltArtifact, PreparedCase};
 
 fn config() -> PlatformConfig {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -47,8 +47,8 @@ impl PlatformRunner for MockRunner {
         _: &crate::isarch::isa::GeneratedCase,
         _: &BuiltArtifact,
         _: &Path,
-        _: &AtomicBool,
-    ) -> Result<ExecutionResult, String> {
+        _: ExecutionRequest<'_>,
+    ) -> ExecutionResult {
         panic!("生成失败后不可执行 ELF");
     }
 }
@@ -80,7 +80,9 @@ fn registry_uses_injected_factories_and_reports_platform_names() {
     let stop = AtomicBool::new(false);
     let mut sample = sample();
     sample.sample_id = 9;
-    let observation = platform.run_case(&output, 9, &sample, &stop);
+    let observation =
+        serde_json::to_value(platform.run_case(&output, 9, &sample, &stop, &FeedbackSelection::None).observation)
+            .unwrap();
     let written: Value =
         serde_json::from_reader(std::fs::File::open(output.join("input-000009/result.json")).unwrap()).unwrap();
     std::fs::remove_dir_all(output).unwrap();
@@ -91,6 +93,64 @@ fn registry_uses_injected_factories_and_reports_platform_names() {
     assert_eq!(observation["reference"]["name"], "参考模拟模型");
     assert_eq!(observation["dut_cause"], Value::Null);
     assert_eq!(observation["ref_cause"], Value::Null);
+}
+
+#[test]
+fn sigterm_cancels_elf_build_tools_after_startup() {
+    use crate::isarch::fuzz::campaign::tests::run_in_program_control_process;
+    use isla_lib::executor::program_control::ProgramControl;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        os::unix::net::UnixDatagram,
+        time::{Duration, Instant},
+    };
+
+    if !run_in_program_control_process(concat!(module_path!(), "::sigterm_cancels_elf_build_tools_after_startup")) {
+        return;
+    }
+    for tool in ["gcc", "nm"] {
+        let control = ProgramControl::install();
+        let output = std::env::temp_dir().join(format!("build-{tool}-{}", std::process::id()));
+        std::fs::create_dir(&output).unwrap();
+        // 使用抽象地址，避免工作树的绝对路径超过 Unix 套接字路径上限。
+        use std::os::linux::net::SocketAddrExt;
+        let address = format!("isla-build-{tool}-{}", std::process::id());
+        let socket =
+            UnixDatagram::bind_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&address).unwrap()).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for name in ["gcc", "nm"] {
+            let path = output.join(format!("stub-{name}"));
+            let script = if name == tool {
+                format!("#!/usr/bin/python3\nimport os, signal, socket\nsignal.alarm(4)\nsocket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(str(os.getpid()).encode(), b'\\0{address}')\nwhile True: signal.pause()\n")
+            } else {
+                "#!/bin/sh\nexit 0\n".into()
+            };
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let platform = Platform::from_config(
+            config(),
+            &CliOverrides { compiler: Some(output.join("stub-gcc")), ..CliOverrides::default() },
+        )
+        .unwrap();
+        let observation = std::thread::scope(|scope| {
+            let worker = scope
+                .spawn(|| platform.run_case(&output, 0, &sample(), &AtomicBool::new(false), &FeedbackSelection::None));
+            let mut buf = [0; 24];
+            let len = socket.recv(&mut buf).unwrap();
+            let pid = std::str::from_utf8(&buf[..len]).unwrap().parse::<i32>().unwrap();
+            let started = Instant::now();
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            let result = worker.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(2), "{tool}");
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            result.observation
+        });
+        assert_eq!(observation.bucket, "cancelled", "{tool}");
+        assert_eq!(observation.status, RunStatus::Cancelled);
+        drop(control);
+        std::fs::remove_dir_all(output).unwrap();
+    }
 }
 
 #[test]

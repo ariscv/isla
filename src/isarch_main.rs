@@ -518,12 +518,16 @@ fn isla_main() -> i32 {
     opts.optopt("", "check-samples-judge", "输出接纳路径、规范守卫向量和唯一后态 JSON Lines", "<path>");
     opts.optopt("", "fuzz-mode", "fuzz 模式：judge-only、replay-log、campaign", "<mode>");
     opts.optopt("", "fuzz-scenario", "场景配置 id，须区分不同 IR、配置、指令和前态语义", "<id>");
-    opts.optopt("", "fuzz-corpus", "需要当前模型重新认证的 corpus（samples v1）", "<samples.jsonl>");
+    opts.optopt("", "fuzz-corpus", "由当前模型重新认证的语料，也可用实时写出的 corpus.jsonl 续跑", "<samples.jsonl>");
     opts.optopt("", "fuzz-inputs", "mutant 输入（samples v1）；回放时可由 judge-batches.json 定位", "<mutants.jsonl>");
     opts.optopt("", "fuzz-mutations", "Python 变异记录；读取父 corpus entry 并逐字节应用改动", "<mutations.json>");
-    opts.optopt("", "fuzz-output", "新建输出目录（绝对路径），输出 samples v1 / judged v1", "<directory>");
+    opts.optopt("", "fuzz-output", "输出目录（绝对路径），campaign 可续用 corpus.jsonl 所在的目录", "<directory>");
     opts.optopt("", "fuzz-seed", "随机数初值，每个 mutant 按场景与编号派生独立随机流，默认 0", "<u64>");
     opts.optopt("", "fuzz-budget", "campaign 的变异体数量上限，缺省不限", "<number>");
+    opts.optopt("", "fuzz-max-rounds", "完整覆盖全部活跃类的调度圈数上限", "<number>");
+    opts.optopt("", "fuzz-stop-on-bugs", "达到指定数量的未知缺陷后停止", "<number>");
+    opts.optopt("", "fuzz-stall-samples", "连续无新增反馈的样本数上限", "<number>");
+    opts.optopt("", "fuzz-stall-seconds", "连续无新增反馈的墙钟秒数上限", "<number>");
     opts.optopt("", "fuzz-producers", "SMT 变异生产者并发数，缺省沿用 -T/--threads", "<number>");
     opts.optopt("", "fuzz-class-limit", "初始 corpus 导出的守卫类上限，缺省全量枚举", "<number>");
     opts.optopt(
@@ -550,7 +554,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-known-bug-policy", "已知硬件缺陷策略：filter（默认）、guide 或 seed", "<policy>");
     opts.optopt("", "difftest-observer", "香山独立 NEMU 观察器", "<path>");
     opts.optflag("", "fuzz-certify-all", "验收审计：所有接纳的 mutant 再经认证档，与快档逐字段对拍");
-    opts.optopt("", "fuzz-feedback", "campaign 反馈：coverage（默认）或 none（轮转基线）", "<mode>");
+    opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");
     opts.optflag("", "judge-resident-fast", "");

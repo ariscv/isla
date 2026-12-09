@@ -1,6 +1,9 @@
 //! Ara 的单指令测试程序、ELF 布局与双侧退出协议。
+use super::feedback::parse_perf;
 use super::process::run_command;
-use super::{command_line, BuiltArtifact, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner};
+use super::{
+    command_line, BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner,
+};
 use super::{
     elf,
     riscv::{self, FAILURES, INTERRUPT_BASE, RETIRED, TRAP_BASE},
@@ -17,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fmt::Write,
     fs::{self, File},
     path::{Path, PathBuf},
@@ -185,6 +189,14 @@ impl RegisteredRunner for AraRunner {
 }
 
 impl PlatformRunner for AraRunner {
+    fn supported_feedback(&self) -> Vec<&'static str> {
+        let mut channels = vec!["dut_native_perf"];
+        if self.config.dut.verilator_coverage {
+            channels.push("verilator_cov");
+        }
+        channels
+    }
+
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
         let sys = case.riscv();
         if sys.privilege != Privilege::Machine
@@ -293,87 +305,123 @@ SECTIONS {{
         case: &GeneratedCase,
         artifact: &BuiltArtifact,
         directory: &Path,
-        stop: &AtomicBool,
-    ) -> Result<ExecutionResult, String> {
-        let directory = directory.canonicalize().map_err(|e| e.to_string())?;
-        let ara_dir = directory.join("ara");
-        let spike_dir = directory.join("spike");
-        fs::create_dir(&ara_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
-        let (mut image, selector) = self.elf_image(artifact)?;
-        let elf_sha256 = format!("{:x}", Sha256::digest(&image));
-        fs::write(ara_dir.join("program.elf"), &image).map_err(|e| e.to_string())?;
-        // Spike 只需要改变可加载的选择字节，指令、数据与所有符号地址保持一致。
-        image[selector] = 1;
-        let spike_elf = spike_dir.join("program.elf");
-        fs::write(&spike_elf, image).map_err(|e| e.to_string())?;
-        let mut ara = Command::new(&self.config.dut.executable);
-        ara.arg("-c").arg(self.max_cycles.to_string()).arg("-l").arg("ram,program.elf,elf");
-        let mut spike = Command::new(&self.config.reference.executable);
-        spike
-            .arg(format!("--isa={}", self.spike_isa))
-            .arg("--pmpregions=0")
-            .arg(format!("-m{:#x}:{:#x}", self.load_window[0], self.ram_size))
-            .arg(spike_elf);
-        let (dut, dut_evidence) = run_side(&mut ara, &ara_dir, stop, self.timeout, Backend::Ara)?;
-        let (reference, ref_evidence) = run_side(&mut spike, &spike_dir, stop, self.timeout, Backend::Spike)?;
-        let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
-        let retired_words = retired_evidence_words(case);
-        let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
-        let status = match failure {
-            Some(Failure::Cancelled) => RunStatus::Cancelled,
-            Some(failure) => RunStatus::InfraError(failure.label().into()),
-            None => RunStatus::Completed,
-        };
-        let dut_side = dut.observation(&self.config.dut.name, &case.expected, dut_evidence.clone(), retired_words);
-        let ref_side = reference.observation(&self.config.reference.name, &case.expected, ref_evidence, retired_words);
-        let status = if status == RunStatus::Completed
-            && hardware_only
-            && [&dut_side, &ref_side].into_iter().any(|side| match side.outcome {
-                ObservedSideOutcome::Retired => !side.evidence.contains_key("retired_poststate"),
-                ObservedSideOutcome::SyncTrap { tval, .. } => tval.is_none(),
-                _ => false,
-            }) {
-            RunStatus::InfraError("缺少 Ara 或 Spike 的实际载荷后态证据".into())
-        } else {
-            status
-        };
-        let mut observation = DifftestObservation::from_sides(
-            sample.sample_id,
-            String::new(),
-            Some(&case.expected),
-            dut_side,
-            ref_side,
-            status,
-        );
-        observation.bucket = match failure {
-            Some(Failure::Cancelled) => "cancelled",
-            Some(Failure::Timeout) => "timeout",
-            Some(Failure::CycleLimit) => "limit",
-            Some(Failure::Assertion) => "framework-abort",
-            Some(_) => "other-failure",
-            None if observation.agree => "agree",
-            None if observation.status != RunStatus::Completed => "other-failure",
-            None if observation.scope == ComparisonScope::HardwareOnlyDiff => "dut!=ref",
-            None if observation.dut.outcome != observation.reference.outcome
-                || matches!(observation.isla_consistent_side, SideStatus::Dut | SideStatus::Ref) =>
-            {
-                "dut!=ref"
+        request: ExecutionRequest<'_>,
+    ) -> ExecutionResult {
+        let started = Instant::now();
+        let stop = request.stop;
+        let mut coverage_file = None;
+        let mut perf_counters = BTreeMap::new();
+        let mut run = || -> Result<DifftestObservation, String> {
+            let directory = directory.canonicalize().map_err(|e| e.to_string())?;
+            let ara_dir = directory.join("ara");
+            let spike_dir = directory.join("spike");
+            fs::create_dir(&ara_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
+            let (mut image, selector) = self.elf_image(artifact)?;
+            let elf_sha256 = format!("{:x}", Sha256::digest(&image));
+            fs::write(ara_dir.join("program.elf"), &image).map_err(|e| e.to_string())?;
+            // Spike 只需要改变可加载的选择字节，指令、数据与所有符号地址保持一致。
+            image[selector] = 1;
+            let spike_elf = spike_dir.join("program.elf");
+            fs::write(&spike_elf, image).map_err(|e| e.to_string())?;
+            let mut ara = Command::new(&self.config.dut.executable);
+            ara.arg("-c").arg(self.max_cycles.to_string()).arg("-l").arg("ram,program.elf,elf");
+            if self.config.dut.verilator_coverage && request.feedback.enabled("verilator_cov") {
+                let path = ara_dir.join("coverage.dat");
+                ara.env("ARA_COVERAGE_FILE", &path);
+                coverage_file = Some(path);
+            } else {
+                ara.env_remove("ARA_COVERAGE_FILE");
             }
-            None => "dut!=expected",
-        }
-        .into();
-        observation.evidence.extend([
-            ("phase".into(), json!("execute")),
-            ("elf_sha256".into(), json!(elf_sha256)),
-            ("reason".into(), json!(failure.map(Failure::label).or(dut.reason()).or(reference.reason()))),
-            ("command".into(), dut_evidence["command"].clone()),
-            ("log".into(), dut_evidence["log"].clone()),
-            ("exit_code".into(), dut_evidence["process"]["exit_code"].clone()),
-            ("signal".into(), dut_evidence["process"]["signal"].clone()),
-            ("elapsed".into(), dut_evidence["elapsed"].clone()),
-            ("log_complete".into(), json!(true)),
-        ]);
-        Ok(ExecutionResult { observation })
+            let mut spike = Command::new(&self.config.reference.executable);
+            spike
+                .arg(format!("--isa={}", self.spike_isa))
+                .arg("--pmpregions=0")
+                .arg(format!("-m{:#x}:{:#x}", self.load_window[0], self.ram_size))
+                .arg(spike_elf);
+            let (dut, dut_evidence, counters) = run_side(
+                &mut ara,
+                &ara_dir,
+                stop,
+                self.timeout,
+                Backend::Ara,
+                request.feedback.enabled("dut_native_perf"),
+            )?;
+            perf_counters = counters;
+            let (reference, ref_evidence, _) =
+                run_side(&mut spike, &spike_dir, stop, self.timeout, Backend::Spike, false)?;
+            let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
+            let retired_words = retired_evidence_words(case);
+            let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
+            let status = match failure {
+                Some(Failure::Cancelled) => RunStatus::Cancelled,
+                Some(failure) => RunStatus::InfraError(failure.label().into()),
+                None => RunStatus::Completed,
+            };
+            let dut_side = dut.observation(&self.config.dut.name, &case.expected, dut_evidence.clone(), retired_words);
+            let ref_side =
+                reference.observation(&self.config.reference.name, &case.expected, ref_evidence, retired_words);
+            let status = if status == RunStatus::Completed
+                && hardware_only
+                && [&dut_side, &ref_side].into_iter().any(|side| match side.outcome {
+                    ObservedSideOutcome::Retired => !side.evidence.contains_key("retired_poststate"),
+                    ObservedSideOutcome::SyncTrap { tval, .. } => tval.is_none(),
+                    _ => false,
+                }) {
+                RunStatus::InfraError("缺少 Ara 或 Spike 的实际载荷后态证据".into())
+            } else {
+                status
+            };
+            let mut observation = DifftestObservation::from_sides(
+                sample.sample_id,
+                String::new(),
+                Some(&case.expected),
+                dut_side,
+                ref_side,
+                status,
+            );
+            observation.bucket = match failure {
+                Some(Failure::Cancelled) => "cancelled",
+                Some(Failure::Timeout) => "timeout",
+                Some(Failure::CycleLimit) => "limit",
+                Some(Failure::Assertion) => "framework-abort",
+                Some(_) => "other-failure",
+                None if observation.agree => "agree",
+                None if observation.status != RunStatus::Completed => "other-failure",
+                None if observation.scope == ComparisonScope::HardwareOnlyDiff => "dut!=ref",
+                None if observation.dut.outcome != observation.reference.outcome
+                    || matches!(observation.isla_consistent_side, SideStatus::Dut | SideStatus::Ref) =>
+                {
+                    "dut!=ref"
+                }
+                None => "dut!=expected",
+            }
+            .into();
+            observation.evidence.extend([
+                ("phase".into(), json!("execute")),
+                ("elf_sha256".into(), json!(elf_sha256)),
+                ("reason".into(), json!(failure.map(Failure::label).or(dut.reason()).or(reference.reason()))),
+                ("command".into(), dut_evidence["command"].clone()),
+                ("log".into(), dut_evidence["log"].clone()),
+                ("exit_code".into(), dut_evidence["process"]["exit_code"].clone()),
+                ("signal".into(), dut_evidence["process"]["signal"].clone()),
+                ("elapsed".into(), json!(started.elapsed().as_secs_f64())),
+                ("log_complete".into(), json!(true)),
+            ]);
+            Ok(observation)
+        };
+        let observation = run().unwrap_or_else(|reason| {
+            let mut observation = DifftestObservation::from_sides(
+                sample.sample_id,
+                "worker-error".into(),
+                Some(&case.expected),
+                SideObservation::unobserved(&self.config.dut.name, "execute", &reason),
+                SideObservation::unobserved(&self.config.reference.name, "execute", &reason),
+                RunStatus::InfraError(reason.clone()),
+            );
+            observation.evidence.extend([("phase".into(), json!("execute")), ("reason".into(), json!(reason))]);
+            observation
+        });
+        ExecutionResult { submit_index: request.submit_index, observation, coverage_file, perf_counters }
     }
 }
 
@@ -660,7 +708,8 @@ fn run_side(
     stop: &AtomicBool,
     timeout: Duration,
     backend: Backend,
-) -> Result<(Outcome, Value), String> {
+    capture_perf: bool,
+) -> Result<(Outcome, Value, BTreeMap<String, u64>), String> {
     let log_path: PathBuf = directory.join("run.log");
     let log_file = File::create(&log_path).map_err(|e| e.to_string())?;
     let error_log = log_file.try_clone().map_err(|e| e.to_string())?;
@@ -684,12 +733,14 @@ fn run_side(
         }
         Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error})),
     };
+    let (counters, gauges) = capture_perf.then(|| parse_perf(&log)).unwrap_or_default();
     Ok((
         observed,
         json!({
             "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
-            "reason":observed.reason(),"hardware_evidence":parse_hardware_evidence(&log)
+            "reason":observed.reason(),"hardware_evidence":parse_hardware_evidence(&log),"perf_gauges":gauges
         }),
+        counters,
     ))
 }
 

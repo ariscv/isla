@@ -1,5 +1,4 @@
 use super::*;
-use crate::isarch::fuzz::LogFeedback;
 use crate::isarch::{fuzz::KnownBugPolicy, target::PreStateCtx};
 use isla_lib::{
     bitvector::b64::B64,
@@ -10,7 +9,7 @@ use isla_lib::{
 };
 use std::{path::Path, time::Duration};
 
-struct NoModel;
+pub(in crate::isarch::fuzz) struct NoModel;
 impl Executor for NoModel {
     type Input = super::super::classifier::Job;
     type Output = super::super::classifier::Outcome;
@@ -51,19 +50,11 @@ fn campaign_reassigns_all_sample_ids_after_out_of_order_completion() {
 }
 
 fn test_schedule(pending: usize) -> CampaignSchedule {
-    CampaignSchedule {
-        state: Mutex::new(Schedule {
-            entries: vec![Vec::new()],
-            coverage: CoverageFeedback::default(),
-            hits: vec![0],
-            weighted: FeedbackScheduler::new(vec![1.0], None),
-            baseline: ClassScheduler::new(1, None),
-            pending,
-            idle_producers: Vec::new(),
-        }),
-        changed: Condvar::new(),
-        producer_stop: ProducerStop::default(),
-    }
+    let mut state =
+        Schedule::new(vec![Vec::new()], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
+    state.pending = pending;
+    state.rounds.in_flight[0] = pending;
+    CampaignSchedule { state: Mutex::new(state), changed: Condvar::new(), producer_stop: ProducerStop::default() }
 }
 
 #[test]
@@ -79,6 +70,10 @@ fn campaign_disconnect_stops_all_producers_before_exiting_sender() {
 
 #[test]
 fn campaign_producer_panic_broadcasts_stop_before_join() {
+    if !run_in_program_control_process(concat!(module_path!(), "::campaign_producer_panic_broadcasts_stop_before_join"))
+    {
+        return;
+    }
     let schedule = test_schedule(0);
     std::thread::scope(|scope| {
         let producer = scope.spawn(|| {
@@ -147,7 +142,7 @@ fn program_stop_notifies_waiters_and_preserves_first_reason() {
 }
 
 // 活动限时和信号是进程级状态，单独运行会安装活动控制的夹具。
-fn run_in_program_control_process(test_path: &str) -> bool {
+pub(in crate::isarch::fuzz) fn run_in_program_control_process(test_path: &str) -> bool {
     let (_, name) = test_path.split_once("::").unwrap();
     let args = ["--exact", name, "--nocapture", "--test-threads=1"];
     if std::env::args().skip(1).eq(args) {
@@ -187,17 +182,29 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        feedback: false,
+        feedback: crate::isarch::fuzz::FeedbackSelection::None,
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
     let sample = super::super::tests::example_sample();
-    let identity =
-        ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: String::new() };
-    let directory = Directory { classes: BTreeMap::from([(identity, (0, sample.sample_id))]) };
+    let identity = ClassIdentity {
+        scenario_config_id: "场景".into(),
+        clause_id: String::new(),
+        path_signature: 123,
+        guard_vector: String::new(),
+    };
+    let directory = Directory {
+        entries: BTreeMap::from([(sample.sample_id, identity.clone())]),
+        classes: BTreeMap::from([(identity, (0, sample.sample_id))]),
+    };
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let path = ResidentPath {
+        clause_id: String::new(),
         signature: 123,
         checkpoint: checkpoint(&mut solver),
         path: SamplePath {
@@ -214,8 +221,9 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     };
     let shared = SharedState::empty(Symtab::new());
     let execute = || {
-        let (samples, records, judged, timing) = run(
+        let timing = run(
             &options,
+            (None, false),
             std::slice::from_ref(&sample),
             std::slice::from_ref(&sample),
             &directory,
@@ -226,7 +234,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
             &mut NoModel,
             1,
         );
-        assert_eq!((samples.len(), records.len(), judged.len()), (0, 0, 0));
+        assert_eq!(timing["mutants"], 0);
         timing
     };
     let timing = execute();
@@ -262,8 +270,10 @@ fn campaign_reaches_available_class_after_more_than_256_candidate_misses() {
         return;
     }
     let timing = check_candidate_history("long-candidate-gap", 258, Some(258), false);
-    assert_eq!(timing["exhausted_requests"], 257);
-    assert_eq!(timing["stop_reason"], "budget-exhausted");
+    assert_eq!(timing["completed_samples"], 1);
+    assert_eq!(timing["exhausted_requests"], 258);
+    assert_eq!(timing["solver_attempts"], 259);
+    assert_eq!(timing["stop_reason"], "candidates-exhausted");
 }
 
 #[test]
@@ -335,6 +345,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit").join(case);
     std::fs::create_dir_all(&output).unwrap();
+    let shared_signature = case == "shared-signature";
+    let round_limit = case == "round-after-exhaustion";
     let options = Options {
         mode: Mode::Campaign,
         scenario: "场景".into(),
@@ -348,7 +360,11 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        feedback: false,
+        feedback: crate::isarch::fuzz::FeedbackSelection::None,
+        max_rounds: round_limit.then_some(1),
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -358,15 +374,20 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     let mut classes = BTreeMap::new();
     for id in 0..class_count {
         let mut solver = Solver::<B64>::new(&context);
-        let value = if id == class_count - 1 {
+        let value = if shared_signature || id == if round_limit { 0 } else { class_count - 1 } {
             Val::Symbolic(solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, SourceLoc::unknown()))
         } else {
             Val::Bool(false)
         };
-        let selector = B64::new(id, 9);
+        let selector = if shared_signature { 42 } else { id };
+        let signature = if shared_signature { 42 } else { id };
+        let clause = if shared_signature || round_limit { ["A", "B", "C"][id as usize] } else { "" };
         let path = SamplePath {
             terminal: Default::default(),
-            pre: BTreeMap::from([("selector".into(), Val::Bits(selector)), ("value".into(), value.clone())]),
+            pre: BTreeMap::from([
+                ("selector".into(), Val::Bits(B64::new(selector, 9))),
+                ("value".into(), value.clone()),
+            ]),
             post: BTreeMap::new(),
             result: value,
             memory: Vec::new(),
@@ -375,7 +396,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         };
         facts.push(FastFacts::analyze(&path, &mut solver, &[]).unwrap());
         paths.push(ResidentPath {
-            signature: id,
+            clause_id: clause.into(),
+            signature,
             checkpoint: checkpoint(&mut solver),
             path,
             records: Vec::new().into(),
@@ -383,37 +405,103 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         });
         let mut sample = super::super::tests::example_sample();
         sample.sample_id = id;
-        sample.path_signature = id;
+        sample.clause_id = clause.into();
+        sample.path_signature = signature;
         sample.pre_memory.clear();
         sample.pre_registers = BTreeMap::from([
-            ("selector".into(), json!({"bits":format!("{id:09b}")})),
+            ("selector".into(), json!({"bits":format!("{selector:09b}")})),
             ("value".into(), json!({"bool":false})),
         ]);
         corpus.push(sample);
         let identity = ClassIdentity {
             scenario_config_id: options.scenario.clone(),
-            path_signature: id,
+            clause_id: clause.into(),
+            path_signature: signature,
             guard_vector: String::new(),
         };
         classes.insert(identity, (0, id));
     }
-    let Val::Symbolic(symbol) = paths.last().unwrap().path.result else {
-        panic!("最后一条路径必须有可变异的父本")
+    let Val::Symbolic(symbol) = paths[if round_limit { 0 } else { paths.len() - 1 }].path.result else {
+        panic!("测试路径必须有可变异的父本")
     };
     let normal_target = crate::isarch::target::RV64::default();
     let stopping_target = StopOnModelEvaluation { pre_state: PreStateCtx::new(), bindings: [("value".into(), symbol)] };
     let target: &dyn Target<B64> = if stop_on_model { &stopping_target } else { &normal_target };
-    let (samples, records, _, timing) =
-        run(&options, &corpus, &corpus, &Directory { classes }, &paths, &facts, &shared, target, &mut NoModel, 1);
+    let entries = classes.iter().map(|(identity, (_, id))| (*id, identity.clone())).collect();
+    let directory = Directory { classes, entries };
+    if shared_signature {
+        for _ in 0..2 {
+            super::super::dag::export(&paths, &context, &shared, &options.output);
+        }
+        let manifest: Value =
+            serde_json::from_reader(std::fs::File::open(options.output.join("dag-manifest.json")).unwrap()).unwrap();
+        let files = manifest["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let file = entry["file"].as_str().unwrap();
+                let dag: Value =
+                    serde_json::from_reader(std::fs::File::open(options.output.join(file)).unwrap()).unwrap();
+                (file, dag["clause_id"].as_str().unwrap().to_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            files,
+            [
+                ("dag/path-42-0.json", "A".to_owned()),
+                ("dag/path-42-1.json", "B".to_owned()),
+                ("dag/path-42-2.json", "C".to_owned())
+            ]
+        );
+    }
+    let timing =
+        run(&options, (None, false), &corpus, &corpus, &directory, &paths, &facts, &shared, target, &mut NoModel, 1);
+    let samples = lines(&options.output.join("mutants.jsonl"));
+    let records = lines(&options.output.join("mutations.jsonl"));
     if stop_on_model {
         assert!(samples.is_empty());
         assert!(records.is_empty());
+    } else if shared_signature {
+        assert_eq!(samples.iter().map(|row| row["clause_id"].as_str().unwrap()).collect::<Vec<_>>(), ["A", "B", "C"]);
+        assert_eq!(
+            records.iter().map(|row| row["actual_identity"]["path_signature"].as_u64().unwrap()).collect::<Vec<_>>(),
+            [42, 42, 42]
+        );
+        assert_eq!(records.iter().map(|row| row["parent_sample_id"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 1, 2]);
     } else {
         assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].pre_registers["value"], json!({"bool":true}));
-        assert_eq!(records[0]["parent_sample_id"], class_count - 1);
+        assert_eq!(samples[0]["pre_registers"]["value"], json!({"bool":true}));
+        assert_eq!(records[0]["parent_sample_id"], if round_limit { 0 } else { class_count - 1 });
     }
     timing
+}
+
+#[test]
+fn campaign_stops_at_round_limit_when_second_class_exhausts() {
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_stops_at_round_limit_when_second_class_exhausts"
+    )) {
+        let timing = check_candidate_history("round-after-exhaustion", 2, None, false);
+        assert_eq!(timing["stop_reason"], "max-rounds");
+        assert_eq!(timing["rounds"], 1);
+        assert_eq!(timing["completed_samples"], 1);
+        assert_eq!(timing["solver_attempts"], 2);
+        assert_eq!(timing["exhausted_requests"], 1);
+    }
+}
+
+#[test]
+fn campaign_mutators_and_classifiers_keep_three_clauses_with_one_signature() {
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_mutators_and_classifiers_keep_three_clauses_with_one_signature"
+    )) {
+        let timing = check_candidate_history("shared-signature", 3, Some(3), false);
+        assert_eq!(timing["stop_reason"], "budget-exhausted");
+        assert_eq!(timing["rounds"], 1);
+    }
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool, message: &str) {
@@ -429,241 +517,88 @@ fn lines(path: &Path) -> Vec<Value> {
 }
 
 pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<Sample>, observations: Vec<Value>) {
-    let _signal_lock = difftest::SIGNAL_TEST_LOCK.lock().unwrap();
-    let options = Options {
+    let mut options = test_options(output);
+    options.scenario = "黄金回归".into();
+    let identity = ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: "LOAD".into(),
+        path_signature: 123,
+        guard_vector: "0".into(),
+    };
+    let directory = Directory { classes: BTreeMap::from([(identity.clone(), (0, 0))]), entries: BTreeMap::new() };
+    let selection = FeedbackSelection::None;
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (mut writer, mut state, _) = CampaignOutput::open(
+        &options,
+        Some(&isa),
+        &directory,
+        &[],
+        std::slice::from_ref(&identity),
+        FeedbackState::new(&selection),
+        &selection,
+        (None, false),
+    );
+    state.pending = samples.len();
+    state.rounds.in_flight[0] = samples.len();
+    let schedule = Arc::new(CampaignSchedule {
+        state: Mutex::new(state),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+    });
+    let classes = [identity.clone()];
+    for (sample, observed) in samples.into_iter().zip(observations) {
+        let index = sample.sample_id as usize;
+        let row = json!({"sample_id":sample.sample_id,"sample":sample,"clause_id":sample.clause_id,"path_signature":123,"guard_vector":"0"});
+        let input = Prepared {
+            sample,
+            record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
+            judged: Some(row.clone()),
+            certificate: Some(row),
+            feature: None,
+            parent_entry: None,
+        };
+        writer.record(
+            &options,
+            &classes,
+            &schedule,
+            Submission {
+                input,
+                cluster_id: 0,
+                reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
+            },
+            Some(ExecutionResult::from_json(index, observed)),
+        );
+    }
+    writer.finish(&options, &selection, &json!({}), &schedule.state.lock().unwrap());
+}
+
+fn test_options(output: &Path) -> Options {
+    Options {
         mode: Mode::Campaign,
-        scenario: "黄金回归".into(),
+        scenario: "场景".into(),
         corpus: None,
         inputs: None,
         mutations: None,
-        output: output.to_path_buf(),
+        output: output.to_owned(),
         random_seed: 0,
         budget: None,
         fuzz_producers: None,
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        feedback: false,
+        feedback: FeedbackSelection::None,
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
-    };
-    let identity =
-        ClassIdentity { scenario_config_id: options.scenario.clone(), path_signature: 123, guard_vector: "0".into() };
-    let directory = Directory { classes: BTreeMap::from([(identity.clone(), (0, 0))]) };
-    let schedule = test_schedule(samples.len());
-    let mut feedback = LogFeedback::default();
-    let mut results = Results {
-        samples: Vec::new(),
-        records: Vec::new(),
-        judged: Vec::new(),
-        certificates: Vec::new(),
-        parent_entries: Vec::new(),
-        mutant_buckets: BTreeSet::new(),
-        observations: Vec::new(),
-        corpus_log: BufWriter::new(std::fs::File::create(output.join("corpus-added.jsonl")).unwrap()),
-        difftest: DifftestResults::default(),
-    };
-    let (sender, prepared) = crossbeam::channel::unbounded();
-    for sample in samples {
-        let row = json!({"sample_id":sample.sample_id,"sample":sample,"path_signature":123,"guard_vector":"0"});
-        sender
-            .send(Prepared {
-                sample,
-                record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
-                judged: Some(row.clone()),
-                certificate: Some(row),
-                feature: Some(Feature { identity: identity.clone(), ..Feature::example("0", "访存") }),
-                parent_entry: None,
-            })
-            .unwrap();
     }
-    drop(sender);
-
-    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-    let (mut hardware, submissions) = DifftestExecutor::with_mock_observations(observations);
-    results.receive_hardware(&options, &[identity], &schedule, &mut hardware, prepared, 1);
-    drop(hardware);
-    assert_eq!(
-        submissions.into_iter().map(|(index, sample)| (index, sample.sample_id)).collect::<Vec<_>>(),
-        [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7)]
-    );
-    results.difftest.write_summary(output);
-    super::super::report::write(
-        &options,
-        Some(&isa),
-        &directory,
-        &results.samples,
-        &results.records,
-        &results.judged,
-        &mut feedback,
-    );
-}
-
-#[test]
-fn root_cause_groups_merge_distinct_pte_keys() {
-    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/root-cause-groups");
-    std::fs::create_dir_all(&output).unwrap();
-    let key = json!({"isla_cause":5,"dut_cause":13,"ref_cause":13,"isla_consistent_side":"nemu","known_rule":null,
-        "leaf_level":2,"leaf_rsw60t59b_nonzero":true,"leaf_pa_region":"hole"});
-    let mut results = DifftestResults::default();
-    for pte in ["0x0123456789abcdef", "0xfedcba9876543210"] {
-        let mut verdict = super::super::platform::MismatchVerdict { group_key: key.clone(), ..Default::default() };
-        verdict.details.insert("ptes".into(), json!([{"value":pte}]));
-        results.record_root_cause_group(&verdict, 7);
-    }
-    assert_eq!(results.groups.len(), 0);
-    assert_eq!(results.root_cause_groups.len(), 1);
-    results.write_summary(&output);
-    let summary: Value =
-        serde_json::from_reader(std::fs::File::open(output.join("findings-summary.json")).unwrap()).unwrap();
-    assert_eq!(summary["groups"].as_array().unwrap().len(), 0);
-    assert_eq!(summary["root_cause_groups"].as_array().unwrap().len(), 1);
-    assert_eq!(summary["root_cause_groups"][0]["count"], 2);
-}
-
-#[test]
-fn no_feedback_rotates_among_entries_in_the_same_class() {
-    let sample = super::super::tests::example_sample();
-    let entries = [2, 0, 0]
-        .into_iter()
-        .enumerate()
-        .map(|(index, selections)| CorpusEntry {
-            sample: sample.clone(),
-            feature: Feature::example("0", ""),
-            input_id: format!("entry:{index}"),
-            origin: "initial",
-            selections,
-            children_executed: 0,
-            children_novel_buckets: 0,
-            children_known_bugs: 0,
-            children_new_disagreements: 0,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(select_corpus_entry(&entries, None, |_| true), Some(1));
-    let mut entries = entries;
-    entries[1].selections += 1;
-    assert_eq!(select_corpus_entry(&entries, None, |_| true), Some(2));
-}
-
-#[test]
-fn corpus_lineage_groups_known_bug_seed_entry_and_children() {
-    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/corpus-lineage");
-    std::fs::create_dir_all(&output).unwrap();
-    let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 7, guard_vector: "0".into() };
-    let entry = CorpusEntry {
-        sample: super::super::tests::example_sample(),
-        feature: Feature::example("0", ""),
-        input_id: "mutant:7".into(),
-        origin: "known_bug_seed",
-        selections: 2,
-        children_executed: 0,
-        children_novel_buckets: 0,
-        children_known_bugs: 0,
-        children_new_disagreements: 0,
-    };
-    let mut schedule = Schedule {
-        entries: vec![vec![entry]],
-        coverage: CoverageFeedback::default(),
-        hits: vec![0],
-        weighted: FeedbackScheduler::new(vec![1.0], None),
-        baseline: ClassScheduler::new(1, None),
-        pending: 0,
-        idle_producers: Vec::new(),
-    };
-    let known_bug = Feature {
-        identity: identity.clone(),
-        buckets: ["known".into()].into_iter().collect(),
-        potential: 2,
-        mismatch: Some(
-            json!({"mismatch_category":"known_bug","infrastructure":false,"observation":{"status":{"kind":"completed"}},"duplicate":false}),
-        ),
-    };
-    record_child_lineage(&mut schedule, Some((0, 0)), Some(&known_bug));
-    schedule.coverage.observe(0, &known_bug);
-    let new_disagreement = Feature {
-        identity: identity.clone(),
-        buckets: ["unknown".into()].into_iter().collect(),
-        potential: 2,
-        mismatch: Some(
-            json!({"mismatch_category":"unknown","infrastructure":false,"observation":{"status":{"kind":"completed"}},"duplicate":false}),
-        ),
-    };
-    record_child_lineage(&mut schedule, Some((0, 0)), Some(&new_disagreement));
-    schedule.coverage.observe(1, &new_disagreement);
-
-    write_corpus_lineage(&output, &schedule.entries);
-
-    let summary: Value =
-        serde_json::from_reader(std::fs::File::open(output.join("corpus-lineage.json")).unwrap()).unwrap();
-    let seed = summary["origins"].as_array().unwrap().iter().find(|group| group["origin"] == "known_bug_seed").unwrap();
-    assert_eq!(seed["entries"], 1);
-    assert_eq!(seed["entries_selected"], 1);
-    assert_eq!(seed["total_selections"], 2);
-    assert_eq!(seed["children_executed"], 2);
-    assert_eq!(seed["children_novel_buckets"], 2);
-    assert_eq!(seed["children_known_bugs"], 1);
-    assert_eq!(seed["children_new_disagreements"], 1);
-}
-
-#[test]
-fn corpus_lineage_does_not_count_fast_path_miss() {
-    let mut schedule = Schedule {
-        entries: vec![vec![CorpusEntry {
-            sample: super::super::tests::example_sample(),
-            feature: Feature::example("0", ""),
-            input_id: "initial:0".into(),
-            origin: "initial",
-            selections: 1,
-            children_executed: 0,
-            children_novel_buckets: 0,
-            children_known_bugs: 0,
-            children_new_disagreements: 0,
-        }]],
-        coverage: CoverageFeedback::default(),
-        hits: vec![0],
-        weighted: FeedbackScheduler::new(vec![1.0], None),
-        baseline: ClassScheduler::new(1, None),
-        pending: 0,
-        idle_producers: Vec::new(),
-    };
-
-    record_child_lineage(&mut schedule, Some((0, 0)), None);
-
-    assert_eq!(schedule.entries[0][0].children_executed, 0);
-}
-
-#[test]
-fn corpus_lineage_does_not_count_recorded_control() {
-    let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 7, guard_vector: "0".into() };
-    let mut schedule = Schedule {
-        entries: vec![vec![CorpusEntry {
-            sample: super::super::tests::example_sample(),
-            feature: Feature::example("0", ""),
-            input_id: "initial:0".into(),
-            origin: "initial",
-            selections: 0,
-            children_executed: 0,
-            children_novel_buckets: 0,
-            children_known_bugs: 0,
-            children_new_disagreements: 0,
-        }]],
-        coverage: CoverageFeedback::default(),
-        hits: vec![0],
-        weighted: FeedbackScheduler::new(vec![1.0], None),
-        baseline: ClassScheduler::new(1, None),
-        pending: 0,
-        idle_producers: Vec::new(),
-    };
-    let feature = Feature { identity, buckets: ["bucket".into()].into_iter().collect(), potential: 1, mismatch: None };
-
-    record_child_lineage(&mut schedule, None, Some(&feature));
-
-    assert_eq!(schedule.entries[0][0].children_executed, 0);
 }
 
 #[test]
 fn rule_counts_include_known_bug_under_all_policies() {
-    let mut results = DifftestResults::default();
+    let mut results = output::DifftestResults::default();
     for (policy, filtered) in [("filter", true), ("guide", false), ("seed", false)] {
         results.record_finding(&json!({
             "mismatch_category":"known_bug","known_bug_policy":policy,"filtered":filtered,
@@ -701,12 +636,12 @@ impl Executor for TestModel<'_> {
                         },
                         "第 2 号输入认证时，第 1 号硬件结果与语料接纳应已落盘",
                     );
-                    assert_eq!(lines(&self.output.join("difftest-results.jsonl"))[0]["sample_id"], 1);
-                    assert_eq!(lines(&self.output.join("corpus-added.jsonl"))[0]["input_id"], "mutant:1");
+                    assert_eq!(lines(&self.output.join("difftest-results.jsonl"))[0]["sample_id"], 2);
+                    assert_eq!(lines(&self.output.join("corpus-added.jsonl"))[0]["input_id"], "mutant:2");
                 }
                 (Some((reason, control)), 3, true) => {
                     wait_until(
-                        || (0..2).all(|id| self.output.join(format!("difftest/input-{id:06}/child.pid")).exists()),
+                        || (1..=2).all(|id| self.output.join(format!("difftest/input-{id:06}/child.pid")).exists()),
                         "取消时应有两条已启动的硬件输入",
                     );
                     if *reason == "program-timeout" {
@@ -775,9 +710,17 @@ fn campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry() {
 }
 
 #[test]
-#[should_panic(expected = "快档与认证档结果不同")]
 fn campaign_certify_all_compares_fast_and_certified_results() {
-    check_hardware_campaign(None, 1, None, 1, false, KnownBugPolicy::Filter, true, true);
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_certify_all_compares_fast_and_certified_results"
+    )) {
+        let panic = std::panic::catch_unwind(|| {
+            check_hardware_campaign(None, 1, None, 1, false, KnownBugPolicy::Filter, true, true);
+        })
+        .unwrap_err();
+        assert!(panic.downcast_ref::<String>().unwrap().contains("快档与认证档结果不同"));
+    }
 }
 
 struct MockCampaignRunner {
@@ -812,8 +755,8 @@ impl super::super::platform::PlatformRunner for MockCampaignRunner {
         case: &crate::isarch::isa::GeneratedCase,
         _: &super::super::platform::runners::BuiltArtifact,
         directory: &Path,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> Result<super::super::platform::runners::ExecutionResult, String> {
+        request: super::super::platform::runners::ExecutionRequest<'_>,
+    ) -> ExecutionResult {
         use super::super::platform::{
             observation::{MismatchCategory, ObservedSideOutcome, RunStatus},
             runners::{process::run_command, ExecutionResult},
@@ -828,7 +771,7 @@ impl super::super::platform::PlatformRunner for MockCampaignRunner {
             .current_dir(directory)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        let outcome = run_command(&mut command, Some(stop), Duration::from_secs(8))?;
+        let outcome = run_command(&mut command, Some(request.stop), Duration::from_secs(8)).unwrap();
         let trap = |name, cause, tval| {
             SideObservation::new(
                 name,
@@ -859,7 +802,7 @@ impl super::super::platform::PlatformRunner for MockCampaignRunner {
         observation.evidence = outcome.evidence().as_object().unwrap().clone();
         observation.evidence.extend(json!({"phase":"execute","reason":"cause","log":log_path,"elf_sha256":"相同的测试程序","log_complete":true})
             .as_object().unwrap().clone());
-        Ok(ExecutionResult { observation })
+        ExecutionResult::new(request.submit_index, observation)
     }
 }
 
@@ -898,11 +841,11 @@ if (root/'stop').exists():
  (d/'child.tmp').write_text(str(c.pid))
  (d/'child.tmp').rename(d/'child.pid')
  time.sleep(300)
-if i==0:
- while '"sample_id":2' not in (root/'difftest-results.jsonl').read_text():time.sleep(.01)
+if i==1:
+ while '"sample_id":3' not in (root/'difftest-results.jsonl').read_text():time.sleep(.01)
 print("标准输出",flush=True)
 print("标准错误",file=sys.stderr,flush=True)
-known=(i==1) if policy=="seed" else (i==2)
+known=(i==2) if policy=="seed" else (i==3)
 (d/"known.json").write_text(json.dumps(known))
 sys.exit(7)
 "#,
@@ -933,6 +876,7 @@ sys.exit(7)
     )
     .unwrap();
     parent.path_signature = 123;
+    parent.sample_id = 0;
     parent.class_id = Some(0);
     let mut witness = parent.clone();
     witness.sample_id = 0;
@@ -958,13 +902,24 @@ sys.exit(7)
         class_limit: None,
         control_percent: 100,
         certify_all,
-        feedback: true,
+        feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy,
         difftest: Some(Selection { platform: Arc::new(platform), workers: 2 }),
     };
-    let identity =
-        ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: String::new() };
-    let directory = Directory { classes: BTreeMap::from([(identity, (0, parent.sample_id))]) };
+    let identity = ClassIdentity {
+        scenario_config_id: "场景".into(),
+        clause_id: String::new(),
+        path_signature: 123,
+        guard_vector: String::new(),
+    };
+    let directory = Directory {
+        entries: BTreeMap::from([(parent.sample_id, identity.clone())]),
+        classes: BTreeMap::from([(identity, (0, parent.sample_id))]),
+    };
     let mut model = TestModel {
         rows: Vec::new(),
         calls: Vec::new(),
@@ -975,8 +930,9 @@ sys.exit(7)
         cancel: cancel.map(|reason| (reason, &mut control)),
     };
     let shared = SharedState::<B64>::empty(Symtab::new());
-    let (samples, records, judged, timing) = run(
+    let timing = run(
         &options,
+        (None, false),
         std::slice::from_ref(&parent),
         std::slice::from_ref(&parent),
         &directory,
@@ -987,6 +943,9 @@ sys.exit(7)
         &mut model,
         threads,
     );
+    let samples = lines(&output.join("mutants.jsonl"));
+    let records = lines(&output.join("mutations.jsonl"));
+    let judged = lines(&output.join("judged.jsonl"));
     let rows = lines(&output.join("difftest-results.jsonl"));
     if cancel.is_none() && threads == 1 && streaming {
         assert_eq!(model.calls, vec![(0, true), (1, true), (2, true)]);
@@ -1000,29 +959,24 @@ sys.exit(7)
     let executed = if cancel.is_some() { 2 } else { 3 };
     assert_eq!((samples.len(), records.len(), judged.len(), rows.len()), (executed, executed, executed, executed));
     assert_eq!(
-        samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(),
-        (0..executed as u64).collect::<Vec<_>>()
+        samples.iter().map(|sample| sample["sample_id"].as_u64().unwrap()).collect::<BTreeSet<_>>(),
+        (1..=executed as u64).collect::<BTreeSet<_>>()
     );
     let read_summary =
         |name| -> Value { serde_json::from_reader(std::fs::File::open(output.join(name)).unwrap()).unwrap() };
     assert_eq!(read_summary("findings-summary.json")["executed"], executed);
     let feedback = read_summary("feedback-summary.json");
-    assert_eq!(feedback["mode"], "coverage");
-    assert_eq!(feedback["initial"]["class_value_buckets"], 42);
-    assert_eq!(feedback["initial"]["classes"][0]["potential"], 204);
-    let expected_corpus_added = if cancel.is_some() {
-        0
-    } else if known_bug_policy == KnownBugPolicy::Seed {
-        2
-    } else {
-        1
-    };
-    assert_eq!(feedback["final"]["corpus_added"], expected_corpus_added);
+    assert_eq!(feedback["selection"], "all");
+    assert_eq!(feedback["initial"]["model_semantic"]["class_value_buckets"], 42);
+    assert_eq!(feedback["initial"]["model_semantic"]["classes"][0]["potential"], 204);
+    // 多个对照重放同一前态，语料只入账一次。
+    let expected_corpus_added = usize::from(cancel.is_none());
+    assert_eq!(feedback["corpus_added"], expected_corpus_added);
     assert_eq!(std::fs::read_dir(output.join("difftest")).unwrap().count(), executed);
     for row in &rows {
         let id = row["sample_id"].as_u64().unwrap() as usize;
-        assert_eq!(row["sample"], judged[id].as_ref().unwrap()["sample"]);
-        assert_eq!(records[id]["actual_certified"], true);
+        assert_eq!(row["sample"], judged.iter().find(|row| row["sample_id"] == id).unwrap()["sample"]);
+        assert_eq!(records.iter().find(|row| row["sample_id"] == id).unwrap()["actual_certified"], true);
         assert_eq!(row["log_complete"], true);
         let log = std::fs::read_to_string(row["log"].as_str().unwrap()).unwrap();
         if cancel.is_some() {
@@ -1043,26 +997,22 @@ sys.exit(7)
         }
     }
     if cancel.is_some() {
-        assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([0, 1]));
+        assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([1, 2]));
     } else {
-        assert_eq!(ids, vec![1, 2, 0]);
+        assert_eq!(ids, vec![2, 3, 1]);
         let observations = lines(&output.join("feedback-observations.jsonl"));
         assert_eq!(observations[0]["novel"], true);
-        let known = observations
-            .iter()
-            .find(|observation| observation["feature"]["mismatch"]["mismatch_category"] == "known_bug")
-            .unwrap();
-        assert_eq!(known["feature"]["mismatch"]["rule_id"], "R-XS-001");
-        assert_eq!(known["feature"]["mismatch"]["known_bug_policy"], policy);
-        assert_eq!(feedback["final"]["classes"][0]["known"], usize::from(known_bug_policy == KnownBugPolicy::Filter));
+        let known =
+            observations.iter().find(|observation| observation["finding"]["mismatch_category"] == "known_bug").unwrap();
+        assert_eq!(known["finding"]["rule_id"], "R-XS-001");
+        assert_eq!(known["finding"]["known_bug_policy"], policy);
         let summary = read_summary("findings-summary.json");
         assert_eq!(summary["known_bugs"], 1);
         assert_eq!(summary["allowed_mismatches"], 0);
         assert_eq!(summary["new_disagreements"], 1);
         assert_eq!(lines(&output.join("corpus-added.jsonl")).len(), expected_corpus_added);
         if known_bug_policy == KnownBugPolicy::Seed {
-            assert_eq!(lines(&output.join("corpus-added.jsonl"))[0]["input_id"], "mutant:1");
-            assert_eq!(lines(&output.join("corpus-added.jsonl"))[1]["input_id"], "mutant:2");
+            assert_eq!(lines(&output.join("corpus-added.jsonl"))[0]["input_id"], "mutant:2");
             assert_eq!(lines(&output.join("corpus-added.jsonl"))[0]["origin"], "known_bug_seed");
             let lineage = read_summary("corpus-lineage.json");
             let seed = lineage["origins"]
@@ -1077,4 +1027,515 @@ sys.exit(7)
         }
     }
     drop(control);
+}
+
+#[test]
+fn shared_signature_is_scoped_to_clause_and_round_requires_every_class() {
+    let identities = [("A", "0"), ("A", "1"), ("B", "0"), ("C", "0")].map(|(clause, guard)| ClassIdentity {
+        scenario_config_id: "scenario".into(),
+        clause_id: clause.into(),
+        path_signature: 42,
+        guard_vector: guard.into(),
+    });
+    assert_eq!(neighbors(&identities[0], &identities, &[0, 0, 0, 0]), [1]);
+    assert_eq!(neighbors(&identities[2], &identities, &[0, 0, 0, 0]), Vec::<usize>::new());
+    assert_eq!(
+        targets_by_path(&identities),
+        BTreeMap::from([(("A", 42), vec![0, 1]), (("B", 42), vec![2]), (("C", 42), vec![3])])
+    );
+    let mut rounds = RoundProgress::new(4);
+    for _ in 0..20 {
+        rounds.complete(0);
+    }
+    assert_eq!(rounds.completed, 0);
+    rounds.complete(2);
+    rounds.complete(3);
+    assert_eq!(rounds.completed, 0);
+    rounds.complete(1);
+    assert_eq!(rounds.completed, 1);
+}
+
+#[test]
+fn stop_thresholds_count_rounds_and_sample_stalls() {
+    let now = Instant::now();
+    let mut stop = StopProgress::new(now);
+    stop.record(false, false, now);
+    stop.record(false, false, now);
+    assert_eq!(stop.reason(Some(1), None, None, None, 1, now), Some("max-rounds"));
+    assert_eq!(stop.reason(None, None, Some(2), None, 0, now), Some("stall-samples"));
+    assert_eq!(stop.reason(None, None, None, Some(1), 0, now + Duration::from_secs(1)), Some("stall-seconds"));
+}
+
+struct StubMutator;
+impl super::super::Mutator for StubMutator {
+    fn mutate(&self, parent: &Sample, record: &Value, _: &mut rand_chacha::ChaCha8Rng) -> Sample {
+        let mut sample = parent.clone();
+        sample.pre_registers.insert("test".into(), json!({"i64":record["sample_id"].to_string()}));
+        sample
+    }
+}
+
+struct StubRunner {
+    broken: std::path::PathBuf,
+    coverage: std::path::PathBuf,
+}
+
+impl StubRunner {
+    fn execute(&self, index: usize, sample: Sample) -> ExecutionResult {
+        let ordinal = index - 1;
+        let (bucket, reason) = match ordinal {
+            1 | 2 => ("agree", None),
+            3 => ("dut!=ref", Some("rd")),
+            4 => ("dut!=ref", Some("memory")),
+            5 => ("cancelled", None),
+            6 => ("dut!=ref", Some("cause")),
+            _ => panic!("替身收到未预期样本"),
+        };
+        let mut observation = difftest::tests::mock_comparison(index, sample.sample_id, bucket);
+        observation.evidence.insert("reason".into(), json!(reason));
+        observation.mismatch.group_key["fixture"] = json!(reason);
+        if ordinal == 6 {
+            use super::super::platform::observation::MismatchCategory;
+            observation.mismatch.category = MismatchCategory::KnownBug;
+            observation.mismatch.rule_id = Some("R-TEST".into());
+            observation.mismatch.details.insert("policy".into(), json!("seed"));
+        }
+        let mut result = ExecutionResult::new(index, observation);
+        if ordinal == 4 {
+            result.coverage_file = Some(self.broken.clone());
+        }
+        if ordinal == 2 {
+            result.coverage_file = Some(self.coverage.clone());
+        }
+        result.perf_counters.insert("hardware_cycles".into(), ordinal as u64);
+        result
+    }
+}
+
+#[test]
+fn campaign_round_limit_drains_in_flight_and_restores_corpus_and_feedback() {
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_round_limit_drains_in_flight_and_restores_corpus_and_feedback"
+    )) {
+        check_stub_campaign(true);
+    }
+}
+
+#[test]
+fn stub_campaign_drains_reverse_results_after_stall_limit() {
+    check_stub_campaign(false);
+}
+
+fn check_stub_campaign(stop_on_round: bool) {
+    use super::super::{feedback::FeedbackSource, Mutator, Session};
+    let _signals = difftest::SIGNAL_TEST_LOCK.lock().unwrap();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-stub-campaign-{stop_on_round}-{nonce}"));
+    std::fs::create_dir(&root).unwrap();
+    let mut options = test_options(&root);
+    options.feedback = "model_semantic,verilator_cov,dut_native_perf".parse().unwrap();
+    options.known_bug_policy = KnownBugPolicy::Seed;
+    options.max_rounds = stop_on_round.then_some(1);
+    options.stall_samples = (!stop_on_round).then_some(1);
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    let mut second = parent.clone();
+    second.sample_id = 1;
+    second.pre_memory[0].value = Some(2);
+    let parents = [parent, second];
+    let identity = ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: String::new(),
+        path_signature: parents[0].path_signature,
+        guard_vector: "0".into(),
+    };
+    let directory = Directory {
+        classes: BTreeMap::from([(identity.clone(), (0, 0))]),
+        entries: BTreeMap::from([(0, identity.clone()), (1, identity.clone())]),
+    };
+    let classes = [identity.clone()];
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (mut writer, mut state, _) = CampaignOutput::open(
+        &options,
+        Some(&isa),
+        &directory,
+        &parents,
+        &classes,
+        FeedbackState::new(&options.feedback),
+        &options.feedback,
+        (None, false),
+    );
+    let initial = state.feedback.snapshot();
+    state.pending = 7;
+    state.rounds.in_flight[0] = 7;
+    let schedule = Arc::new(CampaignSchedule {
+        state: Mutex::new(state),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+    });
+    let (sender, receiver) = crossbeam::channel::bounded(7);
+    for index in 2..=7 {
+        let parent_index = usize::from(index == 2);
+        let parent = &parents[parent_index];
+        let mut record = json!({"sample_id":index,"operator":"A","actual_certified":true,"actual_identity":identity,
+            "parent_corpus_entry":{"identity":identity,"input_id":format!("initial:{}",parent.sample_id)}});
+        let mut sample = StubMutator.mutate(parent, &record, &mut random_stream(0, "fixture", index));
+        sample.sample_id = index;
+        record["parent_sample_id"] = json!(parent.sample_id);
+        let row = json!({"sample_id":index,"path_signature":sample.path_signature,"guard_vector":"0","sample":sample});
+        let feature = (index == 3).then(|| Feature {
+            identity: identity.clone(),
+            buckets: BTreeSet::from(["new-point".into()]),
+            potential: 4,
+        });
+        sender
+            .send(Submission {
+                input: Prepared {
+                    sample,
+                    record,
+                    judged: Some(row.clone()),
+                    certificate: Some(row),
+                    feature,
+                    parent_entry: Some((0, parent_index)),
+                },
+                cluster_id: schedule.state.lock().unwrap().baseline.next_batch(1)[0],
+                reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
+            })
+            .unwrap();
+    }
+    // 此条只占待发队列，达标后取消，不属于替身要执行的六条样本。
+    sender
+        .send(Submission {
+            input: prepared_for_reassignment(8),
+            cluster_id: 0,
+            reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
+        })
+        .unwrap();
+    drop(sender);
+    let broken = root.join("broken.dat");
+    let coverage = root.join("complete.dat");
+    std::fs::write(&broken, "COVERAGE-3\nC 'bad").unwrap();
+    std::fs::write(&coverage, "COVERAGE-3\nC 'point' 5\n").unwrap();
+    let stub = StubRunner { broken: broken.clone(), coverage: coverage.clone() };
+    let mut hardware = Some(DifftestExecutor::stub_batch(6, move |index, sample| stub.execute(index, sample)));
+    assert_eq!(consume(&options, &classes, &schedule, &mut writer, &mut hardware, receiver, 6, 2).1.is_none(), true);
+    drop(hardware);
+    let state = schedule.state.lock().unwrap();
+    assert_eq!(state.pending, 0);
+    assert_eq!(state.progress.completed, 5);
+    assert_eq!(state.admitted, 4);
+    assert_eq!(state.entries[0][0].children_executed, 4);
+    assert_eq!(state.entries[0][1].children_executed, 1);
+    assert_eq!(state.entries[0][1].children_novel_buckets, 0);
+    assert_eq!(state.entries[0][0].children_known_bugs, 1);
+    assert_eq!(state.entries[0][0].children_new_disagreements, 2);
+    assert_eq!(state.entries[0][0].children_novel_buckets, 2);
+    assert_eq!(schedule.producer_stop.reason(), Some(if stop_on_round { "max-rounds" } else { "stall-samples" }));
+    if stop_on_round {
+        writer.finish(&options, &options.feedback, &initial, &state);
+    }
+    let rows = lines(&root.join("difftest-results.jsonl"));
+    assert_eq!(rows.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect::<Vec<_>>(), [7, 6, 5, 4, 3, 2]);
+    assert_eq!(rows[2]["classification"], "disagreement");
+    assert_eq!(rows[2]["coverage_errors"], json!([{"path":broken,"error":"覆盖文件末行不完整"}]));
+    assert_eq!((broken.exists(), coverage.exists()), (false, false));
+    let observations = lines(&root.join("observations.jsonl"));
+    assert_eq!(
+        observations.iter().map(|row| row["new_coverage"].as_u64().unwrap()).collect::<Vec<_>>(),
+        [0, 0, 0, 0, 2, 0]
+    );
+    assert_eq!(state.feedback.verilator.as_ref().unwrap().snapshot(), json!({"hits":{"point":5}}));
+    assert_eq!(state.feedback.dut_perf.as_ref().unwrap().snapshot(), json!({"counters":{"hardware_cycles":16}}));
+    drop(state);
+    drop(writer);
+
+    if !stop_on_round {
+        let ledger = lines(&root.join("ledger.jsonl"));
+        assert_eq!(ledger.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect::<Vec<_>>(), [7, 6, 5, 4, 3, 2]);
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    let logs = [
+        "corpus.jsonl",
+        "corpus-added.jsonl",
+        "feedback-state.jsonl",
+        "mutants.jsonl",
+        "mutations.jsonl",
+        "ledger.jsonl",
+        "judged.jsonl",
+        "classified.jsonl",
+        "certified.jsonl",
+        "observations.jsonl",
+        "feedback-observations.jsonl",
+        "difftest-results.jsonl",
+        "findings.jsonl",
+        "hardware-timing.jsonl",
+        "schedule-scores.jsonl",
+    ];
+    let history = logs.map(|name| std::fs::read_to_string(root.join(name)).unwrap());
+    let link_dir = root.join("links");
+    std::fs::create_dir(&link_dir).unwrap();
+    let link = link_dir.join("alias.jsonl");
+    std::os::unix::fs::symlink("../corpus.jsonl", &link).unwrap();
+    options.corpus = Some(link);
+    for (name, complete) in logs.iter().zip(&history) {
+        let text = if *name == "feedback-state.jsonl" {
+            format!("{complete}{{\"sample_id\":")
+        } else if let Some((prefix, _)) = complete.trim_end_matches('\n').rsplit_once('\n') {
+            format!("{prefix}\n{{\"sample_id\":")
+        } else {
+            continue;
+        };
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    let session = Session::new(&options).unwrap();
+    let samples = &session.corpus;
+    let judged = samples
+        .iter()
+        .map(|sample| {
+            Some(json!({"sample":sample,"path_signature":sample.path_signature,
+        "guard_vector":"0","guard_unique":true,"post_unique":true}))
+        })
+        .collect::<Vec<_>>();
+    let directory = Directory::reconfirm(&options.scenario, &samples, &judged, &root, Some(&isa)).unwrap();
+    assert_eq!(directory.classes.len(), 1);
+    assert_eq!(directory.entries.len(), 6);
+    let (writer, resumed, _) = CampaignOutput::open(
+        &options,
+        Some(&isa),
+        &directory,
+        samples,
+        &classes,
+        FeedbackState::new(&options.feedback),
+        &options.feedback,
+        session.campaign_history(),
+    );
+    assert_eq!(resumed.keys.len(), 6);
+    assert_eq!(samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(), [0, 1, 7, 5, 4, 3]);
+    assert_eq!(resumed.entries[0][2].origin, "known_bug_seed");
+    assert_eq!(resumed.entries[0][2].input_id, "mutant:7");
+    assert_eq!(resumed.feedback.model.unwrap().snapshot()["class_value_buckets"], 1);
+    assert_eq!(resumed.feedback.verilator.unwrap().snapshot(), json!({"hits":{"point":5}}));
+    assert_eq!(resumed.feedback.dut_perf.unwrap().snapshot(), json!({"counters":{"hardware_cycles":16}}));
+    drop(writer);
+    drop(session);
+    for _ in 0..2 {
+        Session::new(&options).unwrap();
+        for (name, expected) in logs.iter().zip(&history) {
+            let actual = std::fs::read_to_string(root.join(name)).unwrap();
+            assert!(actual.lines().eq(expected.lines()), "{name} 历史逐行恢复结果不同");
+            assert_eq!(&actual, expected, "{name} 历史原始字节发生变化");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn campaign_resume_rejects_damage_between_complete_rows() {
+    use super::super::{io, Session};
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_resume_rejects_damage_between_complete_rows"
+    )) {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("damaged-campaign-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let corpus = root.join("corpus.jsonl");
+    io::write_lines(&corpus, &[super::super::tests::example_sample()]);
+    let mut options = test_options(&root);
+    options.corpus = Some(corpus);
+    let content = "{\"sample_id\":7}\n{\"sample_id\":\n{\"sample_id\":9}\n";
+    for name in ["ledger.jsonl", "feedback-state.jsonl", "corpus.jsonl"] {
+        let path = root.join(name);
+        std::fs::write(&path, content).unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Session::new(&options)))
+            .err()
+            .expect("中段损坏必须报错");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains(name) && message.contains("第 2 行损坏"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent() {
+    use super::super::{io, Session};
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent"
+    )) {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("imported-campaign-{}", std::process::id()));
+    let source = root.join("source");
+    let output = root.join("run");
+    std::fs::create_dir_all(&source).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
+    let mut parent: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    parent.path_signature = 123;
+    parent.sample_id = 7;
+    parent.class_id = Some(0);
+    let mut representative = parent.clone();
+    representative.sample_id = 0;
+    representative.pre_memory[0].value = Some(2);
+    io::write_lines(&source.join("corpus.jsonl"), &[representative, parent.clone()]);
+    io::write_lines(
+        &source.join("corpus-added.jsonl"),
+        &[json!({"sample_id":7,"input_id":"mutant:7","origin":"novel"})],
+    );
+    io::write_lines(&source.join("ledger.jsonl"), &[json!({"sample_id":41})]);
+    let inputs = root.join("control.jsonl");
+    let mutations = root.join("control.json");
+    let mut witness = parent.clone();
+    witness.sample_id = 0;
+    witness.pre_memory[0].value = Some(1);
+    io::write_lines(&inputs, &[witness]);
+    io::write_json(
+        &mutations,
+        &json!([{"sample_id":0,"operator":"M1","address":2149580800u64,
+        "old_value":0x6cd8d05321u64,"new_value":0x6cd8d05301u64,"bits":[5],
+        "parent_path_signature":123,"parent_class_id":0,"parent_sample_id":7}]),
+    );
+    let mut options = test_options(&output);
+    options.corpus = Some(source.join("corpus.jsonl"));
+    options.inputs = Some(inputs);
+    options.mutations = Some(mutations);
+    options.budget = Some(1);
+    options.control_percent = 100;
+    let identity = ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: String::new(),
+        path_signature: 123,
+        guard_vector: String::new(),
+    };
+    let directory = Directory {
+        entries: BTreeMap::from([(0, identity.clone()), (7, identity.clone())]),
+        classes: BTreeMap::from([(identity.clone(), (0, 0))]),
+    };
+    let session = Session::new(&options).unwrap();
+    let mut model = TestModel {
+        rows: Vec::new(),
+        calls: Vec::new(),
+        result: parent.result.clone(),
+        fast_result: None,
+        output: &output,
+        streaming: false,
+        cancel: None,
+    };
+    let timing = run(
+        &session.options,
+        session.campaign_history(),
+        &session.corpus,
+        &session.corpus,
+        &directory,
+        &[],
+        &[],
+        &SharedState::<B64>::empty(Symtab::new()),
+        &crate::isarch::target::RV64::default(),
+        &mut model,
+        1,
+    );
+    assert_eq!(timing["completed_samples"], 1);
+    let rows = lines(&output.join("mutations.jsonl"));
+    assert_eq!(rows[0]["sample_id"], 42);
+    assert_eq!(rows[0]["parent_sample_id"], 7);
+    assert_eq!(rows[0]["parent_corpus_entry"], json!({"identity":identity,"input_id":"mutant:7"}));
+    let lineage: Value = serde_json::from_slice(&std::fs::read(output.join("corpus-lineage.json")).unwrap()).unwrap();
+    let origins = lineage["origins"].as_array().unwrap();
+    assert_eq!(origins.iter().find(|group| group["origin"] == "initial").unwrap()["children_executed"], 0);
+    assert_eq!(origins.iter().find(|group| group["origin"] == "novel").unwrap()["children_executed"], 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn weighted_scheduler_keeps_service_bounded_with_twenty_high_rewards() {
+    let mut scheduler = FeedbackScheduler::new(vec![1.0, 1.0, 1.0]);
+    let mut last = [0; 3];
+    let mut longest = [0; 3];
+    for time in 1..=20 {
+        scheduler.set_scores(vec![10000.0, 1.0, 1.0]);
+        let class = scheduler.order()[0];
+        scheduler.scheduled(class);
+        longest[class] = longest[class].max(time - last[class]);
+        last[class] = time;
+    }
+    assert_eq!(scheduler.counts, [16, 2, 2]);
+    assert_eq!(longest, [3, 7, 8]);
+}
+
+pub(in crate::isarch::fuzz) fn record_sample_feedback(
+    output: &Path,
+    parent: &Sample,
+    cases: Vec<(Sample, Option<ExecutionResult>)>,
+    selection: FeedbackSelection,
+) {
+    let mut options = test_options(output);
+    options.feedback = selection;
+    options.known_bug_policy = KnownBugPolicy::Seed;
+    let classes = [ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: parent.clause_id.clone(),
+        path_signature: parent.path_signature,
+        guard_vector: "0".into(),
+    }];
+    let identity = &classes[0];
+    let directory = Directory {
+        classes: BTreeMap::from([(identity.clone(), (0, parent.sample_id))]),
+        entries: BTreeMap::from([(parent.sample_id, identity.clone())]),
+    };
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (mut writer, mut state, _) = CampaignOutput::open(
+        &options,
+        Some(&isa),
+        &directory,
+        std::slice::from_ref(parent),
+        &classes,
+        FeedbackState::new(&options.feedback),
+        &options.feedback,
+        (None, false),
+    );
+    let initial = state.feedback.snapshot();
+    state.pending = cases.len();
+    state.rounds.in_flight[0] = cases.len();
+    let schedule = Arc::new(CampaignSchedule {
+        state: Mutex::new(state),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+    });
+    for (sample, result) in cases {
+        let record = json!({"sample_id":sample.sample_id,"operator":"A","actual_identity":identity,
+            "parent_sample_id":parent.sample_id,"parent_corpus_entry":{"identity":identity,"input_id":"initial:0"}});
+        let row = json!({"sample_id":sample.sample_id,"clause_id":sample.clause_id,
+            "path_signature":sample.path_signature,"guard_vector":"0","sample":sample});
+        let feature = options
+            .feedback
+            .enabled("model_semantic")
+            .then(|| super::super::feedback::extract(&sample, identity, &isa));
+        writer.record(
+            &options,
+            &classes,
+            &schedule,
+            Submission {
+                input: Prepared {
+                    sample,
+                    record,
+                    judged: Some(row.clone()),
+                    certificate: Some(row),
+                    feature,
+                    parent_entry: Some((0, 0)),
+                },
+                cluster_id: 0,
+                reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
+            },
+            result,
+        );
+    }
+    let state = schedule.state.lock().unwrap();
+    assert_eq!(state.pending, 0);
+    write_corpus_lineage(output, &state.entries);
+    writer.finish(&options, &options.feedback, &initial, &state);
 }

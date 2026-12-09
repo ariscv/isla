@@ -438,3 +438,205 @@ fn supervisor_payload_ecall_and_harness_ecall_have_distinct_outcomes() {
         assert_eq!(reference.outcome, outcome);
     }
 }
+
+#[test]
+fn generated_case_keeps_local_feedback_and_process_evidence() {
+    use crate::isarch::fuzz::{
+        campaign::tests::run_in_program_control_process,
+        golden_regression::certify_fixture,
+        platform::{CliOverrides, Platform, PlatformConfig},
+        FeedbackSelection,
+    };
+    use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::generated_case_keeps_local_feedback_and_process_evidence"
+    )) {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("xiangshan-local-feedback-{nonce}"));
+    std::fs::create_dir(&directory).unwrap();
+    let emu = directory.join("emu");
+    let nemu = directory.join("nemu.so");
+    let observer = directory.join("observer-stub.so");
+    std::fs::write(&nemu, "").unwrap();
+    std::fs::write(&observer, "").unwrap();
+    std::fs::write(
+        &emu,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+payload = int(os.environ["PAYLOAD_PC"], 16)
+exit_pc = int(os.environ["EXIT_LOW"], 16)
+start = dict(event="start", pc=payload, guided_exec=False)
+step = dict(event="step", pc=exit_pc, outcome=64)
+pathlib.Path("native-nemu-trace.jsonl").write_text(json.dumps(start) + "\n" + json.dumps(step) + "\n")
+if coverage := os.environ.get("XIANGSHAN_COVERAGE_FILE"):
+    pathlib.Path(coverage).write_text("COVERAGE-3\nC 'xs_point' 3\n")
+print(f"ECFG3_REF pc={exit_pc:#x} mcause=0 mtval=0x0 mepc=0x0 x2=0x0 outcome=64 mstatus=0x0")
+print("ECFG3_NATIVE child_status=0")
+print(f"HIT GOOD TRAP at pc = {exit_pc:#x}")
+print("cycleCnt = 79, Guest cycle spent = 15, IPC = 1.25")
+print("标准错误", file=sys.stderr)
+    "#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = PlatformConfig::load(&root.join("configs/riscv64_xiangshan.toml"), None).unwrap().unwrap();
+    config.dut.executable = emu.clone();
+    config.dut.verilator_coverage = true;
+    config.reference.executable = nemu.clone();
+    let overrides = CliOverrides { runner_observer: Some(observer), ..CliOverrides::default() };
+    let platform = Platform::from_config(config, &overrides).unwrap();
+    let mut sample =
+        serde_json::from_str(include_str!("../../../../../../tests/testcase_fixtures/sv39-load-0/sample.json"))
+            .unwrap();
+    certify_fixture(&mut sample, 0x0000b103);
+    let mut execution = platform.run_case(&directory, 5, &sample, &AtomicBool::new(false), &FeedbackSelection::All);
+    assert_eq!(execution.submit_index, 5);
+    assert!(execution.observation.agree, "{:?}", execution.observation);
+    assert_eq!(execution.observation.evidence["dut_path"], json!(emu));
+    assert_eq!(execution.observation.evidence["ref_path"], json!(nemu));
+    assert_eq!(execution.observation.evidence["exit_code"], 0);
+    assert_eq!(execution.observation.evidence["log_complete"], true);
+    assert!(std::fs::read_to_string(directory.join("input-000005/difftest.log")).unwrap().contains("标准错误"));
+    assert_eq!(
+        execution.perf_counters,
+        BTreeMap::from([("hardware_cycles".into(), 79), ("simulation_cycles".into(), 15)])
+    );
+    assert_eq!(execution.observation.evidence["perf_gauges"]["IPC"], json!([1.25]));
+    assert_eq!(execution.read_coverage(), Some(BTreeMap::from([("xs_point".into(), 3)])));
+    let none = platform.run_case(&directory, 6, &sample, &AtomicBool::new(false), &FeedbackSelection::None);
+    assert!(none.observation.agree);
+    assert!(none.coverage_file.is_none() && none.perf_counters.is_empty());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn scheduler_launcher_resolves_the_elf_and_records_the_bundle_binaries() {
+    use std::os::unix::fs::PermissionsExt;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("output/fuzz-unit/scheduler-launch-{nonce}"));
+    let bundle = root.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let launcher = bundle.join("run-emu.sh");
+    let emu = bundle.join("emu");
+    let nemu = bundle.join("nemu.so");
+    std::fs::write(&launcher, "#!/bin/sh\nexec \"$(dirname \"$0\")/emu\" \"$@\"\n").unwrap();
+    std::fs::write(&emu, "#!/bin/sh\nprintf '%s\\n' \"$2\" \"$4\" \"$XIANGSHAN_DIFF_SO\"\nkill -TERM $$\n").unwrap();
+    for executable in [&launcher, &emu] {
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = root.join("launch-emu.py");
+    let elf = root.join("program.elf");
+    let observer = root.join("observer.so");
+    std::fs::write(&script, include_str!("../launch_emu.py")).unwrap();
+    for path in [&elf, &observer, &nemu] {
+        std::fs::write(path, "fixture").unwrap();
+    }
+    let output = Command::new("python3")
+        .arg(&script)
+        .arg(&launcher)
+        .arg("10")
+        .current_dir(&root)
+        .env("XIANGSHAN_DIFF_SO", &nemu)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(143));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}\n{}\n{}\n", elf.display(), observer.display(), nemu.display())
+    );
+    let evidence: Value =
+        serde_json::from_reader(std::fs::File::open(root.join("emu-execution.json")).unwrap()).unwrap();
+    assert_eq!(evidence, json!({"emu_path":emu,"nemu_path":nemu,"status":-15}));
+}
+
+#[test]
+fn scheduler_host_uses_declared_task_and_fetches_retained_artifacts() {
+    use crate::isarch::fuzz::campaign::tests::run_in_program_control_process;
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::scheduler_host_uses_declared_task_and_fetches_retained_artifacts"
+    )) {
+        return;
+    }
+    use super::{BuiltArtifact, EmuHost, HostSettings};
+    use std::sync::atomic::AtomicBool;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("output/testcase-l2l3/scheduler-unit-{nonce}"));
+    let scripts = root.join("scheduler/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let entry = scripts.join("run_remote.py");
+    std::fs::write(&entry,r#"import json,pathlib,sys
+args=sys.argv[1:]
+get=lambda key:args[args.index(key)+1]
+task=json.loads(pathlib.Path(get('--command-task')).read_text())
+assert task['cores']==4
+assert task['argv']==['/usr/bin/env','python3','./launch-emu.py','~/emu-bundle/run-emu.sh','100000']
+assert task['outputs']==['native-nemu-trace.jsonl','emu-execution.json']
+assert task['environment']['PAYLOAD_PC']=='0x50'
+assert task['environment']['ISLA_NEMU_TIMEOUT_SECS']=='120'
+assert task['links']['riscv64-nemu-interpreter-so']=='~/emu-bundle/riscv64-nemu-interpreter-so'
+assert get('--node')=='public-4090server'
+d=pathlib.Path(get('--run-dir'));d.mkdir()
+r=dict(job_id='a'*32,attempt_id='b'*32,node='public-4090server',return_code=0,execution_confirmed=True,elapsed_seconds=1.2,cancelled=False,error_count=0,problem=None)
+if d.parent.name.startswith('case-cancel'):
+ r=dict(job_id='a'*32,node='public-4090server' if d.parent.name.endswith('assigned') else None,
+        return_code=130,execution_confirmed=True,cancelled=True)
+(d/'results.jsonl').write_text(json.dumps(r)+'\n');(d/'ended.json').write_text('{"return_code":0}');(d/'summary.json').write_text('{"infrastructure":{"unresolved_attempts":[]}}')
+"#).unwrap();
+    std::fs::write(scripts.join("manage_data.py"),r#"import io,pathlib,sys,tarfile
+args=sys.argv[1:];p=pathlib.Path(args[args.index('--destination')+1])
+assert args[-1]=='fetch'
+with tarfile.open(p,'w:gz') as a:
+ for name,data in [('stdout.log',b'HIT GOOD TRAP at pc = 0x64\n'),('root/native-nemu-trace.jsonl',b'{"event":"step"}\n'),('root/emu-execution.json',b'{"emu_path":"/node/bundle/emu","nemu_path":"/node/bundle/nemu.so","status":0}\n')]:
+  info=tarfile.TarInfo('a'*32+'/attempt-'+'b'*32+'/work/'+name);info.size=len(data);a.addfile(info,io.BytesIO(data))
+"#).unwrap();
+    let directory = root.join("case");
+    std::fs::create_dir(&directory).unwrap();
+    let elf = directory.join("program.elf");
+    std::fs::write(&elf, "测试 ELF").unwrap();
+    let observer = root.join("observer.so");
+    std::fs::write(&observer, "测试观察器").unwrap();
+    let host = EmuHost::Scheduler {
+        entry,
+        config: root.join("nodes.conf"),
+        node: "public-4090server".into(),
+        bundle: "~/emu-bundle".into(),
+        cores: 4,
+    };
+    let settings = HostSettings { observer, max_cycles: 100_000, timeout: 120 };
+    let built = BuiltArtifact {
+        elf,
+        symbols: BTreeMap::from([
+            ("payload_ins".into(), 80),
+            ("good_trap_ins".into(), 100),
+            ("fail_memory_trap".into(), 104),
+            ("exit_end".into(), 108),
+        ]),
+        build_command: vec![],
+    };
+    let probe =
+        super::host::run(&host, &settings, &built, &json!({}), &directory, &AtomicBool::new(false), None).unwrap();
+    assert_eq!(probe.outcome.code(), Some(0));
+    assert_eq!(probe.elapsed, 1.2);
+    assert_eq!(
+        serde_json::to_value(probe.paths.unwrap()).unwrap(),
+        json!({"dut_path":"/node/bundle/emu","ref_path":"/node/bundle/nemu.so"})
+    );
+    assert_eq!(std::fs::read_to_string(directory.join("difftest.log")).unwrap(), "HIT GOOD TRAP at pc = 0x64\n");
+    assert!(directory.join("native-nemu-trace.jsonl").exists());
+    assert!(directory.join("scheduler-run/ended.json").exists());
+    assert!(directory.join("scheduler-artifacts.tar.gz").exists());
+    for name in ["case-cancel", "case-cancel-assigned"] {
+        let cancelled = root.join(name);
+        std::fs::create_dir(&cancelled).unwrap();
+        let probe =
+            super::host::run(&host, &settings, &built, &json!({}), &cancelled, &AtomicBool::new(false), None).unwrap();
+        assert!(probe.outcome.cancelled);
+        assert!(!cancelled.join("scheduler-artifacts.tar.gz").exists());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

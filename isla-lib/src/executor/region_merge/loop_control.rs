@@ -892,7 +892,6 @@ fn enabled<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) 
 pub(in crate::executor) fn controls<B: BV>(
     function: Name,
     body: &[Instr<Name, B>],
-    state: &TaskState<B>,
     shared: &SharedState<B>,
 ) -> Arc<[ControlSite]> {
     if !body.iter().enumerate().any(|(pc, instr)| match instr {
@@ -901,7 +900,7 @@ pub(in crate::executor) fn controls<B: BV>(
     }) {
         return Arc::from([]);
     }
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     let mut cache = shared.function_regions.lock().unwrap();
     cache
         .entry((function, true))
@@ -1198,7 +1197,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         }
         (None, index, params[index].1)
     } else {
-        sites = controls(function, body, state, shared);
+        sites = controls(function, body, shared);
         let Some((site, index, ty)) = sites.iter().find_map(|site| {
             let Source::Parameter(name) = site.source else { return None };
             if !site.entry_pure {
@@ -1293,10 +1292,8 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
     if frame.pending_loop_split.as_ref().is_some_and(|pending| pending.is_entry(frame)) {
         return Ok(None);
     }
-    let sites = frame
-        .loop_control_sites
-        .get_or_insert_with(|| controls(frame.function_name, frame.instrs, state, shared))
-        .clone();
+    let sites =
+        frame.loop_control_sites.get_or_insert_with(|| controls(frame.function_name, frame.instrs, shared)).clone();
     for site in sites.iter() {
         if let Source::Entry { pc, slots, iterations } = &site.source {
             if *pc != frame.pc {
@@ -1370,7 +1367,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
                 }
                 if !*site.order_supported.get_or_init(|| {
                     let Some((params, _, body)) = shared.functions.get(function) else { return false };
-                    let summaries = state.region_effect_summaries.get().expect("站点分析前已加载效应摘要");
+                    let summaries = shared.effect_summaries();
                     summaries.get(function).is_some_and(|effect| effect.effect <= primop::Effect::ReadsState)
                         && matches!(params.as_slice(), [(parameter, _)]
                             if crate::ir::regions::loop_control::proves_order(body, *parameter, fields, &shared.registers))

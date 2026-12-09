@@ -75,6 +75,25 @@ fn reads(solver: &Solver<B64>) -> Vec<(Name, Vec<Accessor>, Val<B64>, Option<smt
 }
 
 #[test]
+fn readonly_calls_share_one_effect_summary_across_tasks() {
+    let register = test_name(521);
+    let (function, shared, mut regs) = program(register, read_body(register));
+    regs.insert(register, false, UVal::Init(Val::Bits(B64::new(1, 2))));
+    let context = Context::new(Config::new());
+    let mut solver = Solver::new(&context);
+    let build_count = &region_summary::EFFECT_SUMMARY_BUILDS;
+    let before = build_count.get();
+
+    // 每次调用都建立独立的任务状态，模拟初始化任务与后续求解任务。
+    assert_eq!(call(function, &shared, &regs, &mut solver), Val::Bool(true));
+    assert_eq!(build_count.get() - before, 1);
+    assert_eq!(shared.effect_summaries()[&function].effect, primop::Effect::ReadsState);
+    assert_eq!(call(function, &shared, &regs, &mut solver), Val::Bool(true));
+    assert_eq!(call(function, &shared, &regs, &mut solver), Val::Bool(true));
+    assert_eq!(build_count.get() - before, 1);
+}
+
+#[test]
 fn memo_reuses_the_same_symbol_and_read_event_until_register_write() {
     let register = test_name(521);
     let (function, shared, mut regs) = program(register, read_body(register));

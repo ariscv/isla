@@ -18,6 +18,7 @@ use std::time::Instant;
 mod fast;
 
 pub struct ResidentPath<B: BV> {
+    pub clause_id: String,
     pub checkpoint: Checkpoint<B>,
     pub path: SamplePath<B>,
     pub records: MergeHistory<B>,

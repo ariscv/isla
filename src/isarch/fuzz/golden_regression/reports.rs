@@ -124,6 +124,7 @@ fn golden_difftest_oracle_and_reports_exact() {
             raw["sample_id"] = json!(index);
             let mut sample = example_sample();
             sample.sample_id = index as u64;
+            sample.clause_id = "LOAD".into();
             let exception = if index == 3 { "E_Load_Addr_Align" } else { "E_Load_Page_Fault" };
             sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
             "tuple#%bv64_%union zExceptionType0":{"bits":"0".repeat(64)},
@@ -222,6 +223,7 @@ fn golden_difftest_oracle_and_reports_exact() {
     let mut groups_by_sample = BTreeMap::new();
     for row in root_groups.as_array().unwrap() {
         let sample = row["representative"].as_u64().unwrap();
+        assert_eq!(row["clause_id"], "LOAD");
         let key = &row["key"];
         assert_eq!(key["direction"], "ref");
         assert_eq!(key["isla"]["trap"], key["ref"]["cause"]);
@@ -246,7 +248,7 @@ fn golden_difftest_oracle_and_reports_exact() {
     assert_eq!(groups.len(), 6);
     assert_eq!(counts, BTreeMap::from([(1, 1), (2, 1), (3, 1), (4, 2), (6, 1), (7, 1)]));
     let duplicate_group = groups.iter().find(|group| group["representative"] == 4).unwrap();
-    let key = json!({"target_class":{"scenario_config_id":"黄金回归","path_signature":123,"guard_vector":"0"},
+    let key = json!({"target_class":{"scenario_config_id":"黄金回归","clause_id":"LOAD","path_signature":123,"guard_vector":"0"},
         "fields":["cause"],"phase":"execute","elf_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0001",
         "outcome":["dut!=ref","cause",13,4,13,null]});
     assert_eq!(duplicate_group, &json!({"key":key,"count":2,"representative":4}));
@@ -266,7 +268,7 @@ fn golden_difftest_oracle_and_reports_exact() {
     let coverage: Value = read_json(&path.join("coverage.json"));
     assert_eq!(
         coverage,
-        json!([{"scene":"黄金回归","identity":{"scenario_config_id":"黄金回归","path_signature":123,"guard_vector":"0"},
+        json!([{"scene":"黄金回归","identity":{"scenario_config_id":"黄金回归","clause_id":"LOAD","path_signature":123,"guard_vector":"0"},
         "path_signature":123,"class_id":0,"operators":{"given":8},"hit":true}])
     );
     let transitions: Value = read_json(&path.join("transitions.json"));

@@ -1,5 +1,5 @@
 use super::*;
-use crate::isarch::isa::riscv::{PagingExtension, PagingIsa, RiscvReplayConfig as Platform};
+use crate::isarch::isa::riscv::{PagingExtension, PagingIsa, Riscv64Isa, RiscvPte, RiscvReplayConfig as Platform};
 use isla_lib::executor::samples::MemoryCell;
 
 fn bits(value: u64, width: usize) -> Value {
@@ -29,6 +29,7 @@ fn sample(mode: u64, va: u64, ptes_and_data: &[(u64, u64)], exception: Option<&s
         None => json!({"ctor":"Retire_Success","value":{"unit":true}}),
     };
     Sample {
+        clause_id: String::new(),
         terminal: Default::default(),
         schema_version: 1,
         sample_id: 0,
@@ -148,7 +149,6 @@ fn extract_sv39_sv48_with_eleven_pma_attributes() {
         assert_eq!(feature.identity, identity);
         assert_eq!(feature.potential, potential);
         assert_eq!(feature.buckets, buckets.split_whitespace().map(str::to_owned).collect());
-        assert!(feature.mismatch.is_none());
     }
 }
 
@@ -350,4 +350,22 @@ fn extract_wraps_tail_page_after_highest_virtual_address() {
     assert_eq!(feature.potential, 66);
     assert!(feature.buckets.contains(r#"[4,"R",0]"#));
     assert!(feature.buckets.contains(r#"[4,"R",1]"#));
+}
+
+#[test]
+fn unified_selection_counts_only_new_coverage() {
+    let mut off = FeedbackState::new(&FeedbackSelection::None);
+    let feature = Feature::example("0", "bucket");
+    let hits = BTreeMap::from([("point".into(), 5)]);
+    let perf = BTreeMap::from([("cycles".into(), 3)]);
+    assert!(off.model.is_none() && off.verilator.is_none() && off.dut_perf.is_none());
+    assert_eq!(off.record(Some(&feature), Some(&hits), Some(&perf)), 0);
+    let mut state = FeedbackState::new(&"model_semantic,verilator_cov".parse().unwrap());
+    assert!(state.model.is_some() && state.verilator.is_some() && state.dut_perf.is_none());
+    assert_eq!(state.record(None, Some(&hits), None), 1);
+    assert_eq!(state.record(None, Some(&BTreeMap::from([("point".into(), 1)])), None), 0);
+    assert_eq!(state.verilator.unwrap().hits["point"], 6);
+    let mut metrics = PerfMetrics::default();
+    assert_eq!(metrics.record(&perf), 0);
+    assert_eq!(metrics.snapshot()["counters"]["cycles"], 3);
 }

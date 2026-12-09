@@ -60,7 +60,7 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     if differing.is_empty() {
         return Ok(None);
     }
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     let Some((suffix, join)) = with_function_regions(frame, shared, summaries, true, |analysis| {
         let live: Vec<_> = differing.iter().copied().filter(|&name| !analysis.slot_unused_at(start, name)).collect();
         if live.is_empty() {

@@ -121,13 +121,13 @@ fn elf_checks_halfword_layout_and_excludes_payload_jalr() {
     std::fs::create_dir(&directory).unwrap();
     let tools = BuildTools::Gcc("riscv64-unknown-elf-gcc".into());
     let jalr = case("xiangshan", &[0x67, 0x80, 0, 0]);
-    let artifact = build_elf(&runner.emit_case(&jalr).unwrap(), &tools, &directory).unwrap();
+    let artifact = build_elf(&runner.emit_case(&jalr).unwrap(), &tools, &directory, None).unwrap();
     assert_eq!(artifact.symbols["payload_ins"], 0x80001000);
     assert_eq!(artifact.symbols["after_test"], 0x80001004);
     runner.verify_elf(&artifact, &jalr).unwrap();
 
     let generated = case("xiangshan", &[0x85, 0]);
-    let artifact = build_elf(&runner.emit_case(&generated).unwrap(), &tools, &directory).unwrap();
+    let artifact = build_elf(&runner.emit_case(&generated).unwrap(), &tools, &directory, None).unwrap();
     assert_eq!(artifact.symbols["payload_ins"], 0x80001000);
     assert_eq!(artifact.symbols["after_test"], 0x80001002);
     runner.verify_elf(&artifact, &generated).unwrap();
@@ -208,20 +208,20 @@ fn both_elf_verifiers_reject_bypassed_witness_and_changed_landing_ecall() {
             checks: Default::default(),
         };
         let prepared = runner.emit_case(&generated).unwrap();
-        let built = build_elf(&prepared, &tools, &directory).unwrap();
+        let built = build_elf(&prepared, &tools, &directory, None).unwrap();
         runner.verify_elf(&built, &generated).unwrap();
         let bypass = prepared.assembly.replace("after_test:\n    j capture_retired", "after_test:\n    j witnessed");
         assert_ne!(prepared.assembly, bypass);
         let mut changed = runner.emit_case(&generated).unwrap();
         changed.assembly = bypass;
-        let built = build_elf(&changed, &tools, &directory).unwrap();
+        let built = build_elf(&changed, &tools, &directory, None).unwrap();
         assert!(runner.verify_elf(&built, &generated).is_err(), "{name}");
         for (original, replacement) in
             [(".4byte 0x00000073", ".4byte 0x00000013"), (".dword 0x80200002", ".dword 0x80200006")]
         {
             let mut changed = runner.emit_case(&generated).unwrap();
             changed.assembly = changed.assembly.replace(original, replacement);
-            let built = build_elf(&changed, &tools, &directory).unwrap();
+            let built = build_elf(&changed, &tools, &directory, None).unwrap();
             assert_eq!(
                 runner.verify_elf(&built, &generated).unwrap_err(),
                 "ELF 跳转目标地址或 ecall 指令不一致",

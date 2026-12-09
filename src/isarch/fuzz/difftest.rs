@@ -1,9 +1,16 @@
 //! 有界差分执行池；默认直接执行 Rust 构建与判定，取消时清理进程树。
-use super::platform::Platform;
+use super::{
+    feedback::FeedbackSelection,
+    platform::{runners::feedback::read_dat, DifftestObservation, Platform},
+};
 use crossbeam::channel::{RecvTimeoutError, Select};
 use isla_lib::executor::{program_control, samples::Sample};
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(test)]
+use serde_json::Value;
 use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -26,10 +33,14 @@ impl Selection {
         self.workers
     }
 
-    pub(super) fn start(self, output: &std::path::Path) -> DifftestExecutor {
+    pub(super) fn supported_feedback(&self) -> Vec<&'static str> {
+        self.platform.supported_feedback()
+    }
+
+    pub(super) fn start(self, output: &Path, feedback: FeedbackSelection) -> DifftestExecutor {
         let output = output.join("difftest");
         DifftestExecutor::spawn(self.workers, move |index, sample, stop| {
-            self.platform.run_case(&output, index, sample, stop)
+            self.platform.run_case(&output, index, sample, stop, &feedback)
         })
     }
 
@@ -63,9 +74,45 @@ impl Drop for CampaignCancellation {
     }
 }
 
+#[derive(Debug)]
+pub struct ExecutionResult {
+    pub submit_index: usize,
+    pub observation: DifftestObservation,
+    pub coverage_file: Option<PathBuf>,
+    pub perf_counters: BTreeMap<String, u64>,
+}
+
+impl ExecutionResult {
+    pub fn new(submit_index: usize, observation: DifftestObservation) -> Self {
+        Self { submit_index, observation, coverage_file: None, perf_counters: BTreeMap::new() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_json(submit_index: usize, observation: Value) -> Self {
+        Self::new(submit_index, serde_json::from_value(observation).expect("差分观测协议无效"))
+    }
+
+    pub(super) fn read_coverage(&mut self) -> Option<BTreeMap<String, u64>> {
+        let path = self.coverage_file.take()?;
+        assert!(path.is_absolute());
+        if self.observation.status == super::platform::observation::RunStatus::Cancelled && !path.exists() {
+            return None;
+        }
+        match read_dat(&path) {
+            Ok(points) => Some(points),
+            Err(error) => {
+                self.observation.evidence.insert("coverage_errors".into(), json!([{"path":path,"error":error}]));
+                None
+            }
+        }
+    }
+}
+
+pub(super) type WorkerCompletion = (usize, std::thread::Result<ExecutionResult>);
+
 pub struct DifftestExecutor {
     input: Option<crossbeam::channel::Sender<(usize, Sample)>>,
-    output: crossbeam::channel::Receiver<(usize, Value)>,
+    output: crossbeam::channel::Receiver<WorkerCompletion>,
     pending: usize,
     stop: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
@@ -78,7 +125,10 @@ impl DifftestExecutor {
         self.cancellation.reason()
     }
 
-    fn spawn(workers: usize, run: impl Fn(usize, &Sample, &AtomicBool) -> Value + Send + Sync + 'static) -> Self {
+    fn spawn(
+        workers: usize,
+        run: impl Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static,
+    ) -> Self {
         assert!(workers > 0);
         let run = Arc::new(run);
         let cancellation = CampaignCancellation::new();
@@ -100,18 +150,12 @@ impl DifftestExecutor {
                     for (index, sample) in input_rx {
                         let result =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(index, &sample, &stop)));
-                        match result {
-                            Ok(result) => {
-                                if output_tx.send((index, result)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                stop.store(true, Ordering::SeqCst);
-                                if output_tx.send((index, json!({"internal_error":true}))).is_err() {
-                                    break;
-                                }
-                            }
+                        if result.is_err() {
+                            stop.store(true, Ordering::SeqCst);
+                            program_control::cancel_internal();
+                        }
+                        if output_tx.send((index, result)).is_err() {
+                            break;
                         }
                     }
                 })
@@ -129,6 +173,10 @@ impl DifftestExecutor {
         true
     }
 
+    pub(super) fn cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
     pub fn pending(&self) -> usize {
         self.pending
     }
@@ -137,18 +185,17 @@ impl DifftestExecutor {
         select.recv(&self.output)
     }
 
-    pub fn try_recv(&mut self) -> Option<(usize, Value)> {
+    pub fn try_recv(&mut self) -> Option<WorkerCompletion> {
         self.recv_timeout(Duration::ZERO)
     }
 
-    pub fn recv_timeout(&mut self, timeout: Duration) -> Option<(usize, Value)> {
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Option<WorkerCompletion> {
         if self.pending == 0 {
             return None;
         }
         match self.output.recv_timeout(timeout) {
             Ok(result) => {
                 self.pending -= 1;
-                assert_ne!(result.1["internal_error"], true, "硬件 worker 内部不变量违反");
                 Some(result)
             }
             Err(RecvTimeoutError::Timeout) => None,
@@ -170,4 +217,4 @@ impl Drop for DifftestExecutor {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

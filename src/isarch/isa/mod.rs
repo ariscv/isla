@@ -8,6 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 pub trait SampleCodec {
     fn generate_case(&self, sample: &Sample) -> Result<GeneratedCase, CaseGenerationError>;
     fn expected_outcome(&self, sample: &Sample) -> Result<ExpectedOutcome, CaseGenerationError>;
+
+    fn corpus_fixed_lists(&self) -> &[&str] {
+        &[]
+    }
+
+    fn corpus_ignored_registers(&self) -> &[&str] {
+        &[]
+    }
 }
 
 pub trait FeedbackExtractor {

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 const CLOSING: i32 = -3;
 const INACTIVE: i32 = -2;
 const TIMEOUT: i32 = -1;
+const INTERNAL_ERROR: i32 = -3;
 const RUNNING: i32 = 0;
 static STATE: AtomicI32 = AtomicI32::new(INACTIVE);
 static NOTIFICATION: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
@@ -56,9 +57,14 @@ pub fn active() -> bool {
     !matches!(STATE.load(Ordering::Relaxed), INACTIVE | CLOSING)
 }
 
+pub fn cancel_internal() {
+    request(INTERNAL_ERROR);
+}
+
 pub fn reason() -> Option<&'static str> {
     match STATE.load(Ordering::SeqCst) {
         TIMEOUT => Some("program-timeout"),
+        INTERNAL_ERROR => Some("internal-error"),
         libc::SIGINT => Some("SIGINT"),
         libc::SIGTERM => Some("SIGTERM"),
         _ => None,
@@ -187,10 +193,34 @@ pub(crate) fn checks_enabled() -> bool {
 
 pub fn stopping() -> bool {
     let stop = checks_enabled() && reason().is_some();
+    #[cfg(test)]
+    let stop = stop
+        || TEST_STOP_AFTER.with(|remaining| match remaining.get() {
+            Some(0) => true,
+            Some(left) => {
+                remaining.set(Some(left - 1));
+                false
+            }
+            None => false,
+        });
     if stop {
         INTERRUPTED.set(true);
     }
     stop
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STOP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn stop_after_checks<T>(checks: usize, run: impl FnOnce() -> T) -> T {
+    let _scope = CheckScope::enter(true);
+    assert_eq!(TEST_STOP_AFTER.replace(Some(checks)), None);
+    let result = run();
+    TEST_STOP_AFTER.set(None);
+    result
 }
 
 // 信号可能恰好在调用完成后送达。只将实际放弃过计算的任务改为 ProgramStopped。
