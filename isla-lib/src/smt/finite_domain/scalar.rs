@@ -819,53 +819,114 @@ impl<B: BV> Solver<'_, B> {
 
 // 第二项是有符号表示所需位数的上界。每个定义只合并直接操作数的摘要。
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Debug)]
 pub(crate) struct ScalarLayout {
     width: u32,
     signed_bits: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::smt) enum UnresolvedLayout {
+    Absent,
+    Dynamic,
+}
+
 impl ScalarLayout {
-    pub(super) fn full(width: u32) -> Self {
+    pub(in crate::smt) fn full(width: u32) -> Self {
         Self { width, signed_bits: width }
     }
 
     pub(super) fn definition(exp: &Exp<Sym>, known: &ahash::AHashMap<Sym, Self>) -> Option<Self> {
+        Self::evaluate(exp, &|sym| known.get(&sym).copied().ok_or(()), ()).ok()
+    }
+
+    pub(in crate::smt) fn static_definition(exp: &Exp<Sym>) -> Result<Self, UnresolvedLayout> {
+        Self::evaluate(exp, &|_| Err(UnresolvedLayout::Dynamic), UnresolvedLayout::Absent)
+    }
+
+    fn evaluate<E: Copy + Eq>(exp: &Exp<Sym>, lookup: &impl Fn(Sym) -> Result<Self, E>, absent: E) -> Result<Self, E> {
         use Exp::*;
-        let child = |e| Self::definition(e, known);
+        let child = |e| Self::evaluate(e, lookup, absent);
         match exp {
-            Var(sym) => known.get(sym).copied(),
+            Var(sym) => lookup(*sym),
             Bits(_) | Bits64(_) => {
                 let width = match exp {
-                    Bits(bits) => u32::try_from(bits.len()).ok()?,
+                    Bits(bits) => u32::try_from(bits.len()).map_err(|_| absent)?,
                     Bits64(bits) => bits.len(),
                     _ => unreachable!(),
                 };
                 let signed_bits =
                     signed(exp).map_or(width, |n| 129 - if n < 0 { n.leading_ones() } else { n.leading_zeros() });
-                Some(Self { width, signed_bits })
+                Ok(Self { width, signed_bits })
             }
             SignExtend(n, x) | ZeroExtend(n, x) => {
                 let x = child(x)?;
-                let width = x.width.checked_add(*n)?;
+                let width = x.width.checked_add(*n).ok_or(absent)?;
                 let signed_bits =
                     if matches!(exp, SignExtend(..)) { x.signed_bits } else { x.width.saturating_add(1).min(width) };
-                Some(Self { width, signed_bits })
+                Ok(Self { width, signed_bits })
             }
-            Extract(hi, lo, _) => Some(Self::full(hi - lo + 1)),
+            Extract(hi, lo, _) => Ok(Self::full(hi - lo + 1)),
             Ite(_, a, b) | Bvmul(a, b) | Bvadd(a, b) | Bvsub(a, b) => {
-                let a = child(a)?;
+                let a = child(a);
+                // 任一值臂确定无布局时，另一值臂即使依赖绑定也不能产生结果。
+                if matches!(a, Err(reason) if reason == absent) {
+                    return a;
+                }
                 let b = child(b)?;
+                let a = a?;
                 let max = a.signed_bits.max(b.signed_bits);
                 let signed_bits = match exp {
                     Ite(..) => max,
                     Bvmul(..) => a.signed_bits.saturating_add(b.signed_bits),
                     _ => max.saturating_add(1),
                 };
-                Some(Self { width: a.width, signed_bits: signed_bits.min(a.width) })
+                Ok(Self { width: a.width, signed_bits: signed_bits.min(a.width) })
             }
-            _ => None,
+            _ => Err(absent),
         }
     }
+}
+
+#[cfg(test)]
+impl PrefixIndex<'_> {
+    pub(in crate::smt) fn test_layout(&self, sym: Sym) -> Option<(u32, u32)> {
+        self.layouts.get(&sym).map(|layout| (layout.width, layout.signed_bits))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn static_scalar_layout_matches_definition_rules() {
+    use Exp::*;
+    use UnresolvedLayout::{Absent, Dynamic};
+    let input = Sym::from_u32(0);
+    let boxed = Box::new;
+    let bits = |value| boxed(bits64(value, 8));
+    let layouts = ahash::AHashMap::from_iter([(input, ScalarLayout { width: 8, signed_bits: 3 })]);
+    let fixed = |width, signed_bits| ScalarLayout { width, signed_bits };
+    for (exp, frozen, active) in [
+        (Extract(5, 2, boxed(Var(input))), Ok(fixed(4, 4)), Some(fixed(4, 4))),
+        (Ite(boxed(Var(input)), bits(0), bits(5)), Ok(fixed(8, 4)), Some(fixed(8, 4))),
+        (Ite(boxed(Bool(true)), bits(0), boxed(Var(input))), Err(Dynamic), Some(fixed(8, 3))),
+        (Ite(boxed(Bool(true)), boxed(Var(input)), boxed(Bool(false))), Err(Absent), None),
+        (Concat(boxed(Var(input)), bits(1)), Err(Absent), None),
+        (Bvand(bits(1), boxed(Var(input))), Err(Absent), None),
+        (ZeroExtend(8, bits(1)), Ok(fixed(16, 9)), Some(fixed(16, 9))),
+        (SignExtend(8, bits(255)), Ok(fixed(16, 1)), Some(fixed(16, 1))),
+        (ZeroExtend(u32::MAX, bits(1)), Err(Absent), None),
+        (Bvadd(bits(2), bits(5)), Ok(fixed(8, 5)), Some(fixed(8, 5))),
+        (Bvsub(boxed(Var(input)), bits(1)), Err(Dynamic), Some(fixed(8, 4))),
+        (Bvmul(bits(3), bits(7)), Ok(fixed(8, 7)), Some(fixed(8, 7))),
+        (Var(input), Err(Dynamic), Some(fixed(8, 3))),
+        (Bits(vec![true; 128]), Ok(fixed(128, 1)), Some(fixed(128, 1))),
+        (Bool(true), Err(Absent), None),
+    ] {
+        assert_eq!(ScalarLayout::static_definition(&exp), frozen, "{exp:?}");
+        assert_eq!(ScalarLayout::definition(&exp, &layouts), active, "{exp:?}");
+    }
+    assert_eq!(ScalarLayout::definition(&Var(input), &Default::default()), None);
 }
 
 #[cfg(test)]

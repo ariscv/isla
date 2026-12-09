@@ -4018,7 +4018,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &mut self,
         def: &Def,
         info: SourceLoc,
-        entry: Option<(arm_replay::EntryExpression<'_>, &mut join_selection::EntrySelectorIndex<'ctx>)>,
+        entry: Option<(arm_replay::EntryExpression, &mut join_selection::EntrySelectorIndex<'ctx>)>,
     ) {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::Definitions,
@@ -4034,7 +4034,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
                     let mut metadata = self.decls[&symbol].join.clone();
                     if let Some((entry, _)) = &entry {
-                        let frozen = entry.direct_inputs.contains(&symbol).then(|| self.frozen_choice_operand(symbol));
+                        let frozen = entry.self_references.then(|| self.frozen_choice_operand(symbol));
                         metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
                     } else {
                         metadata.set_guard_relation(self.choice_guard(guard));
@@ -4114,7 +4114,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
                 let binding = if let Some((entry, selector_index)) = entry {
-                    let previous = self.decls.contains_key(v) && entry.direct_inputs.contains(v);
+                    let previous = entry.self_references && self.decls.contains_key(v);
                     let frozen = previous.then(|| self.frozen_choice_operand(*v));
                     let rebinding =
                         frozen.as_ref().map(|operand| arm_replay::EntryRebinding::Constant(*v, operand.native.clone()));
@@ -4429,7 +4429,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn add_event_internal(
         &mut self,
         event: &Event<B>,
-        entry: Option<(arm_replay::EntryExpression<'_>, &mut join_selection::EntrySelectorIndex<'ctx>)>,
+        entry: Option<(arm_replay::EntryExpression, &mut join_selection::EntrySelectorIndex<'ctx>)>,
     ) {
         if let Event::Smt(def, attrs, info) = event {
             #[cfg(test)]

@@ -4,7 +4,7 @@ use std::any::Any;
 use std::cell::OnceCell;
 use std::ops::Deref;
 
-use finite_domain::DefinitionInputs;
+use finite_domain::{DefinitionInputs, ScalarLayout, UnresolvedLayout};
 
 #[derive(Clone)]
 pub(super) struct EntryExp {
@@ -49,19 +49,24 @@ pub(super) enum JoinReplayShape {
     ComplexGuard,
 }
 
-pub(super) struct EntryExpression<'a> {
+pub(super) struct EntryExpression {
     pub(super) exp: EntryExp,
     pub(super) has_floating_point: bool,
-    pub(super) direct_inputs: &'a [Sym],
+    pub(super) self_references: bool,
     pub(super) join_shape: JoinReplayShape,
     pub(super) guard_symbol: Sym,
 }
 
+pub(super) struct ReplayDefinition {
+    pub(super) inputs: DefinitionInputs,
+    pub(super) layout: Result<ScalarLayout, UnresolvedLayout>,
+}
+
 #[derive(Debug)]
 struct EventReplayMeta {
-    input_start: usize,
     input_end: usize,
-    has_floating_point: bool,
+    layout: ScalarLayout,
+    flags: u8,
     join_shape: JoinReplayShape,
     // 只在 VariableGuard 时读取。
     guard_symbol: Sym,
@@ -69,6 +74,30 @@ struct EventReplayMeta {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<EventReplayMeta>() == 24);
+
+impl EventReplayMeta {
+    const FLOATING_POINT: u8 = 1 << 0;
+    const SELF_REFERENCES: u8 = 1 << 1;
+    const FIXED_LAYOUT: u8 = 1 << 2;
+    const DYNAMIC_LAYOUT: u8 = 1 << 3;
+
+    fn has_floating_point(&self) -> bool {
+        self.flags & Self::FLOATING_POINT != 0
+    }
+
+    fn self_references(&self) -> bool {
+        self.flags & Self::SELF_REFERENCES != 0
+    }
+
+    fn definition_layout(&self) -> Result<ScalarLayout, UnresolvedLayout> {
+        match self.flags & (Self::FIXED_LAYOUT | Self::DYNAMIC_LAYOUT) {
+            0 => Err(UnresolvedLayout::Absent),
+            Self::FIXED_LAYOUT => Ok(self.layout),
+            Self::DYNAMIC_LAYOUT => Err(UnresolvedLayout::Dynamic),
+            _ => unreachable!("标量布局标签必须互斥"),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct TraceHeadReplayCache {
@@ -82,11 +111,12 @@ impl TraceHeadReplayCache {
         let mut seen = ahash::AHashSet::new();
         let events = events
             .map(|event| {
-                let input_start = inputs.len();
                 let mut join_shape = JoinReplayShape::None;
                 let mut guard_symbol = Sym::from_u32(0);
+                let mut flags = 0;
+                let mut layout = ScalarLayout::full(0);
                 let has_floating_point = match event {
-                    Event::Smt(Def::DefineConst(_, exp), attrs, _) => {
+                    Event::Smt(Def::DefineConst(output, exp), attrs, _) => {
                         use Exp::*;
                         join_shape = match exp {
                             Var(symbol) if attrs.is_join_choice() => {
@@ -108,10 +138,19 @@ impl TraceHeadReplayCache {
                             }
                             _ => JoinReplayShape::None,
                         };
-                        Some(exp)
+                        match ScalarLayout::static_definition(exp) {
+                            Ok(fixed) => {
+                                layout = fixed;
+                                flags |= EventReplayMeta::FIXED_LAYOUT;
+                            }
+                            Err(UnresolvedLayout::Dynamic) => flags |= EventReplayMeta::DYNAMIC_LAYOUT,
+                            Err(UnresolvedLayout::Absent) => (),
+                        }
+                        Some((exp, Some(*output)))
                     }
                     Event::Smt(Def::Assert(exp), attrs, _) if attrs.is_abbreviation() => {
-                        Some(abbreviation_parts(exp).1)
+                        let (output, value) = abbreviation_parts(exp);
+                        Some((value, attrs.is_guard_abbreviation().then_some(output)))
                     }
                     _ => None,
                 }
@@ -120,11 +159,14 @@ impl TraceHeadReplayCache {
                         Event::Smt(Def::Assert(exp), ..) => exp.subexpressions().any(Exp::is_floating_point_operation),
                         _ => false,
                     },
-                    |exp| {
+                    |(exp, output)| {
                         let mut has_floating_point = false;
                         for term in exp.subexpressions() {
                             has_floating_point |= term.is_floating_point_operation();
                             if let Exp::Var(input) = term {
+                                if Some(*input) == output {
+                                    flags |= EventReplayMeta::SELF_REFERENCES;
+                                }
                                 if seen.insert(*input) {
                                     inputs.push(*input);
                                 }
@@ -134,8 +176,11 @@ impl TraceHeadReplayCache {
                         has_floating_point
                     },
                 );
+                if has_floating_point {
+                    flags |= EventReplayMeta::FLOATING_POINT;
+                }
                 let input_end = inputs.len();
-                EventReplayMeta { input_start, input_end, has_floating_point, join_shape, guard_symbol }
+                EventReplayMeta { input_end, layout, flags, join_shape, guard_symbol }
             })
             .collect();
         Self { events, inputs: inputs.into() }
@@ -145,48 +190,54 @@ impl TraceHeadReplayCache {
         self.events.capacity() * mem::size_of::<EventReplayMeta>() + mem::size_of_val(self.inputs.as_ref())
     }
 
+    fn input_range(&self, index: usize) -> std::ops::Range<usize> {
+        // 投影保留源事件的编号，上一条源事件的累计终点仍是本事件的起点。
+        let start = if index == 0 { 0 } else { self.events[index - 1].input_end };
+        start..self.events[index].input_end
+    }
+
     /// 调用方保证每个事件的编号与缓存对应，且同一编号的 owner 保活该事件。
     unsafe fn replay<'a, B: 'a>(
         &'a self,
         mut owner: impl FnMut(usize) -> Arc<dyn Any + Send + Sync>,
         events: impl Iterator<Item = (usize, &'a Event<B>)>,
-        append: &mut impl FnMut(&Event<B>, Option<EntryExpression<'_>>, Option<DefinitionInputs>),
+        append: &mut impl FnMut(&Event<B>, Option<EntryExpression>, Option<ReplayDefinition>),
     ) {
         let cached_inputs = OnceCell::new();
         for (index, event) in events {
-            let (entry, inputs) = match event {
+            let (entry, definition) = match event {
                 Event::Smt(Def::DefineConst(_, exp) | Def::Assert(exp), ..) => {
                     let meta = &self.events[index];
                     let exp = EntryExp { owner: owner(index), exp };
-                    let range = meta.input_start..meta.input_end;
-                    let direct_inputs = &self.inputs[range.clone()];
-                    let inputs = match event {
+                    let definition = match event {
                         Event::Smt(Def::DefineConst(..), ..) => true,
                         Event::Smt(Def::Assert(_), attrs, _) => attrs.is_value_abbreviation(),
                         _ => unreachable!(),
                     }
                     .then(|| {
-                        if range.is_empty() {
+                        let range = self.input_range(index);
+                        let inputs = if range.is_empty() {
                             DefinitionInputs::Local(Box::default())
                         } else {
                             let symbols = Rc::clone(cached_inputs.get_or_init(|| Rc::new(Arc::clone(&self.inputs))));
                             DefinitionInputs::Replay { symbols, range }
-                        }
+                        };
+                        ReplayDefinition { inputs, layout: meta.definition_layout() }
                     });
                     (
                         Some(EntryExpression {
                             exp,
-                            has_floating_point: meta.has_floating_point,
-                            direct_inputs,
+                            has_floating_point: meta.has_floating_point(),
+                            self_references: meta.self_references(),
                             join_shape: meta.join_shape,
                             guard_symbol: meta.guard_symbol,
                         }),
-                        inputs,
+                        definition,
                     )
                 }
                 _ => (None, None),
             };
-            append(event, entry, inputs);
+            append(event, entry, definition);
         }
     }
 }
@@ -207,7 +258,7 @@ impl<B: BV> ReplayBlock<'_, B> {
     fn replay(
         self,
         start: usize,
-        append: &mut impl FnMut(&Event<B>, Option<EntryExpression<'_>>, Option<DefinitionInputs>),
+        append: &mut impl FnMut(&Event<B>, Option<EntryExpression>, Option<ReplayDefinition>),
     ) {
         match self {
             Self::Head(head) => {
@@ -601,7 +652,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         for (index, trace) in new.iter().enumerate().skip(segment) {
             let mut i = if index == segment { offset } else { 0 };
             let mut start = i;
-            let mut append = |event: &Event<B>, entry: Option<EntryExpression<'_>>, inputs| {
+            let mut append = |event: &Event<B>, entry: Option<EntryExpression>, definition| {
                 #[cfg(feature = "smtperf")]
                 let (edges, binding) = {
                     let perf = &solver.performance_info;
@@ -620,7 +671,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
                     self.performance_undo.push(PerformanceUndo { event: self.marks.len(), edges, binding });
                 }
                 if let Some(prefix) = &mut solver.finite_prefix {
-                    prefix.push(index, i, event, trace_events.as_ref().unwrap(), &[], inputs);
+                    prefix.push(index, i, event, trace_events.as_ref().unwrap(), &[], definition);
                 }
                 self.marks.push(Mark {
                     declarations: solver.declaration_undo.len(),
@@ -808,6 +859,155 @@ mod tests {
         assert_eq!(count, 0);
         check_rewound(solver);
         replay.finish();
+    }
+
+    #[test]
+    fn projected_layouts_use_active_bindings_and_source_input_ranges() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut parent = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let input = parent.fresh();
+        let condition = parent.declare_const(Ty::Bool, info);
+        let skipped = parent.fresh();
+        let dynamic = parent.fresh();
+        let fixed = parent.fresh();
+        let absent = parent.fresh();
+        let base = parent.arm_entry_checkpoint();
+        let define = |sym, exp| Event::Smt(Def::DefineConst(sym, exp), DefAttrs::default(), info);
+        let events = [
+            Arc::new(define(skipped, Var(condition))),
+            Arc::new(define(dynamic, SignExtend(8, Box::new(Var(input))))),
+            Arc::new(define(fixed, Extract(5, 2, Box::new(Var(input))))),
+            Arc::new(define(absent, Concat(Box::new(Var(input)), Box::new(Var(input))))),
+        ];
+        let projection = error_snapshot::SnapshotBlocks::default().project(&events, &[0b1110]).unwrap();
+        let point = |literal| {
+            let mut trace = Trace::new();
+            trace.checkpoints = base.num;
+            trace.set_tail(Arc::clone(&base.trace));
+            trace.push_event(if literal {
+                define(input, bits64(7, 8))
+            } else {
+                Event::Smt(Def::DeclareConst(input, Ty::BitVec(8)), DefAttrs::default(), info)
+            });
+            let prefix = trace.checkpoint(base.next_var);
+            let mut trace = Trace::new();
+            trace.checkpoints = prefix.num;
+            trace.set_tail(prefix.trace);
+            trace.set_projected(Some(Arc::clone(&projection)));
+            trace.checkpoint(base.next_var)
+        };
+        let mut replay = ArmReplay::new(&ctx);
+        for (point, count, expected) in [(point(true), 5, Some((16, 4))), (point(false), 4, Some((16, 8)))] {
+            let (solver, appended) = replay.restore(point);
+            assert_eq!(appended, count);
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(index.test_layout(dynamic), expected);
+            assert_eq!(index.test_layout(fixed), Some((4, 4)));
+            assert_eq!(index.test_layout(absent), None);
+            assert_eq!(index.test_inputs(skipped), None);
+            assert_eq!(index.test_inputs(dynamic), Some(&[input][..]));
+            assert_eq!(index.test_inputs(fixed), Some(&[input][..]));
+            assert_eq!(index.test_inputs(absent), Some(&[input][..]));
+            assert_eq!(index.test_users(input), [absent, fixed, dynamic]);
+            assert_eq!(index.test_users(condition), []);
+            replay.finish();
+        }
+    }
+
+    #[test]
+    fn replay_layouts_preserve_first_bindings_during_rebinding_and_rewind() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut parent = Solver::<B64>::new(&ctx);
+        let fixed = parent.fresh();
+        let absent = parent.fresh();
+        let base = parent.arm_entry_checkpoint();
+        parent.add(Def::DefineConst(fixed, bits64(1, 8)));
+        parent.add(Def::DefineConst(absent, Bool(false)));
+        let first = parent.arm_entry_checkpoint();
+        parent.add(Def::DefineConst(fixed, Bool(true)));
+        parent.add(Def::DefineConst(absent, bits64(7, 8)));
+        let rebound = parent.arm_entry_checkpoint();
+        let mut replay = ArmReplay::new(&ctx);
+        for (point, count, expected) in
+            [(first.clone(), 2, Some((8, 2))), (rebound, 2, Some((8, 2))), (first, 0, Some((8, 2))), (base, 0, None)]
+        {
+            let (solver, appended) = replay.restore(point);
+            assert_eq!(appended, count);
+            let index = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(index.test_layout(fixed), expected);
+            assert_eq!(index.test_layout(absent), None);
+            replay.finish();
+        }
+    }
+
+    #[test]
+    fn replay_self_reference_freezes_only_the_old_operand() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut parent = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let first = parent.define_const(bits64(3, 8), info);
+        let output = parent.define_const(bits64(2, 8), info);
+        let base = parent.arm_entry_checkpoint();
+        parent.add(Def::DefineConst(output, Var(first)));
+        let non_self = parent.arm_entry_checkpoint();
+        parent.add(Def::DefineConst(output, Var(output)));
+        let bare = parent.arm_entry_checkpoint();
+        parent.add(Def::DefineConst(output, Bvadd(Box::new(Var(output)), Box::new(bits64(4, 8)))));
+        let nested = parent.arm_entry_checkpoint();
+        let mut replay = ArmReplay::new(&ctx);
+        for (point, count, self_references, value) in [
+            (base.clone(), 2, false, 2),
+            (non_self, 1, false, 3),
+            (bare, 1, true, 3),
+            (nested, 1, true, 7),
+            (base, 0, false, 2),
+        ] {
+            let head = point.trace().as_ref().unwrap().sealed_head.as_ref().unwrap().clone();
+            let (solver, appended) = replay.restore(point);
+            assert_eq!(appended, count);
+            let cache = head.replay_cache.get().unwrap();
+            assert_eq!(cache.events.last().unwrap().self_references(), self_references);
+            assert_eq!(solver.structural_i128(first), Some(3));
+            assert_eq!(solver.structural_i128(output), Some(value));
+            replay.finish();
+        }
+    }
+
+    #[test]
+    fn replay_self_referencing_guard_abbreviation_uses_old_ast_after_rewind() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut parent = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let guard = parent.define_const(Bool(false), info);
+        let base = parent.arm_entry_checkpoint();
+        parent.add_event(Event::Smt(
+            Def::Assert(Eq(Box::new(Var(guard)), Box::new(Not(Box::new(Var(guard)))))),
+            DefAttrs { attrs: 16 },
+            info,
+        ));
+        let left = parent.arm_entry_checkpoint();
+        let mut sibling = Solver::<B64>::from_checkpoint(&ctx, base.clone());
+        sibling.add(Def::DefineConst(guard, Bool(true)));
+        let right = sibling.arm_entry_checkpoint();
+        let head = left.trace().as_ref().unwrap().sealed_head.as_ref().unwrap().clone();
+        let mut replay = ArmReplay::new(&ctx);
+        for (point, count, native, relation) in
+            [(left.clone(), 2, false, true), (right, 1, true, true), (base, 0, false, false), (left, 1, false, true)]
+        {
+            let (solver, appended) = replay.restore(point);
+            assert_eq!(appended, count);
+            assert_eq!(solver.constant_binding(guard).unwrap().current_ast().get_bool_value(), Some(native));
+            let mut relation_ast = solver.choice_guard(&Var(guard)).unwrap();
+            relation_ast.simplify();
+            assert_eq!(relation_ast.get_bool_value(), Some(relation));
+            replay.finish();
+        }
+        assert!(head.replay_cache.get().unwrap().events[0].self_references());
     }
 
     #[test]
@@ -1143,6 +1343,8 @@ mod tests {
 
     #[test]
     fn entry_projection_shares_cache_across_masks() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(mem::size_of::<EventReplayMeta>(), 24);
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut parent = Solver::<B64>::new(&ctx);
@@ -1202,7 +1404,8 @@ mod tests {
             cache
                 .events
                 .iter()
-                .map(|meta| (meta.join_shape, meta.guard_symbol, &cache.inputs[meta.input_start..meta.input_end]))
+                .enumerate()
+                .map(|(index, meta)| (meta.join_shape, meta.guard_symbol, &cache.inputs[cache.input_range(index)]))
                 .collect::<Vec<_>>(),
             [
                 (JoinReplayShape::None, zero, &[][..]),
@@ -1230,10 +1433,9 @@ mod tests {
         assert_eq!(prefix.test_inputs(variable), None);
         assert_eq!(prefix.test_inputs(complex), Some(&[guard, input][..]));
         assert_eq!(prefix.test_users(input), [complex]);
-        let meta = &cache.events[4];
         assert!(std::ptr::eq(
             prefix.test_inputs(complex).unwrap().as_ptr(),
-            cache.inputs[meta.input_start..meta.input_end].as_ptr()
+            cache.inputs[cache.input_range(4)].as_ptr()
         ));
         assert!(solver.has_join_choice(complex));
         let mut selection = solver.live_branch_selection(&Var(guard), true);
