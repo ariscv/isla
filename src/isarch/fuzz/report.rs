@@ -9,42 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(super) fn difftest_observation(raw: &Value) -> Value {
-    let mut observed = Value::Object(
-        [
-            "sample_id",
-            "agree",
-            "bucket",
-            "reason",
-            "isla_cause",
-            "dut_name",
-            "dut_cause",
-            "ref_name",
-            "ref_cause",
-            "isla_consistent_side",
-            "native_child_status",
-            "native_exit_symbol",
-            "native_guided_exec",
-            "native_result",
-            "dut_result_observed",
-            "phase",
-            "mismatch",
-            "elapsed",
-            "exit_code",
-            "signal",
-            "dut_path",
-            "ref_path",
-            "elf_sha256",
-            "command",
-            "log",
-            "coverage_errors",
-            "perf_gauges",
-            "dut",
-            "reference",
-        ]
-        .into_iter()
-        .map(|field| (field.into(), raw[field].clone()))
-        .collect(),
-    );
+    let mut observed = raw.clone();
+    observed["dut_name"] = raw["dut"]["name"].clone();
+    observed["ref_name"] = raw["reference"]["name"].clone();
     observed["cancelled"] = json!(raw["cancelled"] == true || raw["bucket"] == "cancelled");
     observed["timed_out"] = json!(raw["timed_out"] == true || raw["bucket"] == "timeout");
     observed["terminated"] =
@@ -56,7 +23,7 @@ pub(super) fn difftest_observation(raw: &Value) -> Value {
 pub(super) fn group_finding(groups: &mut BTreeMap<String, Value>, finding: &mut Value, identity: &Value, index: usize) {
     let observed = &finding["observation"];
     let mut key = json!({"target_class":identity,"fields":finding["fields"],"phase":finding["phase"]});
-    let comparable = finding["infrastructure"] == false && observed["elf_sha256"].is_string();
+    let comparable = observed["status"]["kind"] == "completed" && observed["elf_sha256"].is_string();
     if comparable {
         key["elf_sha256"] = observed["elf_sha256"].clone();
         key["outcome"] = json!([
@@ -213,7 +180,10 @@ impl<'a> ReportWriter<'a> {
             Some(_) => "jump",
         };
         let result = row.map(|row| &row["sample"]["result"]);
-        let cause = self.isa.zip(result).and_then(|(isa, result)| isa.expected_cause(result));
+        let cause = self.isa.zip(row).and_then(|(isa, row)| {
+            let certified = serde_json::from_value(row["sample"].clone()).expect("认证样本 JSON 损坏");
+            isa.expected_outcome(&certified).ok()?.trap_cause()
+        });
         let ledger = json!({"scene":self.scene,"sample_id":sample.sample_id,
             "mutant":format!("mutant-{:04}",sample.sample_id),"operator":record["operator"],
             "parent_sample_id":record["parent_sample_id"],"parent_path":parent.as_ref().map(|k|k.path_signature),

@@ -1,0 +1,244 @@
+//! 从 ELF 可执行装载段读取载荷，并检查测试桩控制流。
+use super::BuiltArtifact;
+use crate::isarch::isa::GeneratedCase;
+use goblin::elf::{header, program_header as ph, section_header as sh, Elf};
+use std::collections::BTreeMap;
+
+pub(super) fn verify(
+    artifact: &BuiltArtifact,
+    case: &GeneratedCase,
+    target: Option<u64>,
+    protected_exit_end: &str,
+) -> Result<BTreeMap<u64, (u32, usize)>, String> {
+    let bytes = std::fs::read(&artifact.elf).map_err(|error| error.to_string())?;
+    let elf = Elf::parse(&bytes).map_err(|error| error.to_string())?;
+    let symbol = |name: &str| artifact.symbols.get(name).copied().ok_or_else(|| format!("ELF 缺少符号 {name}"));
+    let payload = symbol("payload_ins")?;
+    let after = symbol("after_test")?;
+    let [start, end] = case.riscv().replay.harness.reserved;
+    if !elf.is_64
+        || !elf.little_endian
+        || elf.header.e_machine != header::EM_RISCV
+        || elf.header.e_type != header::ET_EXEC
+        || elf.entry != start
+        || symbol("_start")? != start
+        || elf.program_headers.iter().any(|header| matches!(header.p_type, ph::PT_DYNAMIC | ph::PT_INTERP))
+    {
+        return Err("要求入口位于测试窗口的静态小端 RV64 ELF".into());
+    }
+    let mut loads: Vec<_> =
+        elf.program_headers.iter().filter(|header| header.p_type == ph::PT_LOAD && header.p_memsz != 0).collect();
+    loads.sort_by_key(|header| header.p_paddr);
+    let mut previous_end = start;
+    for segment in &loads {
+        let limit = segment.p_paddr.checked_add(segment.p_memsz).ok_or("ELF 装载地址溢出")?;
+        if segment.p_paddr < previous_end
+            || limit > end
+            || segment.p_vaddr != segment.p_paddr
+            || segment.p_filesz > segment.p_memsz
+            || segment.p_offset.checked_add(segment.p_filesz).is_none_or(|limit| limit > bytes.len() as u64)
+        {
+            return Err("ELF 装载段超出窗口、重叠或损坏".into());
+        }
+        previous_end = limit;
+    }
+    let load = |address: u64, length: u64, flags: u32| {
+        let limit = address.checked_add(length)?;
+        loads.iter().find_map(|segment| {
+            (segment.p_flags & flags == flags
+                && address >= segment.p_vaddr
+                && limit <= segment.p_vaddr + segment.p_filesz)
+                .then(|| {
+                    let offset = (segment.p_offset + address - segment.p_vaddr) as usize;
+                    &bytes[offset..offset + length as usize]
+                })
+        })
+    };
+    if payload != case.riscv().pc
+        || payload.checked_add(case.instruction_bytes.len() as u64) != Some(after)
+        || load(payload, after.saturating_sub(payload), ph::PF_X) != Some(case.instruction_bytes.as_slice())
+    {
+        return Err("ELF 载荷机器码、地址或顺序落点与认证 case 不一致".into());
+    }
+    let trap = symbol("trap_handler")?;
+    if trap % 4 != 0 || symbol("init_trap")? % 4 != 0 {
+        return Err("陷入入口必须按 4 字节对齐".into());
+    }
+    let snapshot = symbol("snapshot")?;
+    if !loads.iter().any(|segment| {
+        segment.p_flags & ph::PF_W != 0
+            && snapshot >= segment.p_vaddr
+            && snapshot.checked_add(304).is_some_and(|limit| limit <= segment.p_vaddr + segment.p_memsz)
+    }) {
+        return Err("ELF 快照区必须位于可写装载段".into());
+    }
+
+    let mut instructions = BTreeMap::new();
+    for section in elf
+        .section_headers
+        .iter()
+        .filter(|section| section.sh_flags & u64::from(sh::SHF_ALLOC) != 0 && section.sh_size > 0)
+    {
+        let start = section.sh_addr;
+        let end = start.checked_add(section.sh_size).ok_or("ELF 节地址溢出")?;
+        if target.is_some_and(|target| start < target.saturating_add(4) && end > target) {
+            return Err(format!("跳转目标取证指令与 ELF 节重叠：{:#x}", target.unwrap()));
+        }
+        if section.sh_flags & u64::from(sh::SHF_EXECINSTR) == 0 {
+            continue;
+        }
+        let data = load(start, section.sh_size, ph::PF_X).ok_or("可执行节未完整映射到 PT_LOAD")?;
+        let mut offset = 0;
+        while offset < data.len() {
+            let pc = start + offset as u64;
+            let first = *data.get(offset).ok_or("测试桩指令截断")?;
+            let width = if first & 3 == 3 { 4 } else { 2 };
+            let raw = data.get(offset..offset + width).ok_or("测试桩指令截断")?;
+            let word = if width == 2 {
+                u32::from(u16::from_le_bytes(raw.try_into().unwrap()))
+            } else {
+                u32::from_le_bytes(raw.try_into().unwrap())
+            };
+            if (pc != payload && word == 0) || first & 31 == 31 {
+                return Err("测试桩包含零填充或非法长度".into());
+            }
+            if instructions.insert(pc, (word, width)).is_some() {
+                return Err("ELF 可执行节重叠".into());
+            }
+            offset += width;
+        }
+    }
+    let checked_exit = symbol("checked_exit")?;
+    let checked_end = symbol(protected_exit_end)?;
+    let check_result = symbol("check_result")?;
+    let witnessed = symbol("witnessed")?;
+    let witness_jump = symbol("verified_exit_jump")?;
+    let capture = symbol("capture_retired")?;
+    let interrupt_exit = symbol("interrupt_exit_jump")?;
+    let witness_predecessors =
+        ["retired_witness_jump", "exit_trap_witness_jump", "payload_trap_witness_jump", "interrupt_exit_jump"]
+            .into_iter()
+            .filter_map(|name| artifact.symbols.get(name).copied())
+            .collect::<Vec<_>>();
+    if let Some(target) = target {
+        let data = symbol("landing_ecall")?;
+        let install = symbol("install_landing")?;
+        let contents = load(data, 12, ph::PF_R).ok_or("ELF 跳转目标取证数据未装载")?;
+        let upper = instructions.get(&install).map(|&(word, _)| word).ok_or("ELF 缺少取证安装指令")?;
+        let lower = instructions.get(&(install + 4)).map(|&(word, _)| word).ok_or("ELF 缺少取证安装指令")?;
+        let data_address = install
+            .wrapping_add_signed(i64::from((upper & 0xffff_f000) as i32))
+            .wrapping_add_signed(signed(lower >> 20, 12));
+        let stores = [0x0002b303, 0x0082d383, 0x00731023, 0x00a2d383, 0x00731123];
+        if !(start..payload).contains(&install)
+            || upper & 0xfff != 0x297
+            || lower & 0xfffff != 0x28293
+            || data_address != data
+            || u64::from_le_bytes(contents[..8].try_into().unwrap()) != target
+            || contents[8..] != 0x00000073u32.to_le_bytes()
+            || stores
+                .iter()
+                .enumerate()
+                .any(|(index, word)| instructions.get(&(install + 8 + index as u64 * 4)) != Some(&(*word, 4)))
+        {
+            return Err("ELF 跳转目标地址或 ecall 指令不一致".into());
+        }
+    } else if artifact.symbols.contains_key("install_landing") || artifact.symbols.contains_key("landing_ecall") {
+        return Err("ELF 包含未登记的跳转取证数据".into());
+    }
+    for (&pc, &(word, width)) in &instructions {
+        if pc == payload {
+            continue;
+        }
+        if let Some(destination) = direct_target(pc, word, width)? {
+            if !instructions.contains_key(&destination) {
+                return Err("跳转目标不是测试桩指令边界".into());
+            }
+            if (destination == witnessed && (!witness_predecessors.contains(&pc) || word & 0xfff != 0x06f))
+                || witness_predecessors.contains(&destination)
+                || (witnessed + 1..check_result).contains(&destination)
+                || (destination == capture && pc != after)
+                || (capture + 1..=trap).contains(&destination)
+                || ((trap + 1..witnessed).contains(&destination) && !(trap..witnessed).contains(&pc))
+                || (destination == checked_exit && pc != witness_jump)
+                || ((checked_exit + 1..checked_end).contains(&destination)
+                    && !(checked_exit..checked_end).contains(&pc))
+                || ((check_result + 1..checked_exit).contains(&destination)
+                    && !(check_result..checked_exit).contains(&pc))
+                || (destination == check_result && !(witnessed..check_result).contains(&pc))
+            {
+                return Err("跳转绕过出口检查".into());
+            }
+        }
+    }
+    if let Some(&ecall) = artifact.symbols.get("s_return") {
+        if ecall != after || instructions.get(&ecall) != Some(&(0x00000073, 4)) {
+            return Err("ELF 顺序出口缺少 ecall 指令".into());
+        }
+    } else if let Some(&(word, width)) = instructions.get(&after) {
+        if word & 0xfff != 0x06f || direct_target(after, word, width)? != Some(capture) {
+            return Err("跳转绕过出口检查".into());
+        }
+    }
+    if !instructions.contains_key(&start)
+        || instructions.get(&payload).is_none_or(|(_, width)| *width != case.instruction_bytes.len())
+        || ![after, trap, checked_exit, check_result, witnessed, witness_jump]
+            .iter()
+            .all(|address| instructions.contains_key(address))
+        || !(after < capture && capture < trap && trap < interrupt_exit)
+        || interrupt_exit.checked_add(4) != Some(witnessed)
+        || instructions.get(&interrupt_exit).is_none_or(|&(word, width)| width != 4 || word & 0xfff != 0x06f)
+        || !(witnessed < check_result
+            && check_result < witness_jump
+            && witness_jump < checked_exit
+            && checked_exit < checked_end)
+        || instructions[&witness_jump].0 & 0xfff != 0x06f
+        || direct_target(witness_jump, instructions[&witness_jump].0, instructions[&witness_jump].1)?
+            != Some(checked_exit)
+    {
+        return Err("ELF 顺序或陷入入口未映射到指令边界".into());
+    }
+    Ok(instructions)
+}
+
+fn signed(value: u32, bits: u32) -> i64 {
+    i64::from(((value << (32 - bits)) as i32) >> (32 - bits))
+}
+
+pub(super) fn direct_target(pc: u64, ins: u32, width: usize) -> Result<Option<u64>, String> {
+    let offset = if width == 4 {
+        match ins & 0x7f {
+            0x67 => return Err("测试桩包含间接跳转".into()),
+            0x6f => signed(((ins >> 31) << 20) | (ins & 0xff000) | ((ins >> 9) & 0x800) | ((ins >> 20) & 0x7fe), 21),
+            0x63 => {
+                signed(((ins >> 31) << 12) | ((ins << 4) & 0x800) | ((ins >> 20) & 0x7e0) | ((ins >> 7) & 0x1e), 13)
+            }
+            _ => return Ok(None),
+        }
+    } else {
+        match (ins & 3, ins >> 13) {
+            (2, 4) if ins & 0x7c == 0 && ins & 0xf80 != 0 => return Err("测试桩包含间接跳转".into()),
+            (1, 5) => signed(
+                ((ins >> 1) & 0x800)
+                    | ((ins >> 7) & 0x10)
+                    | ((ins >> 1) & 0x300)
+                    | ((ins << 2) & 0x400)
+                    | ((ins >> 1) & 0x40)
+                    | ((ins << 1) & 0x80)
+                    | ((ins >> 2) & 0xe)
+                    | ((ins << 3) & 0x20),
+                12,
+            ),
+            (1, 6 | 7) => signed(
+                ((ins >> 4) & 0x100)
+                    | ((ins >> 7) & 0x18)
+                    | ((ins << 1) & 0xc0)
+                    | ((ins >> 2) & 0x6)
+                    | ((ins << 3) & 0x20),
+                9,
+            ),
+            _ => return Ok(None),
+        }
+    };
+    Ok(Some(pc.wrapping_add_signed(offset)))
+}

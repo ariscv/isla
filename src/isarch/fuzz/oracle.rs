@@ -1,56 +1,71 @@
-//! 执行后端提供三方判定；这里保留规则编号、基础设施分类与去重维度。
-use super::Oracle;
+//! 将统一差分观测转换为可汇总的发现。
+use super::{
+    platform::{
+        observation::{MismatchCategory, RunStatus},
+        DifftestObservation,
+    },
+    Oracle,
+};
 use serde_json::{json, Value};
 
 pub struct ThreeWayOracle;
+
 impl Oracle for ThreeWayOracle {
-    fn compare(&self, expected: &Value, observed: &Value) -> Option<Value> {
-        if observed["agree"] == true && observed["isla_consistent_side"] == "both" {
-            if !expected["isla_cause"].is_null() {
-                assert_eq!(expected["isla_cause"], observed["dut_cause"]);
-                assert_eq!(expected["isla_cause"], observed["ref_cause"]);
-            }
+    fn compare(&self, observed: &DifftestObservation) -> Option<Value> {
+        if observed.agree {
+            assert_eq!(observed.status, RunStatus::Completed);
             return None;
         }
-        let infrastructure = matches!(
-            observed["bucket"].as_str().unwrap(),
-            "timeout"
-                | "limit"
-                | "framework-abort"
-                | "other-failure"
-                | "worker-error"
-                | "cancelled"
-                | "outside-common-ram"
-        );
-        let fields = if infrastructure {
-            vec!["infrastructure"]
-        } else if !expected["isla_cause"].is_null()
-            && (observed["dut_cause"] != expected["isla_cause"] || observed["ref_cause"] != expected["isla_cause"])
-        {
-            vec!["cause"]
-        } else {
-            vec![observed["reason"].as_str().unwrap_or("state")]
-        };
-        let rule_id = observed["mismatch"]["rule_id"].as_str();
-        let category = observed["mismatch"]["category"].as_str().unwrap_or("unknown");
-        assert!(matches!(category, "allowed_mismatch" | "known_bug" | "unknown"), "未知差分分类");
+        let verdict = &observed.mismatch;
+        let policy = &verdict.details.get("policy");
         assert_eq!(
-            observed["mismatch"]["filtered"] == true,
-            category == "allowed_mismatch" || (category == "known_bug" && observed["mismatch"]["policy"] == "filter"),
+            verdict.filtered,
+            matches!(verdict.category, MismatchCategory::AllowedMismatch)
+                || matches!(verdict.category, MismatchCategory::KnownBug)
+                    && policy.is_some_and(|policy| policy == "filter"),
             "差分分类与过滤标记不一致"
         );
-        let classification = match (category, observed["bucket"].as_str().unwrap()) {
-            ("allowed_mismatch", _) => observed["mismatch"]["classification"].as_str().unwrap_or("allowed-mismatch"),
-            ("known_bug", _) => "suspected-known",
-            ("unknown", "outside-common-ram") => "outside-common-ram",
-            ("unknown", _) if infrastructure => "infrastructure",
-            ("unknown", _) => "disagreement",
-            _ => panic!("未知差分分类"),
+        let phase = &observed.evidence["phase"];
+        let status_field = match observed.status {
+            RunStatus::Completed => None,
+            RunStatus::InfraError(_) => Some("infrastructure"),
+            RunStatus::Unreplayable(_) if observed.bucket == "outside-common-ram" => Some("outside-common-ram"),
+            RunStatus::Unreplayable(_) => Some("unreplayable"),
+            RunStatus::Cancelled => Some("cancelled"),
         };
-        let mut finding = json!({"fields":fields,"phase":observed["phase"],"rule_id":rule_id,"filtered":observed["mismatch"]["filtered"],"infrastructure":infrastructure,
-            "classification":classification,"mismatch_category":category,"isla_cause":expected["isla_cause"],"dut_name":observed["dut_name"],"dut_cause":observed["dut_cause"],"ref_name":observed["ref_name"],"ref_cause":observed["ref_cause"],"observation":observed});
-        if category == "known_bug" {
-            finding["known_bug_policy"] = observed["mismatch"]["policy"].clone();
+        let classification = match verdict.category {
+            MismatchCategory::AllowedMismatch => {
+                verdict.details.get("classification").and_then(Value::as_str).unwrap_or("allowed-mismatch")
+            }
+            MismatchCategory::KnownBug => "suspected-known",
+            MismatchCategory::Unknown => status_field.unwrap_or("disagreement"),
+        };
+        let mut fields = Vec::new();
+        if let Some(field) = status_field {
+            fields.push(field);
+        } else if observed.isla_cause.is_some()
+            && (observed.dut_cause != observed.isla_cause || observed.ref_cause != observed.isla_cause)
+            || observed.dut_cause != observed.ref_cause
+        {
+            fields.push("cause");
+        } else {
+            fields.extend(observed.dut.failed_check.as_deref());
+            if observed.reference.failed_check != observed.dut.failed_check {
+                fields.extend(observed.reference.failed_check.as_deref());
+            }
+            if fields.is_empty() {
+                fields.push(observed.evidence.get("reason").and_then(Value::as_str).unwrap_or("state"));
+            }
+        }
+        let mut finding = json!({
+            "fields":fields,"phase":phase,"rule_id":verdict.rule_id,"filtered":verdict.filtered,
+            "infrastructure":matches!(observed.status, RunStatus::InfraError(_)),
+            "classification":classification,"mismatch_category":verdict.category,"isla_cause":observed.isla_cause,
+            "dut_name":observed.dut.name,"dut_cause":observed.dut_cause,"ref_name":observed.reference.name,"ref_cause":observed.ref_cause,
+            "observation":observed
+        });
+        if matches!(verdict.category, MismatchCategory::KnownBug) {
+            finding["known_bug_policy"] = verdict.details["policy"].clone();
         }
         Some(finding)
     }

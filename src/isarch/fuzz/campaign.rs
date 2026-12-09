@@ -6,7 +6,7 @@ use super::{
     generation::Job,
     random_stream, Mode, Options, ReplayScheduler, Scheduler,
 };
-use crate::isarch::{isa::Isa, resident::ResidentPath, target::Target};
+use crate::isarch::{resident::ResidentPath, target::Target};
 use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
 use isla_lib::{
     bitvector::BV,
@@ -644,15 +644,7 @@ pub(super) fn run<B: BV>(
     threads: usize,
 ) -> Value {
     let started = Instant::now();
-    let legacy_isa = match options.difftest.as_ref() {
-        Some(Selection::Legacy(config)) => Some(super::platform::legacy::feedback_isa(config)),
-        _ => None,
-    };
-    let isa = match options.difftest.as_ref() {
-        Some(Selection::Unified { platform, .. }) => Some(platform.isa()),
-        Some(Selection::Legacy(_)) => legacy_isa.as_ref().map(|isa| isa as &dyn Isa),
-        None => target.sample_isa(),
-    };
+    let isa = options.difftest.as_ref().map(|selection| selection.platform.isa()).or_else(|| target.sample_isa());
     let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
     let targets_by_path = targets_by_path(&classes);
     let paths_by_key =
@@ -665,10 +657,7 @@ pub(super) fn run<B: BV>(
     }
     let selection = options.feedback.supported(&supported);
     let feedback = FeedbackState::new(&selection);
-    let difftest_path = match options.difftest.as_ref() {
-        Some(Selection::Legacy(config)) => config.output.clone(),
-        _ => options.output.join("difftest"),
-    };
+    let difftest_path = options.output.join("difftest");
     let (mut writer, mut state, history_max) =
         CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history);
     let next_id = usize::try_from(super::report::next_sample_id(&options.output, &difftest_path, corpus, history_max))

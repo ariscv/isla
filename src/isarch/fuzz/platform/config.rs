@@ -1,6 +1,6 @@
 //! 从符号执行使用的同一份配置装配平台。
+use super::super::options::EmuHost;
 use super::super::KnownBugPolicy;
-use crate::isarch::isa::riscv::EntryMode;
 use isla_lib::config::{get_toolchain, read_merged_config, Toolchain};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 pub struct SideConfig {
     pub name: String,
     pub executable: PathBuf,
-    pub observer: Option<PathBuf>,
     #[serde(default)]
     pub verilator_coverage: bool,
 }
@@ -49,6 +48,8 @@ struct Section {
     reference: SideConfig,
     harness: toml::Value,
     #[serde(default)]
+    runner_config: toml::value::Table,
+    #[serde(default)]
     rules: RulePaths,
 }
 
@@ -61,6 +62,7 @@ pub struct PlatformConfig {
     pub dut: SideConfig,
     pub reference: SideConfig,
     pub harness: toml::Value,
+    pub runner_config: toml::value::Table,
     pub rules: RulesConfig,
     pub architecture: toml::Value,
 }
@@ -68,9 +70,10 @@ pub struct PlatformConfig {
 #[derive(Debug, Default)]
 pub struct CliOverrides {
     pub compiler: Option<PathBuf>,
-    pub entry_mode: Option<EntryMode>,
+    pub runner_entry_mode: Option<String>,
+    pub host: Option<EmuHost>,
     pub toolchain: Option<String>,
-    pub observer: Option<PathBuf>,
+    pub runner_observer: Option<PathBuf>,
     pub allowed_mismatches: Option<PathBuf>,
     pub known_bugs: Option<PathBuf>,
     pub known_bug_policy: KnownBugPolicy,
@@ -86,11 +89,10 @@ impl PlatformConfig {
         let path = get_path(path)?;
         let directory = path.parent().expect("TOML 路径必须有父目录");
         let asset_dir = asset_dir.map(get_path).transpose()?.unwrap_or_else(|| directory.to_path_buf());
-        let Section { isa, runner, mut dut, mut reference, harness, rules } =
+        let Section { isa, runner, mut dut, mut reference, harness, runner_config, rules } =
             section.clone().try_into().map_err(|error| format!("{} 的 [platform]：{error}", path.display()))?;
         for side in [&mut dut, &mut reference] {
             side.executable = asset_dir.join(&side.executable);
-            side.observer = side.observer.take().map(|observer| asset_dir.join(observer));
         }
         let allowed_mismatches_path = rules.allowed_mismatches.map(|path| directory.join(path));
         let known_bugs_path = rules.known_bugs.map(|path| directory.join(path));
@@ -100,13 +102,10 @@ impl PlatformConfig {
             allowed_mismatches_path,
             known_bugs_path,
         };
-        Ok(Some(Self { path, asset_dir, isa, runner, dut, reference, harness, rules, architecture }))
+        Ok(Some(Self { path, asset_dir, isa, runner, dut, reference, harness, runner_config, rules, architecture }))
     }
 
     pub(super) fn with_overrides(mut self, overrides: &CliOverrides) -> Result<Self, String> {
-        if let Some(observer) = &overrides.observer {
-            self.reference.observer = Some(std::path::absolute(observer).map_err(|error| error.to_string())?);
-        }
         if let Some(path) = &overrides.allowed_mismatches {
             let path = std::path::absolute(path).map_err(|error| error.to_string())?;
             self.rules.allowed_mismatches.extend(read_rules(Some(&path))?);

@@ -47,7 +47,7 @@ impl FromStr for PmaReservability {
 }
 
 /// PMA 支持的 AMO 等级；CAS 等级包含经典 AMO，并分别限定 CAS 最大宽度。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PmaAtomicSupport {
     None,
     Swap,
@@ -93,6 +93,21 @@ pub struct PmaAttributes {
 }
 
 impl PmaAttributes {
+    pub(super) fn supports_amo(&self, operation: u8, width: u64) -> bool {
+        use PmaAtomicSupport::*;
+        let required = match (operation, width) {
+            (2 | 3, 4 | 8) => return self.reservability != PmaReservability::None,
+            (1, 4 | 8) => Swap,
+            (4 | 8 | 12, 4 | 8) => Logical,
+            (0 | 16 | 20 | 24 | 28, 4 | 8) => Arithmetic,
+            (5, 4) => CasW,
+            (5, 8) => CasD,
+            (5, 16) => CasQ,
+            _ => return false,
+        };
+        self.atomic_support >= required
+    }
+
     /// attr 别名底座。ram/mmio 镜像 IR 固化 zpma_regions 默认 region 的属性，
     /// rom/hole 取最保守值（rom 只读；hole 全 false）。
     fn from_alias(alias: &str) -> Option<PmaAttributes> {

@@ -3,6 +3,7 @@ use super::{corpus, CampaignSchedule, ClassIdentity, CorpusEntry, Directory, Sch
 use crate::isarch::fuzz::{
     feedback::{self, Feature, FeedbackSelection, FeedbackState},
     io::{self, read_lines, write_json, JsonLines},
+    platform::{observation::RunStatus, DifftestObservation},
     report::{self, ReportWriter},
     Options, Oracle,
 };
@@ -28,6 +29,8 @@ pub(super) struct DifftestResults {
     pub(super) rules: BTreeMap<String, usize>,
     agree: usize,
     infrastructure: usize,
+    unreplayable: usize,
+    cancelled: usize,
     pub(super) filtered: usize,
     duplicate_unknown: usize,
     allowed_mismatches: usize,
@@ -53,17 +56,25 @@ impl DifftestResults {
         } else if category == "unknown" && finding["duplicate"] == true {
             self.duplicate_unknown += 1;
         }
-        self.infrastructure += usize::from(finding["infrastructure"] == true);
+        match finding["observation"]["status"]["kind"].as_str().expect("差分观测缺少运行状态") {
+            "infra_error" => self.infrastructure += 1,
+            "unreplayable" => self.unreplayable += 1,
+            "cancelled" => self.cancelled += 1,
+            "completed" => (),
+            kind => panic!("未知差分运行状态：{kind}"),
+        }
     }
 
     pub(super) fn write_summary(&self, output: &Path) {
         write_json(
             &output.join("findings-summary.json"),
-            &json!({"executed":self.executed,"agree":self.agree,"mismatch":self.findings-self.infrastructure,
+            &json!({"executed":self.executed,"agree":self.agree,
+                "mismatch":self.findings-self.infrastructure-self.unreplayable-self.cancelled,
                 "filtered":self.filtered,"duplicate_unknown":self.duplicate_unknown,
                 "allowed_mismatches":self.allowed_mismatches,"known_bugs":self.known_bugs,
                 "new_disagreements":self.new_disagreements,
-                "infrastructure_failures":self.infrastructure,"rule_counts":self.rules,
+                "infrastructure_failures":self.infrastructure,"unreplayable":self.unreplayable,"cancelled":self.cancelled,
+                "rule_counts":self.rules,
                 "groups":self.groups.values().collect::<Vec<_>>(),
                 "root_cause_groups":self.root_cause_groups.values().collect::<Vec<_>>() }),
         );
@@ -71,15 +82,12 @@ impl DifftestResults {
 
     fn classify(
         &mut self,
-        isa: &dyn Isa,
-        raw: Value,
-        sample: &Value,
+        observation: &DifftestObservation,
         identity: &Value,
         index: usize,
     ) -> (Value, Option<Value>, bool) {
-        let observed = report::difftest_observation(&raw);
-        let expected = json!({"isla_cause":isa.expected_cause(&sample["result"])});
-        let finding = super::super::oracle::ThreeWayOracle.compare(&expected, &observed);
+        let observed = report::difftest_observation(&serde_json::to_value(observation).unwrap());
+        let finding = super::super::oracle::ThreeWayOracle.compare(observation);
         self.group(observed, finding, identity, index)
     }
 
@@ -95,10 +103,8 @@ impl DifftestResults {
         if let Some(finding) = &mut finding {
             finding["sample_id"] = json!(index);
             report::group_finding(&mut self.groups, finding, identity, index);
-            if finding["infrastructure"] != true {
-                let key = &observed["mismatch"]["root_cause_key"];
-                // 部分执行器提供一般失配分组。沿用该判定的字段和两侧结局作为根因依据。
-                let root = if key.is_object() { key } else { &observed["mismatch"]["group_key"] };
+            if observed["status"]["kind"] == "completed" {
+                let root = &observed["mismatch"]["group_key"];
                 assert!(root.is_object(), "差分分歧必须带根因键");
                 let target = json!({"clause_id":identity["clause_id"],"root_cause":root});
                 let key = io::canonical_json(&target);
@@ -144,6 +150,31 @@ struct RecordedFinding {
     identity: Value,
     observation: Value,
     finding: Option<Value>,
+}
+
+impl RecordedFinding {
+    // 阶段一的日志使用差分分桶和基础设施标记，恢复时转换为统一运行状态。
+    fn restore(&self) -> (Value, Option<Value>) {
+        let mut observation = self.observation.clone();
+        let mut finding = self.finding.clone();
+        if observation.get("status").is_none() {
+            let reason = observation["reason"].as_str().unwrap_or("").to_owned();
+            let status = match observation["bucket"].as_str().expect("历史差分缺少分桶") {
+                "cancelled" => RunStatus::Cancelled,
+                "outside-common-ram" | "unreplayable" => RunStatus::Unreplayable(reason),
+                _ if finding.as_ref().is_some_and(|row| row["infrastructure"] == true) => RunStatus::InfraError(reason),
+                _ => RunStatus::Completed,
+            };
+            observation["status"] = serde_json::to_value(status).unwrap();
+            if let Some(finding) = &mut finding {
+                finding["observation"]["status"] = observation["status"].clone();
+            }
+            if observation["mismatch"]["root_cause_key"].is_object() {
+                observation["mismatch"]["group_key"] = observation["mismatch"]["root_cause_key"].clone();
+            }
+        }
+        (observation, finding)
+    }
 }
 
 const JOURNAL: &str = "feedback-state.jsonl";
@@ -225,7 +256,6 @@ pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
 }
 
 pub(super) struct CampaignOutput<'a> {
-    isa: Option<&'a dyn Isa>,
     directory: &'a Directory,
     report: ReportWriter<'a>,
     feedback: JsonLines,
@@ -276,7 +306,6 @@ impl<'a> CampaignOutput<'a> {
         }
         let mut state = Schedule::new(entries, feedback, selection != &FeedbackSelection::None, Instant::now());
         let mut output = Self {
-            isa,
             directory,
             report: ReportWriter::new(options, isa, directory, resume),
             feedback: JsonLines::open(&options.output.join(JOURNAL), resume),
@@ -314,12 +343,8 @@ impl<'a> CampaignOutput<'a> {
                 state.feedback.record(record.model.as_ref(), record.points.as_ref(), Some(&record.perf));
                 if let Some(saved) = &record.difftest {
                     journal_max = journal_max.max(Some(saved.index as u64));
-                    let (_, finding, _) = output.hardware.group(
-                        saved.observation.clone(),
-                        saved.finding.clone(),
-                        &saved.identity,
-                        saved.index,
-                    );
+                    let (observation, finding) = saved.restore();
+                    let (_, finding, _) = output.hardware.group(observation, finding, &saved.identity, saved.index);
                     if !saved.identity.is_null() {
                         let identity = serde_json::from_value(saved.identity.clone()).unwrap();
                         if let Ok(index) = classes.binary_search(&identity) {
@@ -496,24 +521,19 @@ impl<'a> CampaignOutput<'a> {
             return PreparedFields { model: input.feature.clone(), ..PreparedFields::default() };
         };
         let points = result.read_coverage();
-        let cancelled = result.observation.bucket == "cancelled";
-        let raw = serde_json::to_value(result.observation).unwrap();
-        let row = input.judged.as_ref().expect("差分执行必须有模型认证结果");
-        let (observed, finding, new_bug) = self.hardware.classify(
-            self.isa.expect("差分执行需要指令集实现"),
-            raw,
-            &row["sample"],
-            &input.record["actual_identity"],
-            result.submit_index,
-        );
-        let infra = cancelled || finding.as_ref().is_some_and(|finding| finding["infrastructure"] == true);
+        let cancelled = result.observation.status == RunStatus::Cancelled;
+        let completed = result.observation.status == RunStatus::Completed;
+        assert!(input.judged.is_some(), "差分执行必须有模型认证结果");
+        let (observed, finding, new_bug) =
+            self.hardware.classify(&result.observation, &input.record["actual_identity"], result.submit_index);
         let model = input.feature.clone().filter(|_| {
-            !infra && finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true)
+            completed
+                && finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true)
         });
         PreparedFields {
             model,
-            points: points.filter(|_| !infra),
-            perf: if infra { BTreeMap::new() } else { result.perf_counters },
+            points: points.filter(|_| completed),
+            perf: if completed { result.perf_counters } else { BTreeMap::new() },
             observed: Some(observed),
             finding,
             new_bug,
@@ -546,8 +566,33 @@ struct PreparedFields {
 }
 
 fn update_class_findings(state: &mut (bool, bool), finding: Option<&Value>) {
-    if let Some(finding) = finding.filter(|finding| finding["infrastructure"] != true) {
+    if let Some(finding) = finding.filter(|finding| finding["observation"]["status"]["kind"] == "completed") {
         state.0 |= finding["filtered"] == true || finding["mismatch_category"] == "known_bug";
         state.1 |= finding["filtered"] != true && finding["mismatch_category"] == "unknown";
     }
+}
+
+#[cfg(test)]
+#[test]
+fn restores_legacy_root_cause_and_run_status() {
+    let mut results = DifftestResults::default();
+    let identity = json!({"clause_id":"LOAD"});
+    for (index, bucket, classification, infrastructure, status) in [
+        (1, "dut!=ref", "disagreement", false, "completed"),
+        (2, "outside-common-ram", "outside-common-ram", false, "unreplayable"),
+        (3, "timeout", "infrastructure", true, "infra_error"),
+        (4, "cancelled", "cancelled", true, "cancelled"),
+    ] {
+        let observation = json!({"bucket":bucket,"reason":bucket,"mismatch":{"root_cause_key":{"cause":5}}});
+        let finding = json!({"observation":observation,"mismatch_category":"unknown",
+            "classification":classification,"infrastructure":infrastructure});
+        let saved = RecordedFinding { index, identity: identity.clone(), observation, finding: Some(finding) };
+        let (observation, finding) = saved.restore();
+        assert_eq!(observation["status"]["kind"], status);
+        let (_, _, new_bug) = results.group(observation, finding, &identity, index);
+        assert_eq!(new_bug, index == 1);
+    }
+    assert_eq!(results.root_cause_groups.len(), 1);
+    assert_eq!(results.root_cause_groups.values().next().unwrap()["key"], json!({"cause":5}));
+    assert_eq!((results.executed, results.infrastructure, results.unreplayable, results.cancelled), (4, 1, 1, 1));
 }

@@ -24,7 +24,7 @@ pub trait Executor {
 }
 
 pub trait Oracle {
-    fn compare(&self, expected: &Value, observed: &Value) -> Option<Value>;
+    fn compare(&self, observed: &super::platform::DifftestObservation) -> Option<Value>;
 }
 
 pub struct ReplayScheduler {

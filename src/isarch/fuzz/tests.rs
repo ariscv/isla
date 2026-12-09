@@ -155,13 +155,17 @@ fn p1b_path_aliases_start_at_one() {
         difftest: None,
     };
     let record = json!({"sample_id":0,"operator":"M1","parent_path_signature":123,"parent_class_id":0});
-    let judged = json!({"path_signature":123,"guard_vector":"0","sample":{"result":{"ctor":"Retire_Success","value":{"unit":true}}}});
+    let mut certified = sample.clone();
+    certified.result = json!({"ctor":"Retire_Success","value":{"unit":true}});
+    certified.post_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}", 0x80001004u64)}));
+    certified.post_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    let judged = json!({"path_signature":123,"guard_vector":"0","sample":certified});
     super::report::write(&options, Some(&Riscv64Isa::new()), &directory, &[sample], &[record], &[Some(judged)]);
     let ledger: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(output.join("ledger.json")).unwrap()).unwrap();
     assert_eq!(ledger[0]["parent_path_alias"], "P01");
     assert_eq!(ledger[0]["actual_path_alias"], "P01");
-    assert_eq!(ledger[0]["judge_cause"], 0);
+    assert_eq!(ledger[0]["judge_cause"], Value::Null);
 }
 
 #[test]
@@ -428,7 +432,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
     };
     let mut record = record;
     record["operator"] = json!("M1");
-    let judged = json!({"path_signature":123,"guard_vector":"01","sample":{"result":{"ctor":"Retire_Success"}}});
+    let judged = json!({"path_signature":123,"guard_vector":"01","sample":example_sample()});
     super::report::write(
         &options,
         Some(&Riscv64Isa::new()),
@@ -482,7 +486,7 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         difftest: None,
     };
     let sample = example_sample();
-    let row = json!({"path_signature":123,"guard_vector":"0","sample":{"result":sample.result}});
+    let row = json!({"path_signature":123,"guard_vector":"0","sample":sample});
     super::report::write(
         &options,
         Some(&Riscv64Isa::new()),
@@ -497,51 +501,66 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
     assert_eq!(ledger[0]["judge_cause"], Value::Null);
 }
 
+fn observed_trap(dut_cause: u64) -> super::platform::DifftestObservation {
+    use super::platform::{
+        observation::{ObservedSideOutcome, RunStatus},
+        DifftestObservation, SideObservation,
+    };
+    use crate::isarch::isa::ExpectedOutcome;
+    let side = |name, cause| {
+        SideObservation::new(
+            name,
+            ObservedSideOutcome::SyncTrap { cause, tval: None, trap_priv: None, source_priv: None },
+        )
+    };
+    let mut observation = DifftestObservation::from_sides(
+        10,
+        "dut!=ref".into(),
+        Some(&ExpectedOutcome::SyncTrap { cause: 15, tval: None, partial_checks: Default::default() }),
+        side("DUT", dut_cause),
+        side("REF", 15),
+        RunStatus::Completed,
+    );
+    observation.evidence.insert("phase".into(), json!("execute"));
+    observation
+}
+
 #[test]
 fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
+    use super::platform::observation::MismatchCategory;
     let oracle = super::oracle::ThreeWayOracle;
-    let expected = json!({"isla_cause":15});
-    let observed = json!({"agree":false,"bucket":"dut!=ref","phase":"execute","isla_cause":15,"dut_cause":7,"ref_cause":15,"isla_consistent_side":"ref","mismatch":{"category":"known_bug","policy":"filter","filtered":true,"rule_id":"R-XS-001","known_rule":"xs_leaf_ppn_af_over_permission_pf","group_key":{"ptes":[]}}});
-    let finding = oracle.compare(&expected, &observed).unwrap();
+    let mut observed = observed_trap(7);
+    assert_eq!(oracle.compare(&observed).unwrap()["rule_id"], Value::Null);
+
+    observed.mismatch.category = MismatchCategory::KnownBug;
+    observed.mismatch.filtered = true;
+    observed.mismatch.details.insert("policy".into(), json!("filter"));
+    let exact = oracle.compare(&observed).unwrap();
+    assert_eq!(exact["classification"], "suspected-known");
+    assert_eq!(exact["filtered"], true);
+    assert_eq!(exact["rule_id"], Value::Null);
+
+    observed.mismatch.rule_id = Some("R-XS-001".into());
+    let finding = oracle.compare(&observed).unwrap();
     assert_eq!(finding["fields"], json!(["cause"]));
     assert_eq!(finding["rule_id"], "R-XS-001");
-    let mut unknown = observed.clone();
-    unknown["mismatch"]["category"] = json!("unknown");
-    unknown["mismatch"]["policy"] = Value::Null;
-    unknown["mismatch"]["filtered"] = json!(false);
-    unknown["mismatch"]["known_rule"] = Value::Null;
-    unknown["mismatch"]["rule_id"] = Value::Null;
-    assert_eq!(oracle.compare(&expected, &unknown).unwrap()["rule_id"], Value::Null);
-    let mut exact_known = unknown.clone();
-    exact_known["mismatch"]["category"] = json!("known_bug");
-    exact_known["mismatch"]["policy"] = json!("filter");
-    exact_known["mismatch"]["filtered"] = json!(true);
-    let exact_finding = oracle.compare(&expected, &exact_known).unwrap();
-    assert_eq!(exact_finding["classification"], "suspected-known");
-    assert_eq!(exact_finding["filtered"], true);
-    assert_eq!(exact_finding["rule_id"], Value::Null);
-    let mut agree = observed;
-    agree["agree"] = json!(true);
-    agree["isla_consistent_side"] = json!("both");
-    agree["dut_cause"] = json!(15);
-    agree["ref_cause"] = json!(15);
-    assert!(oracle.compare(&expected, &agree).is_none());
+    assert!(oracle.compare(&observed_trap(15)).is_none());
 }
 
 #[test]
 fn difftest_groups_identical_programs_without_hiding_distinct_elfs_or_causes() {
     let oracle = super::oracle::ThreeWayOracle;
-    let expected = json!({"isla_cause":15});
     let identity = json!({"scenario_config_id":"场景","path_signature":123,"guard_vector":"0"});
     let mut groups = std::collections::BTreeMap::new();
-    for (id, elf, xs, repeated, category) in [
+    for (id, elf, cause, repeated, category) in [
         (10, "甲", 13, Value::Null, "disagreement"),
         (11, "甲", 13, json!(10), "duplicate"),
         (12, "乙", 13, Value::Null, "disagreement"),
         (13, "甲", 5, Value::Null, "disagreement"),
     ] {
-        let raw = json!({"agree":false,"bucket":"dut!=expected","phase":"execute","elf_sha256":elf,"dut_cause":xs,"ref_cause":15});
-        let mut finding = oracle.compare(&expected, &raw).unwrap();
+        let mut observed = observed_trap(cause);
+        observed.evidence.insert("elf_sha256".into(), json!(elf));
+        let mut finding = oracle.compare(&observed).unwrap();
         super::report::group_finding(&mut groups, &mut finding, &identity, id);
         assert_eq!(finding["duplicate_of"], repeated);
         assert_eq!(finding["classification"], category);

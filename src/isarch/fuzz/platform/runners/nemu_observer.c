@@ -12,6 +12,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
+// RV64 NEMU difftest_regcpy：32 个 GPR、32 个 FPR，后接特权级、CSR 和 PC。
+enum {
+ REG_OUTCOME = 11, REG_MODE = 64, REG_MSTATUS = 65, REG_MEPC = 67,
+ REG_MTVAL = 69, REG_MCAUSE = 73, REG_SATP = 75, REG_PC = 82, REG_COUNT = 175
+};
 static int observed;
 static uint64_t limit_from_env(const char *name) {
  const char *value = getenv(name);
@@ -32,7 +37,7 @@ static void *original(void) {
 }
 static void native(uint64_t *before) {
  uint64_t target=strtoull(getenv("PAYLOAD_PC"),0,0);
- if(observed || before[82]!=target)return;
+ if(observed || before[REG_PC]!=target)return;
  observed=1;fflush(NULL);pid_t child=fork();if(child<0)abort();
  if(child==0){
   uint64_t timeout = limit_from_env("ISLA_NEMU_TIMEOUT_SECS");
@@ -57,15 +62,15 @@ static void native(uint64_t *before) {
   void (*mem)(uint64_t,void *,size_t,bool)=dlsym(original(),"difftest_memcpy");
   void (*exec)(uint64_t)=dlsym(original(),"difftest_exec");
   if (!copy || !mem || !exec) _exit(5);
-  uint64_t state[175];copy(state,false,false);
+  uint64_t state[REG_COUNT];copy(state,false,false);
   FILE *f=fopen("native-nemu-trace.jsonl","wx");if(!f)_exit(5);
   uint64_t *csr=dlsym(original(),"csr_array");if(csr)fprintf(f,"{\"event\":\"csr\",\"mnstatus\":%lu}\n",csr[0x744]);
-  fprintf(f,"{\"event\":\"start\",\"pc\":%lu,\"mode\":%lu,\"mstatus\":%lu,\"satp\":%lu,\"guided_exec\":false}\n",state[82],state[64],state[65],state[75]);fflush(f);
+  fprintf(f,"{\"event\":\"start\",\"pc\":%lu,\"mode\":%lu,\"mstatus\":%lu,\"satp\":%lu,\"guided_exec\":false}\n",state[REG_PC],state[REG_MODE],state[REG_MSTATUS],state[REG_SATP]);fflush(f);
   uint64_t low=strtoull(getenv("EXIT_LOW"),0,0), high=strtoull(getenv("EXIT_HIGH"),0,0);
   for(uint64_t step=0;;step++){
    copy(state,false,false);
-   fprintf(f,"{\"event\":\"step\",\"step\":%" PRIu64 ",\"pc\":%lu,\"mcause\":%lu,\"mtval\":%lu,\"mepc\":%lu,\"x2\":%lu}\n",step,state[82],state[73],state[69],state[67],state[2]);fflush(f);
-   if(state[82]>=low && state[82]<=high){uint32_t ins;mem(state[82],&ins,4,false);if(ins==0x0005006b){fclose(f);_exit(0);}}
+   fprintf(f,"{\"event\":\"step\",\"step\":%" PRIu64 ",\"pc\":%lu,\"mcause\":%lu,\"mtval\":%lu,\"mepc\":%lu,\"x2\":%lu,\"outcome\":%lu,\"mstatus\":%lu}\n",step,state[REG_PC],state[REG_MCAUSE],state[REG_MTVAL],state[REG_MEPC],state[2],state[REG_OUTCOME],state[REG_MSTATUS]);fflush(f);
+   if(state[REG_PC]>=low && state[REG_PC]<=high){uint32_t ins;mem(state[REG_PC],&ins,4,false);if(ins==0x0005006b){fclose(f);_exit(0);}}
    if(max_steps && step==max_steps)break;
    exec(1);
   }
@@ -82,12 +87,12 @@ static void native(uint64_t *before) {
 void difftest_regcpy(void *r,bool direction,bool restore){
  void (*call)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");if(!call)abort();
  call(r,direction,restore);
- if(!direction){uint64_t *s=r;native(s);fprintf(stderr,"ECFG3_REF pc=0x%lx mcause=%lu mtval=0x%lx mepc=0x%lx x2=0x%lx\n",s[82],s[73],s[69],s[67],s[2]);}
+ if(!direction){uint64_t *s=r;native(s);fprintf(stderr,"ECFG3_REF pc=0x%lx mcause=%lu mtval=0x%lx mepc=0x%lx x2=0x%lx outcome=%lu mstatus=0x%lx\n",s[REG_PC],s[REG_MCAUSE],s[REG_MTVAL],s[REG_MEPC],s[2],s[REG_OUTCOME],s[REG_MSTATUS]);}
 }
 void difftest_guided_exec(void *g){
  uint64_t *s=g;fprintf(stderr,"ECFG3_GUIDE force=%u cause=%lu mtval=0x%lx\n",*(unsigned char*)g,s[1],s[2]);
  void (*copy)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");if(!copy)abort();
- uint64_t state[175];copy(state,false,false);native(state);
+ uint64_t state[REG_COUNT];copy(state,false,false);native(state);
  void (*call)(void *)=dlsym(original(),"difftest_guided_exec");if(!call)abort();call(g);
 }
 
@@ -97,6 +102,6 @@ void difftest_exec(uint64_t count) {
  void (*exec)(uint64_t)=dlsym(original(),"difftest_exec");
  if(!copy || !exec)abort();
  for(uint64_t i=0;i<count;i++){
-  uint64_t before[175];copy(before,false,false);native(before);exec(1);
+  uint64_t before[REG_COUNT];copy(before,false,false);native(before);exec(1);
  }
 }

@@ -1,14 +1,13 @@
 //! 符号执行目标与平台执行器共用的指令集语义。
 pub mod riscv;
 
-use isla_lib::executor::samples::Sample;
+use isla_lib::executor::samples::{ExpectedStateChecks, Sample};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub trait SampleCodec {
-    fn lower(&self, sample: &Sample) -> Result<LoweredCase, LowerError>;
-    fn expected_cause(&self, result: &Value) -> Option<u64>;
+    fn generate_case(&self, sample: &Sample) -> Result<GeneratedCase, CaseGenerationError>;
+    fn expected_outcome(&self, sample: &Sample) -> Result<ExpectedOutcome, CaseGenerationError>;
 
     fn corpus_fixed_lists(&self) -> &[&str] {
         &[]
@@ -28,18 +27,43 @@ impl<T: SampleCodec + FeedbackExtractor + Send + Sync> Isa for T {}
 
 pub type RegInit = BTreeMap<String, u64>;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryWrite {
     pub address: u64,
     pub value: u64,
     pub expected_value: u64,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ExpectedOutcome {
-    pub cause: u64,
-    pub tval: u64,
-    pub rd: Option<u64>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Privilege {
+    User,
+    Supervisor,
+    Machine,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExpectedOutcome {
+    Retired { next_pc: u64, post_privilege: Privilege, checks: ExpectedStateChecks },
+    SyncTrap { cause: u64, tval: Option<u64>, partial_checks: ExpectedStateChecks },
+    WaitForEvent,
+    UnmodeledSailException { location: String },
+}
+
+impl ExpectedOutcome {
+    pub fn trap_cause(&self) -> Option<u64> {
+        match self {
+            Self::SyncTrap { cause, .. } => Some(*cause),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn checks(&self) -> Option<&ExpectedStateChecks> {
+        match self {
+            Self::Retired { checks, .. } | Self::SyncTrap { partial_checks: checks, .. } => Some(checks),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -48,17 +72,15 @@ pub enum IsaSystemState {
 }
 
 #[derive(Debug)]
-pub struct LoweredCase {
-    pub registers: RegInit,
+pub struct GeneratedCase {
     pub memory_writes: Vec<MemoryWrite>,
     pub instruction_bytes: Vec<u8>,
-    /// Sail 未返回可用结果时为 None；硬件执行器只比较 DUT 与参考模型。
-    pub isla_cause: Option<u64>,
+    pub display_comment: String,
     pub expected: ExpectedOutcome,
     pub sys: IsaSystemState,
 }
 
-impl LoweredCase {
+impl GeneratedCase {
     #[cfg(test)]
     pub(crate) fn riscv_mut(&mut self) -> &mut riscv::RiscvSystemState {
         let IsaSystemState::Riscv(state) = &mut self.sys;
@@ -77,28 +99,34 @@ pub struct ValueCoverage {
     pub potential: usize,
 }
 
-#[derive(Debug)]
-pub enum LowerError {
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaseGenerationError {
     OutsideCommonRam(u64),
+    UnobservableState(String),
+    UnloadableReservation,
+    UnplaceableBranchTarget(u64),
     Invalid(String),
 }
 
-impl std::fmt::Display for LowerError {
+impl std::fmt::Display for CaseGenerationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OutsideCommonRam(address) => write!(f, "访存地址 {address:#x} 不在两侧共同 RAM 区域"),
+            Self::UnobservableState(resource) => write!(f, "无法无损观测状态 {resource}"),
+            Self::UnloadableReservation => f.write_str("无法装入 SC 所需的保留集"),
+            Self::UnplaceableBranchTarget(address) => write!(f, "无法在跳转目标 {address:#x} 放置取证指令"),
             Self::Invalid(message) => f.write_str(message),
         }
     }
 }
 
-impl From<String> for LowerError {
+impl From<String> for CaseGenerationError {
     fn from(message: String) -> Self {
         Self::Invalid(message)
     }
 }
 
-impl From<&str> for LowerError {
+impl From<&str> for CaseGenerationError {
     fn from(message: &str) -> Self {
         Self::Invalid(message.into())
     }

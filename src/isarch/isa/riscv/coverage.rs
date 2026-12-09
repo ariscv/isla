@@ -1,21 +1,23 @@
 //! 按实际页表遍历提取 RISC-V 覆盖桶。
 use super::{
-    memory_cause,
-    sample::{bits, instruction, is_canonical, memory, pte_address, pte_ppn, read_word},
-    Access, RiscvPte, RiscvReplayConfig, ValueCoverage,
+    sample::{
+        bits, decode_trap, effective_data_privilege, instruction_encoding, is_canonical, memory, privilege,
+        pte_address, pte_ppn, read_word, scalar_access, ScalarAccess,
+    },
+    Privilege, RiscvPte, RiscvReplayConfig, ValueCoverage,
 };
 use isla_lib::executor::samples::Sample;
 use std::collections::BTreeSet;
 
 fn ppn_bucket(
-    entries: &[(usize, u64, u64, u64)],
+    entries: &[WalkedPte],
     root: u64,
     ppn: u64,
     platform: Option<&RiscvReplayConfig>,
 ) -> (&'static str, usize) {
     let address = ppn << 12;
     let root_table = address == root;
-    let page_tables = entries.iter().any(|&(_, table, _, _)| table == address);
+    let page_tables = entries.iter().any(|entry| entry.table == address);
     let buckets: &[(&str, bool)] = if let Some(platform) = platform {
         &[
             ("ge_platform_leaf_ppn", ppn >= 1 << platform.harness.leaf_ppn_bits()),
@@ -25,7 +27,7 @@ fn ppn_bucket(
             (
                 "ram",
                 platform.regions.iter().any(|region| {
-                    region.kind == "ram"
+                    region.is_ram()
                         && region.base <= address
                         && u128::from(address) < u128::from(region.base) + u128::from(region.size)
                 }),
@@ -56,14 +58,18 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
     ];
     let mut feature = ValueCoverage::default();
     let pre = &sample.pre_registers;
-    let scalar_memory = if let Some(ctor) = pre.get("$instruction") {
-        matches!(ctor["ctor"].as_str().expect("被测指令缺少构造子"), "LOAD" | "STORE")
-    } else {
-        sample.isa_state.get("$instruction").and_then(|text| text.split_whitespace().next()).is_some_and(|name| {
-            matches!(name, "lb" | "lbu" | "lh" | "lhu" | "lw" | "lwu" | "ld" | "sb" | "sh" | "sw" | "sd")
-        })
+    let access = match instruction_encoding(sample) {
+        Ok(bytes) => scalar_access(&bytes, pre).expect("认证样本的标量访存前态不完整"),
+        Err(_)
+            if pre
+                .get("$instruction")
+                .is_some_and(|value| matches!(value["ctor"].as_str(), Some("LOAD" | "STORE"))) =>
+        {
+            return feature
+        }
+        Err(_) => None,
     };
-    if !scalar_memory {
+    if access.is_none() {
         if let Some(privilege) = pre.get("cur_privilege") {
             let privilege = privilege["enum"].as_str().expect("特权级必须为具体枚举值");
             feature.buckets.insert(format!("privilege:{privilege}"));
@@ -73,59 +79,72 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
         }
         return feature;
     }
+    let entries = walked_ptes(sample, platform, access).expect("认证样本的页表足迹无效");
+    let Some(first) = entries.first() else { return feature };
+    let root = first.table;
+    let mut potential_levels = BTreeSet::new();
+    for &WalkedPte { level, value, ppn, .. } in &entries {
+        for (field, shift, width) in FIELDS {
+            let bucket = (value >> shift) & ((1 << width) - 1);
+            feature.buckets.insert(format!(r#"[{level},"{field}",{bucket}]"#));
+        }
+        let (bucket, ppn_potential) = ppn_bucket(&entries, root, ppn, platform);
+        feature.buckets.insert(format!(r#"[{level},"PPN","{bucket}"]"#));
+        if potential_levels.insert(level) {
+            feature.potential += FIELDS.iter().map(|&(_, _, width)| 1 << width).sum::<usize>() + ppn_potential;
+        }
+    }
+    feature
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WalkedPte {
+    pub(super) level: usize,
+    table: u64,
+    pub(super) address: u64,
+    pub(super) value: u64,
+    pub(super) page_va: u64,
+    ppn: u64,
+}
+
+pub(super) fn walked_ptes(
+    sample: &Sample,
+    platform: Option<&RiscvReplayConfig>,
+    access: Option<ScalarAccess>,
+) -> Result<Vec<WalkedPte>, String> {
+    let pre = &sample.pre_registers;
     let menvcfg = match pre.get("menvcfg") {
         Some(menvcfg) => bits(&menvcfg["struct"]["bits"], 64).expect("menvcfg 必须为具体 64 位值"),
         None => 0,
     };
-    let instruction = instruction(sample).unwrap();
-    let va = instruction.effective_address(pre).unwrap();
-    let satp = bits(&pre["satp"], 64).unwrap();
+    let Some(access) = access.filter(|_| !sample.pre_memory.is_empty()) else { return Ok(Vec::new()) };
+    let va = access.va;
+    let Some(satp) = pre.get("satp") else { return Ok(Vec::new()) };
+    let satp = bits(satp, 64)?;
     let levels = match satp >> 60 {
         0 => 0,
         8 => 3,
         9 => 4,
         10 => 5,
         // 保留编码不具备可归类的分页层级；样本仍由完整认证档判定，反馈仅不记覆盖桶。
-        _ => return feature,
+        _ => return Ok(Vec::new()),
     };
     let status = bits(&pre["mstatus"]["struct"]["bits"], 64).unwrap();
-    let machine = if status & (1 << 17) != 0 {
-        match (status >> 11) & 3 {
-            0 | 1 => false,
-            3 => true,
-            _ => panic!("mstatus.MPP 为保留值"),
-        }
-    } else {
-        match pre["cur_privilege"]["enum"].as_str().unwrap() {
-            "User" | "Supervisor" => false,
-            "Machine" => true,
-            privilege => panic!("不支持的特权级：{privilege}"),
-        }
-    };
+    let machine = effective_data_privilege(privilege(&pre["cur_privilege"])?, status) == Privilege::Machine;
     if levels == 0 || machine || !is_canonical(va, 12 + 9 * levels) {
-        return feature;
+        return Ok(Vec::new());
     }
 
     let root = (satp & ((1 << 44) - 1)) << 12;
     let memory = memory(&sample.pre_memory).unwrap();
     let regions = pre.get("pma_regions").map(|pma| pma["list"].as_array().expect("PMA 区域必须为列表"));
-    let access_fault = match instruction.access {
-        Access::Load => 5,
-        Access::Store => 7,
-        Access::Vector => unreachable!("标量访存覆盖不处理向量指令"),
-    };
+    let access_fault = if access.store { 7 } else { 5 };
     let mut entries = Vec::with_capacity(levels * 2);
-    let mut page_vas = vec![va];
-    if (va & 0xfff) + instruction.width > 4096 {
-        page_vas.push(va.wrapping_add(4096 - (va & 0xfff)));
-    }
-    let cause = memory_cause(&sample.result);
-    let fault_tval = cause.filter(|&cause| cause != 0).map(|_| {
-        bits(&sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"], 64)
-            .expect("访存异常地址必须为具体 64 位值")
-    });
-    for page_va in page_vas {
-        let stop_after_page = fault_tval == Some(page_va);
+    let trap = decode_trap(&sample.result)?;
+    let cause = trap.map(|(cause, _)| cause);
+    let fault_tval = trap.and_then(|(_, tval)| tval);
+    for (page_va, width) in access.page_segments(true) {
+        let stop_after_page = fault_tval.is_some_and(|tval| tval.wrapping_sub(page_va) < width);
         if !is_canonical(page_va, 12 + 9 * levels) {
             if stop_after_page {
                 break;
@@ -161,18 +180,18 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
                 {
                     break
                 }
-                Err(error) => panic!("无法读取 {level} 级 PTE：{error}"),
+                Err(error) => return Err(format!("无法读取 {level} 级 PTE：{error}")),
             };
             let pte = RiscvPte { bits: value };
-            let follow = if let Some(platform) = platform {
-                let (invalid, nonleaf) = platform.isa.pte_kind(&pte, level, menvcfg);
+            let follow = if let Some(paging) = platform.and_then(|platform| platform.paging.as_ref()) {
+                let (invalid, nonleaf) = paging.pte_kind(&pte, level, menvcfg);
                 !invalid && nonleaf
             } else {
                 // V=1 且 R/W/X=0 表示指向下一级页表。非叶 PTE 的 N 和 PBMT 必须为零。
                 pte.is_valid() && !(pte.has_read() || pte.has_write() || pte.has_execute()) && value >> 61 == 0
             };
             let ppn = pte_ppn(&pte);
-            entries.push((level, table, value, ppn));
+            entries.push(WalkedPte { level, table, address, value, ppn, page_va });
             if !follow {
                 break;
             }
@@ -183,17 +202,5 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
         }
     }
 
-    let mut potential_levels = BTreeSet::new();
-    for &(level, _, value, ppn) in &entries {
-        for (field, shift, width) in FIELDS {
-            let bucket = (value >> shift) & ((1 << width) - 1);
-            feature.buckets.insert(format!(r#"[{level},"{field}",{bucket}]"#));
-        }
-        let (bucket, ppn_potential) = ppn_bucket(&entries, root, ppn, platform);
-        feature.buckets.insert(format!(r#"[{level},"PPN","{bucket}"]"#));
-        if potential_levels.insert(level) {
-            feature.potential += FIELDS.iter().map(|&(_, _, width)| 1 << width).sum::<usize>() + ppn_potential;
-        }
-    }
-    feature
+    Ok(entries)
 }
