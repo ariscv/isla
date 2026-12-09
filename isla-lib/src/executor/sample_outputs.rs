@@ -395,6 +395,7 @@ mod tests {
             for (signature, class) in order {
                 let path = outputs.start_path(*signature);
                 let sample = Sample {
+                    clause_id: String::new(),
                     terminal: Default::default(),
                     schema_version: 1,
                     sample_id: 999,
@@ -437,6 +438,7 @@ mod tests {
             SampleOutputConfig { format: SampleOutputFormat::Binary, path: root.join("samples.bin") },
         ]);
         let sample = |path_signature, class_id| Sample {
+            clause_id: String::new(),
             terminal: Default::default(),
             schema_version: 1,
             sample_id: 0,
@@ -494,6 +496,7 @@ mod tests {
         for class in 0..2 {
             for solution in 0..3 {
                 let sample = Sample {
+                    clause_id: String::new(),
                     terminal: Default::default(),
                     schema_version: 1,
                     sample_id: 999,

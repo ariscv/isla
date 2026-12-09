@@ -192,6 +192,14 @@ impl Riscv64Isa {
 }
 
 impl SampleCodec for Riscv64Isa {
+    fn corpus_fixed_lists(&self) -> &[&str] {
+        &["pma_regions"]
+    }
+
+    fn corpus_ignored_registers(&self) -> &[&str] {
+        &["x0"]
+    }
+
     fn lower(&self, sample: &Sample) -> Result<LoweredCase, LowerError> {
         let (config, mode) = self.replay.as_ref().expect("降低测试样本需要 RISC-V 回放配置");
         sample::prepare(sample, config, *mode)

@@ -236,6 +236,7 @@ pub fn export_cached_path<B: BV>(
                 return Err(ExecError::SampleOutputStopped(reason));
             }
             let mut sample = path.path.materialize(model, shared, "merge", path.signature, Some(class))?;
+            sample.clause_id.clone_from(&path.clause_id);
             sample.isa_state = isa_state(target, &sample, model, shared)?;
             sample.truncated = truncated;
             if !writer.append(output_path, solution, slices, sample) {
@@ -249,7 +250,9 @@ pub fn export_cached_path<B: BV>(
     )?;
     // 关闭枚举时只输出每条缓存路径的一个模型。judge 已使用上方的原路径约束。
     if enumeration.is_none() && writer.stop_reason().is_none() {
-        let sample = concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?;
+        let mut sample =
+            concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?;
+        sample.clause_id.clone_from(&path.clause_id);
         let accepted = writer.append(output_path, 0, &[], sample);
         if writer.grouped() && accepted {
             writer.finish_class(

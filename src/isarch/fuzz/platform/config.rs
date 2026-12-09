@@ -12,6 +12,8 @@ pub struct SideConfig {
     pub name: String,
     pub executable: PathBuf,
     pub observer: Option<PathBuf>,
+    #[serde(default)]
+    pub verilator_coverage: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -1,13 +1,17 @@
 //! 香山测试程序、ELF 出口验证与模拟器差分执行。
 use super::super::{CliOverrides, Platform, PlatformConfig};
+use super::feedback::parse_perf;
 use super::process::{run_command, ProcessOutcome};
-use super::{build_elf, BuildTools, BuiltArtifact, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner};
+use super::{
+    build_elf, BuildTools, BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase,
+    RegisteredRunner,
+};
 use crate::isarch::fuzz::{
     difftest::{cancelled_requested, failure_result, Config},
     io,
     options::{DifftestBackend, EmuHost},
     testcase::Generated,
-    TestcaseOptions,
+    FeedbackSelection, TestcaseOptions,
 };
 use crate::isarch::isa::{
     riscv::{Access, EntryMode, PmpEntry, Riscv64Isa, RiscvReplayConfig},
@@ -59,6 +63,7 @@ pub struct XiangShanRunner {
     mismatch_rules: observe::MismatchRules,
     dut_name: String,
     ref_name: String,
+    verilator_coverage: bool,
 }
 
 impl XiangShanRunner {
@@ -100,6 +105,7 @@ impl XiangShanRunner {
             mismatch_rules: observe::MismatchRules::new(&allowed, &config.rules.known_bugs, overrides.known_bug_policy),
             dut_name: config.dut.name.clone(),
             ref_name: config.reference.name.clone(),
+            verilator_coverage: config.dut.verilator_coverage,
         })
     }
 }
@@ -141,6 +147,14 @@ mod tests {
 }
 
 impl PlatformRunner for XiangShanRunner {
+    fn supported_feedback(&self) -> Vec<&'static str> {
+        let mut channels = vec!["dut_native_perf"];
+        if self.verilator_coverage {
+            channels.push("verilator_cov");
+        }
+        channels
+    }
+
     fn emit_case(&self, case: &LoweredCase) -> Result<PreparedCase, String> {
         if case.riscv().vector.is_some() {
             return Err("香山执行器仅支持标量访存回放".into());
@@ -158,9 +172,14 @@ impl PlatformRunner for XiangShanRunner {
         generated: &LoweredCase,
         built: &BuiltArtifact,
         directory: &Path,
-        stop: &AtomicBool,
-    ) -> Result<ExecutionResult, String> {
+        request: ExecutionRequest<'_>,
+    ) -> ExecutionResult {
+        let stop = request.stop;
         let mut evidence = serde_json::Map::new();
+        let mut counters = BTreeMap::new();
+        let mut coverage_file = None;
+        let coverage = (self.verilator_coverage && request.feedback.enabled("verilator_cov"))
+            .then(|| directory.join("coverage.dat"));
         let mut execute = || -> Result<Value, String> {
             if stop.load(Ordering::SeqCst) || cancelled_requested() {
                 return Ok(failure_result(sample.sample_id, "cancelled", "批次已取消".into()));
@@ -176,7 +195,9 @@ impl PlatformRunner for XiangShanRunner {
                 "writes":generated.memory_writes,"pte_addresses":generated.riscv().pte_addresses,"symbols":built.symbols,"elf":built.elf,
                 "elf_sha256":expected_hash,"build_command":built.build_command,"source":source,"host":self.host,"entry_mode":self.entry_mode}),
             );
-            let probe = host::run(&self.host, &self.settings, built, &self.files, directory, stop)?;
+            coverage_file.clone_from(&coverage);
+            let probe =
+                host::run(&self.host, &self.settings, built, &self.files, directory, stop, coverage.as_deref())?;
             evidence.extend(probe.outcome.evidence().as_object().unwrap().clone());
             evidence.extend(json!({"command":probe.command,"returncode":probe.outcome.code(),"elapsed":(probe.elapsed*1000.0).round()/1000.0,
                 "log":directory.join("difftest.log"),"expected_elf_sha256":expected_hash,"source":source,
@@ -204,6 +225,11 @@ impl PlatformRunner for XiangShanRunner {
             let actual_hash = native::digest(&std::fs::read(&built.elf).map_err(|e| e.to_string())?);
             evidence.insert("elf_sha256".into(), json!(actual_hash));
             let log = log.expect("已执行差分必须有完整日志");
+            if request.feedback.enabled("dut_native_perf") {
+                let (parsed, gauges) = parse_perf(&log);
+                counters = parsed;
+                evidence.insert("perf_gauges".into(), json!(gauges));
+            }
             let classified = classify::classify_log(
                 &log,
                 probe.outcome.code(),
@@ -251,8 +277,10 @@ impl PlatformRunner for XiangShanRunner {
         result.as_object_mut().unwrap().extend(evidence);
         result["dut_name"] = json!(self.dut_name);
         result["ref_name"] = json!(self.ref_name);
-        let observation = serde_json::from_value(result).expect("执行结果必须符合统一差分观测协议");
-        Ok(ExecutionResult { observation })
+        let mut execution = ExecutionResult::from_json(request.submit_index, result);
+        execution.coverage_file = coverage_file;
+        execution.perf_counters = counters;
+        execution
     }
 }
 
@@ -440,14 +468,15 @@ pub(in crate::isarch::fuzz) mod legacy {
 
     pub(in crate::isarch::fuzz) fn launch(
         config: Config,
-    ) -> impl Fn(usize, &Sample, &AtomicBool) -> Value + Send + Sync {
+        feedback: FeedbackSelection,
+    ) -> impl Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync {
         let platform = (config.backend == DifftestBackend::Rust).then(|| {
             let cached = native::load_cached_profile(&config, &config.host);
             native_platform(&config, cached)
         });
         move |index, sample, stop| match &platform {
-            Some(platform) => platform.run_case(&config.output, index, sample, stop),
-            None => run_python(&config, index, sample, stop),
+            Some(platform) => platform.run_case(&config.output, index, sample, stop, &feedback),
+            None => ExecutionResult::from_json(index, run_python(&config, index, sample, stop)),
         }
     }
 
@@ -482,6 +511,7 @@ pub(in crate::isarch::fuzz) mod legacy {
             mismatch_rules: observe::MismatchRules::new(&allowed, &known, config.known_bug_policy),
             dut_name: DUT_NAME.into(),
             ref_name: REF_NAME.into(),
+            verilator_coverage: false,
         };
         Platform {
             config: None,
@@ -880,6 +910,7 @@ pub(in crate::isarch::fuzz) mod host {
         files: &Value,
         directory: &Path,
         stop: &AtomicBool,
+        coverage: Option<&Path>,
     ) -> Result<Probe, String> {
         let started = Instant::now();
         let observer = directory.join("observer.so");
@@ -911,6 +942,11 @@ pub(in crate::isarch::fuzz) mod host {
                     .stdin(Stdio::null())
                     .stdout(log.try_clone().unwrap())
                     .stderr(log);
+                if let Some(path) = coverage {
+                    command.env("XIANGSHAN_COVERAGE_FILE", path);
+                } else {
+                    command.env_remove("XIANGSHAN_COVERAGE_FILE");
+                }
                 let outcome = run_command(&mut command, Some(stop), Duration::from_secs(config.timeout))?;
                 let mut recorded = vec![paths.emu_path.display().to_string()];
                 recorded.extend(arguments);
@@ -924,6 +960,7 @@ pub(in crate::isarch::fuzz) mod host {
                 })
             }
             EmuHost::Scheduler { entry, config: scheduler_config, node, bundle, cores } => {
+                assert!(coverage.is_none(), "远端香山尚未声明覆盖文件采集能力");
                 let scheduler = entry.parent().expect("scheduler 入口缺少父目录");
                 let task_path = directory.join("scheduler-task.json");
                 let run = directory.join("scheduler-run");
@@ -1767,7 +1804,12 @@ pub(in crate::isarch::fuzz) mod native {
             files: cached.files.clone(),
             lock_schema_version: cached.lock_schema_version,
         };
-        super::legacy::native_platform(&config, cached).run_case(&config.output, index, sample, stop)
+        serde_json::to_value(
+            super::legacy::native_platform(&config, cached)
+                .run_case(&config.output, index, sample, stop, &super::FeedbackSelection::None)
+                .observation,
+        )
+        .unwrap()
     }
 
     #[cfg(test)]

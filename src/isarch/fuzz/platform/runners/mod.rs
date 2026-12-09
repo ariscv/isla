@@ -3,7 +3,9 @@ pub mod ara;
 pub(in crate::isarch::fuzz) mod process;
 pub(super) mod xiangshan;
 
-use super::{CliOverrides, DifftestObservation, PlatformConfig};
+use super::{CliOverrides, PlatformConfig};
+pub use crate::isarch::fuzz::difftest::ExecutionResult;
+use crate::isarch::fuzz::FeedbackSelection;
 use crate::isarch::isa::LoweredCase;
 use isla_lib::config::Toolchain;
 use isla_lib::executor::samples::Sample;
@@ -15,7 +17,16 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 
+pub struct ExecutionRequest<'a> {
+    pub submit_index: usize,
+    pub stop: &'a AtomicBool,
+    pub feedback: &'a FeedbackSelection,
+}
+
 pub trait PlatformRunner: Send + Sync {
+    fn supported_feedback(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
     fn emit_case(&self, case: &LoweredCase) -> Result<PreparedCase, String>;
     fn verify_elf(&self, artifact: &BuiltArtifact) -> Result<(), String>;
     fn execute(
@@ -24,8 +35,8 @@ pub trait PlatformRunner: Send + Sync {
         case: &LoweredCase,
         artifact: &BuiltArtifact,
         directory: &Path,
-        stop: &AtomicBool,
-    ) -> Result<ExecutionResult, String>;
+        request: ExecutionRequest<'_>,
+    ) -> ExecutionResult;
 }
 
 pub trait RegisteredRunner: PlatformRunner + Sized + 'static {
@@ -47,10 +58,6 @@ pub struct BuiltArtifact {
     pub build_command: Vec<String>,
     #[serde(skip)]
     pub disassembly: String,
-}
-
-pub struct ExecutionResult {
-    pub observation: DifftestObservation,
 }
 
 #[derive(Debug)]
@@ -134,3 +141,5 @@ pub(super) fn build_elf(prepared: &PreparedCase, tools: &BuildTools, output: &Pa
     std::fs::write(output.join("objdump.txt"), &disassembly).map_err(|error| error.to_string())?;
     Ok(BuiltArtifact { elf, symbols, build_command, disassembly })
 }
+
+pub(in crate::isarch::fuzz) mod feedback;

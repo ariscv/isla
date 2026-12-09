@@ -1,6 +1,6 @@
 use super::*;
 use crate::isarch::isa::SampleCodec;
-use runners::{BuiltArtifact, ExecutionResult, PreparedCase};
+use runners::{BuiltArtifact, PreparedCase};
 use std::path::PathBuf;
 
 fn config() -> PlatformConfig {
@@ -46,8 +46,8 @@ impl PlatformRunner for MockRunner {
         _: &crate::isarch::isa::LoweredCase,
         _: &BuiltArtifact,
         _: &Path,
-        _: &AtomicBool,
-    ) -> Result<ExecutionResult, String> {
+        _: ExecutionRequest<'_>,
+    ) -> ExecutionResult {
         panic!("生成失败后不可执行 ELF");
     }
 }
@@ -79,7 +79,9 @@ fn registry_uses_injected_factories_and_reports_platform_names() {
     let stop = AtomicBool::new(false);
     let mut sample = sample();
     sample.sample_id = 9;
-    let observation = platform.run_case(&output, 9, &sample, &stop);
+    let observation =
+        serde_json::to_value(platform.run_case(&output, 9, &sample, &stop, &FeedbackSelection::None).observation)
+            .unwrap();
     let written: Value =
         serde_json::from_reader(std::fs::File::open(output.join("input-000009/result.json")).unwrap()).unwrap();
     std::fs::remove_dir_all(output).unwrap();

@@ -1,7 +1,8 @@
 //! 有界差分执行池；默认直接执行 Rust 构建与判定，取消时清理进程树。
+use super::feedback::FeedbackSelection;
 #[cfg(test)]
 use super::platform::runners::process::{run_command, stop_process};
-use super::platform::{legacy, Platform};
+use super::platform::{legacy, runners::feedback::read_dat, DifftestObservation, Platform};
 #[cfg(test)]
 pub(super) use legacy::FAULT_PRIORITY_RULE;
 #[cfg(test)]
@@ -17,7 +18,8 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use std::os::unix::process::CommandExt;
 use std::{
-    path::PathBuf,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -64,13 +66,23 @@ impl Selection {
         }
     }
 
-    pub(super) fn start(self, output: &std::path::Path) -> DifftestExecutor {
+    pub(super) fn supported_feedback(&self) -> Vec<&'static str> {
         match self {
-            Self::Legacy(config) => DifftestExecutor::new(config),
+            Self::Legacy(config) if config.backend == super::options::DifftestBackend::Rust => {
+                vec!["dut_native_perf"]
+            }
+            Self::Unified { platform, .. } => platform.supported_feedback(),
+            Self::Legacy(_) => Vec::new(),
+        }
+    }
+
+    pub(super) fn start(self, output: &Path, feedback: FeedbackSelection) -> DifftestExecutor {
+        match self {
+            Self::Legacy(config) => DifftestExecutor::new(config, feedback),
             Self::Unified { platform, workers } => {
                 let output = output.join("difftest");
                 DifftestExecutor::spawn(workers, move |index, sample, stop| {
-                    platform.run_case(&output, index, sample, stop)
+                    platform.run_case(&output, index, sample, stop, &feedback)
                 })
             }
         }
@@ -115,9 +127,44 @@ impl Drop for CampaignCancellation {
     }
 }
 
+#[derive(Debug)]
+pub struct ExecutionResult {
+    pub submit_index: usize,
+    pub observation: DifftestObservation,
+    pub coverage_file: Option<PathBuf>,
+    pub perf_counters: BTreeMap<String, u64>,
+}
+
+impl ExecutionResult {
+    pub fn new(submit_index: usize, observation: DifftestObservation) -> Self {
+        Self { submit_index, observation, coverage_file: None, perf_counters: BTreeMap::new() }
+    }
+
+    pub(super) fn from_json(submit_index: usize, observation: Value) -> Self {
+        Self::new(submit_index, serde_json::from_value(observation).expect("差分观测协议无效"))
+    }
+
+    pub(super) fn read_coverage(&mut self) -> Option<BTreeMap<String, u64>> {
+        let path = self.coverage_file.take()?;
+        assert!(path.is_absolute());
+        if self.observation.bucket == "cancelled" && !path.exists() {
+            return None;
+        }
+        match read_dat(&path) {
+            Ok(points) => Some(points),
+            Err(error) => {
+                self.observation.evidence.insert("coverage_errors".into(), json!([{"path":path,"error":error}]));
+                None
+            }
+        }
+    }
+}
+
+pub(super) type WorkerCompletion = (usize, std::thread::Result<ExecutionResult>);
+
 pub struct DifftestExecutor {
     input: Option<crossbeam::channel::Sender<(usize, Sample)>>,
-    output: crossbeam::channel::Receiver<(usize, Value)>,
+    output: crossbeam::channel::Receiver<WorkerCompletion>,
     pending: usize,
     stop: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
@@ -134,7 +181,7 @@ impl DifftestExecutor {
         self.cancellation.reason()
     }
 
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, feedback: FeedbackSelection) -> Self {
         config.host.validate_workers(config.workers).expect("差分执行池并发数无效");
         assert_ne!(config.max_cycles, Some(0));
         config.host.validate().expect("宿主配置无效");
@@ -143,10 +190,13 @@ impl DifftestExecutor {
             assert_eq!(config.testcase.entry_mode, super::testcase::EntryMode::Mprv);
         }
         assert_ne!(config.timeout, Some(0));
-        Self::spawn(config.workers, legacy::launch(config))
+        Self::spawn(config.workers, legacy::launch(config, feedback))
     }
 
-    fn spawn(workers: usize, run: impl Fn(usize, &Sample, &AtomicBool) -> Value + Send + Sync + 'static) -> Self {
+    pub(super) fn spawn(
+        workers: usize,
+        run: impl Fn(usize, &Sample, &AtomicBool) -> ExecutionResult + Send + Sync + 'static,
+    ) -> Self {
         assert!(workers > 0);
         let run = Arc::new(run);
         let cancellation = CampaignCancellation::new();
@@ -168,18 +218,12 @@ impl DifftestExecutor {
                     for (index, sample) in input_rx {
                         let result =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(index, &sample, &stop)));
-                        match result {
-                            Ok(result) => {
-                                if output_tx.send((index, result)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                stop.store(true, Ordering::SeqCst);
-                                if output_tx.send((index, json!({"internal_error":true}))).is_err() {
-                                    break;
-                                }
-                            }
+                        if result.is_err() {
+                            stop.store(true, Ordering::SeqCst);
+                            program_control::cancel_internal();
+                        }
+                        if output_tx.send((index, result)).is_err() {
+                            break;
                         }
                     }
                 })
@@ -197,6 +241,10 @@ impl DifftestExecutor {
         true
     }
 
+    pub(super) fn cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
     pub fn pending(&self) -> usize {
         self.pending
     }
@@ -205,18 +253,17 @@ impl DifftestExecutor {
         select.recv(&self.output)
     }
 
-    pub fn try_recv(&mut self) -> Option<(usize, Value)> {
+    pub fn try_recv(&mut self) -> Option<WorkerCompletion> {
         self.recv_timeout(Duration::ZERO)
     }
 
-    pub fn recv_timeout(&mut self, timeout: Duration) -> Option<(usize, Value)> {
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Option<WorkerCompletion> {
         if self.pending == 0 {
             return None;
         }
         match self.output.recv_timeout(timeout) {
             Ok(result) => {
                 self.pending -= 1;
-                assert_ne!(result.1["internal_error"], true, "硬件 worker 内部不变量违反");
                 Some(result)
             }
             Err(RecvTimeoutError::Timeout) => None,
@@ -246,7 +293,12 @@ mod tests {
     use super::*;
     #[test]
     fn executor_delivers_completion_order_and_cleans_independent_process_groups() {
-        let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
+        if !super::super::campaign::tests::run_in_program_control_process(concat!(
+            module_path!(),
+            "::executor_delivers_completion_order_and_cleans_independent_process_groups"
+        )) {
+            return;
+        }
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("output/fuzz-unit/process-{}-{nonce}", std::process::id()));
@@ -265,7 +317,7 @@ if i==99:
 else:
  if i==0:
   while not (d.parent/'release-slow').exists():time.sleep(.01)
- (d/'result.json').write_text(json.dumps(dict(sample_id=i,agree=True)))
+ (d/'result.json').write_text(json.dumps(dict(sample_id=i,agree=True,bucket='agree',isla_consistent_side='both')))
 "#,
         )
         .unwrap();
@@ -287,7 +339,7 @@ else:
             timeout: Some(1),
         };
         io::write_json(&config.files, &json!({"emu":config.worker,"nemu":config.worker}));
-        let mut executor = DifftestExecutor::new(config.clone());
+        let mut executor = DifftestExecutor::new(config.clone(), FeedbackSelection::None);
         let sample = super::super::tests::example_sample();
         for id in 0..3 {
             let mut sample = sample.clone();
@@ -298,7 +350,7 @@ else:
         assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().0, 1);
         assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().0, 2);
         assert_eq!(executor.pending(), 1);
-        assert_eq!(executor.try_recv(), None);
+        assert!(executor.try_recv().is_none());
         std::fs::write(root.join("release-slow"), "").unwrap();
         assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().0, 0);
         assert_eq!(executor.pending(), 0);
@@ -317,18 +369,18 @@ else:
         }
         assert_eq!(executor.stop_reason(), Some("SIGTERM"));
         assert!(!executor.submit_one(100, sample.clone()));
-        assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().1["bucket"], "cancelled");
+        assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().1.unwrap().observation.bucket, "cancelled");
         assert_eq!(executor.pending(), 0);
         drop(executor);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "取消后不能遗留子进程或僵尸进程");
         let timeout_root = root.join("timeout");
         let mut timeout_config = config;
         timeout_config.output = timeout_root.clone();
-        let mut executor = DifftestExecutor::new(timeout_config);
+        let mut executor = DifftestExecutor::new(timeout_config, FeedbackSelection::None);
         let mut sleeping = sample;
         sleeping.sample_id = 99;
         assert!(executor.submit_one(99, sleeping));
-        assert_eq!(executor.recv_timeout(Duration::from_secs(45)).unwrap().1["bucket"], "timeout");
+        assert_eq!(executor.recv_timeout(Duration::from_secs(45)).unwrap().1.unwrap().observation.bucket, "timeout");
         assert_eq!(executor.pending(), 0);
         let pid = std::fs::read_to_string(timeout_root.join("input-000099/child.pid")).unwrap().parse::<i32>().unwrap();
         drop(executor);
@@ -380,6 +432,5 @@ else:
         unsafe {
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, previous), 0);
         }
-        drop(signal_lock);
     }
 }

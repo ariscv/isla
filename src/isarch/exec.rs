@@ -2115,6 +2115,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                         // 驻留记录只持有共享检查点和重放所需的路径数据。
                         drop(solver);
                         let resident = super::resident::ResidentPath {
+                            clause_id: instruction_name.into(),
                             checkpoint: point,
                             path: sample_path,
                             records: frame.region_merge_records().clone(),
@@ -2284,6 +2285,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     );
                                 }
                                 let resident = super::resident::ResidentPath {
+                                    clause_id: instruction_name.into(),
                                     checkpoint: checkpoint(&mut solver),
                                     path: sample_path.clone(),
                                     records,
@@ -3351,8 +3353,9 @@ mod tests {
         use std::collections::{BTreeMap, HashSet};
         use std::time::Instant;
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("output/cache-fuzz-{}-{sail_exception}-{store}", std::process::id()));
+            .join(format!("output/cache-fuzz-{}-{nonce}-{sail_exception}-{store}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let clause = if store { "STORE" } else { "generic" };
         let shared = SharedState::<B64>::empty(Symtab::new());
@@ -3468,6 +3471,7 @@ mod tests {
         expected.sort_by_key(|sample| sample.class_id);
         for (id, sample) in expected.iter_mut().enumerate() {
             sample.sample_id = id as u64;
+            sample.clause_id = clause.into();
         }
         if store {
             for sample in &expected {
@@ -3483,6 +3487,7 @@ mod tests {
         }
         let mut target = RV64::default();
         let paths = vec![ResidentPath {
+            clause_id: clause.into(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
             path,
@@ -3540,7 +3545,11 @@ mod tests {
                 class_limit: None,
                 control_percent: 0,
                 certify_all: true,
-                feedback: true,
+                feedback: fuzz::FeedbackSelection::All,
+                max_rounds: None,
+                stop_on_bugs: None,
+                stall_samples: None,
+                stall_seconds: None,
                 known_bug_policy: fuzz::KnownBugPolicy::Filter,
                 difftest: None,
             }),

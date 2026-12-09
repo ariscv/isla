@@ -1,5 +1,5 @@
 use super::*;
-use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform};
+use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform, FeedbackSelection};
 use crate::isarch::isa::riscv::RiscvVectorState;
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
@@ -406,7 +406,18 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
         (vector_sample(2048, 0, 65), false, "other-failure", "unobserved", 65, "init-trap", Some("init-trap")),
     ];
     for (index, (sample, agree, bucket, side, code, outcome, reason)) in cases.into_iter().enumerate() {
-        let result = platform.run_case(&output, index, &sample, &AtomicBool::new(false));
+        let result = serde_json::to_value(
+            platform
+                .run_case(
+                    &output,
+                    index,
+                    &sample,
+                    &AtomicBool::new(false),
+                    &crate::isarch::fuzz::FeedbackSelection::None,
+                )
+                .observation,
+        )
+        .unwrap();
         assert_eq!(result["agree"], agree, "{result:#}");
         assert_eq!(result["bucket"], bucket, "{result:#}");
         assert_eq!(result["isla_consistent_side"], side);
@@ -473,7 +484,9 @@ fn ara_classify_rd_and_memory_mismatch_verdicts() {
         }
         let run = directory.join(index.to_string());
         fs::create_dir(&run).unwrap();
-        let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap();
+        let request =
+            ExecutionRequest { submit_index: index, stop: &AtomicBool::new(false), feedback: &FeedbackSelection::None };
+        let result = runner.execute(&sample, &case, &built, &run, request);
         let observation = serde_json::to_value(result.observation).unwrap();
         assert_eq!(observation["agree"], false);
         assert_eq!(observation["bucket"], bucket);
@@ -628,7 +641,9 @@ fn executes_and_compares_observed_outcomes() {
         let run = directory.join(index.to_string());
         std::fs::create_dir(&run).unwrap();
         case.expected.cause = isla;
-        let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap().observation;
+        let request =
+            ExecutionRequest { submit_index: index, stop: &AtomicBool::new(false), feedback: &FeedbackSelection::None };
+        let result = runner.execute(&sample, &case, &built, &run, request).observation;
         let ara_command = json!([settings.dut.executable, "-c", "2000000", "-l", "ram,program.elf,elf"]);
         assert_eq!(result.evidence["dut"]["command"], ara_command);
         assert_eq!(result.evidence["command"], ara_command);

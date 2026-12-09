@@ -56,6 +56,23 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
     ];
     let mut feature = ValueCoverage::default();
     let pre = &sample.pre_registers;
+    let scalar_memory = if let Some(ctor) = pre.get("$instruction") {
+        matches!(ctor["ctor"].as_str().expect("被测指令缺少构造子"), "LOAD" | "STORE")
+    } else {
+        sample.isa_state.get("$instruction").and_then(|text| text.split_whitespace().next()).is_some_and(|name| {
+            matches!(name, "lb" | "lbu" | "lh" | "lhu" | "lw" | "lwu" | "ld" | "sb" | "sh" | "sw" | "sd")
+        })
+    };
+    if !scalar_memory {
+        if let Some(privilege) = pre.get("cur_privilege") {
+            let privilege = privilege["enum"].as_str().expect("特权级必须为具体枚举值");
+            feature.buckets.insert(format!("privilege:{privilege}"));
+        }
+        if let Some(outcome) = sample.result["ctor"].as_str() {
+            feature.buckets.insert(format!("outcome:{outcome}"));
+        }
+        return feature;
+    }
     let menvcfg = match pre.get("menvcfg") {
         Some(menvcfg) => bits(&menvcfg["struct"]["bits"], 64).expect("menvcfg 必须为具体 64 位值"),
         None => 0,

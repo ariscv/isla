@@ -27,52 +27,42 @@ pub trait Oracle {
     fn compare(&self, expected: &Value, observed: &Value) -> Option<Value>;
 }
 
-pub trait Feedback {
-    type Feature;
-    fn observe(&mut self, sample_id: u64, feature: &Self::Feature);
-    fn is_novel(&self, feature: &Self::Feature) -> bool {
-        let _ = feature;
-        false
-    }
-    fn score(&self, feature: &Self::Feature) -> f64 {
-        let _ = feature;
-        1.0
-    }
-    fn on_corpus_add(&mut self, sample_id: u64) {
-        let _ = sample_id;
-    }
-    fn on_mismatch(&mut self, sample_id: u64, mismatch: &Value) {
-        let _ = (sample_id, mismatch);
-    }
-}
-
 pub struct ReplayScheduler {
     position: usize,
     total: usize,
+    classes: Option<usize>,
 }
 impl ReplayScheduler {
     pub fn new(total: usize) -> Self {
-        Self { position: 0, total }
+        Self { position: 0, total, classes: None }
     }
 }
-impl Scheduler for ReplayScheduler {
-    fn next_batch(&self, limit: usize) -> Vec<usize> {
-        assert!(limit > 0, "批量大小必须大于零");
-        (self.position..self.total.min(self.position + limit)).collect()
+impl ReplayScheduler {
+    pub(super) fn round_robin(classes: usize) -> Self {
+        assert!(classes > 0);
+        Self { position: 0, total: usize::MAX, classes: Some(classes) }
     }
-    fn on_batch_end(&mut self, completed: usize) {
-        self.position += completed;
-        assert!(self.position <= self.total, "调度超出输入范围");
+
+    pub(super) fn advance_round_robin(&mut self, class: usize) {
+        let classes = self.classes.expect("需要轮询调度");
+        self.position = (class + 1) % classes;
     }
 }
 
-#[derive(Default)]
-pub struct LogFeedback {
-    pub rows: Vec<Value>,
-}
-impl Feedback for LogFeedback {
-    type Feature = Value;
-    fn observe(&mut self, sample_id: u64, feature: &Value) {
-        self.rows.push(serde_json::json!({"sample_id":sample_id,"features":feature}));
+impl Scheduler for ReplayScheduler {
+    fn next_batch(&self, limit: usize) -> Vec<usize> {
+        assert!(limit > 0, "批量大小必须大于零");
+        if let Some(classes) = self.classes {
+            return (0..limit).map(|offset| (self.position + offset) % classes).collect();
+        }
+        (self.position..self.total.min(self.position.saturating_add(limit))).collect()
+    }
+    fn on_batch_end(&mut self, completed: usize) {
+        if let Some(classes) = self.classes {
+            self.position = (self.position + completed) % classes;
+            return;
+        }
+        self.position += completed;
+        assert!(self.position <= self.total, "调度超出输入范围");
     }
 }

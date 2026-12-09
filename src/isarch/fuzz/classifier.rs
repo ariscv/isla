@@ -1,7 +1,7 @@
 //! 从已有检查点恢复一次，认证与快档共用同一批常驻求解器。
 use super::corpus::{incompatible, validate_input, Directory};
 use super::io::{canonical_coordinates, write_json, write_lines};
-use super::{Executor, LogFeedback, Mode, ReplayScheduler, Scheduler, Session};
+use super::{Executor, Mode, ReplayScheduler, Scheduler, Session};
 use crate::isarch::resident::ResidentPath;
 use crate::isarch::target::Target;
 use isla_lib::bitvector::BV;
@@ -46,7 +46,7 @@ fn canonicalize_generated_class_ids(
     samples: &mut [Sample],
     rows: &[Option<Value>],
     scenario: &str,
-) -> BTreeMap<(u64, usize), usize> {
+) -> BTreeMap<(String, u64, usize), usize> {
     let mut identities = rows
         .iter()
         .enumerate()
@@ -56,6 +56,7 @@ fn canonicalize_generated_class_ids(
                 index,
                 super::corpus::ClassIdentity {
                     scenario_config_id: scenario.into(),
+                    clause_id: row["clause_id"].as_str().unwrap_or_default().into(),
                     path_signature: row["path_signature"].as_u64().expect("认证结果必须包含路径签名"),
                     guard_vector: row["guard_vector"].as_str().expect("认证结果必须包含守卫向量").into(),
                 },
@@ -68,28 +69,31 @@ fn canonicalize_generated_class_ids(
     let mut rank = 0;
     let mut class_ids = BTreeMap::new();
     for (index, identity) in identities {
-        if previous_path != Some(identity.path_signature) {
-            previous_path = Some(identity.path_signature);
+        let path = (identity.clause_id.clone(), identity.path_signature);
+        if previous_path.as_ref() != Some(&path) {
+            previous_path = Some(path);
             rank = 0;
         }
         let previous = samples[index].class_id.expect("初始 corpus 枚举样本必须携带类号");
         assert!(
-            class_ids.insert((samples[index].path_signature, previous), rank).is_none(),
+            class_ids.insert((identity.clause_id.clone(), samples[index].path_signature, previous), rank).is_none(),
             "初始 corpus 枚举类号不得重复"
         );
+        samples[index].clause_id = identity.clause_id;
         samples[index].class_id = Some(rank);
         rank += 1;
     }
     class_ids
 }
 
-fn canonicalize_enumeration_class_ids(enumerations: &mut [Value], class_ids: &BTreeMap<(u64, usize), usize>) {
+fn canonicalize_enumeration_class_ids(enumerations: &mut [Value], class_ids: &BTreeMap<(String, u64, usize), usize>) {
     for entry in enumerations {
         let signature = entry["path_signature"].as_u64().expect("初始 corpus 枚举必须记录路径签名");
+        let clause = entry["clause_id"].as_str().unwrap_or_default().to_owned();
         for class in entry["enumeration"]["guard_classes"].as_array_mut().expect("初始 corpus 枚举必须记录守卫类")
         {
             let previous = class["class_id"].as_u64().expect("初始 corpus 枚举守卫类必须有类号") as usize;
-            class["class_id"] = json!(class_ids[&(signature, previous)]);
+            class["class_id"] = json!(class_ids[&(clause.clone(), signature, previous)]);
         }
     }
 }
@@ -163,7 +167,11 @@ pub(super) fn classify_input<B: BV>(
 ) -> Result<Option<Value>, ExecError> {
     let mut accepted = None;
     for ((path, solver), fact) in paths.iter().zip(solvers).zip(facts) {
+        if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
+            continue;
+        }
         let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
+            sample.clause_id.clone_from(&path.clause_id);
             sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
             Ok(())
         };
@@ -177,6 +185,7 @@ pub(super) fn classify_input<B: BV>(
                 return Err(ExecError::Type(format!("输入 {} 被多条路径接纳", input.sample_id), SourceLoc::unknown()));
             }
             let mut row = serde_json::to_value(row).unwrap();
+            row["clause_id"] = json!(path.clause_id);
             canonical_coordinates(&mut row);
             accepted = Some(row);
         }
@@ -197,7 +206,7 @@ pub fn run<B: BV>(
 ) -> Result<(), String> {
     assert!(!paths.is_empty(), "fuzz 没有完成路径");
     assert!(threads > 0);
-    paths.sort_by_key(|p| p.signature);
+    paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     let options = &session.options;
     let output = &options.output;
     let mut generated_initial_corpus = None;
@@ -281,7 +290,9 @@ pub fn run<B: BV>(
                     stopped_by_class_limit = true;
                 }
             }
-            enumerations.push(json!({"path_signature":resident.signature,"enumeration":enumeration}));
+            enumerations.push(
+                json!({"clause_id":resident.clause_id,"path_signature":resident.signature,"enumeration":enumeration}),
+            );
             if exported == options.class_limit.unwrap_or(usize::MAX) {
                 break;
             }
@@ -342,7 +353,11 @@ pub fn run<B: BV>(
     }
     write_json(
         &output.join("path-index.json"),
-        &paths.iter().zip(&facts).map(|(p, f)| json!({"path_signature":p.signature,"facts":f})).collect::<Vec<_>>(),
+        &paths
+            .iter()
+            .zip(&facts)
+            .map(|(p, f)| json!({"clause_id":p.clause_id,"path_signature":p.signature,"facts":f}))
+            .collect::<Vec<_>>(),
     );
     let index_seconds = index_start.elapsed().as_secs_f64();
     let started = Instant::now();
@@ -350,7 +365,9 @@ pub fn run<B: BV>(
         // 外部语料的兼容性及认证错误在主线程返回；变异工作线程接收的父本均已认证。
         for sample in &corpus {
             for path in &paths {
-                validate_input(sample, &path.path.pre, shared)?;
+                if sample.clause_id.is_empty() || sample.clause_id == path.clause_id {
+                    validate_input(sample, &path.path.pre, shared, target.sample_isa())?;
+                }
             }
         }
         let mut config = Config::new();
@@ -390,7 +407,7 @@ pub fn run<B: BV>(
         write_lines(temporary_path, &corpus);
         canonicalize_enumeration_class_ids(enumerations, &class_ids);
     }
-    let directory = match Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output) {
+    let directory = match Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output, target.sample_isa()) {
         Ok(directory) => directory,
         Err(error) => {
             if let Some((temporary_path, ..)) = &generated_initial_corpus {
@@ -403,6 +420,7 @@ pub fn run<B: BV>(
     let source_corpus = corpus.clone();
     for sample in &mut corpus {
         sample.class_id = Some(directory.local_class_id(sample.sample_id));
+        sample.clause_id.clone_from(&directory.entry_identity(sample.sample_id).clause_id);
     }
     if let Some((temporary_path, path, enumerations, stopped_by_class_limit, started)) = generated_initial_corpus.take()
     {
@@ -438,6 +456,37 @@ pub fn run<B: BV>(
     );
     let reconfirm_seconds = started.elapsed().as_secs_f64();
     cache.stages.record("corpus_certification", reconfirm_seconds, json!({"entries":corpus.len(),"certified":true}));
+    if matches!(options.mode, Mode::Campaign) {
+        cache_timing.to_campaign_seconds = cache.started.elapsed().as_secs_f64();
+        write_json(&output.join("path-cache-timing.json"), &cache_timing);
+        eprintln!("[PATH_CACHE_READY] {}", serde_json::to_string(&cache_timing).unwrap());
+        cache.stages.record("campaign_start", 0.0, json!({"to_campaign_seconds":cache_timing.to_campaign_seconds}));
+        let timing = super::campaign::run(
+            options,
+            &corpus,
+            &source_corpus,
+            &directory,
+            &paths,
+            &facts,
+            shared,
+            target,
+            #[cfg(test)]
+            &mut super::campaign::tests::NoModel,
+            threads,
+        );
+        write_json(
+            &output.join("timing.json"),
+            &json!({"threads":threads,"exploration_seconds":exploration_seconds,
+            "index_seconds":index_seconds,"reconfirm_seconds":reconfirm_seconds,"campaign":timing}),
+        );
+        cache.stages.record(
+            "campaign_end",
+            timing["campaign_seconds"].as_f64().unwrap(),
+            json!({"mutants":timing["mutants"],"corpus":corpus.len()}),
+        );
+        eprintln!("[FUZZ_COMPLETE] {}", json!({"corpus":corpus.len(),"mutants":timing["mutants"]}));
+        return Ok(());
+    }
     let (input_tx, input_rx) = crossbeam::channel::bounded::<Job>(threads * 2);
     let (output_tx, output_rx) = crossbeam::channel::unbounded();
     let (ready_tx, ready_rx) = crossbeam::channel::unbounded();
@@ -485,47 +534,23 @@ pub fn run<B: BV>(
         cache_timing.replay_seconds = restore_seconds;
         cache.stages.record("checkpoint_restore", restore_seconds, json!({"threads":threads,"paths":paths.len()}));
         let mut executor = ModelExecutor { input: input_tx, output: output_rx, pending: 0 };
-        let mut feedback = LogFeedback::default();
         cache_timing.to_campaign_seconds = cache.started.elapsed().as_secs_f64();
         write_json(&output.join("path-cache-timing.json"), &cache_timing);
         eprintln!("[PATH_CACHE_READY] {}", serde_json::to_string(&cache_timing).unwrap());
         cache.stages.record("campaign_start", 0.0, json!({"to_campaign_seconds":cache_timing.to_campaign_seconds}));
         let started = Instant::now();
-        let (samples, records, mut judged, campaign_timing) = if matches!(options.mode, Mode::Campaign) {
-            super::campaign::run(
-                options,
-                &corpus,
-                &source_corpus,
-                &directory,
-                &paths,
-                &facts,
-                shared,
-                target,
-                &mut executor,
-                threads,
-            )
-        } else {
-            let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus);
-            write_json(&output.join("input-audit.json"), &audit);
-            let judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
-            (samples, records, judged, Value::Null)
-        };
+        let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus);
+        write_json(&output.join("input-audit.json"), &audit);
+        let mut judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
         let judge_seconds = started.elapsed().as_secs_f64();
-        write_lines(&output.join("mutants.jsonl"), &samples);
         for row in judged.iter_mut().flatten() {
             let identity = directory.identity(&options.scenario, row);
             row["sample"]["class_id"] = json!(directory.classes.get(&identity).map(|(class_id, _)| class_id));
         }
-        super::report::write(options, target.sample_isa(), &directory, &samples, &records, &judged, &mut feedback);
-        write_lines(&output.join("judged.jsonl"), &judged.iter().flatten().collect::<Vec<_>>());
-        write_lines(
-            &output.join("classified.jsonl"),
-            &judged.iter().flatten().map(|r| &r["sample"]).collect::<Vec<_>>(),
-        );
-        write_lines(&output.join("observations.jsonl"), &feedback.rows);
+        super::report::write(options, target.sample_isa(), &directory, &samples, &records, &judged);
         write_json(
             &output.join("timing.json"),
-            &json!({"threads":threads,"exploration_seconds":exploration_seconds,"index_seconds":index_seconds,"restore_seconds":restore_seconds,"reconfirm_seconds":reconfirm_seconds,"judge_seconds":judge_seconds,"loop_seconds":started.elapsed().as_secs_f64(),"campaign":campaign_timing}),
+            &json!({"threads":threads,"exploration_seconds":exploration_seconds,"index_seconds":index_seconds,"restore_seconds":restore_seconds,"reconfirm_seconds":reconfirm_seconds,"judge_seconds":judge_seconds,"loop_seconds":started.elapsed().as_secs_f64()}),
         );
         cache.stages.record(
             "campaign_end",

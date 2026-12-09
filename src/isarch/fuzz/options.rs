@@ -1,5 +1,6 @@
 //! 公共命令选项与模式约束。
 use super::difftest::{Config, Selection};
+use super::feedback::FeedbackSelection;
 use super::platform::{CliOverrides, Platform, PlatformConfig};
 use isla_lib::config::read_merged_config;
 use std::{
@@ -136,7 +137,11 @@ pub struct Options {
     pub class_limit: Option<usize>,
     pub control_percent: usize,
     pub certify_all: bool,
-    pub feedback: bool,
+    pub feedback: FeedbackSelection,
+    pub max_rounds: Option<usize>,
+    pub stop_on_bugs: Option<usize>,
+    pub stall_samples: Option<usize>,
+    pub stall_seconds: Option<usize>,
     pub known_bug_policy: KnownBugPolicy,
     pub difftest: Option<Selection>,
 }
@@ -193,6 +198,17 @@ impl Options {
         if platform_dir.is_some() && unified.is_none() {
             return Err("--platform-dir 需要在 campaign 中使用带 [platform] 的 -C 配置".into());
         }
+        let threshold = |name| -> Result<Option<usize>, String> {
+            option(name)
+                .map(|value| {
+                    let count = value.parse().map_err(|_| format!("--{name} 必须是正整数"))?;
+                    if count == 0 {
+                        return Err(format!("--{name} 必须大于零"));
+                    }
+                    Ok(count)
+                })
+                .transpose()
+        };
         let options = Self {
             mode,
             scenario: required("fuzz-scenario")?,
@@ -231,11 +247,11 @@ impl Options {
                 .parse()
                 .map_err(|e| format!("对照比例无效：{e}"))?,
             certify_all: matches.opt_present("fuzz-certify-all"),
-            feedback: match matches.opt_str("fuzz-feedback").as_deref() {
-                None | Some("coverage") => true,
-                Some("none") => false,
-                Some(_) => return Err("--fuzz-feedback 必须为 coverage 或 none".into()),
-            },
+            feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
+            max_rounds: threshold("fuzz-max-rounds")?,
+            stop_on_bugs: threshold("fuzz-stop-on-bugs")?,
+            stall_samples: threshold("fuzz-stall-samples")?,
+            stall_seconds: threshold("fuzz-stall-seconds")?,
             known_bug_policy,
             difftest: match (executor.as_deref(), unified) {
                 (None | Some("difftest"), Some(config)) => {
@@ -511,6 +527,10 @@ mod cache_fuzz_tests {
             "fuzz-producers",
             "fuzz-class-limit",
             "fuzz-feedback",
+            "fuzz-max-rounds",
+            "fuzz-stop-on-bugs",
+            "fuzz-stall-samples",
+            "fuzz-stall-seconds",
             "executor",
             "difftest-timeout",
             "difftest-backend",

@@ -2,13 +2,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SideStatus {
     Dut,
     Ref,
     Both,
     Neither,
+    #[default]
     Unobserved,
 }
 
@@ -28,6 +29,7 @@ pub enum MismatchCategory {
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct MismatchVerdict {
     pub category: MismatchCategory,
     pub filtered: bool,
@@ -41,14 +43,19 @@ pub struct MismatchVerdict {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DifftestObservation {
     pub sample_id: u64,
+    #[serde(default)]
     pub agree: bool,
     pub bucket: String,
     pub isla_cause: Option<u64>,
+    #[serde(default)]
     pub dut_name: String,
     pub dut_cause: Option<u64>,
+    #[serde(default)]
     pub ref_name: String,
     pub ref_cause: Option<u64>,
+    #[serde(default)]
     pub isla_consistent_side: SideStatus,
+    #[serde(default)]
     pub mismatch: MismatchVerdict,
     #[serde(flatten)]
     pub evidence: Map<String, Value>,

@@ -47,7 +47,8 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         rng: &mut ChaCha8Rng,
     ) -> Result<Option<Sample>, ExecError> {
         let identity: ClassIdentity = serde_json::from_value(record["target_identity"].clone()).unwrap();
-        assert_eq!(identity.path_signature, self.path.signature);
+        assert_eq!(identity.path_key(), (self.path.clause_id.as_str(), self.path.signature));
+        assert_eq!(parent.clause_id, identity.clause_id);
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
         let changed = mutator.generate(
@@ -67,6 +68,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         };
         *self.changes.borrow_mut() = changed.changes;
         let mut sample = changed.sample;
+        sample.clause_id.clone_from(&self.path.clause_id);
         sample.isa_state =
             crate::isarch::samples::isa_state(self.target, &sample, &mut Model::new(&solver), self.shared)?;
         sample.sample_id = record["sample_id"].as_u64().unwrap();

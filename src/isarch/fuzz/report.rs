@@ -1,11 +1,12 @@
 //! 差分观测、报告和覆盖统计。
 use super::corpus::{ClassIdentity, Directory};
-use super::io::{write_json, write_lines};
-use super::{Feedback, Options};
+use super::io::{publish_array, read_lines, write_json, JsonLines};
+use super::Options;
 use crate::isarch::isa::Isa;
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 pub(super) fn difftest_observation(raw: &Value) -> Value {
     let mut observed = Value::Object(
@@ -35,6 +36,10 @@ pub(super) fn difftest_observation(raw: &Value) -> Value {
             "elf_sha256",
             "command",
             "log",
+            "coverage_errors",
+            "perf_gauges",
+            "dut",
+            "reference",
         ]
         .into_iter()
         .map(|field| (field.into(), raw[field].clone()))
@@ -79,39 +84,118 @@ pub(super) fn group_finding(groups: &mut BTreeMap<String, Value>, finding: &mut 
     group["count"] = json!(count + 1);
 }
 
-pub fn write(
-    options: &Options,
-    isa: Option<&dyn Isa>,
-    directory: &Directory,
-    samples: &[Sample],
-    records: &[Value],
-    judged: &[Option<Value>],
-    feedback: &mut impl Feedback<Feature = Value>,
-) {
-    let scene = &options.scenario;
-    let aliases: BTreeMap<_, _> = directory
-        .classes
-        .keys()
-        .map(|k| k.path_signature)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| (p, format!("P{:02}", i + 1)))
-        .collect();
-    let mut ledger = Vec::new();
-    let mut mutation_rows = Vec::new();
-    let mut hits = BTreeMap::<ClassIdentity, BTreeMap<String, usize>>::new();
-    let mut transitions = BTreeMap::<(String, ClassIdentity, ClassIdentity), usize>::new();
-    for ((sample, record), row) in samples.iter().zip(records).zip(judged) {
-        let operator = record["operator"].as_str().unwrap();
-        let parent = if let (Some(path), Some(class_id)) =
+#[derive(Default)]
+struct Totals {
+    total: usize,
+    accepted: usize,
+    stay: usize,
+    jump: usize,
+    new: usize,
+}
+
+impl Totals {
+    fn record(&mut self, status: &str) {
+        self.total += 1;
+        self.accepted += usize::from(status != "unaccepted");
+        self.stay += usize::from(status == "stay");
+        self.jump += usize::from(status == "jump");
+        self.new += usize::from(status == "new");
+    }
+
+    fn snapshot(&self, total_classes: usize, hit_classes: usize) -> Value {
+        let ratio = |n| if self.total == 0 { 0.0 } else { n as f64 / self.total as f64 };
+        json!({"total":self.total,"accepted":self.accepted,"stay":self.stay,"jump":self.jump,"new":self.new,
+            "unaccepted":self.total-self.accepted,"stay_ratio":ratio(self.stay),"jump_ratio":ratio(self.jump),
+            "total_classes":total_classes,"hit_classes":hit_classes,"unhit_classes":total_classes-hit_classes,
+            "hit_ratio":if total_classes == 0 {0.0} else {hit_classes as f64/total_classes as f64}})
+    }
+}
+
+pub(super) struct ReportWriter<'a> {
+    output: PathBuf,
+    scene: &'a str,
+    isa: Option<&'a dyn Isa>,
+    directory: &'a Directory,
+    aliases: BTreeMap<(&'a str, u64), String>,
+    totals: Totals,
+    operators: BTreeMap<String, Totals>,
+    hits: BTreeMap<ClassIdentity, BTreeMap<String, usize>>,
+    transitions: BTreeMap<(String, ClassIdentity, ClassIdentity), usize>,
+    mutants: JsonLines,
+    judged: JsonLines,
+    classified: JsonLines,
+    mutations: JsonLines,
+    ledger: JsonLines,
+    pub(super) observations: JsonLines,
+    pub(super) certified: JsonLines,
+}
+
+impl<'a> ReportWriter<'a> {
+    pub fn new(options: &'a Options, isa: Option<&'a dyn Isa>, directory: &'a Directory, resume: bool) -> Self {
+        let output = &options.output;
+        let stream = |name| JsonLines::open(&output.join(name), resume);
+        let aliases = directory
+            .classes
+            .keys()
+            .map(ClassIdentity::path_key)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(index, path)| (path, format!("P{:02}", index + 1)))
+            .collect();
+        let mut writer = Self {
+            output: output.clone(),
+            scene: &options.scenario,
+            isa,
+            directory,
+            aliases,
+            totals: Totals::default(),
+            operators: BTreeMap::new(),
+            hits: BTreeMap::new(),
+            transitions: BTreeMap::new(),
+            mutants: stream("mutants.jsonl"),
+            judged: stream("judged.jsonl"),
+            classified: stream("classified.jsonl"),
+            mutations: stream("mutations.jsonl"),
+            ledger: stream("ledger.jsonl"),
+            observations: stream("observations.jsonl"),
+            certified: stream("certified.jsonl"),
+        };
+        if resume {
+            for row in read_lines(&output.join("ledger.jsonl")) {
+                writer.accumulate(&row);
+            }
+        }
+        writer
+    }
+
+    fn accumulate(&mut self, row: &Value) {
+        let operator = row["operator"].as_str().unwrap();
+        let status = row["status"].as_str().unwrap();
+        self.totals.record(status);
+        self.operators.entry(operator.into()).or_default().record(status);
+        if !row["actual_identity"].is_null() {
+            let actual: ClassIdentity = serde_json::from_value(row["actual_identity"].clone()).unwrap();
+            *self.hits.entry(actual.clone()).or_default().entry(operator.into()).or_default() += 1;
+            if status == "jump" {
+                let parent = serde_json::from_value(row["parent_identity"].clone()).unwrap();
+                *self.transitions.entry((operator.into(), parent, actual)).or_default() += 1;
+            }
+        }
+    }
+
+    pub fn record(&mut self, sample: &Sample, record: &Value, row: Option<&Value>) {
+        let parent = if let Some(identity) = record["parent_corpus_entry"].get("identity") {
+            Some(serde_json::from_value::<ClassIdentity>(identity.clone()).unwrap())
+        } else if let (Some(path), Some(class_id)) =
             (record["parent_path_signature"].as_u64(), record["parent_class_id"].as_u64())
         {
+            let clause = record["parent_clause_id"].as_str().unwrap_or(&sample.clause_id);
             Some(
-                directory
+                self.directory
                     .classes
                     .iter()
-                    .find(|(key, (c, _))| key.path_signature == path && *c == class_id as usize)
+                    .find(|(key, (c, _))| key.path_key() == (clause, path) && *c == class_id as usize)
                     .expect("找不到父 corpus entry 类")
                     .0
                     .clone(),
@@ -123,64 +207,114 @@ pub fn write(
         metadata.as_object_mut().unwrap().remove("prediction_seconds");
         if metadata["parent_corpus_entry"].is_null() {
             metadata["parent_corpus_entry"] =
-                json!(parent.as_ref().map(|key| json!({"sample_id":directory.classes[key].1,"identity":key})));
+                json!(parent.as_ref().map(|key| { json!({"sample_id":self.directory.classes[key].1,"identity":key}) }));
         }
-        mutation_rows.push(metadata);
-        let actual = row.as_ref().map(|r| directory.identity(scene, r));
+        let actual = row.map(|row| self.directory.identity(self.scene, row));
         let status = match &actual {
             None => "unaccepted",
-            Some(key) if !directory.classes.contains_key(key) => "new",
+            Some(key) if !self.directory.classes.contains_key(key) => "new",
             Some(_) if parent.is_none() => "accepted",
             Some(key) if parent.as_ref() == Some(key) => "stay",
             Some(_) => "jump",
         };
-        if let Some(key) = &actual {
-            *hits.entry(key.clone()).or_default().entry(operator.into()).or_default() += 1;
-            if status == "jump" {
-                if let Some(parent) = &parent {
-                    *transitions.entry((operator.into(), parent.clone(), key.clone())).or_default() += 1;
-                }
-            }
-        }
-        let result = row.as_ref().map(|r| &r["sample"]["result"]);
-        let exception = result
-            .and_then(|r| r["value"]["struct"].as_object())
-            .and_then(|fields| fields.values().find_map(|v| v["ctor"].as_str()));
-        let cause = isa.zip(result).and_then(|(isa, result)| isa.expected_cause(result));
-        ledger.push(json!({"scene":scene,"sample_id":sample.sample_id,"mutant":format!("mutant-{:04}",sample.sample_id),"operator":operator,
+        let result = row.map(|row| &row["sample"]["result"]);
+        let cause = self.isa.zip(result).and_then(|(isa, result)| isa.expected_cause(result));
+        let ledger = json!({"scene":self.scene,"sample_id":sample.sample_id,
+            "mutant":format!("mutant-{:04}",sample.sample_id),"operator":record["operator"],
             "parent_sample_id":record["parent_sample_id"],"parent_path":parent.as_ref().map(|k|k.path_signature),
-            "parent_path_alias":parent.as_ref().map(|k|&aliases[&k.path_signature]),"parent_class_id":record["parent_class_id"],
-            "actual_path":actual.as_ref().map(|k|k.path_signature),"actual_path_alias":actual.as_ref().and_then(|k|aliases.get(&k.path_signature)),
-            "actual_class_id":actual.as_ref().and_then(|k|directory.classes.get(k).map(|(c,_)|c)),"guard_vector":actual.as_ref().map(|k|&k.guard_vector),
-            "status":status,"result":result.map(|r|&r["ctor"]),"exception_type":exception,"judge_cause":cause,
-            "parent_identity":parent,"actual_identity":actual}));
-        let features = json!({"class":actual,"result":result,"value_buckets": sample.pre_memory.iter().filter_map(|c|c.value).map(|b|b>>4).collect::<BTreeSet<_>>()});
-        feedback.observe(sample.sample_id, &features);
+            "parent_path_alias":parent.as_ref().and_then(|k|self.aliases.get(&k.path_key())),
+            "parent_class_id":record["parent_class_id"],
+            "actual_path":actual.as_ref().map(|k|k.path_signature),
+            "actual_path_alias":actual.as_ref().and_then(|k|self.aliases.get(&k.path_key())),
+            "actual_class_id":actual.as_ref().and_then(|k|self.directory.classes.get(k).map(|(c,_)|c)),
+            "guard_vector":actual.as_ref().map(|k|&k.guard_vector),"status":status,"result":result,
+            "judge_cause":cause,"parent_identity":parent,"actual_identity":actual});
+
+        self.mutants.record(sample);
+        self.mutations.record(&metadata);
+        self.ledger.record(&ledger);
+        self.accumulate(&ledger);
+        if let Some(row) = row {
+            self.judged.record(row);
+            self.classified.record(&row["sample"]);
+        }
     }
-    let mut statistics = BTreeMap::new();
-    let operators = records.iter().map(|r| r["operator"].as_str().unwrap()).collect::<BTreeSet<_>>();
-    for operator in std::iter::once(None).chain(operators.into_iter().map(Some)) {
-        let rows = ledger.iter().filter(|r| operator.is_none_or(|op| r["operator"] == op)).collect::<Vec<_>>();
-        let count = |status: &str| rows.iter().filter(|r| r["status"] == status).count();
-        let total = rows.len();
-        let stay = count("stay");
-        let jump = count("jump");
-        let unaccepted = count("unaccepted");
-        let hit_classes = hits
+
+    pub fn finish(&self) {
+        let mut statistics = BTreeMap::new();
+        for (operator, totals) in std::iter::once((None, &self.totals))
+            .chain(self.operators.iter().map(|(operator, totals)| (Some(operator), totals)))
+        {
+            let hit_classes = self
+                .hits
+                .iter()
+                .filter(|(key, hits)| {
+                    self.directory.classes.contains_key(*key) && operator.is_none_or(|op| hits.contains_key(op))
+                })
+                .count();
+            let name = operator.map_or_else(|| self.scene.to_owned(), |op| format!("{}/{op}", self.scene));
+            statistics.insert(name, totals.snapshot(self.directory.classes.len(), hit_classes));
+        }
+        let transition_rows = self
+            .transitions
             .iter()
-            .filter(|(k, ops)| directory.classes.contains_key(*k) && operator.is_none_or(|op| ops.contains_key(op)))
-            .count();
-        let total_classes = directory.classes.len();
-        let ratio = |n| if total == 0 { 0.0 } else { n as f64 / total as f64 };
-        statistics.insert(operator.map_or_else(||scene.clone(),|op|format!("{scene}/{op}")),json!({"total":total,"accepted":total-unaccepted,"stay":stay,"jump":jump,"new":count("new"),"unaccepted":unaccepted,"stay_ratio":ratio(stay),"jump_ratio":ratio(jump),"total_classes":total_classes,"hit_classes":hit_classes,"unhit_classes":total_classes-hit_classes,"hit_ratio":hit_classes as f64/total_classes as f64}));
+            .map(|((op, parent, actual), count)| {
+                json!({
+            "scene":self.scene,"operator":op,"parent_clause_id":parent.clause_id,"parent_path":parent.path_signature,
+            "parent_path_alias":self.aliases[&parent.path_key()],"parent_class_id":self.directory.classes[parent].0,
+            "actual_clause_id":actual.clause_id,"actual_path":actual.path_signature,
+            "actual_path_alias":self.aliases[&actual.path_key()],"actual_class_id":self.directory.classes[actual].0,
+            "count":count})
+            })
+            .collect::<Vec<_>>();
+        let coverage = self
+            .directory
+            .classes
+            .iter()
+            .map(|(key, (class_id, _))| {
+                json!({
+            "scene":self.scene,"identity":key,"path_signature":key.path_signature,"class_id":class_id,
+            "operators":self.hits.get(key),"hit":self.hits.contains_key(key)})
+            })
+            .collect::<Vec<_>>();
+        publish_array(&self.output.join("ledger.jsonl"), &self.output.join("ledger.json"));
+        write_json(&self.output.join("statistics.json"), &statistics);
+        write_json(&self.output.join("transitions.json"), &transition_rows);
+        write_json(&self.output.join("coverage.json"), &coverage);
     }
-    let transition_rows = transitions.iter().map(|((op,parent,actual),count)|json!({"scene":scene,"operator":op,
-        "parent_path":parent.path_signature,"parent_path_alias":aliases[&parent.path_signature],"parent_class_id":directory.classes[parent].0,
-        "actual_path":actual.path_signature,"actual_path_alias":aliases[&actual.path_signature],"actual_class_id":directory.classes[actual].0,"count":count})).collect::<Vec<_>>();
-    let coverage = directory.classes.iter().map(|(k,(class_id,_))|json!({"scene":scene,"identity":k,"path_signature":k.path_signature,"class_id":class_id,"operators":hits.get(k),"hit":hits.contains_key(k)})).collect::<Vec<_>>();
-    write_lines(&options.output.join("mutations.jsonl"), &mutation_rows);
-    write_json(&options.output.join("ledger.json"), &ledger);
-    write_json(&options.output.join("statistics.json"), &statistics);
-    write_json(&options.output.join("transitions.json"), &transition_rows);
-    write_json(&options.output.join("coverage.json"), &coverage);
+}
+
+pub(super) fn write(
+    options: &Options,
+    isa: Option<&dyn Isa>,
+    directory: &Directory,
+    samples: &[Sample],
+    records: &[Value],
+    judged: &[Option<Value>],
+) {
+    let mut writer = ReportWriter::new(options, isa, directory, false);
+    for ((sample, record), row) in samples.iter().zip(records).zip(judged) {
+        writer.record(sample, record, row.as_ref());
+    }
+    writer.finish();
+}
+
+pub(super) fn next_sample_id(output: &Path, difftest: &Path, corpus: &[Sample]) -> u64 {
+    let ledger = read_lines::<Value>(&output.join("ledger.jsonl")).map(|row| row["sample_id"].as_u64().unwrap());
+    let evidence = match std::fs::read_dir(difftest) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("读取差分证据目录失败：{error}"),
+    };
+    let evidence = evidence.into_iter().flatten().filter_map(|entry| {
+        let name = entry.unwrap().file_name();
+        name.to_str()?.strip_prefix("input-")?.parse::<u64>().ok()
+    });
+    corpus
+        .iter()
+        .map(|sample| sample.sample_id)
+        .chain(ledger)
+        .chain(evidence)
+        .max()
+        .map_or(0, |id| id.checked_add(1).expect("样本编号耗尽"))
 }

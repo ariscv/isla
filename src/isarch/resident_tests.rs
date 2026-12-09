@@ -97,6 +97,7 @@ fn fixture(duplicate: bool) -> (Vec<ResidentPath<B64>>, Vec<Sample>) {
             samples = vec![sample, rejected];
         }
         paths.push(ResidentPath {
+            clause_id: String::new(),
             checkpoint: checkpoint(&mut solver),
             path,
             records: records.into(),

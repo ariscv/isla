@@ -166,6 +166,8 @@ pub struct Sample {
     pub sample_id: u64,
     pub mode: String,
     pub path_signature: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clause_id: String,
     pub class_id: Option<usize>,
     pub truncated: bool,
     pub pre_registers: BTreeMap<String, Value>,
@@ -447,6 +449,7 @@ impl<B: BV> SamplePath<B> {
         };
         let (result, ret_val) = self.sample_result(model, shared)?;
         Ok(Sample {
+            clause_id: String::new(),
             terminal: self.terminal.clone(),
             schema_version: 1,
             sample_id: 0,
@@ -731,6 +734,7 @@ impl<B: BV> SamplePath<B> {
         };
         let (result, ret_val) = self.sample_result(model, shared)?;
         Ok(Sample {
+            clause_id: String::new(),
             terminal: self.terminal.clone(),
             schema_version: 1,
             sample_id: 0,

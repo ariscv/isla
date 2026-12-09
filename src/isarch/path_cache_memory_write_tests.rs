@@ -47,6 +47,7 @@ fn guarded_memory_write_roundtrips_in_both_cache_encodings_and_judge() {
         memory_reads: vec![(0, Exp::Var(guard), write.clone())].into(),
     };
     let paths = [ResidentPath {
+        clause_id: String::new(),
         signature: 42,
         checkpoint: checkpoint(&mut solver),
         path: SamplePath {

@@ -4,178 +4,42 @@ use rand::RngCore;
 use serde_json::{json, Value};
 
 #[test]
-fn feedback_tracks_actual_class_buckets_and_only_unknown_signatures_are_novel() {
-    use super::feedback::{CoverageFeedback, Feature};
-    let mut feedback = CoverageFeedback::default();
-    let mut feature = Feature::example("0", "[0,\"PPN\",\"other\"]");
-    assert!(feedback.is_novel(&feature));
-    feedback.observe(0, &feature);
-    assert!(!feedback.is_novel(&feature));
-    feature.mismatch = Some(
-        json!({"fields":["cause"],"phase":"execute","filtered":true,"rule_id":"R-XS-001","infrastructure":false,"mismatch_category":"known_bug"}),
-    );
-    assert!(!feedback.is_novel(&feature));
-    feedback.observe(1, &feature);
-    feature.mismatch.as_mut().unwrap()["filtered"] = json!(false);
-    feature.mismatch.as_mut().unwrap()["rule_id"] = Value::Null;
-    feature.mismatch.as_mut().unwrap()["mismatch_category"] = json!("unknown");
-    assert!(feedback.is_novel(&feature));
-    feedback.observe(2, &feature);
-    assert!(!feedback.is_novel(&feature));
-    feature.identity.guard_vector = "1".into();
-    assert!(feedback.is_novel(&feature));
-}
-
-#[test]
-fn feedback_known_bug_guide_or_seed_does_not_occupy_unknown_signature() {
-    use super::feedback::{CoverageFeedback, Feature};
-    let mut feedback = CoverageFeedback::default();
-    let mut known = Feature::example("0", "");
-    known.mismatch = Some(json!({
-        "fields":["cause"],"phase":"execute","filtered":false,"duplicate":false,"infrastructure":false,
-        "mismatch_category":"known_bug","known_bug_policy":"guide"
-    }));
-    feedback.observe(0, &known);
-    assert_eq!(feedback.summary()["unknown_signatures"], 0);
-
-    let mut unknown = known;
-    unknown.mismatch.as_mut().unwrap()["mismatch_category"] = json!("unknown");
-    unknown.mismatch.as_mut().unwrap()["known_bug_policy"] = Value::Null;
-    assert!(feedback.is_novel(&unknown), "已知缺陷不能阻止同签名的未知分歧入池");
-    feedback.observe(1, &unknown);
-    assert_eq!(feedback.summary()["unknown_signatures"], 1);
-}
-
-#[test]
-fn feedback_downweights_only_known_stale_classes_and_rewards_missing_buckets() {
-    use super::feedback::{CoverageFeedback, Feature};
-    let mut feedback = CoverageFeedback::default();
-    let mut known = Feature::example("0", "a");
-    let normal = Feature::example("1", "a");
-    feedback.observe(0, &known);
-    feedback.observe(1, &normal);
-    known.mismatch =
-        Some(json!({"fields":["cause"],"phase":"execute","filtered":true,"rule_id":"R-XS-001","infrastructure":false}));
-    feedback.observe(2, &known);
-    feedback.end_batch();
-    feedback.end_batch();
-    assert_eq!(
-        (feedback.score(&known), feedback.score(&normal)),
-        (0.5694444444444444, 4.555555555555555),
-        "降权后的已知类与普通类反馈分数"
-    );
-    known.buckets.insert("b".into());
-    feedback.observe(3, &known);
-    assert_eq!(feedback.score(&known), 0.5694444444444444, "疑似已知差异不增加覆盖");
-    known.mismatch.as_mut().unwrap()["duplicate"] = json!(true);
-    assert!(!feedback.is_novel(&known));
-    feedback.observe(4, &known);
-    assert_eq!(feedback.score(&known), 0.5694444444444444, "重复 R-XS-001 不增加覆盖分数");
-    known.mismatch = None;
-    feedback.observe(5, &known);
-    assert_eq!(feedback.score(&known), 4.111111111111111, "可信观测新增覆盖后恢复调度分数");
-    let previous = feedback.score(&normal);
-    let mut more = normal.clone();
-    more.buckets.insert("b".into());
-    feedback.observe(6, &more);
-    assert_eq!(
-        (feedback.score(&more), previous),
-        (4.111111111111111, 4.555555555555555),
-        "最后一轮中更新后的分数与更新前分数"
-    );
-}
-
-#[test]
-fn feedback_scheduler_scores_are_frozen_until_batch_commit() {
-    use super::campaign::FeedbackScheduler;
-    let mut scheduler = FeedbackScheduler::new(vec![1.0, 4.0], Some(20));
-    let batch = scheduler.next_batch(10);
-    assert_eq!(batch, scheduler.next_batch(10));
-    assert_eq!(batch, [1, 1, 1, 0, 1, 1, 1, 1, 0, 1], "提交前按旧分数分配的调度批次");
-    scheduler.on_batch_end(10);
-    scheduler.set_scores(vec![8.0, 1.0]);
-    let next = scheduler.next_batch(10);
-    assert_eq!(next, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "提交后按新分数分配的调度批次");
-    scheduler.on_batch_end(10);
-    assert!(scheduler.next_batch(1).is_empty());
-}
-
-#[test]
-fn feedback_infrastructure_without_buckets_is_not_coverage() {
-    use super::feedback::{CoverageFeedback, Feature};
-    let feedback = CoverageFeedback::default();
+fn model_coverage_downweights_known_stale_classes_and_rewards_missing_buckets() {
+    use super::feedback::{Feature, FeedbackSource, ModelCoverage};
+    let mut coverage = ModelCoverage::default();
     let mut feature = Feature::example("0", "a");
-    feature.buckets.clear();
-    feature.mismatch = Some(
-        json!({"fields":["infrastructure"],"phase":"worker","filtered":false,"rule_id":null,"infrastructure":true}),
-    );
-    assert!(!feedback.is_novel(&feature));
-}
-
-#[test]
-fn feedback_excludes_untrusted_buckets_and_preserves_the_next_valid_observation() {
-    use super::feedback::{CoverageFeedback, Feature};
-    let mut coverage = CoverageFeedback::default();
-    let mut feature = Feature::example("0", "a");
-    coverage.observe(0, &feature);
-    feature.buckets.insert("b".into());
-    for (id, finding) in [
-        (1, json!({"fields":["cause"],"phase":"execute","filtered":true,"infrastructure":false})),
-        (2, json!({"fields":["infrastructure"],"phase":"worker","filtered":false,"infrastructure":true})),
-        (3, json!({"fields":["cause"],"phase":"execute","filtered":false,"infrastructure":false,"duplicate":true})),
-    ] {
-        feature.mismatch = Some(finding);
-        assert!(!coverage.is_novel(&feature), "{id}");
-        coverage.observe(id, &feature);
-    }
-    assert_eq!(coverage.summary()["class_value_buckets"], 1);
-    feature.mismatch = None;
     assert!(coverage.is_novel(&feature));
-    coverage.observe(4, &feature);
-    assert_eq!(coverage.summary()["class_value_buckets"], 2);
-}
-
-#[test]
-fn feedback_never_credits_allowed_mismatches() {
-    use super::feedback::{CoverageFeedback, Feature};
-    let mut feedback = CoverageFeedback::default();
-    let mut feature = Feature::example("0", "a");
-    feedback.observe(0, &feature);
+    assert_eq!(coverage.record(&feature), 1);
+    assert!(!coverage.is_novel(&feature));
+    coverage.round = 2;
+    assert_eq!(coverage.score(&feature.identity, true, false), 0.5694444444444444);
+    assert_eq!(coverage.score(&feature.identity, true, true), 4.555555555555555);
     feature.buckets.insert("b".into());
-    for policy in ["filter", "guide", "seed"] {
-        feature.mismatch = Some(json!({
-            "mismatch_category":"allowed_mismatch","filtered":true,"infrastructure":false,
-            "known_bug_policy":policy
-        }));
-        assert!(!feedback.is_novel(&feature), "{policy}");
-        feedback.observe(1, &feature);
-    }
-    assert_eq!(feedback.summary()["class_value_buckets"], 1);
+    assert_eq!(coverage.record(&feature), 1);
+    assert_eq!(coverage.score(&feature.identity, true, false), 4.111111111111111);
+    assert_eq!(coverage.snapshot()["class_value_buckets"], 2);
 }
 
 #[test]
-fn campaign_scheduler_rotates_and_balances_class_attempts() {
-    let mut scheduler = super::campaign::ClassScheduler::new(3, Some(8));
+fn feedback_scheduler_applies_updated_scores_to_the_next_choice() {
+    use super::campaign::FeedbackScheduler;
+    let mut scheduler = FeedbackScheduler::new(vec![1.0, 4.0]);
+    assert_eq!(scheduler.order(), [1, 0]);
+    scheduler.scheduled(1);
+    assert_eq!(scheduler.order(), [1, 0]);
+    scheduler.set_scores(vec![8.0, 1.0]);
+    assert_eq!(scheduler.order(), [0, 1]);
+}
+
+#[test]
+fn campaign_round_robin_rotates_across_batches() {
+    let mut scheduler = ReplayScheduler::round_robin(3);
     assert_eq!(scheduler.next_batch(2), vec![0, 1]);
     assert_eq!(scheduler.next_batch(2), vec![0, 1]);
     scheduler.on_batch_end(2);
     assert_eq!(scheduler.next_batch(4), vec![2, 0, 1, 2]);
-    scheduler.on_batch_end(4);
-    assert_eq!(scheduler.next_batch(4), vec![0, 1]);
-    scheduler.on_batch_end(2);
-    assert!(scheduler.next_batch(1).is_empty());
-}
-
-#[test]
-fn campaign_schedulers_with_no_budget_continue_across_batches() {
-    let mut balanced = super::campaign::ClassScheduler::new(2, None);
-    let mut weighted = super::campaign::FeedbackScheduler::new(vec![1.0, 1.0], None);
-    for scheduler in [&mut balanced as &mut dyn Scheduler, &mut weighted] {
-        for _ in 0..3 {
-            assert_eq!(scheduler.next_batch(1000).len(), 1000);
-            scheduler.on_batch_end(1000);
-        }
-    }
+    scheduler.advance_round_robin(1);
+    assert_eq!(scheduler.next_batch(4), vec![2, 0, 1, 2]);
 }
 
 #[test]
@@ -183,6 +47,7 @@ fn campaign_neighbor_distance_precedes_hit_count_and_excludes_other_dags() {
     use super::corpus::ClassIdentity;
     let key = |path, guards: &str| ClassIdentity {
         scenario_config_id: "场景".into(),
+        clause_id: String::new(),
         path_signature: path,
         guard_vector: guards.into(),
     };
@@ -199,18 +64,6 @@ fn mutant_random_stream_is_independent_of_order() {
     assert_eq!(expected, random_stream(42, "sv39-store", 7).next_u64());
     assert_ne!(expected, random_stream(42, "sv48-store", 7).next_u64());
     assert_ne!(expected, random_stream(43, "sv39-store", 7).next_u64());
-}
-
-#[test]
-fn feedback_observes_without_admitting_or_scoring_features() {
-    let mut feedback = LogFeedback::default();
-    let feature = json!({"任意特征": [1, 2]});
-    feedback.observe(3, &feature);
-    assert!(!feedback.is_novel(&feature));
-    assert_eq!(feedback.score(&feature), 1.0);
-    feedback.on_corpus_add(3);
-    feedback.on_mismatch(3, &json!({"字段":"x2"}));
-    assert_eq!(feedback.rows[0], json!({"sample_id":3,"features":feature}));
 }
 
 #[test]
@@ -270,8 +123,16 @@ fn p1b_path_aliases_start_at_one() {
     let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/aliases");
     std::fs::create_dir_all(&output).unwrap();
     let sample = example_sample();
-    let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: "0".into() };
-    let directory = Directory { classes: [(identity, (0, 10))].into_iter().collect() };
+    let identity = ClassIdentity {
+        scenario_config_id: "场景".into(),
+        clause_id: String::new(),
+        path_signature: 123,
+        guard_vector: "0".into(),
+    };
+    let directory = Directory {
+        entries: [(10, identity.clone())].into_iter().collect(),
+        classes: [(identity, (0, 10))].into_iter().collect(),
+    };
     let options = Options {
         mode: Mode::ReplayLog,
         scenario: "场景".into(),
@@ -285,21 +146,17 @@ fn p1b_path_aliases_start_at_one() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        feedback: true,
+        feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
     let record = json!({"sample_id":0,"operator":"M1","parent_path_signature":123,"parent_class_id":0});
     let judged = json!({"path_signature":123,"guard_vector":"0","sample":{"result":{"ctor":"Retire_Success","value":{"unit":true}}}});
-    super::report::write(
-        &options,
-        Some(&Riscv64Isa::new()),
-        &directory,
-        &[sample],
-        &[record],
-        &[Some(judged)],
-        &mut LogFeedback::default(),
-    );
+    super::report::write(&options, Some(&Riscv64Isa::new()), &directory, &[sample], &[record], &[Some(judged)]);
     let ledger: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(output.join("ledger.json")).unwrap()).unwrap();
     assert_eq!(ledger[0]["parent_path_alias"], "P01");
@@ -313,7 +170,14 @@ fn reconfirm_rejects_changed_path_and_state() {
     let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm");
     std::fs::create_dir_all(&output).unwrap();
     let row = json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":sample});
-    super::corpus::Directory::reconfirm("场景", &[sample.clone()], &[Some(row.clone())], &output).unwrap();
+    super::corpus::Directory::reconfirm(
+        "场景",
+        &[sample.clone()],
+        &[Some(row.clone())],
+        &output,
+        Some(&Riscv64Isa::new()),
+    )
+    .unwrap();
     for (field, expected) in [
         ("path_signature", "样本 10 的路径签名改变"),
         ("result", "样本 10 的 result 改变"),
@@ -334,6 +198,7 @@ fn reconfirm_rejects_changed_path_and_state() {
             &[parent],
             &[(field != "unaccepted").then_some(changed)],
             &output,
+            Some(&Riscv64Isa::new()),
         )
         .err()
         .unwrap();
@@ -349,12 +214,12 @@ fn reconfirm_导入子集时重排原始类号() {
     std::fs::create_dir_all(&output).unwrap();
     let row = json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":sample});
 
-    let directory = super::corpus::Directory::reconfirm("场景", &[sample], &[Some(row)], &output).unwrap();
+    let directory = super::corpus::Directory::reconfirm("场景", &[sample], &[Some(row)], &output, None).unwrap();
     assert_eq!(directory.classes.values().collect::<Vec<_>>(), vec![&(0, 10)]);
     let seed_map: Value = serde_json::from_reader(std::fs::File::open(output.join("seed-map.json")).unwrap()).unwrap();
     assert_eq!(
         seed_map,
-        json!([{"scene":"场景","identity":{"scenario_config_id":"场景","path_signature":123,"guard_vector":"0"},"path_signature":123,"guard_vector":"0","class_id":0,"source_class_id":3,"corpus_sample_id":10}])
+        json!([{"scene":"场景","identity":{"scenario_config_id":"场景","clause_id":"","path_signature":123,"guard_vector":"0"},"path_signature":123,"guard_vector":"0","class_id":0,"source_class_id":3,"corpus_sample_id":10}])
     );
 }
 
@@ -371,10 +236,15 @@ fn reconfirm_拒绝同一路径复用源类号() {
     let second_row =
         json!({"path_signature":123,"guard_vector":"1","guard_unique":true,"post_unique":true,"sample":second});
 
-    let error =
-        super::corpus::Directory::reconfirm("场景", &[first, second], &[Some(first_row), Some(second_row)], &output)
-            .err()
-            .unwrap();
+    let error = super::corpus::Directory::reconfirm(
+        "场景",
+        &[first, second],
+        &[Some(first_row), Some(second_row)],
+        &output,
+        None,
+    )
+    .err()
+    .unwrap();
 
     assert_eq!(error, "语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：样本 11 的源类号重复");
 }
@@ -412,7 +282,11 @@ fn replay_按源类号定位父样本后记录本地类号() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        feedback: false,
+        feedback: crate::isarch::fuzz::FeedbackSelection::None,
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -449,12 +323,12 @@ fn corpus_rejects_changed_pma_count_and_record_fields() {
     ] {
         sample.pre_registers = value.map(|value| BTreeMap::from([("pma_regions".into(), value)])).unwrap_or_default();
         assert_eq!(
-            super::corpus::validate_input(&sample, &pre, &shared),
+            super::corpus::validate_input(&sample, &pre, &shared, Some(&Riscv64Isa::new())),
             Err(format!("语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：{expected}"))
         );
     }
     sample.pre_registers.insert("pma_regions".into(), json!({"list":[{"struct":{"readable":{"bool":true}}}]}));
-    assert_eq!(super::corpus::validate_input(&sample, &pre, &shared), Ok(()));
+    assert_eq!(super::corpus::validate_input(&sample, &pre, &shared, Some(&Riscv64Isa::new())), Ok(()));
 }
 
 #[test]
@@ -478,7 +352,11 @@ fn session_rejects_old_corpus_missing_isa_state() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        feedback: true,
+        feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -514,9 +392,16 @@ fn replay_copies_page_and_changes_only_recorded_bits() {
 #[test]
 fn mutation_metadata_identifies_current_corpus_entry() {
     use super::corpus::{ClassIdentity, Directory};
-    let identity =
-        ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: "01".into() };
-    let directory = Directory { classes: [(identity.clone(), (0, 10))].into_iter().collect() };
+    let identity = ClassIdentity {
+        scenario_config_id: "场景".into(),
+        clause_id: String::new(),
+        path_signature: 123,
+        guard_vector: "01".into(),
+    };
+    let directory = Directory {
+        entries: [(10, identity.clone())].into_iter().collect(),
+        classes: [(identity.clone(), (0, 10))].into_iter().collect(),
+    };
     let record = json!({"sample_id":0,"parent_sample_id":11,"parent_path_signature":123,"parent_class_id":0,"prediction_seconds":1.2});
     let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/metadata");
     std::fs::create_dir_all(&output).unwrap();
@@ -533,7 +418,11 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        feedback: true,
+        feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -547,7 +436,6 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         &[example_sample()],
         &[record],
         &[Some(judged)],
-        &mut LogFeedback::default(),
     );
     let text = std::fs::read_to_string(output.join("mutations.jsonl")).unwrap();
     let row: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
@@ -562,8 +450,16 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
     use super::corpus::{ClassIdentity, Directory};
     let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/judge-only");
     std::fs::create_dir_all(&output).unwrap();
-    let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: "0".into() };
-    let directory = Directory { classes: [(identity, (0, 10))].into_iter().collect() };
+    let identity = ClassIdentity {
+        scenario_config_id: "场景".into(),
+        clause_id: String::new(),
+        path_signature: 123,
+        guard_vector: "0".into(),
+    };
+    let directory = Directory {
+        entries: [(10, identity.clone())].into_iter().collect(),
+        classes: [(identity, (0, 10))].into_iter().collect(),
+    };
     let options = Options {
         mode: Mode::JudgeOnly,
         scenario: "场景".into(),
@@ -577,7 +473,11 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
-        feedback: true,
+        feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -590,7 +490,6 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         &[sample],
         &[json!({"operator":"given"})],
         &[Some(row)],
-        &mut LogFeedback::default(),
     );
     let ledger: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(output.join("ledger.json")).unwrap()).unwrap();

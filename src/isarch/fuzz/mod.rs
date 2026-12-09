@@ -16,12 +16,13 @@ mod report;
 pub mod testcase;
 mod traits;
 
+pub use feedback::FeedbackSelection;
 use isla_lib::executor::samples::{Sample, SampleChecker};
 pub use options::{KnownBugPolicy, Mode, Options, TestcaseOptions};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};
-pub use traits::{Executor, Feedback, LogFeedback, Mutator, Oracle, ReplayScheduler, Scheduler};
+pub use traits::{Executor, Mutator, Oracle, ReplayScheduler, Scheduler};
 
 pub fn random_stream(seed: u64, scenario: &str, sample_id: u64) -> ChaCha8Rng {
     let mut digest = Sha256::new();
@@ -69,7 +70,19 @@ impl Session {
             return Err("--fuzz-output 必须是绝对路径，避免探索阶段改变输出位置".into());
         }
         std::fs::create_dir_all(options.output.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::create_dir(&options.output).map_err(|e| format!("fuzz 输出必须是新目录：{e}"))?;
+        if matches!(options.mode, Mode::Campaign) && options.corpus.is_some() {
+            std::fs::create_dir_all(&options.output).map_err(|e| e.to_string())?;
+        } else {
+            std::fs::create_dir(&options.output).map_err(|e| format!("fuzz 输出必须是新目录：{e}"))?;
+        }
+        let current_corpus = options.output.join("corpus.jsonl");
+        if matches!(options.mode, Mode::Campaign) && current_corpus.exists() {
+            let current = current_corpus.canonicalize().map_err(|error| error.to_string())?;
+            let source = options.corpus.as_ref().and_then(|path| path.canonicalize().ok());
+            if source.as_ref() != Some(&current) {
+                return Err(format!("输出目录已有语料，请使用 --fuzz-corpus {} 续跑", current.display()));
+            }
+        }
         let mut source_records = serde_json::Map::new();
         for name in ["done.json", "samples.manifest.json"] {
             let Some(corpus) = &options.corpus else { continue };

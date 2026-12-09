@@ -1,5 +1,6 @@
 //! corpus 的有效性由当前模型重新认证；类号只是兼容输出中的目录名次。
 use super::io::write_json;
+use crate::isarch::isa::Isa;
 use isla_lib::{
     bitvector::BV,
     executor::samples::Sample,
@@ -9,6 +10,7 @@ use isla_lib::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 pub(super) fn incompatible(detail: impl std::fmt::Display) -> String {
@@ -81,16 +83,19 @@ pub(super) fn validate_input<B: BV>(
     sample: &Sample,
     pre: &BTreeMap<String, Val<B>>,
     shared: &SharedState<B>,
+    isa: Option<&dyn Isa>,
 ) -> Result<(), String> {
-    if let Some(Val::List(regions)) = pre.get("pma_regions") {
-        let count = sample.pre_registers.get("pma_regions").and_then(|value| value["list"].as_array()).map(Vec::len);
-        if count != Some(regions.len()) {
-            return Err(incompatible(format!(
-                "样本 {} 的 pre_registers.pma_regions 应有 {} 项，实际为 {}",
-                sample.sample_id,
-                regions.len(),
-                count.map_or_else(|| "缺失或格式错误".into(), |n| n.to_string())
-            )));
+    for name in isa.into_iter().flat_map(|isa| isa.corpus_fixed_lists()) {
+        if let Some(Val::List(items)) = pre.get(*name) {
+            let count = sample.pre_registers.get(*name).and_then(|value| value["list"].as_array()).map(Vec::len);
+            if count != Some(items.len()) {
+                return Err(incompatible(format!(
+                    "样本 {} 的 pre_registers.{name} 应有 {} 项，实际为 {}",
+                    sample.sample_id,
+                    items.len(),
+                    count.map_or_else(|| "缺失或格式错误".into(), |n| n.to_string())
+                )));
+            }
         }
     }
     for (name, value) in &sample.pre_registers {
@@ -109,23 +114,34 @@ pub(super) fn validate_input<B: BV>(
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct ClassIdentity {
     pub scenario_config_id: String,
+    #[serde(default)]
+    pub clause_id: String,
     pub path_signature: u64,
     pub guard_vector: String,
 }
+impl ClassIdentity {
+    pub fn path_key(&self) -> (&str, u64) {
+        (&self.clause_id, self.path_signature)
+    }
+}
+
 pub struct Directory {
     pub classes: BTreeMap<ClassIdentity, (usize, u64)>,
+    pub entries: BTreeMap<u64, ClassIdentity>,
 }
 impl Directory {
     pub fn local_class_id(&self, sample_id: u64) -> usize {
-        self.classes
-            .values()
-            .find_map(|(class_id, corpus_sample_id)| (*corpus_sample_id == sample_id).then_some(*class_id))
-            .expect("已认证初始样本必须属于本地守卫类")
+        self.classes[&self.entries[&sample_id]].0
+    }
+
+    pub fn entry_identity(&self, sample_id: u64) -> &ClassIdentity {
+        &self.entries[&sample_id]
     }
 
     pub fn identity(&self, scenario: &str, row: &Value) -> ClassIdentity {
         ClassIdentity {
             scenario_config_id: scenario.into(),
+            clause_id: row["clause_id"].as_str().unwrap_or_default().into(),
             path_signature: row["path_signature"].as_u64().unwrap(),
             guard_vector: row["guard_vector"].as_str().unwrap().into(),
         }
@@ -135,16 +151,22 @@ impl Directory {
         corpus: &[Sample],
         judged: &[Option<Value>],
         output: &Path,
+        isa: Option<&dyn Isa>,
     ) -> Result<Self, String> {
         assert_eq!(corpus.len(), judged.len());
         let mut imported_classes = BTreeMap::new();
         let mut source_classes = BTreeMap::new();
+        let mut entries = BTreeMap::new();
         let mut rows = Vec::new();
         for (input, row) in corpus.iter().zip(judged) {
             let invalid = |reason: &str| incompatible(format!("样本 {} {reason}", input.sample_id));
             let row = row.as_ref().ok_or_else(|| invalid("未被任何路径接纳"))?;
             if row["path_signature"] != json!(input.path_signature) {
                 return Err(invalid("的路径签名改变"));
+            }
+            let clause = row["clause_id"].as_str().unwrap_or_default();
+            if !input.clause_id.is_empty() && input.clause_id != clause {
+                return Err(invalid("的子句改变"));
             }
             if row["guard_unique"] != true || row["post_unique"] != true {
                 return Err(invalid("的守卫或后态不唯一"));
@@ -163,11 +185,9 @@ impl Directory {
                 let mut row_val = row["sample"][field].clone();
                 let mut exp_val = expected[field].clone();
                 if field.ends_with("_registers") {
-                    if let Some(obj) = row_val.as_object_mut() {
-                        obj.remove("x0");
-                    }
-                    if let Some(obj) = exp_val.as_object_mut() {
-                        obj.remove("x0");
+                    for name in isa.into_iter().flat_map(|isa| isa.corpus_ignored_registers()) {
+                        row_val.as_object_mut().unwrap().remove(*name);
+                        exp_val.as_object_mut().unwrap().remove(*name);
                     }
                 }
                 if row_val != exp_val {
@@ -176,18 +196,22 @@ impl Directory {
             }
             let identity = ClassIdentity {
                 scenario_config_id: scenario.into(),
+                clause_id: clause.into(),
                 path_signature: input.path_signature,
                 guard_vector: row["guard_vector"].as_str().unwrap().into(),
             };
             let source_class_id = input.class_id.ok_or_else(|| invalid("缺少类号"))?;
-            if source_classes.insert((input.path_signature, source_class_id), input.sample_id).is_some() {
+            let source = source_classes
+                .entry((identity.clause_id.clone(), input.path_signature, source_class_id))
+                .or_insert_with(|| identity.clone());
+            if *source != identity {
                 return Err(invalid("的源类号重复"));
             }
-            if imported_classes.insert(identity.clone(), (source_class_id, input.sample_id)).is_some() {
-                return Err(invalid("的类重复"));
-            }
+            imported_classes.entry(identity.clone()).or_insert((source_class_id, input.sample_id));
+            assert!(entries.insert(input.sample_id, identity.clone()).is_none());
             rows.push((
                 identity,
+                source_class_id,
                 json!({"sample_id": input.sample_id,"accepted_paths":1,"path_same":true,"state_same":true,
                     "guard_unique":true,"post_unique":true}),
             ));
@@ -195,27 +219,21 @@ impl Directory {
         let mut classes = BTreeMap::new();
         let mut path = None;
         let mut rank = 0;
-        for (identity, (source_class_id, sample_id)) in &imported_classes {
-            if path != Some(identity.path_signature) {
-                path = Some(identity.path_signature);
+        for (identity, (_, sample_id)) in &imported_classes {
+            if path != Some(identity.path_key()) {
+                path = Some(identity.path_key());
                 rank = 0;
             }
             classes.insert(identity.clone(), (rank, *sample_id));
-            rows.iter_mut()
-                .find(|(row_identity, _)| row_identity == identity)
-                .expect("已认证样本必须存在复核记录")
-                .1
-                .as_object_mut()
-                .unwrap()
-                .extend([
-                    ("class_rank_same".into(), json!(*source_class_id == rank)),
-                    ("source_class_id".into(), json!(*source_class_id)),
-                ]);
             rank += 1;
+        }
+        for (identity, source_class_id, row) in &mut rows {
+            row["class_rank_same"] = json!(*source_class_id == classes[identity].0);
+            row["source_class_id"] = json!(*source_class_id);
         }
         write_json(
             &output.join("reconfirm.json"),
-            &json!({"certified":true,"corpus_entries":rows.len(),"entries":rows.iter().map(|(_, row)| row).collect::<Vec<_>>() }),
+            &json!({"certified":true,"corpus_entries":rows.len(),"entries":rows.iter().map(|(_, _, row)| row).collect::<Vec<_>>() }),
         );
         let catalog: Vec<_> = classes
             .iter()
@@ -228,6 +246,53 @@ impl Directory {
             })
             .collect();
         write_json(&output.join("seed-map.json"), &catalog);
-        Ok(Self { classes })
+        Ok(Self { classes, entries })
     }
+}
+
+/// 已认证前态的轻量键。样本编号、类号和可重新判定的后态不参与去重。
+pub(super) fn input_key(sample: &Sample) -> u128 {
+    fn hash_value(value: &Value, hash: &mut impl Hasher) {
+        std::mem::discriminant(value).hash(hash);
+        match value {
+            Value::Null => (),
+            Value::Bool(value) => value.hash(hash),
+            Value::Number(value) => value.hash(hash),
+            Value::String(value) => value.hash(hash),
+            Value::Array(items) => {
+                items.len().hash(hash);
+                for item in items {
+                    hash_value(item, hash);
+                }
+            }
+            Value::Object(fields) => {
+                fields.len().hash(hash);
+                // 对象的字段次序并不属于样本语义。
+                let mut fields: Vec<_> = fields.iter().collect();
+                fields.sort_unstable_by_key(|(name, _)| *name);
+                for (name, value) in fields {
+                    name.hash(hash);
+                    hash_value(value, hash);
+                }
+            }
+        }
+    }
+
+    let state = ahash::RandomState::with_seeds(23, 43, 61, 83);
+    let other = ahash::RandomState::with_seeds(29, 47, 67, 89);
+    let digest = |state: ahash::RandomState| {
+        use std::hash::BuildHasher;
+        let mut hash = state.build_hasher();
+        sample.clause_id.hash(&mut hash);
+        sample.path_signature.hash(&mut hash);
+        for (name, value) in &sample.pre_registers {
+            name.hash(&mut hash);
+            hash_value(value, &mut hash);
+        }
+        for cell in &sample.pre_memory {
+            (cell.address, cell.bytes, cell.value).hash(&mut hash);
+        }
+        hash.finish()
+    };
+    (u128::from(digest(state)) << 64) | u128::from(digest(other))
 }
