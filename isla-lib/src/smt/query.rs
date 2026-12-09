@@ -309,9 +309,11 @@ impl<'ctx> RegionQuery<'ctx> {
                 solver.seed.value().map(|seed| (config.seed_param, seed)),
             );
             if !base.is_empty() {
-                let conjunction =
-                    Z3_mk_and(ctx.z3_ctx, base.len().try_into().expect("基础断言数超出Z3接口"), base.as_ptr());
-                Z3_solver_assert(ctx.z3_ctx, z3_solver, conjunction);
+                let conjunction = witness_shadow::owned_ast(
+                    ctx,
+                    Z3_mk_and(ctx.z3_ctx, base.len().try_into().expect("基础断言数超出Z3接口"), base.as_ptr()),
+                );
+                rewrite::narrow::assert_all(ctx, z3_solver, &[conjunction.z3_ast]);
             }
             let prefix = base.iter().map(|&ast| witness_shadow::owned_ast(ctx, ast)).collect();
             Self { ctx, z3_solver, prefix, base_len: base.len() }
@@ -452,9 +454,7 @@ pub(super) struct ResourceBudget {
 impl<'ctx> QuerySolver<'ctx> {
     unsafe fn with_assertions(ctx: &'ctx Context, z3_solver: Z3_solver, assertions: &[Z3_ast]) -> Self {
         let query = Self { ctx, z3_solver, independent: true };
-        for &assertion in assertions {
-            Z3_solver_assert(ctx.z3_ctx, z3_solver, assertion);
-        }
+        rewrite::narrow::assert_all(ctx, z3_solver, assertions);
         query
     }
 
@@ -509,7 +509,8 @@ impl<'ctx> QuerySolver<'ctx> {
         unsafe {
             let flag = Z3_mk_fresh_const(ctx.z3_ctx, name.as_ptr(), Z3_mk_bool_sort(ctx.z3_ctx));
             let selector = witness_shadow::owned_ast(ctx, flag);
-            Z3_solver_assert(ctx.z3_ctx, self.z3_solver, Z3_mk_implies(ctx.z3_ctx, flag, formula.z3_ast));
+            let implication = witness_shadow::owned_ast(ctx, Z3_mk_implies(ctx.z3_ctx, flag, formula.z3_ast));
+            rewrite::narrow::assert_all(ctx, self.z3_solver, &[implication.z3_ast]);
             selector
         }
     }
@@ -717,7 +718,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         unsafe {
                             let solver = new_sat_lowering_solver(ctx, enum_ite);
                             set_z3_solver_seed(ctx, solver, self.seed.value().map(|seed| (config.seed_param, seed)));
-                            Z3_solver_assert(ctx, solver, arm);
+                            rewrite::narrow::assert_all(self.ctx, solver, &[arm]);
                             QuerySolver::with_assertions(self.ctx, solver, &conjuncts)
                         }
                     };
@@ -795,7 +796,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 reusable.prefix.truncate(common);
                 for z3_ast in &complete[common..] {
                     Z3_solver_push(self.ctx.z3_ctx, reusable.z3_solver);
-                    Z3_solver_assert(self.ctx.z3_ctx, reusable.z3_solver, *z3_ast);
+                    rewrite::narrow::assert_all(self.ctx, reusable.z3_solver, &[*z3_ast]);
                     // 旧接口只返回裸AST；在下一次prefix比较之前必须保有其引用。
                     Z3_inc_ref(self.ctx.z3_ctx, *z3_ast);
                     reusable.prefix.push(Ast { ctx: self.ctx, z3_ast: *z3_ast });

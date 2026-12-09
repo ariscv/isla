@@ -7,6 +7,8 @@ use serde::{Deserialize, Deserializer};
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(super) mod narrow;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BvRewrite(u8);
 
@@ -63,7 +65,7 @@ impl<'de> Deserialize<'de> for BvRewrite {
     }
 }
 
-static HITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static HITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 fn hit(index: usize) {
     HITS[index].fetch_add(1, Ordering::Relaxed);
 }
@@ -73,7 +75,7 @@ pub(super) fn record_sdiv_pow2() {
 pub fn diagnostics() -> serde_json::Value {
     serde_json::json!({"kind":"bv_rewrite_hits", "data-ite-eq":HITS[0].load(Ordering::Relaxed),
         "mask-and":HITS[1].load(Ordering::Relaxed), "sign-bound":HITS[2].load(Ordering::Relaxed),
-        "sdiv-pow2":HITS[3].load(Ordering::Relaxed)})
+        "sdiv-pow2":HITS[3].load(Ordering::Relaxed), "effective-width":HITS[4].load(Ordering::Relaxed)})
 }
 
 // 现用 Z3 在新运算加入后存在 z3-sys 未覆盖的枚举值。通过整数读取避免
