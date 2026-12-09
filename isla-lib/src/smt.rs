@@ -4828,15 +4828,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 目标化简可能把旋转比较拆成高位等式和低位比较；同时保留化简前的目标供见证试值与扁平查询核验。
         let original_target = target.unwrap_or_else(|| self.translate_exp(exp));
         let mut ast = original_target.clone();
-        let overlap = if matches!(purpose, query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility) {
-            prefix_range::OverlapTarget::new(&ast)
-        } else {
-            None
-        };
         if !ast.simplify() {
             return SmtResult::Error(SmtError::ProgramStopped);
         }
         drop(translation);
+        let prefix_arithmetic =
+            matches!(purpose, query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility);
+        let overlap = if prefix_arithmetic {
+            prefix_range::OverlapTarget::new(&original_target).or_else(|| prefix_range::OverlapTarget::new(&ast))
+        } else {
+            None
+        };
         let unsimplified_target = (original_target.z3_ast != ast.z3_ast).then_some(&original_target);
         let original_condition = match purpose {
             query::QueryPurpose::EntryBranchFeasibility(original) => original,
@@ -4946,10 +4948,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Unsat;
         }
-        if matches!(
-            purpose,
-            query::QueryPurpose::General | query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility
-        ) {
+        let entry_branch = matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_));
+        let compound_entry = entry_branch && {
+            let guard = if original_target.rewrite_kind(DeclKind::NOT) {
+                original_target.rewrite_args().pop().unwrap()
+            } else {
+                original_target.clone()
+            };
+            [DeclKind::AND, DeclKind::OR, DeclKind::ITE].into_iter().any(|kind| guard.rewrite_kind(kind))
+        };
+        if compound_entry
+            || matches!(
+                purpose,
+                query::QueryPurpose::General
+                    | query::QueryPurpose::BooleanProof
+                    | query::QueryPurpose::BranchFeasibility
+            )
+        {
             if self.repair_boolean_target_witness(&ast, Some(&original_target), &assumptions) {
                 self.knowledge.literal = dedup::literal(exp);
                 self.performance_info.assign_cost(exp);
@@ -4959,10 +4974,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return Error(SmtError::ProgramStopped);
             }
         }
-        let derived = if matches!(purpose, query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility) {
+        // 入口只使用反证，维持后续投影求解的原假设集。
+        let entry_split_bound =
+            entry_branch && unsafe { prefix_range::negated_split_bound(self.ctx.z3_ctx, ast.z3_ast).is_some() };
+        let derived = if entry_split_bound || prefix_arithmetic {
             let terms = self.native_assertion_asts().chain(assumptions.iter().copied());
             match finite_domain::singleton::boolean_proof_assumptions(self.ctx, terms, overlap.as_ref()) {
-                finite_domain::singleton::SingletonOutcome::Assumptions(derived) => derived,
+                finite_domain::singleton::SingletonOutcome::Assumptions(derived) => {
+                    if entry_split_bound {
+                        Vec::new()
+                    } else {
+                        derived
+                    }
+                }
                 finite_domain::singleton::SingletonOutcome::Contradiction => {
                     if crate::executor::program_control::stopping() {
                         return Error(SmtError::ProgramStopped);
