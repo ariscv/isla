@@ -624,7 +624,7 @@ impl RegionCfg {
 struct FunctionAnalysis {
     cfg: RegionCfg,
     full_cfg: RegionCfg,
-    single_jump_reads: HashMap<Name, usize>,
+    single_reads: HashMap<Name, Option<usize>>,
     future_reads: Vec<HashSet<Name>>,
     address_taken: HashSet<Name>,
     loop_controls: OnceLock<Arc<[loop_control::Site]>>,
@@ -679,6 +679,15 @@ pub fn instruction_operands<B>(instr: &Instr<Name, B>) -> (Vec<&Exp<Name>>, Opti
         Instr::Goto(_) | Instr::Exit(..) | Instr::Arbitrary => (),
     }
     (expressions, destination, implicit_read)
+}
+
+fn boolean_guard_operand(exp: &Exp<Name>, boolean: &impl Fn(Name) -> bool) -> bool {
+    match exp {
+        Exp::Id(name) => boolean(*name),
+        Exp::Bool(_) => true,
+        Exp::Call(Op::Not | Op::And | Op::Or, args) => args.iter().all(|arg| boolean_guard_operand(arg, boolean)),
+        _ => false,
+    }
 }
 
 impl<B: BV> FunctionRegions<B> {
@@ -738,7 +747,10 @@ impl<B: BV> FunctionRegions<B> {
     /// 仅接受比较赋值后沿直线运行到唯一读者的本地布尔槽。
     pub(crate) fn comparison_jump(&self, pc: usize, name: Name) -> Option<usize> {
         let analysis = self.analysis();
-        let jump = *analysis.single_jump_reads.get(&name)?;
+        let jump = (*analysis.single_reads.get(&name)?)?;
+        if !matches!(&self.instrs[jump], Instr::Jump(Exp::Id(input), ..) if *input == name) {
+            return None;
+        }
         let declarations = analysis.full_cfg.declarations.get(&name)?;
         if jump <= pc || declarations.len() != 1 || declarations.first()? >= &pc {
             return None;
@@ -748,6 +760,92 @@ impl<B: BV> FunctionRegions<B> {
                 && analysis.full_cfg.predecessors(next).eq(std::iter::once(next - 1))
         });
         straight_line.then_some(jump)
+    }
+
+    /// 沿本次执行的顺序追踪只读一次的局部比较结果，直到第一个实际消费守卫的指令。
+    pub(crate) fn comparison_consumer(
+        &self,
+        pc: usize,
+        mut name: Name,
+        active_local: impl Fn(Name) -> Option<bool>,
+    ) -> Option<usize> {
+        let analysis = self.analysis();
+        let declarations = &analysis.full_cfg.declarations;
+        let private = |name| {
+            !matches!(name, RETURN | crate::ir::HAVE_EXCEPTION | crate::ir::CURRENT_EXCEPTION)
+                && !analysis.address_taken.contains(&name)
+        };
+        let local_at = |name, next| {
+            private(name)
+                && (active_local(name).is_some()
+                    || declarations.get(&name).is_some_and(|sites| sites.range(pc + 1..next).next().is_some()))
+        };
+        if !private(name) || active_local(name).is_none() {
+            return None;
+        }
+        // 有些布尔原语会用具体的短路值掩盖另一项的类型错误。只允许已经确定为布尔值的项参与组合。
+        let initial = name;
+        let mut boolean_slots = HashMap::new();
+        let mut reader = (*analysis.single_reads.get(&name)?)?;
+        for (next, instr) in self.instrs.iter().enumerate().skip(pc + 1) {
+            if next > reader {
+                return None;
+            }
+            let boolean = |exp: &Exp<Name>| {
+                boolean_guard_operand(exp, &|slot| {
+                    local_at(slot, next)
+                        && (slot == initial
+                            || boolean_slots.get(&slot).copied().or_else(|| active_local(slot)) == Some(true))
+                })
+            };
+            let operand = |exp: &Exp<Name>| match exp {
+                Exp::Id(slot) => local_at(*slot, next),
+                Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) => true,
+                _ => boolean(exp),
+            };
+            let (destination, is_boolean) = match instr {
+                Instr::Jump(exp, ..) if next == reader && boolean(exp) => return Some(next),
+                Instr::PrimopBinary(_, f, Exp::Id(input), _, _)
+                    if next == reader && *input == name && primop::is_assertion(*f) =>
+                {
+                    return Some(next);
+                }
+                Instr::Decl(slot, ty, _) if *slot != name && private(*slot) => {
+                    boolean_slots.insert(*slot, matches!(ty, super::Ty::Bool));
+                    continue;
+                }
+                Instr::Init(slot, _, exp, _) if private(*slot) && operand(exp) => (*slot, boolean(exp)),
+                Instr::Copy(Loc::Id(slot), exp, _) if local_at(*slot, next) && operand(exp) => (*slot, boolean(exp)),
+                Instr::PrimopUnary(Loc::Id(slot), f, exp, _)
+                    if std::ptr::fn_addr_eq(*f, primop::not_bool::<B> as primop::Unary<B>)
+                        && local_at(*slot, next)
+                        && boolean(exp) =>
+                {
+                    (*slot, true)
+                }
+                Instr::PrimopBinary(Loc::Id(slot), f, lhs, rhs, _)
+                    if local_at(*slot, next)
+                        && ((primop::deferred_comparison(*f).is_some() && operand(lhs) && operand(rhs))
+                            || ([primop::and_bool::<B> as primop::Binary<B>, primop::or_bool::<B>]
+                                .into_iter()
+                                .any(|op| std::ptr::fn_addr_eq(*f, op))
+                                && boolean(lhs)
+                                && boolean(rhs))) =>
+                {
+                    (*slot, true)
+                }
+                _ => return None,
+            };
+            if destination == name {
+                return None;
+            }
+            boolean_slots.insert(destination, is_boolean);
+            if next == reader {
+                name = destination;
+                reader = (*analysis.single_reads.get(&name)?)?;
+            }
+        }
+        None
     }
 
     fn analysis(&self) -> &FunctionAnalysis {
@@ -780,15 +878,7 @@ impl<B: BV> FunctionRegions<B> {
             }
             let mut reads = vec![HashSet::new(); self.instrs.len() + 1];
             let mut address_taken = HashSet::new();
-            let mut single_jump_reads: HashMap<_, _> = self
-                .instrs
-                .iter()
-                .enumerate()
-                .filter_map(|(pc, instr)| match instr {
-                    Instr::Jump(Exp::Id(name), ..) => Some((*name, pc)),
-                    _ => None,
-                })
-                .collect();
+            let mut single_reads = HashMap::new();
             for (pc, instr) in self.instrs.iter().enumerate() {
                 let (expressions, destination, implicit_read) = instruction_operands(instr);
                 reads[pc].extend(implicit_read);
@@ -807,9 +897,7 @@ impl<B: BV> FunctionRegions<B> {
                     });
                 }
                 for name in &reads[pc] {
-                    if single_jump_reads.get(name).is_some_and(|jump| *jump != pc) {
-                        single_jump_reads.remove(name);
-                    }
+                    single_reads.entry(*name).and_modify(|reader| *reader = None).or_insert(Some(pc));
                 }
                 // 普通赋值要求已有槽位，但直接覆盖不会读取原值。
                 if self.recreated_slot_liveness {
@@ -849,7 +937,7 @@ impl<B: BV> FunctionRegions<B> {
             FunctionAnalysis {
                 cfg,
                 full_cfg,
-                single_jump_reads,
+                single_reads,
                 future_reads: reads,
                 address_taken,
                 loop_controls: OnceLock::new(),
@@ -1115,6 +1203,49 @@ mod tests {
             have_exception: Some(HAVE_EXCEPTION),
             terminal_calls: &[],
         }
+    }
+
+    #[test]
+    fn deferred_comparison_tracks_the_complete_guard() {
+        use crate::primop;
+
+        let (left, right, both, guard) = (name(1), name(2), name(3), name(4));
+        let source = SourceLoc::unknown();
+        let mut body = vec![
+            decl(left),
+            Instr::PrimopBinary(Loc::Id(left), primop::eq_int, Exp::I128(3), Exp::I128(3), source),
+            decl(right),
+            Instr::PrimopBinary(Loc::Id(right), primop::gt_int, Exp::I128(5), Exp::I128(2), source),
+            decl(both),
+            Instr::PrimopBinary(Loc::Id(both), primop::and_bool, Exp::Id(left), Exp::Id(right), source),
+            Instr::Init(guard, Ty::Bool, Exp::Id(both), source),
+            Instr::Jump(Exp::Id(guard), 9, source),
+            Instr::Exit(ExitCause::AssertionFailure, source),
+            Instr::End,
+        ];
+        let consumer = |body: &[Instr<Name, B64>], pc, slot| {
+            FunctionRegions::new(body, HAVE_EXCEPTION)
+                .comparison_consumer(pc, slot, |name| (name == left || name == slot).then_some(true))
+        };
+        assert_eq!(consumer(&body, 1, left), Some(7));
+        assert_eq!(consumer(&body, 3, right), Some(7));
+
+        body[7] = Instr::PrimopBinary(Loc::Id(RETURN), primop::optimistic_assert, Exp::Id(guard), Exp::Unit, source);
+        assert_eq!(consumer(&body, 1, left), Some(7));
+
+        body[8] = copy(RETURN, Exp::Id(left));
+        assert_eq!(consumer(&body, 1, left), None, "比较值另有读者");
+        body[8] = copy(RETURN, Exp::Ref(right));
+        assert_eq!(consumer(&body, 3, right), None, "比较槽地址逃逸");
+
+        body[8] = Instr::Exit(ExitCause::AssertionFailure, source);
+        body[5] = Instr::PrimopBinary(Loc::Id(both), primop::and_bool, Exp::Id(left), Exp::I128(2), source);
+        assert_eq!(consumer(&body, 1, left), None, "原有具体值短路可以掩盖另一项的类型错误");
+        body[5] = Instr::PrimopBinary(Loc::Id(both), primop::and_bool, Exp::Id(left), Exp::Id(right), source);
+        body[2] = Instr::Goto(5);
+        assert_eq!(consumer(&body, 1, left), None, "不得越过控制流边界");
+        body[2] = copy(HAVE_EXCEPTION, Exp::Bool(true));
+        assert_eq!(consumer(&body, 1, left), None, "异常写入先于最终守卫");
     }
 
     #[test]

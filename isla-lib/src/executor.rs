@@ -2766,6 +2766,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
 ) -> Result<Run<B>, ExecError> {
     let limit_handler = task_state.execution_limits.as_ref().map(ExecutionLimitHandler::new);
     let mut comparison_jump = None;
+    let mut comparison_consumer = None;
     let tracks_policy_forks = task_state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks);
 
     'main_loop: loop {
@@ -2909,6 +2910,10 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             }
         }
         frame.observe_control_step();
+        let consumes_comparison = comparison_consumer.is_some_and(|pc| pc == frame.pc);
+        if consumes_comparison {
+            comparison_consumer = None;
+        }
         match &frame.instrs[frame.pc] {
             Instr::Decl(v, ty, _) => {
                 if let Some(access) = &mut cost::make_mut(&mut frame.local_state).speculative_access {
@@ -2951,6 +2956,11 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             Some(value) => {
                                 shared_state.execution_stats.folded_condition(value);
                                 Val::Bool(value)
+                            }
+                            None if consumes_comparison => {
+                                // 极性证明可跳过已知可行的一侧，普通分支也能复用两侧均可行的结果。
+                                let _scope = stats::region_progress::QueryScope::enter("branch_feasibility");
+                                primop::try_concretize_bool_exp(smtlib::Exp::Var(v), solver, *info)?
                             }
                             None => Val::Symbolic(v),
                         },
@@ -3497,13 +3507,24 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 assert_eq!(args.len(), 2, "二元算子必须有两个操作数");
                 let arg2 = args.pop().unwrap();
                 let arg1 = args.pop().unwrap();
-                let deferred_jump = if (bits_equal || bits_unequal)
-                    && matches!(arg1, Val::Symbolic(_))
-                    && matches!(arg2, Val::Symbolic(_))
-                {
-                    region_merge::comparison_jump(loc, frame, task_state, shared_state, solver)
+                let symbol_pair = matches!((&arg1, &arg2), (Val::Symbolic(_), Val::Symbolic(_)));
+                let deferred_jump = (symbol_pair && (bits_equal || bits_unequal))
+                    .then(|| region_merge::comparison_jump(loc, frame, task_state, shared_state, solver))
+                    .flatten();
+                let comparison = match (&arg1, &arg2) {
+                    (Val::Symbolic(_), Val::Symbolic(_) | Val::Bits(_) | Val::I64(_) | Val::I128(_) | Val::Bool(_))
+                    | (Val::Bits(_) | Val::I64(_) | Val::I128(_) | Val::Bool(_), Val::Symbolic(_)) => {
+                        primop::deferred_comparison(*f)
+                    }
+                    _ => None,
+                };
+                let guard_use = comparison.filter(|_| deferred_jump.is_none()).and_then(|_| {
+                    region_merge::comparison_consumer(loc, frame, task_state, shared_state, solver, *info)
+                });
+                let operation = if deferred_jump.is_some() || guard_use.is_some() {
+                    comparison.expect("延后认证必须使用固定标量比较")
                 } else {
-                    None
+                    *f
                 };
                 let value = match merge_record::evaluate_primop(
                     frame,
@@ -3518,10 +3539,8 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 solver,
                                 *info,
                             )
-                        } else if deferred_jump.is_some() {
-                            primop::bits_comparison_guard(arg1.clone(), arg2.clone(), bits_unequal, solver, *info)
                         } else {
-                            f(arg1.clone(), arg2.clone(), solver, *info)
+                            operation(arg1.clone(), arg2.clone(), solver, *info)
                         }
                     },
                 ) {
@@ -3559,6 +3578,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     }
                 };
                 comparison_jump = deferred_jump.filter(|_| matches!(&value, Val::Symbolic(_)));
+                if guard_use.is_some() && matches!(&value, Val::Symbolic(_)) {
+                    comparison_consumer = guard_use;
+                }
                 frame.pending_retry_operand = None;
                 assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
                 frame.pc += 1;

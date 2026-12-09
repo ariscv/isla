@@ -47,6 +47,9 @@ mod exception_catch_tests;
 #[path = "region_admission_tests.rs"]
 mod admission_tests;
 
+#[path = "deferred_comparison_tests.rs"]
+mod deferred_comparison_tests;
+
 // 调试构建的真实执行循环需要大于 libtest 默认线程栈。只扩大已复现的深夹具，
 // 不改变整个测试进程或产品的栈设置。
 fn run_deep_region_test(test: impl FnOnce() + Send + 'static) {

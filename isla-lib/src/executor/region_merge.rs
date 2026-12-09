@@ -718,6 +718,41 @@ pub(super) fn can_split_nested_branch<B: BV>(frame: &LocalFrame<B>, state: &Task
     })
 }
 
+/// 单一消费者在原控制流位置认证完整守卫。显式预算和重放沿用原语层判定。
+pub(super) fn comparison_consumer<'ir, B: BV>(
+    loc: &Loc<Name>,
+    frame: &LocalFrame<'ir, B>,
+    state: &TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    solver: &Solver<B>,
+    info: SourceLoc,
+) -> Option<usize> {
+    let Loc::Id(name) = loc else { return None };
+    let limits = state.execution_limits.as_ref()?;
+    if state.pc_limit.is_some()
+        || limits.has_control_flow_budget()
+        || frame.region_replay.is_some()
+        || (frame.speculation_mode != SpeculationMode::Off && frame.region_execution.is_none())
+        || frame.execution_limit_state.has_sampled_branch()
+        || super::region_engine::prefix_resume::active(frame)
+        || solver.region_queries_deferred()
+        || policy(frame, state, info) != MergeMode::Adaptive
+        || !frame.vars().contains_key(name)
+    {
+        return None;
+    }
+    let summaries = state.effect_summaries(shared);
+    with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
+        analysis.comparison_consumer(frame.pc, *name, |slot| {
+            frame.vars().get(&slot).map(|value| match value {
+                UVal::Init(Val::Bool(_)) | UVal::Uninit(Ty::Bool) => true,
+                UVal::Init(Val::Symbolic(symbol)) => solver.is_bool(*symbol),
+                _ => false,
+            })
+        })
+    })
+}
+
 /// 只有负责出口认证的普通根区域可以接收尚未求解的比较守卫。
 pub(super) fn comparison_jump<'ir, B: BV>(
     loc: &Loc<Name>,

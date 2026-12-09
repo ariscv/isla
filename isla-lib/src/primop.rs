@@ -157,7 +157,15 @@ pub(crate) fn smt_u64_width<V>(value: u64, width: u32) -> Exp<V> {
 //
 // 例：若已有 assert(num_elem == 1 | num_elem == 2 | num_elem == 4)，
 // `0 < num_elem` 会返回 true，而 `num_elem == 2` 仍返回 symbolic。
-fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+pub(crate) fn try_concretize_bool_exp<B: BV>(
+    exp: Exp<Sym>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    let keep_symbol = |exp, solver: &mut Solver<B>| match exp {
+        Exp::Var(value) => value,
+        exp => solver.define_const(exp, info),
+    };
     let mut both = false;
     let value = if let Some(value) = solver.cached_bool_value(&exp)? {
         let opposite = if value { Exp::Not(Box::new(exp.clone())) } else { exp.clone() };
@@ -165,9 +173,9 @@ fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: S
             SmtResult::Unsat => return Ok(Val::Bool(value)),
             SmtResult::Sat => {
                 both = true;
-                solver.define_const(exp, info)
+                keep_symbol(exp, solver)
             }
-            SmtResult::Unproven(_) => solver.define_const(exp, info),
+            SmtResult::Unproven(_) => keep_symbol(exp, solver),
             SmtResult::Error(error) => return Err(ExecError::Smt(error)),
         }
     } else {
@@ -176,7 +184,7 @@ fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: S
             SmtResult::Sat => (),
             SmtResult::Unproven(crate::error::SmtError::DeferredQuery { .. }) if solver.region_queries_deferred() => (),
             SmtResult::Unproven(_) => {
-                let sym = solver.define_const(exp, info);
+                let sym = keep_symbol(exp, solver);
                 solver.note_bool_proof(sym, false);
                 return Ok(Val::Symbolic(sym));
             }
@@ -186,14 +194,29 @@ fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: S
             SmtResult::Unsat => return Ok(Val::Bool(false)),
             SmtResult::Sat => {
                 both = true;
-                solver.define_const(exp, info)
+                keep_symbol(exp, solver)
             }
-            SmtResult::Unproven(_) => solver.define_const(exp, info),
+            SmtResult::Unproven(_) => keep_symbol(exp, solver),
             SmtResult::Error(error) => return Err(ExecError::Smt(error)),
         }
     };
     solver.note_bool_proof(value, both);
     Ok(Val::Symbolic(value))
+}
+
+fn comparison_value<B: BV>(
+    exp: Exp<Sym>,
+    prove: bool,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    if prove {
+        try_concretize_bool_exp(exp, solver, info)
+    } else if let Some(value) = solver.structural_bool(&exp) {
+        Ok(Val::Bool(value))
+    } else {
+        Ok(Val::Symbolic(solver.define_const(exp, info)))
+    }
 }
 
 pub fn concretize_proven_i128<B: BV>(
@@ -307,24 +330,83 @@ macro_rules! binary_primop_copy {
     };
 }
 
+// 同一实现执行操作数检查、具体值比较和符号表达式构造。
+macro_rules! comparison_primop {
+    ($f:ident, $visibility:vis, |$x:ident, $y:ident, $prove:ident, $solver:ident, $info:ident| $body:expr) => {
+        $visibility fn $f<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+            $f::compare::<B, true>(x, y, solver, info)
+        }
+
+        mod $f {
+            use super::*;
+
+            pub(super) fn compare<B: BV, const PROVE: bool>(
+                $x: Val<B>,
+                $y: Val<B>,
+                $solver: &mut Solver<B>,
+                $info: SourceLoc,
+            ) -> Result<Val<B>, ExecError> {
+                let $prove = PROVE;
+                $body
+            }
+        }
+    };
+}
+
 macro_rules! binary_primop {
     ($f:ident, $name:expr, $unwrap:path, $wrap:path, $concrete_op:path, $smt_op:path, $to_symbolic:path) => {
-        pub fn $f<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+        comparison_primop!($f, pub, |x, y, prove, solver, info| {
             match (replace_mixed_bits(x, solver, info)?, replace_mixed_bits(y, solver, info)?) {
                 (Val::Symbolic(x), Val::Symbolic(y)) => {
-                    try_concretize_bool_exp($smt_op(Box::new(Exp::Var(x)), Box::new(Exp::Var(y))), solver, info)
+                    comparison_value($smt_op(Box::new(Exp::Var(x)), Box::new(Exp::Var(y))), prove, solver, info)
                 }
                 (Val::Symbolic(x), $unwrap(y)) => {
-                    try_concretize_bool_exp($smt_op(Box::new(Exp::Var(x)), Box::new($to_symbolic(y))), solver, info)
+                    comparison_value($smt_op(Box::new(Exp::Var(x)), Box::new($to_symbolic(y))), prove, solver, info)
                 }
                 ($unwrap(x), Val::Symbolic(y)) => {
-                    try_concretize_bool_exp($smt_op(Box::new($to_symbolic(x)), Box::new(Exp::Var(y))), solver, info)
+                    comparison_value($smt_op(Box::new($to_symbolic(x)), Box::new(Exp::Var(y))), prove, solver, info)
                 }
                 ($unwrap(x), $unwrap(y)) => Ok($wrap($concrete_op(&x, &y))),
                 (_, _) => Err(ExecError::Type($name, info)),
             }
-        }
+        });
     };
+}
+
+/// 仅固定标量比较可以把认证交给完整守卫的使用点。
+pub(crate) fn deferred_comparison<B: BV>(operation: Binary<B>) -> Option<Binary<B>> {
+    macro_rules! comparisons {
+        ($($f:ident),+ $(,)?) => {
+            $(
+                if std::ptr::fn_addr_eq(operation, $f::<B> as Binary<B>) {
+                    return Some($f::compare::<B, false>);
+                }
+            )+
+        }
+    }
+    comparisons!(
+        eq_bits,
+        neq_bits,
+        lt_bits_u,
+        lteq_bits_u,
+        gt_bits_u,
+        gteq_bits_u,
+        lt_bits_s,
+        lteq_bits_s,
+        gt_bits_s,
+        gteq_bits_s,
+        eq_int,
+        lt_int,
+        lteq_int,
+        gt_int,
+        gteq_int,
+        eq_bool,
+        op_lt,
+        op_lteq,
+        op_gt,
+        op_gteq,
+    );
+    None
 }
 
 pub(crate) fn assume<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
@@ -720,6 +802,7 @@ fn bits_compare<B: BV>(
     lhs: Val<B>,
     rhs: Val<B>,
     cmp: BitsCmp,
+    prove: bool,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
@@ -738,7 +821,7 @@ fn bits_compare<B: BV>(
         }
         (Val::Symbolic(lhs), Val::Symbolic(rhs)) => match (solver.length(lhs), solver.length(rhs)) {
             (Some(lhs_len), Some(rhs_len)) if lhs_len == rhs_len => {
-                try_concretize_bool_exp(cmp.exp(Box::new(Exp::Var(lhs)), Box::new(Exp::Var(rhs))), solver, info)
+                comparison_value(cmp.exp(Box::new(Exp::Var(lhs)), Box::new(Exp::Var(rhs))), prove, solver, info)
             }
             (lhs_len, rhs_len) => Err(ExecError::Type(
                 format!("bits_compare {} (length mismatch) {:?} {:?}", cmp.name(), &lhs_len, &rhs_len),
@@ -747,7 +830,7 @@ fn bits_compare<B: BV>(
         },
         (Val::Bits(lhs), Val::Symbolic(rhs)) => match solver.length(rhs) {
             Some(rhs_len) if rhs_len == lhs.len() => {
-                try_concretize_bool_exp(cmp.exp(Box::new(smt_sbits(lhs)), Box::new(Exp::Var(rhs))), solver, info)
+                comparison_value(cmp.exp(Box::new(smt_sbits(lhs)), Box::new(Exp::Var(rhs))), prove, solver, info)
             }
             rhs_len => Err(ExecError::Type(
                 format!("bits_compare {} (length mismatch) {:?} {:?}", cmp.name(), &Some(lhs.len()), &rhs_len),
@@ -756,7 +839,7 @@ fn bits_compare<B: BV>(
         },
         (Val::Symbolic(lhs), Val::Bits(rhs)) => match solver.length(lhs) {
             Some(lhs_len) if lhs_len == rhs.len() => {
-                try_concretize_bool_exp(cmp.exp(Box::new(Exp::Var(lhs)), Box::new(smt_sbits(rhs))), solver, info)
+                comparison_value(cmp.exp(Box::new(Exp::Var(lhs)), Box::new(smt_sbits(rhs))), prove, solver, info)
             }
             lhs_len => Err(ExecError::Type(
                 format!("bits_compare {} (length mismatch) {:?} {:?}", cmp.name(), &lhs_len, &Some(rhs.len())),
@@ -767,77 +850,30 @@ fn bits_compare<B: BV>(
     }
 }
 
-pub fn lt_bits_u<B: BV>(
-    lhs: Val<B>,
-    rhs: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    bits_compare(lhs, rhs, BitsCmp::LtU, solver, info)
-}
-
-pub fn lteq_bits_u<B: BV>(
-    lhs: Val<B>,
-    rhs: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    bits_compare(lhs, rhs, BitsCmp::LeU, solver, info)
-}
-
-pub fn gt_bits_u<B: BV>(
-    lhs: Val<B>,
-    rhs: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    bits_compare(lhs, rhs, BitsCmp::GtU, solver, info)
-}
-
-pub fn gteq_bits_u<B: BV>(
-    lhs: Val<B>,
-    rhs: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    bits_compare(lhs, rhs, BitsCmp::GeU, solver, info)
-}
-
-pub fn lt_bits_s<B: BV>(
-    lhs: Val<B>,
-    rhs: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    bits_compare(lhs, rhs, BitsCmp::LtS, solver, info)
-}
-
-pub fn lteq_bits_s<B: BV>(
-    lhs: Val<B>,
-    rhs: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    bits_compare(lhs, rhs, BitsCmp::LeS, solver, info)
-}
-
-pub fn gt_bits_s<B: BV>(
-    lhs: Val<B>,
-    rhs: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    bits_compare(lhs, rhs, BitsCmp::GtS, solver, info)
-}
-
-pub fn gteq_bits_s<B: BV>(
-    lhs: Val<B>,
-    rhs: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    bits_compare(lhs, rhs, BitsCmp::GeS, solver, info)
-}
+comparison_primop!(lt_bits_u, pub, |lhs, rhs, prove, solver, info| {
+    bits_compare(lhs, rhs, BitsCmp::LtU, prove, solver, info)
+});
+comparison_primop!(lteq_bits_u, pub, |lhs, rhs, prove, solver, info| {
+    bits_compare(lhs, rhs, BitsCmp::LeU, prove, solver, info)
+});
+comparison_primop!(gt_bits_u, pub, |lhs, rhs, prove, solver, info| {
+    bits_compare(lhs, rhs, BitsCmp::GtU, prove, solver, info)
+});
+comparison_primop!(gteq_bits_u, pub, |lhs, rhs, prove, solver, info| {
+    bits_compare(lhs, rhs, BitsCmp::GeU, prove, solver, info)
+});
+comparison_primop!(lt_bits_s, pub, |lhs, rhs, prove, solver, info| {
+    bits_compare(lhs, rhs, BitsCmp::LtS, prove, solver, info)
+});
+comparison_primop!(lteq_bits_s, pub, |lhs, rhs, prove, solver, info| {
+    bits_compare(lhs, rhs, BitsCmp::LeS, prove, solver, info)
+});
+comparison_primop!(gt_bits_s, pub, |lhs, rhs, prove, solver, info| {
+    bits_compare(lhs, rhs, BitsCmp::GtS, prove, solver, info)
+});
+comparison_primop!(gteq_bits_s, pub, |lhs, rhs, prove, solver, info| {
+    bits_compare(lhs, rhs, BitsCmp::GeS, prove, solver, info)
+});
 
 pub fn and_bool<B: BV>(lhs: Val<B>, rhs: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     match (lhs, rhs) {
@@ -1123,17 +1159,13 @@ pub fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Resu
     }
 }
 
-pub(crate) fn eq_bits<B: BV>(
-    x: Val<B>,
-    y: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
+comparison_primop!(eq_bits, pub(crate), |x, y, prove, solver, info| {
     if matches!(x, Val::Guarded(..)) || matches!(y, Val::Guarded(..)) {
+        assert!(prove, "带守卫的值须沿原比较路径求值");
         return compare_guarded(x, y, solver, info, eq_bits);
     }
-    equal_bits(x, y, "eq_bits", true, solver, info)
-}
+    equal_bits(x, y, "eq_bits", prove, solver, info)
+});
 
 fn equal_bits<B: BV>(
     x: Val<B>,
@@ -1153,41 +1185,17 @@ fn equal_bits<B: BV>(
         return Ok(Val::Bool(x == y));
     }
     let exp = Exp::Eq(Box::new(smt_value(&x, info)?), Box::new(smt_value(&y, info)?));
-    if prove {
-        try_concretize_bool_exp(exp, solver, info)
-    } else if let Some(value) = solver.structural_bool(&exp) {
-        Ok(Val::Bool(value))
-    } else {
-        Ok(Val::Symbolic(solver.define_const(exp, info)))
-    }
+    comparison_value(exp, prove, solver, info)
 }
 
-pub(crate) fn neq_bits<B: BV>(
-    x: Val<B>,
-    y: Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
+comparison_primop!(neq_bits, pub(crate), |x, y, prove, solver, info| {
     if matches!(x, Val::Guarded(..)) || matches!(y, Val::Guarded(..)) {
+        assert!(prove, "带守卫的值须沿原比较路径求值");
         return compare_guarded(x, y, solver, info, neq_bits);
     }
-    not_bool(equal_bits(x, y, "neq_bits", true, solver, info)?, solver, info)
-}
+    not_bool(equal_bits(x, y, "neq_bits", prove, solver, info)?, solver, info)
+});
 
-pub(crate) fn bits_comparison_guard<B: BV>(
-    x: Val<B>,
-    y: Val<B>,
-    unequal: bool,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    let value = equal_bits(x, y, if unequal { "neq_bits" } else { "eq_bits" }, false, solver, info)?;
-    if unequal {
-        not_bool(value, solver, info)
-    } else {
-        Ok(value)
-    }
-}
 unary_primop_copy!(not_fixed_bits, "not_bits".to_string(), Val::Bits, Val::Bits, B::not, Exp::Bvnot, define_bitvector);
 pub fn not_bits<B: BV>(value: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     if sym_bits::is_dynamic(&value) {
