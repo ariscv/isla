@@ -96,10 +96,19 @@ pub fn compare(
 ) -> (ComparisonScope, SideStatus, bool) {
     if matches!(expected, ExpectedOutcome::UnmodeledSailException { .. }) {
         let observed = dut.outcome.observed() && reference.outcome.observed();
-        let agree = observed
-            && dut.outcome == reference.outcome
-            && dut.failed_check.is_none()
-            && reference.failed_check.is_none();
+        let agree = dut.failed_check.is_none()
+            && reference.failed_check.is_none()
+            && match (&dut.outcome, &reference.outcome) {
+                (ObservedSideOutcome::SyncTrap { tval: Some(_), .. }, ObservedSideOutcome::SyncTrap { .. }) => {
+                    dut.outcome == reference.outcome
+                }
+                (ObservedSideOutcome::Retired, ObservedSideOutcome::Retired) => {
+                    let poststate = dut.evidence.get("retired_poststate");
+                    poststate.and_then(Value::as_array).is_some_and(|words| !words.is_empty())
+                        && poststate == reference.evidence.get("retired_poststate")
+                }
+                _ => false,
+            };
         return (
             ComparisonScope::HardwareOnlyDiff,
             if observed { SideStatus::Neither } else { SideStatus::Unobserved },
@@ -227,32 +236,35 @@ mod outcome_tests {
     #[test]
     fn unmodeled_sail_exception_compares_hardware_only() {
         let expected = ExpectedOutcome::UnmodeledSailException { location: "sail:4".into() };
-        let dut = SideObservation::retired("DUT");
-        let mut reference = SideObservation::retired("REF");
-        assert_eq!(
-            compare(&expected, &dut, &reference),
-            (ComparisonScope::HardwareOnlyDiff, SideStatus::Neither, true)
-        );
-        let observation = DifftestObservation::from_sides(
-            7,
-            "agree".into(),
-            Some(&expected),
-            SideObservation::retired("DUT"),
-            SideObservation::retired("REF"),
-            RunStatus::Completed,
-        );
-        use crate::isarch::fuzz::Oracle;
-        assert!(crate::isarch::fuzz::oracle::ThreeWayOracle.compare(&observation).is_none());
-        reference.outcome =
-            ObservedSideOutcome::SyncTrap { cause: 0, tval: Some(0), trap_priv: None, source_priv: None };
-        assert_eq!(
-            compare(&expected, &dut, &reference),
-            (ComparisonScope::HardwareOnlyDiff, SideStatus::Neither, false)
-        );
-        reference = SideObservation::unobserved("REF", "init", "trap");
-        assert_eq!(
-            compare(&expected, &dut, &reference),
-            (ComparisonScope::HardwareOnlyDiff, SideStatus::Unobserved, false)
-        );
+        let retired = |name, value| {
+            let mut side = SideObservation::retired(name);
+            side.evidence.insert("retired_poststate".into(), serde_json::json!([value]));
+            side
+        };
+        let trap = |name, tval| {
+            SideObservation::new(
+                name,
+                ObservedSideOutcome::SyncTrap {
+                    cause: 2,
+                    tval,
+                    trap_priv: Some(Privilege::Machine),
+                    source_priv: Some(Privilege::Machine),
+                },
+            )
+        };
+        for (dut, reference, agree) in [
+            (retired("DUT", 1), retired("REF", 1), true),
+            (retired("DUT", 1), retired("REF", 2), false),
+            (retired("DUT", 1), SideObservation::retired("REF"), false),
+            (trap("DUT", Some(1)), trap("REF", Some(1)), true),
+            (trap("DUT", Some(1)), trap("REF", Some(2)), false),
+            (trap("DUT", Some(1)), trap("REF", None), false),
+            (trap("DUT", None), trap("REF", None), false),
+        ] {
+            assert_eq!(
+                compare(&expected, &dut, &reference),
+                (ComparisonScope::HardwareOnlyDiff, SideStatus::Neither, agree)
+            );
+        }
     }
 }

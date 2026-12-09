@@ -6,7 +6,7 @@ use super::{
     riscv::{self, FAILURES, INTERRUPT_BASE, RETIRED, TRAP_BASE},
 };
 use crate::isarch::fuzz::platform::{
-    observation::{ObservedSideOutcome, RunStatus, SideStatus},
+    observation::{ComparisonScope, ObservedSideOutcome, RunStatus, SideStatus},
     CliOverrides, DifftestObservation, PlatformConfig, SideObservation,
 };
 use crate::isarch::isa::{riscv::EntryMode, CaseGenerationError, ExpectedOutcome, GeneratedCase, Privilege};
@@ -198,7 +198,7 @@ impl PlatformRunner for AraRunner {
         {
             return Err(CaseGenerationError::UnobservableState("Ara 仅支持机器态、Bare 与无 PMP".into()));
         }
-        let harness = riscv::prepare(case, EntryMode::Mprv, Some(self.vlen_bits), false)?;
+        let mut harness = riscv::prepare(case, EntryMode::Mprv, Some(self.vlen_bits), false)?;
         let mut exits = String::from("checked_exit:\n    j _exit\n");
         for &(reason, code) in FAILURES {
             if matches!(
@@ -223,7 +223,13 @@ impl PlatformRunner for AraRunner {
                 writeln!(exits, "fail_{reason}:\n    li a0, {code}\nfail_{reason}_jump:\n    j _exit").unwrap();
             }
         }
-        writeln!(exits, ".balign 4\ninit_trap:\n    j fail_init\n_exit:\n    la t0, exit_target\n    lbu t0, 0(t0)\n    bnez t0, spike_exit\n    li t0, {:#x}\n    sd a0, 0(t0)\n1:  j 1b\nspike_exit:\n    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    sd a1, 0(t0)\n1:  j 1b", self.exit_address).unwrap();
+        exits.push_str(".balign 4\ninit_trap:\n    j fail_init\n_exit:\n");
+        if matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. }) {
+            let words = retired_evidence_words(case).unwrap_or(0);
+            harness.snapshot.push_str(&format!(".balign 8\nhardware_evidence: .zero {}\n", (words + 3) * 8));
+            write_hardware_evidence(&mut exits, words);
+        }
+        writeln!(exits, "    la t0, exit_target\n    lbu t0, 0(t0)\n    bnez t0, spike_exit\n    li t0, {:#x}\n    sd a0, 0(t0)\n1:  j 1b\nspike_exit:\n    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    sd a1, 0(t0)\n1:  j 1b", self.exit_address).unwrap();
         let assembly = harness.render(include_str!("ara.S"), &exits);
         let [base, end] = self.load_window;
         let address = case.riscv().pc;
@@ -310,18 +316,33 @@ SECTIONS {{
             .arg(spike_elf);
         let (dut, dut_evidence) = run_side(&mut ara, &ara_dir, stop, self.timeout, Backend::Ara)?;
         let (reference, ref_evidence) = run_side(&mut spike, &spike_dir, stop, self.timeout, Backend::Spike)?;
+        let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
+        let retired_words = retired_evidence_words(case);
         let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
         let status = match failure {
             Some(Failure::Cancelled) => RunStatus::Cancelled,
             Some(failure) => RunStatus::InfraError(failure.label().into()),
             None => RunStatus::Completed,
         };
+        let dut_side = dut.observation(&self.config.dut.name, &case.expected, dut_evidence.clone(), retired_words);
+        let ref_side = reference.observation(&self.config.reference.name, &case.expected, ref_evidence, retired_words);
+        let status = if status == RunStatus::Completed
+            && hardware_only
+            && [&dut_side, &ref_side].into_iter().any(|side| match side.outcome {
+                ObservedSideOutcome::Retired => !side.evidence.contains_key("retired_poststate"),
+                ObservedSideOutcome::SyncTrap { tval, .. } => tval.is_none(),
+                _ => false,
+            }) {
+            RunStatus::InfraError("缺少 Ara 或 Spike 的实际载荷后态证据".into())
+        } else {
+            status
+        };
         let mut observation = DifftestObservation::from_sides(
             sample.sample_id,
             String::new(),
             Some(&case.expected),
-            dut.observation(&self.config.dut.name, &case.expected, dut_evidence.clone()),
-            reference.observation(&self.config.reference.name, &case.expected, ref_evidence),
+            dut_side,
+            ref_side,
             status,
         );
         observation.bucket = match failure {
@@ -331,6 +352,8 @@ SECTIONS {{
             Some(Failure::Assertion) => "framework-abort",
             Some(_) => "other-failure",
             None if observation.agree => "agree",
+            None if observation.status != RunStatus::Completed => "other-failure",
+            None if observation.scope == ComparisonScope::HardwareOnlyDiff => "dut!=ref",
             None if observation.dut.outcome != observation.reference.outcome
                 || matches!(observation.isla_consistent_side, SideStatus::Dut | SideStatus::Ref) =>
             {
@@ -352,6 +375,157 @@ SECTIONS {{
         ]);
         Ok(ExecutionResult { observation })
     }
+}
+
+// 可确定退休写回范围的整数指令导出落点、32 个整数寄存器和具体内存字。
+// 其他指令仍可导出同步异常的 mtval。
+fn retired_evidence_words(case: &GeneratedCase) -> Option<usize> {
+    let [opcode, ..] = case.instruction_bytes.as_slice() else { unreachable!() };
+    if case.instruction_bytes.len() != 4 {
+        return None;
+    }
+    match opcode & 127 {
+        0x13 | 0x17 | 0x1b | 0x33 | 0x37 | 0x3b => (),
+        0x03 | 0x23 => {
+            let access = case.riscv().scalar_access?;
+            let end = access.va.checked_add(access.width)?;
+            if access.va % access.width != 0
+                || !case.riscv().replay.ram_range(access.va, access.width)
+                || (access.va..end).any(|address| !case.memory_writes.iter().any(|word| word.address == address & !7))
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(33 + case.memory_writes.len())
+}
+
+const EVIDENCE_PREFIX: &str = "49534c4133363700";
+
+fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
+    let mut records = log.lines().filter_map(|line| line.strip_prefix(EVIDENCE_PREFIX));
+    let record = records.next()?;
+    if records.next().is_some()
+        || record.is_empty()
+        || record.len() % 16 != 0
+        || !record.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    record
+        .as_bytes()
+        .chunks_exact(16)
+        .map(|digits| u64::from_str_radix(std::str::from_utf8(digits).unwrap(), 16).ok())
+        .collect()
+}
+
+fn write_hardware_evidence(exits: &mut String, retired_words: usize) {
+    writeln!(
+        exits,
+        r"
+    li t1, {TRAP_BASE}
+    bgeu a0, t1, 1f
+    li t1, {RETIRED}
+    bne a0, t1, evidence_done
+    j evidence_capture
+1:  li t1, {INTERRUPT_BASE}
+    bgeu a0, t1, evidence_done
+evidence_capture:
+    la s4, hardware_evidence
+    li t1, 0x{EVIDENCE_PREFIX}
+    sd t1, 0(s4)
+    sd a0, 8(s4)
+    li t1, {RETIRED}
+    bne a0, t1, evidence_trap
+"
+    )
+    .unwrap();
+    if retired_words == 0 {
+        exits.push_str("    j evidence_done\n");
+    } else {
+        writeln!(
+            exits,
+            r"
+    la t1, after_test
+    sd t1, 16(s4)
+    la t0, snapshot
+    addi t1, s4, 24
+    li t2, 32
+1:  ld t3, 0(t0)
+    sd t3, 0(t1)
+    addi t0, t0, 8
+    addi t1, t1, 8
+    addi t2, t2, -1
+    bnez t2, 1b
+    la t0, initial_memory
+    la t2, initial_memory_end
+2:  beq t0, t2, 3f
+    ld t3, 0(t0)
+    ld t3, 0(t3)
+    sd t3, 0(t1)
+    addi t0, t0, 16
+    addi t1, t1, 8
+    j 2b
+3:  li s5, {}
+    j evidence_print
+",
+            retired_words + 2
+        )
+        .unwrap();
+    }
+    exits.push_str(
+        r"
+evidence_trap:
+    sd s1, 16(s4)
+    li s5, 3
+evidence_print:
+    la t0, exit_target
+    lbu s6, 0(t0)
+    la s7, tohost
+    li s8, 0x0101000000000000
+    li s9, 0xc0000000
+    li s10, 10
+    li t1, 10
+    j evidence_putchar
+evidence_word:
+    ld s11, 0(s4)
+    li s10, 60
+evidence_digit:
+    srl t1, s11, s10
+    andi t1, t1, 15
+    sltiu t2, t1, 10
+    bnez t2, 1f
+    addi t1, t1, 39
+1:  addi t1, t1, 48
+evidence_putchar:
+    bnez s6, 1f
+    sb t1, 0(s9)
+    j 2f
+1:  ld t2, 0(s7)
+    bnez t2, 1b
+    or t1, t1, s8
+    sd t1, 0(s7)
+2:  li t2, 10
+    beq s10, t2, evidence_word
+    addi s10, s10, -4
+    bgez s10, evidence_digit
+    addi s4, s4, 8
+    addi s5, s5, -1
+    bnez s5, evidence_word
+    li t1, 10
+    bnez s6, 3f
+    sb t1, 0(s9)
+    j evidence_done
+3:  ld t2, 0(s7)
+    bnez t2, 3b
+    or t1, t1, s8
+    sd t1, 0(s7)
+4:  ld t2, 0(s7)
+    bnez t2, 4b
+evidence_done:
+",
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -392,15 +566,32 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn observation(self, name: &str, expected: &ExpectedOutcome, evidence: Value) -> SideObservation {
+    fn observation(
+        self,
+        name: &str,
+        expected: &ExpectedOutcome,
+        mut evidence: Value,
+        retired_words: Option<usize>,
+    ) -> SideObservation {
+        let words: Option<Vec<u64>> = evidence
+            .as_object_mut()
+            .unwrap()
+            .remove("hardware_evidence")
+            .and_then(|words| serde_json::from_value(words).unwrap());
+        let hardware_only = matches!(expected, ExpectedOutcome::UnmodeledSailException { .. });
         let mut side = match self {
             Self::Observed { code, failed_check } => {
                 let outcome = match code {
                     RETIRED => ObservedSideOutcome::Retired,
                     TRAP_BASE..INTERRUPT_BASE => {
                         let cause = code - TRAP_BASE;
-                        let tval = match expected {
-                            ExpectedOutcome::SyncTrap { cause: expected, tval, .. }
+                        let tval = match (expected, words.as_deref()) {
+                            (ExpectedOutcome::UnmodeledSailException { .. }, Some([actual_code, mtval]))
+                                if *actual_code == code =>
+                            {
+                                Some(*mtval)
+                            }
+                            (ExpectedOutcome::SyncTrap { cause: expected, tval, .. }, _)
                                 if cause == *expected && !matches!(failed_check, Some("cause" | "tval")) =>
                             {
                                 *tval
@@ -419,7 +610,14 @@ impl Outcome {
                 };
                 let mut side = SideObservation::new(name, outcome);
                 side.failed_check = failed_check.map(str::to_owned);
-                if matches!(side.outcome, ObservedSideOutcome::SyncTrap { tval: Some(_), .. }) {
+                if hardware_only && code == RETIRED {
+                    if let Some([RETIRED, poststate @ ..]) = words.as_deref() {
+                        if Some(poststate.len()) == retired_words {
+                            side.evidence.insert("retired_poststate".into(), json!(poststate));
+                        }
+                    }
+                }
+                if !hardware_only && matches!(side.outcome, ObservedSideOutcome::SyncTrap { tval: Some(_), .. }) {
                     side.evidence.insert("tval_verified_by_harness".into(), json!(true));
                 }
                 side
@@ -490,7 +688,7 @@ fn run_side(
         observed,
         json!({
             "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
-            "reason":observed.reason()
+            "reason":observed.reason(),"hardware_evidence":parse_hardware_evidence(&log)
         }),
     ))
 }

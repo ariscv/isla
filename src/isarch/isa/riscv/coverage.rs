@@ -1,10 +1,10 @@
 //! 按实际页表遍历提取 RISC-V 覆盖桶。
 use super::{
     sample::{
-        bits, decode_trap, instruction_encoding, is_canonical, memory, pte_address, pte_ppn, read_word, scalar_access,
-        ScalarAccess,
+        bits, decode_trap, effective_data_privilege, instruction_encoding, is_canonical, memory, privilege,
+        pte_address, pte_ppn, read_word, scalar_access, ScalarAccess,
     },
-    RiscvPte, RiscvReplayConfig, ValueCoverage,
+    Privilege, RiscvPte, RiscvReplayConfig, ValueCoverage,
 };
 use isla_lib::executor::samples::Sample;
 use std::collections::BTreeSet;
@@ -82,7 +82,8 @@ pub(super) struct WalkedPte {
     pub(super) level: usize,
     table: u64,
     pub(super) address: u64,
-    value: u64,
+    pub(super) value: u64,
+    pub(super) page_va: u64,
     ppn: u64,
 }
 
@@ -109,19 +110,7 @@ pub(super) fn walked_ptes(
         _ => return Ok(Vec::new()),
     };
     let status = bits(&pre["mstatus"]["struct"]["bits"], 64).unwrap();
-    let machine = if status & (1 << 17) != 0 {
-        match (status >> 11) & 3 {
-            0 | 1 => false,
-            3 => true,
-            _ => panic!("mstatus.MPP 为保留值"),
-        }
-    } else {
-        match pre["cur_privilege"]["enum"].as_str().unwrap() {
-            "User" | "Supervisor" => false,
-            "Machine" => true,
-            privilege => panic!("不支持的特权级：{privilege}"),
-        }
-    };
+    let machine = effective_data_privilege(privilege(&pre["cur_privilege"])?, status) == Privilege::Machine;
     if levels == 0 || machine || !is_canonical(va, 12 + 9 * levels) {
         return Ok(Vec::new());
     }
@@ -131,15 +120,11 @@ pub(super) fn walked_ptes(
     let regions = pre.get("pma_regions").map(|pma| pma["list"].as_array().expect("PMA 区域必须为列表"));
     let access_fault = if access.store { 7 } else { 5 };
     let mut entries = Vec::with_capacity(levels * 2);
-    let mut page_vas = vec![va];
-    if (va & 0xfff) + access.width > 4096 {
-        page_vas.push(va.wrapping_add(4096 - (va & 0xfff)));
-    }
     let trap = decode_trap(&sample.result)?;
     let cause = trap.map(|(cause, _)| cause);
     let fault_tval = trap.and_then(|(_, tval)| tval);
-    for page_va in page_vas {
-        let stop_after_page = fault_tval == Some(page_va);
+    for (page_va, width) in access.page_segments(true) {
+        let stop_after_page = fault_tval.is_some_and(|tval| tval.wrapping_sub(page_va) < width);
         if !is_canonical(page_va, 12 + 9 * levels) {
             if stop_after_page {
                 break;
@@ -186,7 +171,7 @@ pub(super) fn walked_ptes(
                 pte.is_valid() && !(pte.has_read() || pte.has_write() || pte.has_execute()) && value >> 61 == 0
             };
             let ppn = pte_ppn(&pte);
-            entries.push(WalkedPte { level, table, address, value, ppn });
+            entries.push(WalkedPte { level, table, address, value, ppn, page_va });
             if !follow {
                 break;
             }

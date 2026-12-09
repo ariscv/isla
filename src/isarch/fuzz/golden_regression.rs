@@ -1,6 +1,6 @@
 //! 香山测试用例、差分报告和配置的黄金回归。
 use super::platform::{
-    runners::{xiangshan::XiangShanRunner, PlatformRunner},
+    runners::{build_elf, xiangshan::XiangShanRunner, BuildTools, PlatformRunner},
     CliOverrides, PlatformConfig,
 };
 use crate::isarch::isa::{riscv::Riscv64Isa, ExpectedOutcome, SampleCodec};
@@ -242,4 +242,161 @@ fn unified_platform_configuration_reuses_architecture_settings() {
     assert_eq!(config.rules.known_bugs[0]["rule_id"], "R-XS-001");
     let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
     assert_eq!(platform.config().dut.name, "XiangShan");
+}
+
+#[test]
+fn paged_access_rejects_missing_physical_footprint() {
+    let mut sample: Sample = read_json(&fixtures().join("sv39-load-0/sample.json"));
+    certify_fixture(&mut sample, 0x0000b103);
+    let config =
+        PlatformConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml"), None)
+            .unwrap()
+            .unwrap();
+    let isa = Riscv64Isa::with_replay(Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap());
+    let case = isa.generate_case(&sample).unwrap();
+    let leaf = *case.riscv().pte_addresses.last().unwrap();
+    let pte = case.memory_writes.iter().find(|word| word.address == leaf).unwrap();
+    let physical = ((pte.value >> 10) & ((1 << 44) - 1)) << 12;
+    sample.pre_memory.retain(|cell| cell.address & !0xfff != physical);
+    sample.post_memory.retain(|cell| cell.address & !0xfff != physical);
+    assert!(isa.generate_case(&sample).unwrap_err().to_string().contains("缺少内存足迹"));
+}
+
+#[test]
+fn golden_supervisor_entry_with_pmp_keeps_payload_and_exit_distinct() {
+    use crate::isarch::isa::{CaseGenerationError, Privilege};
+
+    let mut sample: Sample = read_json(&fixtures().join("sv39-load-0/sample.json"));
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"Supervisor"}));
+    sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"] =
+        json!({"bits":format!("{:064b}", 0xa000c0000u64)});
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+    let config = Arc::new(PlatformConfig::load(&path, None).unwrap().unwrap());
+    let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    let slots = replay.pmp.as_ref().unwrap().entries;
+    let mut configs = vec![json!({"struct":{"bits":{"bits":"00000000"}}}); slots];
+    let mut addresses = vec![json!({"bits":"0".repeat(64)}); slots];
+    configs[0]["struct"]["bits"]["bits"] = json!("00011111");
+    addresses[0]["bits"] = json!(format!("{:064b}", 0x3fff_ffff_ffffu64));
+    sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector":configs}));
+    sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector":addresses}));
+    certify_fixture(&mut sample, 0x0000b103);
+    sample.checks.written_registers.insert("x2".into());
+    let isa = Riscv64Isa::with_replay(replay);
+    let overrides = CliOverrides { runner_entry_mode: Some("s".into()), ..Default::default() };
+    let runner = XiangShanRunner::new(config, &overrides).unwrap();
+    let case = isa.generate_case(&sample).unwrap();
+    assert!(matches!(case.expected, ExpectedOutcome::Retired { post_privilege: Privilege::Supervisor, .. }));
+    let prepared = runner.emit_case(&case).unwrap();
+    let assembly = &prepared.assembly;
+    assert!(assembly.contains("    li t0, 0x1f\n    csrw pmpcfg0, t0\n"));
+    assert!(assembly.contains(".dword 0x80200010, 0x200000cb"));
+    assert!(assembly.contains("    la t0, payload_ins\n    csrw mepc, t0\n"));
+    assert!(assembly.contains("    mret\n.section .text.payload"));
+    assert!(assembly.contains("    ld t1, 16(t0)\n    li t2, 0x7149e5d8b7f22d74\n    bne t1, t2, fail_rd"));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("golden-supervisor-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory).unwrap();
+    runner.verify_elf(&built, &case).unwrap();
+    assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
+    assert_eq!(built.symbols["s_return"], 0x8000_1004);
+    let mut payload_ecall = case;
+    payload_ecall.instruction_bytes = 0x00000073u32.to_le_bytes().to_vec();
+    payload_ecall.expected = ExpectedOutcome::SyncTrap { cause: 9, tval: Some(0), partial_checks: Default::default() };
+    payload_ecall.riscv_mut().scalar_access = None;
+    let prepared = runner.emit_case(&payload_ecall).unwrap();
+    let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory).unwrap();
+    runner.verify_elf(&built, &payload_ecall).unwrap();
+    assert_eq!(built.symbols["s_return"] - built.symbols["payload_ins"], 4);
+    std::fs::remove_dir_all(directory).unwrap();
+
+    // 锁定执行专用条目允许取指，但会拦截测试桩的读写。
+    sample.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"][0]["struct"]["bits"]["bits"] = json!("10011100");
+    let locked = isa.generate_case(&sample).unwrap();
+    assert_eq!(
+        runner.emit_case(&locked).err(),
+        Some(CaseGenerationError::UnobservableState("PMP 阻止测试桩取指或写入快照".into(),))
+    );
+}
+
+#[test]
+fn cross_page_access_certifies_both_physical_footprints_and_deduplicates_shared_ptes() {
+    use crate::isarch::isa::{riscv::RiscvPte, CaseGenerationError};
+    use isla_lib::executor::samples::MemoryCell;
+
+    let mut sample: Sample = read_json(&fixtures().join("sv39-load-1/sample.json"));
+    certify_fixture(&mut sample, 0x0000b103);
+    let va = 0x2000_0ffcu64;
+    sample.pre_registers.insert("x1".into(), json!({"bits":format!("{va:064b}")}));
+    let ptes = [0x8020_0000, 0x8010_0800, 0x8010_1000, 0x8010_1008];
+    let physical = [0x8240_0ffc, 0x8240_2000];
+    let add = |memory: &mut Vec<MemoryCell>, address: u64, bytes: &[u8]| {
+        memory.extend(bytes.iter().enumerate().map(|(offset, &byte)| MemoryCell {
+            address: address + offset as u64,
+            value: Some(byte),
+            bytes: 1,
+        }));
+    };
+    let replace = |sample: &mut Sample, target: u64, with_data: bool| {
+        for memory in [&mut sample.pre_memory, &mut sample.post_memory] {
+            memory.clear();
+            for (address, word) in ptes.into_iter().zip([
+                RiscvPte::new(0x80100, 1).bits,
+                RiscvPte::new(0x80101, 1).bits,
+                RiscvPte::new(physical[0] >> 12, 0xc3).bits,
+                RiscvPte::new(target >> 12, 0xc3).bits,
+            ]) {
+                add(memory, address, &word.to_le_bytes());
+            }
+            add(memory, physical[0], &[0x11, 0x22, 0x33, 0x44]);
+            if with_data {
+                add(memory, target, &[0x55, 0x66, 0x77, 0x88]);
+            }
+        }
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+    let config = PlatformConfig::load(&path, None).unwrap().unwrap();
+    let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    let isa = Riscv64Isa::with_replay(replay.clone());
+    replace(&mut sample, physical[1], true);
+    let case = isa.generate_case(&sample).unwrap();
+    assert_eq!(case.riscv().pte_addresses, ptes);
+    assert_eq!(case.riscv().pte_levels, [2, 1, 0, 0]);
+    assert_eq!(case.memory_writes.len(), 6);
+    assert_eq!(case.memory_writes.last().unwrap().value, 0x5a5a_5a5a_8877_6655);
+
+    let mut no_misaligned = replay;
+    no_misaligned
+        .regions
+        .iter_mut()
+        .find(|region| region.base <= physical[1] && physical[1] - region.base < region.size)
+        .unwrap()
+        .attributes
+        .misaligned_fault = crate::isarch::isa::riscv::pma::PmaMisalignedFault::AccessFault;
+    assert!(matches!(Riscv64Isa::with_replay(no_misaligned).generate_case(&sample),
+        Err(CaseGenerationError::UnobservableState(ref reason)) if reason == "PMA 非对齐访存能力"));
+
+    replace(&mut sample, physical[1], false);
+    assert!(isa.generate_case(&sample).unwrap_err().to_string().contains("缺少内存足迹"));
+    replace(&mut sample, 0x0200_1000, false);
+    assert!(matches!(isa.generate_case(&sample), Err(CaseGenerationError::OutsideCommonRam(0x0200_1000))));
+}
+
+#[test]
+fn translated_amo_requires_the_pma_level_of_its_actual_operation() {
+    use crate::isarch::isa::{riscv::pma::PmaAtomicSupport, CaseGenerationError};
+    let mut sample: Sample = read_json(&fixtures().join("sv39-load-1/sample.json"));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+    let config = PlatformConfig::load(&path, None).unwrap().unwrap();
+    let mut replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    let pa = 0x8240_0000;
+    let region = replay.regions.iter_mut().find(|region| region.base <= pa && pa - region.base < region.size).unwrap();
+    region.attributes.atomic_support = PmaAtomicSupport::Swap;
+    let isa = Riscv64Isa::with_replay(replay);
+    certify_fixture(&mut sample, 0x0820_b1af); // amoswap.d x3, x2, (x1)
+    assert!(isa.generate_case(&sample).is_ok());
+    certify_fixture(&mut sample, 0x0020_b1af); // amoadd.d x3, x2, (x1)
+    assert!(matches!(isa.generate_case(&sample),
+        Err(CaseGenerationError::UnobservableState(ref reason)) if reason == "PMA 原子能力"));
 }

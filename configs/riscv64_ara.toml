@@ -103,6 +103,8 @@ max_cycles = 2000000
 timeout_seconds = 120
 
 [platform.harness.csr_init]
+# Ara 的半精度配置还设置了 X 位。直接读 misa 时需要两侧前态都能重放。
+misa = { dut = "0x8000000000b4112d", reference = "0x800000000034112d" }
 medeleg = 0
 mstatus_mask = "0x20000"
 mstatus_value = "0x0"

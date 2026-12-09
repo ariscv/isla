@@ -88,7 +88,7 @@ fn branch_landing_distinguishes_fetch_fault_from_payload_overlap() {
         |next_pc| ExpectedOutcome::Retired { next_pc, post_privilege: Privilege::Machine, checks: Default::default() };
     generated.expected = retired(0x80200002);
     let assembly = runner.emit_case(&generated).unwrap().assembly;
-    assert!(assembly.contains("    li t0, 0x80200002\n    li t1, 0x73\n    sh t1, 0(t0)\n    sh zero, 2(t0)\n"));
+    assert!(assembly.contains("landing_ecall:\n    .dword 0x80200002\n    .4byte 0x00000073\n"));
     assert!(
         assembly.contains("    li t1, 0x80200002\n    bne s2, t1, fail_observation\n    li a0, 64\n    li t1, 11\n")
     );
@@ -116,7 +116,8 @@ fn ara_restores_fs_off_after_loading_raw_float() {
 #[test]
 fn elf_checks_halfword_layout_and_excludes_payload_jalr() {
     let runner = XiangShanRunner::new(Arc::new(config("xiangshan")), &CliOverrides::default()).unwrap();
-    let directory = std::env::temp_dir().join(format!("generic-elf-{}", std::process::id()));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("generic-elf-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let tools = BuildTools::Gcc("riscv64-unknown-elf-gcc".into());
     let jalr = case("xiangshan", &[0x67, 0x80, 0, 0]);
@@ -156,4 +157,95 @@ fn elf_checks_halfword_layout_and_excludes_payload_jalr() {
         assert_eq!(runner.verify_elf(&artifact, &generated).unwrap_err(), expected);
     }
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn csr_prestate_restores_mie_and_rejects_incompatible_misa() {
+    let runner = AraRunner::new(Arc::new(config("ara")), &CliOverrides::default()).unwrap();
+    let mut mie = case("ara", &0x304021f3u32.to_le_bytes());
+    mie.riscv_mut().csrs.insert("mie".into(), 0x8);
+    let asm = runner.emit_case(&mie).unwrap().assembly;
+    assert!(asm.contains("li t0, 0x8\n    csrw 0x304, t0\n    csrr t1, 0x304\n    bne t1, t0, fail_init"));
+
+    let mut misa = case("ara", &0x301021f3u32.to_le_bytes());
+    misa.riscv_mut().csrs.insert("misa".into(), 0);
+    assert_eq!(runner.emit_case(&misa).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
+    misa.riscv_mut().csrs.insert("misa".into(), 0x800000000034112d);
+    assert_eq!(runner.emit_case(&misa).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
+    let xiangshan = XiangShanRunner::new(Arc::new(config("xiangshan")), &CliOverrides::default()).unwrap();
+    let mut shared_misa = case("xiangshan", &0x301021f3u32.to_le_bytes());
+    shared_misa.riscv_mut().csrs.insert("misa".into(), 0x800000000034112f);
+    assert!(xiangshan
+        .emit_case(&shared_misa)
+        .unwrap()
+        .assembly
+        .contains("li t0, 0x800000000034112f\n    csrr t1, 0x301\n    bne t1, t0, fail_init"));
+    let mut compressed = case("ara", &[0x85, 0]);
+    compressed.riscv_mut().csrs.insert("misa".into(), 0x8000000000341129);
+    assert_eq!(runner.emit_case(&compressed).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
+    mie.riscv_mut().status |= 8;
+    assert_eq!(runner.emit_case(&mie).err(), Some(CaseGenerationError::UnobservableState("mie".into())));
+}
+
+#[test]
+fn both_elf_verifiers_reject_bypassed_witness_and_changed_landing_ecall() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("generic-elf-witness-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let tools = BuildTools::Gcc("riscv64-unknown-elf-gcc".into());
+    for name in ["xiangshan", "ara"] {
+        let config = Arc::new(config(name));
+        let overrides = CliOverrides::default();
+        let runner: Box<dyn PlatformRunner> = if name == "ara" {
+            Box::new(AraRunner::new(config, &overrides).unwrap())
+        } else {
+            Box::new(XiangShanRunner::new(config, &overrides).unwrap())
+        };
+        let mut generated = case(name, &0x00008067u32.to_le_bytes());
+        generated.expected = ExpectedOutcome::Retired {
+            next_pc: 0x80200002,
+            post_privilege: Privilege::Machine,
+            checks: Default::default(),
+        };
+        let prepared = runner.emit_case(&generated).unwrap();
+        let built = build_elf(&prepared, &tools, &directory).unwrap();
+        runner.verify_elf(&built, &generated).unwrap();
+        let bypass = prepared.assembly.replace("after_test:\n    j capture_retired", "after_test:\n    j witnessed");
+        assert_ne!(prepared.assembly, bypass);
+        let mut changed = runner.emit_case(&generated).unwrap();
+        changed.assembly = bypass;
+        let built = build_elf(&changed, &tools, &directory).unwrap();
+        assert!(runner.verify_elf(&built, &generated).is_err(), "{name}");
+        for (original, replacement) in
+            [(".4byte 0x00000073", ".4byte 0x00000013"), (".dword 0x80200002", ".dword 0x80200006")]
+        {
+            let mut changed = runner.emit_case(&generated).unwrap();
+            changed.assembly = changed.assembly.replace(original, replacement);
+            let built = build_elf(&changed, &tools, &directory).unwrap();
+            assert_eq!(
+                runner.verify_elf(&built, &generated).unwrap_err(),
+                "ELF 跳转目标地址或 ecall 指令不一致",
+                "{name}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn machine_branch_target_uses_pmp_execute_permission() {
+    use crate::isarch::isa::riscv::sample::PmpEntry;
+    let runner = XiangShanRunner::new(Arc::new(config("xiangshan")), &CliOverrides::default()).unwrap();
+    let mut generated = case("xiangshan", &0x00008067u32.to_le_bytes());
+    generated.expected = ExpectedOutcome::Retired {
+        next_pc: 0x80400002,
+        post_privilege: Privilege::Machine,
+        checks: Default::default(),
+    };
+    generated.riscv_mut().pmp_entries.push(PmpEntry { address: 0x80400000 >> 2, cfg: 0x9c });
+    assert!(runner.emit_case(&generated).unwrap().assembly.contains("landing_ecall:\n    .dword 0x80400002"));
+    generated.riscv_mut().pmp_entries[0].cfg = 0x99;
+    let fault = runner.emit_case(&generated).unwrap().assembly;
+    assert!(!fault.contains("install_landing:"));
+    assert!(fault.contains("    li a0, 64\n    li t1, 1\n    bne s0, t1, fail_observation"));
 }

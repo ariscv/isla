@@ -274,15 +274,16 @@ SECTIONS {{
                 } else {
                     Vec::new()
                 };
-                let (dut, reference) =
-                    observe::sides(&self.dut_name, &self.ref_name, &built.symbols, &classified, &trace, &log);
-                let status = if !dut.outcome.observed() && !reference.outcome.observed()
-                    || bucket != "dut!=ref" && (!dut.outcome.observed() || !reference.outcome.observed())
-                {
-                    RunStatus::InfraError("缺少载荷结局证据".into())
-                } else {
-                    RunStatus::Completed
-                };
+                let (dut, reference) = observe::sides(
+                    &self.dut_name,
+                    &self.ref_name,
+                    &built.symbols,
+                    &case.instruction_bytes,
+                    &classified,
+                    &trace,
+                    &log,
+                );
+                let status = observe::status(&dut, &reference);
                 let mut observation = DifftestObservation::from_sides(
                     sample.sample_id,
                     bucket.into(),
@@ -379,10 +380,10 @@ mod classify {
             "other-failure"
         } else if l2 {
             "framework-abort"
-        } else if hit_count == 1 && reason.is_some() {
-            "dut!=expected"
         } else if abort {
             "dut!=ref"
+        } else if hit_count == 1 && reason.is_some() {
+            "dut!=expected"
         } else if agree {
             "agree"
         } else {
@@ -690,13 +691,16 @@ mod host {
 
 pub(super) mod observe {
     use super::riscv::{FAILURES, INTERRUPT_BASE, RETIRED, TRAP_BASE};
-    use super::{DifftestObservation, GeneratedCase, SideObservation};
+    use super::{DifftestObservation, GeneratedCase, RunStatus, SideObservation};
     use crate::isarch::fuzz::{
         options::KnownBugPolicy,
         platform::observation::{MismatchCategory, ObservedSideOutcome, SideStatus},
     };
     use crate::isarch::isa::{
-        riscv::{sample::pte_ppn, RiscvPte},
+        riscv::{
+            sample::{effective_data_privilege, leaf_physical_address, pte_ppn},
+            RiscvPte,
+        },
         Privilege,
     };
     use regex::Regex;
@@ -752,7 +756,7 @@ pub(super) mod observe {
             return false;
         }
         let status = sys.status;
-        let privilege = sys.privilege;
+        let privilege = effective_data_privilege(sys.privilege, status);
         for (index, (address, level)) in sys.pte_addresses.iter().zip(&sys.pte_levels).enumerate() {
             let pte = RiscvPte { bits: case.memory_writes.iter().find(|word| word.address == *address).unwrap().value };
             let (invalid, nonleaf) = paging.pte_kind(&pte, *level, sys.menvcfg);
@@ -903,19 +907,28 @@ pub(super) mod observe {
 
     impl MismatchRules {
         pub(super) fn apply(&self, case: &GeneratedCase, observation: &mut DifftestObservation) {
-            let key = mismatch_key(case, observation).as_ref().map(super::io::canonical_json);
-            let allowed = self
-                .allowed
-                .rules
-                .get(FAULT_PRIORITY_RULE)
-                .filter(|_| fault_priority(case, observation))
-                .or_else(|| key.as_ref().and_then(|key| self.allowed.exact.get(key)));
-            let known = self
-                .known_bugs
-                .rules
-                .get(LEAF_PPN_PRIORITY)
-                .filter(|_| leaf_ppn_access_fault_before_permission(case, observation))
-                .or_else(|| key.as_ref().and_then(|key| self.known_bugs.exact.get(key)));
+            let synchronous = [&observation.dut, &observation.reference].into_iter().all(|side| {
+                matches!(side.outcome, ObservedSideOutcome::SyncTrap { .. })
+                    && side.failed_check.as_deref().is_none_or(|check| check == "cause")
+            });
+            let (allowed, known) = if synchronous {
+                let key = mismatch_key(case, observation).as_ref().map(super::io::canonical_json);
+                let allowed = self
+                    .allowed
+                    .rules
+                    .get(FAULT_PRIORITY_RULE)
+                    .filter(|_| fault_priority(case, observation))
+                    .or_else(|| key.as_ref().and_then(|key| self.allowed.exact.get(key)));
+                let known = self
+                    .known_bugs
+                    .rules
+                    .get(LEAF_PPN_PRIORITY)
+                    .filter(|_| leaf_ppn_access_fault_before_permission(case, observation))
+                    .or_else(|| key.as_ref().and_then(|key| self.known_bugs.exact.get(key)));
+                (allowed, known)
+            } else {
+                (None, None)
+            };
             let verdict = &mut observation.mismatch;
             if let Some(rule) = allowed {
                 verdict.category = MismatchCategory::AllowedMismatch;
@@ -957,9 +970,9 @@ pub(super) mod observe {
                     crate::isarch::isa::ExpectedOutcome::SyncTrap { tval: Some(va), .. } => *va,
                     _ => va,
                 };
-                let page_mask = (1u64 << (12 + 9 * level)) - 1;
-                let address = (pte_ppn(&pte) << 12) | (va & page_mask);
-                let region = match sys.replay.region(address, 1) {
+                let region = match leaf_physical_address(&pte, va, *level)
+                    .and_then(|address| sys.replay.region(address, 1))
+                {
                     Some(region) if region.is_ram() => "ram",
                     Some(region)
                         if region.attributes.readable || region.attributes.writable || region.attributes.executable =>
@@ -979,6 +992,7 @@ pub(super) mod observe {
         let Some(access) = case.riscv().scalar_access else { return false };
         let (misaligned, access_fault) = if access.store { (6, 7) } else { (4, 5) };
         access.va % access.width != 0
+            && matches!(observation.isla_consistent_side, SideStatus::Dut | SideStatus::Ref)
             && matches!(case.expected.trap_cause(), Some(cause) if cause == misaligned || cause == access_fault)
             && matches!((observation.dut_cause, observation.ref_cause), (Some(dut), Some(reference))
                 if (dut, reference) == (misaligned, access_fault) || (dut, reference) == (access_fault, misaligned))
@@ -1022,10 +1036,19 @@ pub(super) mod observe {
         side
     }
 
+    pub(super) fn status(dut: &SideObservation, reference: &SideObservation) -> RunStatus {
+        if dut.outcome.observed() && reference.outcome.observed() {
+            RunStatus::Completed
+        } else {
+            RunStatus::InfraError("缺少载荷结局证据".into())
+        }
+    }
+
     pub(super) fn sides(
         dut_name: &str,
         reference_name: &str,
         symbols: &BTreeMap<String, u64>,
+        instruction: &[u8],
         classified: &Value,
         trace: &[Value],
         log: &str,
@@ -1035,24 +1058,40 @@ pub(super) mod observe {
         let regs = Regex::new(r"ECFG3_REF pc=0x([0-9a-f]+) mcause=(\d+) mtval=0x([0-9a-f]+) mepc=0x([0-9a-f]+) x2=0x[0-9a-f]+ outcome=(\d+) mstatus=0x([0-9a-f]+)").unwrap();
         let mut dut = SideObservation::unobserved(dut_name, "execute", "缺少待测端载荷证据");
         if classified["abort"] == true {
-            let mismatches =
-                Regex::new(r"mcause different at pc = 0x([0-9a-f]+), right = 0x([0-9a-f]+), wrong = 0x([0-9a-f]+)")
-                    .unwrap();
-            let mut rows = mismatches.captures_iter(log);
-            if let Some(row) = rows.next() {
-                let pc = parse_hex(&row[1]);
-                let reference_cause = parse_hex(&row[2]);
-                let payload_trap = pc == payload
-                    || pc == symbols["trap_handler"]
-                    || regs.captures_iter(log).any(|state| {
-                        parse_hex(&state[1]) == symbols["trap_handler"]
-                            && parse_hex(&state[4]) == payload
-                            && state[2].parse::<u64>().unwrap() == reference_cause
-                    });
-                if rows.next().is_none() && payload_trap {
-                    // 差分器的报错 PC 可能来自上一批提交。用同步陷入记录定位到当前载荷。
-                    dut = SideObservation::new(dut_name, trap(parse_hex(&row[3]), None, None));
-                    dut.evidence.insert("difftest_pc".into(), json!(pc));
+            let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+            let log = ansi.replace_all(log, "");
+            let mismatches = Regex::new(
+                r"(?m)^[ \t]*mcause different at pc = 0x([0-9a-f]+), right = 0x([0-9a-f]+), wrong = 0x([0-9a-f]+)[ \t]*\r?$",
+            ).unwrap();
+            let exceptions = Regex::new(
+                r"(?m)^[ \t]*\[\d+\] exception pc ([0-9a-f]+) inst ([0-9a-f]+) cause ([0-9a-f]+)[ \t]+<--[ \t]*\r?$",
+            )
+            .unwrap();
+            let aborts = Regex::new(r"(?m)^Core 0: ABORT at pc = 0x([0-9a-f]+)[ \t]*\r?$").unwrap();
+            let mut mismatches = mismatches.captures_iter(&log);
+            let mut exceptions = exceptions.captures_iter(&log);
+            let mut aborts = aborts.captures_iter(&log);
+            if let (Some(mismatch), Some(exception), Some(abort)) =
+                (mismatches.next(), exceptions.next(), aborts.next())
+            {
+                let cause = parse_hex(&mismatch[3]);
+                let mut encoding = [0; 4];
+                encoding[..instruction.len()].copy_from_slice(instruction);
+                // 差分器的 PC 可以指向旧提交，提交追踪中的异常行才标记 DUT 被测指令的边界。
+                if mismatches.next().is_none()
+                    && exceptions.next().is_none()
+                    && aborts.next().is_none()
+                    && exception.get(0).unwrap().end() < mismatch.get(0).unwrap().start()
+                    && mismatch.get(0).unwrap().end() < abort.get(0).unwrap().start()
+                    && parse_hex(&exception[1]) == payload
+                    && parse_hex(&exception[2]) == u64::from(u32::from_le_bytes(encoding))
+                    && parse_hex(&exception[3]) == cause
+                    && parse_hex(&mismatch[2]) != cause
+                    && parse_hex(&mismatch[1]) == parse_hex(&abort[1])
+                {
+                    dut = SideObservation::new(dut_name, trap(cause, None, None));
+                    dut.evidence.insert("difftest_pc".into(), json!(parse_hex(&mismatch[1])));
+                    dut.evidence.insert("exception_pc".into(), json!(payload));
                 }
             }
         } else if let Some(symbol) = classified["trap_symbol"].as_str() {

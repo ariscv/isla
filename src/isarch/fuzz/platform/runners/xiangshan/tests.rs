@@ -204,7 +204,15 @@ fn retired_and_exception_zero_use_distinct_exit_evidence() {
     let trace_end = json!({"event":"step","pc":0x80001200u64,"mcause":9,"mepc":0x80001002u64,
         "mtval":0,"outcome":64,"mstatus":0x800});
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x800011e0 mcause=0 mtval=0x10 mepc=0x80001000 x2=0x0 outcome=128 mstatus=0x1800";
-    let (dut, reference) = observe::sides("香山", "NEMU", &symbols, &classified, &[trace_start, trace_end], log);
+    let (dut, reference) = observe::sides(
+        "香山",
+        "NEMU",
+        &symbols,
+        &0x0000b103u32.to_le_bytes(),
+        &classified,
+        &[trace_start, trace_end],
+        log,
+    );
     assert_eq!(
         dut.outcome,
         ObservedSideOutcome::SyncTrap {
@@ -264,5 +272,169 @@ fn historical_log_classifications_match_frozen_results() {
             };
             assert_eq!(actual[key], value, "{} {key}", row["name"]);
         }
+    }
+}
+
+#[test]
+fn abort_requires_dut_payload_boundary_and_an_independent_nemu_exit() {
+    use crate::isarch::fuzz::platform::observation::ObservedSideOutcome;
+    let symbols = BTreeMap::from([
+        ("payload_ins".into(), 0x80001000),
+        ("trap_handler".into(), 0x80001008),
+        ("good_trap_ins".into(), 0x80001200),
+    ]);
+    let classified = json!({"abort":true});
+    let trace = [
+        json!({"event":"start","pc":0x80001000u64,"guided_exec":false}),
+        json!({"event":"step","pc":0x80001200u64,"mepc":0x80001000u64,"mcause":13,"mtval":0x1000,"outcome":141,"mstatus":0x800}),
+    ];
+    let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x80001008 mcause=13 mtval=0x1000 mepc=0x80001000 x2=0x0 outcome=141 mstatus=0x800\nmcause different at pc = 0x80000000, right = 0xd, wrong = 0x5\nCore 0: ABORT at pc = 0x80000000\n";
+    let (dut, reference) =
+        observe::sides("香山", "NEMU", &symbols, &0x0000b103u32.to_le_bytes(), &classified, &trace, log);
+    assert!(!dut.outcome.observed());
+    assert!(matches!(observe::status(&dut, &reference), super::RunStatus::InfraError(_)));
+    assert!(matches!(reference.outcome, ObservedSideOutcome::SyncTrap { cause: 13, .. }));
+    let commit = "[31] exception pc 0000000080001000 inst 0000b103 cause 0000000000000005 <--\n";
+    let inline_reference_differs = log.replace("right = 0xd", "right = 0x7");
+    let observed_log = format!("{commit}{inline_reference_differs}");
+    let observe =
+        |log| observe::sides("香山", "NEMU", &symbols, &0x0000b103u32.to_le_bytes(), &classified, &trace, log);
+    let wrong_encoding = observed_log.replace("inst 0000b103", "inst 0000a103");
+    let (dut, reference) = observe(&wrong_encoding);
+    assert!(matches!(observe::status(&dut, &reference), super::RunStatus::InfraError(_)));
+    let (dut, reference) = observe(&observed_log);
+    assert!(matches!(dut.outcome, ObservedSideOutcome::SyncTrap { cause: 5, .. }));
+    assert!(matches!(reference.outcome, ObservedSideOutcome::SyncTrap { cause: 13, .. }));
+    assert_eq!(observe::status(&dut, &reference), super::RunStatus::Completed);
+    let expected = crate::isarch::isa::ExpectedOutcome::SyncTrap {
+        cause: 13,
+        tval: Some(0x1000),
+        partial_checks: Default::default(),
+    };
+    let comparison = super::DifftestObservation::from_sides(
+        0,
+        "dut!=ref".into(),
+        Some(&expected),
+        dut,
+        reference,
+        super::RunStatus::Completed,
+    );
+    assert_eq!(comparison.isla_consistent_side, crate::isarch::fuzz::platform::observation::SideStatus::Ref);
+    assert_eq!((comparison.isla_cause, comparison.dut_cause, comparison.ref_cause), (Some(13), Some(5), Some(13)));
+    assert!(!comparison.agree);
+}
+
+#[test]
+fn fault_rules_require_synchronous_exceptions_without_extra_check_failures() {
+    use super::{DifftestObservation, RunStatus, SideObservation};
+    use crate::isarch::{
+        fuzz::{options::KnownBugPolicy, platform::observation::ObservedSideOutcome},
+        isa::{
+            riscv::{Riscv64Isa, RiscvPte},
+            ExpectedOutcome, SampleCodec,
+        },
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sample = serde_json::from_reader(
+        std::fs::File::open(root.join("tests/testcase_fixtures/sv39-load-1/sample.json")).unwrap(),
+    )
+    .unwrap();
+    crate::isarch::fuzz::golden_regression::certify_fixture(&mut sample, 0x0000b103);
+    let platform =
+        crate::isarch::fuzz::platform::PlatformConfig::load(&root.join("configs/riscv64_xiangshan.toml"), None)
+            .unwrap()
+            .unwrap();
+    let isa = Riscv64Isa::with_replay(Riscv64Isa::replay_config(&platform.architecture, &platform.harness).unwrap());
+    let mut case = isa.generate_case(&sample).unwrap();
+    let access = case.riscv().scalar_access.unwrap();
+    let expected_trap =
+        |cause, tval| ExpectedOutcome::SyncTrap { cause, tval: Some(tval), partial_checks: Default::default() };
+    let sync = |cause, tval| ObservedSideOutcome::SyncTrap { cause, tval, trap_priv: None, source_priv: None };
+    let rules =
+        observe::MismatchRules::new(&observe::allowed_rules(), &observe::known_bug_rules(), KnownBugPolicy::Filter);
+    let comparison = |case: &crate::isarch::isa::GeneratedCase, dut, reference, failure: Option<&str>| {
+        let mut dut = SideObservation::new("香山", dut);
+        dut.failed_check = failure.map(str::to_owned);
+        let mut observation = DifftestObservation::from_sides(
+            0,
+            "dut!=ref".into(),
+            Some(&case.expected),
+            dut,
+            SideObservation::new("NEMU", reference),
+            RunStatus::Completed,
+        );
+        rules.apply(case, &mut observation);
+        observation.mismatch.rule_id
+    };
+
+    let leaf = *case.riscv().pte_addresses.last().unwrap();
+    let ppn = 1 << case.riscv().replay.harness.leaf_ppn_bits();
+    let set_leaf = |case: &mut crate::isarch::isa::GeneratedCase, value| {
+        case.memory_writes.iter_mut().find(|word| word.address == leaf).unwrap().value = value;
+    };
+    case.expected = expected_trap(13, access.va);
+    let bad_leaf = RiscvPte::new(ppn, 3).bits;
+    set_leaf(&mut case, bad_leaf);
+    let reference = sync(13, Some(access.va));
+    let dut = sync(5, None);
+    assert_eq!(comparison(&case, dut.clone(), reference.clone(), Some("cause")).as_deref(), Some("R-XS-001"));
+    for pte in [bad_leaf & !1, bad_leaf | (1 << 54), RiscvPte::new(0x82400, 3).bits, bad_leaf | 0xc0] {
+        set_leaf(&mut case, pte);
+        assert_eq!(comparison(&case, dut.clone(), reference.clone(), None), None, "{pte:#x}");
+    }
+    set_leaf(&mut case, bad_leaf);
+    assert_eq!(comparison(&case, ObservedSideOutcome::Interrupt { cause: 5 }, reference.clone(), None), None);
+    assert_eq!(comparison(&case, dut.clone(), ObservedSideOutcome::Interrupt { cause: 13 }, None), None);
+    assert_eq!(comparison(&case, dut.clone(), reference, Some("memory")), None);
+
+    case.riscv_mut().scalar_access.as_mut().unwrap().va += 1;
+    case.expected = expected_trap(5, access.va + 1);
+    let reference = sync(5, Some(access.va + 1));
+    let dut = sync(4, None);
+    assert_eq!(comparison(&case, dut.clone(), reference.clone(), Some("cause")).as_deref(), Some("R-DIFF-001"));
+    assert_eq!(comparison(&case, ObservedSideOutcome::Interrupt { cause: 4 }, reference.clone(), None), None);
+    assert_eq!(comparison(&case, dut.clone(), ObservedSideOutcome::Interrupt { cause: 5 }, None), None);
+    assert_eq!(comparison(&case, dut, reference, Some("rd")), None);
+}
+
+#[test]
+fn supervisor_payload_ecall_and_harness_ecall_have_distinct_outcomes() {
+    use crate::isarch::{fuzz::platform::observation::ObservedSideOutcome, isa::Privilege};
+    let symbols = BTreeMap::from([
+        ("payload_ins".into(), 0x80001000),
+        ("s_return".into(), 0x80001004),
+        ("capture_retired".into(), 0x80001008),
+        ("good_trap_ins".into(), 0x80001200),
+    ]);
+    let classified = json!({"trap_symbol":"good_trap_ins"});
+    let start = json!({"event":"start","guided_exec":false,"pc":0x80001000u64});
+    for (mepc, code, outcome) in [
+        (
+            0x80001000u64,
+            137,
+            ObservedSideOutcome::SyncTrap {
+                cause: 9,
+                tval: Some(0),
+                trap_priv: Some(Privilege::Machine),
+                source_priv: Some(Privilege::Supervisor),
+            },
+        ),
+        (0x80001004, 64, ObservedSideOutcome::Retired),
+    ] {
+        let exit =
+            json!({"event":"step","pc":0x80001200u64,"mcause":9,"mtval":0,"mepc":mepc,"outcome":code,"mstatus":0x800});
+        let log = format!("ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x800011e0 mcause=9 mtval=0x0 mepc={mepc:#x} x2=0x0 outcome={code} mstatus=0x800\n");
+        let (dut, reference) = observe::sides(
+            "香山",
+            "NEMU",
+            &symbols,
+            &0x00000073u32.to_le_bytes(),
+            &classified,
+            &[start.clone(), exit],
+            &log,
+        );
+        assert_eq!(dut.outcome, outcome);
+        assert_eq!(reference.outcome, outcome);
     }
 }

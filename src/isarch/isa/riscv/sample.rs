@@ -11,6 +11,16 @@ fn virtual_instruction_maps_to_exception_22() {
     assert_eq!(decode_trap(&result).unwrap(), Some((22, None)));
 }
 
+#[cfg(test)]
+#[test]
+fn leaf_translation_keeps_superpage_and_napot_offsets() {
+    let superpage = RiscvPte::new(0x82400, 0xc3);
+    assert_eq!(leaf_physical_address(&superpage, 0x2001_23fc, 1), Some(0x8241_23fc));
+    assert_eq!(leaf_physical_address(&RiscvPte::new(0x82401, 0xc3), 0x2001_23fc, 1), None);
+    let napot = RiscvPte { bits: RiscvPte::new(0x80208, 0xc3).bits | (1 << 63) };
+    assert_eq!(leaf_physical_address(&napot, 0x2000_3004, 0), Some(0x8020_3004));
+}
+
 #[derive(Clone, Debug)]
 pub struct RiscvReplayConfig {
     pub regions: Vec<Region>,
@@ -237,6 +247,25 @@ pub(crate) fn pmp_allows_s_instruction_fetch(
     pmp_allows_s_access(entries, address_bits, grain, start, end - start, 4)
 }
 
+pub(crate) fn pmp_allows_m_instruction_fetch(
+    entries: &[PmpEntry],
+    address_bits: u8,
+    grain: u8,
+    start: u64,
+    end: u64,
+) -> bool {
+    let (start, end) = (u128::from(start), u128::from(end));
+    entries
+        .iter()
+        .enumerate()
+        .find_map(|(index, entry)| {
+            let (begin, limit) = pmp_range(entries, index, address_bits, grain)?;
+            (start < limit && end > begin)
+                .then(|| start >= begin && end <= limit && (entry.cfg & 0x80 == 0 || entry.cfg & 4 != 0))
+        })
+        .unwrap_or(true)
+}
+
 pub(crate) fn pmp_allows_m_harness_fetch(
     entries: &[PmpEntry],
     address_bits: u8,
@@ -276,7 +305,7 @@ pub(crate) fn bits(value: &Value, width: usize) -> Result<u64, String> {
     Ok(u64::from_str_radix(bit_text(value, width)?, 2).unwrap())
 }
 
-fn integer(value: &Value) -> Result<u64, String> {
+pub(crate) fn integer(value: &Value) -> Result<u64, String> {
     match value.as_str() {
         Some(text) if text.starts_with("0x") => u64::from_str_radix(&text[2..], 16).map_err(|e| e.to_string()),
         Some(text) => text.parse().map_err(|e: std::num::ParseIntError| e.to_string()),
@@ -386,6 +415,36 @@ pub(crate) fn scalar_access(bytes: &[u8], pre: &BTreeMap<String, Value>) -> Resu
 
 pub(crate) fn is_canonical(va: u64, va_bits: usize) -> bool {
     va == (((va << (64 - va_bits)) as i64) >> (64 - va_bits)) as u64
+}
+
+pub(crate) fn leaf_physical_address(pte: &RiscvPte, va: u64, level: usize) -> Option<u64> {
+    let ppn = pte_ppn(pte);
+    let low_ppn_bits = (1 << (9 * level)) - 1;
+    if ppn & low_ppn_bits != 0 {
+        return None;
+    }
+    let offset_mask = if pte.bits >> 63 != 0 { 0xffff } else { (low_ppn_bits << 12) | 0xfff };
+    Some(((ppn << 12) & !offset_mask) | (va & offset_mask))
+}
+
+impl ScalarAccess {
+    pub(super) fn page_segments(self, paged: bool) -> impl Iterator<Item = (u64, u64)> {
+        let first = if paged { self.width.min(4096 - (self.va & 0xfff)) } else { self.width };
+        std::iter::once((self.va, first))
+            .chain((first < self.width).then(|| (self.va.wrapping_add(first), self.width - first)))
+    }
+}
+
+pub(crate) fn effective_data_privilege(privilege: Privilege, status: u64) -> Privilege {
+    if privilege != Privilege::Machine || status & (1 << 17) == 0 {
+        return privilege;
+    }
+    match (status >> 11) & 3 {
+        0 => Privilege::User,
+        1 => Privilege::Supervisor,
+        3 => Privilege::Machine,
+        _ => panic!("mstatus.MPP 为保留值"),
+    }
 }
 
 pub(crate) fn pte_address(table: u64, va: u64, level: usize) -> u64 {
@@ -631,21 +690,63 @@ pub(super) fn generate_case(
         }
     }
     let pages = coverage::walked_ptes(sample, Some(platform), scalar_access)?;
-    let pte_addresses = pages.iter().map(|entry| entry.address).collect();
-    let pte_levels = pages.iter().map(|entry| entry.level).collect();
+    let mut seen = BTreeSet::new();
+    let (pte_addresses, pte_levels) =
+        pages.iter().filter(|entry| seen.insert(entry.address)).map(|entry| (entry.address, entry.level)).unzip();
     if let Some(access) = scalar_access {
-        let effective_m =
-            if status & (1 << 17) != 0 { (status >> 11) & 3 == 3 } else { privilege == Privilege::Machine };
-        if matches!(expected, ExpectedOutcome::Retired { .. }) && (satp >> 60 == 0 || effective_m) {
-            let end = access.va.checked_add(access.width).ok_or("标量访存地址溢出")?;
-            if !platform.ram_range(access.va, access.width) {
-                return Err(CaseGenerationError::OutsideCommonRam(access.va));
-            }
-            if access.va % access.width != 0 && !platform.misaligned_access {
-                return Err("平台不支持该成功的非对齐访存".into());
-            }
-            if (access.va..end).any(|address| !before.contains_key(&address)) {
-                return Err("成功物理访存缺少内存足迹".into());
+        let paged = satp >> 60 != 0 && effective_data_privilege(privilege, status) != Privilege::Machine;
+        let retired = matches!(expected, ExpectedOutcome::Retired { .. });
+        let misaligned = access.va % access.width != 0;
+        let atomic = match instruction_bytes.as_slice() {
+            [a, _, _, d] if a & 127 == 0x2f => Some(d >> 3),
+            _ => None,
+        };
+        if retired || paged && matches!(expected.trap_cause(), Some(4..=7)) {
+            for (va, width) in access.page_segments(paged) {
+                let pa = if paged {
+                    let leaf = pages.iter().rev().find(|entry| entry.page_va == va);
+                    let translated = leaf.and_then(|leaf| {
+                        let pte = RiscvPte { bits: leaf.value };
+                        let paging = platform.paging.as_ref()?;
+                        (paging.pte_kind(&pte, leaf.level, menvcfg) == (false, false))
+                            .then(|| leaf_physical_address(&pte, va, leaf.level))
+                            .flatten()
+                    });
+                    match translated {
+                        Some(pa) => pa,
+                        None if !retired => continue,
+                        None => return Err("成功分页访存缺少有效叶 PTE".into()),
+                    }
+                } else {
+                    va
+                };
+                let region = platform.region(pa, width);
+                if !retired {
+                    // 权限或页表结构造成的页异常未到达设备。访存异常则禁止回放可达设备。
+                    if platform.region(pa, 1).is_some_and(|region| {
+                        !region.is_ram() && (region.attributes.readable || region.attributes.writable)
+                    }) {
+                        return Err(CaseGenerationError::OutsideCommonRam(pa));
+                    }
+                    continue;
+                }
+                if !platform.ram_range(pa, width) {
+                    return Err(CaseGenerationError::OutsideCommonRam(pa));
+                }
+                let attributes = &region.expect("共同 RAM 必须具备 PMA 区域").attributes;
+                if misaligned
+                    && (!platform.misaligned_access || attributes.misaligned_fault != pma::PmaMisalignedFault::NoFault)
+                {
+                    return Err(CaseGenerationError::UnobservableState("PMA 非对齐访存能力".into()));
+                }
+                if let Some(operation) = atomic {
+                    if misaligned || !attributes.supports_amo(operation, access.width) {
+                        return Err(CaseGenerationError::UnobservableState("PMA 原子能力".into()));
+                    }
+                }
+                if (pa..pa + width).any(|address| !before.contains_key(&address)) {
+                    return Err(format!("成功访存缺少内存足迹：{pa:#x}").into());
+                }
             }
         }
     }

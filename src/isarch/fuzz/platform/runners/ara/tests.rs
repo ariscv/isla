@@ -33,7 +33,8 @@ fn sample() -> Sample {
 }
 
 fn work_dir(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!("ara-{name}-{}", std::process::id()));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("ara-{name}-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     directory.canonicalize().unwrap()
 }
@@ -165,7 +166,7 @@ fn emits_and_verifies_the_shared_elf_layout() {
         ..prepared
     };
     let linked = build_elf(&bypass, &platform.tools, &directory).unwrap();
-    assert_eq!(runner.verify_elf(&linked, &case).unwrap_err(), "跳转绕过 Ara 出口检查");
+    assert_eq!(runner.verify_elf(&linked, &case).unwrap_err(), "跳转绕过出口检查");
     let mut built = artifact(&directory);
     runner.elf_image(&built).unwrap();
     built.symbols.remove("tohost");
@@ -283,6 +284,7 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
     let vector = case.riscv_mut().vector.as_mut().unwrap();
     vector.vregs.insert(1, vec![0xa5; 16]);
     vector.vregs.insert(2, vec![0x3c; 16]);
+    vector.vregs.insert(3, vec![0; 16]);
     let ExpectedOutcome::Retired { checks, .. } = &mut case.expected else { unreachable!() };
     checks.written_registers.insert("vr3".into());
     case.riscv_mut().post_values.insert("vr3".into(), json!({"bits":"1011010010010001".repeat(8)}));
@@ -294,7 +296,7 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
         "    li t0, 0x1\n    csrw vstart, t0\n",
         "payload_ins:\n    .4byte 0x022081d7 # \nafter_test:\n",
         "    csrr t1, vtype\n    sd t1, 272(t0)\n    csrr t1, vl\n    sd t1, 280(t0)\n    csrr t1, vstart\n    sd t1, 288(t0)\n    csrr t1, vcsr\n    sd t1, 296(t0)\n",
-        "    la t1, vector_snapshot\n    la t2, expected_v3\n    .4byte 0x020301a7\n    li t3, 16\n",
+        "    la t1, vector_snapshot\n    la t2, expected_v3\n    .4byte 0x020301a7\n    li t3, 2\n",
         "initial_v1:\n    .byte 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5\n",
     ] {
         assert_eq!(prepared.assembly.matches(sequence).count(), 1, "{sequence}");
@@ -326,12 +328,37 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
     vector.pre_registers.insert("vr3".into(), json!({"bits":"0".repeat(2048)}));
     vector.post_registers.insert("vr3".into(), json!({"bits":"0".repeat(1792) + &"1011010010010001".repeat(16)}));
     vector.checks.written_registers.insert("vr3".into());
+    let mut tail_agnostic = vector.clone();
+    tail_agnostic.pre_registers.get_mut("vtype").unwrap()["struct"]["bits"] = json!({"bits":format!("{:064b}", 0xd8)});
     let mut vector_mismatch = vector.clone();
     vector_mismatch.post_registers.insert("vr3".into(), json!({"bits":"0".repeat(2048)}));
+    let mut retired = sample();
+    retired.terminal = isla_lib::executor::samples::Terminal::SailException { throw_location: "退休取证".into() };
+    let mut trapped = retired.clone();
+    trapped.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}", 0x73)}));
+    trapped.pre_memory.clear();
+    trapped.post_memory.clear();
+    let mut misa = trapped.clone();
+    misa.terminal = isla_lib::executor::samples::Terminal::Normal;
+    misa.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}", 0x301021f3)}));
+    misa.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}", 0x800000000034112du64)}));
+    misa.post_registers.insert("x3".into(), json!({"bits":format!("{:064b}", 0x800000000034112du64)}));
+    let misa_runner = AraRunner::new(Arc::new(config()), &overrides).unwrap();
+    let misa_case = platform.isa().generate_case(&misa).unwrap();
+    assert_eq!(misa_runner.emit_case(&misa_case).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
+    let mut mie = misa;
+    mie.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}", 0x304021f3)}));
+    mie.pre_registers.remove("misa");
+    mie.pre_registers.insert("mie".into(), json!({"bits":format!("{:064b}", 8)}));
+    mie.post_registers.insert("x3".into(), json!({"bits":format!("{:064b}", 8)}));
     let cases = [
+        (retired, "agree", "neither", "retired", None),
+        (trapped, "dut!=ref", "neither", "sync_trap", None),
+        (mie, "agree", "both", "retired", None),
         (sample(), "agree", "both", "retired", None),
         (store_sample(), "agree", "both", "retired", None),
         (vector, "agree", "both", "retired", None),
+        (tail_agnostic, "agree", "both", "retired", None),
         (rd_mismatch, "dut!=expected", "neither", "retired", Some("rd")),
         (memory_mismatch, "dut!=expected", "neither", "retired", Some("memory")),
         (vector_mismatch, "dut!=expected", "neither", "retired", Some("vector")),
@@ -345,6 +372,16 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
         assert_eq!(result["reason"], json!(reason));
         for backend in ["dut", "reference"] {
             assert_eq!(result[backend]["outcome"]["kind"], outcome);
+            if index == 0 {
+                let poststate = result[backend]["retired_poststate"].as_array().unwrap();
+                assert_eq!(poststate.len(), 34);
+                assert_eq!(poststate[0], 0x80001004u64);
+                assert_eq!(poststate[4], 42);
+                assert_eq!(poststate[33], 0x5a5a5a5a5a5a5a2au64);
+            } else if index == 1 {
+                assert_eq!(result[backend]["outcome"]["tval"], if backend == "dut" { 0x73 } else { 0 });
+                assert_eq!(result[backend]["outcome"]["cause"], 11);
+            }
             assert_eq!(result[backend]["reason"], json!(reason));
         }
     }
@@ -646,4 +683,35 @@ fn rejects_exit_codes_without_a_unique_matching_marker() {
     );
     assert_eq!(decode_exit("", 64, Backend::Spike).failure(), Some(Failure::InvalidExit));
     assert_eq!(decode_exit(retired, -6, Backend::Ara).failure(), Some(Failure::Signal));
+}
+
+#[test]
+fn hardware_only_exit_requires_matching_actual_trace_words() {
+    use crate::isarch::fuzz::platform::observation::compare;
+    let expected = ExpectedOutcome::UnmodeledSailException { location: "未建模".into() };
+    let words = |name, code, words: &[u64]| {
+        let encoded = words.iter().fold(EVIDENCE_PREFIX.to_owned(), |mut text, word| {
+            write!(text, "{word:016x}").unwrap();
+            text
+        });
+        Outcome::Observed { code, failed_check: None }.observation(
+            name,
+            &expected,
+            json!({"hardware_evidence":parse_hardware_evidence(&encoded)}),
+            Some(2),
+        )
+    };
+    for (left, right, code, agree) in [
+        (&[64, 0x80001004, 42][..], &[64, 0x80001004, 42][..], 64, true),
+        (&[64, 0x80001004, 42][..], &[64, 0x80001004, 43][..], 64, false),
+        (&[64, 0x80001004, 42][..], &[64, 0x80001004][..], 64, false),
+        (&[130, 0][..], &[130, 0][..], 130, true),
+        (&[130, 0][..], &[130, 1][..], 130, false),
+        (&[130, 0][..], &[130][..], 130, false),
+        (&[130, 0][..], &[131, 0][..], 130, false),
+    ] {
+        assert_eq!(compare(&expected, &words("Ara", code, left), &words("Spike", code, right)).2, agree);
+    }
+    let duplicate = format!("{EVIDENCE_PREFIX}0000000000000082\n{EVIDENCE_PREFIX}0000000000000082");
+    assert_eq!(parse_hardware_evidence(&duplicate), None);
 }
