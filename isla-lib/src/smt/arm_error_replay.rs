@@ -78,7 +78,7 @@ impl<'ctx, B: BV> ArmErrorReplay<'ctx, B> {
                 assertions: verifier.replay_assertions.as_ref().unwrap().len(),
                 next_var: verifier.next_var,
             });
-            verifier.add_event_internal(event, None);
+            verifier.add_event_internal(EventInput::Recorded(event));
         }
         self.replay_next_var = verifier.next_var;
         // 查询诊断与超时转储须能从当前叶的完整失败点单独恢复。

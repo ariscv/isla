@@ -458,10 +458,38 @@ pub(super) struct Candidate {
     pub(super) excluded: Option<bool>,
 }
 
-fn binding<B>(event: &Event<B>) -> Option<(Sym, bool)> {
+#[derive(Clone, Copy)]
+pub(in crate::smt) struct PrefixRewindAction {
+    pub(in crate::smt) sym: Sym,
+    pub(in crate::smt) kind: u8,
+}
+
+impl PrefixRewindAction {
+    pub(in crate::smt) const NONE: Self = Self { sym: Sym { id: 0 }, kind: 0 };
+    const DECLARE_BINDING: u8 = 1;
+    const DEFINE_BINDING: u8 = 2;
+    const GUARD_ABBREVIATION: u8 = 4;
+    const VALUE_ABBREVIATION: u8 = 8;
+    const GUARD_VALUE_ABBREVIATION: u8 = Self::GUARD_ABBREVIATION | Self::VALUE_ABBREVIATION;
+
+    fn abbreviation(sym: Sym, attrs: DefAttrs) -> Self {
+        let guard = u8::from(attrs.is_guard_abbreviation()) * Self::GUARD_ABBREVIATION;
+        let value = u8::from(attrs.is_value_abbreviation()) * Self::VALUE_ABBREVIATION;
+        Self { sym, kind: guard | value }
+    }
+}
+
+fn binding<B>(event: &Event<B>) -> Option<(PrefixRewindAction, bool)> {
     match event {
-        Event::Smt(Def::DeclareConst(sym, ty), ..) => Some((*sym, matches!(ty, Ty::Bool))),
-        Event::Smt(Def::DefineConst(sym, _) | Def::DeclareFun(sym, ..), ..) => Some((*sym, false)),
+        Event::Smt(Def::DeclareConst(sym, ty), ..) => {
+            Some((PrefixRewindAction { sym: *sym, kind: PrefixRewindAction::DECLARE_BINDING }, matches!(ty, Ty::Bool)))
+        }
+        Event::Smt(Def::DeclareFun(sym, ..), ..) => {
+            Some((PrefixRewindAction { sym: *sym, kind: PrefixRewindAction::DECLARE_BINDING }, false))
+        }
+        Event::Smt(Def::DefineConst(sym, _), ..) => {
+            Some((PrefixRewindAction { sym: *sym, kind: PrefixRewindAction::DEFINE_BINDING }, false))
+        }
         _ => None,
     }
 }
@@ -615,11 +643,12 @@ impl<'ctx> PrefixIndex<'ctx> {
         trace: &TraceEvents<'_, B>,
         buffered: &[Arc<Event<B>>],
         inputs: Option<DefinitionInputs>,
-    ) {
+    ) -> PrefixRewindAction {
         #[cfg(test)]
         PREFIX_EVENT_VISITS.set(PREFIX_EVENT_VISITS.get() + 1);
         let position = Position(segment, offset);
-        if let Some((sym, boolean)) = binding(event) {
+        let action = if let Some((action, boolean)) = binding(event) {
+            let sym = action.sym;
             let id = sym.id as usize;
             if id >= self.symbols.len() {
                 self.symbols.resize(id + 1, UNBOUND);
@@ -647,11 +676,13 @@ impl<'ctx> PrefixIndex<'ctx> {
                 self.domains.get_mut().clear();
                 self.bool_symbols.push((position, sym));
             }
+            action
         } else if let Event::Smt(Def::Assert(exp), attrs, _) = event {
+            let abbreviation = attrs.is_abbreviation().then(|| abbreviation_parts(exp));
             let view = PathConditions::from_parts(self, trace, buffered, &[]);
             let shape = if attrs.is_value_abbreviation() {
                 // 两侧值解析到相同的右式。只有常量右式可能限制被比项。
-                let rhs = resolve(abbreviation_parts(exp).1, &view);
+                let rhs = resolve(abbreviation.unwrap().1, &view);
                 if matches!(rhs, Exp::Bits(_) | Exp::Bits64(_)) {
                     bound_index::Shape::Check
                 } else {
@@ -660,14 +691,11 @@ impl<'ctx> PrefixIndex<'ctx> {
             } else {
                 bound_index::classify(exp, &view, false)
             };
-            let guard_shapes = if attrs.is_guard_abbreviation() {
-                let (symbol, guard) = abbreviation_parts(exp);
-                Some((symbol, [false, true].map(|negated| bound_index::classify(guard, &view, negated))))
-            } else {
-                None
-            };
-            if attrs.is_abbreviation() {
-                let (symbol, value) = abbreviation_parts(exp);
+            let guard_shapes = attrs.is_guard_abbreviation().then(|| {
+                let guard = abbreviation.unwrap().1;
+                [false, true].map(|negated| bound_index::classify(guard, &view, negated))
+            });
+            let action = if let Some((symbol, value)) = abbreviation {
                 if self
                     .assertions
                     .last()
@@ -678,14 +706,17 @@ impl<'ctx> PrefixIndex<'ctx> {
                     self.bounds.get_mut().clear();
                     self.guard_bounds.get_mut().clear();
                 }
-                if let Some((sym, shapes)) = guard_shapes {
-                    self.guard_shapes.insert(sym, shapes);
+                if let Some(shapes) = guard_shapes {
+                    self.guard_shapes.insert(symbol, shapes);
                 }
                 assert!(self.abbreviations.insert(symbol, position).is_none());
                 if attrs.is_value_abbreviation() {
                     self.record_inputs(symbol, inputs.unwrap_or_else(|| DefinitionInputs::local(value)));
                 }
-            }
+                PrefixRewindAction::abbreviation(symbol, *attrs)
+            } else {
+                PrefixRewindAction::NONE
+            };
             // 缓冲断言可能在提交时套上臂守卫。只登记已发布的公式。
             if segment != BUFFERED {
                 if let Some((slice, value)) = slice_exclusion(exp) {
@@ -696,10 +727,12 @@ impl<'ctx> PrefixIndex<'ctx> {
             self.bound_index.push(shape);
             self.assertions.push(position);
             self.assertion_inputs.push(exp);
+            action
         } else {
-            return;
-        }
+            return PrefixRewindAction::NONE;
+        };
         *self.branch.get_mut() = None;
+        action
     }
 
     pub(in crate::smt) fn remove_suffix<B>(
@@ -708,18 +741,27 @@ impl<'ctx> PrefixIndex<'ctx> {
         events: &[impl std::borrow::Borrow<Event<B>>],
         start: usize,
     ) {
-        self.rewind(
+        self.rewind_actions(
             segment,
             start,
-            events.iter().enumerate().skip(start).rev().map(|(offset, event)| (segment, offset, event.borrow())),
+            events.iter().enumerate().skip(start).rev().map(|(offset, event)| {
+                let event = event.borrow();
+                let action = match event {
+                    Event::Smt(Def::Assert(exp), attrs, _) if attrs.is_abbreviation() => {
+                        PrefixRewindAction::abbreviation(abbreviation_parts(exp).0, *attrs)
+                    }
+                    _ => binding(event).map_or(PrefixRewindAction::NONE, |(action, _)| action),
+                };
+                (segment, offset, action)
+            }),
         );
     }
 
-    pub(in crate::smt) fn rewind<'a, B: 'a>(
+    pub(in crate::smt) fn rewind_actions(
         &mut self,
         segment: usize,
         start: usize,
-        reversed: impl Iterator<Item = (usize, usize, &'a Event<B>)>,
+        reversed: impl ExactSizeIterator<Item = (usize, usize, PrefixRewindAction)>,
     ) {
         let first = Position(segment, start);
         self.assertions.truncate(self.assertions.partition_point(|position| *position < first));
@@ -734,55 +776,57 @@ impl<'ctx> PrefixIndex<'ctx> {
             });
         }
         self.bool_symbols.truncate(self.bool_symbols.partition_point(|(position, _)| *position < first));
-        let mut reversed = reversed.peekable();
-        let has_suffix = reversed.peek().is_some();
+        // 普通断言和非 SMT 事件也占据后缀位置，并触发候选缓存清理。
+        let has_suffix = reversed.len() != 0;
         let mut removed_binding = false;
-        for (segment, index, event) in reversed {
-            if let Event::Smt(Def::Assert(exp), attrs, _) = event {
-                if attrs.is_abbreviation() {
-                    let (symbol, _) = abbreviation_parts(exp);
+        use PrefixRewindAction as Action;
+        for (segment, index, Action { sym, kind }) in reversed {
+            match kind {
+                0 => (),
+                Action::GUARD_ABBREVIATION | Action::VALUE_ABBREVIATION | Action::GUARD_VALUE_ABBREVIATION => {
                     if self
                         .assertions
                         .last()
-                        .is_some_and(|&last| self.symbol_position(symbol).is_some_and(|decl| decl < last))
+                        .is_some_and(|&last| self.symbol_position(sym).is_some_and(|decl| decl < last))
                     {
                         self.bound_index.changed_binding();
                         self.guard_shapes.clear();
                         self.guard_bounds.get_mut().clear();
                     }
                     if !self.abbreviations.is_empty() {
-                        self.abbreviations.remove(&symbol);
+                        self.abbreviations.remove(&sym);
                     }
-                    if attrs.is_guard_abbreviation() && !self.guard_shapes.is_empty() {
-                        self.guard_shapes.remove(&symbol);
+                    if kind & Action::GUARD_ABBREVIATION != 0 && !self.guard_shapes.is_empty() {
+                        self.guard_shapes.remove(&sym);
                     }
-                    if attrs.is_value_abbreviation() {
-                        self.remove_inputs(symbol);
+                    if kind & Action::VALUE_ABBREVIATION != 0 {
+                        self.remove_inputs(sym);
                         removed_binding = true;
                     }
                 }
-            }
-            if let Some((sym, _)) = binding(event) {
-                removed_binding = true;
-                let slot = &mut self.symbols[sym.id as usize];
-                assert!(*slot != UNBOUND, "撤销前必须已登记绑定");
-                if *slot == Position(segment, index) {
-                    *slot = UNBOUND;
-                    if matches!(event, Event::Smt(Def::DefineConst(..), ..)) {
-                        self.remove_inputs(sym);
+                Action::DECLARE_BINDING | Action::DEFINE_BINDING => {
+                    removed_binding = true;
+                    let slot = &mut self.symbols[sym.id as usize];
+                    assert!(*slot != UNBOUND, "撤销前必须已登记绑定");
+                    if *slot == Position(segment, index) {
+                        *slot = UNBOUND;
+                        if kind == Action::DEFINE_BINDING {
+                            self.remove_inputs(sym);
+                        }
+                        if let Some(&head) = self.user_heads.get(sym.id as usize) {
+                            assert_eq!(head, NO_EDGE, "撤销首次绑定前必须已撤销其全部用户");
+                        }
+                        if !self.layouts.is_empty() {
+                            self.layouts.remove(&sym);
+                        }
+                        for layer in self.guard_bounds.get_mut() {
+                            layer.remove(&sym);
+                        }
+                    } else {
+                        self.rebindings -= 1;
                     }
-                    if let Some(&head) = self.user_heads.get(sym.id as usize) {
-                        assert_eq!(head, NO_EDGE, "撤销首次绑定前必须已撤销其全部用户");
-                    }
-                    if !self.layouts.is_empty() {
-                        self.layouts.remove(&sym);
-                    }
-                    for layer in self.guard_bounds.get_mut() {
-                        layer.remove(&sym);
-                    }
-                } else {
-                    self.rebindings -= 1;
                 }
+                _ => unreachable!("未知的前缀撤销动作"),
             }
         }
         if removed_binding {
@@ -1615,6 +1659,106 @@ impl<'a, B: BV> PathConditions<'a, B> {
 #[cfg(all(test, not(feature = "smtperf")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm_replay_rewinds_mixed_prefix_across_blocks_and_checkpoints() {
+        use crate::smt::{arm_replay::ArmReplay, error_snapshot::SnapshotBlocks};
+        use Exp::*;
+
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&ctx);
+        let input = parent.declare_const(Ty::Bool, info);
+        let [value, guard, both, output, function] = std::array::from_fn(|_| parent.fresh());
+        let base = parent.arm_entry_checkpoint();
+        let attrs = DefAttrs::default();
+        let smt = |def, attrs| Event::Smt(def, attrs, info);
+        let declare = |sym| smt(Def::DeclareConst(sym, Ty::Bool), attrs);
+        let abbreviation = |sym, rhs, attrs| smt(Def::Assert(Eq(Box::new(Var(sym)), Box::new(rhs))), attrs);
+        let mut events = vec![
+            Arc::new(Event::Cycle),
+            Arc::new(declare(value)),
+            Arc::new(abbreviation(value, Var(input), DefAttrs { attrs: 32 })),
+            Arc::new(declare(guard)),
+            Arc::new(abbreviation(guard, Not(Box::new(Var(input))), DefAttrs { attrs: 16 })),
+            Arc::new(declare(both)),
+            Arc::new(abbreviation(both, Var(input), DefAttrs { attrs: 16 | 32 })),
+        ];
+        events.resize(64, Arc::new(Event::Cycle));
+        events.extend([
+            Arc::new(smt(Def::DefineConst(output, And(Box::new(Var(value)), Box::new(Var(both)))), attrs)),
+            Arc::new(smt(Def::Assert(Var(input)), attrs)),
+            Arc::new(smt(Def::Assert(Not(Box::new(Var(input)))), attrs)),
+        ]);
+        let mut blocks = SnapshotBlocks::default();
+        let mut point = |mask| {
+            let mut trace = Trace::new();
+            trace.checkpoints = base.num;
+            trace.set_tail(Arc::clone(&base.trace));
+            trace.set_projected(blocks.project(&events, &[0b111_1110, mask]));
+            trace.push_event(Event::Cycle);
+            trace.checkpoint(base.next_var)
+        };
+        let left = point(0b011);
+        let right = point(0b101);
+        let mut trace = Trace::new();
+        trace.checkpoints = left.num;
+        trace.set_tail(Arc::clone(&left.trace));
+        trace.push_event(smt(Def::DeclareFun(function, vec![Ty::Bool], Ty::Bool), attrs));
+        trace.push_event(smt(Def::DefineEnum(Name::from_u32(7), 2), attrs));
+        trace.push_event(smt(Def::DefineConst(output, Var(guard)), attrs));
+        trace.push_event(Event::Cycle);
+        let deep = trace.checkpoint(left.next_var + 2);
+
+        let mut replay = ArmReplay::new(&ctx);
+        use SmtResult::{Sat, Unsat};
+        for (point, visited, prefix_len, rebindings, input_result, output_result) in [
+            (&deep, 14, 4, 1, Sat, Some(Unsat)),
+            (&left, 0, 4, 0, Sat, Some(Sat)),
+            (&right, 2, 4, 0, Unsat, Some(Unsat)),
+            (&base, 0, 0, 0, Sat, None),
+            (&right, 9, 4, 0, Unsat, Some(Unsat)),
+            (&deep, 6, 4, 1, Sat, Some(Unsat)),
+            (&base, 0, 0, 0, Sat, None),
+        ] {
+            let (solver, count) = replay.restore(point.clone());
+            assert_eq!(count, visited);
+            let prefix = solver.finite_prefix.as_ref().unwrap();
+            assert_eq!(prefix.assertions.len(), prefix_len);
+            assert_eq!(prefix.assertion_inputs.ranges.len(), prefix_len);
+            assert_eq!(prefix.rebindings, rebindings);
+            assert_eq!(prefix.has_binding(function), rebindings == 1);
+            assert_eq!(solver.enums.enums.contains_key(&Name::from_u32(7)), rebindings == 1);
+            if prefix_len == 0 {
+                assert_eq!(prefix.bool_symbols.iter().map(|&(_, sym)| sym).collect::<Vec<_>>(), [input]);
+                assert!(prefix.abbreviations.is_empty() && prefix.guard_shapes.is_empty());
+                assert!(prefix.user_edges.is_empty());
+                assert!(!prefix.has_binding(output));
+            } else {
+                assert_eq!(
+                    prefix.bool_symbols.iter().map(|&(_, sym)| sym).collect::<Vec<_>>(),
+                    [input, value, guard, both]
+                );
+                assert_eq!(prefix.abbreviations.len(), 3);
+                assert_eq!(prefix.guard_shapes.len(), 2);
+                assert!(prefix.guard_shapes.contains_key(&guard) && prefix.guard_shapes.contains_key(&both));
+                assert_eq!(prefix.test_inputs(value), Some(&[input][..]));
+                assert_eq!(prefix.test_inputs(guard), None);
+                assert_eq!(prefix.test_inputs(both), Some(&[input][..]));
+                assert_eq!(prefix.test_inputs(output), Some(&[value, both][..]));
+                assert_eq!(prefix.test_users(input), [both, value]);
+                assert_eq!(prefix.test_users(value), [output]);
+                assert_eq!(prefix.test_users(both), [output]);
+            }
+            assert_eq!(solver.check_sat(info), Sat);
+            assert_eq!(solver.check_sat_with(&Var(input), info), input_result);
+            if let Some(result) = output_result {
+                assert_eq!(solver.check_sat_with(&Var(output), info), result);
+            }
+            replay.finish();
+        }
+    }
 
     #[test]
     fn prefix_rewind_removes_flat_user_edges_in_reverse_order() {

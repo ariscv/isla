@@ -84,7 +84,13 @@ impl<B> Segment<B> {
     }
 
     pub(super) fn indexed_events(&self) -> impl DoubleEndedIterator<Item = (usize, &Event<B>)> + ExactSizeIterator {
-        self.indices().map(|i| (i, self.frozen.events[i].as_ref()))
+        self.indexed_arc_events().map(|(i, event)| (i, event.as_ref()))
+    }
+
+    pub(super) fn indexed_arc_events(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (usize, &Arc<Event<B>>)> + ExactSizeIterator {
+        self.indices().map(|i| (i, &self.frozen.events[i]))
     }
 
     pub(super) fn blocks(&self) -> impl Iterator<Item = &Self> {
