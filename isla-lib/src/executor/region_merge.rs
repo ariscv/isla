@@ -405,6 +405,7 @@ pub(super) fn feasible<B: BV>(
 pub(super) fn branch_feasibility<B: BV>(
     condition: Sym,
     target: usize,
+    consumes_comparison: bool,
     frame: &mut LocalFrame<B>,
     state: &TaskState<B>,
     shared: &SharedState<B>,
@@ -414,9 +415,18 @@ pub(super) fn branch_feasibility<B: BV>(
     let _scope = stats::region_progress::QueryScope::enter("branch_feasibility");
     let yes = smtlib::Exp::Var(condition);
     let no = smtlib::Exp::Not(Box::new(yes.clone()));
+    // 在查询任一侧前记住完整前缀见证的极性，另一侧的查询可能替换该见证。
+    let witnessed = if consumes_comparison { solver.cached_bool_value(&yes)? } else { None };
     let tracks_policy_forks = state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks);
     let mut sides = [false; 2];
-    for (side, guard) in sides.iter_mut().zip([&yes, &no]) {
+    for (side, (polarity, guard)) in sides.iter_mut().zip([(true, &yes), (false, &no)]) {
+        if witnessed == Some(polarity) {
+            *side = true;
+            continue;
+        }
+        if consumes_comparison && witnessed.is_none() && solver.refutes_comparison_guard(guard) {
+            continue;
+        }
         let feasible = if tracks_policy_forks && frame.region_execution.is_some() {
             solver.with_region_resume_queries(|solver| feasible(frame, solver, guard, info, shared))
         } else {
@@ -715,6 +725,41 @@ pub(super) fn can_split_nested_branch<B: BV>(frame: &LocalFrame<B>, state: &Task
     frame.region_execution.as_ref().is_some_and(|execution| {
         can_fold_iterations(state, execution.mode)
             || (execution.mode == MergeMode::Adaptive && frame.execution_limit_state.has_staged_jump_fork())
+    })
+}
+
+/// 单一消费者在原控制流位置认证完整守卫。显式预算和重放沿用原语层判定。
+pub(super) fn comparison_consumer<'ir, B: BV>(
+    loc: &Loc<Name>,
+    frame: &LocalFrame<'ir, B>,
+    state: &TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    solver: &Solver<B>,
+    info: SourceLoc,
+) -> Option<usize> {
+    let Loc::Id(name) = loc else { return None };
+    let limits = state.execution_limits.as_ref()?;
+    if state.pc_limit.is_some()
+        || limits.has_control_flow_budget()
+        || frame.region_replay.is_some()
+        || (frame.speculation_mode != SpeculationMode::Off && frame.region_execution.is_none())
+        || frame.execution_limit_state.has_sampled_branch()
+        || super::region_engine::prefix_resume::active(frame)
+        || solver.region_queries_deferred()
+        || policy(frame, state, info) != MergeMode::Adaptive
+        || !frame.vars().contains_key(name)
+    {
+        return None;
+    }
+    let summaries = state.effect_summaries(shared);
+    with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
+        analysis.comparison_consumer(frame.pc, |slot| {
+            frame.vars().get(&slot).map(|value| match value {
+                UVal::Init(Val::Bool(_)) | UVal::Uninit(Ty::Bool) => true,
+                UVal::Init(Val::Symbolic(symbol)) => solver.is_bool(*symbol),
+                _ => false,
+            })
+        })
     })
 }
 

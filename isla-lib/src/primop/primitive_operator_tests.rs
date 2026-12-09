@@ -2,6 +2,56 @@
 use super::*;
 use crate::bitvector::b129::B129;
 
+#[test]
+fn deferred_comparisons_keep_fixed_truth_values_and_type_errors() {
+    use crate::smt::smtlib::bits64;
+
+    let source = SourceLoc::unknown();
+    let context = context();
+    let mut solver = Solver::<B64>::new(&context);
+    let x = solver.declare_bitvector(8, source);
+    let y = solver.declare_bitvector(128, source);
+    let bits = Val::Bits(B64::new(3, 8));
+    let integer = Val::I128(3);
+    let cases = [
+        (eq_bits as Binary<B64>, x, bits.clone(), false),
+        (neq_bits, x, bits.clone(), true),
+        (lt_bits_u, x, bits.clone(), true),
+        (lteq_bits_u, x, bits.clone(), true),
+        (gt_bits_u, x, bits.clone(), false),
+        (gteq_bits_u, x, bits.clone(), false),
+        (lt_bits_s, x, bits.clone(), true),
+        (lteq_bits_s, x, bits.clone(), true),
+        (gt_bits_s, x, bits.clone(), false),
+        (gteq_bits_s, x, bits, false),
+        (eq_int, y, integer.clone(), false),
+        (lt_int, y, integer.clone(), true),
+        (lteq_int, y, integer.clone(), true),
+        (gt_int, y, integer.clone(), false),
+        (gteq_int, y, integer, false),
+    ];
+    let mut results = Vec::new();
+    crate::smt::reset_path_smt_stats();
+    for (operation, input, rhs, expected) in cases {
+        let deferred = deferred_comparison(operation).unwrap();
+        let Val::Symbolic(condition) = deferred(Val::Symbolic(input), rhs, &mut solver, source).unwrap() else {
+            panic!("比较条件须保留两个可行极性");
+        };
+        results.push((condition, expected));
+    }
+    assert_eq!(crate::smt::path_smt_stats().calls, 0);
+    assert!(matches!(
+        deferred_comparison(lt_bits_u).unwrap()(Val::Symbolic(x), Val::Bits(B64::new(3, 4)), &mut solver, source),
+        Err(ExecError::Type(..))
+    ));
+    solver.add(Def::Assert(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(2, 8)))));
+    solver.add(Def::Assert(Exp::Eq(Box::new(Exp::Var(y)), Box::new(smt_i128(2)))));
+    for (condition, expected) in results {
+        let opposite = if expected { Exp::Not(Box::new(Exp::Var(condition))) } else { Exp::Var(condition) };
+        assert_eq!(solver.check_sat_with(&opposite, source), SmtResult::Unsat);
+    }
+}
+
 fn context() -> Context {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut config = Config::new();

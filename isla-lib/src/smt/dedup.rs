@@ -67,6 +67,18 @@ impl<B: BV> Solver<'_, B> {
         self.deferred_region_queries
     }
 
+    /// 用结构或完整前缀传播事实反证一侧；另一侧的可达性仍须独立确认。
+    pub(crate) fn refutes_comparison_guard(&self, guard: &Exp<Sym>) -> bool {
+        self.structural_bool(guard) == Some(false)
+            || (self.knowledge.constraints != 0
+                && self.with_witness_terms(&[], |assertions| {
+                    let guard = self.translate_exp(guard);
+                    let assertions: Vec<_> =
+                        assertions.iter().map(|&ast| unsafe { witness_shadow::owned_ast(self.ctx, ast) }).collect();
+                    arm_error_proof::proves_dead(&guard, &assertions)
+                }))
+    }
+
     pub(crate) fn check_sat_with_for_branch(
         &mut self,
         exp: &Exp<Sym>,
