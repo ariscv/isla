@@ -48,6 +48,7 @@ impl<B: BV> Checkpoint<B> {
                     head_prefix: None,
                     projected: None,
                     tail: Arc::new(None),
+                    memory_events: 0,
                 }
                 .seal(),
             )),
@@ -78,9 +79,31 @@ impl<B: BV> Checkpoint<B> {
             .chain(trace.tail.as_ref().as_ref().into_iter().flat_map(Trace::events_rev));
         let tail = smt_dependencies(entry_events, &mut needed, false);
         let tail_count = tail.len();
-        let tail = Arc::new(Some(Trace::from_path_cache_parts(0, tail, Vec::new(), None, Arc::new(None))));
-        let mut body = Trace::from_path_cache_parts(1, head, Vec::new(), None, tail);
-        body.projected = projected;
+        let tail = Arc::new(Some(
+            Trace {
+                checkpoints: 0,
+                head: tail,
+                event_guards: Vec::new(),
+                sealed_head: None,
+                head_prefix: None,
+                projected: None,
+                tail: Arc::new(None),
+                memory_events: 0,
+            }
+            .seal(),
+        ));
+        let mut body = Trace {
+            checkpoints: 1,
+            head,
+            event_guards: Vec::new(),
+            sealed_head: None,
+            head_prefix: None,
+            projected: None,
+            tail,
+            memory_events: 0,
+        }
+        .seal();
+        body.set_projected(projected);
         let counts = [body.local_len(), tail_count];
         let trace = Arc::new(Some(body));
         (Checkpoint { num: 2, next_var: self.next_var, trace, cycles: 0 }, counts)
@@ -148,8 +171,8 @@ mod tests {
         let projected = error_snapshot::SnapshotBlocks::default().project(events, &[0b11]);
         let mut trace = Trace::new();
         trace.checkpoints = entry.num;
-        trace.projected = projected;
-        trace.tail = entry.trace;
+        trace.set_projected(projected);
+        trace.set_tail(entry.trace);
         let point =
             Checkpoint { num: entry.num + 1, next_var: source.next_var, trace: Arc::new(Some(trace)), cycles: 0 };
         let (slice, [body, _]) = point.obligation_slice(&Exp::Var(target));

@@ -675,7 +675,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         entry.dirty.set(true);
 
         solver.trace.checkpoints = point.num;
-        solver.trace.tail = point.trace;
+        solver.trace.set_tail(point.trace);
         solver.next_var = point.next_var;
         solver.arm_entry_end = point.next_var;
         solver.cycles = point.cycles;
@@ -692,6 +692,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         }
         // 正文创建的枚举可在事务内共享，退出 B 后只保留入口可见的枚举。
         solver.detach_committed_events();
+        solver.trace.memory_events -= solver.trace.unsealed_head_memory_events();
         solver.trace.head.clear();
         solver.trace.event_guards.clear();
         solver.clear_stashed_model();
@@ -822,9 +823,9 @@ mod tests {
         let events = [Arc::new(Event::Smt(Def::DefineConst(projected, Var(input)), DefAttrs::default(), info))];
         let mut trace = Trace::new();
         trace.checkpoints = base.num;
-        trace.tail = Arc::clone(&base.trace);
-        trace.projected = error_snapshot::SnapshotBlocks::default().project(&events, &[0b1]);
-        trace.head.push(Event::Smt(Def::DefineConst(output, Var(projected)), DefAttrs::default(), info));
+        trace.set_tail(Arc::clone(&base.trace));
+        trace.set_projected(error_snapshot::SnapshotBlocks::default().project(&events, &[0b1]));
+        trace.push_event(Event::Smt(Def::DefineConst(output, Var(projected)), DefAttrs::default(), info));
         let point = trace.checkpoint(base.next_var);
 
         let mut replay = ArmReplay::new(&ctx);
@@ -878,8 +879,8 @@ mod tests {
         let point = |selection| {
             let mut trace = Trace::new();
             trace.checkpoints = base.num;
-            trace.tail = Arc::clone(&base.trace);
-            trace.projected = Some(selection);
+            trace.set_tail(Arc::clone(&base.trace));
+            trace.set_projected(Some(selection));
             trace.checkpoint(base.next_var)
         };
         let left_point = point(left);
@@ -914,8 +915,8 @@ mod tests {
         let mut blocks = error_snapshot::SnapshotBlocks::default();
         let mut trace = Trace::new();
         trace.checkpoints = base.num;
-        trace.tail = Arc::clone(&base.trace);
-        trace.projected = blocks.project(std::slice::from_ref(&event), &[0b1]);
+        trace.set_tail(Arc::clone(&base.trace));
+        trace.set_projected(blocks.project(std::slice::from_ref(&event), &[0b1]));
         let point = trace.checkpoint(base.next_var);
         assert_eq!(Arc::strong_count(&event), 2);
 
@@ -1053,8 +1054,8 @@ mod tests {
         let mut point = |mask| {
             let mut trace = Trace::new();
             trace.checkpoints = base.num;
-            trace.tail = Arc::clone(&base.trace);
-            trace.projected = Some(blocks.project(&events, &[mask]).unwrap());
+            trace.set_tail(Arc::clone(&base.trace));
+            trace.set_projected(Some(blocks.project(&events, &[mask]).unwrap()));
             trace.checkpoint(base.next_var)
         };
         let left = point(0b0011);
@@ -1095,7 +1096,7 @@ mod tests {
         };
         let trace = |projection| {
             let mut trace = Trace::new();
-            trace.projected = projection;
+            trace.set_projected(projection);
             trace
         };
         check(&trace(Some(left)), &trace(Some(right)), 5);
@@ -1104,18 +1105,22 @@ mod tests {
         let moved = [Arc::clone(&events[1]), Arc::clone(&events[0]), Arc::clone(&events[2])];
         let mut right = trace(error_snapshot::SnapshotBlocks::default().project(&moved, &[0b110]));
         assert!(!Arc::ptr_eq(left.projected.as_ref().unwrap().frozen(), right.projected.as_ref().unwrap().frozen()));
-        left.head.push(Event::Cycle);
+        left.push_event(Event::Cycle);
         let left = left.seal();
+        right.memory_events += left.sealed_head.as_ref().unwrap().memory_events;
         right.sealed_head = left.sealed_head.clone();
         check(&left, &right, 3);
 
-        right.projected = blocks.project(&events, &[0b101, 0b010, 0]);
+        right.set_projected(blocks.project(&events, &[0b101, 0b010, 0]));
         check(&left, &right, 2);
-        right.projected = None;
+        right.set_projected(None);
         check(&left, &right, 0);
 
         let prefix = left.sealed_head.clone();
         let mut left = left;
+        let prefix_memory_events = prefix.as_ref().unwrap().memory_events;
+        left.memory_events += prefix_memory_events;
+        right.memory_events += prefix_memory_events;
         left.head_prefix = prefix.clone();
         right.head_prefix = prefix;
         assert_eq!(left.head_events().zip(right.head_events()).take_while(|(a, b)| std::ptr::eq(*a, *b)).count(), 1);
@@ -1126,7 +1131,9 @@ mod tests {
     fn common_arm_events_distinguishes_value_equal_distinct_event_allocations() {
         let trace = || {
             let mut trace = Trace::new();
-            trace.projected = error_snapshot::SnapshotBlocks::default().project(&[Arc::new(Event::<B64>::Cycle)], &[1]);
+            trace.set_projected(
+                error_snapshot::SnapshotBlocks::default().project(&[Arc::new(Event::<B64>::Cycle)], &[1]),
+            );
             trace
         };
         let (left, right) = (trace(), trace());
@@ -1177,8 +1184,8 @@ mod tests {
         let point = |selection| {
             let mut trace = Trace::new();
             trace.checkpoints = base.num;
-            trace.tail = Arc::clone(&base.trace);
-            trace.projected = Some(selection);
+            trace.set_tail(Arc::clone(&base.trace));
+            trace.set_projected(Some(selection));
             trace.checkpoint(base.next_var)
         };
         let left_point = point(Arc::clone(&left));

@@ -543,6 +543,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.savepoints.is_empty() {
             // 查询前缀只供活动区域复用；回滚后不能让辅助solver继续持有废弃AST。
             self.region_query = None;
+            // 根回滚后只发布全局枚举定义，访存事件总数不变。
             self.trace.head.extend(self.transaction_events.drain(..).map(Arc::unwrap_or_clone));
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.clear();
@@ -750,9 +751,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut events = std::mem::take(&mut self.transaction_events);
             // 这些断言已经参与模型查询；新增 assert 本身会清除旧模型。
             // 提交只发布缓冲内容，不凭空恢复没有验证过的见证。
+            let mut memory_events = 0;
             for event in &events {
                 if let Event::Smt(Def::Assert(exp), ..) = event.as_ref() {
                     self.z3_assert(exp);
+                } else {
+                    memory_events += usize::from(event.is_memory_read_or_write());
                 }
             }
             let start = self.trace.head.len();
@@ -761,6 +765,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.trace
                 .record_event_guards(start, guards.iter().map(Option::as_ref).zip(events.iter().map(Arc::as_ref)));
             self.trace.head.extend(events.drain(..).map(Arc::unwrap_or_clone));
+            self.trace.memory_events += memory_events;
             self.transaction_events = events;
             self.committed_transaction_events = CommittedEvents { start, guards, ..CommittedEvents::default() };
             if let Some(footprint) = &mut self.transaction_footprint {
@@ -789,12 +794,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assert!(!savepoint.order_register_reads && savepoint.guard.is_none(), "组迹从无条件区域入口分离");
         let prefix = savepoint.token.head_len;
         let groups = arms.iter().map(|arm| self.project_logical_arm(*arm, stats)).collect();
+        let pre_commit_memory_events = self.trace.memory_events;
         self.commit_transaction();
         self.remove_published_suffix(prefix);
         // 主迹即将放弃整个发布后缀，直接移交事件以保留提交快照。
         let committed = &mut self.committed_transaction_events;
         assert_eq!(committed.range(), prefix..self.trace.head.len());
         committed.detached = Some(self.trace.head.drain(prefix..).collect());
+        self.trace.memory_events = pre_commit_memory_events;
         committed.start = 0;
         self.trace.event_guards.retain(|(index, _)| *index < prefix);
         self.trace.checkpoint(self.next_var);
@@ -981,11 +988,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 replay_cache: OnceLock::new(),
                 events: self.trace.head.clone(),
                 event_guards: self.trace.event_guards.clone(),
-                memory_events_before_arm: self
-                    .trace
-                    .events_rev()
-                    .filter(|event| event.is_memory_read_or_write())
-                    .count(),
+                memory_events: self.trace.unsealed_head_memory_events(),
+                memory_events_before_arm: self.trace.memory_events_count(),
             })
         });
         let len = self.transaction_events.len();
@@ -1057,6 +1061,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             *index = preceding + (selected[word] & lower).count_ones() as usize;
         }
         let projected = root.arm_error_blocks.borrow_mut().project(&self.transaction_events, &selected);
+        let memory_events =
+            prefix.memory_events_before_arm + projected.as_ref().map_or(0, |segment| segment.memory_events);
         let mut trace = Trace {
             checkpoints: self.trace.checkpoints,
             head: Vec::with_capacity(self.transaction_conditions.len()),
@@ -1065,6 +1071,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             head_prefix: Some(prefix.clone()),
             projected,
             tail: self.trace.tail.clone(),
+            memory_events,
         };
         trace.head.extend(
             self.transaction_conditions
@@ -1083,7 +1090,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.remove_published_suffix(0);
         self.trace.event_guards.clear();
         self.trace.record_event_guards(0, effects.events.iter().map(|(guard, event)| (guard.as_ref(), event)));
-        let (guards, head) = effects.events.into_iter().unzip();
+        let mut memory_events = 0;
+        let (guards, head) = effects
+            .events
+            .into_iter()
+            .inspect(|(_, event)| memory_events += usize::from(event.is_memory_read_or_write()))
+            .unzip();
+        self.trace.memory_events = self.trace.memory_events - self.trace.unsealed_head_memory_events() + memory_events;
         self.trace.head = head;
         self.index_published_suffix(0);
         self.committed_transaction_events = CommittedEvents { guards, ..CommittedEvents::default() };
@@ -1363,6 +1376,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             })
             .collect();
         self.trace.event_guards.extend(previous_guards.map(|(index, guard)| (index - removed, guard)));
+        // 上面的筛选只移除了寄存器事件，访存事件总数不变。
         self.trace.head.splice(start..start, published);
         self.last_committed_transaction = None;
         // 发布后的兼容整理不修改发布时快照；主迹的新增合并事件没有臂条件。

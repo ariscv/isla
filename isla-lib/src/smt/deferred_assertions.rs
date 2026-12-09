@@ -837,6 +837,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             0
         };
+        let tail = state.entry.trace.clone();
+        let memory_events = tail.as_ref().as_ref().map_or(0, |trace| trace.memory_events)
+            + projected.as_ref().map_or(0, |segment| segment.memory_events);
         let trace = Arc::new(Some(
             Trace {
                 checkpoints: state.entry.num,
@@ -845,7 +848,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 sealed_head: None,
                 head_prefix: None,
                 projected,
-                tail: state.entry.trace.clone(),
+                tail,
+                memory_events,
             }
             .seal(),
         ));

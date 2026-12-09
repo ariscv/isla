@@ -82,7 +82,7 @@ impl<'ctx, B: BV> ArmErrorReplay<'ctx, B> {
         }
         self.replay_next_var = verifier.next_var;
         // 查询诊断与超时转储须能从当前叶的完整失败点单独恢复。
-        verifier.trace.tail = point.trace.clone();
+        verifier.trace.set_tail(point.trace.clone());
         verifier.trace.checkpoints = point.num;
         verifier.next_var = point.next_var;
         verifier.cycles = point.cycles;

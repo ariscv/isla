@@ -101,7 +101,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 诊断快照不能只复制已发布的迹：事务内查询还使用缓冲断言和活动臂条件。
         // 条件放在定义之后，允许旧臂作用域引用同一保存点内刚声明的符号。
         let mut head = self.trace.head.clone();
-        head.extend(self.transaction_events.iter().map(|event| event.as_ref().clone()));
+        let mut memory_events = self.trace.unsealed_head_memory_events()
+            + self.trace.tail.as_ref().as_ref().map_or(0, |tail| tail.memory_events);
+        head.extend(self.transaction_events.iter().map(|event| {
+            memory_events += usize::from(event.is_memory_read_or_write());
+            event.as_ref().clone()
+        }));
         head.extend(self.transaction_conditions.iter().cloned().map(|condition| {
             super::Event::Smt(super::Def::Assert(condition), super::DefAttrs::default(), super::SourceLoc::unknown())
         }));
@@ -114,6 +119,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 head_prefix: None,
                 projected: None,
                 tail: self.trace.tail.clone(),
+                memory_events,
             }
             .seal(),
         ));

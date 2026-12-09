@@ -1863,6 +1863,128 @@ fn sparse_constant_pages_are_reclaimed_after_each_rollback() {
     }
 }
 
+#[test]
+fn trace_memory_events_count_matches_events_rev_across_checkpoints_projections_and_rollbacks() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let flag = solver.declare_const(Ty::Bool, loc);
+    let read = || Event::ReadMem {
+        value: Val::I64(1),
+        read_kind: Val::Unit,
+        address: Val::Bits(B64::from_u64(8)),
+        bytes: 1,
+        tag_value: None,
+        opts: ReadOpts::default(),
+        region: "读",
+    };
+    let write = |value| Event::WriteMem {
+        value,
+        write_kind: Val::Unit,
+        address: Val::Bits(B64::from_u64(8)),
+        data: Val::I64(2),
+        bytes: 1,
+        tag_value: None,
+        opts: WriteOpts::default(),
+        region: "写",
+    };
+    let check = |trace: &Trace<B64>, expected| {
+        assert_eq!(trace.memory_events_count(), expected);
+        assert_eq!(trace.events_rev().filter(|event| event.is_memory_read_or_write()).count(), expected);
+    };
+    check(solver.trace(), 0);
+    solver.add_event(read());
+    check(solver.trace(), 1);
+    let entry = checkpoint(&mut solver);
+    let entry_trace = entry.trace().as_ref().unwrap();
+    assert_eq!(entry_trace.sealed_head.as_ref().unwrap().memory_events, 1);
+    check(entry_trace, 1);
+    solver.add_event(write(flag));
+    check(solver.trace(), 2);
+
+    let root = solver.start_transaction();
+    let kept = solver.new_logical_arm(None);
+    let sibling = solver.new_logical_arm(None);
+    solver.with_logical_arm(sibling, |solver| solver.add_event(read()));
+    let (point, projected_symbol) = solver.with_logical_arm(kept, |solver| {
+        let symbol = solver.define_const(Bits64(B64::new(3, 8)), loc);
+        let (point, guards) = solver.with_transaction_condition(&Var(flag), |solver| {
+            solver.add_event_with_guard(read(), Some(Var(flag)));
+            solver.freeze_arm_error(kept, None)
+        });
+        assert_eq!(guards.len(), 1);
+        assert_eq!(guards[0].0, 2);
+        (point, symbol)
+    });
+    let frozen = point.trace().as_ref().unwrap();
+    let prefix = frozen.head_prefix.as_ref().unwrap();
+    assert_eq!(prefix.memory_events, 1);
+    assert_eq!(prefix.memory_events_before_arm, 2);
+    assert_eq!(frozen.projected.as_ref().unwrap().memory_events, 1);
+    assert_eq!(frozen.sealed_head.as_ref().unwrap().memory_events, 0);
+    check(frozen, 3);
+    check(solver.trace(), 2);
+    solver.rollback_transaction(root);
+    check(solver.trace(), 2);
+    check(frozen, 3);
+
+    let mut replay = Solver::from_checkpoint(&ctx, point.clone());
+    check(replay.trace(), 3);
+    replay.mark_bitvector(projected_symbol);
+    let marked = replay.trace.tail.as_ref().as_ref().unwrap();
+    assert!(marked.projected.is_none());
+    assert_eq!(marked.sealed_head.as_ref().unwrap().memory_events, 1);
+    assert!(replay.is_sail_bitvector(projected_symbol));
+    check(replay.trace(), 3);
+    assert!(frozen.projected.is_some());
+
+    replay.start_transaction();
+    let inner = replay.start_transaction();
+    replay.add_event(read());
+    replay.rollback_transaction(inner);
+    replay.add_event(write(flag));
+    replay.commit_transaction();
+    check(replay.trace(), 4);
+    let committed = checkpoint(&mut replay);
+    check(committed.trace().as_ref().unwrap(), 4);
+    check(replay.trace(), 4);
+
+    let mut alternate = Solver::from_checkpoint(&ctx, point.clone());
+    alternate.add_event(read());
+    alternate.add_event(read());
+    let alternate = checkpoint(&mut alternate);
+    let restored = alternate.with_suffix_from(&point, &committed);
+    check(restored.trace().as_ref().unwrap(), 6);
+
+    let mut arm_replay = ArmReplay::new(&ctx);
+    let (worker, _) = arm_replay.restore(restored);
+    check(worker.trace(), 6);
+    worker.add_event(read());
+    check(worker.trace(), 7);
+    arm_replay.finish();
+    let (worker, _) = arm_replay.restore(entry);
+    check(worker.trace(), 1);
+    arm_replay.finish();
+
+    solver.start_transaction();
+    let left = solver.new_logical_arm(None);
+    let right = solver.new_logical_arm(None);
+    solver.with_logical_arm(left, |solver| solver.add_event(read()));
+    solver.with_logical_arm(right, |solver| {
+        solver.add_event(write(flag));
+        solver.add_event(read());
+    });
+    let groups =
+        solver.commit_region_groups(&[left, right], &crate::executor::stats::ExecutionStats::new(false)).unwrap();
+    assert_eq!(groups.len(), 2);
+    check(solver.trace(), 2);
+    for (group, expected) in groups.into_iter().zip([3, 4]) {
+        solver.select_region_group(group);
+        check(solver.trace(), expected);
+    }
+}
+
 fn arm_error_snapshot_fixture() -> (Checkpoint<B64>, Checkpoint<B64>, Sym) {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -2243,6 +2365,7 @@ fn arm_error_snapshots_preserve_trace_cache_and_witness_bytes() {
     let reader = TraceReader::new(&writer.segments);
     let witness = |point| {
         let mut replay = Solver::from_checkpoint(&ctx, point);
+        assert_eq!(replay.trace().memory_events_count(), 2);
         assert_eq!(replay.check_sat(SourceLoc::unknown()), Sat);
         format!("{:?}", Model::new(&replay).get_val(&Val::Symbolic(flag)).unwrap())
     };
