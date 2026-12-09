@@ -4,6 +4,7 @@ use super::*;
 use crate::executor::program_control;
 
 mod array_reads;
+mod lock_core;
 mod rotated_range;
 
 use array_reads::{

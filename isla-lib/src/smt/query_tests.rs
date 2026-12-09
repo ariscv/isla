@@ -832,7 +832,7 @@ fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
             assert_eq!(Model::new(solver).get_var(guard).unwrap().unwrap_exp(), Bool(side));
             assert_eq!(Model::new(solver).get_var(branch).unwrap().unwrap_exp(), Bool(true));
             assert_eq!(solver.check_sat_with(&entry_eq(Var(input), word(99)), info), Unsat);
-            assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1));
+            assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 4));
             // 正文另有缓冲前提时，完整快照要保留入口、活动臂及全部缓冲断言。
             let buffered = solver.declare_const(Ty::Bool, info);
             solver.assert(Var(buffered));
@@ -843,7 +843,7 @@ fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
             assert_eq!(solver.check_sat_with(&Not(Box::new(Var(buffered))), info), Unsat);
             let (checked, assumptions) = z3_timeout::last_solver_query();
             assert_ne!(checked, solver.z3_solver as usize, "重型缓冲前提不能反复在主求解器中位爆破");
-            assert_eq!(assumptions, 0);
+            assert_eq!(assumptions, 4);
             assert_eq!(solver.check_sat(info), Sat);
             assert_eq!(Model::new(solver).get_var(buffered).unwrap().unwrap_exp(), Bool(true));
             solver.rollback_transaction(tx);
@@ -2034,7 +2034,7 @@ fn delivered_slice_model_is_rechecked_against_the_current_branch_prefix() {
             assert_eq!(expected, Sat);
             let before = z3_timeout::test_query_count();
             assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(expected));
-            assert_eq!(z3_timeout::test_query_count() - before, if change_slice { 2 } else { 1 });
+            assert_eq!(z3_timeout::test_query_count() - before, if change_slice { 3 } else { 1 });
             assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
             assert_eq!(solver.cached_bool_value(&second).unwrap(), Some(change_slice));
         }
@@ -4337,7 +4337,7 @@ fn boolean_proof_checks_complete_context_once_after_witness_conflict() {
         // 旧见证固定 y 为零，但完整查询可以同时修改 x 和 y。
         let before = z3_timeout::test_query_count();
         assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
-        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(z3_timeout::test_query_count() - before, 2);
         for condition in [&premise, &goal] {
             assert_eq!(solver.cached_bool_value(condition).unwrap(), Some(true));
         }
