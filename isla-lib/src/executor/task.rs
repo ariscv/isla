@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::executor::frame::{Backtrace, Frame};
 use crate::fraction::Fraction;
 use crate::ir::{Loc, Name, Reset, SharedState};
-use crate::smt::{smtlib, Checkpoint, Event, WitnessInputs};
+use crate::smt::{smtlib, Checkpoint, Event};
 use crate::zencode;
 
 use super::execution_limits::ExecutionLimits;
@@ -293,8 +293,6 @@ pub struct Task<'ir, 'task, B> {
     pub(crate) frame: Frame<'ir, B>,
     pub(crate) checkpoint: Checkpoint<B>,
     pub(crate) fork_cond: Option<(smtlib::Def, Event<B>)>,
-    /// 来自分叉前求解模型的标量解释，恢复后仍需在完整前提上验真。
-    pub(crate) witness: WitnessInputs,
     pub(crate) state: &'task TaskState<B>,
     pub(crate) stop_conditions: Option<&'task StopConditions>,
 }

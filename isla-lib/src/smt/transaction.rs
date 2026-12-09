@@ -1089,6 +1089,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         );
         let mut point = trace.checkpoint(self.next_var);
         point.cycles = cycles;
+        point.witnesses = self.witness_pool();
         (point, guards)
     }
 
@@ -1115,6 +1116,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assert!(self.savepoints.is_empty(), "普通任务检查点需要关闭全部保存点");
         let mut point = self.trace.clone().checkpoint(self.next_var);
         point.cycles = self.cycles;
+        point.witnesses = self.witness_pool();
         point
     }
 

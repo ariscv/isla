@@ -8,7 +8,7 @@ use libc::c_int;
 use z3_sys::*;
 
 use super::smtlib::Exp;
-use super::{Checkpoint, Config, Context, Solver, Sym, Trace};
+use super::{Checkpoint, Config, Context, Solver, Sym, Trace, WitnessPool};
 use crate::bitvector::BV;
 use crate::ir::{Name, SharedState};
 use crate::timeout::{SmtDumpNames, SmtDumpSource, TimeoutSmtDump};
@@ -123,7 +123,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             .seal(),
         ));
-        Checkpoint { num: self.trace.checkpoints + 1, next_var: self.next_var, trace, cycles: self.cycles }
+        Checkpoint {
+            num: self.trace.checkpoints + 1,
+            next_var: self.next_var,
+            trace,
+            cycles: self.cycles,
+            witnesses: WitnessPool::default(),
+        }
     }
 }
 

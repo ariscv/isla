@@ -327,7 +327,7 @@ pub(crate) use transaction::EventGuard;
 pub use transaction::SolverTransaction;
 use transaction::{DeclarationUndoLog, DeclarationUndoOp, SolverSavepoint};
 pub use witness::{sample_witness_seed, WitnessRandomization};
-pub(crate) use witness_shadow::WitnessInputs;
+pub(crate) use witness_shadow::WitnessPool;
 mod dependencies;
 pub mod smtlib;
 mod tactic;
@@ -366,11 +366,12 @@ pub struct Checkpoint<B> {
     next_var: u32,
     trace: Arc<Option<Trace<B>>>,
     cycles: i128,
+    pub(crate) witnesses: WitnessPool,
 }
 
 impl<B> Checkpoint<B> {
     pub fn new() -> Self {
-        Checkpoint { num: 0, next_var: 0, trace: Arc::new(None), cycles: 0 }
+        Checkpoint { num: 0, next_var: 0, trace: Arc::new(None), cycles: 0, witnesses: WitnessPool::default() }
     }
 
     pub fn trace(&self) -> &Option<Trace<B>> {
@@ -443,6 +444,7 @@ impl<B: BV> Checkpoint<B> {
                 .seal(),
             )),
             cycles: 0,
+            witnesses: WitnessPool::default(),
         }
     }
 
@@ -632,7 +634,7 @@ impl<B: BV> Checkpoint<B> {
                 trace = Arc::new(Some(segment));
                 num += 1;
             }
-            Checkpoint { num, next_var: self.next_var, trace, cycles: self.cycles }
+            Checkpoint { num, next_var: self.next_var, trace, cycles: self.cycles, witnesses: self.witnesses.clone() }
         })
     }
 }
@@ -1267,7 +1269,7 @@ impl<B: BV> Trace<B> {
         ));
         self.checkpoints += 1;
         self.tail = tail.clone();
-        Checkpoint { num: self.checkpoints, trace: tail, next_var, cycles: 0 }
+        Checkpoint { num: self.checkpoints, trace: tail, next_var, cycles: 0, witnesses: WitnessPool::default() }
     }
 
     fn events_rev(&self) -> impl Iterator<Item = &Event<B>> {
@@ -4726,7 +4728,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     fn restore_checkpoint(
         mut self,
-        Checkpoint { num, next_var, trace, cycles }: Checkpoint<B>,
+        Checkpoint { num, next_var, trace, cycles, witnesses }: Checkpoint<B>,
         replay_mode: ReplayMode,
         interruptible: bool,
     ) -> Result<Self, SmtError> {
@@ -4735,6 +4737,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.replay_mode = ReplayMode::None;
         self.next_var = next_var;
         self.cycles = cycles;
+        if replay_mode != ReplayMode::None {
+            self.remember_witness_pool(&witnesses);
+        }
         Ok(self)
     }
 
@@ -5214,11 +5219,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if result == Sat
             && self.transaction_depth() > 0
             && matches!(purpose, query::QueryPurpose::BranchFeasibility)
+            && !self.allows_witness_search()
             && [DeclKind::AND, DeclKind::OR, DeclKind::NOT, DeclKind::ITE]
                 .into_iter()
                 .any(|kind| ast.rewrite_kind(kind))
         {
-            // 回滚会撤销当前模型的有效标记。相邻分支仍可把这个模型用作待验真的试值。
+            // 其他求解策略仍保留推测复合分支的见证，供事务外的完整验真使用。
             if let Some(model) = self.stashed_model {
                 self.shadow_witnesses.remember(model);
             }
@@ -5386,7 +5392,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     Z3_model_inc_ref(self.ctx.z3_ctx, model);
                     self.clear_stashed_model();
                     self.stashed_model = Some(model);
-                    if self.transaction_depth() == 0 || witness_shadow::enabled() {
+                    // 事务回滚撤销模型的有效标记，随后仍可在完整前提上重新验真。
+                    if self.transaction_depth() == 0 || self.allows_witness_search() || witness_shadow::enabled() {
                         self.shadow_witnesses.remember(model);
                     }
                 }
@@ -5590,6 +5597,7 @@ pub fn checkpoint<B: BV>(solver: &mut Solver<B>) -> Checkpoint<B> {
     solver.committed_transaction_events = transaction::CommittedEvents::default();
     let mut point = solver.trace.checkpoint(solver.next_var);
     point.cycles = solver.cycles;
+    point.witnesses = solver.witness_pool();
     point
 }
 
@@ -7503,7 +7511,7 @@ impl<B> Checkpoint<B> {
         (self.num, self.next_var, &self.trace)
     }
     pub(crate) fn from_path_cache_parts(num: usize, next_var: u32, trace: Arc<Option<Trace<B>>>) -> Self {
-        Self { num, next_var, trace, cycles: 0 }
+        Self { num, next_var, trace, cycles: 0, witnesses: WitnessPool::default() }
     }
 }
 impl<B> Trace<B> {
@@ -7590,7 +7598,7 @@ impl<B: BV> Solver<'_, B> {
 // 只在显式内存采样时遍历；不创建 checkpoint、不翻译表达式、不查询 Z3。
 impl<B: BV> Checkpoint<B> {
     pub fn estimated_bytes(&self, seen: &mut HashSet<usize>) -> usize {
-        std::mem::size_of_val(self) + estimated_tail_bytes(&self.trace, seen)
+        std::mem::size_of_val(self) + estimated_tail_bytes(&self.trace, seen) + self.witnesses.estimated_bytes(seen)
     }
 }
 fn estimated_tail_bytes<B: BV>(tail: &Arc<Option<Trace<B>>>, seen: &mut HashSet<usize>) -> usize {

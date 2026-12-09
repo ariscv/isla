@@ -61,9 +61,47 @@ pub(super) struct Bank<'ctx> {
     models: Vec<Z3_model>,
 }
 
-pub(crate) type WitnessInputs = Vec<(Sym, ConstantValue)>;
+type WitnessInputs = Vec<(Sym, ConstantValue)>;
 
-pub(crate) enum ConstantValue {
+/// 跨线程只共享符号编号和标量具体值。接收方重建待验真的求解模型。
+#[derive(Clone, Default)]
+pub(crate) struct WitnessPool(Option<Arc<[WitnessInputs]>>);
+
+impl WitnessPool {
+    pub(crate) fn remap(&mut self, remap: &SymRemap) {
+        if let Some(values) = &mut self.0 {
+            for inputs in Arc::make_mut(values) {
+                for (sym, _) in inputs {
+                    *sym = remap.get(*sym);
+                }
+            }
+        }
+    }
+
+    pub(super) fn estimated_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+        let Some(pool) = &self.0 else { return 0 };
+        if !seen.insert(pool.as_ptr() as usize) {
+            return 0;
+        }
+        std::mem::size_of_val(pool.as_ref())
+            + pool
+                .iter()
+                .map(|inputs| {
+                    inputs.capacity() * std::mem::size_of::<(Sym, ConstantValue)>()
+                        + inputs
+                            .iter()
+                            .map(|(_, value)| match value {
+                                ConstantValue::WideBv(_, numeral) => numeral.to_bytes_with_nul().len(),
+                                _ => 0,
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ConstantValue {
     Bool(bool),
     Bv64(u32, u64),
     WideBv(u32, Box<CStr>),
@@ -222,6 +260,9 @@ impl<'ctx> Bank<'ctx> {
             Z3_inc_ref(self.ctx.z3_ctx, root);
             let root = Ast { ctx: self.ctx, z3_ast: root };
             for source in self.models.iter().rev() {
+                if program_control::stopping() {
+                    return (serde_json::json!({"sat_claim":false,"reason":"stopped"}), None);
+                }
                 attempts += 1;
                 let partial = evaluate_bool(self.ctx, *source, root.z3_ast, false);
                 match partial {
@@ -2980,22 +3021,39 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         })
     }
 
-    pub(crate) fn witness_inputs(&self) -> WitnessInputs {
-        if !self.allows_witness_search() {
-            return Vec::new();
+    pub(crate) fn witness_pool(&self) -> WitnessPool {
+        if !self.allows_witness_search() || program_control::stopping() {
+            return WitnessPool::default();
         }
-        let Some(model) = self.stashed_model.or_else(|| self.shadow_witnesses.models.last().copied()) else {
-            return Vec::new();
-        };
+        let mut pool = Vec::new();
+        let current = self.stashed_model;
+        for model in self.shadow_witnesses.models.iter().copied().filter(|&model| Some(model) != current).chain(current)
+        {
+            let inputs = self.witness_inputs(model);
+            if program_control::stopping() {
+                return WitnessPool::default();
+            }
+            if !inputs.is_empty() && !pool.contains(&inputs) {
+                pool.push(inputs);
+            }
+        }
+        WitnessPool((!pool.is_empty()).then(|| pool.into()))
+    }
+
+    fn witness_inputs(&self, model: Z3_model) -> WitnessInputs {
         let z3 = self.ctx.z3_ctx;
-        unsafe {
+        let mut inputs = unsafe {
             // 数组可能在模型中带有函数解释。可移交的标量仍可用于重建候选，
             // 接收方在使用之前照常核验全部断言。
             (0..Z3_model_get_num_consts(z3, model))
+                .take_while(|_| !program_control::stopping())
                 .filter_map(|index| {
                     let decl = Z3_model_get_const_decl(z3, model, index);
                     let name = Z3_get_decl_name(z3, decl);
                     let sym = self.symbol_namer.decode_symbol(self.ctx, name)?;
+                    if self.witness_decl(sym) != Some(decl) {
+                        return None;
+                    }
                     let sort = Z3_get_range(z3, decl);
                     let value = Z3_model_get_const_interp(z3, model, decl);
                     assert!(!value.is_null(), "已枚举的入口见证常量必须有解释");
@@ -3026,41 +3084,71 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     };
                     Some((sym, concrete))
                 })
-                .collect()
+                .collect::<WitnessInputs>()
+        };
+        inputs.sort_unstable_by_key(|(sym, _)| sym.as_u32());
+        inputs
+    }
+
+    pub(crate) fn remember_witness_pool(&mut self, pool: &WitnessPool) {
+        self.remember_witness_pools(&[pool]);
+    }
+
+    pub(super) fn remember_witness_pools(&mut self, pools: &[&WitnessPool]) {
+        if !self.allows_witness_search() {
+            return;
+        }
+        let candidates = pools.iter().filter_map(|pool| pool.0.as_ref()).flat_map(|pool| pool.iter());
+        let mut seen = Vec::new();
+        for inputs in candidates.take_while(|_| !program_control::stopping()) {
+            if !seen.contains(&inputs) {
+                self.remember_witness_inputs(inputs);
+                seen.push(inputs);
+            }
         }
     }
 
-    pub(crate) fn remember_witness_inputs(&mut self, values: WitnessInputs) {
-        if values.is_empty() {
-            return;
+    fn witness_decl(&self, sym: Sym) -> Option<Z3_func_decl> {
+        let binding = self.decls.get(&sym).filter(|binding| !binding.is_deferred())?;
+        let z3 = self.ctx.z3_ctx;
+        unsafe {
+            let (app, kind) = application(z3, binding.current_ast().z3_ast)?;
+            let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+            if kind != free || Z3_get_app_num_args(z3, app) != 0 {
+                return None;
+            }
+            let decl = Z3_get_app_decl(z3, app);
+            (self.symbol_namer.decode_symbol(self.ctx, Z3_get_decl_name(z3, decl)) == Some(sym)).then_some(decl)
         }
+    }
+
+    pub(super) fn remember_witness_inputs(&mut self, values: &[(Sym, ConstantValue)]) {
         let z3 = self.ctx.z3_ctx;
         unsafe {
             let model = Z3_mk_model(z3);
             Z3_model_inc_ref(z3, model);
             let candidate = ModelCopy { ctx: self.ctx, model };
-            let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
             for (sym, concrete) in values {
-                // 投影或改绑可能移除旧声明。只移交当前入口仍以同一符号声明的常量。
-                let Some(binding) = self.decls.get(&sym).filter(|binding| !binding.is_deferred()) else { continue };
-                let ast = binding.current_ast();
-                let Some((app, kind)) = application(z3, ast.z3_ast) else { continue };
-                if kind != free || Z3_get_app_num_args(z3, app) != 0 {
-                    continue;
+                if program_control::stopping() {
+                    return;
                 }
-                let decl = Z3_get_app_decl(z3, app);
-                if self.symbol_namer.decode_symbol(self.ctx, Z3_get_decl_name(z3, decl)) != Some(sym) {
-                    continue;
-                }
+                // 投影和改绑可能移除原声明。只为接收方仍可见的同名自由标量试值。
+                let Some(decl) = self.witness_decl(*sym) else { continue };
                 let sort = Z3_get_range(z3, decl);
                 let value = match concrete {
                     ConstantValue::Bool(value) if sort_kind_raw(z3, sort) == SortKind::Bool as u32 => {
-                        Ast::mk_bool(self.ctx, value)
+                        Ast::mk_bool(self.ctx, *value)
                     }
-                    ConstantValue::Bv64(width, value) if ast.bv_width() == Some(width) => {
-                        Ast::mk_bv_u64(self.ctx, width, value)
+                    ConstantValue::Bv64(width, value)
+                        if sort_kind_raw(z3, sort) == SortKind::BV as u32
+                            && Z3_get_bv_sort_size(z3, sort) == *width =>
+                    {
+                        Ast::mk_bv_u64(self.ctx, *width, *value)
                     }
-                    ConstantValue::WideBv(width, value) if ast.bv_width() == Some(width) => {
+                    ConstantValue::WideBv(width, value)
+                        if sort_kind_raw(z3, sort) == SortKind::BV as u32
+                            && Z3_get_bv_sort_size(z3, sort) == *width =>
+                    {
                         owned_ast(self.ctx, Z3_mk_numeral(z3, value.as_ptr(), sort))
                     }
                     ConstantValue::Enum(member)
@@ -3091,7 +3179,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    fn allows_witness_search(&self) -> bool {
+    pub(super) fn allows_witness_search(&self) -> bool {
         !self.incremental_checks
             && z3_timeout::configured_operation_timeout().is_none()
             && self.ctx.has_unbounded_rewriting()
@@ -3721,7 +3809,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         operation: SmtOperation,
     ) -> bool {
         let depth0 = self.transaction_depth() == 0;
-        if !depth0 && !entry_branch && !fast_enabled() {
+        if self.shadow_witnesses.models.is_empty()
+            || (!depth0 && !entry_branch && !fast_enabled() && !self.allows_witness_search())
+            || program_control::stopping()
+        {
             return false;
         }
         let metadata = crate::executor::stats::region_progress::query_metadata();
@@ -3730,7 +3821,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let Some((original, model)) = model else {
             return false;
         };
-        if unsafe { evaluate_bool(self.ctx, model.model, original.z3_ast, true) } != Some(true) {
+        if unsafe { evaluate_bool(self.ctx, model.model, original.z3_ast, true) } != Some(true)
+            || program_control::stopping()
+        {
             return false;
         }
         self.install_witness(model);

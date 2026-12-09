@@ -132,6 +132,7 @@ fn finite_domain_reads_frozen_definitions_across_sparse_blocks() {
             next_var: source.next_var,
             trace: Arc::new(Some(projected_trace)),
             cycles: 0,
+            witnesses: WitnessPool::default(),
         };
         let mut replayed = Solver::<B64>::from_checkpoint(&context, point);
         let current = replayed.define_bitvector(bits64(42, 16), location);

@@ -206,6 +206,7 @@ fn run_b<'ir, B: BV>(
             arm: ArmPath::new(vec![slice.map_or(1, |(index, _)| index)]),
             symbols: start..solver.next_join_symbol(),
             scalar_layouts: solver.export_scalar_layouts(start),
+            witnesses: solver.witness_pool(),
             suffix,
             slice_guard: slice.map(|_| guard.clone()),
             deferred: solver.take_arm_assertions(),
@@ -293,7 +294,11 @@ fn import_error<'ir, 'task, B: BV>(
         let Event::Smt(smtlib::Def::Assert(guard), ..) = event else { unreachable!() };
         remap.exp(guard)
     });
-    let (checkpoint, memory_guards) = solver.freeze_imported_error(owner, events, conditions, &mut reads);
+    let (mut checkpoint, memory_guards) = solver.freeze_imported_error(owner, events, conditions, &mut reads);
+    checkpoint.witnesses = leaf.checkpoint.witnesses.clone();
+    if let Some(rename) = rename {
+        checkpoint.witnesses.remap(rename);
+    }
     assert!(occurrences.next().is_none());
     let mut frame = unfreeze_frame(&leaf.frame);
     let (error, certified) = frame.arm_error.take().unwrap();
@@ -313,7 +318,6 @@ fn import_error<'ir, 'task, B: BV>(
         checkpoint,
         frame,
         fork_cond: Some((remap.def(&leaf.fork.0), remap.event(&leaf.fork.1))),
-        witness: Vec::new(),
     }
 }
 
@@ -702,6 +706,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         return Ok(Received::Dead);
     }
     solver.import_scalar_layouts(packet.scalar_layouts);
+    solver.remember_witness_pool(&packet.witnesses);
     for frame in &mut packet.frames {
         frame.memory.validate_symbolic_state(solver);
         frame.region_execution.as_mut().unwrap().remote_cancel =

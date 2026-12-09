@@ -973,7 +973,6 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             frame,
             checkpoint,
             fork_cond: None,
-            witness: Vec::new(),
             state,
             stop_conditions: None,
         }

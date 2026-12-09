@@ -53,6 +53,7 @@ impl<B: BV> Checkpoint<B> {
                 .seal(),
             )),
             cycles: 0,
+            witnesses: WitnessPool::default(),
         }
     }
 
@@ -106,7 +107,7 @@ impl<B: BV> Checkpoint<B> {
         body.set_projected(projected);
         let counts = [body.local_len(), tail_count];
         let trace = Arc::new(Some(body));
-        (Checkpoint { num: 2, next_var: self.next_var, trace, cycles: 0 }, counts)
+        (Checkpoint { num: 2, next_var: self.next_var, trace, cycles: 0, witnesses: WitnessPool::default() }, counts)
     }
 }
 
@@ -173,8 +174,13 @@ mod tests {
         trace.checkpoints = entry.num;
         trace.set_projected(projected);
         trace.set_tail(entry.trace);
-        let point =
-            Checkpoint { num: entry.num + 1, next_var: source.next_var, trace: Arc::new(Some(trace)), cycles: 0 };
+        let point = Checkpoint {
+            num: entry.num + 1,
+            next_var: source.next_var,
+            trace: Arc::new(Some(trace)),
+            cycles: 0,
+            witnesses: WitnessPool::default(),
+        };
         let (slice, [body, _]) = point.obligation_slice(&Exp::Var(target));
         assert_eq!(body, 1, "出口片应只保留依赖的定义");
         let trace = slice.trace.as_ref().as_ref().unwrap();

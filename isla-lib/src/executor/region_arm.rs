@@ -455,6 +455,7 @@ pub(crate) struct RemoteArrival<'ir, B> {
     /// 派发时的片入口条件。只引用公共入口符号，接收端用它投影义务前缀。
     pub(super) slice_guard: Option<Exp<Sym>>,
     pub(crate) scalar_layouts: Vec<(Sym, crate::smt::ScalarLayout)>,
+    pub(crate) witnesses: crate::smt::WitnessPool,
     pub(crate) deferred: Option<DeferredArmAssertions>,
     pub(crate) frames: Vec<LocalFrame<'ir, B>>,
     pub(super) timing: crate::timeout::PathTimeSnapshot,
@@ -475,6 +476,7 @@ impl<'ir, B: BV> RemoteArrival<'ir, B> {
         for (sym, _) in &mut self.scalar_layouts {
             *sym = remap.get(*sym);
         }
+        self.witnesses.remap(remap);
         if let Some(deferred) = &mut self.deferred {
             deferred.remap_symbols(remap);
         }
