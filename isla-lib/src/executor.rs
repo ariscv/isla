@@ -4029,16 +4029,29 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     && summary.reads_tracked
                                     && summary.effect <= primop::Effect::ReadsState
                             }) {
-                            match solver.begin_readonly_call(
-                                *f,
-                                &args,
-                                &frame.local_state.regs,
-                                &frame.local_state.lets,
-                            ) {
+                            let result =
+                                solver.begin_readonly_call(*f, &args, &frame.local_state.regs, &frame.local_state.lets);
+                            if task_state.stopping() {
+                                return Err(ExecError::ProgramStopped);
+                            }
+                            match result {
                                 Ok(entry) => {
                                     let local = cost::make_mut(&mut frame.local_state);
+                                    let occurrences_at_entry = local
+                                        .speculative_access
+                                        .as_ref()
+                                        .filter(|_| entry.has_relative_occurrences)
+                                        .map(|access| access.read_occurrences.clone());
                                     for read in &entry.reads {
-                                        region_merge::replay_call_read(local, read, solver);
+                                        if task_state.stopping() {
+                                            return Err(ExecError::ProgramStopped);
+                                        }
+                                        region_merge::replay_call_read(
+                                            local,
+                                            read,
+                                            occurrences_at_entry.as_ref(),
+                                            solver,
+                                        );
                                     }
                                     if shared_state.trace_functions.contains(f) {
                                         solver.trace_return(*f);
@@ -4107,9 +4120,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         // the function we call returns
                         frame.stack_call = Some(Arc::new(move |mut ret, frame, shared_state, solver| {
                             if let Some((forks, capture)) = &memo {
-                                if frame.forks() == *forks {
-                                    solver.finish_readonly_call(capture, &ret);
-                                }
+                                solver.finish_readonly_call(capture, &ret, frame.forks() == *forks);
                             }
                             if shared_state.registers.contains_key(&loc.id()) || matches!(loc, Loc::Addr(_)) {
                                 primop::sym_bits::concretize(&mut ret, solver, *info)?;

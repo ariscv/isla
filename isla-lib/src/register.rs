@@ -555,12 +555,15 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         }
     }
 
-    pub(crate) fn update_values(&mut self, mut update: impl FnMut(Name, &mut Val<B>)) {
+    pub(crate) fn update_values(&mut self, mut update: impl FnMut(Name, &mut Val<B>) -> bool) {
         for (&name, register) in cost::make_mut(&mut self.map).iter_mut() {
             if let RelaxedVal::Init { last_write, last_read, old_writes } = &mut register.value {
-                update(name, last_write);
+                let mut changed = update(name, last_write);
                 for value in last_read.iter_mut().chain(old_writes.iter_mut()) {
-                    update(name, value);
+                    changed |= update(name, value);
+                }
+                if changed {
+                    register.revision = fresh_revision();
                 }
             }
         }

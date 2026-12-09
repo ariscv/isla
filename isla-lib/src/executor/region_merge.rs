@@ -319,6 +319,7 @@ impl<B: BV> AccessLog<B> {
 pub(super) fn replay_call_read<B: BV>(
     state: &mut LocalState<B>,
     read: &crate::smt::call_memo::Read<B>,
+    occurrences_at_entry: Option<&ReadOccurrences>,
     solver: &mut Solver<B>,
 ) {
     let reg = read.register;
@@ -338,7 +339,23 @@ pub(super) fn replay_call_read<B: BV>(
             ));
         }
         if let Some(value) = &read.value {
-            let occurrence = access.read_occurrences.next(reg, &read.accessors);
+            let occurrence = if let Some(relative) = read.occurrence {
+                let key = (reg, read.accessors.clone());
+                let base = occurrences_at_entry
+                    .expect("带读取序号的缓存必须保留调用入口计数")
+                    .0
+                    .as_ref()
+                    .and_then(|counts| counts.get(&key))
+                    .copied()
+                    .unwrap_or(0);
+                let occurrence = base.checked_add(relative).expect("读取序号溢出");
+                let counts = Arc::make_mut(access.read_occurrences.0.get_or_insert_with(Arc::default));
+                let next = counts.entry(key).or_default();
+                *next = (*next).max(occurrence.checked_add(1).expect("读取序号溢出"));
+                occurrence
+            } else {
+                access.read_occurrences.next(reg, &read.accessors)
+            };
             solver.replay_region_register_read(
                 Event::ReadReg(reg, read.accessors.clone(), value.clone()),
                 read.guard.clone(),
@@ -1838,7 +1855,8 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         Vec::new()
     };
     let failure = (!jobs.is_empty()).then(|| reject(arm, SpeculativeRejectReason::IncompatibleState));
-    parallel_arms::with_slice_workers(jobs, sink.arm_scheduler(), state, stop, shared, failure, |cold| {
+    let scheduler = sink.arm_scheduler();
+    parallel_arms::with_slice_workers(jobs, scheduler, state, stop, shared, failure, solver, |cold, solver| {
         let cells = if prepared.is_empty() { cold } else { prepared };
         // 本臂已经分成互斥片段；分别关闭，不把任何一个临时条件留在主求解器上。
         let execution = arm.region_execution.as_ref().unwrap();
@@ -2212,7 +2230,8 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let failure = (!hot.is_empty()).then(|| reject(frame, SpeculativeRejectReason::IncompatibleState));
     let mut cut = false;
     let mut local = |cell: Option<&parallel_arms::ArmCell<'ir, B>>,
-                     hot: loop_control::SliceCells<'_, 'ir, B>|
+                     hot: loop_control::SliceCells<'_, 'ir, B>,
+                     solver: &mut Solver<B>|
      -> Result<(), ExecError> {
         while let Some((side, (pc, guard))) = ready.pop() {
             live_forks.set(if side == 0 { 1 } else { arms[0].len() });
@@ -2327,13 +2346,22 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         Ok(())
     };
     if let Some((slot, work, failure)) = job {
-        parallel_arms::with_worker(slot, scheduler, state, stop, shared, failure, work, |cell| local(cell, &[]))?;
-    } else if !hot.is_empty() {
-        parallel_arms::with_slice_workers(hot, scheduler, state, stop, shared, failure.clone(), |cells| {
-            local(None, cells)
+        parallel_arms::with_worker(slot, scheduler, state, stop, shared, failure, work, solver, |cell, solver| {
+            local(cell, &[], solver)
         })?;
+    } else if !hot.is_empty() {
+        parallel_arms::with_slice_workers(
+            hot,
+            scheduler,
+            state,
+            stop,
+            shared,
+            failure.clone(),
+            solver,
+            |cells, solver| local(None, cells, solver),
+        )?;
     } else {
-        local(None, &[])?;
+        local(None, &[], solver)?;
     }
     if let Some(pc) = continuation.filter(|_| !cut) {
         cut = normal_continuation::resume(
@@ -2496,9 +2524,12 @@ fn abbreviate_written_registers<B: BV>(continued: &mut LocalFrame<B>, solver: &m
     if !substitutions.is_empty() {
         let remap = crate::smt::SymRemap::for_value_substitution(substitutions);
         local.regs.update_values(|name, value| {
-            if modified.contains(&name) && value.symbolic_variables().iter().any(|&sym| remap.get(sym) != sym) {
+            let changed =
+                modified.contains(&name) && value.symbolic_variables().iter().any(|&sym| remap.get(sym) != sym);
+            if changed {
                 *value = value.remap_symbols(&remap);
             }
+            changed
         });
     }
 }

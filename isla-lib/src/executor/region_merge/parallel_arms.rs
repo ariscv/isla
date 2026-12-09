@@ -410,10 +410,11 @@ pub(super) fn with_worker<'ir, B: BV, T>(
     shared: &SharedState<'ir, B>,
     failure: ExecError,
     job: ArmJob<'ir, B>,
-    local: impl FnOnce(Option<&ArmCell<'ir, B>>) -> Result<T, ExecError>,
+    solver: &mut Solver<B>,
+    local: impl FnOnce(Option<&ArmCell<'ir, B>>, &mut Solver<B>) -> Result<T, ExecError>,
 ) -> Result<T, ExecError> {
-    with_slice_workers(vec![((), slot, job)], scheduler, state, stop, shared, Some(failure), |cells| {
-        local(Some(&cells[0].1))
+    with_slice_workers(vec![((), slot, job)], scheduler, state, stop, shared, Some(failure), solver, |cells, solver| {
+        local(Some(&cells[0].1), solver)
     })
 }
 
@@ -424,13 +425,15 @@ pub(super) fn with_slice_workers<'ir, B: BV, T, K>(
     stop: Option<&StopConditions>,
     shared: &SharedState<'ir, B>,
     failure: Option<ExecError>,
-    local: impl FnOnce(&[(K, Arc<ArmCell<'ir, B>>)]) -> Result<T, ExecError>,
+    solver: &mut Solver<B>,
+    local: impl FnOnce(&[(K, Arc<ArmCell<'ir, B>>)], &mut Solver<B>) -> Result<T, ExecError>,
 ) -> Result<T, ExecError> {
     if jobs.is_empty() {
-        return local(&[]);
+        return local(&[], solver);
     }
     let failure = failure.expect("派单需要撤回原因");
     let scheduler = scheduler.expect("调度远端臂必须有任务队列");
+    solver.record_memo_remote_dispatch();
     struct Batch<'a, 'ir, B: BV, K> {
         cells: Vec<(K, Arc<ArmCell<'ir, B>>)>,
         scheduler: Scheduler<'a, 'ir, B>,
@@ -475,7 +478,7 @@ pub(super) fn with_slice_workers<'ir, B: BV, T, K>(
                 scheduler.queue.enqueue(work);
             }
         }
-        local(&batch.cells)
+        local(&batch.cells, solver)
     })
 }
 

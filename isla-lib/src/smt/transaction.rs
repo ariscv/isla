@@ -727,7 +727,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 prefix.remove_suffix(BUFFERED, &self.transaction_events, 0);
             }
             if self.logical_arms.has_register_reads() {
-                let (mut reads, _) = self.project_register_reads(None);
+                let (mut reads, _) = self.project_register_reads(None, None);
                 let mut owners = self.logical_arms.group_events(None).enumerate();
                 self.transaction_events.retain(|_| {
                     let (index, (_, _, read)) = owners.next().unwrap();
@@ -830,7 +830,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut events = Vec::new();
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
         let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
-        let (mut reads, inspected) = self.project_register_reads(Some(arm));
+        let (mut reads, inspected) = self.project_register_reads(Some(arm), None);
         scan.items = inspected + self.transaction_events.len();
         for (index, ((event, guard), (selected, owner))) in self
             .transaction_events
@@ -921,6 +921,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn project_register_reads(
         &self,
         arm: Option<LogicalArm>,
+        memo_start: Option<usize>,
     ) -> (HashMap<usize, Option<Arc<EventGuard>>>, usize) {
         let mut reads = RegisterReadCandidates::new();
         let mut projected = HashMap::<usize, Option<Arc<EventGuard>>>::new();
@@ -933,7 +934,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .zip(&self.transaction_event_guards)
             .zip(self.logical_arms.group_owners(arm))
             .enumerate()
+            .skip(memo_start.unwrap_or(0))
         {
+            if memo_start.is_some() && crate::executor::program_control::stopping() {
+                break;
+            }
             let Some(occurrence) = owner.register_read else {
                 // 首次读取前的定义对所有候选位置都可见。
                 if !reads.is_empty() && owner.is_smt() {
@@ -946,6 +951,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 continue;
             };
+            // 调用备忘录的候选位置来自本次调用的可见读取。
+            if memo_start.is_some() && !selected {
+                continue;
+            }
             let entry = RegisterReadSelection::at(&mut reads, event, occurrence, index);
             if !selected {
                 continue;
@@ -959,6 +968,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 });
             let can_share = guard_available
                 && timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
+                    if memo_start.is_some() && crate::executor::program_control::stopping() {
+                        return false;
+                    }
                     let other = projected.get(previous).unwrap_or(&self.transaction_event_guards[*previous]).as_ref();
                     match (guard, other) {
                         (Some(guard), Some(other)) => {
@@ -978,7 +990,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             timeline.insert(position);
             entry.selected = Some(position);
         }
-        (projected, self.transaction_events.len())
+        (projected, self.transaction_events.len() - memo_start.unwrap_or(0))
     }
 
     /// 在排除正常域之前，冻结当前臂的前缀和完整到达条件。

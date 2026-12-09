@@ -1,6 +1,7 @@
 // --- TOML
 // title = "只读调用复用符号值和寄存器读取"
 // intent = "相同实参连续调用两次，再写入所读寄存器并调用第三次。"
+// threads = 1 # 本场景固定验证未派发远端臂时的缓存命中。
 // inputs = { path_x = 2 }
 // register_reads = { R = 3 }
 // report_native_checks = { line = 27, count = 1 }
@@ -21,7 +22,6 @@ $include <prelude.sail>
 register R : bits(2)
 register path_x : bits(2)
 register out_value : bits(6)
-
 function readonly_pick(mask : bits(2)) -> bits(2) = {
   let value = R;
   let result = if value == 0b00 then xor_vec(value, mask) else xor_vec(value, 0b11); // @fork select-result
