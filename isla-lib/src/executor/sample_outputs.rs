@@ -1,9 +1,12 @@
 //! 共享完整样本的可组合输出后端；增量保存实际模型状态，不离线猜测未测试位。
 use super::*;
 use crate::config::{SampleOutputConfig, SampleOutputFormat};
+use crate::executor::program_control::StopListener;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
 #[path = "sample_binary.rs"]
 mod binary;
@@ -16,12 +19,18 @@ pub use budget::minimum_streaming_bytes;
 pub struct SampleOutputs {
     backends: Vec<SampleBackend>,
     budget: Option<std::sync::Arc<Mutex<budget::BudgetWriter>>>,
-    monitor: Option<(std::sync::mpsc::Sender<()>, Mutex<Option<std::thread::JoinHandle<()>>>)>,
+    monitor: Mutex<Option<ProgressMonitor>>,
     summary_path: Option<PathBuf>,
     next_sample: AtomicU64,
     next_path: AtomicU64,
     single_representatives: std::sync::atomic::AtomicBool,
     first_sample: u64,
+}
+
+struct ProgressMonitor {
+    stop: mpsc::Sender<()>,
+    thread: thread::JoinHandle<()>,
+    listener: Option<StopListener>,
 }
 
 /// 所有后端接收同一份已物化完整样本；不会各自查询 Z3 或另选代表模型。
@@ -94,7 +103,7 @@ impl SampleOutputs {
         Self {
             backends,
             budget: None,
-            monitor: None,
+            monitor: Mutex::new(None),
             summary_path: None,
             next_sample: AtomicU64::new(next),
             next_path: AtomicU64::new(0),
@@ -110,18 +119,23 @@ impl SampleOutputs {
         let writer = std::sync::Arc::new(Mutex::new(budget::BudgetWriter::open(path, limit)));
         let progress = writer.clone();
         let stop_file = path.with_extension("stop");
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let monitor = std::thread::spawn(move || {
-            while receiver.recv_timeout(std::time::Duration::from_secs(60))
-                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
+        let (stop, receiver) = mpsc::channel();
+        let listener = StopListener::if_active({
+            let stop = stop.clone();
+            move || {
+                // 正常收尾可能已关闭接收端。
+                let _ = stop.send(());
+            }
+        });
+        let thread = thread::spawn(move || {
+            while receiver.recv_timeout(std::time::Duration::from_secs(60)) == Err(mpsc::RecvTimeoutError::Timeout) {
                 progress.lock().unwrap().poll_progress(&stop_file);
             }
         });
         Self {
             backends: Vec::new(),
             budget: Some(writer),
-            monitor: Some((sender, Mutex::new(Some(monitor)))),
+            monitor: Mutex::new(Some(ProgressMonitor { stop, thread, listener })),
             summary_path: Some(path.with_extension("summary.json")),
             next_sample: AtomicU64::new(0),
             next_path: AtomicU64::new(0),
@@ -258,9 +272,10 @@ impl SampleOutputs {
     }
 
     pub fn finish(&self) {
-        if let Some((sender, monitor)) = &self.monitor {
-            sender.send(()).unwrap();
-            monitor.lock().unwrap().take().unwrap().join().unwrap();
+        if let Some(monitor) = self.monitor.lock().unwrap().take() {
+            drop(monitor.listener);
+            drop(monitor.stop);
+            monitor.thread.join().unwrap();
         }
         if let Some(writer) = &self.budget {
             let report = writer.lock().unwrap().finish();
@@ -379,6 +394,39 @@ fn difference(base: &Value, value: &Value, path: &str, delta: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_progress_exits_on_program_stop() {
+        use crate::executor::program_control::{ProgramControl, StopListener};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        if !crate::run_in_test_process(concat!(module_path!(), "::streaming_progress_exits_on_program_stop")) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("isla-stream-stop-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _control = ProgramControl::install();
+        let outputs = SampleOutputs::open_streaming(&dir.join("samples.bin"), None);
+        let (notified, notification) = mpsc::channel();
+        let _other = StopListener::new(move || notified.send(()).unwrap());
+        let monitor = outputs.monitor.lock().unwrap().take().unwrap();
+        let (finished, completion) = mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            monitor.thread.join().unwrap();
+            finished.send(()).unwrap();
+        });
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        notification.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stopped = completion.recv_timeout(Duration::from_secs(2));
+        if stopped.is_err() {
+            monitor.stop.send(()).unwrap();
+        }
+        watcher.join().unwrap();
+        assert_eq!(stopped, Ok(()));
+        outputs.finish();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn outputs_单代表规范文件不依赖路径和类的追加顺序() {

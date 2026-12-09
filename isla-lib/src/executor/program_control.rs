@@ -1,8 +1,9 @@
 //! solve-state 的整场墙钟与进程信号。
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const INACTIVE: i32 = -2;
@@ -11,7 +12,9 @@ const RUNNING: i32 = 0;
 static STATE: AtomicI32 = AtomicI32::new(INACTIVE);
 static NOTIFICATION: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
 static NOTIFY_FD: AtomicI32 = AtomicI32::new(-1);
-static LISTENING: AtomicBool = AtomicBool::new(false);
+type StopCallback = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+static STOP_CALLBACKS: Mutex<BTreeMap<usize, StopCallback>> = Mutex::new(BTreeMap::new());
+static NEXT_LISTENER: AtomicUsize = AtomicUsize::new(0);
 
 // 两端在进程期内保持打开，信号处理器只用非阻塞 write 唤醒读端。
 // 写满意味着已有通知。监听线程以 STATE 为准，忽略先前留下的字节。
@@ -61,14 +64,49 @@ pub fn reason() -> Option<&'static str> {
 }
 
 pub struct StopListener {
-    done: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    id: usize,
+    callback: StopCallback,
 }
 
 impl StopListener {
     pub fn new(on_stop: impl FnOnce() + Send + 'static) -> Self {
-        assert!(active());
-        assert!(!LISTENING.swap(true, Ordering::SeqCst), "只能登记一个进程停止监听者");
+        Self::if_active(on_stop).expect("进程停止监听需要已安装的程序控制器")
+    }
+
+    pub(crate) fn if_active(on_stop: impl FnOnce() + Send + 'static) -> Option<Self> {
+        let mut callbacks = STOP_CALLBACKS.lock().unwrap();
+        if !active() {
+            return None;
+        }
+        let id = NEXT_LISTENER
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+            .expect("进程停止监听编号溢出");
+        let callback: StopCallback = Arc::new(Mutex::new(Some(Box::new(on_stop))));
+        if reason().is_some() {
+            drop(callbacks);
+            callback.lock().unwrap().take().unwrap()();
+        } else {
+            assert!(callbacks.insert(id, Arc::clone(&callback)).is_none());
+        }
+        Some(Self { id, callback })
+    }
+}
+
+impl Drop for StopListener {
+    fn drop(&mut self) {
+        STOP_CALLBACKS.lock().unwrap().remove(&self.id);
+        // 分发线程可能已取走登记项。清除尚未执行的回调，或等待已经开始的回调结束。
+        self.callback.lock().unwrap().take();
+    }
+}
+
+struct StopDispatcher {
+    done: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl StopDispatcher {
+    fn new() -> Self {
         let (reader, writer) = NOTIFICATION.get_or_init(|| {
             let (reader, writer) = UnixStream::pair().expect("创建进程停止通知套接字失败");
             writer.set_nonblocking(true).expect("设置进程停止通知为非阻塞失败");
@@ -80,9 +118,17 @@ impl StopListener {
         let thread = std::thread::spawn(move || {
             let mut reader = reader;
             let mut bytes = [0; 64];
-            while !listening_done.load(Ordering::SeqCst) {
+            loop {
                 if reason().is_some() {
-                    on_stop();
+                    let callbacks = std::mem::take(&mut *STOP_CALLBACKS.lock().unwrap());
+                    for callback in callbacks.into_values() {
+                        if let Some(on_stop) = callback.lock().unwrap().take() {
+                            on_stop();
+                        }
+                    }
+                    break;
+                }
+                if listening_done.load(Ordering::SeqCst) {
                     break;
                 }
                 match reader.read(&mut bytes) {
@@ -93,16 +139,13 @@ impl StopListener {
                 }
             }
         });
-        Self { done, thread: Some(thread) }
+        Self { done, thread }
     }
-}
 
-impl Drop for StopListener {
-    fn drop(&mut self) {
+    fn close(self) {
         self.done.store(true, Ordering::SeqCst);
         notify_stop_listener();
-        self.thread.take().unwrap().join().expect("进程停止监听线程异常退出");
-        LISTENING.store(false, Ordering::SeqCst);
+        self.thread.join().expect("进程停止监听线程异常退出");
     }
 }
 
@@ -149,6 +192,7 @@ pub(crate) fn interrupted() -> bool {
 pub struct ProgramControl {
     previous: Vec<(i32, libc::sigaction)>,
     timer: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    dispatcher: Option<StopDispatcher>,
 }
 
 impl ProgramControl {
@@ -166,7 +210,7 @@ impl ProgramControl {
                 previous.push((signal, old));
             }
         }
-        Self { previous, timer: None }
+        Self { previous, timer: None, dispatcher: Some(StopDispatcher::new()) }
     }
 
     pub fn set_timeout(&mut self, start: Instant, limit: Duration) {
@@ -204,9 +248,12 @@ impl Drop for ProgramControl {
             drop(stop);
             thread.join().unwrap();
         }
+        self.dispatcher.take().unwrap().close();
         for (signal, previous) in &self.previous {
             unsafe { assert_eq!(libc::sigaction(*signal, previous, std::ptr::null_mut()), 0) };
         }
+        let mut callbacks = STOP_CALLBACKS.lock().unwrap();
         STATE.store(INACTIVE, Ordering::Relaxed);
+        callbacks.clear();
     }
 }
