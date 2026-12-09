@@ -1,5 +1,5 @@
 use super::*;
-use crate::isarch::isa::riscv::{Access, EntryMode, PagingExtension, PagingIsa, RiscvReplayConfig as Platform};
+use crate::isarch::isa::riscv::{PagingExtension, PagingIsa, RiscvReplayConfig as Platform};
 use isla_lib::executor::samples::MemoryCell;
 
 fn bits(value: u64, width: usize) -> Value {
@@ -37,6 +37,7 @@ fn sample(mode: u64, va: u64, ptes_and_data: &[(u64, u64)], exception: Option<&s
         class_id: Some(0),
         truncated: false,
         pre_registers: BTreeMap::from([
+            ("$encoding".into(), bits(0xff80b103, 32)),
             (
                 "$instruction".into(),
                 json!({"ctor":"LOAD","value":{"struct":{
@@ -70,16 +71,32 @@ fn sample(mode: u64, va: u64, ptes_and_data: &[(u64, u64)], exception: Option<&s
 }
 
 fn platform() -> Platform {
-    serde_json::from_value(json!({
-        "regions":[{"base":0x100000_u64,"size":0x20000_u64,"kind":"ram"}],
-        "harness":{"reserved":[0x100000_u64,0x101000_u64],"leaf_ppn_bits":36},
-        "isa":{
-            "standard_paging":true,"svrsw60t59b":true,"nonleaf_reserved":null,
-            "svnapot":null,"svpbmt":null,"svadu":false
-        },
-        "csr_init":{},"isla":{}
-    }))
-    .unwrap()
+    let architecture: toml::Value = toml::from_str(
+        r#"
+[const_primops]
+sys_pmp_count = 0
+sys_pmp_grain = 0
+plat_enable_misaligned_access = true
+
+[[pma_regions]]
+name = "ram"
+base = "0x100000"
+size = "0x20000"
+attr = "ram"
+"#,
+    )
+    .unwrap();
+    let harness = toml::from_str(
+        r#"
+reserved = ["0x100000", "0x101000"]
+leaf_ppn_bits = 36
+[paging]
+standard_paging = true
+svrsw60t59b = true
+"#,
+    )
+    .unwrap();
+    Riscv64Isa::replay_config(&architecture, &harness).unwrap()
 }
 
 #[test]
@@ -200,19 +217,6 @@ fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
 }
 
 #[test]
-fn extract_accepts_load_width_serialized_as_bitvector() {
-    let identity = Feature::example("load-width-bits", "").identity;
-    let mut sample = sample(8, 0x8000_0000, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
-    sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"]["tuple#%bv12_%bv5_%bv5_%bool_%i644"] =
-        bits(4, 64);
-
-    let feature = extract(&sample, &identity, &Riscv64Isa::new());
-
-    assert_eq!(feature.potential, 66);
-    assert!(feature.buckets.contains(r#"[2,"V",1]"#));
-}
-
-#[test]
 fn extract_skips_reserved_satp_mode() {
     let identity = Feature::example("reserved-satp", "").identity;
     let sample = sample(1, 0x8000_0000, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
@@ -223,38 +227,18 @@ fn extract_skips_reserved_satp_mode() {
     assert!(feature.buckets.is_empty());
 }
 
-fn set_scalar_instruction(sample: &mut Sample, access: Access, width: u64) {
-    let (ctor, fields) = match access {
-        Access::Load => (
-            "LOAD",
-            json!({
-                "tuple#%bv12_%bv5_%bv5_%bool_%i640":bits(0xff8, 12),
-                "tuple#%bv12_%bv5_%bv5_%bool_%i641":bits(1, 5),
-                "tuple#%bv12_%bv5_%bv5_%bool_%i642":bits(2, 5),
-                "tuple#%bv12_%bv5_%bv5_%bool_%i643":{"bool":false},
-                "tuple#%bv12_%bv5_%bv5_%bool_%i644":{"i64":width.to_string()},
-            }),
-        ),
-        Access::Store => (
-            "STORE",
-            json!({
-                "tuple#%bv12_%bv5_%bv5_%i640":bits(0xff8, 12),
-                "tuple#%bv12_%bv5_%bv5_%i641":bits(2, 5),
-                "tuple#%bv12_%bv5_%bv5_%i642":bits(1, 5),
-                "tuple#%bv12_%bv5_%bv5_%i643":{"i64":width.to_string()},
-            }),
-        ),
-        Access::Vector => unreachable!("此夹具仅构造标量访存样本"),
-    };
-    sample.pre_registers.insert("$instruction".into(), json!({"ctor":ctor,"value":{"struct":fields}}));
+fn set_scalar_instruction(sample: &mut Sample, store: bool) {
+    // sw x2, -8(x1) 或 lw x2, -8(x1)。
+    let encoding = if store { 0xfe20ac23 } else { 0xff80a103 };
+    sample.pre_registers.insert("$encoding".into(), bits(encoding, 32));
 }
 
 #[test]
 fn extract_keeps_pte_buckets_for_naturally_aligned_lw_and_sw() {
     let identity = Feature::example("natural", "").identity;
-    for access in [Access::Load, Access::Store] {
+    for access in [false, true] {
         let mut sample = sample(8, 0x8000_0004, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
-        set_scalar_instruction(&mut sample, access, 4);
+        set_scalar_instruction(&mut sample, access);
         let feature = extract(&sample, &identity, &Riscv64Isa::new());
         assert_eq!(feature.potential, 66, "{access:?}");
         assert!(feature.buckets.contains(r#"[2,"V",1]"#), "{access:?}");
@@ -265,7 +249,7 @@ fn extract_keeps_pte_buckets_for_naturally_aligned_lw_and_sw() {
 fn extract_keeps_pte_buckets_for_unaligned_lw() {
     let identity = Feature::example("unaligned", "").identity;
     let mut sample = sample(8, 0x8000_0006, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
-    set_scalar_instruction(&mut sample, Access::Load, 4);
+    set_scalar_instruction(&mut sample, false);
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
     assert_eq!(feature.potential, 66);
     assert!(feature.buckets.contains(r#"[2,"V",1]"#));
@@ -274,9 +258,9 @@ fn extract_keeps_pte_buckets_for_unaligned_lw() {
 #[test]
 fn extract_misaligned_fault_without_root_pte_is_empty() {
     let identity = Feature::example("misaligned", "").identity;
-    for (access, exception) in [(Access::Load, "E_Load_Addr_Align"), (Access::Store, "E_SAMO_Addr_Align")] {
+    for (access, exception) in [(false, "E_Load_Addr_Align"), (true, "E_SAMO_Addr_Align")] {
         let mut sample = sample(8, 0x8000_0000, &[], Some(exception));
-        set_scalar_instruction(&mut sample, access, 4);
+        set_scalar_instruction(&mut sample, access);
         let feature = extract(&sample, &identity, &Riscv64Isa::new());
         assert_eq!(feature.potential, 0, "{access:?}");
         assert!(feature.buckets.is_empty(), "{access:?}");
@@ -296,13 +280,13 @@ fn extract_uses_platform_isa_ram_and_reserved_window() {
     sample.pre_registers.insert("satp".into(), bits((8 << 60) | 0x102, 64));
     sample.pre_registers.remove("pma_regions");
 
-    let reserved = extract(&sample, &identity, &Riscv64Isa::with_replay(platform.clone(), EntryMode::Mprv));
+    let reserved = extract(&sample, &identity, &Riscv64Isa::with_replay(platform.clone()));
     assert_eq!(reserved.potential, 136);
     assert!(reserved.buckets.contains(r#"[1,"PPN","harness"]"#));
 
     sample.pre_memory.truncate(8);
     sample.pre_memory.extend(word(0x0010_3000, (0x0010_4000 >> 2) | 0x9));
-    let ram = extract(&sample, &identity, &Riscv64Isa::with_replay(platform.clone(), EntryMode::Mprv));
+    let ram = extract(&sample, &identity, &Riscv64Isa::with_replay(platform.clone()));
     assert_eq!(ram.potential, 136);
     assert!(ram.buckets.contains(r#"[1,"PPN","ram"]"#));
 }
@@ -321,7 +305,7 @@ fn extract_records_tail_page_pte_buckets_for_cross_page_access() {
         ],
         Some("E_Load_Page_Fault"),
     );
-    set_scalar_instruction(&mut sample, Access::Load, 4);
+    set_scalar_instruction(&mut sample, false);
     sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = bits(0x8000_1000, 64);
 
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
@@ -345,7 +329,7 @@ fn extract_stops_before_tail_page_when_first_page_faults() {
         ],
         Some("E_Load_Page_Fault"),
     );
-    set_scalar_instruction(&mut sample, Access::Load, 4);
+    set_scalar_instruction(&mut sample, false);
 
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
 
@@ -358,7 +342,7 @@ fn extract_stops_before_tail_page_when_first_page_faults() {
 fn extract_wraps_tail_page_after_highest_virtual_address() {
     let identity = Feature::example("highest-page", "").identity;
     let mut sample = sample(10, u64::MAX, &[(0x8020_0ff8, 0x9), (0x8020_0000, 0xb)], Some("E_Load_Page_Fault"));
-    set_scalar_instruction(&mut sample, Access::Load, 4);
+    set_scalar_instruction(&mut sample, false);
     sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = bits(0, 64);
 
     let feature = extract(&sample, &identity, &Riscv64Isa::new());

@@ -1,7 +1,7 @@
 //! 用于共享的 RISC-V 前态、指令编码与覆盖提取。
 use super::{
-    ExpectedOutcome, FeedbackExtractor, IsaSystemState, LowerError, LoweredCase, MemoryWrite, SampleCodec,
-    ValueCoverage,
+    CaseGenerationError, ExpectedOutcome, FeedbackExtractor, GeneratedCase, IsaSystemState, MemoryWrite, Privilege,
+    RegInit, SampleCodec, ValueCoverage,
 };
 use isla_lib::{
     bitvector::{b64::B64, BV},
@@ -16,9 +16,8 @@ mod coverage;
 pub mod pma;
 mod pte;
 pub(crate) mod sample;
-mod vector;
+pub(crate) mod vector;
 pub use pte::RiscvPte;
-pub use sample::memory_cause;
 pub(in crate::isarch) use sample::PmpEntry;
 pub use sample::{Harness, PagingExtension, PagingIsa, Pmp, Region, RiscvReplayConfig};
 
@@ -29,38 +28,10 @@ pub enum EntryMode {
     S,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Access {
-    Load,
-    Store,
-    Vector,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Instruction {
-    pub access: Access,
-    #[serde(skip_serializing_if = "is_eight")]
-    pub width: u64,
-    #[serde(skip_serializing_if = "is_false")]
-    pub unsigned: bool,
-    pub offset: i16,
-    pub base: u8,
-    pub register: u8,
-    pub word: u32,
-    pub assembly: String,
-}
-
-fn is_eight(width: &u64) -> bool {
-    *width == 8
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RiscvVectorState {
+    pub vcsr: u64,
+    pub vlen_bits: u32,
     pub vstart: u64,
     pub vtype: u64,
     pub vl: u64,
@@ -74,7 +45,13 @@ pub struct RiscvSystemState {
     pub status: u64,
     pub menvcfg: u64,
     pub(crate) pmp_entries: Vec<PmpEntry>,
-    pub instruction: Instruction,
+    pub pc: u64,
+    pub privilege: Privilege,
+    pub registers: RegInit,
+    pub floating: RegInit,
+    pub csrs: RegInit,
+    pub post_values: BTreeMap<String, Value>,
+    pub(crate) scalar_access: Option<sample::ScalarAccess>,
     pub vector: Option<RiscvVectorState>,
     pub pte_addresses: Vec<u64>,
     pub pte_levels: Vec<usize>,
@@ -83,7 +60,7 @@ pub struct RiscvSystemState {
 
 #[derive(Default, Debug)]
 pub struct Riscv64Isa {
-    replay: Option<(Arc<RiscvReplayConfig>, EntryMode)>,
+    replay: Option<Arc<RiscvReplayConfig>>,
 }
 
 impl Riscv64Isa {
@@ -91,19 +68,16 @@ impl Riscv64Isa {
         Self { replay: None }
     }
 
-    pub fn replay_config(
-        architecture: &toml::Value,
-        harness: &toml::Value,
-    ) -> Result<(RiscvReplayConfig, EntryMode), String> {
+    pub fn replay_config(architecture: &toml::Value, harness: &toml::Value) -> Result<RiscvReplayConfig, String> {
         #[derive(Deserialize)]
         struct RiscvHarness {
             reserved: [toml::Value; 2],
             payload_addr: Option<toml::Value>,
-            leaf_ppn_bits: u32,
+            leaf_ppn_bits: Option<u32>,
             vlen_bits: Option<u32>,
-            pmp_address_bits: u8,
-            entry_mode: EntryMode,
-            paging: PagingIsa,
+            pmp_address_bits: Option<u8>,
+            paging: Option<PagingIsa>,
+            #[serde(default)]
             csr_init: Value,
         }
         let harness: RiscvHarness =
@@ -118,12 +92,8 @@ impl Riscv64Isa {
             .as_ref()
             .map(|address| parse_u64_value(address, "platform.harness.payload_addr"))
             .transpose()?;
-        let layout = Harness {
-            reserved,
-            payload_addr,
-            leaf_ppn_bits: Some(harness.leaf_ppn_bits),
-            vlen_bits: harness.vlen_bits,
-        };
+        let layout =
+            Harness { reserved, payload_addr, leaf_ppn_bits: harness.leaf_ppn_bits, vlen_bits: harness.vlen_bits };
         layout.validate_payload_addr()?;
         if let Some(address) = payload_addr {
             let pc = architecture
@@ -146,14 +116,7 @@ impl Riscv64Isa {
                 let pma::PmaSize::Concrete(size) = region.size else {
                     return Err(format!("回放要求 PMA 区域 {} 的大小为具体值", region.name));
                 };
-                let kind = if region.attributes.readable && region.attributes.writable && region.attributes.cacheable {
-                    "ram"
-                } else if region.attributes.readable || region.attributes.writable || region.attributes.executable {
-                    "device"
-                } else {
-                    "hole"
-                };
-                Ok(Region { base: region.base, size, kind: kind.into() })
+                Ok(Region { base: region.base, size, attributes: region.attributes })
             })
             .collect::<Result<_, String>>()?;
         let primops = architecture.get("const_primops").ok_or("RISC-V 回放需要 [const_primops]")?;
@@ -172,38 +135,39 @@ impl Riscv64Isa {
             .get("plat_enable_misaligned_access")
             .and_then(toml::Value::as_bool)
             .ok_or("plat_enable_misaligned_access 必须为布尔值")?;
-        Ok((
-            RiscvReplayConfig {
-                regions,
-                harness: layout,
-                pmp: Pmp { entries, address_bits: harness.pmp_address_bits, grain },
-                isa: harness.paging,
-                csr_init: harness.csr_init,
-                isla: Value::Null,
-                misaligned_access,
-            },
-            harness.entry_mode,
-        ))
+        let pmp = match harness.pmp_address_bits {
+            Some(address_bits) => Some(Pmp { entries, address_bits, grain }),
+            None if entries == 0 => None,
+            None => return Err("启用 PMP 的平台必须声明 pmp_address_bits".into()),
+        };
+        Ok(RiscvReplayConfig {
+            regions,
+            harness: layout,
+            pmp,
+            paging: harness.paging,
+            csr_init: harness.csr_init,
+            misaligned_access,
+        })
     }
 
-    pub fn with_replay(config: RiscvReplayConfig, mode: EntryMode) -> Self {
-        Self { replay: Some((Arc::new(config), mode)) }
+    pub fn with_replay(config: RiscvReplayConfig) -> Self {
+        Self { replay: Some(Arc::new(config)) }
     }
 }
 
 impl SampleCodec for Riscv64Isa {
-    fn lower(&self, sample: &Sample) -> Result<LoweredCase, LowerError> {
-        let (config, mode) = self.replay.as_ref().expect("降低测试样本需要 RISC-V 回放配置");
-        sample::prepare(sample, config, *mode)
+    fn generate_case(&self, sample: &Sample) -> Result<GeneratedCase, CaseGenerationError> {
+        let config = self.replay.as_ref().expect("生成 case 需要 RISC-V 回放配置");
+        sample::generate_case(sample, config)
     }
 
-    fn expected_cause(&self, result: &Value) -> Option<u64> {
-        memory_cause(result)
+    fn expected_outcome(&self, sample: &Sample) -> Result<ExpectedOutcome, CaseGenerationError> {
+        sample::expected_outcome(sample)
     }
 }
 
 impl FeedbackExtractor for Riscv64Isa {
     fn extract_coverage(&self, sample: &Sample) -> ValueCoverage {
-        coverage::extract(sample, self.replay.as_ref().map(|(config, _)| config.as_ref()))
+        coverage::extract(sample, self.replay.as_deref())
     }
 }

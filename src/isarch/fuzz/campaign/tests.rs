@@ -481,7 +481,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
 
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (mut hardware, submissions) = DifftestExecutor::with_mock_observations(observations);
-    results.receive_hardware(&options, &[identity], &schedule, &mut hardware, &isa, prepared, 1);
+    results.receive_hardware(&options, &[identity], &schedule, &mut hardware, prepared, 1);
     drop(hardware);
     assert_eq!(
         submissions.into_iter().map(|(index, sample)| (index, sample.sample_id)).collect::<Vec<_>>(),
@@ -507,8 +507,9 @@ fn root_cause_groups_merge_distinct_pte_keys() {
         "leaf_level":2,"leaf_rsw60t59b_nonzero":true,"leaf_pa_region":"hole"});
     let mut results = DifftestResults::default();
     for pte in ["0x0123456789abcdef", "0xfedcba9876543210"] {
-        let observed = json!({"mismatch":{"group_key":{"ptes":[{"value":pte}]},"root_cause_key":key}});
-        results.record_root_cause_group(&observed, 7, false);
+        let mut verdict = super::super::platform::MismatchVerdict { group_key: key.clone(), ..Default::default() };
+        verdict.details.insert("ptes".into(), json!([{"value":pte}]));
+        results.record_root_cause_group(&verdict, 7);
     }
     assert_eq!(results.groups.len(), 0);
     assert_eq!(results.root_cause_groups.len(), 1);
@@ -573,7 +574,9 @@ fn corpus_lineage_groups_known_bug_seed_entry_and_children() {
         identity: identity.clone(),
         buckets: ["known".into()].into_iter().collect(),
         potential: 2,
-        mismatch: Some(json!({"mismatch_category":"known_bug","infrastructure":false,"duplicate":false})),
+        mismatch: Some(
+            json!({"mismatch_category":"known_bug","infrastructure":false,"observation":{"status":{"kind":"completed"}},"duplicate":false}),
+        ),
     };
     record_child_lineage(&mut schedule, Some((0, 0)), Some(&known_bug));
     schedule.coverage.observe(0, &known_bug);
@@ -581,7 +584,9 @@ fn corpus_lineage_groups_known_bug_seed_entry_and_children() {
         identity: identity.clone(),
         buckets: ["unknown".into()].into_iter().collect(),
         potential: 2,
-        mismatch: Some(json!({"mismatch_category":"unknown","infrastructure":false,"duplicate":false})),
+        mismatch: Some(
+            json!({"mismatch_category":"unknown","infrastructure":false,"observation":{"status":{"kind":"completed"}},"duplicate":false}),
+        ),
     };
     record_child_lineage(&mut schedule, Some((0, 0)), Some(&new_disagreement));
     schedule.coverage.observe(1, &new_disagreement);
@@ -662,7 +667,7 @@ fn rule_counts_include_known_bug_under_all_policies() {
     for (policy, filtered) in [("filter", true), ("guide", false), ("seed", false)] {
         results.record_finding(&json!({
             "mismatch_category":"known_bug","known_bug_policy":policy,"filtered":filtered,
-            "duplicate":false,"infrastructure":false,"rule_id":"R-XS-001"
+            "duplicate":false,"infrastructure":false,"observation":{"status":{"kind":"completed"}},"rule_id":"R-XS-001"
         }));
     }
     assert_eq!(results.rules["R-XS-001"], 3);
@@ -717,6 +722,7 @@ impl Executor for TestModel<'_> {
             } else {
                 self.fast_result.clone().unwrap_or_else(|| self.result.clone())
             };
+            sample.post_memory.clone_from(&sample.pre_memory);
             self.rows.push((index, Some(json!({"sample":sample,"path_signature":123,"guard_vector":""}))));
         }
     }
@@ -774,6 +780,89 @@ fn campaign_certify_all_compares_fast_and_certified_results() {
     check_hardware_campaign(None, 1, None, 1, false, KnownBugPolicy::Filter, true, true);
 }
 
+struct MockCampaignRunner {
+    worker: std::path::PathBuf,
+    policy: KnownBugPolicy,
+}
+
+impl super::super::platform::PlatformRunner for MockCampaignRunner {
+    fn emit_case(
+        &self,
+        _: &crate::isarch::isa::GeneratedCase,
+    ) -> Result<super::super::platform::runners::PreparedCase, crate::isarch::isa::CaseGenerationError> {
+        Ok(super::super::platform::runners::PreparedCase {
+            assembly: ".text\n.globl _start\n_start: nop\n".into(),
+            linker: "ENTRY(_start)\nSECTIONS { .text 0x80000000 : { *(.text) } }\n".into(),
+            linker_name: "test.ld",
+            gcc_flags: &[],
+        })
+    }
+
+    fn verify_elf(
+        &self,
+        _: &super::super::platform::runners::BuiltArtifact,
+        _: &crate::isarch::isa::GeneratedCase,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn execute(
+        &self,
+        sample: &Sample,
+        case: &crate::isarch::isa::GeneratedCase,
+        _: &super::super::platform::runners::BuiltArtifact,
+        directory: &Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<super::super::platform::runners::ExecutionResult, String> {
+        use super::super::platform::{
+            observation::{MismatchCategory, ObservedSideOutcome, RunStatus},
+            runners::{process::run_command, ExecutionResult},
+            DifftestObservation, SideObservation,
+        };
+        let log_path = directory.join("emu.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut command = std::process::Command::new("python3");
+        command
+            .arg(&self.worker)
+            .arg(sample.sample_id.to_string())
+            .current_dir(directory)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let outcome = run_command(&mut command, Some(stop), Duration::from_secs(8))?;
+        let trap = |name, cause, tval| {
+            SideObservation::new(
+                name,
+                ObservedSideOutcome::SyncTrap { cause, tval, trap_priv: None, source_priv: None },
+            )
+        };
+        let (dut, reference, bucket, status) = if outcome.cancelled {
+            let side = |name| SideObservation::unobserved(name, "execute", "批次取消");
+            (side("DUT"), side("REF"), "cancelled", RunStatus::Cancelled)
+        } else {
+            assert_eq!(outcome.code(), Some(7));
+            (trap("DUT", 5, None), trap("REF", 13, Some(0x20000000)), "dut!=ref", RunStatus::Completed)
+        };
+        let mut observation = DifftestObservation::from_sides(
+            sample.sample_id,
+            bucket.into(),
+            Some(&case.expected),
+            dut,
+            reference,
+            status,
+        );
+        if !outcome.cancelled && std::fs::read_to_string(directory.join("known.json")).unwrap() == "true" {
+            observation.mismatch.category = MismatchCategory::KnownBug;
+            observation.mismatch.filtered = self.policy == KnownBugPolicy::Filter;
+            observation.mismatch.rule_id = Some("R-XS-001".into());
+            observation.mismatch.details.insert("policy".into(), json!(self.policy));
+        }
+        observation.evidence = outcome.evidence().as_object().unwrap().clone();
+        observation.evidence.extend(json!({"phase":"execute","reason":"cause","log":log_path,"elf_sha256":"相同的测试程序","log_complete":true})
+            .as_object().unwrap().clone());
+        Ok(ExecutionResult { observation })
+    }
+}
+
 fn check_hardware_campaign(
     cancel: Option<&'static str>,
     threads: usize,
@@ -785,11 +874,11 @@ fn check_hardware_campaign(
     disagree_between_fast_and_certified: bool,
 ) {
     use super::super::{
-        difftest::Config as DifftestConfig,
+        golden_regression::certify_fixture,
         io,
-        options::{DifftestBackend, EmuHost},
-        TestcaseOptions,
+        platform::{Platform, PlatformConfig},
     };
+    use crate::isarch::isa::riscv::Riscv64Isa;
     let mut control = isla_lib::executor::program_control::ProgramControl::install();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("output/fuzz-unit/stream-{nonce}"));
@@ -797,14 +886,10 @@ fn check_hardware_campaign(
     let worker = output.join("fake.py");
     std::fs::write(
         &worker,
-        r#"import argparse,json,pathlib,signal,subprocess,sys,time
-p=argparse.ArgumentParser()
-for key in ['input','profile','lock','files','observer','output','timeout','compiler']:p.add_argument('--'+key)
-a=p.parse_args()
-d=pathlib.Path(a.output)
+        r#"import json,pathlib,signal,subprocess,sys,time
+d=pathlib.Path.cwd()
 root=d.parent.parent
-s=json.loads(pathlib.Path(a.input).read_text())
-i=s['sample_id']
+i=int(sys.argv[1])
 policy=(root/'policy').read_text()
 if (root/'stop').exists():
  signal.signal(signal.SIGTERM,signal.SIG_IGN)
@@ -815,18 +900,11 @@ if (root/'stop').exists():
  time.sleep(300)
 if i==0:
  while '"sample_id":2' not in (root/'difftest-results.jsonl').read_text():time.sleep(.01)
-log=d/'emu.log'
-log.write_text('标准输出\n标准错误\n')
-known=(i==1) if policy=='seed' else (i==2)
-row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consistent_side='nemu',
-         xs_cause=5,nemu_cause=13,phase='execute',returncode=7,command=[sys.argv[0]],log=str(log),
-         elf_sha256='相同的测试程序',mismatch=dict(filtered=known and policy=='filter',
-             category='known_bug' if known else 'unknown', policy=policy if known else None,
-             known_rule='xs_leaf_ppn_af_over_permission_pf' if known else None,
-             root_cause_key=dict(isla_cause=13,xs_cause=5,nemu_cause=13,isla_consistent_side='nemu',
-                 known_rule='xs_leaf_ppn_af_over_permission_pf' if known else None,
-                 leaf_level=2,leaf_rsw60t59b_nonzero=True,leaf_pa_region='hole')))
-(d/'result.json').write_text(json.dumps(row))
+print("标准输出",flush=True)
+print("标准错误",file=sys.stderr,flush=True)
+known=(i==1) if policy=="seed" else (i==2)
+(d/"known.json").write_text(json.dumps(known))
+sys.exit(7)
 "#,
     )
     .unwrap();
@@ -839,13 +917,21 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     if cancel.is_some() {
         std::fs::write(output.join("stop"), "").unwrap();
     }
-    let files = output.join("files.json");
-    io::write_json(&files, &json!({"emu":worker,"nemu":worker}));
     let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
     let mut parent: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
     for region in parent.pre_registers.get_mut("pma_regions").unwrap()["list"].as_array_mut().unwrap() {
         region["struct"]["attributes"]["struct"]["atomic_support"] = json!({"enum":"AMONone"});
     }
+    certify_fixture(&mut parent, 0x0000b103);
+    let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+    let config = Arc::new(PlatformConfig::load(&config_path, None).unwrap().unwrap());
+    let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    let platform = Platform::new(
+        config,
+        Arc::new(Riscv64Isa::with_replay(replay)),
+        Arc::new(MockCampaignRunner { worker, policy: known_bug_policy }),
+    )
+    .unwrap();
     parent.path_signature = 123;
     parent.class_id = Some(0);
     let mut witness = parent.clone();
@@ -874,23 +960,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         certify_all,
         feedback: true,
         known_bug_policy,
-        difftest: Some(Selection::Legacy(DifftestConfig {
-            backend: DifftestBackend::Python,
-            host: EmuHost::Local,
-            testcase: TestcaseOptions::default(),
-            max_cycles: Some(100_000),
-            worker,
-            profile: output.join("profile"),
-            lock: output.join("lock"),
-            files,
-            observer: output.join("observer"),
-            allowed_mismatches: None,
-            known_bugs: None,
-            known_bug_policy,
-            output: output.join("difftest"),
-            workers: 2,
-            timeout: Some(5),
-        })),
+        difftest: Some(Selection { platform: Arc::new(platform), workers: 2 }),
     };
     let identity =
         ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: String::new() };
@@ -939,7 +1009,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     let feedback = read_summary("feedback-summary.json");
     assert_eq!(feedback["mode"], "coverage");
     assert_eq!(feedback["initial"]["class_value_buckets"], 42);
-    assert_eq!(feedback["initial"]["classes"][0]["potential"], 198);
+    assert_eq!(feedback["initial"]["classes"][0]["potential"], 204);
     let expected_corpus_added = if cancel.is_some() {
         0
     } else if known_bug_policy == KnownBugPolicy::Seed {

@@ -102,6 +102,7 @@ impl Mutator for ReplayMutator {
                 MemoryCell { address: cell.address, value: Some(byte), bytes: 1 }
             })
             .collect();
+        changed.checks = Default::default();
         changed.post_registers.clear();
         changed.post_memory.clear();
         changed.result = Value::Null;
@@ -114,8 +115,11 @@ impl Mutator for ReplayMutator {
 
 pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>, Value) {
     if matches!(options.mode, Mode::JudgeOnly) {
-        let samples =
+        let mut samples =
             SampleChecker::load_judge_inputs(options.inputs.as_ref().unwrap()).expect("读取 mutant 失败").samples;
+        for sample in &mut samples {
+            sample.checks = Default::default();
+        }
         let records = samples
             .iter()
             .map(|s| json!({"sample_id":s.sample_id,"operator":"given","parent_corpus_entry":null,"changes":null}))
@@ -172,14 +176,25 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
             if isa_missing {
                 input["isa_state"]["fcsr"] = json!(parent.isa_state["fcsr"]);
             }
-            let mut stripped = input.clone();
-            if pre_missing {
-                stripped["pre_registers"].as_object_mut().unwrap().remove("fcsr");
+            // 旧记录缺少编码与入口 PC 时，从当前已认证父样本对齐。记录中已有值仍须一致。
+            for name in ["$encoding", "PC", "nextPC"] {
+                if let Some(value) = parent.pre_registers.get(name) {
+                    let registers = input["pre_registers"].as_object_mut().unwrap();
+                    assert_eq!(
+                        registers.entry(name).or_insert_with(|| value.clone()),
+                        value,
+                        "历史输入的 {name} 与父样本不同"
+                    );
+                }
+                if let Some(value) = parent.isa_state.get(name) {
+                    let registers = input["isa_state"].as_object_mut().unwrap();
+                    assert_eq!(
+                        registers.entry(name).or_insert_with(|| json!(value)),
+                        value,
+                        "历史展示值的 {name} 与父样本不同"
+                    );
+                }
             }
-            if isa_missing {
-                stripped["isa_state"].as_object_mut().unwrap().remove("fcsr");
-            }
-            assert_eq!(stripped, original, "补 fcsr 改变了其他输入");
             assert_eq!(input["pre_memory"], original["pre_memory"], "页表输入改变");
             patched += usize::from(pre_missing || isa_missing);
             let sample: Sample = serde_json::from_value(input).expect("历史输入不是 samples v1");
@@ -213,6 +228,6 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
     (
         samples,
         records,
-        json!({"mode":"replay-log","mutants":count,"fcsr_patched":patched,"only_fcsr_changed":true,"pre_memory_unchanged":true,"replayed_bytes_match":true}),
+        json!({"mode":"replay-log","mutants":count,"fcsr_patched":patched,"derived_prestate_aligned":true,"pre_memory_unchanged":true,"replayed_bytes_match":true}),
     )
 }

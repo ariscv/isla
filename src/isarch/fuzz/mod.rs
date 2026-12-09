@@ -17,7 +17,7 @@ pub mod testcase;
 mod traits;
 
 use isla_lib::executor::samples::{Sample, SampleChecker};
-pub use options::{KnownBugPolicy, Mode, Options, TestcaseOptions};
+pub use options::{KnownBugPolicy, Mode, Options};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};
@@ -87,7 +87,7 @@ impl Session {
                 "validity":"当前模型语义重新确认；来源哈希仅记录，不作为门槛"
             }),
         );
-        if let Some(difftest::Selection::Unified { platform, workers }) = &options.difftest {
+        if let Some(difftest::Selection { platform, workers }) = &options.difftest {
             let mut manifest = platform.manifest().clone();
             manifest["workers"] = serde_json::json!(workers);
             io::write_json(&options.output.join("run-manifest.json"), &manifest);

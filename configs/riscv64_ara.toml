@@ -89,6 +89,9 @@ executable = "hardware/build/verilator/Vara_tb_verilator"
 name = "Spike"
 executable = "install/riscv-isa-sim/bin/spike"
 
+[platform.runner_config]
+entry_mode = "mprv"
+
 [platform.harness]
 vlen_bits = 2048
 elen_bits = 64
@@ -98,19 +101,8 @@ ram_size = 0x01000000
 exit_address = 0xd0000000
 max_cycles = 2000000
 timeout_seconds = 120
-leaf_ppn_bits = 44
-pmp_address_bits = 54
-entry_mode = "mprv"
 
 [platform.harness.csr_init]
 medeleg = 0
 mstatus_mask = "0x20000"
 mstatus_value = "0x0"
-
-[platform.harness.paging]
-standard_paging = true
-svrsw60t59b = false
-nonleaf_reserved = true
-svnapot = { platform = false, model = false }
-svpbmt = { platform = false, model = false }
-svadu = false

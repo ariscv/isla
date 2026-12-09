@@ -5,13 +5,13 @@ pub mod runners;
 
 pub use config::{CliOverrides, PlatformConfig};
 pub use observation::{DifftestObservation, MismatchVerdict, SideObservation, SideStatus};
-pub(super) use runners::xiangshan::legacy;
 pub use runners::{PlatformRunner, RegisteredRunner};
 
 use self::runners::{build_elf, BuildTools};
-use super::{difftest::cancelled_requested, io};
-use crate::isarch::isa::{riscv::Riscv64Isa, Isa, LowerError};
+use super::{difftest::cancelled_requested, io, testcase::Generated};
+use crate::isarch::isa::{riscv::Riscv64Isa, CaseGenerationError, Isa};
 use isla_lib::executor::samples::Sample;
+use observation::RunStatus;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -34,9 +34,9 @@ impl IsaRegistry {
 
     fn with_builtins() -> Self {
         let mut registry = Self::default();
-        registry.register_fn("riscv64", |config, overrides| {
-            let (replay, mode) = Riscv64Isa::replay_config(&config.architecture, &config.harness)?;
-            Ok(Arc::new(Riscv64Isa::with_replay(replay, overrides.entry_mode.unwrap_or(mode))))
+        registry.register_fn("riscv64", |config, _| {
+            let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness)?;
+            Ok(Arc::new(Riscv64Isa::with_replay(replay)))
         });
         registry
     }
@@ -65,14 +65,14 @@ impl RunnerRegistry {
 }
 
 pub struct Platform {
-    config: Option<Arc<PlatformConfig>>,
+    config: Arc<PlatformConfig>,
     isa: Arc<dyn Isa>,
     runner: Arc<dyn PlatformRunner>,
     tools: BuildTools,
     dut_name: String,
     ref_name: String,
     rule_ids: Vec<String>,
-    manifest: Option<Value>,
+    manifest: Value,
 }
 
 impl std::fmt::Debug for Platform {
@@ -108,8 +108,8 @@ impl Platform {
             rule_ids,
             dut_name: config.dut.name.clone(),
             ref_name: config.reference.name.clone(),
-            config: Some(config),
-            manifest: Some(manifest),
+            config,
+            manifest,
         }
     }
 
@@ -140,7 +140,9 @@ impl Platform {
         manifest["overrides"] = json!({
             "compiler": overrides.compiler,
             "toolchain": overrides.toolchain,
-            "entry_mode": overrides.entry_mode,
+            "entry_mode": overrides.runner_entry_mode,
+            "observer": overrides.runner_observer,
+            "host": overrides.host,
             "max_cycles": overrides.max_cycles,
             "timeout": overrides.timeout,
             "known_bug_policy": overrides.known_bug_policy,
@@ -149,7 +151,7 @@ impl Platform {
     }
 
     pub fn config(&self) -> &PlatformConfig {
-        self.config.as_deref().expect("统一平台必须带有 TOML 配置")
+        &self.config
     }
 
     pub fn isa(&self) -> &dyn Isa {
@@ -161,7 +163,7 @@ impl Platform {
     }
 
     pub(super) fn manifest(&self) -> &Value {
-        self.manifest.as_ref().expect("统一平台必须带有运行快照")
+        &self.manifest
     }
 
     pub fn run_case(&self, output: &Path, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
@@ -169,43 +171,69 @@ impl Platform {
         let directory = output.join(format!("input-{index:06}"));
         std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
         let directory = directory.canonicalize().unwrap();
-        let failure = |bucket: &str, reason: String| {
+        let failure = |bucket: &str, phase: &str, reason: String, status, expected| {
             let mut observation = DifftestObservation::from_sides(
                 sample.sample_id,
                 bucket.into(),
-                None,
-                SideObservation { name: self.dut_name.clone(), cause: None },
-                SideObservation { name: self.ref_name.clone(), cause: None },
-                SideStatus::Unobserved,
-                MismatchVerdict::default(),
+                expected,
+                SideObservation::unobserved(&self.dut_name, phase, &reason),
+                SideObservation::unobserved(&self.ref_name, phase, &reason),
+                status,
             );
             observation.evidence.extend([
-                ("phase".into(), json!("worker")),
+                ("phase".into(), json!(phase)),
                 ("reason".into(), json!(reason)),
                 ("elf_sha256".into(), Value::Null),
             ]);
-            serde_json::to_value(observation).expect("观测必须能写成 JSON")
+            observation
         };
-        let result = if stop.load(Ordering::SeqCst) || cancelled_requested() {
-            failure("cancelled", "批次已取消".into())
+        let observation = if stop.load(Ordering::SeqCst) || cancelled_requested() {
+            failure("cancelled", "worker", "批次已取消".into(), RunStatus::Cancelled, None)
         } else {
-            match self.isa.lower(sample) {
-                Err(error @ LowerError::OutsideCommonRam(_)) => failure("outside-common-ram", error.to_string()),
-                Err(error) => failure("worker-error", error.to_string()),
-                Ok(case) => {
-                    let run = || {
-                        let prepared = self.runner.emit_case(&case)?;
-                        let artifact = build_elf(&prepared, &self.tools, &directory)?;
-                        self.runner.verify_elf(&artifact)?;
-                        self.runner.execute(sample, &case, &artifact, &directory, stop)
+            match self.isa.generate_case(sample) {
+                Err(error) => {
+                    let bucket = if matches!(error, CaseGenerationError::OutsideCommonRam(_)) {
+                        "outside-common-ram"
+                    } else {
+                        "unreplayable"
                     };
-                    match run() {
-                        Ok(result) => serde_json::to_value(result.observation).expect("观测必须能写成 JSON"),
-                        Err(reason) => failure("worker-error", reason),
-                    }
+                    let reason = error.to_string();
+                    let expected = self.isa.expected_outcome(sample).ok();
+                    failure(bucket, "generate", reason.clone(), RunStatus::Unreplayable(reason), expected.as_ref())
                 }
+                Ok(case) => match self.runner.emit_case(&case) {
+                    Err(error) => {
+                        let reason = error.to_string();
+                        failure(
+                            "unreplayable",
+                            "emit",
+                            reason.clone(),
+                            RunStatus::Unreplayable(reason),
+                            Some(&case.expected),
+                        )
+                    }
+                    Ok(prepared) => {
+                        let generated = Generated { case, prepared };
+                        let run = || {
+                            let artifact = build_elf(&generated.prepared, &self.tools, &directory)?;
+                            self.runner.verify_elf(&artifact, &generated.case)?;
+                            self.runner.execute(sample, &generated.case, &artifact, &directory, stop)
+                        };
+                        match run() {
+                            Ok(result) => result.observation,
+                            Err(reason) => failure(
+                                "worker-error",
+                                "worker",
+                                reason.clone(),
+                                RunStatus::InfraError(reason),
+                                Some(&generated.expected),
+                            ),
+                        }
+                    }
+                },
             }
         };
+        let result = serde_json::to_value(observation).expect("观测必须能写成 JSON");
         io::write_json(&directory.join("result.json"), &result);
         result
     }

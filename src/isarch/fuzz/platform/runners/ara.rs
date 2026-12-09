@@ -1,13 +1,15 @@
 //! Ara 的单指令测试程序、ELF 布局与双侧退出协议。
 use super::process::run_command;
 use super::{command_line, BuiltArtifact, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner};
+use super::{
+    elf,
+    riscv::{self, FAILURES, INTERRUPT_BASE, RETIRED, TRAP_BASE},
+};
 use crate::isarch::fuzz::platform::{
-    CliOverrides, DifftestObservation, MismatchVerdict, PlatformConfig, SideObservation, SideStatus,
+    observation::{ObservedSideOutcome, RunStatus, SideStatus},
+    CliOverrides, DifftestObservation, PlatformConfig, SideObservation,
 };
-use crate::isarch::isa::{
-    riscv::{Access, EntryMode},
-    LoweredCase,
-};
+use crate::isarch::isa::{riscv::EntryMode, CaseGenerationError, ExpectedOutcome, GeneratedCase, Privilege};
 use goblin::elf::{header, program_header as ph, Elf};
 use isla_lib::executor::samples::Sample;
 use regex::Regex;
@@ -23,15 +25,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RETIRED: u64 = 64;
-const INIT_TRAP: u64 = 65;
-const OBSERVATION_TRAP: u64 = 66;
-const UNKNOWN_TRAP: u64 = 67;
-const RD_MISMATCH: u64 = 68;
-const MEMORY_MISMATCH: u64 = 69;
-const TRAP_BASE: u64 = 128;
-const VSETVL: u32 = 0x8062_f057; // vsetvl x0, t0, t1
-const VLE8: u32 = 0x0202_8007; // vle8.v v0, (t0)
 const GCC_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic", "-march=rv64gc", "-mabi=lp64d"];
 
 #[derive(Deserialize)]
@@ -43,7 +36,6 @@ struct Harness {
     exit_address: u64,
     max_cycles: u64,
     timeout_seconds: u64,
-    entry_mode: EntryMode,
 }
 
 pub struct AraRunner {
@@ -61,8 +53,15 @@ impl AraRunner {
     pub fn new(config: Arc<PlatformConfig>, overrides: &CliOverrides) -> Result<Self, String> {
         let harness: Harness =
             config.harness.clone().try_into().map_err(|e| format!("Ara 的 [platform.harness]：{e}"))?;
-        if overrides.entry_mode.unwrap_or(harness.entry_mode) != EntryMode::Mprv {
-            return Err("Ara 测试程序仅支持 M 态入口".into());
+        let mode = overrides
+            .runner_entry_mode
+            .as_deref()
+            .or_else(|| config.runner_config.get("entry_mode").and_then(toml::Value::as_str));
+        if mode.is_some_and(|mode| mode != "mprv")
+            || overrides.runner_observer.is_some()
+            || overrides.host.as_ref().is_some_and(|host| !matches!(host, crate::isarch::fuzz::options::EmuHost::Local))
+        {
+            return Err("Ara 配置只支持本机 M 态入口".into());
         }
         let parse = |index: usize| {
             isla_lib::config::parse_u64_value(&harness.reserved[index], &format!("platform.harness.reserved[{index}]"))
@@ -143,16 +142,6 @@ impl AraRunner {
                     .then(|| (segment.p_offset + (address - segment.p_vaddr)) as usize)
             })
         };
-        let payload = symbol("payload_ins")?;
-        if payload.checked_add(4) != Some(symbol("after_test")?) {
-            return Err("Ara ELF 的 after_test 必须紧随被测指令".into());
-        }
-        for name in ["_start", "payload_ins", "after_test", "init_trap", "test_trap", "_exit"] {
-            let address = symbol(name)?;
-            if address % 4 != 0 || file_offset(address, 4, ph::PF_X).is_none() {
-                return Err(format!("Ara ELF 的 {name} 必须按 4 字节对齐并位于可执行装载段"));
-            }
-        }
         let stack_bottom = symbol("_stack_bottom")?;
         let stack_top = symbol("_stack_top")?;
         if stack_bottom % 16 != 0
@@ -195,145 +184,49 @@ impl RegisteredRunner for AraRunner {
     }
 }
 
-fn access_address(case: &LoweredCase) -> u64 {
-    let instruction = &case.riscv().instruction;
-    let base = if instruction.base == 0 { 0 } else { case.registers[&format!("x{}", instruction.base)] };
-    base.wrapping_add_signed(i64::from(instruction.offset))
-}
-
 impl PlatformRunner for AraRunner {
-    fn emit_case(&self, case: &LoweredCase) -> Result<PreparedCase, String> {
-        let riscv = case.riscv();
-        if riscv.satp != 0 || riscv.status & (1 << 17) != 0 || !riscv.pmp_entries.is_empty() {
-            return Err("Ara 回放要求 M 态、satp=0、MPRV=0 和零项 PMP".into());
-        }
-        if riscv.instruction.access == Access::Vector {
-            if riscv.vector.is_none() {
-                return Err("Ara 向量指令缺少向量前态".into());
-            }
-        } else {
-            let address = access_address(case);
-            if !riscv.replay.ram_range(address, riscv.instruction.width) {
-                return Err(format!("Ara 被测访存地址 {address:#x} 不在测试程序窗口之外的共同 RAM"));
-            }
-        }
-        let mut vector_setup = String::new();
-        let mut vector_data = String::new();
-        if let Some(vector) = &riscv.vector {
-            let vlen_bytes = (self.vlen_bits / 8) as usize;
-            writeln!(vector_setup, "    li t0, {vlen_bytes}\n    li t1, 0\n    .4byte {VSETVL:#010x}").unwrap();
-            for (&vd, bytes) in &vector.vregs {
-                if vd > 31 {
-                    return Err(format!("Ara 的向量寄存器编号超出 0..=31：{vd}"));
-                }
-                if bytes.len() != vlen_bytes {
-                    return Err(format!(
-                        "Ara 的向量寄存器 v{vd} 初值必须为 {vlen_bytes} 字节，实际为 {} 字节",
-                        bytes.len()
-                    ));
-                }
-                let load = VLE8 | (u32::from(vd) << 7);
-                writeln!(vector_setup, "    la t0, init_vreg_{vd}\n    .4byte {load:#010x}").unwrap();
-                let bytes = bytes.iter().map(|byte| format!("{byte:#04x}")).collect::<Vec<_>>().join(", ");
-                writeln!(vector_data, ".balign 16\ninit_vreg_{vd}:\n    .byte {bytes}").unwrap();
-            }
-            writeln!(
-                vector_setup,
-                "    li t0, {vl:#x}
-    li t1, {vtype:#x}
-    .4byte {VSETVL:#010x}
-    li t0, {vstart:#x}
-    csrw 0x008, t0
-    csrr t0, 0xc22
-    li t1, {vlen_bytes}
-    bne t0, t1, init_trap
-    csrr t0, 0xc20
-    li t1, {vl:#x}
-    bne t0, t1, init_trap
-    csrr t0, 0xc21
-    li t1, {vtype:#x}
-    bne t0, t1, init_trap
-    csrr t0, 0x008
-    li t1, {vstart:#x}
-    bne t0, t1, init_trap
-    li t0, 0
-    li t1, 0",
-                vl = vector.vl,
-                vtype = vector.vtype,
-                vstart = vector.vstart,
+    fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
+        let sys = case.riscv();
+        if sys.privilege != Privilege::Machine
+            || sys.satp != 0
+            || sys.status & (1 << 17) != 0
+            || !sys.pmp_entries.is_empty()
+            || matches!(
+                case.expected,
+                ExpectedOutcome::Retired { post_privilege: Privilege::Supervisor | Privilege::User, .. }
             )
-            .unwrap();
+        {
+            return Err(CaseGenerationError::UnobservableState("Ara 仅支持机器态、Bare 与无 PMP".into()));
         }
-        let mut registers = String::new();
-        if !case.registers.contains_key("x2") {
-            registers.push_str("    la sp, _stack_top\n");
-        }
-        for (register, value) in &case.registers {
-            writeln!(registers, "    li {register}, {value:#x}").unwrap();
-        }
-        let mut memory = String::new();
-        for word in &case.memory_writes {
-            writeln!(memory, "    .dword {:#x}, {:#x}", word.address, word.value).unwrap();
-        }
-        let mut post_checks = String::new();
-        let mut expected_memory = String::new();
-        if case.expected.cause == 0 {
-            let rd = riscv.instruction.register;
-            if let Some(expected) = case.expected.rd.filter(|_| rd != 0) {
-                let scratch = if rd == 5 { "t1" } else { "t0" };
-                writeln!(post_checks, "    li {scratch}, {expected:#x}\n    bne x{rd}, {scratch}, rd_mismatch")
-                    .unwrap();
-            }
-            if !case.memory_writes.is_empty() {
-                for word in &case.memory_writes {
-                    writeln!(expected_memory, "    .dword {:#x}, {:#x}", word.address, word.expected_value).unwrap();
-                }
-                post_checks.push_str(
-                    "    la t0, expected_memory
-    la t1, expected_memory_end
-3:  beq t0, t1, 4f
-    ld t2, 0(t0)
-    ld t3, 8(t0)
-    ld t4, 0(t2)
-    bne t4, t3, memory_mismatch
-    addi t0, t0, 16
-    j 3b
-4:
-",
-                );
+        let harness = riscv::prepare(case, EntryMode::Mprv, Some(self.vlen_bits), false)?;
+        let mut exits = String::from("checked_exit:\n    j _exit\n");
+        for &(reason, code) in FAILURES {
+            if matches!(
+                reason,
+                "rd" | "memory"
+                    | "floating"
+                    | "vector"
+                    | "csr"
+                    | "tval"
+                    | "next_pc"
+                    | "cause"
+                    | "witness"
+                    | "privilege"
+            ) {
+                writeln!(
+                    exits,
+                    "fail_{reason}:\n    li t1, {}\n    add a0, a0, t1\nfail_{reason}_jump:\n    j _exit",
+                    code << 8
+                )
+                .unwrap();
+            } else {
+                writeln!(exits, "fail_{reason}:\n    li a0, {code}\nfail_{reason}_jump:\n    j _exit").unwrap();
             }
         }
-        let payload_addr = riscv.replay.harness.payload_addr;
-        let payload_entry = if payload_addr.is_some() {
-            "    j payload_ins\n.section .text.payload, \"ax\"\n.globl payload_ins\n"
-        } else {
-            ""
-        };
-        let assembly = format!(
-            include_str!("ara.S"),
-            status = format_args!("{:#x}", riscv.status),
-            exit_address = format_args!("{:#x}", self.exit_address),
-            instruction =
-                format_args!("{:#010x}", u32::from_le_bytes(case.instruction_bytes.as_slice().try_into().unwrap())),
-            vector_setup = vector_setup,
-            vector_data = vector_data,
-            registers = registers,
-            payload_entry = payload_entry,
-            memory = memory,
-            post_checks = post_checks,
-            expected_memory = expected_memory,
-            retired = RETIRED,
-            trap_base = TRAP_BASE,
-            init_trap = INIT_TRAP,
-            observation_trap = OBSERVATION_TRAP,
-            unknown_trap = UNKNOWN_TRAP,
-            rd_mismatch = RD_MISMATCH,
-            memory_mismatch = MEMORY_MISMATCH,
-        );
+        writeln!(exits, ".balign 4\ninit_trap:\n    j fail_init\n_exit:\n    la t0, exit_target\n    lbu t0, 0(t0)\n    bnez t0, spike_exit\n    li t0, {:#x}\n    sd a0, 0(t0)\n1:  j 1b\nspike_exit:\n    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    sd a1, 0(t0)\n1:  j 1b", self.exit_address).unwrap();
+        let assembly = harness.render(include_str!("ara.S"), &exits);
         let [base, end] = self.load_window;
-        let payload_layout = payload_addr.map(|address| format!(
-            "  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"Ara 前导代码超出被测指令地址\")\n  ASSERT(payload_ins == {address:#x}, \"Ara 被测指令地址不一致\")\n  .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text\n",
-        )).unwrap_or_default();
+        let address = case.riscv().pc;
         let linker = format!(
             "OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -344,12 +237,14 @@ PHDRS {{
 }}
 SECTIONS {{
   .text.init {base:#x} : {{ KEEP(*(.text.init)) }} :text
-{payload_layout}  .text ALIGN(16) : {{ *(.text .text.*) }} :text
-  .data ALIGN(16) : {{ *(.data .data.* .sdata .sdata.*) }} :data
-  .bss (NOLOAD) : {{ *(.bss .bss.* COMMON) }} :data
+  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"Ara 前导超出被测指令地址\")
+  .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
+  .text.check ALIGN(4096) : {{ *(.text.check) }} :text
+  .rodata ALIGN(8) : {{ *(.rodata) }} :text
+  .data.snapshot ALIGN(16) : {{ *(.data.snapshot) }} :data
   .stack ALIGN(16) (NOLOAD) : {{ *(.stack) }} :data
   .tohost ALIGN(16) : {{ *(.tohost) }} :htif
-  ASSERT(. <= {end:#x}, \"Ara ELF exceeds the RAM load window\")
+  ASSERT(. <= {end:#x}, \"Ara 测试程序超出装载窗口\")
   /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}
 }}
 "
@@ -357,14 +252,39 @@ SECTIONS {{
         Ok(PreparedCase { assembly, linker, linker_name: "ara.ld", gcc_flags: GCC_FLAGS })
     }
 
-    fn verify_elf(&self, artifact: &BuiltArtifact) -> Result<(), String> {
+    fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
+        let target = riscv::landing_write(case, EntryMode::Mprv).map_err(|error| error.to_string())?;
+        let words = elf::verify(artifact, case, target, "fail_init")?;
+        let exit = artifact.symbols.get("_exit").copied().ok_or("Ara ELF 缺少 _exit")?;
+        let success = artifact.symbols["checked_exit"];
+        let failure_jumps = FAILURES
+            .iter()
+            .map(|(reason, _)| {
+                let label = format!("fail_{reason}_jump");
+                artifact.symbols.get(&label).copied().ok_or_else(|| format!("Ara ELF 缺少 {label}"))
+            })
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        for (&pc, &(word, width)) in &words {
+            if pc == case.riscv().pc {
+                continue;
+            }
+            if let Some(target) = elf::direct_target(pc, word, width)? {
+                let authorized = pc == success || failure_jumps.contains(&pc);
+                if failure_jumps.contains(&target)
+                    || (pc < exit && target >= exit && !(authorized && target == exit))
+                    || (pc >= exit && target < exit)
+                {
+                    return Err("跳转绕过 Ara 出口检查".into());
+                }
+            }
+        }
         self.elf_image(artifact).map(|_| ())
     }
 
     fn execute(
         &self,
         sample: &Sample,
-        case: &LoweredCase,
+        case: &GeneratedCase,
         artifact: &BuiltArtifact,
         directory: &Path,
         stop: &AtomicBool,
@@ -390,47 +310,35 @@ SECTIONS {{
             .arg(spike_elf);
         let (dut, dut_evidence) = run_side(&mut ara, &ara_dir, stop, self.timeout, Backend::Ara)?;
         let (reference, ref_evidence) = run_side(&mut spike, &spike_dir, stop, self.timeout, Backend::Spike)?;
-        let isla = if case.expected.cause == 0 { Outcome::Retired } else { Outcome::Trap(case.expected.cause) };
-        let side = match (dut == isla, reference == isla) {
-            (true, true) => SideStatus::Both,
-            (true, false) => SideStatus::Dut,
-            (false, true) => SideStatus::Ref,
-            (false, false) if dut.cause().is_some() && reference.cause().is_some() => SideStatus::Neither,
-            (false, false) => SideStatus::Unobserved,
-        };
-        let agree = matches!(side, SideStatus::Both);
         let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
-        let bucket = match failure {
+        let status = match failure {
+            Some(Failure::Cancelled) => RunStatus::Cancelled,
+            Some(failure) => RunStatus::InfraError(failure.label().into()),
+            None => RunStatus::Completed,
+        };
+        let mut observation = DifftestObservation::from_sides(
+            sample.sample_id,
+            String::new(),
+            Some(&case.expected),
+            dut.observation(&self.config.dut.name, &case.expected, dut_evidence.clone()),
+            reference.observation(&self.config.reference.name, &case.expected, ref_evidence),
+            status,
+        );
+        observation.bucket = match failure {
             Some(Failure::Cancelled) => "cancelled",
             Some(Failure::Timeout) => "timeout",
             Some(Failure::CycleLimit) => "limit",
             Some(Failure::Assertion) => "framework-abort",
             Some(_) => "other-failure",
-            None if agree => "agree",
-            None if matches!(side, SideStatus::Neither) => "dut!=expected",
-            None => "dut!=ref",
-        };
-        let instruction = &case.riscv().instruction;
-        let (width, aligned, pma) = if instruction.access == Access::Vector {
-            (None, None, None)
-        } else {
-            (Some(instruction.width), Some(access_address(case) % instruction.width == 0), Some("ram"))
-        };
-        let group_key = json!({
-            "direction": side, "family": instruction.access, "width": width,
-            "aligned": aligned, "pma": pma, "rule_id": null,
-            "isla": isla.label(), "dut": dut.label(), "ref": reference.label(),
-        });
-        let mut observation = DifftestObservation::from_sides(
-            sample.sample_id,
-            bucket.into(),
-            isla.cause(),
-            SideObservation { name: self.config.dut.name.clone(), cause: dut.cause() },
-            SideObservation { name: self.config.reference.name.clone(), cause: reference.cause() },
-            side,
-            MismatchVerdict { group_key, ..MismatchVerdict::default() },
-        );
-        observation.agree = agree;
+            None if observation.agree => "agree",
+            None if observation.dut.outcome != observation.reference.outcome
+                || matches!(observation.isla_consistent_side, SideStatus::Dut | SideStatus::Ref) =>
+            {
+                "dut!=ref"
+            }
+            None => "dut!=expected",
+        }
+        .into();
         observation.evidence.extend([
             ("phase".into(), json!("execute")),
             ("elf_sha256".into(), json!(elf_sha256)),
@@ -441,16 +349,12 @@ SECTIONS {{
             ("signal".into(), dut_evidence["process"]["signal"].clone()),
             ("elapsed".into(), dut_evidence["elapsed"].clone()),
             ("log_complete".into(), json!(true)),
-            ("ara".into(), dut_evidence.clone()),
-            ("spike".into(), ref_evidence.clone()),
-            ("dut".into(), dut_evidence),
-            ("reference".into(), ref_evidence),
         ]);
         Ok(ExecutionResult { observation })
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Failure {
     Cancelled,
     Timeout,
@@ -481,22 +385,55 @@ impl Failure {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
-    Retired,
-    RdMismatch,
-    MemoryMismatch,
-    Trap(u64),
+    Observed { code: u64, failed_check: Option<&'static str> },
     Unobserved(Failure),
 }
 
 impl Outcome {
-    fn cause(self) -> Option<u64> {
-        match self {
-            Self::Retired | Self::RdMismatch | Self::MemoryMismatch => Some(0),
-            Self::Trap(cause) => Some(cause),
-            Self::Unobserved(_) => None,
-        }
+    fn observation(self, name: &str, expected: &ExpectedOutcome, evidence: Value) -> SideObservation {
+        let mut side = match self {
+            Self::Observed { code, failed_check } => {
+                let outcome = match code {
+                    RETIRED => ObservedSideOutcome::Retired,
+                    TRAP_BASE..INTERRUPT_BASE => {
+                        let cause = code - TRAP_BASE;
+                        let tval = match expected {
+                            ExpectedOutcome::SyncTrap { cause: expected, tval, .. }
+                                if cause == *expected && !matches!(failed_check, Some("cause" | "tval")) =>
+                            {
+                                *tval
+                            }
+                            _ => None,
+                        };
+                        ObservedSideOutcome::SyncTrap {
+                            cause,
+                            tval,
+                            trap_priv: Some(Privilege::Machine),
+                            source_priv: Some(Privilege::Machine),
+                        }
+                    }
+                    INTERRUPT_BASE..=255 => ObservedSideOutcome::Interrupt { cause: code - INTERRUPT_BASE },
+                    _ => unreachable!(),
+                };
+                let mut side = SideObservation::new(name, outcome);
+                side.failed_check = failed_check.map(str::to_owned);
+                if matches!(side.outcome, ObservedSideOutcome::SyncTrap { tval: Some(_), .. }) {
+                    side.evidence.insert("tval_verified_by_harness".into(), json!(true));
+                }
+                side
+            }
+            Self::Unobserved(failure) => SideObservation::unobserved(name, "execute", failure.label()),
+        };
+        side.evidence.extend(
+            evidence
+                .as_object()
+                .expect("Ara 运行证据必须是对象")
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        side
     }
 
     fn failure(self) -> Option<Failure> {
@@ -508,18 +445,8 @@ impl Outcome {
 
     fn reason(self) -> Option<&'static str> {
         match self {
-            Self::RdMismatch => Some("rd"),
-            Self::MemoryMismatch => Some("memory"),
+            Self::Observed { failed_check, .. } => failed_check,
             Self::Unobserved(failure) => Some(failure.label()),
-            _ => None,
-        }
-    }
-
-    fn label(self) -> String {
-        match self {
-            Self::Retired => "retired".into(),
-            Self::Trap(cause) => format!("trap:{cause}"),
-            _ => self.reason().expect("失配或未观测到的结果必须有原因").into(),
         }
     }
 }
@@ -563,7 +490,7 @@ fn run_side(
         observed,
         json!({
             "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
-            "outcome":observed.label(),"reason":observed.reason()
+            "reason":observed.reason()
         }),
     ))
 }
@@ -600,14 +527,17 @@ fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
     if exits.next().is_some() || (code == 0) != (&exit[1] == "SUCCESS") || (code & 255) as i64 != status {
         return Outcome::Unobserved(Failure::InvalidExit);
     }
-    match code {
-        RETIRED => Outcome::Retired,
-        INIT_TRAP => Outcome::Unobserved(Failure::InitTrap),
-        OBSERVATION_TRAP => Outcome::Unobserved(Failure::ObservationTrap),
-        UNKNOWN_TRAP => Outcome::Unobserved(Failure::UnknownTrap),
-        RD_MISMATCH => Outcome::RdMismatch,
-        MEMORY_MISMATCH => Outcome::MemoryMismatch,
-        TRAP_BASE..=191 => Outcome::Trap(code - TRAP_BASE),
+    let base = code & 255;
+    let failed = code >> 8;
+    match (base, failed) {
+        (65, 0) => Outcome::Unobserved(Failure::InitTrap),
+        (66, 0) => Outcome::Unobserved(Failure::ObservationTrap),
+        (67, 0) => Outcome::Unobserved(Failure::UnknownTrap),
+        (RETIRED | TRAP_BASE..=255, 0) => Outcome::Observed { code: base, failed_check: None },
+        (RETIRED | TRAP_BASE..=255, 68..=77) => Outcome::Observed {
+            code: base,
+            failed_check: Some(FAILURES.iter().find(|(_, code)| *code == failed).unwrap().0),
+        },
         _ => Outcome::Unobserved(Failure::InvalidExit),
     }
 }

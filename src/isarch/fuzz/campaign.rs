@@ -2,7 +2,7 @@
 use super::{
     corpus::{ClassIdentity, Directory},
     difftest::{self, DifftestExecutor, Selection},
-    feedback::{CoverageFeedback, Feature},
+    feedback::{completed_comparison, CoverageFeedback, Feature},
     generation::Job,
     random_stream, Executor, Feedback, Mode, Options, Oracle, Scheduler,
 };
@@ -170,7 +170,7 @@ fn record_child_lineage(schedule: &mut Schedule, parent_entry: Option<(usize, us
     let novel_buckets = schedule.coverage.new_bucket_count(feature);
     let known_bug = feature.mismatch.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug");
     let new_disagreement = feature.mismatch.as_ref().is_some_and(|finding| {
-        finding["mismatch_category"] == "unknown" && finding["infrastructure"] != true && finding["duplicate"] != true
+        finding["mismatch_category"] == "unknown" && completed_comparison(finding) && finding["duplicate"] != true
     });
     let entry = &mut schedule.entries[parent_index][entry_index];
     entry.children_executed += 1;
@@ -388,6 +388,8 @@ struct DifftestResults {
     rules: BTreeMap<String, usize>,
     agree: usize,
     infrastructure: usize,
+    unreplayable: usize,
+    cancelled: usize,
     filtered: usize,
     duplicate_unknown: usize,
     allowed_mismatches: usize,
@@ -410,27 +412,31 @@ impl DifftestResults {
         } else if finding["mismatch_category"] == "unknown" && finding["duplicate"] == true {
             self.duplicate_unknown += 1;
         }
-        if finding["infrastructure"] == true {
-            self.infrastructure += 1;
+        match finding["observation"]["status"]["kind"].as_str().expect("差分观测缺少运行状态") {
+            "infra_error" => self.infrastructure += 1,
+            "unreplayable" => self.unreplayable += 1,
+            "cancelled" => self.cancelled += 1,
+            "completed" => (),
+            kind => panic!("未知差分运行状态：{kind}"),
         }
     }
 
     fn write_summary(&self, output: &Path) {
-        let mismatches = self.findings.len() - self.infrastructure;
+        let mismatches = self.findings.len() - self.infrastructure - self.unreplayable - self.cancelled;
         super::io::write_json(
             &output.join("findings-summary.json"),
             &json!({"executed":self.timing.len(),"agree":self.agree,"mismatch":mismatches,
                 "filtered":self.filtered,"duplicate_unknown":self.duplicate_unknown,
                 "allowed_mismatches":self.allowed_mismatches,"known_bugs":self.known_bugs,
                 "new_disagreements":mismatches-self.allowed_mismatches-self.known_bugs-self.duplicate_unknown,
-                "infrastructure_failures":self.infrastructure,"rule_counts":self.rules,
+                "infrastructure_failures":self.infrastructure,"unreplayable":self.unreplayable,"cancelled":self.cancelled,"rule_counts":self.rules,
                 "groups":self.groups.values().collect::<Vec<_>>(),
                 "root_cause_groups":self.root_cause_groups.values().collect::<Vec<_>>() }),
         );
     }
 
-    fn record_root_cause_group(&mut self, observed: &Value, index: usize, filtered: bool) {
-        let key = observed["mismatch"]["root_cause_key"].clone();
+    fn record_root_cause_group(&mut self, verdict: &super::platform::MismatchVerdict, index: usize) {
+        let key = verdict.group_key.clone();
         assert!(key.is_object(), "差分分歧必须带有语义根因键");
         let identity = super::io::canonical_json(&key);
         let group = self
@@ -438,7 +444,7 @@ impl DifftestResults {
             .entry(identity)
             .or_insert_with(|| json!({"key":key,"count":0,"filtered_samples":0,"representative":index}));
         group["count"] = json!(group["count"].as_u64().unwrap() + 1);
-        group["filtered_samples"] = json!(group["filtered_samples"].as_u64().unwrap() + u64::from(filtered));
+        group["filtered_samples"] = json!(group["filtered_samples"].as_u64().unwrap() + u64::from(verdict.filtered));
     }
 }
 
@@ -539,7 +545,6 @@ impl Results {
         classes: &[ClassIdentity],
         schedule: &CampaignSchedule,
         hardware: &mut DifftestExecutor,
-        isa: &dyn crate::isarch::isa::Isa,
         prepared: Receiver<Prepared>,
         workers: usize,
     ) -> f64 {
@@ -568,10 +573,9 @@ impl Results {
                     "known_rule":raw["mismatch"]["known_rule"]}));
                 let mut observed = super::report::difftest_observation(&raw);
                 let sample = &self.judged[index].as_ref().unwrap()["sample"];
-                let cause = isa.expected_cause(&sample["result"]);
-                if let Some(mut finding) =
-                    super::oracle::ThreeWayOracle.compare(&json!({"isla_cause":cause}), &observed)
-                {
+                let verdict: super::platform::DifftestObservation =
+                    serde_json::from_value(raw).expect("执行器必须返回结构化观测");
+                if let Some(mut finding) = super::oracle::ThreeWayOracle.compare(&verdict) {
                     finding["sample_id"] = json!(index);
                     super::report::group_finding(
                         &mut result.groups,
@@ -579,8 +583,8 @@ impl Results {
                         &self.records[index]["actual_identity"],
                         index,
                     );
-                    if finding["infrastructure"] != true {
-                        result.record_root_cause_group(&observed, index, finding["filtered"] == true);
+                    if verdict.status == super::platform::observation::RunStatus::Completed {
+                        result.record_root_cause_group(&verdict.mismatch, index);
                     }
                     observed["classification"] = finding["classification"].clone();
                     observed["duplicate_of"] = finding["duplicate_of"].clone();
@@ -674,15 +678,7 @@ pub(super) fn run<B: BV>(
     threads: usize,
 ) -> (Vec<Sample>, Vec<Value>, Vec<Option<Value>>, Value) {
     let started = Instant::now();
-    let legacy_isa = match options.difftest.as_ref() {
-        Some(Selection::Legacy(config)) => Some(super::platform::legacy::feedback_isa(config)),
-        _ => None,
-    };
-    let isa = match options.difftest.as_ref() {
-        Some(Selection::Unified { platform, .. }) => Some(platform.isa()),
-        Some(Selection::Legacy(_)) => legacy_isa.as_ref().map(|isa| isa as &dyn crate::isarch::isa::Isa),
-        None => target.sample_isa(),
-    };
+    let isa = options.difftest.as_ref().map(|selection| selection.platform.isa()).or_else(|| target.sample_isa());
     {
         let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
         let mut targets_by_path = BTreeMap::<_, Vec<_>>::new();
@@ -801,15 +797,7 @@ pub(super) fn run<B: BV>(
             let consumer = scope.spawn(move || {
                 let guard = CampaignStopGuard::new(schedule, "consumer-panic");
                 let seconds = if let Some(hardware) = hardware {
-                    results.receive_hardware(
-                        options,
-                        classes,
-                        schedule,
-                        hardware,
-                        isa.expect("差分执行需要指令集实现"),
-                        prepared_rx,
-                        workers,
-                    )
+                    results.receive_hardware(options, classes, schedule, hardware, prepared_rx, workers)
                 } else {
                     for mut input in prepared_rx {
                         let index = results.samples.len();

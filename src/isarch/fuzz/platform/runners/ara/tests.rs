@@ -13,12 +13,17 @@ fn sample() -> Sample {
     serde_json::from_value(json!({
         "schema_version":1,"sample_id":23,"mode":"test","path_signature":0,"class_id":null,"truncated":false,
         "pre_registers": {
+            "$encoding":{"bits":format!("{:032b}", 0x0000c183u32)},
+            "PC":{"bits":format!("{:064b}", 0x80001000u64)},
+            "nextPC":{"bits":format!("{:064b}", 0x80001004u64)},
             "x1":{"bits":format!("{:064b}", 0x8010_0000u64)},
             "satp":{"bits":"0".repeat(64)}, "mstatus":{"struct":{"bits":{"bits":"0".repeat(64)}}},
             "menvcfg":{"struct":{"bits":{"bits":"0".repeat(64)}}}, "cur_privilege":{"enum":"Machine"},
             "pmpcfg_n":{"vector":[]}, "pmpaddr_n":{"vector":[]}
         },
-        "post_registers":{"x3":{"bits":format!("{:064b}", 42)}},
+        "post_registers":{"x3":{"bits":format!("{:064b}", 42)},
+            "nextPC":{"bits":format!("{:064b}", 0x80001004u64)},"cur_privilege":{"enum":"Machine"}},
+        "checks":{"written_registers":["x3"]},
         "isa_state":{"$instruction":"lbu x3, 0(x1)"},
         "pre_memory":[{"address":0x8010_0000u64,"value":42,"bytes":1}],
         "post_memory":[{"address":0x8010_0000u64,"value":42,"bytes":1}],
@@ -77,7 +82,6 @@ fn artifact(directory: &Path) -> BuiltArtifact {
         .map(|(name, offset)| (name.into(), base + offset))
         .collect(),
         build_command: vec![],
-        disassembly: String::new(),
     }
 }
 
@@ -88,13 +92,13 @@ fn registry_and_zero_pmp_replay() {
     assert_eq!(platform.config().reference.name, "Spike");
     assert_eq!(platform.config().runner, "ara");
     let mut sample = sample();
-    assert_eq!(platform.isa().lower(&sample).unwrap().riscv().pmp_entries.len(), 0);
+    assert_eq!(platform.isa().generate_case(&sample).unwrap().riscv().pmp_entries.len(), 0);
     sample.pre_registers.remove("pmpcfg_n");
     sample.pre_registers.remove("pmpaddr_n");
-    assert_eq!(platform.isa().lower(&sample).unwrap().riscv().pmp_entries.len(), 0);
+    assert_eq!(platform.isa().generate_case(&sample).unwrap().riscv().pmp_entries.len(), 0);
     sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector":[{"struct":{"bits":{"bits":"00011111"}}}]}));
     sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector":[{"bits":"1".repeat(64)}]}));
-    assert_eq!(platform.isa().lower(&sample).unwrap().riscv().pmp_entries.len(), 0);
+    assert_eq!(platform.isa().generate_case(&sample).unwrap().riscv().pmp_entries.len(), 0);
 }
 
 #[test]
@@ -145,40 +149,27 @@ fn emits_and_verifies_the_shared_elf_layout() {
 
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
-    let case = platform.isa().lower(&sample()).unwrap();
+    let case = platform.isa().generate_case(&sample()).unwrap();
     let prepared = runner.emit_case(&case).unwrap();
-    for sequence in [
-        "    la t0, init_trap\n    csrw mtvec, t0\n    la t0, after_test\n    csrw mepc, t0\n",
-        concat!(
-            "    la sp, _stack_top\n    li x1, 0x80100000\n    j payload_ins\n",
-            ".section .text.payload, \"ax\"\n.globl payload_ins\npayload_ins:\n    .4byte 0x0000c183\nafter_test:\n",
-        ),
-        "    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    sd a1, 0(t0)\n",
-        ".section .tohost, \"aw\", @progbits\n.balign 16\n.globl tohost, fromhost\ntohost: .dword 0\nfromhost: .dword 0\n",
-    ] {
-        assert_eq!(prepared.assembly.matches(sequence).count(), 1);
-    }
+    assert!(prepared.assembly.contains("payload_ins:\n    .4byte 0x0000c183 # lbu x3, 0(x1)\nafter_test:"));
+    assert!(prepared.assembly.contains("    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    sd a1, 0(t0)\n"));
     assert_eq!(prepared.linker_name, "ara.ld");
-    assert_eq!(prepared.linker.matches("  .text.init 0x80000000 : { KEEP(*(.text.init)) } :text\n").count(), 1);
-    assert!(prepared.linker.contains(concat!(
-        "  .text.payload 0x80001000 : { KEEP(*(.text.payload)) } :text\n",
-        "  .text ALIGN(16) : { *(.text .text.*) } :text\n",
-    )));
-    assert!(prepared.linker.contains("ASSERT(payload_ins == 0x80001000,"));
-    assert!(prepared.linker.contains("ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= 0x80001000,"));
-    assert!(prepared.linker.contains("ASSERT(. <= 0x80100000,"));
-    assert_eq!(prepared.linker.matches("  .tohost ALIGN(16) : { *(.tohost) } :htif\n").count(), 1);
     let directory = work_dir("elf");
     let linked = build_elf(&prepared, &platform.tools, &directory).unwrap();
     assert_eq!(linked.symbols["_start"], 0x8000_0000);
     assert_eq!(linked.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(linked.symbols["after_test"], 0x8000_1004);
-    assert!(linked.disassembly.contains("jal\tzero,80001000 <payload_ins>"));
-    assert_eq!(runner.verify_elf(&linked), Ok(()));
+    assert_eq!(runner.verify_elf(&linked, &case), Ok(()));
+    let bypass = super::super::PreparedCase {
+        assembly: prepared.assembly.replacen("after_test:\n", "after_test:\n    j _exit\n", 1),
+        ..prepared
+    };
+    let linked = build_elf(&bypass, &platform.tools, &directory).unwrap();
+    assert_eq!(runner.verify_elf(&linked, &case).unwrap_err(), "跳转绕过 Ara 出口检查");
     let mut built = artifact(&directory);
-    assert_eq!(runner.verify_elf(&built), Ok(()));
+    runner.elf_image(&built).unwrap();
     built.symbols.remove("tohost");
-    assert_eq!(runner.verify_elf(&built), Err("Ara ELF 缺少符号 tohost".into()));
+    assert_eq!(runner.elf_image(&built).unwrap_err(), "Ara ELF 缺少符号 tohost");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -187,25 +178,24 @@ fn ara_emit_case_checks_rd_and_handles_t0_target() {
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
     let mut sample = sample();
-    for (rd, scratch, count) in [(3, "t0", 1), (5, "t1", 1), (0, "t0", 0)] {
-        sample.isa_state.insert("$instruction".into(), format!("lbu x{rd}, 0(x1)"));
+    for rd in [3, 5, 0] {
+        let word = 0x0000c003u32 | (rd << 7);
+        sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{word:032b}")}));
+        sample.checks.written_registers = [format!("x{rd}")].into();
         sample.post_registers.insert(format!("x{rd}"), json!({"bits":format!("{:064b}", 42)}));
-        let mut case = platform.isa().lower(&sample).unwrap();
-        let starts_at = |scratch| {
-            format!("after_test:\n    li {scratch}, 0x2a\n    bne x{rd}, {scratch}, rd_mismatch\n    la t0, expected_memory\n")
-        };
+        let case = platform.isa().generate_case(&sample).unwrap();
         let assembly = runner.emit_case(&case).unwrap().assembly;
-        assert_eq!(assembly.matches(&starts_at(scratch)).count(), count);
-        assert_eq!(assembly.matches(", rd_mismatch\n").count(), count);
-        assert_eq!(assembly.matches("    li a0, 68\n    j _exit\n").count(), 1);
-        case.expected.rd = None;
-        assert_eq!(runner.emit_case(&case).unwrap().assembly.matches(", rd_mismatch\n").count(), 0);
+        let check = format!("    ld t1, {}(t0)\n    li t2, 0x2a\n    bne t1, t2, fail_rd", rd * 8);
+        assert_eq!(assembly.matches(&check).count(), usize::from(rd != 0));
     }
 }
 
 fn store_sample() -> Sample {
     let mut sample = sample();
     sample.isa_state.insert("$instruction".into(), "sb x3, 0(x1)".into());
+    sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}", 0x00308023u32)}));
+    sample.checks.written_registers.clear();
+    sample.checks.written_memory.insert(0x8010_0000);
     sample.pre_registers.insert("x3".into(), json!({"bits":format!("{:064b}", 93)}));
     sample.post_memory[0].value = Some(93);
     sample
@@ -216,21 +206,13 @@ fn vector_sample(vlen_bits: usize, vstart: u64, vl: u64) -> Sample {
     sample.isa_state.clear();
     sample.pre_memory.clear();
     sample.post_memory.clear();
-    sample.post_registers.clear();
+    sample.checks.written_registers.clear();
     sample.pre_registers.remove("x1");
-    let prefix = "tuple#%enum zvvfunct6_%bv1_%bv5_%bv5_%bv5";
-    sample.pre_registers.insert(
-        "$instruction".into(),
-        json!({"ctor":"VVTYPE","value":{"struct":{
-            (format!("{prefix}0")):{"enum":"VV_VADD"},
-            (format!("{prefix}1")):{"bits":"1"},
-            (format!("{prefix}2")):{"bits":"00010"},
-            (format!("{prefix}3")):{"bits":"00001"},
-            (format!("{prefix}4")):{"bits":"00011"},
-        }}}),
-    );
+    sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}", 0x022081d7u32)}));
     sample.pre_registers.extend([
         ("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{:064b}", 0x600)}}})),
+        ("vlenb".into(), json!({"bits":format!("{:064b}",vlen_bits / 8)})),
+        ("vcsr".into(), json!({"bits":"0".repeat(64)})),
         ("vstart".into(), json!({"bits":format!("{vstart:064b}")})),
         ("vtype".into(), json!({"struct":{"bits":{"bits":format!("{:064b}", 0x18)}}})),
         ("vl".into(), json!({"bits":format!("{vl:064b}")})),
@@ -241,16 +223,17 @@ fn vector_sample(vlen_bits: usize, vstart: u64, vl: u64) -> Sample {
 }
 
 #[test]
-fn ara_lowers_vector_sample_with_exact_instruction_bytes() {
+fn ara_generates_vector_sample_with_exact_instruction_bytes() {
     let mut settings = config();
     settings.harness["vlen_bits"] = toml::Value::Integer(128);
     let platform = Platform::from_config(settings, &CliOverrides::default()).unwrap();
     let sample = vector_sample(128, 1, 2);
-    let case = platform.isa().lower(&sample).unwrap();
+    let case = platform.isa().generate_case(&sample).unwrap();
     assert_eq!(case.instruction_bytes, [0xd7, 0x81, 0x20, 0x02]);
-    assert_eq!(case.expected.cause, 0);
-    assert_eq!(case.expected.rd, None);
+    assert_eq!(case.expected.trap_cause(), None);
     let expected = RiscvVectorState {
+        vcsr: 0,
+        vlen_bits: 128,
         vstart: 1,
         vtype: 0x18,
         vl: 2,
@@ -258,22 +241,19 @@ fn ara_lowers_vector_sample_with_exact_instruction_bytes() {
     };
     assert_eq!(case.riscv().vector.as_ref(), Some(&expected));
     let mut legacy = sample.clone();
-    legacy.pre_registers.remove("$instruction");
+    legacy.pre_registers.remove("$encoding");
     legacy.isa_state.insert("$instruction".into(), "vadd.vv v3, v2, v1".into());
-    legacy.pre_registers.insert("vtype".into(), json!({"bits":format!("{:064b}", 0x18)}));
-    let case = platform.isa().lower(&legacy).unwrap();
-    assert_eq!(case.instruction_bytes, [0xd7, 0x81, 0x20, 0x02]);
-    assert_eq!(case.riscv().vector.as_ref(), Some(&expected));
+    assert_eq!(platform.isa().generate_case(&legacy).unwrap_err().to_string(), "缺少认证机器码 $encoding");
 
     let mut bad = sample;
     bad.pre_registers.insert("vr2".into(), json!({"bits":"0".repeat(64)}));
-    assert_eq!(platform.isa().lower(&bad).unwrap_err().to_string(), "vr2：要求 128 位具体位串");
+    assert_eq!(platform.isa().generate_case(&bad).unwrap_err().to_string(), "vr2：要求 128 位具体位串");
     bad.pre_registers.remove("vstart");
-    assert_eq!(platform.isa().lower(&bad).unwrap_err().to_string(), "缺少向量前态 vstart");
+    assert_eq!(platform.isa().generate_case(&bad).unwrap_err().to_string(), "缺少向量前态 vstart");
 
     let mut scalar = self::sample();
     scalar.pre_registers.insert("vr2".into(), json!({"bits":"0".repeat(64)}));
-    assert_eq!(platform.isa().lower(&scalar).unwrap().riscv().vector, None);
+    assert_eq!(platform.isa().generate_case(&scalar).unwrap().riscv().vector, None);
 }
 
 #[test]
@@ -281,7 +261,10 @@ fn ara_rejects_retired_vector_sample_when_vs_is_off() {
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let mut sample = vector_sample(2048, 0, 4);
     sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"]["bits"] = json!("0".repeat(64));
-    assert_eq!(platform.isa().lower(&sample).unwrap_err().to_string(), "预期正常退休的向量样本要求 mstatus.VS 非 Off");
+    assert_eq!(
+        platform.isa().generate_case(&sample).unwrap_err().to_string(),
+        "预期正常退休的向量样本要求 mstatus.VS 非 Off"
+    );
 }
 
 #[test]
@@ -295,93 +278,35 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
     };
     let platform = Platform::from_config(settings(), &CliOverrides::default()).unwrap();
     let runner = AraRunner::new(Arc::new(settings()), &CliOverrides::default()).unwrap();
-    let mut case = platform.isa().lower(&vector_sample(128, 1, 2)).unwrap();
-    case.registers.insert("x5".into(), 0x1234);
-    assert_eq!(
-        case.riscv_mut().vector.replace(RiscvVectorState {
-            vstart: 1,
-            vtype: 0x18,
-            vl: 2,
-            vregs: BTreeMap::from([(1, vec![0xa5; 16]), (2, vec![0x3c; 16])]),
-        }),
-        Some(RiscvVectorState {
-            vstart: 1,
-            vtype: 0x18,
-            vl: 2,
-            vregs: BTreeMap::from([(1, [0x7f, 0x80].repeat(8)), (2, [0x12, 0x34].repeat(8))]),
-        })
-    );
+    let mut case = platform.isa().generate_case(&vector_sample(128, 1, 2)).unwrap();
+    case.riscv_mut().registers.insert("x5".into(), 0x1234);
+    let vector = case.riscv_mut().vector.as_mut().unwrap();
+    vector.vregs.insert(1, vec![0xa5; 16]);
+    vector.vregs.insert(2, vec![0x3c; 16]);
+    let ExpectedOutcome::Retired { checks, .. } = &mut case.expected else { unreachable!() };
+    checks.written_registers.insert("vr3".into());
+    case.riscv_mut().post_values.insert("vr3".into(), json!({"bits":"1011010010010001".repeat(8)}));
     let prepared = runner.emit_case(&case).unwrap();
     for sequence in [
-        concat!(
-            "    li t0, 16\n    li t1, 0\n    .4byte 0x8062f057\n",
-            "    la t0, init_vreg_1\n    .4byte 0x02028087\n    la t0, init_vreg_2\n    .4byte 0x02028107\n",
-            "    li t0, 0x2\n    li t1, 0x18\n    .4byte 0x8062f057\n    li t0, 0x1\n    csrw 0x008, t0\n",
-            "    csrr t0, 0xc22\n    li t1, 16\n    bne t0, t1, init_trap\n",
-            "    csrr t0, 0xc20\n    li t1, 0x2\n    bne t0, t1, init_trap\n",
-            "    csrr t0, 0xc21\n    li t1, 0x18\n    bne t0, t1, init_trap\n",
-            "    csrr t0, 0x008\n    li t1, 0x1\n    bne t0, t1, init_trap\n",
-            "    li t0, 0\n    li t1, 0\n    la sp, _stack_top\n    li x5, 0x1234\n    j payload_ins\n",
-            ".section .text.payload, \"ax\"\n.globl payload_ins\npayload_ins:\n    .4byte 0x022081d7\n",
-        ),
-        ".balign 16\ninit_vreg_1:\n    .byte 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5\n",
-        ".balign 16\ninit_vreg_2:\n    .byte 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c\n",
+        "    csrr t1, vlenb\n    li t0, 16\n    bne t1, t0, fail_init\n",
+        "    la t0, initial_v1\n    .4byte 0x02028087\n    la t0, initial_v2\n    .4byte 0x02028107\n",
+        "    li t0, 0x2\n    li t1, 0x18\n    .4byte 0x8062f057\n",
+        "    li t0, 0x1\n    csrw vstart, t0\n",
+        "payload_ins:\n    .4byte 0x022081d7 # \nafter_test:\n",
+        "    csrr t1, vtype\n    sd t1, 272(t0)\n    csrr t1, vl\n    sd t1, 280(t0)\n    csrr t1, vstart\n    sd t1, 288(t0)\n    csrr t1, vcsr\n    sd t1, 296(t0)\n",
+        "    la t1, vector_snapshot\n    la t2, expected_v3\n    .4byte 0x020301a7\n    li t3, 16\n",
+        "initial_v1:\n    .byte 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5\n",
     ] {
-        assert_eq!(prepared.assembly.matches(sequence).count(), 1);
+        assert_eq!(prepared.assembly.matches(sequence).count(), 1, "{sequence}");
     }
     let directory = work_dir("vector-elf");
     let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory).unwrap();
     assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
-    assert_eq!(runner.verify_elf(&built), Ok(()));
-    for (flags, expected) in [
-        (
-            ["-d", "-M", "numeric"],
-            [
-                ("8062f057", ".word", "0x8062f057", 2),
-                ("02028087", ".word", "0x02028087", 1),
-                ("02028107", ".word", "0x02028107", 1),
-                ("022081d7", ".word", "0x022081d7", 1),
-                ("00829073", "csrw", "vstart,x5", 1),
-            ],
-        ),
-        (
-            ["-D", "-M", "numeric,max"],
-            [
-                ("8062f057", "vsetvl", "x0,x5,x6", 2),
-                ("02028087", "vle8.v", "v1,(x5)", 1),
-                ("02028107", "vle8.v", "v2,(x5)", 1),
-                ("022081d7", "vadd.vv", "v3,v2,v1", 1),
-                ("00829073", "csrw", "vstart,x5", 1),
-            ],
-        ),
-    ] {
-        let output = Command::new("riscv64-unknown-elf-objdump")
-            .args(flags)
-            .args(["-j", ".text.init", "-j", ".text.payload"])
-            .arg(&built.elf)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let listing = String::from_utf8(output.stdout).unwrap();
-        for (word, mnemonic, operands, count) in expected {
-            assert_eq!(
-                listing.lines().filter(|line| line.split_whitespace().skip(1).eq([word, mnemonic, operands])).count(),
-                count,
-                "{listing}",
-            );
-        }
-    }
+    assert_eq!(runner.verify_elf(&built, &case), Ok(()));
     fs::remove_dir_all(directory).unwrap();
 
-    case.riscv_mut().vector.as_mut().unwrap().vregs.insert(1, vec![0; 15]);
-    assert_eq!(
-        runner.emit_case(&case).err().as_deref(),
-        Some("Ara 的向量寄存器 v1 初值必须为 16 字节，实际为 15 字节")
-    );
-    let state = case.riscv_mut().vector.as_mut().unwrap();
-    state.vregs.remove(&1);
-    state.vregs.insert(32, vec![0; 16]);
-    assert_eq!(runner.emit_case(&case).err().as_deref(), Some("Ara 的向量寄存器编号超出 0..=31：32"));
+    case.riscv_mut().vector.as_mut().unwrap().vlen_bits = 256;
+    assert_eq!(runner.emit_case(&case).err(), Some(CaseGenerationError::UnobservableState("向量 VLEN".into())));
 }
 
 #[test]
@@ -397,23 +322,30 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
     rd_mismatch.post_registers.insert("x3".into(), json!({"bits":format!("{:064b}", 43)}));
     let mut memory_mismatch = store_sample();
     memory_mismatch.post_memory[0].value = Some(94);
+    let mut vector = vector_sample(2048, 0, 4);
+    vector.pre_registers.insert("vr3".into(), json!({"bits":"0".repeat(2048)}));
+    vector.post_registers.insert("vr3".into(), json!({"bits":"0".repeat(1792) + &"1011010010010001".repeat(16)}));
+    vector.checks.written_registers.insert("vr3".into());
+    let mut vector_mismatch = vector.clone();
+    vector_mismatch.post_registers.insert("vr3".into(), json!({"bits":"0".repeat(2048)}));
     let cases = [
-        (sample(), true, "agree", "both", 64, "retired", None),
-        (store_sample(), true, "agree", "both", 64, "retired", None),
-        (vector_sample(2048, 0, 4), true, "agree", "both", 64, "retired", None),
-        (rd_mismatch, false, "dut!=expected", "neither", 68, "rd", Some("rd")),
-        (memory_mismatch, false, "dut!=expected", "neither", 69, "memory", Some("memory")),
-        (vector_sample(2048, 0, 65), false, "other-failure", "unobserved", 65, "init-trap", Some("init-trap")),
+        (sample(), "agree", "both", "retired", None),
+        (store_sample(), "agree", "both", "retired", None),
+        (vector, "agree", "both", "retired", None),
+        (rd_mismatch, "dut!=expected", "neither", "retired", Some("rd")),
+        (memory_mismatch, "dut!=expected", "neither", "retired", Some("memory")),
+        (vector_mismatch, "dut!=expected", "neither", "retired", Some("vector")),
+        (vector_sample(2048, 0, 65), "other-failure", "unobserved", "unobserved", Some("init-trap")),
     ];
-    for (index, (sample, agree, bucket, side, code, outcome, reason)) in cases.into_iter().enumerate() {
+    for (index, (sample, bucket, side, outcome, reason)) in cases.into_iter().enumerate() {
         let result = platform.run_case(&output, index, &sample, &AtomicBool::new(false));
-        assert_eq!(result["agree"], agree, "{result:#}");
+        assert_eq!(result["agree"], bucket == "agree", "{result:#}");
         assert_eq!(result["bucket"], bucket, "{result:#}");
         assert_eq!(result["isla_consistent_side"], side);
         assert_eq!(result["reason"], json!(reason));
-        for backend in ["ara", "spike"] {
-            assert_eq!(result[backend]["process"]["exit_code"], code);
-            assert_eq!(result[backend]["outcome"], outcome);
+        for backend in ["dut", "reference"] {
+            assert_eq!(result[backend]["outcome"]["kind"], outcome);
+            assert_eq!(result[backend]["reason"], json!(reason));
         }
     }
 }
@@ -422,21 +354,16 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
 fn ara_emit_case_checks_expected_memory_writes() {
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
-    let mut case = platform.isa().lower(&store_sample()).unwrap();
+    let case = platform.isa().generate_case(&store_sample()).unwrap();
     let assembly = runner.emit_case(&case).unwrap().assembly;
     for sequence in [
         "initial_memory:\n    .dword 0x80100000, 0x5a5a5a5a5a5a5a2a\ninitial_memory_end:\n",
         "expected_memory:\n    .dword 0x80100000, 0x5a5a5a5a5a5a5a5d\nexpected_memory_end:\n",
-        "after_test:\n    la t0, expected_memory\n    la t1, expected_memory_end\n3:  beq t0, t1, 4f\n    ld t2, 0(t0)\n    ld t3, 8(t0)\n    ld t4, 0(t2)\n    bne t4, t3, memory_mismatch\n    addi t0, t0, 16\n    j 3b\n4:\n    li a0, 64\n    j _exit\n",
-        "memory_mismatch:\n    li a0, 69\n    j _exit\n",
+        "    ld t3, 0(t3)\n    bne t3, t4, fail_memory\n",
+        "fail_memory:\n    li t1, 17664\n    add a0, a0, t1\nfail_memory_jump:\n    j _exit\n",
     ] {
-        assert_eq!(assembly.matches(sequence).count(), 1);
+        assert_eq!(assembly.matches(sequence).count(), 1, "{sequence}");
     }
-    case.expected.cause = 7;
-    case.expected.rd = Some(93);
-    let assembly = runner.emit_case(&case).unwrap().assembly;
-    assert_eq!(assembly.matches("after_test:\n    li a0, 64\n    j _exit\n").count(), 1);
-    assert_eq!(assembly.matches("expected_memory:\nexpected_memory_end:\n").count(), 1);
 }
 
 #[test]
@@ -451,15 +378,15 @@ fn ara_classify_rd_and_memory_mismatch_verdicts() {
     let runner = AraRunner::new(Arc::clone(&settings), &CliOverrides::default()).unwrap();
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let sample = sample();
-    let case = platform.isa().lower(&sample).unwrap();
+    let case = platform.isa().generate_case(&sample).unwrap();
     for (index, (dut_code, ref_code, bucket, side, reason, dut_reason, ref_reason)) in [
-        (68, 64, "dut!=ref", "ref", "rd", Some("rd"), None),
-        (64, 68, "dut!=ref", "dut", "rd", None, Some("rd")),
-        (69, 64, "dut!=ref", "ref", "memory", Some("memory"), None),
-        (64, 69, "dut!=ref", "dut", "memory", None, Some("memory")),
-        (68, 68, "dut!=expected", "neither", "rd", Some("rd"), Some("rd")),
-        (69, 69, "dut!=expected", "neither", "memory", Some("memory"), Some("memory")),
-        (68, 69, "dut!=expected", "neither", "rd", Some("rd"), Some("memory")),
+        (17472, 64, "dut!=ref", "ref", "rd", Some("rd"), None),
+        (64, 17472, "dut!=ref", "dut", "rd", None, Some("rd")),
+        (17728, 64, "dut!=ref", "ref", "memory", Some("memory"), None),
+        (64, 17728, "dut!=ref", "dut", "memory", None, Some("memory")),
+        (17472, 17472, "dut!=expected", "neither", "rd", Some("rd"), Some("rd")),
+        (17728, 17728, "dut!=expected", "neither", "memory", Some("memory"), Some("memory")),
+        (17472, 17728, "dut!=expected", "neither", "rd", Some("rd"), Some("memory")),
     ]
     .into_iter()
     .enumerate()
@@ -467,8 +394,11 @@ fn ara_classify_rd_and_memory_mismatch_verdicts() {
         for (path, prefix, code) in
             [(&settings.dut.executable, "Core Test ", dut_code), (&settings.reference.executable, "", ref_code)]
         {
-            fs::write(path, format!("#!/bin/sh\necho '{prefix}*** FAILED *** (tohost = {code})'\nexit {code}\n"))
-                .unwrap();
+            fs::write(
+                path,
+                format!("#!/bin/sh\necho '{prefix}*** FAILED *** (tohost = {code})'\nexit {}\n", code & 255),
+            )
+            .unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let run = directory.join(index.to_string());
@@ -478,12 +408,12 @@ fn ara_classify_rd_and_memory_mismatch_verdicts() {
         assert_eq!(observation["agree"], false);
         assert_eq!(observation["bucket"], bucket);
         assert_eq!(observation["isla_consistent_side"], side);
-        assert_eq!(observation["isla_cause"], 0);
-        assert_eq!(observation["dut_cause"], 0);
-        assert_eq!(observation["ref_cause"], 0);
+        assert_eq!(observation["isla_cause"], Value::Null);
+        assert_eq!(observation["dut_cause"], Value::Null);
+        assert_eq!(observation["ref_cause"], Value::Null);
         assert_eq!(observation["reason"], reason);
-        assert_eq!(observation["ara"]["reason"], json!(dut_reason));
-        assert_eq!(observation["spike"]["reason"], json!(ref_reason));
+        assert_eq!(observation["dut"]["failed_check"], json!(dut_reason));
+        assert_eq!(observation["reference"]["failed_check"], json!(ref_reason));
     }
     fs::remove_dir_all(directory).unwrap();
     drop(signal_lock);
@@ -503,7 +433,7 @@ fn rejects_overlapping_loads_and_aliased_exit_selector() {
         let mut image = original.clone();
         image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         fs::write(&built.elf, image).unwrap();
-        assert_eq!(runner.verify_elf(&built), Err(expected.into()));
+        assert_eq!(runner.elf_image(&built).unwrap_err(), expected);
     }
     fs::remove_dir_all(directory).unwrap();
 }
@@ -520,7 +450,7 @@ fn executes_and_compares_observed_outcomes() {
     let runner = AraRunner::new(Arc::clone(&settings), &CliOverrides::default()).unwrap();
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let sample = sample();
-    let mut case = platform.isa().lower(&sample).unwrap();
+    let mut case = platform.isa().generate_case(&sample).unwrap();
     let fixtures = [
         (
             0,
@@ -531,8 +461,8 @@ fn executes_and_compares_observed_outcomes() {
             true,
             "agree",
             "both",
-            Some(0),
-            Some(0),
+            None,
+            None,
             "retired",
             "retired",
         ),
@@ -560,7 +490,7 @@ fn executes_and_compares_observed_outcomes() {
             "dut!=ref",
             "ref",
             Some(0),
-            Some(0),
+            None,
             "trap:0",
             "retired",
         ),
@@ -602,7 +532,7 @@ fn executes_and_compares_observed_outcomes() {
             "other-failure",
             "ref",
             None,
-            Some(0),
+            None,
             "signal",
             "retired",
         ),
@@ -627,10 +557,18 @@ fn executes_and_compares_observed_outcomes() {
         }
         let run = directory.join(index.to_string());
         std::fs::create_dir(&run).unwrap();
-        case.expected.cause = isla;
+        case.expected = if isla == 0 {
+            ExpectedOutcome::Retired {
+                next_pc: 0x80001004,
+                post_privilege: Privilege::Machine,
+                checks: Default::default(),
+            }
+        } else {
+            ExpectedOutcome::SyncTrap { cause: isla, tval: None, partial_checks: Default::default() }
+        };
         let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap().observation;
         let ara_command = json!([settings.dut.executable, "-c", "2000000", "-l", "ram,program.elf,elf"]);
-        assert_eq!(result.evidence["dut"]["command"], ara_command);
+        assert_eq!(result.dut.evidence["command"], ara_command);
         assert_eq!(result.evidence["command"], ara_command);
         assert_eq!(result.evidence["log"], json!(run.join("ara/run.log")));
         let (exit_code, signal) = [
@@ -645,12 +583,10 @@ fn executes_and_compares_observed_outcomes() {
         assert_eq!(result.evidence["signal"], json!(signal));
         assert_eq!(result.evidence["log_complete"], true);
         assert_eq!(result.evidence["elapsed"].is_f64(), true);
-        assert_eq!(result.evidence["elapsed"], result.evidence["dut"]["elapsed"]);
-        assert_eq!(result.evidence["ara"], result.evidence["dut"]);
-        assert_eq!(result.evidence["spike"], result.evidence["reference"]);
+        assert_eq!(result.evidence["elapsed"], result.dut.evidence["elapsed"]);
         assert_eq!(fs::read_to_string(run.join("ara/run.log")).unwrap(), format!("{dut_log}\n"));
         assert_eq!(
-            result.evidence["reference"]["command"],
+            result.reference.evidence["command"],
             json!([
                 settings.reference.executable,
                 "--isa=rv64gcv_zfh_zvfh_zvl2048b",
@@ -664,13 +600,16 @@ fn executes_and_compares_observed_outcomes() {
             (agree, bucket, dut, reference)
         );
         assert_eq!(serde_json::to_value(result.isla_consistent_side).unwrap(), side);
-        assert_eq!(
-            result.mismatch.group_key,
-            json!({
-                "direction":side,"family":"load","width":1,"aligned":true,"pma":"ram","rule_id":null,
-                "isla":if isla == 0 {"retired"} else {"trap:4"},"dut":dut_outcome,"ref":ref_outcome
-            })
-        );
+        assert_eq!(result.mismatch.group_key["direction"], side);
+        assert_eq!(result.mismatch.group_key["isla"], if isla == 0 { json!("retired") } else { json!({"trap":4}) });
+        let outcome = |side: &SideObservation| match &side.outcome {
+            ObservedSideOutcome::Retired => "retired".into(),
+            ObservedSideOutcome::SyncTrap { cause, .. } => format!("trap:{cause}"),
+            ObservedSideOutcome::Unobserved { reason, .. } => reason.clone(),
+            other => panic!("意外结局 {other:?}"),
+        };
+        assert_eq!(outcome(&result.dut), dut_outcome);
+        assert_eq!(outcome(&result.reference), ref_outcome);
         let mut image = std::fs::read(&built.elf).unwrap();
         assert_eq!(image[0x200], 0);
         assert_eq!(fs::read(run.join("ara/program.elf")).unwrap(), image);
@@ -688,20 +627,23 @@ fn recognizes_assertion_diagnostics_without_matching_paths() {
         "[980] %Error: ara_tb_verilator.sv:47: Assertion failed in TOP.ara_tb_verilator",
         "Assertion failed: invalid state",
     ] {
-        assert_eq!(decode_exit(diagnostic, -6, Backend::Ara).label(), "assertion");
+        assert_eq!(decode_exit(diagnostic, -6, Backend::Ara).failure(), Some(Failure::Assertion));
     }
-    let log = "Loading /tmp/%Error: records/Assertion failed/program.elf\n\
+    let log = "Loading fixtures/%Error: records/Assertion failed/program.elf\n\
                %Error-cases/Assertion failed/program.elf\n\
                Assertion failed/program.elf\n\
                Core Test *** FAILED *** (tohost = 64)";
-    assert_eq!(decode_exit(log, 64, Backend::Ara).label(), "retired");
+    assert_eq!(decode_exit(log, 64, Backend::Ara), Outcome::Observed { code: 64, failed_check: None });
 }
 
 #[test]
 fn rejects_exit_codes_without_a_unique_matching_marker() {
     let retired = "Core Test *** FAILED *** (tohost = 64)";
-    assert_eq!(decode_exit(&format!("{retired}\n{retired}"), 64, Backend::Ara).label(), "invalid-exit");
-    assert_eq!(decode_exit("Core Test *** FAILED *** (tohost = 320)", 64, Backend::Ara).label(), "invalid-exit");
-    assert_eq!(decode_exit("", 64, Backend::Spike).label(), "invalid-exit");
-    assert_eq!(decode_exit(retired, -6, Backend::Ara).label(), "signal");
+    assert_eq!(decode_exit(&format!("{retired}\n{retired}"), 64, Backend::Ara).failure(), Some(Failure::InvalidExit));
+    assert_eq!(
+        decode_exit("Core Test *** FAILED *** (tohost = 320)", 64, Backend::Ara).failure(),
+        Some(Failure::InvalidExit)
+    );
+    assert_eq!(decode_exit("", 64, Backend::Spike).failure(), Some(Failure::InvalidExit));
+    assert_eq!(decode_exit(retired, -6, Backend::Ara).failure(), Some(Failure::Signal));
 }

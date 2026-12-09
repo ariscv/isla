@@ -1,10 +1,12 @@
 //! 平台执行器的公共接口与外部工具。
 pub mod ara;
+mod elf;
 pub(in crate::isarch::fuzz) mod process;
-pub(super) mod xiangshan;
+pub(in crate::isarch::fuzz) mod riscv;
+pub(in crate::isarch::fuzz) mod xiangshan;
 
 use super::{CliOverrides, DifftestObservation, PlatformConfig};
-use crate::isarch::isa::LoweredCase;
+use crate::isarch::isa::{CaseGenerationError, GeneratedCase};
 use isla_lib::config::Toolchain;
 use isla_lib::executor::samples::Sample;
 use serde::Serialize;
@@ -16,12 +18,12 @@ use std::{
 };
 
 pub trait PlatformRunner: Send + Sync {
-    fn emit_case(&self, case: &LoweredCase) -> Result<PreparedCase, String>;
-    fn verify_elf(&self, artifact: &BuiltArtifact) -> Result<(), String>;
+    fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError>;
+    fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String>;
     fn execute(
         &self,
         sample: &Sample,
-        case: &LoweredCase,
+        case: &GeneratedCase,
         artifact: &BuiltArtifact,
         directory: &Path,
         stop: &AtomicBool,
@@ -45,8 +47,6 @@ pub struct BuiltArtifact {
     pub elf: PathBuf,
     pub symbols: BTreeMap<String, u64>,
     pub build_command: Vec<String>,
-    #[serde(skip)]
-    pub disassembly: String,
 }
 
 pub struct ExecutionResult {
@@ -54,7 +54,7 @@ pub struct ExecutionResult {
 }
 
 #[derive(Debug)]
-pub(super) enum BuildTools {
+pub(in crate::isarch::fuzz) enum BuildTools {
     Gcc(PathBuf),
     Separate(Toolchain),
 }
@@ -77,17 +77,21 @@ fn compile(command: &mut Command, log: &mut String, output: &Path) -> Result<(),
     Ok(())
 }
 
-pub(super) fn build_elf(prepared: &PreparedCase, tools: &BuildTools, output: &Path) -> Result<BuiltArtifact, String> {
+pub(in crate::isarch::fuzz) fn build_elf(
+    prepared: &PreparedCase,
+    tools: &BuildTools,
+    output: &Path,
+) -> Result<BuiltArtifact, String> {
     let assembly = output.join("program.S");
     let linker = output.join(prepared.linker_name);
     let elf = output.join("program.elf");
     std::fs::write(&assembly, &prepared.assembly).map_err(|error| error.to_string())?;
     std::fs::write(&linker, &prepared.linker).map_err(|error| error.to_string())?;
     let mut log = String::new();
-    let (mut nm, mut objdump, mut build) = match tools {
+    let (mut nm, mut build) = match tools {
         BuildTools::Gcc(compiler) => {
             let name = compiler.to_str().ok_or("编译器路径必须为 UTF-8")?;
-            let prefix = name.strip_suffix("gcc").ok_or("编译器名必须以 gcc 结尾，以定位配套 nm/objdump")?;
+            let prefix = name.strip_suffix("gcc").ok_or("编译器名必须以 gcc 结尾，以定位配套 nm")?;
             let mut build = Command::new(compiler);
             build
                 .args(prepared.gcc_flags)
@@ -96,7 +100,7 @@ pub(super) fn build_elf(prepared: &PreparedCase, tools: &BuildTools, output: &Pa
                 .arg("-o")
                 .arg(&elf)
                 .arg(&assembly);
-            (Command::new(format!("{prefix}nm")), Command::new(format!("{prefix}objdump")), build)
+            (Command::new(format!("{prefix}nm")), build)
         }
         BuildTools::Separate(tools) => {
             let object = output.join("program.o");
@@ -105,7 +109,7 @@ pub(super) fn build_elf(prepared: &PreparedCase, tools: &BuildTools, output: &Pa
             compile(&mut assembler, &mut log, output)?;
             let mut linker_command = tools.linker.command("差分链接")?;
             linker_command.arg("-T").arg(&linker).arg("-o").arg(&elf).arg(&object);
-            (tools.nm.command("差分 ELF 符号检查")?, tools.objdump.command("差分 ELF 反汇编")?, linker_command)
+            (tools.nm.command("差分 ELF 符号检查")?, linker_command)
         }
     };
     let build_command = command_line(&build);
@@ -126,11 +130,5 @@ pub(super) fn build_elf(prepared: &PreparedCase, tools: &BuildTools, output: &Pa
             }
         }
     }
-    let disassembly = objdump.args(["-d", "-M", "no-aliases"]).arg(&elf).output().map_err(|error| error.to_string())?;
-    if !disassembly.status.success() {
-        return Err(format!("objdump 失败：{}", String::from_utf8_lossy(&disassembly.stderr)));
-    }
-    let disassembly = String::from_utf8(disassembly.stdout).map_err(|error| error.to_string())?;
-    std::fs::write(output.join("objdump.txt"), &disassembly).map_err(|error| error.to_string())?;
-    Ok(BuiltArtifact { elf, symbols, build_command, disassembly })
+    Ok(BuiltArtifact { elf, symbols, build_command })
 }

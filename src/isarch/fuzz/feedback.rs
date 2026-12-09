@@ -34,15 +34,19 @@ pub struct CoverageFeedback {
     batch: usize,
     pub additions: Vec<u64>,
 }
+pub(super) fn completed_comparison(finding: &Value) -> bool {
+    finding["observation"]["status"]["kind"] == "completed"
+}
+
 impl Feature {
     fn can_credit_coverage(&self) -> bool {
         self.mismatch.as_ref().is_none_or(|finding| {
-            finding["infrastructure"] != true && finding["filtered"] != true && finding["duplicate"] != true
+            completed_comparison(finding) && finding["filtered"] != true && finding["duplicate"] != true
         })
     }
 
     fn signature(&self) -> Option<String> {
-        self.mismatch.as_ref().filter(|m| m["infrastructure"] == false).map(|m| {
+        self.mismatch.as_ref().filter(|finding| completed_comparison(finding)).map(|m| {
             serde_json::to_string(&json!({"target_class":self.identity,"fields":m["fields"],"phase":m["phase"]}))
                 .unwrap()
         })

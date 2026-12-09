@@ -1,60 +1,33 @@
 //! 香山测试程序、ELF 出口验证与模拟器差分执行。
-use super::super::{CliOverrides, Platform, PlatformConfig};
+use super::super::{observation::RunStatus, CliOverrides, DifftestObservation, PlatformConfig, SideObservation};
 use super::process::{run_command, ProcessOutcome};
-use super::{build_elf, BuildTools, BuiltArtifact, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner};
-use crate::isarch::fuzz::{
-    difftest::{cancelled_requested, failure_result, Config},
-    io,
-    options::{DifftestBackend, EmuHost},
-    testcase::Generated,
-    TestcaseOptions,
-};
-use crate::isarch::isa::{
-    riscv::{Access, EntryMode, PmpEntry, Riscv64Isa, RiscvReplayConfig},
-    LoweredCase,
-};
+use super::{elf, riscv, BuiltArtifact, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner};
+use crate::isarch::fuzz::{difftest::cancelled_requested, io, options::EmuHost};
+use crate::isarch::isa::{riscv::EntryMode, CaseGenerationError, GeneratedCase};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fmt::Write,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
 };
 
-pub(in crate::isarch::fuzz) const FAILURE_REASONS: [&str; 7] =
-    ["unexpected_trap", "missing_trap", "rd", "mepc", "cause", "tval", "memory"];
 const GCC_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic", "-march=rv64gc", "-mabi=lp64d"];
 
-const DUT_NAME: &str = "XiangShan";
-const REF_NAME: &str = "NEMU";
-
-pub(in crate::isarch::fuzz) struct HostSettings {
+struct HostSettings {
     observer: PathBuf,
     max_cycles: u64,
     timeout: u64,
-}
-
-impl From<&Config> for HostSettings {
-    fn from(config: &Config) -> Self {
-        Self {
-            observer: config.observer.clone(),
-            max_cycles: config.max_cycles.unwrap_or(100_000),
-            timeout: config.timeout.unwrap_or(120),
-        }
-    }
 }
 
 pub struct XiangShanRunner {
     host: EmuHost,
     settings: HostSettings,
     entry_mode: EntryMode,
-    lock_schema_version: Option<u64>,
     files: Value,
     mismatch_rules: observe::MismatchRules,
     dut_name: String,
@@ -63,17 +36,25 @@ pub struct XiangShanRunner {
 
 impl XiangShanRunner {
     pub fn new(config: Arc<PlatformConfig>, overrides: &CliOverrides) -> Result<Self, String> {
-        let entry_mode = overrides.entry_mode.map_or_else(
-            || {
+        let entry_mode = match overrides
+            .runner_entry_mode
+            .as_deref()
+            .or_else(|| config.runner_config.get("entry_mode").and_then(toml::Value::as_str))
+        {
+            Some("mprv") => EntryMode::Mprv,
+            Some("s") => EntryMode::S,
+            _ => return Err("香山 [platform.runner_config].entry_mode 必须为 mprv 或 s".into()),
+        };
+        let observer = match &overrides.runner_observer {
+            Some(path) => std::path::absolute(path).map_err(|error| error.to_string())?,
+            None => config.asset_dir.join(
                 config
-                    .harness
-                    .get("entry_mode")
-                    .ok_or("香山测试程序缺少入口模式")
-                    .and_then(|mode| mode.clone().try_into().map_err(|_| "香山测试程序入口必须为 mprv 或 s"))
-            },
-            Ok,
-        )?;
-        let observer = config.reference.observer.clone().ok_or("香山参考模型需要观察器路径")?;
+                    .runner_config
+                    .get("observer")
+                    .and_then(toml::Value::as_str)
+                    .ok_or("香山 [platform.runner_config].observer 必须指定观察器路径")?,
+            ),
+        };
         let limit = |key| {
             config
                 .harness
@@ -92,10 +73,9 @@ impl XiangShanRunner {
         let mut allowed = observe::allowed_rules();
         allowed.extend(config.rules.allowed_mismatches.iter().cloned());
         Ok(Self {
-            host: EmuHost::Local,
+            host: overrides.host.clone().unwrap_or(EmuHost::Local),
             settings,
             entry_mode,
-            lock_schema_version: None,
             files: json!({"emu": config.dut.executable, "nemu": config.reference.executable}),
             mismatch_rules: observe::MismatchRules::new(&allowed, &config.rules.known_bugs, overrides.known_bug_policy),
             dut_name: config.dut.name.clone(),
@@ -111,6 +91,10 @@ impl RegisteredRunner for XiangShanRunner {
         Self::new(config, overrides)
     }
 }
+
+#[cfg(test)]
+#[path = "xiangshan/tests.rs"]
+mod regression;
 
 #[cfg(test)]
 mod tests {
@@ -141,69 +125,135 @@ mod tests {
 }
 
 impl PlatformRunner for XiangShanRunner {
-    fn emit_case(&self, case: &LoweredCase) -> Result<PreparedCase, String> {
-        if case.riscv().vector.is_some() {
-            return Err("香山执行器仅支持标量访存回放".into());
+    fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
+        let harness = riscv::prepare(case, self.entry_mode, None, true)?;
+        let mut exits = String::from(
+            "checked_exit:\n    la t0, snapshot\n    ld t1, 264(t0)\n    li t2, 0x367\n    bne t1, t2, fail_witness\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\n",
+        );
+        for &(reason, _) in riscv::FAILURES {
+            writeln!(exits, "fail_{reason}:\n    li a0, 1\nfail_{reason}_trap:\n    .4byte 0x0005006b").unwrap();
         }
-        Ok(emit_riscv_case(case, self.entry_mode))
+        exits.push_str("exit_end:\n.balign 4\ninit_trap:\n    j fail_init\n");
+        let assembly = harness.render(include_str!("xiangshan.S"), &exits);
+        let [base, end] = case.riscv().replay.harness.reserved;
+        let address = case.riscv().pc;
+        let linker = format!(
+            "OUTPUT_ARCH(\"riscv\")
+ENTRY(_start)
+PHDRS {{
+  text PT_LOAD FLAGS(5);
+  data PT_LOAD FLAGS(6);
+}}
+SECTIONS {{
+  .text.init {base:#x} : {{ KEEP(*(.text.init)) }} :text
+  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"香山前导超出被测指令地址\")
+  .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
+  .text.check ALIGN(4) : {{ *(.text.check) }} :text
+  .rodata ALIGN(8) : {{ *(.rodata) }} :text
+  .data.snapshot ALIGN(16) : {{ *(.data.snapshot) }} :data
+  ASSERT(. <= {end:#x}, \"香山测试程序超出装载窗口\")
+  /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}
+}}
+"
+        );
+        Ok(PreparedCase { assembly, linker, linker_name: "xiangshan.ld", gcc_flags: GCC_FLAGS })
     }
 
-    fn verify_elf(&self, artifact: &BuiltArtifact) -> Result<(), String> {
-        verify_exit(artifact)
+    fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
+        let target = riscv::landing_write(case, self.entry_mode).map_err(|error| error.to_string())?;
+        let words = elf::verify(artifact, case, target, "fail_init")?;
+        let symbol = |name: &str| artifact.symbols.get(name).copied().ok_or_else(|| format!("ELF 缺少符号 {name}"));
+        let mut exits = std::collections::BTreeSet::new();
+        let good = symbol("good_trap_ins")?;
+        for (name, code) in std::iter::once(("good_trap_ins".to_owned(), 0))
+            .chain(riscv::FAILURES.iter().map(|(reason, _)| (format!("fail_{reason}_trap"), 1)))
+        {
+            let pc = symbol(&name)?;
+            if !exits.insert(pc)
+                || words.get(&pc) != Some(&(0x0005006b, 4))
+                || words.get(&pc.checked_sub(4).ok_or("香山出口地址错误")?) != Some(&((code << 20) | 0x513, 4))
+            {
+                return Err("香山出口指令或符号错误".into());
+            }
+        }
+        let actual = words
+            .iter()
+            .filter_map(|(&pc, &(word, width))| {
+                (pc != case.riscv().pc && width == 4 && word & 0x7f == 0x6b).then_some(pc)
+            })
+            .collect();
+        if exits != actual
+            || exits.first() != Some(&good)
+            || exits.last().copied().and_then(|last| last.checked_add(4)) != Some(symbol("exit_end")?)
+        {
+            return Err("香山出口范围包含未登记出口或缺少出口".into());
+        }
+        Ok(())
     }
 
     fn execute(
         &self,
         sample: &Sample,
-        generated: &LoweredCase,
+        case: &GeneratedCase,
         built: &BuiltArtifact,
         directory: &Path,
         stop: &AtomicBool,
     ) -> Result<ExecutionResult, String> {
-        let mut evidence = serde_json::Map::new();
-        let mut execute = || -> Result<Value, String> {
-            if stop.load(Ordering::SeqCst) || cancelled_requested() {
-                return Ok(failure_result(sample.sample_id, "cancelled", "批次已取消".into()));
-            }
-            let expected_hash = native::digest(&std::fs::read(&built.elf).map_err(|e| e.to_string())?);
-            let mut source = json!({"sample_id":sample.sample_id,"certification":"调用方已通过当前 Isla 认证档"});
-            if let Some(schema) = self.lock_schema_version {
-                source["lock_schema_version"] = json!(schema);
-            }
-            io::write_json(
-                &directory.join("case.json"),
-                &json!({"sample":sample,"expected":generated.expected,"instruction":generated.riscv().instruction,
-                "writes":generated.memory_writes,"pte_addresses":generated.riscv().pte_addresses,"symbols":built.symbols,"elf":built.elf,
-                "elf_sha256":expected_hash,"build_command":built.build_command,"source":source,"host":self.host,"entry_mode":self.entry_mode}),
-            );
-            let probe = host::run(&self.host, &self.settings, built, &self.files, directory, stop)?;
-            evidence.extend(probe.outcome.evidence().as_object().unwrap().clone());
-            evidence.extend(json!({"command":probe.command,"returncode":probe.outcome.code(),"elapsed":(probe.elapsed*1000.0).round()/1000.0,
-                "log":directory.join("difftest.log"),"expected_elf_sha256":expected_hash,"source":source,
-                "phase":"execute","backend":"rust","host":self.host}).as_object().unwrap().clone());
-            if let Some(schema) = self.lock_schema_version {
-                evidence.insert("lock_schema_version".into(), json!(schema));
-            }
-            if let Some(paths) = &probe.paths {
-                evidence.extend(serde_json::to_value(paths).unwrap().as_object().unwrap().clone());
-            }
-            if let Some(error) = probe.collection_error {
-                return Err(error);
-            }
-            let log_path = directory.join("difftest.log");
-            let log = if probe.outcome.cancelled && probe.paths.is_none() && probe.outcome.status.is_none() {
-                None
-            } else {
-                let bytes = std::fs::read(&log_path).map_err(|e| format!("读取完整差分日志失败：{e}"))?;
-                evidence.insert("log_complete".into(), json!(true));
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            };
-            if probe.outcome.cancelled {
-                return Ok(failure_result(sample.sample_id, "cancelled", "批次已取消，已清理进程树".into()));
-            }
-            let actual_hash = native::digest(&std::fs::read(&built.elf).map_err(|e| e.to_string())?);
-            evidence.insert("elf_sha256".into(), json!(actual_hash));
-            let log = log.expect("已执行差分必须有完整日志");
+        let failure = |bucket: &str, reason: &str, status| {
+            DifftestObservation::from_sides(
+                sample.sample_id,
+                bucket.into(),
+                Some(&case.expected),
+                SideObservation::unobserved(&self.dut_name, "execute", reason),
+                SideObservation::unobserved(&self.ref_name, "execute", reason),
+                status,
+            )
+        };
+        if stop.load(Ordering::SeqCst) || cancelled_requested() {
+            let mut observation = failure("cancelled", "批次已取消", RunStatus::Cancelled);
+            observation.evidence.insert("phase".into(), json!("execute"));
+            return Ok(ExecutionResult { observation });
+        }
+        let digest = || {
+            std::fs::read(&built.elf)
+                .map(|bytes| {
+                    let mut digest = Sha256::new();
+                    digest.input(bytes);
+                    format!("{:x}", digest.result())
+                })
+                .map_err(|error| error.to_string())
+        };
+        let expected_hash = digest()?;
+        io::write_json(
+            &directory.join("case.json"),
+            &json!({"sample":sample,"expected":case.expected,"instruction_bytes":case.instruction_bytes,
+                "writes":case.memory_writes,"pte_addresses":case.riscv().pte_addresses,"symbols":built.symbols,"elf":built.elf,
+                "elf_sha256":expected_hash,"build_command":built.build_command,"host":self.host,"entry_mode":self.entry_mode}),
+        );
+        let probe = host::run(&self.host, &self.settings, built, &self.files, directory, stop)?;
+        let mut evidence = probe.outcome.evidence().as_object().unwrap().clone();
+        let log_path = directory.join("difftest.log");
+        evidence.extend(
+            json!({"command":probe.command,"returncode":probe.outcome.code(),
+            "elapsed":(probe.elapsed*1000.0).round()/1000.0,"log":log_path,
+            "expected_elf_sha256":expected_hash,"phase":"execute","host":self.host})
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        if let Some(paths) = &probe.paths {
+            evidence.extend(serde_json::to_value(paths).unwrap().as_object().unwrap().clone());
+        }
+        let mut observation = if let Some(error) = probe.collection_error {
+            failure("worker-error", &error, RunStatus::InfraError(error.clone()))
+        } else if probe.outcome.cancelled {
+            evidence.insert("log_complete".into(), json!(log_path.is_file()));
+            failure("cancelled", "批次已取消，已清理进程树", RunStatus::Cancelled)
+        } else {
+            let bytes = std::fs::read(&log_path).map_err(|error| format!("读取完整差分日志失败：{error}"))?;
+            let log = String::from_utf8_lossy(&bytes);
+            evidence.insert("log_complete".into(), json!(true));
+            let actual_hash = digest()?;
             let classified = classify::classify_log(
                 &log,
                 probe.outcome.code(),
@@ -211,468 +261,70 @@ impl PlatformRunner for XiangShanRunner {
                 Some(&actual_hash),
                 Some(&expected_hash),
             );
-            let trace_path = directory.join("native-nemu-trace.jsonl");
-            let trace = if classify::requires_observation(&classified) {
-                match std::fs::read_to_string(&trace_path) {
-                    Ok(content) => content
+            evidence.insert("elf_sha256".into(), json!(actual_hash));
+            let bucket = classified["bucket"].as_str().unwrap();
+            let mut observation = if classify::requires_observation(&classified) {
+                let trace_path = directory.join("native-nemu-trace.jsonl");
+                let trace = if trace_path.is_file() {
+                    std::fs::read_to_string(&trace_path)
+                        .map_err(|error| format!("读取独立 NEMU 追踪失败：{error}"))?
                         .lines()
-                        .map(|line| serde_json::from_str(line).expect("独立 NEMU 追踪 JSON 损坏"))
-                        .collect::<Vec<Value>>(),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::NotFound
-                            && !regex::Regex::new(r"ECFG3_NATIVE child_status=0\b").unwrap().is_match(&log) =>
-                    {
-                        vec![]
-                    }
-                    Err(error) => return Err(format!("读取独立 NEMU 追踪失败：{error}")),
+                        .map(|line| serde_json::from_str(line).map_err(|error| format!("独立 NEMU 追踪损坏：{error}")))
+                        .collect::<Result<Vec<Value>, _>>()?
+                } else {
+                    Vec::new()
+                };
+                let (dut, reference) =
+                    observe::sides(&self.dut_name, &self.ref_name, &built.symbols, &classified, &trace, &log);
+                let status = if !dut.outcome.observed() && !reference.outcome.observed()
+                    || bucket != "dut!=ref" && (!dut.outcome.observed() || !reference.outcome.observed())
+                {
+                    RunStatus::InfraError("缺少载荷结局证据".into())
+                } else {
+                    RunStatus::Completed
+                };
+                let mut observation = DifftestObservation::from_sides(
+                    sample.sample_id,
+                    bucket.into(),
+                    Some(&case.expected),
+                    dut,
+                    reference,
+                    status,
+                );
+                if bucket == "dut!=ref" {
+                    observation.agree = false;
                 }
+                observation.bucket = if observation.agree {
+                    "agree"
+                } else if bucket == "agree" {
+                    "three-way-mismatch"
+                } else {
+                    bucket
+                }
+                .into();
+                if !observation.agree && observation.status == RunStatus::Completed {
+                    self.mismatch_rules.apply(case, &mut observation);
+                }
+                observation
             } else {
-                vec![]
+                failure(bucket, bucket, RunStatus::InfraError(bucket.into()))
             };
-            let id = directory.file_name().unwrap().to_str().unwrap();
-            let mut result = observe::finish_with_rules(
-                sample,
-                generated,
-                &generated.riscv().replay,
-                &built.symbols,
-                classified,
-                &trace,
-                &log,
-                id,
-                &self.mismatch_rules,
+            observation.evidence.extend(
+                classified
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), "agree" | "bucket"))
+                    .map(|(key, value)| (key.clone(), value.clone())),
             );
-            result["id"] = json!(id);
-            Ok(result)
+            observation
         };
-        let mut result = match execute() {
-            Ok(result) => result,
-            Err(reason) => failure_result(sample.sample_id, "worker-error", reason),
-        };
-        result.as_object_mut().unwrap().extend(evidence);
-        result["dut_name"] = json!(self.dut_name);
-        result["ref_name"] = json!(self.ref_name);
-        let observation = serde_json::from_value(result).expect("执行结果必须符合统一差分观测协议");
+        observation.evidence.extend(evidence);
         Ok(ExecutionResult { observation })
     }
 }
 
-fn pmp_setup(entries: &[PmpEntry]) -> String {
-    let mut setup = String::new();
-    for group in 0..(entries.len() + 7) / 8 {
-        writeln!(setup, "    li t0, 0x0\n    csrw pmpcfg{}, t0", group * 2).unwrap();
-    }
-    for (index, entry) in entries.iter().enumerate() {
-        writeln!(setup, "    li t0, {:#x}\n    csrw pmpaddr{index}, t0", entry.address).unwrap();
-    }
-    for (group, entries) in entries.chunks(8).enumerate() {
-        let value = entries
-            .iter()
-            .enumerate()
-            .fold(0u64, |value, (index, entry)| value | (u64::from(entry.cfg) << (index * 8)));
-        if value != 0 {
-            writeln!(setup, "    li t0, {value:#x}\n    csrw pmpcfg{}, t0", group * 2).unwrap();
-        }
-    }
-    setup
-}
-
-fn pmp_clear(entries: &[PmpEntry]) -> String {
-    let mut clear = String::new();
-    for group in 0..entries.len().div_ceil(8) {
-        writeln!(clear, "    li t0, 0x0\n    csrw pmpcfg{}, t0", group * 2).unwrap();
-    }
-    clear
-}
-
-pub(in crate::isarch::fuzz) fn emit_riscv_case(case: &LoweredCase, mode: EntryMode) -> PreparedCase {
-    let riscv = case.riscv();
-    let payload_addr = riscv.replay.harness.payload_addr;
-    let pmp_setup = pmp_setup(&riscv.pmp_entries);
-    let pmp_clear = pmp_clear(&riscv.pmp_entries);
-    let mut entry = format!(
-        "    li t0, {:#x}\n    csrw 0x30a, t0\n    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, {:#x}\n    csrw mscratch, t0\n",
-        riscv.menvcfg, riscv.satp, riscv.status
-    );
-    if mode == EntryMode::S {
-        let target = if payload_addr.is_some() { "payload_ins" } else { "s_entry" };
-        writeln!(entry, "    la t0, {target}\n    csrw mepc, t0").unwrap();
-    }
-    let mut register_setup = String::from("    la t0, initial_registers\n");
-    let mut data = String::from(".section .rodata, \"a\", @progbits\n.balign 8\ninitial_registers:\n");
-    let mut t0_offset = None;
-    for (offset, (register, value)) in case.registers.iter().enumerate() {
-        writeln!(data, "    .dword {value:#x}").unwrap();
-        if register == "x5" {
-            t0_offset = Some(offset * 8);
-        } else {
-            writeln!(register_setup, "    ld {register}, {}(t0)", offset * 8).unwrap();
-        }
-    }
-    if let Some(offset) = t0_offset {
-        writeln!(register_setup, "    ld t0, {offset}(t0)").unwrap();
-    }
-    // 全部表读取都发生在 MPRV=0 的 M 态；交换保护 t0 的样本初值。
-    register_setup.push_str("    csrrw t0, mscratch, t0\n    csrw mstatus, t0\n    csrrw t0, mscratch, t0\n");
-    if mode == EntryMode::S {
-        register_setup.push_str("    mret\n");
-        if payload_addr.is_none() {
-            register_setup.push_str("s_entry:\n");
-        }
-    } else if payload_addr.is_some() {
-        register_setup.push_str("    j payload_ins\n");
-    }
-    let saved_rd = if riscv.instruction.register == 31 { "x30" } else { "x31" };
-    let capture = if riscv.instruction.access == Access::Load {
-        format!("    mv {saved_rd}, x{}\n", riscv.instruction.register)
-    } else {
-        String::new()
-    };
-    let trap_capture = if case.isla_cause.is_some_and(|cause| cause != 0) { capture.clone() } else { String::new() };
-    let read_trap =
-        "    li t0, 0x20000\n    csrc mstatus, t0\n    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n";
-    let mut payload = format!(
-        "    .4byte {:#010x}\n{capture}",
-        u32::from_le_bytes(case.instruction_bytes.as_slice().try_into().expect("RV64 指令回放需要 4 个字节"))
-    );
-    if mode == EntryMode::S {
-        payload.push_str("s_return:\n    ecall\n    j fail_missing_trap\n");
-    } else {
-        payload.push_str(read_trap);
-    }
-    payload.push_str(match case.isla_cause {
-        Some(0) | None => "    j check_result\n",
-        Some(_) => "    j fail_missing_trap\n",
-    });
-    let mut trap_check = read_trap.to_owned();
-    match case.isla_cause {
-        Some(0) => trap_check.push_str(if mode == EntryMode::S {
-            "    la t0, s_return\n    bne s2, t0, fail_unexpected_trap\n    li t0, 9\n    bne s0, t0, fail_cause\n    bnez s1, fail_tval\n    j check_result\n"
-        } else {
-            "    j fail_unexpected_trap\n"
-        }),
-        Some(_) => writeln!(trap_check, "    la t0, payload_ins\n    bne s2, t0, fail_mepc\n    li t0, {}\n    bne s0, t0, fail_cause\n    li t0, {:#x}\n    bne s1, t0, fail_tval\n    j check_result", case.expected.cause, case.expected.tval).unwrap(),
-        None => trap_check.push_str("    j check_result\n"),
-    }
-    let result_check = match case.expected.rd.filter(|_| case.isla_cause.is_some()) {
-        Some(value) => format!("    li t0, {value:#x}\n    bne {saved_rd}, t0, fail_rd\n"),
-        None => String::new(),
-    };
-    let mut memory_check = String::new();
-    let [code_start, code_end] = riscv.replay.harness.reserved;
-    let payload_layout = payload_addr.map(|address| format!(
-        "  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"前导代码超出被测指令地址\")\n  ASSERT(payload_ins == {address:#x}, \"被测指令地址不一致\")\n  .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }}\n",
-    )).unwrap_or_default();
-    let linker = format!("OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {{\n  .text.init {code_start:#x} : {{ KEEP(*(.text.init)) }}\n{payload_layout}  . = ALIGN(8);\n  .rodata : {{ *(.rodata) }}\n  ASSERT(. <= {code_end:#x}, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}\n}}\n");
-    // 高地址 ELF 段会扩大 emu 的初始映像，实测无法在预算内完成初始化。
-    // 统一使用代码窗口内的地址/值表，通过骨架里的同一个循环写入所有样本内存。
-    data.push_str("initial_memory:\n");
-    for word in &case.memory_writes {
-        if case.isla_cause.is_some() {
-            writeln!(
-                memory_check,
-                "    li t0, {:#x}\n    ld t2, 0(t0)\n    li t1, {:#x}\n    bne t2, t1, fail_memory",
-                word.address, word.expected_value
-            )
-            .unwrap();
-        }
-        writeln!(data, "    .dword {:#x}\n    .dword {:#x}", word.address, word.value).unwrap();
-    }
-    data.push_str("initial_memory_end:\n");
-    let payload_section =
-        if payload_addr.is_some() { ".section .text.payload, \"ax\"\n.globl payload_ins\n" } else { "" };
-    let mut assembly = include_str!("xiangshan.S").to_owned();
-    for (name, value) in [
-        ("pmp_setup", pmp_setup),
-        ("pmp_clear", pmp_clear),
-        ("entry_setup", entry),
-        ("register_setup", register_setup),
-        ("payload_section", payload_section.into()),
-        ("payload", payload),
-        ("trap_capture", trap_capture),
-        ("trap_check", trap_check),
-        ("result_check", result_check),
-        ("memory_check", memory_check),
-        ("data", data),
-    ] {
-        // 空的 result_check 不额外占行，保证固定检查及出口与旧汇编一致。
-        let placeholder = format!("{{{{{name}}}}}\n");
-        let expected_count = usize::from(name == "pmp_clear") + 1;
-        assert_eq!(assembly.matches(&placeholder).count(), expected_count, "汇编骨架占位符数量不正确");
-        assembly = assembly.replace(&placeholder, &value);
-    }
-    assert!(!assembly.contains("{{"), "汇编骨架仍有未替换占位符");
-    PreparedCase { assembly, linker, linker_name: "xiangshan.ld", gcc_flags: GCC_FLAGS }
-}
-
-pub(in crate::isarch::fuzz) mod legacy {
-    pub(in crate::isarch::fuzz) use super::emit_riscv_case;
-    pub use super::layout::check_exit_layout;
-    #[cfg(test)]
-    pub(in crate::isarch::fuzz) use super::normalize_legacy_python_mismatch;
-    #[cfg(test)]
-    pub(in crate::isarch::fuzz) use super::observe::FAULT_PRIORITY_RULE;
-    #[cfg(test)]
-    pub(in crate::isarch::fuzz) use super::FAILURE_REASONS;
-    use super::*;
-    #[cfg(test)]
-    pub(in crate::isarch::fuzz) use super::{
-        classify, host, native, normalize_legacy_observation, observe, HostSettings,
-    };
-
-    pub(in crate::isarch::fuzz) fn build_testcase(
-        generated: &Generated,
-        options: &TestcaseOptions,
-        output: &Path,
-    ) -> Result<BuiltArtifact, String> {
-        std::fs::create_dir_all(output).map_err(|error| error.to_string())?;
-        let output = output.canonicalize().map_err(|error| error.to_string())?;
-        let prepared = PreparedCase {
-            assembly: generated.assembly.clone(),
-            linker: generated.linker.clone(),
-            linker_name: "xiangshan.ld",
-            gcc_flags: GCC_FLAGS,
-        };
-        let artifact = build_elf(&prepared, &BuildTools::Gcc(options.compiler.clone()), &output)?;
-        verify_exit(&artifact)?;
-        io::write_json(&output.join("case.json"), &artifact);
-        Ok(artifact)
-    }
-
-    pub(in crate::isarch::fuzz) fn launch(
-        config: Config,
-    ) -> impl Fn(usize, &Sample, &AtomicBool) -> Value + Send + Sync {
-        let platform = (config.backend == DifftestBackend::Rust).then(|| {
-            let cached = native::load_cached_profile(&config, &config.host);
-            native_platform(&config, cached)
-        });
-        move |index, sample, stop| match &platform {
-            Some(platform) => platform.run_case(&config.output, index, sample, stop),
-            None => run_python(&config, index, sample, stop),
-        }
-    }
-
-    pub(in crate::isarch::fuzz) fn feedback_isa(config: &Config) -> Riscv64Isa {
-        if config.profile.is_file() {
-            let file = std::fs::File::open(&config.profile).expect("读取反馈平台配置失败");
-            let replay = serde_json::from_reader(file).expect("反馈平台配置协议错误");
-            Riscv64Isa::with_replay(replay, config.testcase.entry_mode)
-        } else {
-            Riscv64Isa::new()
-        }
-    }
-
-    pub(in crate::isarch::fuzz) fn known_rule_ids(config: &Config) -> Vec<String> {
-        observe::mismatch_entries(observe::known_bug_rules(), config.known_bugs.as_deref(), "已知硬件缺陷")
-            .iter()
-            .filter_map(|rule| rule["rule_id"].as_str().map(str::to_owned))
-            .collect()
-    }
-
-    pub(super) fn native_platform(config: &Config, cached: native::CachedProfile) -> Platform {
-        let isa = Arc::new(Riscv64Isa::with_replay(cached.platform, config.testcase.entry_mode));
-        let allowed =
-            observe::mismatch_entries(observe::allowed_rules(), config.allowed_mismatches.as_deref(), "规范允许差异");
-        let known = observe::mismatch_entries(observe::known_bug_rules(), config.known_bugs.as_deref(), "已知硬件缺陷");
-        let runner = XiangShanRunner {
-            host: config.host.clone(),
-            settings: HostSettings::from(config),
-            entry_mode: config.testcase.entry_mode,
-            lock_schema_version: Some(cached.lock_schema_version),
-            files: cached.files,
-            mismatch_rules: observe::MismatchRules::new(&allowed, &known, config.known_bug_policy),
-            dut_name: DUT_NAME.into(),
-            ref_name: REF_NAME.into(),
-        };
-        Platform {
-            config: None,
-            isa,
-            runner: Arc::new(runner),
-            tools: BuildTools::Gcc(config.testcase.compiler.clone()),
-            dut_name: DUT_NAME.into(),
-            ref_name: REF_NAME.into(),
-            rule_ids: Vec::new(),
-            manifest: None,
-        }
-    }
-}
-
-fn verify_exit(artifact: &BuiltArtifact) -> Result<(), String> {
-    layout::check_exit_layout(&artifact.disassembly, &artifact.symbols)?;
-    if artifact.symbols.get("trap_handler").ok_or("缺少 trap_handler")? % 4 != 0 {
-        return Err("handler 未按 4 字节对齐".into());
-    }
-    Ok(())
-}
-
-/// 旧 Python 输出及规则精确键在兼容入口转换。
-pub(in crate::isarch::fuzz) fn normalize_legacy_observation(result: &mut Value) {
-    match result {
-        Value::Array(items) => items.iter_mut().for_each(normalize_legacy_observation),
-        Value::Object(fields) => {
-            for (old, new) in [
-                ("xs_cause", "dut_cause"),
-                ("nemu_cause", "ref_cause"),
-                ("emu_path", "dut_path"),
-                ("nemu_path", "ref_path"),
-            ] {
-                if let Some(value) = fields.remove(old) {
-                    fields.insert(new.into(), value);
-                }
-            }
-            if let Some(side) = fields.get_mut("isla_consistent_side") {
-                match side.as_str() {
-                    Some("xs") => *side = json!("dut"),
-                    Some("nemu") => *side = json!("ref"),
-                    _ => {}
-                }
-            }
-            if let Some(bucket) = fields.get_mut("bucket") {
-                match bucket.as_str() {
-                    Some("xs!=expected") => *bucket = json!("dut!=expected"),
-                    Some("xs!=nemu") => *bucket = json!("dut!=ref"),
-                    _ => {}
-                }
-            }
-            fields.values_mut().for_each(normalize_legacy_observation);
-        }
-        _ => {}
-    }
-}
-
-fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
-    let settings = HostSettings::from(config);
-    let directory = config.output.join(format!("input-{index:06}"));
-    std::fs::create_dir_all(&config.output).unwrap();
-    std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
-    let directory = directory.canonicalize().unwrap();
-    let input = directory.join("certified.jsonl");
-    io::write_lines(&input, &[sample]);
-    let failure = |bucket: &str, reason: String| failure_result(sample.sample_id, bucket, reason);
-    let files = directory.join("files.json");
-    let mut manifest: Value =
-        serde_json::from_reader(std::fs::File::open(&config.files).expect("无法打开差分工具清单"))
-            .expect("差分工具清单 JSON 损坏");
-    let paths = match host::local_executables(&manifest) {
-        Ok(paths) => paths,
-        Err(reason) => {
-            let result = failure("worker-error", reason);
-            io::write_json(&directory.join("result.json"), &result);
-            return result;
-        }
-    };
-    manifest["emu"] = json!(paths.emu_path);
-    manifest["nemu"] = json!(paths.nemu_path);
-    io::write_json(&files, &manifest);
-    let worker_log = directory.join("worker.log");
-    let log = std::fs::File::create(&worker_log).unwrap();
-    let mut command = Command::new("python3");
-    crate::isarch::fuzz::options::configure_python_paging_tools(&mut command);
-    command
-        .arg(&config.worker)
-        .args(["--input"])
-        .arg(&input)
-        .arg("--profile")
-        .arg(&config.profile)
-        .arg("--lock")
-        .arg(&config.lock)
-        .arg("--files")
-        .arg(&files)
-        .arg("--observer")
-        .arg(&settings.observer)
-        .arg("--output")
-        .arg(&directory)
-        .arg("--timeout")
-        .arg(settings.timeout.to_string())
-        .arg("--compiler")
-        .arg(&config.testcase.compiler)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("TMPDIR", &directory)
-        .env("ISLA_NEMU_TIMEOUT_SECS", settings.timeout.to_string())
-        .env("ISLA_NEMU_MAX_STEPS", settings.max_cycles.to_string())
-        .stdout(log.try_clone().unwrap())
-        .stderr(log);
-    let started = Instant::now();
-    let mut result = match run_command(
-        &mut command,
-        Some(stop),
-        Duration::from_secs(settings.timeout).saturating_add(Duration::from_secs(30)),
-    ) {
-        Ok(outcome) => {
-            if outcome.code() == Some(0) {
-                let mut value: Value = serde_json::from_reader(
-                    std::fs::File::open(directory.join("result.json")).expect("worker 缺少 result.json"),
-                )
-                .expect("worker 结果 JSON 损坏");
-                normalize_legacy_python_mismatch(&mut value);
-                normalize_legacy_observation(&mut value);
-                assert_eq!(value["sample_id"], sample.sample_id);
-                if value["log"].is_string() {
-                    // Python 在读取整个合并日志并完成分类后才发布 result.json。
-                    assert_eq!(value["command"][0], json!(paths.emu_path));
-                    let status = value["returncode"].as_i64();
-                    let finished = ProcessOutcome { status, timed_out: value["bucket"] == "timeout", cancelled: false };
-                    value.as_object_mut().unwrap().extend(finished.evidence().as_object().unwrap().clone());
-                    value["log_complete"] = json!(true);
-                    value["dut_path"] = json!(paths.emu_path);
-                    value["ref_path"] = json!(paths.nemu_path);
-                }
-                value
-            } else {
-                let mut result = if outcome.cancelled {
-                    failure("cancelled", "差分执行已取消，已清理进程树".into())
-                } else if outcome.timed_out {
-                    failure("timeout", "Python worker 超时，已清理进程树".into())
-                } else {
-                    failure("worker-error", format!("Python worker 退出 {:?}，见 worker.log", outcome.status))
-                };
-                result["elapsed"] = json!(started.elapsed().as_secs_f64());
-                result.as_object_mut().unwrap().extend(outcome.evidence().as_object().unwrap().clone());
-                result["worker_status"] = json!(outcome.status);
-                result
-            }
-        }
-        Err(error) => failure("worker-error", error),
-    };
-    if result["log"].is_null() {
-        result["log"] = json!(worker_log);
-        result["log_complete"] = json!(true);
-    }
-    result["dut_name"] = json!(DUT_NAME);
-    result["ref_name"] = json!(REF_NAME);
-    io::write_json(&directory.join("result.json"), &result);
-    result
-}
-
-pub(in crate::isarch::fuzz) fn normalize_legacy_python_mismatch(result: &mut Value) {
-    let Some(mismatch) = result.get_mut("mismatch") else { return };
-    let mismatch = mismatch.as_object_mut().expect("Python 结果的 mismatch 必须是对象");
-    let rule =
-        mismatch.get("rule_id").and_then(Value::as_str).or_else(|| mismatch.get("known_rule").and_then(Value::as_str));
-    if let Some(rule) = rule {
-        let (category, definitions) =
-            [("known_bug", observe::known_bug_rules()), ("allowed_mismatch", observe::allowed_rules())]
-                .into_iter()
-                .find_map(|(category, rules)| {
-                    rules
-                        .into_iter()
-                        .find(|entry| entry["rule"] == rule || entry["rule_id"] == rule)
-                        .map(|definition| (category, definition))
-                })
-                .unwrap_or_else(|| panic!("Python 备份后端返回未登记规则：{rule}"));
-        mismatch.insert("rule_id".into(), definitions["rule_id"].clone());
-        mismatch.entry("category").or_insert_with(|| json!(category));
-        if category == "known_bug" {
-            mismatch.entry("policy").or_insert_with(|| json!("filter"));
-        }
-        if let Some(classification) = definitions.get("classification") {
-            mismatch.entry("classification").or_insert_with(|| classification.clone());
-        }
-    } else {
-        mismatch.entry("category").or_insert_with(|| json!("unknown"));
-    }
-}
-
-pub(in crate::isarch::fuzz) mod classify {
+mod classify {
     use regex::Regex;
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
@@ -743,102 +395,7 @@ pub(in crate::isarch::fuzz) mod classify {
     }
 }
 
-pub(in crate::isarch::fuzz) mod layout {
-    //! 核对链接后真实指令，确保 GOOD 出口只能从完整内存检查块顺序落入。
-    use super::*;
-
-    pub fn check_exit_layout(disassembly: &str, symbols: &BTreeMap<String, u64>) -> Result<(), String> {
-        let mut words = BTreeMap::new();
-        for line in disassembly.lines() {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() < 3 || !fields[0].ends_with(':') || fields[1].len() != 8 {
-                continue;
-            }
-            let pc = match u64::from_str_radix(fields[0].trim_end_matches(':'), 16) {
-                Ok(pc) => pc,
-                Err(_) => continue,
-            };
-            let word = u32::from_str_radix(fields[1], 16).map_err(|e| format!("出口静态检查：指令不可解析：{e}"))?;
-            if words.insert(pc, word).is_some() {
-                return Err("出口静态检查：重复指令地址".into());
-            }
-        }
-        let symbol = |name: &str| symbols.get(name).copied().ok_or_else(|| format!("出口静态检查：缺少符号 {name}"));
-        let failure_names = FAILURE_REASONS.iter().map(|reason| format!("fail_{reason}_trap")).collect::<BTreeSet<_>>();
-        let failure_entries = FAILURE_REASONS.iter().map(|reason| format!("fail_{reason}")).collect::<BTreeSet<_>>();
-        let actual_names = symbols
-            .keys()
-            .filter(|name| name.starts_with("fail_") && name.ends_with("_trap") && !failure_entries.contains(*name))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if actual_names != failure_names {
-            return Err("出口静态检查：失败桩符号集合错误".into());
-        }
-        let mut traps = failure_names.iter().map(|name| symbol(name)).collect::<Result<BTreeSet<_>, _>>()?;
-        traps.insert(symbol("good_trap_ins")?);
-        if traps.len() != FAILURE_REASONS.len() + 1 {
-            return Err("出口静态检查：失败桩符号地址不唯一".into());
-        }
-        if words.iter().filter_map(|(pc, word)| (word & 0x7f == 0x6b).then_some(*pc)).collect::<BTreeSet<_>>() != traps
-        {
-            return Err("出口静态检查：存在未登记的 XSTrap 或出口缺失".into());
-        }
-        for name in &failure_names {
-            let address = symbol(name)?;
-            if words.get(&address.checked_sub(4).ok_or("出口静态检查：失败桩地址错误")?) != Some(&0x00100513)
-                || words.get(&address) != Some(&0x0005006b)
-            {
-                return Err("出口静态检查：失败桩编码错误".into());
-            }
-        }
-        let check = symbol("check_memory")?;
-        let good = symbol("good_trap")?;
-        let trap = symbol("good_trap_ins")?;
-        if check > good
-            || trap != good + 4
-            || words.get(&good) != Some(&0x00000513)
-            || words.get(&trap) != Some(&0x0005006b)
-        {
-            return Err("出口静态检查：GOOD 桩布局错误".into());
-        }
-        let failure_addresses = failure_entries.iter().map(|name| symbol(name)).collect::<Result<BTreeSet<_>, _>>()?;
-        for (pc, word) in &words {
-            let opcode = word & 0x7f;
-            if opcode == 0x67 {
-                return Err("出口静态检查：不允许间接跳转".into());
-            }
-            if matches!(opcode, 0x63 | 0x6f) {
-                // 直接从 B/J 编码恢复相对目标，避免依赖 objdump 的别名和文本格式。
-                let offset = if opcode == 0x63 {
-                    let immediate = ((word >> 31) << 12)
-                        | (((word >> 7) & 1) << 11)
-                        | (((word >> 25) & 63) << 5)
-                        | (((word >> 8) & 15) << 1);
-                    ((immediate << 19) as i32) >> 19
-                } else {
-                    let immediate = ((word >> 31) << 20)
-                        | (((word >> 12) & 255) << 12)
-                        | (((word >> 20) & 1) << 11)
-                        | (((word >> 21) & 1023) << 1);
-                    ((immediate << 11) as i32) >> 11
-                };
-                let destination = pc.wrapping_add(offset as u64);
-                if destination == good || destination == trap || (check < destination && destination <= trap) {
-                    return Err("出口静态检查：跳转绕过内存检查".into());
-                }
-                if check <= *pc && *pc < good && (opcode != 0x63 || !failure_addresses.contains(&destination)) {
-                    return Err("出口静态检查：内存检查块不能顺序落入 GOOD".into());
-                }
-            }
-        }
-        if check < good && !words.get(&(good - 4)).is_some_and(|word| word & 0x7f == 0x63) {
-            return Err("出口静态检查：GOOD 前缺少内存检查".into());
-        }
-        Ok(())
-    }
-}
-
-pub(in crate::isarch::fuzz) mod host {
+mod host {
     use super::{cancelled_requested, run_command, ProcessOutcome};
     use super::{io, BuiltArtifact as Built, EmuHost, HostSettings};
     use serde_json::{json, Value};
@@ -873,7 +430,7 @@ pub(in crate::isarch::fuzz) mod host {
         Ok(Executables { emu_path: resolve("emu")?, nemu_path: resolve("nemu")? })
     }
 
-    pub(in crate::isarch::fuzz) fn run(
+    pub(super) fn run(
         host: &EmuHost,
         config: &HostSettings,
         built: &Built,
@@ -907,7 +464,7 @@ pub(in crate::isarch::fuzz) mod host {
                     .env("ISLA_NEMU_MAX_STEPS", config.max_cycles.to_string())
                     .env("PAYLOAD_PC", format!("{:#x}", built.symbols["payload_ins"]))
                     .env("EXIT_LOW", format!("{:#x}", built.symbols["good_trap_ins"]))
-                    .env("EXIT_HIGH", format!("{:#x}", built.symbols["fail_memory_trap"]))
+                    .env("EXIT_HIGH", format!("{:#x}", built.symbols["exit_end"] - 1))
                     .stdin(Stdio::null())
                     .stdout(log.try_clone().unwrap())
                     .stderr(log);
@@ -937,7 +494,7 @@ pub(in crate::isarch::fuzz) mod host {
                     "links":{"riscv64-nemu-interpreter-so":format!("{}/riscv64-nemu-interpreter-so",bundle.trim_end_matches('/'))},
                     "environment":{"XIANGSHAN_DIFF_SO":format!("{}/riscv64-nemu-interpreter-so",bundle.trim_end_matches('/')),
                         "ISLA_NEMU_TIMEOUT_SECS":config.timeout.to_string(),"ISLA_NEMU_MAX_STEPS":config.max_cycles.to_string(),
-                        "PAYLOAD_PC":format!("{:#x}",built.symbols["payload_ins"]),"EXIT_LOW":format!("{:#x}",built.symbols["good_trap_ins"]),"EXIT_HIGH":format!("{:#x}",built.symbols["fail_memory_trap"])}}),
+                        "PAYLOAD_PC":format!("{:#x}",built.symbols["payload_ins"]),"EXIT_LOW":format!("{:#x}",built.symbols["good_trap_ins"]),"EXIT_HIGH":format!("{:#x}",built.symbols["exit_end"] - 1)}}),
                 );
                 let arguments = vec![
                     entry.display().to_string(),
@@ -1131,16 +688,20 @@ pub(in crate::isarch::fuzz) mod host {
     }
 }
 
-pub(in crate::isarch::fuzz) mod observe {
-    use super::{Access, LoweredCase, RiscvReplayConfig as Platform, FAILURE_REASONS};
-    use crate::isarch::fuzz::options::KnownBugPolicy;
-    use crate::isarch::isa::riscv::sample::pte_ppn;
-    use crate::isarch::isa::riscv::RiscvPte;
-    use isla_lib::executor::samples::Sample;
+pub(super) mod observe {
+    use super::riscv::{FAILURES, INTERRUPT_BASE, RETIRED, TRAP_BASE};
+    use super::{DifftestObservation, GeneratedCase, SideObservation};
+    use crate::isarch::fuzz::{
+        options::KnownBugPolicy,
+        platform::observation::{MismatchCategory, ObservedSideOutcome, SideStatus},
+    };
+    use crate::isarch::isa::{
+        riscv::{sample::pte_ppn, RiscvPte},
+        Privilege,
+    };
     use regex::Regex;
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
-    use std::path::Path;
 
     const LEAF_PPN_PRIORITY: &str = "leaf_ppn_access_fault_before_permission";
     pub(in crate::isarch::fuzz) const FAULT_PRIORITY_RULE: &str = "misaligned_access_fault_priority";
@@ -1155,123 +716,46 @@ pub(in crate::isarch::fuzz) mod observe {
             .expect("内置兼容规则表损坏")
     }
 
-    pub(in crate::isarch::fuzz) fn mismatch_key(
-        sample: &Sample,
-        generated: &LoweredCase,
-        observation: &Value,
-    ) -> Value {
-        let ptes: Vec<_> = generated
+    fn mismatch_key(case: &GeneratedCase, observation: &DifftestObservation) -> Option<Value> {
+        let access = case.riscv().scalar_access?;
+        let ptes: Vec<_> = case
             .riscv()
             .pte_addresses
             .iter()
-            .zip(&generated.riscv().pte_levels)
+            .zip(&case.riscv().pte_levels)
             .map(|(address, level)| {
-                let word = generated
-                    .memory_writes
-                    .iter()
-                    .find(|word| word.address == *address)
-                    .expect("实际 PTE 不在初始化表");
+                let word =
+                    case.memory_writes.iter().find(|word| word.address == *address).expect("实际 PTE 不在初始化表");
                 json!({"level":level,"address":address,"value":format!("0x{:016x}",word.value)})
             })
             .collect();
-        let no_page_table_walk = ptes.is_empty();
-        let mut key = json!({"ptes":ptes,"dut_cause":observation["dut_cause"],"ref_cause":observation["ref_cause"],"isla_consistent_side":observation["isla_consistent_side"]});
-        if no_page_table_walk {
-            key["instruction"] = json!(format!("0x{:08x}", generated.riscv().instruction.word));
-            key["effective_address"] = json!(format!(
-                "0x{:016x}",
-                generated
-                    .riscv()
-                    .instruction
-                    .effective_address(&sample.pre_registers)
-                    .expect("样本缺少空 PTE 指令的有效地址")
-            ));
+        let mut key = json!({"ptes":ptes,"dut_cause":observation.dut_cause,"ref_cause":observation.ref_cause,
+            "isla_consistent_side":observation.isla_consistent_side});
+        if ptes.is_empty() {
+            let mut bytes = [0; 4];
+            bytes[..case.instruction_bytes.len()].copy_from_slice(&case.instruction_bytes);
+            key["instruction"] = json!(format!("0x{:08x}", u32::from_le_bytes(bytes)));
+            key["effective_address"] = json!(format!("0x{:016x}", access.va));
         }
-        key
+        Some(key)
     }
 
-    pub(in crate::isarch::fuzz) fn root_cause_key(
-        generated: &LoweredCase,
-        platform: &Platform,
-        observation: &Value,
-        known_rule: Option<&str>,
-    ) -> Value {
-        let leaf = generated.riscv().pte_addresses.last().map(|address| {
-            let level = *generated.riscv().pte_levels.last().expect("PTE 地址与层级数不一致");
-            let pte = RiscvPte {
-                bits: generated
-                    .memory_writes
-                    .iter()
-                    .find(|word| word.address == *address)
-                    .expect("实际 PTE 不在初始化表")
-                    .value,
-            };
-            let page_shift = 12 + 9 * level;
-            let physical_address = (pte_ppn(&pte) << 12) | (generated.expected.tval & ((1u64 << page_shift) - 1));
-            let region = platform
-                .regions
-                .iter()
-                .find(|region| {
-                    region.base <= physical_address && physical_address < region.base.saturating_add(region.size)
-                })
-                .map(|region| {
-                    assert!(matches!(region.kind.as_str(), "ram" | "device" | "hole"), "未知叶 PTE 物理区域种类");
-                    region.kind.as_str()
-                })
-                .unwrap_or("hole");
-            json!({"leaf_level":level,"leaf_rsw60t59b_nonzero":pte.bits & (3 << 59) != 0,"leaf_pa_region":region})
-        });
-        json!({
-            "isla_cause":generated.isla_cause, "dut_cause":observation["dut_cause"], "ref_cause":observation["ref_cause"],
-            "isla_consistent_side":observation["isla_consistent_side"], "known_rule":known_rule,
-            "leaf_level":leaf.as_ref().map_or(Value::Null, |leaf| leaf["leaf_level"].clone()),
-            "leaf_rsw60t59b_nonzero":leaf.as_ref().map_or(Value::Null, |leaf| leaf["leaf_rsw60t59b_nonzero"].clone()),
-            "leaf_pa_region":leaf.as_ref().map_or(Value::Null, |leaf| leaf["leaf_pa_region"].clone()),
-        })
-    }
-
-    pub(in crate::isarch::fuzz) fn mismatch_entries(
-        mut built_in: Vec<Value>,
-        path: Option<&Path>,
-        name: &str,
-    ) -> Vec<Value> {
-        if let Some(path) = path {
-            let external: Value =
-                serde_json::from_reader(std::fs::File::open(path).unwrap_or_else(|_| panic!("无法读取外部{name}表")))
-                    .unwrap_or_else(|_| panic!("外部{name}表 JSON 损坏"));
-            built_in
-                .extend(external.as_array().unwrap_or_else(|| panic!("外部{name}表必须是 JSON 数组")).iter().cloned());
-        }
-        built_in
-    }
-
-    fn leaf_ppn_access_fault_before_permission(
-        sample: &Sample,
-        generated: &LoweredCase,
-        platform: &Platform,
-        observation: &Value,
-    ) -> bool {
-        let (af, pf) = match generated.riscv().instruction.access {
-            Access::Load => (5, 13),
-            Access::Store => (7, 15),
-            Access::Vector => unreachable!("香山差分规则仅处理标量访存"),
-        };
-        if observation["isla_consistent_side"] != "ref"
-            || observation["dut_cause"] != af
-            || observation["ref_cause"] != pf
-            || generated.isla_cause != Some(pf)
+    fn leaf_ppn_access_fault_before_permission(case: &GeneratedCase, observation: &DifftestObservation) -> bool {
+        let sys = case.riscv();
+        let (Some(access), Some(paging)) = (sys.scalar_access, &sys.replay.paging) else { return false };
+        let (af, pf) = if access.store { (7, 15) } else { (5, 13) };
+        if observation.isla_consistent_side != SideStatus::Ref
+            || observation.dut_cause != Some(af)
+            || observation.ref_cause != Some(pf)
+            || case.expected.trap_cause() != Some(pf)
         {
             return false;
         }
-        let status = &sample.pre_registers["mstatus"]["struct"]["bits"]["bits"];
-        let status = u64::from_str_radix(status.as_str().expect("mstatus 位串缺失"), 2).unwrap();
-        let privilege = sample.pre_registers["cur_privilege"]["enum"].as_str().unwrap();
-        for (index, (address, level)) in
-            generated.riscv().pte_addresses.iter().zip(&generated.riscv().pte_levels).enumerate()
-        {
-            let pte =
-                RiscvPte { bits: generated.memory_writes.iter().find(|word| word.address == *address).unwrap().value };
-            let (invalid, nonleaf) = platform.isa.pte_kind(&pte, *level, generated.riscv().menvcfg);
+        let status = sys.status;
+        let privilege = sys.privilege;
+        for (index, (address, level)) in sys.pte_addresses.iter().zip(&sys.pte_levels).enumerate() {
+            let pte = RiscvPte { bits: case.memory_writes.iter().find(|word| word.address == *address).unwrap().value };
+            let (invalid, nonleaf) = paging.pte_kind(&pte, *level, sys.menvcfg);
             if invalid || (nonleaf && *level == 0) {
                 return false;
             }
@@ -1283,23 +767,21 @@ pub(in crate::isarch::fuzz) mod observe {
                 return false;
             }
             // 跨页访问的首叶已通过时，故障可能发生在尾叶；只在实际故障路径的末叶应用 该规则。
-            if index + 1 != generated.riscv().pte_addresses.len() {
+            if index + 1 != sys.pte_addresses.len() {
                 continue;
             }
             let user = pte.bits & (1 << 4) != 0;
-            let privilege_failure =
-                (privilege == "User" && !user) || (privilege == "Supervisor" && user && status & (1 << 18) == 0);
-            let permission = match generated.riscv().instruction.access {
-                Access::Load => pte.has_read() || (pte.has_execute() && status & (1 << 19) != 0),
-                Access::Store => pte.has_write(),
-                Access::Vector => unreachable!("香山差分规则仅处理标量访存"),
+            let privilege_failure = (privilege == Privilege::User && !user)
+                || (privilege == Privilege::Supervisor && user && status & (1 << 18) == 0);
+            let permission = if access.store {
+                pte.has_write()
+            } else {
+                pte.has_read() || (pte.has_execute() && status & (1 << 19) != 0)
             };
             // 只接受访问权限或软件 A/D 引起的 PF。
-            let hardware_ad = platform.isa.svadu && generated.riscv().menvcfg & (1 << 61) != 0;
-            let ad_failure = !hardware_ad
-                && (pte.bits & (1 << 6) == 0
-                    || (generated.riscv().instruction.access == Access::Store && pte.bits & (1 << 7) == 0));
-            return (privilege_failure || !permission || ad_failure) && ppn >= 1 << platform.harness.leaf_ppn_bits();
+            let hardware_ad = paging.svadu && sys.menvcfg & (1 << 61) != 0;
+            let ad_failure = !hardware_ad && (pte.bits & (1 << 6) == 0 || (access.store && pte.bits & (1 << 7) == 0));
+            return (privilege_failure || !permission || ad_failure) && ppn >= 1 << sys.replay.harness.leaf_ppn_bits();
         }
         false
     }
@@ -1378,8 +860,7 @@ pub(in crate::isarch::fuzz) mod observe {
                     assert!(entries.rules.insert(matcher.to_owned(), rule).is_none());
                 } else {
                     assert!(object.contains_key("key"));
-                    let mut exact_key = item["key"].clone();
-                    super::normalize_legacy_observation(&mut exact_key);
+                    let exact_key = &item["key"];
                     let key = exact_key.as_object().unwrap();
                     let ptes = exact_key["ptes"].as_array().unwrap();
                     assert_eq!(key.len(), if ptes.is_empty() { 6 } else { 4 });
@@ -1414,394 +895,201 @@ pub(in crate::isarch::fuzz) mod observe {
                         predicate: None,
                         classification: None,
                     };
-                    assert!(entries.exact.insert(super::io::canonical_json(&exact_key), rule).is_none());
+                    assert!(entries.exact.insert(super::io::canonical_json(exact_key), rule).is_none());
                 }
             }
         }
     }
 
-    pub(in crate::isarch::fuzz) struct MismatchTable<'a> {
-        rules: &'a MismatchRules,
-        groups: BTreeMap<String, Value>,
-        group_order: Vec<String>,
-    }
-
-    impl<'a> MismatchTable<'a> {
-        pub(in crate::isarch::fuzz) fn new(rules: &'a MismatchRules) -> Self {
-            Self { rules, groups: BTreeMap::new(), group_order: Vec::new() }
-        }
-
-        pub(in crate::isarch::fuzz) fn record(
-            &mut self,
-            sample: &Sample,
-            generated: &LoweredCase,
-            platform: &Platform,
-            observation: &Value,
-            sample_ref: &str,
-        ) -> Value {
-            let key = mismatch_key(sample, generated, observation);
-            let identity = super::io::canonical_json(&key);
+    impl MismatchRules {
+        pub(super) fn apply(&self, case: &GeneratedCase, observation: &mut DifftestObservation) {
+            let key = mismatch_key(case, observation).as_ref().map(super::io::canonical_json);
             let allowed = self
-                .rules
                 .allowed
                 .rules
                 .get(FAULT_PRIORITY_RULE)
-                .filter(|_| observation["suspected_fault_priority"] == true)
-                .or_else(|| self.rules.allowed.exact.get(&identity));
+                .filter(|_| fault_priority(case, observation))
+                .or_else(|| key.as_ref().and_then(|key| self.allowed.exact.get(key)));
             let known = self
-                .rules
                 .known_bugs
                 .rules
                 .get(LEAF_PPN_PRIORITY)
-                .filter(|_| leaf_ppn_access_fault_before_permission(sample, generated, platform, observation))
-                .or_else(|| self.rules.known_bugs.exact.get(&identity));
-            let (category, definition, filtered) = if allowed.is_some() {
-                ("allowed_mismatch", allowed, true)
-            } else if known.is_some() {
-                ("known_bug", known, matches!(self.rules.known_bug_policy, KnownBugPolicy::Filter))
-            } else {
-                ("unknown", None, false)
-            };
-            let rule = definition.and_then(|rule| rule.rule.as_deref());
-            let reason = definition.map(|rule| rule.reason.as_str());
-            if !self.groups.contains_key(&identity) {
-                self.group_order.push(identity.clone());
-            }
-            let group = self.groups.entry(identity).or_insert_with(|| {
-                let mut group =
-                    json!({"key":key,"count":0,"filtered_samples":0,"representative":sample_ref,"known_reason":reason,
-                        "category":category});
-                if let Some(rule) = rule {
-                    group["known_rule"] = json!(rule);
+                .filter(|_| leaf_ppn_access_fault_before_permission(case, observation))
+                .or_else(|| key.as_ref().and_then(|key| self.known_bugs.exact.get(key)));
+            let verdict = &mut observation.mismatch;
+            if let Some(rule) = allowed {
+                verdict.category = MismatchCategory::AllowedMismatch;
+                verdict.filtered = true;
+                verdict.known_rule = rule.rule.clone();
+                verdict.rule_id = rule.rule_id.clone();
+                if let Some(classification) = &rule.classification {
+                    verdict.details.insert("classification".into(), json!(classification));
                 }
-                group
-            });
-            group["count"] = json!(group["count"].as_u64().unwrap() + 1);
-            group["filtered_samples"] = json!(group["filtered_samples"].as_u64().unwrap() + u64::from(filtered));
-            let mut result = json!({"category":category,"filtered":filtered,"group_key":key,"known_rule":rule,
-                "rule_id":definition.and_then(|rule| rule.rule_id.as_deref()),
-                "root_cause_key":root_cause_key(generated, platform, observation, rule)});
-            if let Some(classification) = definition.and_then(|rule| rule.classification.as_deref()) {
-                result["classification"] = json!(classification);
+            } else if let Some(rule) = known {
+                verdict.category = MismatchCategory::KnownBug;
+                verdict.filtered = matches!(self.known_bug_policy, KnownBugPolicy::Filter);
+                verdict.known_rule = rule.rule.clone();
+                verdict.rule_id = rule.rule_id.clone();
+                verdict.details.insert("policy".into(), json!(self.known_bug_policy));
             }
-            if category == "known_bug" {
-                result["policy"] = json!(match self.rules.known_bug_policy {
-                    KnownBugPolicy::Filter => "filter",
-                    KnownBugPolicy::Guide => "guide",
-                    KnownBugPolicy::Seed => "seed",
-                });
+            if let Some(rule) = allowed.or(known) {
+                verdict.details.insert("known_reason".into(), json!(rule.reason));
             }
-            result
-        }
-
-        pub(in crate::isarch::fuzz) fn summary(&self) -> Value {
-            let groups: Vec<_> = self.group_order.iter().map(|identity| &self.groups[identity]).collect();
-            json!({"groups":groups,"mismatch_samples":groups.iter().map(|g|g["count"].as_u64().unwrap()).sum::<u64>(),
-                "filtered_samples":groups.iter().map(|g|g["filtered_samples"].as_u64().unwrap()).sum::<u64>(),
-                "allowed_entries":self.rules.allowed.exact.len()+self.rules.allowed.rules.len(),
-                "known_bug_entries":self.rules.known_bugs.exact.len()+self.rules.known_bugs.rules.len()})
+            verdict.group_key["known_rule"] = json!(verdict.known_rule);
+            if let Some((address, level, va)) = case
+                .riscv()
+                .pte_addresses
+                .last()
+                .zip(case.riscv().pte_levels.last())
+                .zip(case.riscv().scalar_access.map(|access| access.va))
+                .map(|((address, level), va)| (address, level, va))
+            {
+                let sys = case.riscv();
+                let pte = RiscvPte {
+                    bits: case
+                        .memory_writes
+                        .iter()
+                        .find(|word| word.address == *address)
+                        .expect("实际 PTE 不在初始化表")
+                        .value,
+                };
+                let va = match &case.expected {
+                    crate::isarch::isa::ExpectedOutcome::SyncTrap { tval: Some(va), .. } => *va,
+                    _ => va,
+                };
+                let page_mask = (1u64 << (12 + 9 * level)) - 1;
+                let address = (pte_ppn(&pte) << 12) | (va & page_mask);
+                let region = match sys.replay.region(address, 1) {
+                    Some(region) if region.is_ram() => "ram",
+                    Some(region)
+                        if region.attributes.readable || region.attributes.writable || region.attributes.executable =>
+                    {
+                        "device"
+                    }
+                    Some(_) => "hole",
+                    None => "hole",
+                };
+                verdict.group_key["page_walk"] = json!({"leaf_level":level,
+                    "leaf_rsw60t59b_nonzero":pte.bits & (3 << 59) != 0,"leaf_pa_region":region});
+            }
         }
     }
 
-    pub(in crate::isarch::fuzz) fn observe_run(
-        symbols: &BTreeMap<String, u64>,
-        expected_cause: u64,
-        result: &Value,
-        trace: &[Value],
-        log: &str,
-    ) -> Value {
-        observe_run_with_isla_cause(symbols, Some(expected_cause), result, trace, log)
+    fn fault_priority(case: &GeneratedCase, observation: &DifftestObservation) -> bool {
+        let Some(access) = case.riscv().scalar_access else { return false };
+        let (misaligned, access_fault) = if access.store { (6, 7) } else { (4, 5) };
+        access.va % access.width != 0
+            && matches!(case.expected.trap_cause(), Some(cause) if cause == misaligned || cause == access_fault)
+            && matches!((observation.dut_cause, observation.ref_cause), (Some(dut), Some(reference))
+                if (dut, reference) == (misaligned, access_fault) || (dut, reference) == (access_fault, misaligned))
     }
 
-    pub(in crate::isarch::fuzz) fn observe_run_with_isla_cause(
+    fn trap(cause: u64, tval: Option<u64>, status: Option<u64>) -> ObservedSideOutcome {
+        if cause >> 63 != 0 {
+            return ObservedSideOutcome::Interrupt { cause: cause & !(1 << 63) };
+        }
+        let source_priv = status.and_then(|status| match (status >> 11) & 3 {
+            0 => Some(Privilege::User),
+            1 => Some(Privilege::Supervisor),
+            3 => Some(Privilege::Machine),
+            _ => None,
+        });
+        ObservedSideOutcome::SyncTrap { cause, tval, trap_priv: Some(Privilege::Machine), source_priv }
+    }
+
+    fn exit_side(name: &str, symbol: &str, record: &Value, payload: u64) -> SideObservation {
+        if matches!(symbol, "fail_init_trap" | "fail_observation_trap" | "fail_unknown_trap") {
+            return SideObservation::unobserved(name, "execute", symbol);
+        }
+        let outcome = match record["outcome"].as_u64() {
+            Some(RETIRED) => ObservedSideOutcome::Retired,
+            Some(code @ TRAP_BASE..INTERRUPT_BASE)
+                if record["mepc"] == payload && record["mcause"] == code - TRAP_BASE =>
+            {
+                trap(code - TRAP_BASE, record["mtval"].as_u64(), record["mstatus"].as_u64())
+            }
+            Some(code @ INTERRUPT_BASE..256)
+                if record["mepc"] == payload && record["mcause"] == ((1u64 << 63) | (code - INTERRUPT_BASE)) =>
+            {
+                ObservedSideOutcome::Interrupt { cause: code - INTERRUPT_BASE }
+            }
+            _ => return SideObservation::unobserved(name, "execute", symbol),
+        };
+        let mut side = SideObservation::new(name, outcome);
+        side.failed_check = symbol.strip_prefix("fail_").and_then(|name| name.strip_suffix("_trap")).map(str::to_owned);
+        side.evidence.insert("exit_symbol".into(), json!(symbol));
+        side.evidence.insert("registers".into(), record.clone());
+        side
+    }
+
+    pub(super) fn sides(
+        dut_name: &str,
+        reference_name: &str,
         symbols: &BTreeMap<String, u64>,
-        expected_cause: Option<u64>,
-        result: &Value,
+        classified: &Value,
         trace: &[Value],
         log: &str,
-    ) -> Value {
-        let s_return = symbols.get("s_return").copied();
-        let payload_cause = |cause, mepc| {
-            // 真 S 态正常指令通过固定的 ecall 回到 M 态检查程序。
-            if expected_cause.is_none_or(|expected| expected == 0)
-                && cause == 9
-                && s_return.is_some()
-                && s_return == mepc
-            {
-                0
-            } else {
-                cause
+    ) -> (SideObservation, SideObservation) {
+        let payload = symbols["payload_ins"];
+        let parse_hex = |digits: &str| u64::from_str_radix(digits, 16).unwrap();
+        let regs = Regex::new(r"ECFG3_REF pc=0x([0-9a-f]+) mcause=(\d+) mtval=0x([0-9a-f]+) mepc=0x([0-9a-f]+) x2=0x[0-9a-f]+ outcome=(\d+) mstatus=0x([0-9a-f]+)").unwrap();
+        let mut dut = SideObservation::unobserved(dut_name, "execute", "缺少待测端载荷证据");
+        if classified["abort"] == true {
+            let mismatches =
+                Regex::new(r"mcause different at pc = 0x([0-9a-f]+), right = 0x([0-9a-f]+), wrong = 0x([0-9a-f]+)")
+                    .unwrap();
+            let mut rows = mismatches.captures_iter(log);
+            if let Some(row) = rows.next() {
+                let pc = parse_hex(&row[1]);
+                let reference_cause = parse_hex(&row[2]);
+                let payload_trap = pc == payload
+                    || pc == symbols["trap_handler"]
+                    || regs.captures_iter(log).any(|state| {
+                        parse_hex(&state[1]) == symbols["trap_handler"]
+                            && parse_hex(&state[4]) == payload
+                            && state[2].parse::<u64>().unwrap() == reference_cause
+                    });
+                if rows.next().is_none() && payload_trap {
+                    // 差分器的报错 PC 可能来自上一批提交。用同步陷入记录定位到当前载荷。
+                    dut = SideObservation::new(dut_name, trap(parse_hex(&row[3]), None, None));
+                    dut.evidence.insert("difftest_pc".into(), json!(pc));
+                }
             }
-        };
-        let dut_result_observed = matches!(result["bucket"].as_str().unwrap(), "agree" | "dut!=expected");
-        let mut xs_cause = if result["abort"] == true {
-            Regex::new(r"mcause different at pc = 0x[0-9a-f]+, right = 0x[0-9a-f]+, wrong = 0x([0-9a-f]+)")
-                .unwrap()
-                .captures(log)
-                .map(|c| u64::from_str_radix(&c[1], 16).unwrap())
-        } else {
-            let refs =
-                Regex::new(r"ECFG3_REF pc=0x[0-9a-f]+ mcause=(\d+)(?: mtval=0x[0-9a-f]+ mepc=0x([0-9a-f]+))?").unwrap();
-            refs.captures_iter(log).last().map(|last_ref| {
-                let mepc = last_ref.get(2).map(|pc| u64::from_str_radix(pc.as_str(), 16).unwrap());
-                payload_cause(last_ref[1].parse::<u64>().unwrap(), mepc)
-            })
-        };
-        let guides = Regex::new(r"ECFG3_GUIDE force=1 cause=(\d+)").unwrap();
-        if let Some(guide) = guides.captures_iter(log).last() {
-            let guide_cause = guide[1].parse().unwrap();
-            // 成功出口已验证固定返回点；该 ecall 也可能在 guided 记录中出现。
-            if !(expected_cause.is_none_or(|expected| expected == 0)
-                && s_return.is_some()
-                && guide_cause == 9
-                && xs_cause == Some(0))
+        } else if let Some(symbol) = classified["trap_symbol"].as_str() {
+            // emu 可在最后一批同步之后报告 XSTrap。只采纳测试桩取证开始到实际出口之间的同步状态。
+            if let Some(row) = regs
+                .captures_iter(log)
+                .filter(|row| (symbols["capture_retired"]..=symbols[symbol]).contains(&parse_hex(&row[1])))
+                .last()
             {
-                xs_cause = Some(guide_cause);
+                let record = json!({"pc":parse_hex(&row[1]),"mcause":row[2].parse::<u64>().unwrap(),
+                    "mtval":parse_hex(&row[3]),"mepc":parse_hex(&row[4]),"outcome":row[5].parse::<u64>().unwrap(),
+                    "mstatus":parse_hex(&row[6])});
+                dut = exit_side(dut_name, symbol, &record, payload);
             }
         }
-        let native_child_status = Regex::new(r"ECFG3_NATIVE child_status=(\d+)\b")
+        let status = Regex::new(r"ECFG3_NATIVE child_status=(\d+)\b")
             .unwrap()
             .captures_iter(log)
             .last()
-            .map(|c| c[1].parse::<i64>().unwrap());
-        if native_child_status != Some(0) {
-            let exit_symbol = if native_child_status.is_some() { "native_nonzero_exit" } else { "native_missing" };
-            return json!({"dut_cause":xs_cause,"ref_cause":null,"isla_consistent_side":"unobserved",
-                "native_child_status":native_child_status,"native_exit_symbol":exit_symbol,
-                "native_guided_exec":false,"native_result":trace.last().cloned(),
-                "dut_result_observed":dut_result_observed});
-        }
+            .map(|row| row[1].parse::<i32>().unwrap());
         let starts: Vec<_> = trace.iter().filter(|entry| entry["event"] == "start").collect();
-        assert_eq!(starts.len(), 1, "NEMU 起点必须唯一");
-        assert_eq!(starts[0]["pc"], symbols["payload_ins"]);
-        assert_eq!(starts[0]["guided_exec"], false);
-        let last = trace.last().expect("独立 NEMU 追踪为空");
-        assert_eq!(last["event"], "step");
-        let names: Vec<_> =
-            symbols.iter().filter(|(_, pc)| Some(**pc) == last["pc"].as_u64()).map(|(name, _)| name.as_str()).collect();
-        let symbol = match names.as_slice() {
-            [symbol]
-                if *symbol == "good_trap_ins"
-                    || FAILURE_REASONS.iter().any(|reason| *symbol == format!("fail_{reason}_trap")) =>
+        let last = trace.last();
+        let exit = last.and_then(|entry| entry["pc"].as_u64()).and_then(|pc| {
+            std::iter::once("good_trap_ins".to_owned())
+                .chain(FAILURES.iter().map(|(reason, _)| format!("fail_{reason}_trap")))
+                .find(|name| symbols.get(name) == Some(&pc))
+        });
+        let mut reference = match (status, starts.as_slice(), last, exit) {
+            (Some(0), [start], Some(last), Some(exit))
+                if start["pc"] == payload && start["guided_exec"] == false && last["event"] == "step" =>
             {
-                *symbol
+                exit_side(reference_name, &exit, last, payload)
             }
-            _ => {
-                return json!({"dut_cause":xs_cause,"ref_cause":null,"isla_consistent_side":"unobserved",
-                    "native_child_status":0,"native_exit_symbol":"native_unregistered_exit",
-                    "native_guided_exec":false,"native_result":last,
-                    "dut_result_observed":dut_result_observed});
-            }
+            _ => SideObservation::unobserved(reference_name, "execute", "独立 NEMU 缺少经验证的出口"),
         };
-        if result["abort"] != true {
-            assert!(xs_cause.is_some(), "缺少参考寄存器观测");
-        }
-        let nemu_cause = payload_cause(last["mcause"].as_u64().expect("独立 NEMU 缺少 cause"), last["mepc"].as_u64());
-        let nemu_agrees = symbol == "good_trap_ins" && expected_cause.is_none_or(|expected| nemu_cause == expected);
-        let mut xs_agrees = if result["agree"] == true {
-            Some(true)
-        } else if result["bucket"] == "dut!=expected" {
-            Some(false)
-        } else {
-            None
-        };
-        if expected_cause.is_some_and(|expected| xs_cause.is_some_and(|cause| cause != expected)) {
-            xs_agrees = Some(false);
-        }
-        let side = match (xs_agrees, nemu_agrees) {
-            (None, _) => "unobserved",
-            (Some(true), true) => "both",
-            (Some(true), false) => "dut",
-            (Some(false), true) => "ref",
-            (Some(false), false) => "neither",
-        };
-        json!({"dut_cause":xs_cause,"ref_cause":nemu_cause,"isla_consistent_side":side,
-            "native_child_status":0,"native_exit_symbol":symbol,"native_guided_exec":false,"native_result":last,
-            "dut_result_observed":dut_result_observed})
-    }
-
-    pub(super) fn finish_with_rules(
-        sample: &Sample,
-        generated: &LoweredCase,
-        platform: &Platform,
-        symbols: &BTreeMap<String, u64>,
-        mut result: Value,
-        trace: &[Value],
-        log: &str,
-        id: &str,
-        rules: &MismatchRules,
-    ) -> Value {
-        let status =
-            u64::from_str_radix(sample.pre_registers["mstatus"]["struct"]["bits"]["bits"].as_str().unwrap(), 2)
-                .unwrap();
-        let privilege = &sample.pre_registers["cur_privilege"]["enum"];
-        let fields = json!({"sample_id":sample.sample_id,"isla_cause":generated.isla_cause,"dut_cause":null,"ref_cause":null,
-            "isla_consistent_side":"unobserved","mismatch":{"category":"unknown","filtered":false,"known_rule":null,"rule_id":null,"group_key":null},
-            "prestate_context":{"privilege":privilege,"effective_privilege":privilege,"sum":status&(1<<18)!=0,"mxr":status&(1<<19)!=0,"mprv":false,"mpp":(status>>11)&3}});
-        result.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
-        if !super::classify::requires_observation(&result) {
-            return result;
-        }
-        let mut observation = observe_run_with_isla_cause(symbols, generated.isla_cause, &result, trace, log);
-        result.as_object_mut().unwrap().extend(observation.as_object().unwrap().clone());
-        result["agree"] = json!(result["agree"] == true && observation["isla_consistent_side"] == "both");
-        if result["agree"] != true {
-            if result["bucket"] == "agree" {
-                result["bucket"] = json!("three-way-mismatch");
-            }
-            let (misaligned, access_fault) = match generated.riscv().instruction.access {
-                Access::Load => (4, 5),
-                Access::Store => (6, 7),
-                Access::Vector => unreachable!("香山差分规则仅处理标量访存"),
-            };
-            let xs = observation["dut_cause"].as_u64();
-            let nemu = observation["ref_cause"].as_u64();
-            // fail_cause 的入口已通过包装代码的 mepc 检查；仅对可定位到同一条被测指令的差异应用规则。
-            let payload_pc_verified = result["trap_symbol"] == "fail_cause_trap"
-                || (result["dut_result_observed"] == true && result["bucket"] == "three-way-mismatch");
-            if generated
-                .riscv()
-                .instruction
-                .effective_address(&sample.pre_registers)
-                .expect("样本缺少未对齐指令的有效地址")
-                & (generated.riscv().instruction.width - 1)
-                != 0
-                && matches!(generated.isla_cause, Some(cause) if cause == misaligned || cause == access_fault)
-                && payload_pc_verified
-                && observation["native_result"]["mepc"] == symbols["payload_ins"]
-                && ((xs == Some(misaligned) && nemu == Some(access_fault))
-                    || (xs == Some(access_fault) && nemu == Some(misaligned)))
-            {
-                observation["suspected_fault_priority"] = json!(true);
-            }
-            let mut table = MismatchTable::new(rules);
-            result["mismatch"] = table.record(sample, generated, platform, &observation, id);
-            result["mismatch_summary"] = table.summary();
-        }
-        result["observation"] = observation;
-        result
-    }
-
-    #[cfg(test)]
-    pub(in crate::isarch::fuzz) fn finish_result(
-        sample: &Sample,
-        generated: &LoweredCase,
-        platform: &Platform,
-        symbols: &BTreeMap<String, u64>,
-        result: Value,
-        trace: &[Value],
-        log: &str,
-        id: &str,
-        external_allowed_mismatches: Option<&Path>,
-        external_known_bugs: Option<&Path>,
-        known_bug_policy: KnownBugPolicy,
-    ) -> Value {
-        let allowed = mismatch_entries(allowed_rules(), external_allowed_mismatches, "规范允许差异");
-        let known = mismatch_entries(known_bug_rules(), external_known_bugs, "已知硬件缺陷");
-        let rules = MismatchRules::new(&allowed, &known, known_bug_policy);
-        finish_with_rules(sample, generated, platform, symbols, result, trace, log, id, &rules)
-    }
-}
-
-pub(in crate::isarch::fuzz) mod native {
-    use super::{io, Config, EmuHost, RiscvReplayConfig};
-    #[cfg(test)]
-    use serde_json::json;
-    use serde_json::Value;
-    use sha2::{Digest, Sha256};
-    use std::path::Path;
-
-    pub(in crate::isarch::fuzz) struct CachedProfile {
-        pub platform: RiscvReplayConfig,
-        pub lock_schema_version: u64,
-        pub files: Value,
-    }
-
-    pub(super) fn digest(bytes: &[u8]) -> String {
-        let mut hash = Sha256::new();
-        hash.input(bytes);
-        format!("{:x}", hash.result())
-    }
-    fn read_json(path: &Path) -> Value {
-        serde_json::from_reader(std::fs::File::open(path).expect("无法读取差分配置")).expect("差分配置 JSON 损坏")
-    }
-    fn verify_profile(profile: &Value, lock: &Value) -> u64 {
-        let version = lock["schema_version"].as_u64().expect("平台锁缺少版本");
-        assert!(matches!(version, 1..=3), "不支持的平台锁版本");
-        let mut generation = serde_json::Map::new();
-        for name in ["regions", "harness", "isa", "csr_init", "ir", "isla"] {
-            generation.insert(name.into(), profile.get(name).expect("平台缺少生成配置").clone());
-        }
-        if version >= 3 {
-            generation.insert("pmp".into(), profile.get("pmp").cloned().unwrap_or(Value::Null));
-        }
-        if version >= 2 {
-            generation["isla"].as_object_mut().unwrap().remove("isarch_sha256");
-        }
-        assert_eq!(
-            digest(io::canonical_json(&Value::Object(generation)).as_bytes()),
-            lock["platform_gen_sha256"],
-            "平台描述与生成锁不符"
-        );
-        assert_eq!(
-            digest(io::canonical_json(profile.get("env").expect("平台缺少环境记录")).as_bytes()),
-            lock["platform_env_sha256"],
-            "平台描述与环境锁不符"
-        );
-        version
-    }
-
-    #[cfg(test)]
-    pub(in crate::isarch::fuzz) fn run(
-        config: &Config,
-        host: &EmuHost,
-        cached: &CachedProfile,
-        index: usize,
-        sample: &super::Sample,
-        stop: &super::AtomicBool,
-    ) -> Value {
-        let mut config = config.clone();
-        config.host = host.clone();
-        let cached = CachedProfile {
-            platform: cached.platform.clone(),
-            files: cached.files.clone(),
-            lock_schema_version: cached.lock_schema_version,
-        };
-        super::legacy::native_platform(&config, cached).run_case(&config.output, index, sample, stop)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn profile(pmp_grain: u64) -> Value {
-            json!({
-                "regions": [], "harness": {"a": 1}, "pmp": {"grain": pmp_grain}, "isa": {"a": 1},
-                "csr_init": {"a": 1}, "ir": {"a": 1}, "isla": {"isarch_sha256": "old", "x": 1},
-                "env": {"name": "test"}
-            })
-        }
-
-        #[test]
-        fn profile_lock_v1_v2_exclude_pmp_but_v3_binds_it() {
-            const ENV: &str = "7d9fd2051fc32b32feab10946fab6bb91426ab7e39aa5439289ed892864aa91d";
-            let v1 = json!({"schema_version": 1, "platform_gen_sha256": "b48b5c11c0d58a3a1ce6e65654189c05c19197f6e50f29849c081d954232c667", "platform_env_sha256": ENV});
-            let v2 = json!({"schema_version": 2, "platform_gen_sha256": "1fbb06424ea18b285274e5aa95ae4758c954205ec7516ab36020f51bcdc7a20b", "platform_env_sha256": ENV});
-            let v3 = json!({"schema_version": 3, "platform_gen_sha256": "e97326e534e5e22b40bc038cbb62190558c6187c1b9d664823af0e43d1fc879d", "platform_env_sha256": ENV});
-
-            assert_eq!(verify_profile(&profile(99), &v1), 1);
-            assert_eq!(verify_profile(&profile(99), &v2), 2);
-            assert_eq!(verify_profile(&profile(4), &v3), 3);
-            assert!(std::panic::catch_unwind(|| verify_profile(&profile(99), &v3)).is_err());
-        }
-    }
-
-    pub(in crate::isarch::fuzz) fn load_cached_profile(config: &Config, host: &EmuHost) -> CachedProfile {
-        let profile = read_json(&config.profile);
-        let lock = read_json(&config.lock);
-        let files = if matches!(host, EmuHost::Local) { read_json(&config.files) } else { Value::Null };
-        let lock_schema_version = verify_profile(&profile, &lock);
-        let platform = serde_json::from_value(profile).expect("平台描述协议错误");
-        CachedProfile { platform, lock_schema_version, files }
+        reference.evidence.insert("child_status".into(), json!(status));
+        reference.evidence.insert("last_step".into(), json!(last));
+        (dut, reference)
     }
 }
