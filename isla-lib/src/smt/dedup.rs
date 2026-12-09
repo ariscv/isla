@@ -32,6 +32,37 @@ pub(super) fn literal(exp: &Exp<Sym>) -> Option<(Sym, bool)> {
     }
 }
 impl<B: BV> Solver<'_, B> {
+    /// 任一必需分量与活动前提互为否定，当前查询即可判死。
+    pub(super) fn branch_prefix_refutes(&self, target: &Ast<'_>, pending: &[Z3_ast]) -> bool {
+        let z3 = self.ctx.z3_ctx;
+        unsafe {
+            let conjuncts = query::flatten_connective(z3, &[target.z3_ast], DeclKind::AND);
+            let opposites: Vec<_> = conjuncts
+                .into_iter()
+                .filter_map(|part| {
+                    let (app, kind) = rewrite::application(z3, part)?;
+                    let inner = if kind == DeclKind::NOT as u32 { Z3_get_app_arg(z3, app, 0) } else { part };
+                    let (_, inner_kind) = rewrite::application(z3, inner)?;
+                    // 大型构造子守卫保留布尔结构。普通字面量沿用查询去重和增量学习。
+                    if ![DeclKind::AND, DeclKind::OR, DeclKind::ITE].map(|kind| kind as u32).contains(&inner_kind) {
+                        return None;
+                    }
+                    let inner = witness_shadow::owned_ast(self.ctx, inner);
+                    Some(if kind == DeclKind::NOT as u32 { inner } else { inner.mk_not() })
+                })
+                .collect();
+            if opposites.is_empty() {
+                return false;
+            }
+            let (prefix, _) = self.region_query_complete(pending, None);
+            if opposites.iter().any(|opposite| prefix.contains(&opposite.z3_ast)) {
+                return true;
+            }
+            let premises = query::flatten_connective(z3, &prefix, DeclKind::AND);
+            opposites.iter().any(|opposite| premises.contains(&opposite.z3_ast))
+        }
+    }
+
     pub fn region_queries_deferred(&self) -> bool {
         self.deferred_region_queries
     }

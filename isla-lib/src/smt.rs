@@ -4879,6 +4879,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         let pending = self.transaction_assertions();
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
+        if self.transaction_depth() > 0
+            && matches!(purpose, query::QueryPurpose::BranchFeasibility | query::QueryPurpose::General)
+            && self.branch_prefix_refutes(&ast, &assumptions)
+        {
+            self.record_check_result(&Unsat, self.z3_solver);
+            self.performance_info.assign_cost(exp);
+            return Unsat;
+        }
         if matches!(purpose, query::QueryPurpose::PrefixGroupFeasibility)
             && self.with_witness_terms(&assumptions, |terms| {
                 let premises: Vec<_> =
@@ -5125,6 +5133,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             eprintln!("{point}");
         }
         self.record_check_result(&result, query.z3_solver);
+        if result == Sat
+            && self.transaction_depth() > 0
+            && matches!(purpose, query::QueryPurpose::BranchFeasibility)
+            && [DeclKind::AND, DeclKind::OR, DeclKind::NOT, DeclKind::ITE]
+                .into_iter()
+                .any(|kind| ast.rewrite_kind(kind))
+        {
+            // 回滚会撤销当前模型的有效标记。相邻分支仍可把这个模型用作待验真的试值。
+            if let Some(model) = self.stashed_model {
+                self.shadow_witnesses.remember(model);
+            }
+        }
         if reusable_range && result == Unsat {
             // 保留同一路径近期复用的反例，限制跨长循环持有的 AST 数量。
             const MAX_RANGE_REFUTATIONS: usize = 32;

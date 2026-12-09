@@ -553,6 +553,113 @@ mod tests {
     }
 
     #[test]
+    fn entry_branch_skips_satisfied_compound_guard() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let address = solver.declare_bitvector(8, info);
+        let tag = solver.declare_bitvector(8, info);
+        let enabled = solver.declare_const(Ty::Bool, info);
+        let eq = |sym, value| Exp::Eq(Box::new(Exp::Var(sym)), Box::new(Exp::Bits64(B64::new(value, 8))));
+        let alternatives = (2..=64)
+            .map(|value| eq(address, value))
+            .reduce(|left, right| Exp::Or(Box::new(left), Box::new(right)))
+            .unwrap();
+        let inactive = Exp::And(Box::new(alternatives), Box::new(Exp::Var(enabled)));
+        let old_tag = eq(tag, 7);
+        let target = Exp::Not(Box::new(Exp::Or(Box::new(inactive), Box::new(old_tag.clone()))));
+        let original = solver.translate_exp(&target);
+        let address_ast = solver.translate_exp(&Exp::Var(address));
+        let tag_ast = solver.translate_exp(&Exp::Var(tag));
+        let enabled_ast = solver.translate_exp(&Exp::Var(enabled));
+        let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+        let seven = Ast::mk_bv_u64(&ctx, 8, 7);
+        let yes = Ast::mk_bool(&ctx, true);
+        let seed = fixed_model(&ctx, &[(&address_ast, &zero), (&tag_ast, &seven), (&enabled_ast, &yes)]);
+        solver.assert(Exp::Var(enabled));
+        solver.shadow_witnesses.remember(seed.model);
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(Sat));
+        assert_eq!(test_query_count() - before, 0);
+        unsafe {
+            let model = solver.stashed_model.unwrap();
+            assert_eq!(evaluate_bool(&ctx, model, original.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model, enabled_ast.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model, address_ast.mk_eq(&zero).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model, tag_ast.mk_eq(&zero).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, seed.model, tag_ast.mk_eq(&seven).z3_ast, true), Some(true));
+        }
+        solver.assert(old_tag);
+        assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(Unsat));
+    }
+
+    #[test]
+    fn entry_branch_reuses_satisfied_wide_disjunction() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let address = solver.declare_bitvector(8, info);
+        let tag = solver.declare_bitvector(8, info);
+        let eq = |sym, value| Exp::Eq(Box::new(Exp::Var(sym)), Box::new(Exp::Bits64(B64::new(value, 8))));
+        let alternatives = (1..=64)
+            .chain([0])
+            .map(|value| eq(address, value))
+            .reduce(|left, right| Exp::Or(Box::new(left), Box::new(right)))
+            .unwrap();
+        let target = Exp::And(Box::new(alternatives), Box::new(eq(tag, 7)));
+        let original = solver.translate_exp(&target);
+        let address_ast = solver.translate_exp(&Exp::Var(address));
+        let tag_ast = solver.translate_exp(&Exp::Var(tag));
+        let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+        let seven = Ast::mk_bv_u64(&ctx, 8, 7);
+        let seed = fixed_model(&ctx, &[(&address_ast, &zero), (&tag_ast, &zero)]);
+        let premise = eq(address, 0);
+        solver.assert(premise.clone());
+        solver.shadow_witnesses.remember(seed.model);
+
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(Sat));
+        assert_eq!(test_query_count() - before, 0);
+        unsafe {
+            let model = solver.stashed_model.unwrap();
+            assert_eq!(evaluate_bool(&ctx, model, original.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model, solver.translate_exp(&premise).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model, tag_ast.mk_eq(&seven).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, seed.model, tag_ast.mk_eq(&zero).z3_ast, true), Some(true));
+        }
+    }
+
+    #[test]
+    fn compound_branch_query_keeps_native_witness_after_rollback() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let word = solver.declare_bitvector(8, info);
+        let tag = solver.declare_bitvector(8, info);
+        let condition = |sym, value| Exp::Eq(Box::new(Exp::Var(sym)), Box::new(Exp::Bits64(B64::new(value, 8))));
+        let target = Exp::And(Box::new(condition(word, 3)), Box::new(condition(tag, 7)));
+        let original = solver.translate_exp(&target);
+        let tx = solver.start_transaction();
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&target, info, true), Some(Sat));
+        assert_eq!(test_query_count() - before, 1);
+        solver.rollback_transaction(tx);
+
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(Sat));
+        assert_eq!(test_query_count() - before, 0);
+        let model = solver.stashed_model.unwrap();
+        unsafe {
+            assert_eq!(evaluate_bool(&ctx, model, original.z3_ast, true), Some(true));
+        }
+        solver.assert(condition(tag, 9));
+        assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(Unsat));
+    }
+
+    #[test]
     fn depth0_unsat_reaches_native_check_despite_existing_witness() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -2678,6 +2785,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let Some(model) = model else {
             return false;
         };
+        let original = self.witness_formula(assumptions);
+        if unsafe { evaluate_bool(self.ctx, model.model, original.z3_ast, true) } != Some(true) {
+            return false;
+        }
         self.install_witness(model);
         if let Some(metadata) = metadata {
             eprintln!("{}", serde_json::json!({"kind":"region_witness_fast","query":metadata,"evaluation":evaluation}));
@@ -3089,8 +3200,8 @@ unsafe fn repair_compound<'ctx>(
     } else {
         search(ctx, source, vec![(target, true)], None, &mut budget, &mut verify)
     };
-    if result.is_some() {
-        return result;
+    if let Some(model) = result {
+        return (evaluate_bool(ctx, model.model, root.z3_ast, true) == Some(true)).then_some(model);
     }
 
     // 先试完只改目标的候选，再在保留目标的前提下修补失败的断言。
@@ -3139,8 +3250,24 @@ unsafe fn search<'ctx>(
         if kind == DeclKind::NOT as u32 {
             pending.push((arg(0), !positive));
         } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
-            let children = (0..Z3_get_app_num_args(z3, app)).map(|index| (arg(index), positive));
-            if positive == (kind == DeclKind::AND as u32) {
+            let count = Z3_get_app_num_args(z3, app);
+            let children = (0..count).map(|index| (arg(index), positive));
+            let require_all = positive == (kind == DeclKind::AND as u32);
+            if count >= 4 && evaluate_bool(ctx, model, term, false) == Some(positive) {
+                // 先沿用种子已满足的宽守卫，把试值用在余下的目标上。
+                // 后续修改可能换掉可用的析取项，保留预算供失败后逐项重试。
+                if require_all {
+                    continue;
+                }
+                let mut remaining = *budget / 2;
+                let reserve = *budget - remaining;
+                let found = search(ctx, model, pending.clone(), locked, &mut remaining, accept);
+                *budget = reserve + remaining;
+                if found.is_some() {
+                    return found;
+                }
+            }
+            if require_all {
                 pending.extend(children.rev());
             } else {
                 for child in children {

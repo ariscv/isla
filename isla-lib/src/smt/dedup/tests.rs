@@ -38,6 +38,32 @@ fn dedup_assertion_prunes_dead_branch_before_poison() {
     assert_eq!(s.check_sat_with_for_branch(&Var(x), info, true), Some(Sat));
 }
 #[test]
+fn branch_conjunct_refutation_uses_only_the_active_prefix() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let a = solver.declare_bitvector(8, info);
+    let b = solver.declare_bitvector(8, info);
+    let marker = solver.declare_const(Ty::Bool, info);
+    let eq = |symbol, value| Eq(Box::new(Var(symbol)), Box::new(Bits64(B64::new(value, 8))));
+    let selected = Or(Box::new(eq(a, 3)), Box::new(eq(b, 5)));
+    let target = And(Box::new(selected.clone()), Box::new(Var(marker)));
+
+    let root = solver.start_transaction();
+    let arm = solver.start_transaction_with_guard(Some(Not(Box::new(selected))));
+    let before = test_query_count();
+    assert_eq!(solver.check_sat_with_for_branch(&target, info, true), Some(Unsat));
+    let in_arm_checks = test_query_count() - before;
+    solver.rollback_transaction(arm);
+
+    assert_eq!(solver.check_sat_with_for_branch(&target, info, true), Some(Sat));
+    assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
+    solver.rollback_transaction(root);
+    assert_eq!(in_arm_checks, 0);
+}
+
+#[test]
 fn dedup_deferred_branch_discards_structurally_false_condition() {
     configure_tastic(Tactic::Qfaufbv);
     let info = SourceLoc::unknown();
