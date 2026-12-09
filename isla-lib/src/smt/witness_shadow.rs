@@ -203,7 +203,11 @@ impl<'ctx> Bank<'ctx> {
     pub fn evaluate(&self, terms: &[Z3_ast]) -> serde_json::Value {
         self.prove(terms, false).0
     }
-    fn prove(&self, terms: &[Z3_ast], try_disjuncts: bool) -> (serde_json::Value, Option<ModelCopy<'ctx>>) {
+    fn prove(
+        &self,
+        terms: &[Z3_ast],
+        try_disjuncts: bool,
+    ) -> (serde_json::Value, Option<(Ast<'ctx>, ModelCopy<'ctx>)>) {
         let started = Instant::now();
         let mut attempts = 0;
         let mut partial_false = 0;
@@ -219,10 +223,11 @@ impl<'ctx> Bank<'ctx> {
                 let partial = evaluate_bool(self.ctx, *source, root.z3_ast, false);
                 match partial {
                     Some(true) => {
-                        Z3_model_inc_ref(self.ctx.z3_ctx, *source);
+                        // 补全会写入模型。见证池和事务保存点可能共享原模型。
+                        let model = copy_model(self.ctx, *source);
                         return (
                             serde_json::json!({"sat_claim":true,"method":"retained","attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
-                            Some(ModelCopy { ctx: self.ctx, model: *source }),
+                            Some((root, model)),
                         );
                     }
                     Some(false) => {
@@ -232,7 +237,7 @@ impl<'ctx> Bank<'ctx> {
                         if let Some(model) = complete_array_reads(self.ctx, *source, root.z3_ast, None) {
                             return (
                                 serde_json::json!({"sat_claim":true,"method":"retained","attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
-                                Some(model),
+                                Some((root, model)),
                             );
                         }
                     }
@@ -277,7 +282,7 @@ impl<'ctx> Bank<'ctx> {
                         if let Some(model) = verify_or_complete_array_reads(self.ctx, model, root.z3_ast) {
                             return (
                                 serde_json::json!({"sat_claim":true,"method":if ones{"extend_ones"}else{"extend_zero"},"attempts":attempts,"pool_size":self.models.len(),"missing_scalar_assignments":missing,"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
-                                Some(model),
+                                Some((root, model)),
                             );
                         }
                     }
@@ -303,7 +308,7 @@ impl<'ctx> Bank<'ctx> {
                             let method = if targets.len() == 1 { "repair_eq_field" } else { "repair_eq_disjunct" };
                             return (
                                 serde_json::json!({"sat_claim":true,"method":method,"attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
-                                Some(model),
+                                Some((root, model)),
                             );
                         }
                     }
@@ -311,7 +316,7 @@ impl<'ctx> Bank<'ctx> {
                         if let Some(model) = repair_compound(&root, *source, target, false) {
                             return (
                                 serde_json::json!({"sat_claim":true,"method":"repair_compound_guard","attempts":attempts+1,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
-                                Some(model),
+                                Some((root, model)),
                             );
                         }
                     }
@@ -533,6 +538,113 @@ mod tests {
     }
 
     #[test]
+    fn fast_sat_completes_a_copy_of_the_saved_model() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let a = solver.declare_const(Ty::Bool, info);
+        let b = solver.declare_const(Ty::Bool, info);
+        let a = solver.translate_exp(&Exp::Var(a));
+        let b = solver.translate_exp(&Exp::Var(b));
+        let goal = a.mk_or(&b);
+        let seed = fixed_model(&ctx, &[(&b, &Ast::mk_bool(&ctx, true))]);
+        let z3 = ctx.z3_ctx;
+        let a_decl = unsafe { Z3_get_app_decl(z3, Z3_to_app(z3, a.z3_ast)) };
+        assert!(!unsafe { Z3_model_has_interp(z3, seed.model, a_decl) });
+        assert_eq!(unsafe { evaluate_bool(&ctx, seed.model, goal.z3_ast, false) }, Some(true));
+        let parent = seed.model;
+        solver.install_witness(seed);
+        let tx = solver.start_transaction();
+        let before = test_query_count();
+        assert!(solver.witness_fast_sat(&[goal.z3_ast], true, info, SmtOperation::CheckSatAssuming));
+        assert_eq!(test_query_count() - before, 0);
+        let child = solver.stashed_model.unwrap();
+        assert_ne!(child, parent);
+        assert!(unsafe { Z3_model_has_interp(z3, child, a_decl) });
+        assert_eq!(unsafe { evaluate_bool(&ctx, child, goal.z3_ast, false) }, Some(true));
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.stashed_model, Some(parent));
+        assert!(!unsafe { Z3_model_has_interp(z3, parent, a_decl) }, "子路径补全不得为父路径的 a 新增解释");
+    }
+
+    #[test]
+    fn entry_branch_backtracks_into_a_satisfied_wide_guard() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, info);
+        let y = solver.declare_bitvector(8, info);
+        let [a, b, c] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+        let eq = |sym, value| Box::new(Exp::Eq(Box::new(Exp::Var(sym)), Box::new(Exp::Bits64(B64::new(value, 8)))));
+        let wide = [Exp::And(eq(x, 2), eq(y, 0)), Exp::Var(a), Exp::Var(b), Exp::Var(c)]
+            .into_iter()
+            .reduce(|left, right| Exp::Or(Box::new(left), Box::new(right)))
+            .unwrap();
+        let goal = Exp::And(Box::new(Exp::Not(Box::new(wide))), eq(x, 2));
+        let original = solver.translate_exp(&goal);
+        let [x_ast, y_ast, a_ast, b_ast, c_ast] = [x, y, a, b, c].map(|sym| solver.translate_exp(&Exp::Var(sym)));
+        let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+        let no = Ast::mk_bool(&ctx, false);
+        let seed = fixed_model(&ctx, &[(&x_ast, &zero), (&y_ast, &zero), (&a_ast, &no), (&b_ast, &no), (&c_ast, &no)]);
+        solver.shadow_witnesses.remember(seed.model);
+
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&goal, info, false), Some(Sat));
+        assert_eq!(test_query_count() - before, 0, "改 x 后应回溯到宽守卫内改 y");
+        assert_eq!(unsafe { evaluate_bool(&ctx, solver.stashed_model.unwrap(), original.z3_ast, false) }, Some(true));
+    }
+
+    #[test]
+    fn entry_branch_fast_sat_checks_the_original_constructor_condition() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let guard = solver.declare_const(Ty::Bool, info);
+        let first = Name::from_u32(1);
+        let second = Name::from_u32(2);
+        let tag = solver.with_def_attrs(DefAttrs::default().join_choice(), |solver| {
+            solver.define_const(
+                Exp::Ite(Box::new(Exp::Var(guard)), Box::new(first.to_smt()), Box::new(second.to_smt())),
+                info,
+            )
+        });
+        let original = Exp::Var(solver.define_ctor_mismatch(tag, first, info));
+        let projected = solver.project_ctor_branch(&original, info).unwrap();
+        assert_eq!(projected, Exp::Not(Box::new(Exp::Var(guard))));
+        let guard_ast = solver.translate_exp(&Exp::Var(guard));
+        let projected_ast = solver.translate_exp(&projected);
+        let original_ast = solver.translate_exp(&original);
+        let seed = fixed_model(&ctx, &[(&guard_ast, &Ast::mk_bool(&ctx, false))]);
+        assert_eq!(unsafe { evaluate_bool(&ctx, seed.model, projected_ast.z3_ast, false) }, Some(true));
+        assert_eq!(unsafe { evaluate_bool(&ctx, seed.model, original_ast.z3_ast, false) }, Some(true));
+        solver.shadow_witnesses.remember(seed.model);
+
+        // 在投影与原条件的交接处故意传入另一构造子的条件，模拟投影留下了无效候选。
+        let conflicting = Exp::Var(solver.define_ctor_mismatch(tag, second, info));
+        let conflicting_ast = solver.translate_exp(&conflicting);
+        assert_eq!(unsafe { evaluate_bool(&ctx, seed.model, conflicting_ast.z3_ast, false) }, Some(false));
+        let before = test_query_count();
+        let result = test_queries::with_results([Some(Z3_L_UNDEF)], || {
+            solver.check_sat_with_strategy(
+                &projected,
+                info,
+                query::QueryPurpose::EntryBranchFeasibility(Some(&conflicting)),
+            )
+        });
+        assert!(matches!(result, Error(SmtError::Z3Unknown(_))), "{result:?}");
+        assert_eq!(test_query_count() - before, 1);
+        assert!(solver.stashed_model.is_none());
+
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&original, info, false), Some(Sat));
+        assert_eq!(test_query_count() - before, 0);
+        assert_eq!(solver.cached_bool_value(&original).unwrap(), Some(true));
+    }
+
+    #[test]
     fn entry_branch_repairs_complement_of_disjunction_with_two_fields() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -608,7 +720,11 @@ mod tests {
             .map(|value| eq(address, value))
             .reduce(|left, right| Exp::Or(Box::new(left), Box::new(right)))
             .unwrap();
-        let target = Exp::And(Box::new(alternatives), Box::new(eq(tag, 7)));
+        // 保留宽析取项后，后续工作超过一半的试值预算，但在完整预算内可完成。
+        let target = (65..=79)
+            .map(|value| Exp::Not(Box::new(eq(address, value))))
+            .chain([eq(tag, 7)])
+            .fold(alternatives, |left, right| Exp::And(Box::new(left), Box::new(right)));
         let original = solver.translate_exp(&target);
         let address_ast = solver.translate_exp(&Exp::Var(address));
         let tag_ast = solver.translate_exp(&Exp::Var(tag));
@@ -867,7 +983,7 @@ mod tests {
             assert_eq!(data["sat_claim"], true);
             assert_eq!(data["method"], "retained");
             assert_eq!(z3_timeout::test_query_count(), queries);
-            let model = model.unwrap();
+            let (_, model) = model.unwrap();
             let original = premise.mk_and(&enabled);
             assert_eq!(evaluate_bool(&ctx, model.model, original.z3_ast, false), Some(true));
             let untouched = memory.mk_select(&bv(64, 0x8002)).mk_eq(&bv(8, 0));
@@ -906,7 +1022,8 @@ mod tests {
                 let (data, model) = bank.prove(&[premise.z3_ast, goal.z3_ast], true);
                 assert_eq!(data["sat_claim"], true);
                 assert_eq!(data["method"], expected_method);
-                assert_eq!(evaluate_bool(&ctx, model.unwrap().model, original.z3_ast, false), Some(true));
+                let (_, model) = model.unwrap();
+                assert_eq!(evaluate_bool(&ctx, model.model, original.z3_ast, false), Some(true));
             }
             assert_eq!(evaluate_bool(&ctx, source.model, premise.z3_ast, false), None);
             assert_eq!(evaluate_bool(&ctx, source.model, x.mk_eq(&old).z3_ast, false), Some(true));
@@ -993,7 +1110,7 @@ mod tests {
             for goal in [scalar.mk_and(&read), read.mk_and(&scalar)] {
                 let (data, model) = bank.prove(&[goal.z3_ast], true);
                 assert_eq!(data["method"], "repair_compound_guard");
-                let model = model.expect("复合目标应命中见证");
+                let (_, model) = model.expect("复合目标应命中见证");
                 unsafe {
                     assert_eq!(evaluate_bool(&ctx, model.model, goal.z3_ast, false), Some(true));
                     assert_eq!(evaluate_bool(&ctx, source.model, read.z3_ast, false), None);
@@ -1125,7 +1242,7 @@ mod tests {
             let keep = if hi == 5 { cfg.extract(5, 5).mk_eq(&cfg.extract(3, 3)) } else { Ast::mk_bool(&ctx, true) };
             let expected = field.mk_eq(&Ast::mk_bv_u64(&ctx, hi - 2, (1 << (hi - 2)) - 1));
             let (_, result) = bank.prove(&[keep.z3_ast, premise.z3_ast, target.z3_ast], false);
-            let result = result.expect("目标试值应联合调整相交位段");
+            let (_, result) = result.expect("目标试值应联合调整相交位段");
             unsafe {
                 let root = keep.mk_and(&premise).mk_and(&target);
                 assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, false), Some(true));
@@ -2782,10 +2899,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let metadata = crate::executor::stats::region_progress::query_metadata();
         let (evaluation, model) =
             self.with_witness_terms(assumptions, |terms| self.shadow_witnesses.prove(terms, entry_branch));
-        let Some(model) = model else {
+        let Some((original, model)) = model else {
             return false;
         };
-        let original = self.witness_formula(assumptions);
         if unsafe { evaluate_bool(self.ctx, model.model, original.z3_ast, true) } != Some(true) {
             return false;
         }
@@ -3254,17 +3370,13 @@ unsafe fn search<'ctx>(
             let children = (0..count).map(|index| (arg(index), positive));
             let require_all = positive == (kind == DeclKind::AND as u32);
             if count >= 4 && evaluate_bool(ctx, model, term, false) == Some(positive) {
-                // 先沿用种子已满足的宽守卫，把试值用在余下的目标上。
-                // 后续修改可能换掉可用的析取项，保留预算供失败后逐项重试。
-                if require_all {
-                    continue;
-                }
-                let mut remaining = *budget / 2;
-                let reserve = *budget - remaining;
-                let found = search(ctx, model, pending.clone(), locked, &mut remaining, accept);
-                *budget = reserve + remaining;
+                // 先用剩余预算处理其他目标。若改值破坏了宽守卫，回溯展开其子项。
+                let found = search(ctx, model, pending.clone(), locked, budget, accept);
                 if found.is_some() {
                     return found;
+                }
+                if *budget == 0 {
+                    return None;
                 }
             }
             if require_all {

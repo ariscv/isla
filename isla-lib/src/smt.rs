@@ -4837,7 +4837,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         drop(translation);
         let unsimplified_target = (original_target.z3_ast != ast.z3_ast).then_some(&original_target);
-        if let Some(value) = ast.get_bool_value() {
+        let original_condition = match purpose {
+            query::QueryPurpose::EntryBranchFeasibility(original) => original,
+            _ => None,
+        };
+        // 投影恒真时仍须核验投影前的构造子条件。
+        if let Some(value) = ast.get_bool_value().filter(|&value| !value || original_condition.is_none()) {
             let result = if value {
                 self.check_sat_for_exit(info, false, None, unsimplified_target)
             } else {
@@ -4863,7 +4868,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 已有见证满足当前全部已发布及缓冲断言。仅在同一见证把新增条件
         // 求值为 true 时复用 Sat；false 或非具体结果仍走完整求解，绝不据此判 Unsat。
         {
-            match self.cached_bool_value(exp) {
+            let cached = self.cached_bool_value(exp).and_then(|value| match (value, original_condition) {
+                (Some(true), Some(original)) => self.cached_bool_value(original),
+                _ => Ok(value),
+            });
+            match cached {
                 Ok(Some(true)) => {
                     self.last_check_sat = true;
                     self.asserts_since_check = 0;
@@ -4898,7 +4907,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Unsat;
         }
-        if let Some(original) = unsimplified_target {
+        // 原条件作为必真项，化简后的投影仍是见证修补的目标。
+        let unprojected = original_condition.map(|condition| self.translate_exp(condition));
+        let unprojected = unprojected.as_ref().filter(|original| original.z3_ast != ast.z3_ast);
+        if let Some(original) = unprojected {
+            assumptions.push(original.z3_ast);
+        }
+        let witness_target =
+            unsimplified_target.filter(|target| unprojected.is_none_or(|original| original.z3_ast != target.z3_ast));
+        if let Some(original) = witness_target {
             assumptions.push(original.z3_ast);
         }
         assumptions.push(ast.z3_ast);
@@ -4915,7 +4932,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
-        if unsimplified_target.is_some() {
+        if witness_target.is_some() {
             assumptions.swap_remove(assumptions.len() - 2);
         }
         if matches!(
@@ -4989,6 +5006,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             self.performance_info.assign_cost(exp);
             return result;
+        }
+        if unprojected.is_some() {
+            assumptions.swap_remove(assumptions.len() - 2);
         }
 
         let snapshot_requested = purpose.requests_snapshot(self, &ast);
