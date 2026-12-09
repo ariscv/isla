@@ -3281,7 +3281,7 @@ fn entry_sat_lowering_restores_both_polarities_and_enum_model() {
         for (condition, choice, member, total) in
             [(target.clone(), true, 1, 129), (Not(Box::new(target.clone())), false, 2, 131)]
         {
-            // 相反极性先释放旧控制量，再交付新的枚举和函数输入解释。
+            // 相反极性先释放旧控制量，再核对新的枚举成员和位向量取值。
             let count = z3_timeout::test_query_count();
             assert_eq!(solver.check_sat_with_for_branch(&condition, info, false), Some(Sat));
             assert_eq!(z3_timeout::test_query_count() - count, if choice { 1 } else { 3 });
