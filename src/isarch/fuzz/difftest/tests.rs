@@ -821,6 +821,8 @@ int main(int argc,char **argv){
             .env("PAYLOAD_PC", "84")
             .env("EXIT_LOW", "88")
             .env("EXIT_HIGH", "88")
+            .env_remove("ISLA_NEMU_MAX_STEPS")
+            .env_remove("ISLA_NEMU_TIMEOUT_SECS")
             .output()
             .unwrap();
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
@@ -837,6 +839,37 @@ int main(int argc,char **argv){
             assert_eq!(trace.last().unwrap()["pc"], 88);
             assert!(String::from_utf8(run.stderr).unwrap().contains("ECFG3_NATIVE child_status=0"));
         }
+    }
+
+    for (label, max_steps, expected_rows, expected_last_step, expected_status) in
+        [("unlimited", None, 2004, 2002, 0), ("limited", Some("2001"), 2002, 2000, 1536)]
+    {
+        let output = directory.join(label);
+        std::fs::create_dir(&output).unwrap();
+        let mut command = Command::new(&executable);
+        command
+            .arg(directory.join("new.so"))
+            .current_dir(&output)
+            .env("XIANGSHAN_DIFF_SO", &nemu)
+            .env("PAYLOAD_PC", "84")
+            .env("EXIT_LOW", "8092")
+            .env("EXIT_HIGH", "8092")
+            .env_remove("ISLA_NEMU_MAX_STEPS")
+            .env_remove("ISLA_NEMU_TIMEOUT_SECS");
+        if let Some(max_steps) = max_steps {
+            command.env("ISLA_NEMU_MAX_STEPS", max_steps);
+        }
+        let run = command.output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let trace = std::fs::read_to_string(output.join("native-nemu-trace.jsonl")).unwrap();
+        assert_eq!(trace.lines().count(), expected_rows, "{label}");
+        let last: Value = serde_json::from_str(trace.lines().last().unwrap()).unwrap();
+        assert_eq!(last["step"], expected_last_step, "{label}");
+        let stderr = String::from_utf8(run.stderr).unwrap();
+        assert_eq!(
+            stderr.lines().find(|line| line.starts_with("ECFG3_NATIVE ")).unwrap(),
+            format!("ECFG3_NATIVE child_status={expected_status}")
+        );
     }
 }
 

@@ -70,11 +70,21 @@ impl XiangShanRunner {
             Ok,
         )?;
         let observer = config.reference.observer.clone().ok_or("香山参考模型需要观察器路径")?;
-        let settings = HostSettings {
-            observer,
-            max_cycles: overrides.max_cycles.unwrap_or(100_000),
-            timeout: overrides.timeout.unwrap_or(120),
+        let limit = |key| {
+            config
+                .harness
+                .get(key)
+                .and_then(toml::Value::as_integer)
+                .filter(|&limit| limit > 0)
+                .map(|limit| limit as u64)
+                .ok_or_else(|| format!("香山 [platform.harness].{key} 必须为正整数"))
         };
+        let max_cycles = overrides.max_cycles.unwrap_or(limit("max_cycles")?);
+        let timeout = overrides.timeout.unwrap_or(limit("timeout_seconds")?);
+        if max_cycles == 0 || timeout == 0 {
+            return Err("香山周期上限与超时秒数必须大于零".into());
+        }
+        let settings = HostSettings { observer, max_cycles, timeout };
         let mut allowed = observe::allowed_rules();
         allowed.extend(config.rules.allowed_mismatches.iter().cloned());
         Ok(Self {
@@ -95,6 +105,34 @@ impl RegisteredRunner for XiangShanRunner {
 
     fn from_config(config: Arc<PlatformConfig>, overrides: &CliOverrides) -> Result<Self, String> {
         Self::new(config, overrides)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_limits_come_from_harness_and_allow_cli_overrides() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+        let mut config = PlatformConfig::load(&path, None).unwrap().unwrap();
+        assert_eq!(config.harness["max_cycles"].as_integer(), Some(100_000));
+        assert_eq!(config.harness["timeout_seconds"].as_integer(), Some(120));
+        config.harness["max_cycles"] = 240_000.into();
+        config.harness["timeout_seconds"] = 701.into();
+        let config = Arc::new(config);
+        let runner = XiangShanRunner::new(config.clone(), &CliOverrides::default()).unwrap();
+        assert_eq!((runner.settings.max_cycles, runner.settings.timeout), (240_000, 701));
+        let overrides = CliOverrides { max_cycles: Some(321_000), timeout: Some(900), ..CliOverrides::default() };
+        let runner = XiangShanRunner::new(config, &overrides).unwrap();
+        assert_eq!((runner.settings.max_cycles, runner.settings.timeout), (321_000, 900));
+
+        let mut missing = PlatformConfig::load(&path, None).unwrap().unwrap();
+        missing.harness.as_table_mut().unwrap().remove("timeout_seconds");
+        assert_eq!(
+            XiangShanRunner::new(Arc::new(missing), &overrides).err().as_deref(),
+            Some("香山 [platform.harness].timeout_seconds 必须为正整数")
+        );
     }
 }
 
@@ -544,10 +582,16 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
         .arg(&config.testcase.compiler)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("TMPDIR", &directory)
+        .env("ISLA_NEMU_TIMEOUT_SECS", config.timeout.to_string())
+        .env("ISLA_NEMU_MAX_STEPS", config.max_cycles.to_string())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let started = Instant::now();
-    let mut result = match run_command(&mut command, Some(stop), Duration::from_secs(config.timeout + 30)) {
+    let mut result = match run_command(
+        &mut command,
+        Some(stop),
+        Duration::from_secs(config.timeout).saturating_add(Duration::from_secs(30)),
+    ) {
         Ok(outcome) => {
             if outcome.code() == Some(0) {
                 let mut value: Value = serde_json::from_reader(
@@ -854,6 +898,8 @@ pub(in crate::isarch::fuzz) mod host {
                     .args(&arguments)
                     .current_dir(directory)
                     .env("XIANGSHAN_DIFF_SO", &paths.nemu_path)
+                    .env("ISLA_NEMU_TIMEOUT_SECS", config.timeout.to_string())
+                    .env("ISLA_NEMU_MAX_STEPS", config.max_cycles.to_string())
                     .env("PAYLOAD_PC", format!("{:#x}", built.symbols["payload_ins"]))
                     .env("EXIT_LOW", format!("{:#x}", built.symbols["good_trap_ins"]))
                     .env("EXIT_HIGH", format!("{:#x}", built.symbols["fail_memory_trap"]))
@@ -885,6 +931,7 @@ pub(in crate::isarch::fuzz) mod host {
                     "inputs":{"program.elf":built.elf,"observer.so":observer,"launch-emu.py":launcher},"outputs":["native-nemu-trace.jsonl","emu-execution.json"],
                     "links":{"riscv64-nemu-interpreter-so":format!("{}/riscv64-nemu-interpreter-so",bundle.trim_end_matches('/'))},
                     "environment":{"XIANGSHAN_DIFF_SO":format!("{}/riscv64-nemu-interpreter-so",bundle.trim_end_matches('/')),
+                        "ISLA_NEMU_TIMEOUT_SECS":config.timeout.to_string(),"ISLA_NEMU_MAX_STEPS":config.max_cycles.to_string(),
                         "PAYLOAD_PC":format!("{:#x}",built.symbols["payload_ins"]),"EXIT_LOW":format!("{:#x}",built.symbols["good_trap_ins"]),"EXIT_HIGH":format!("{:#x}",built.symbols["fail_memory_trap"])}}),
                 );
                 let arguments = vec![
@@ -919,7 +966,8 @@ pub(in crate::isarch::fuzz) mod host {
                     scope.spawn(|| {
                         while !done.load(Ordering::SeqCst) {
                             let cancelled = stop.load(Ordering::SeqCst) || cancelled_requested();
-                            let timed_out = started.elapsed() > Duration::from_secs(config.timeout + 60);
+                            let timed_out = started.elapsed()
+                                > Duration::from_secs(config.timeout).saturating_add(Duration::from_secs(60));
                             if (cancelled || timed_out) && run.is_dir() {
                                 deadline_reached.store(timed_out && !cancelled, Ordering::SeqCst);
                                 std::fs::File::create(run.join("stop")).expect("写 scheduler 停止请求失败");
@@ -928,7 +976,11 @@ pub(in crate::isarch::fuzz) mod host {
                             std::thread::sleep(Duration::from_millis(20));
                         }
                     });
-                    let result = run_command(&mut command, None, Duration::from_secs(config.timeout + 120));
+                    let result = run_command(
+                        &mut command,
+                        None,
+                        Duration::from_secs(config.timeout).saturating_add(Duration::from_secs(120)),
+                    );
                     done.store(true, Ordering::SeqCst);
                     result
                 })?;

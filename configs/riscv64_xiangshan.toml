@@ -19,6 +19,8 @@ payload_addr = "0x80001000"
 leaf_ppn_bits = 36
 pmp_address_bits = 46
 entry_mode = "mprv"
+max_cycles = 100000
+timeout_seconds = 120
 
 [platform.harness.csr_init]
 medeleg = 0

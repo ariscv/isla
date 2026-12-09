@@ -78,7 +78,6 @@ impl AraRunner {
         }
         if load_window[0] != 0x8000_0000
             || load_window[0] >= load_window[1]
-            || load_window[1] > 0x8010_0000
             || load_window[0].checked_add(harness.ram_size).is_none_or(|end| end < load_window[1])
             || harness.exit_address % 8 != 0
             || max_cycles == 0
