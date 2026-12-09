@@ -1,4 +1,5 @@
 use super::*;
+use crate::smt::prefix_range::OverlapTarget;
 use crate::smt::rewrite_tests::equivalent;
 
 fn variable<'ctx>(solver: &mut Solver<'ctx, B64>, width: u32) -> Ast<'ctx> {
@@ -22,6 +23,55 @@ fn simplify_assumptions(terms: &mut [Ast<'_>]) {
     for term in terms {
         assert!(term.simplify_native());
     }
+}
+
+#[test]
+fn refutes_negated_unsigned_bound_when_both_slices_are_asserted() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let address = variable(&mut solver, 8);
+    let limit = variable(&mut solver, 6);
+    let rotated = address.mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 0xd0));
+    let high = rotated.extract(7, 6).mk_eq(&Ast::mk_bv_u64(&ctx, 2, 0));
+    let low = rotated.extract(5, 0).mk_bvule(&limit);
+    let counterexample = high.mk_and(&low).mk_not();
+    let before = test_query_count();
+
+    assert!(infer(&ctx, &[&high, &counterexample]).unwrap().is_empty());
+    assert!(infer(&ctx, &[&low, &counterexample]).unwrap().is_empty());
+    assert!(infer(&ctx, &[&high.mk_or(&low), &counterexample]).unwrap().is_empty());
+    assert!(infer(&ctx, &[&high.mk_and(&low), &counterexample]).is_err());
+    assert_eq!(test_query_count() - before, 0);
+}
+
+#[test]
+fn refutes_unsigned_wrap_with_asserted_slice_and_conditional_step() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let address = variable(&mut solver, 8);
+    let offset = variable(&mut solver, 8);
+    let size = variable(&mut solver, 8);
+    let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let guard = solver.translate_exp(&Exp::Var(guard));
+    let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+    let origin = address.mk_bvadd(&bv(0xc0));
+    let start = origin.mk_bvadd(&offset);
+    let end = origin.mk_bvadd(&guard.ite(&offset.mk_bvadd(&size), &offset.mk_bvadd(&bv(1))));
+    let high = start.extract(7, 6).mk_eq(&Ast::mk_bv_u64(&ctx, 2, 0));
+    let size_low = size.sign_extend(8).extract(7, 0);
+    let domain = size_low.mk_eq(&bv(2)).mk_or(&size_low.mk_eq(&bv(8)));
+    let goal = start.mk_bvule(&end).mk_not();
+    let overlap = OverlapTarget::new(&goal).unwrap();
+    let infer = |terms: &[&Ast<'_>]| {
+        singleton::boolean_proof_assumptions(&ctx, terms.iter().map(|term| term.z3_ast), Some(&overlap))
+    };
+    let before = test_query_count();
+    assert!(matches!(infer(&[&high, &goal]), singleton::SingletonOutcome::Assumptions(_)));
+    assert!(matches!(infer(&[&domain, &goal]), singleton::SingletonOutcome::Assumptions(_)));
+    assert!(matches!(infer(&[&high, &domain, &goal]), singleton::SingletonOutcome::Contradiction));
+    assert_eq!(test_query_count() - before, 0);
 }
 
 #[test]
