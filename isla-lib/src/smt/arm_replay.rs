@@ -497,7 +497,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         unsafe {
             assert_eq!(Z3_solver_get_num_scopes(ctx, native), 0);
             for assertion in &entry.desired[installed..] {
-                Z3_solver_assert(ctx, native, self.translate_entry_assertion(assertion));
+                rewrite::narrow::assert_all(self.ctx, native, &[self.translate_entry_assertion(assertion)]);
             }
         }
         entry.installed.set(total);

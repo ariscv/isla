@@ -300,9 +300,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         unsafe {
             let incremental = Z3_mk_solver(self.ctx.z3_ctx);
             Z3_solver_inc_ref(self.ctx.z3_ctx, incremental);
-            for assertion in self.native_assertion_asts() {
-                Z3_solver_assert(self.ctx.z3_ctx, incremental, assertion);
-            }
+            let assertions: Vec<_> = self.native_assertion_asts().collect();
+            rewrite::narrow::assert_all(self.ctx, incremental, &assertions);
             self.z3_solver = incremental;
         }
         self.last_check_sat = false;

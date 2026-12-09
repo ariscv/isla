@@ -1483,6 +1483,7 @@ pub struct Context {
     arm_entry_generation: Cell<usize>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
+    lowered_terms: RefCell<rewrite::narrow::LoweredTerms>,
 }
 
 #[cfg(test)]
@@ -1533,6 +1534,7 @@ impl Context {
                 arm_entry_generation: Cell::new(0),
                 structural_bools: RefCell::default(),
                 small_simplifications: RefCell::default(),
+                lowered_terms: RefCell::default(),
             }
         }
     }
@@ -1561,6 +1563,7 @@ impl Drop for Context {
         }
         self.structural_bools.get_mut().clear(self.z3_ctx);
         self.small_simplifications.get_mut().clear(self.z3_ctx);
+        self.lowered_terms.get_mut().clear(self.z3_ctx);
         unsafe { Z3_del_context(self.z3_ctx) }
         memory_reclaim::trim_process_heap(self.config.solver_options.memory, native_bytes);
         #[cfg(test)]
@@ -4016,7 +4019,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assert_native(&mut self, ast: Ast<'ctx>) {
-        unsafe { Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, ast.z3_ast) };
+        unsafe { rewrite::narrow::assert_all(self.ctx, self.z3_solver, &[ast.z3_ast]) };
         self.native_assertions.push(ast);
     }
 
@@ -5126,6 +5129,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             augmented =
                 native_assumptions.iter().copied().chain(derived.iter().map(|term| term.z3_ast)).collect::<Vec<_>>();
             &augmented
+        };
+        let lowered_assumptions = unsafe { rewrite::narrow::lower(self.ctx, native_assumptions) };
+        let narrowed;
+        let native_assumptions = if let Some(terms) = &lowered_assumptions {
+            narrowed = terms.iter().map(|term| term.z3_ast).collect::<Vec<_>>();
+            &narrowed
+        } else {
+            native_assumptions
         };
         let check_started = Instant::now();
         let native = timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, native_assumptions, info);
