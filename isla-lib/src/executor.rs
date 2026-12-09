@@ -33,15 +33,13 @@
 
 use crate::error::LengthRetry;
 use crate::executor::stats::region_cost as cost;
-use crossbeam::deque::{Injector, Steal, Stealer, Worker};
+use crossbeam::deque::Worker;
 use crossbeam::queue::SegQueue;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,6 +68,8 @@ mod merge_record;
 pub mod model_exception;
 pub mod path_cache;
 mod path_timing;
+mod per_task;
+pub use per_task::{start_multi_per_task, Collection};
 pub(crate) mod region_arm;
 mod region_engine;
 mod region_merge;
@@ -4601,63 +4601,6 @@ fn start_single_with_timeout<'ir, B: BV, R>(
     }
 }
 
-fn find_task<T>(local: &Worker<T>, global: &Injector<T>, stealers: &RwLock<Vec<Stealer<T>>>) -> Option<T> {
-    let stealers = stealers.read().unwrap();
-    local.pop().or_else(|| {
-        std::iter::repeat_with(|| {
-            let stolen: Steal<T> = stealers.iter().map(|s| s.steal()).collect();
-            stolen.or_else(|| global.steal_batch_and_pop(local))
-        })
-        .find(|s| !s.is_retry())
-        .and_then(|s| s.success())
-    })
-}
-
-fn do_work<'ir, 'task, B: BV, R>(
-    tid: usize,
-    timeout: PathTimeout,
-    queue: &Worker<Task<'ir, 'task, B>>,
-    mut task: Task<'ir, 'task, B>,
-    shared_state: &SharedState<'ir, B>,
-    collected: &R,
-    collector: &Collector<'ir, B, R>,
-) -> Fraction {
-    let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.id.as_usize()));
-    let mut cfg = Config::new();
-    cfg.validation = task.state.validation;
-    let ctx = Context::new(cfg);
-    let checks =
-        program_control::CheckScope::enter(task.state.stopped_paths.is_some() && task.frame.arm_error.is_none());
-    let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond, task.witness);
-    let fork_sink = SingleForkSink { queue };
-    let result = run(
-        tid,
-        task.id,
-        &mut task.fraction,
-        timeout,
-        task.stop_conditions,
-        &fork_sink,
-        &task.frame,
-        task.state,
-        shared_state,
-        &mut solver,
-    );
-    collector(tid, task.id, result, shared_state, solver, collected);
-    drop(checks);
-    drop(memory_task);
-    task.fraction
-}
-
-enum Response {
-    Poke,
-    Kill,
-}
-
-enum Progress {
-    Finished { tid: usize, task_id: TaskId, frac: Fraction },
-    Idle { tid: usize },
-}
-
 /// Start symbolically executing a Task across `num_threads` new threads, collecting the results
 /// using the given collector.
 pub fn start_multi<'ir, 'collector, B: BV, R>(
@@ -4710,138 +4653,6 @@ pub fn start_multi<'ir, 'collector, B: BV, R>(
     if let Some(error) = start_error {
         panic!("无法启动执行线程：{error}");
     }
-}
-
-type Spawner<'ir, 'task, B, R> = dyn Fn(&R) -> Vec<Task<'ir, 'task, B>>;
-
-pub trait Collection: Default {
-    fn link_child(&self, task_id: TaskId);
-    fn link_parent(&self, task_id: TaskId);
-}
-
-/// Start symbolically executing a Task across `num_threads` new
-/// threads, collecting a separate result for each task.
-///
-/// 初始 Task 和 `spawner` 返回的 Task 都必须借用调用方持有的 `TaskState`，
-/// 且该状态的生命周期必须覆盖本函数的完整执行过程。
-pub fn start_multi_per_task<'ir, 'task, B: BV, R>(
-    num_threads: usize,
-    timeout: Option<u64>,
-    tasks: Vec<Task<'ir, 'task, B>>,
-    shared_state: &SharedState<'ir, B>,
-    collector: &Collector<'ir, B, R>,
-    spawner: &Spawner<'ir, 'task, B, R>,
-) -> HashMap<TaskId, R, ahash::RandomState>
-where
-    R: Send + Sync + Collection,
-{
-    let timeout = PathTimeout::from_seconds(timeout);
-    let (tx, rx): (Sender<Progress>, Receiver<Progress>) = mpsc::channel();
-    let global: Arc<Injector<Task<B>>> = Arc::new(Injector::<Task<B>>::new());
-    let stealers: Arc<RwLock<Vec<Stealer<Task<B>>>>> = Arc::new(RwLock::new(Vec::new()));
-
-    let mut progress: HashMap<TaskId, Fraction, ahash::RandomState> = HashMap::default();
-    let mut finished: HashSet<TaskId, ahash::RandomState> = HashSet::default();
-    let mut collected_lock: RwLock<HashMap<TaskId, R, ahash::RandomState>> = RwLock::new(HashMap::default());
-
-    for task in tasks {
-        let collected = collected_lock.get_mut().unwrap();
-        collected.insert(task.id, R::default());
-        global.push(task);
-    }
-
-    thread::scope(|scope| {
-        let mut poke_txs = Vec::new();
-
-        for tid in 0..num_threads {
-            // When a worker is idle, it reports that to the main orchestrating thread, which can
-            // then 'poke' it to wake it up via a channel, which will cause the worker to try to
-            // steal some work, or the main thread can kill the worker.
-            let (poke_tx, poke_rx): (Sender<Response>, Receiver<Response>) = mpsc::channel();
-            poke_txs.push(poke_tx.clone());
-
-            let thread_tx = tx.clone();
-            let global = global.clone();
-            let stealers = stealers.clone();
-            let collected_lock = &collected_lock;
-
-            scope.spawn(move || {
-                let q = Worker::new_lifo();
-                {
-                    let mut stealers = stealers.write().unwrap();
-                    stealers.push(q.stealer());
-                }
-                loop {
-                    while let Some(task) = find_task(&q, &global, &stealers) {
-                        let task_id = task.id;
-                        let collected = collected_lock.read().unwrap();
-                        let task_results = collected.get(&task_id).unwrap();
-                        let frac = do_work(tid, timeout, &q, task, shared_state, task_results, collector);
-                        thread_tx.send(Progress::Finished { tid, task_id, frac }).unwrap();
-                    }
-                    thread_tx.send(Progress::Idle { tid }).unwrap();
-                    match poke_rx.recv().unwrap() {
-                        Response::Poke => (),
-                        Response::Kill => break,
-                    }
-                }
-            });
-        }
-
-        let mut is_idle = vec![false; num_threads];
-        loop {
-            loop {
-                match rx.try_recv() {
-                    Ok(Progress::Finished { tid, task_id, frac }) => {
-                        let current_fraction = progress.entry(task_id).or_insert(Fraction::zero());
-                        *current_fraction += frac;
-                        is_idle[tid] = false
-                    }
-                    Ok(Progress::Idle { tid }) => is_idle[tid] = true,
-                    Err(_) => break,
-                }
-            }
-            // Try to wake up any idle threads
-            for (tid, idle) in is_idle.iter().enumerate() {
-                if *idle {
-                    poke_txs[tid].send(Response::Poke).unwrap()
-                }
-            }
-            let mut all_tasks_complete = true;
-            for (task_id, frac) in progress.iter() {
-                if frac.is_one() && !finished.contains(task_id) {
-                    let mut collected = collected_lock.write().unwrap();
-                    let task_results = collected.get(task_id).unwrap();
-                    let mut new_tasks = spawner(task_results);
-                    if !new_tasks.is_empty() {
-                        all_tasks_complete = false;
-                    };
-                    for new_task in new_tasks.iter() {
-                        task_results.link_child(new_task.id);
-                    }
-                    for new_task in new_tasks.drain(..) {
-                        let results = R::default();
-                        results.link_parent(*task_id);
-                        collected.insert(new_task.id, results);
-                        global.push(new_task);
-                    }
-                    finished.insert(*task_id);
-                }
-                if !frac.is_one() {
-                    all_tasks_complete = false;
-                }
-            }
-            if all_tasks_complete {
-                for poke_tx in poke_txs.iter() {
-                    poke_tx.send(Response::Kill).unwrap()
-                }
-                break;
-            }
-            thread::sleep(Duration::from_millis(1))
-        }
-    });
-
-    collected_lock.into_inner().unwrap()
 }
 
 /// This `Collector` is used for boolean Sail functions. It returns
