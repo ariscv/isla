@@ -776,6 +776,76 @@ fn projection_cache_tracks_rollback_rewritten_guard_and_new_context() {
 }
 
 #[test]
+fn projection_registers_cached_prefix_root_after_rollback() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    solver.assert(equal(x, 1));
+    let tx = solver.start_transaction();
+    solver.assert(equal(y, 3));
+    {
+        let prefix = PathConditions::new(&solver).unwrap();
+        let mut cache = prefix.index.projection.borrow_mut();
+        let before = PROJECT_TRANSLATIONS.get();
+        prefix.translate_projection_suffix(&solver, &mut cache).unwrap();
+        assert_eq!(PROJECT_TRANSLATIONS.get() - before, 2);
+        assert_eq!(cache.visible_assertions, [0, 1]);
+    }
+
+    solver.rollback_transaction(tx);
+    let prefix = PathConditions::new(&solver).unwrap();
+    let root = {
+        let cache = prefix.index.projection.borrow();
+        assert_eq!(cache.assertions.len(), 1);
+        cache.assertions[0].unwrap()
+    };
+    let ast = solver.translate_exp(&Exp::Var(x));
+    let anchor = prefix.branch_anchor(&solver, &ast);
+    let before = PROJECT_TRANSLATIONS.get();
+    let excluded = [1, 2]
+        .map(|value| prefix.excludes_branch_candidate(&solver, &anchor, &solver.translate_exp(&bits64(value, 8))));
+    assert_eq!(PROJECT_TRANSLATIONS.get() - before, 0);
+    assert_eq!(prefix.index.asts.stable_references(root), 1);
+    assert_eq!(excluded, [false, true]);
+}
+
+#[test]
+fn projection_registers_cached_prefix_root_after_loop_slice_change() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    solver.assert(equal(x, 1));
+    let project = |solver: &Solver<'_, B64>| {
+        let prefix = PathConditions::new(solver).unwrap();
+        solver.project_finite_values(&prefix, x, x, vec![bits64(1, 8), bits64(2, 8)])
+    };
+    let expected = FiniteDomain::Known(vec![bits64(1, 8)]);
+    let before = PROJECT_TRANSLATIONS.get();
+    assert_eq!(project(&solver), expected);
+    assert_eq!(PROJECT_TRANSLATIONS.get() - before, 1);
+    let root = solver.finite_prefix.as_ref().unwrap().projection.borrow().assertions[0].unwrap();
+
+    solver.with_deferred_region_queries(|solver| {
+        let tx = solver.start_transaction();
+        solver.mark_loop_slice();
+        assert!(solver.current_loop_slice().is_some());
+        let before = PROJECT_TRANSLATIONS.get();
+        let projected = project(solver);
+        assert_eq!(PROJECT_TRANSLATIONS.get() - before, 0);
+        assert_eq!(solver.finite_prefix.as_ref().unwrap().asts.stable_references(root), 1);
+        assert_eq!(projected, expected);
+        solver.rollback_transaction(tx);
+    });
+    let before = PROJECT_TRANSLATIONS.get();
+    assert_eq!(project(&solver), expected);
+    assert_eq!(PROJECT_TRANSLATIONS.get() - before, 0);
+}
+
+#[test]
 fn projection_rollback_removes_invalid_shared_candidates() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
