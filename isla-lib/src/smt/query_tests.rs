@@ -3969,3 +3969,113 @@ fn certification_admission_releases_running_and_waiting_queries() {
         assert_eq!(gate.active(), 0);
     });
 }
+
+#[test]
+fn branch_witness_repairs_extended_word_in_guarded_premise() {
+    in_default_process("branch_witness_repairs_extended_word_in_guarded_premise", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (extend, expected) in [
+            (SignExtend as fn(u32, Box<Exp<Sym>>) -> Exp<Sym>, 0x91),
+            (ZeroExtend as fn(u32, Box<Exp<Sym>>) -> Exp<Sym>, 0x25),
+        ] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let choice = Var(solver.declare_const(Ty::Bool, info));
+            let word = solver.declare_bitvector(8, info);
+            let wide = extend(8, Box::new(Var(word)));
+            let wide_value = if expected == 0x91 { 0xff91 } else { 0x25 };
+            let required = Eq(Box::new(wide), Box::new(smtlib::bits64(wide_value, 16)));
+            let premise = Or(Box::new(Not(Box::new(choice.clone()))), Box::new(required));
+            solver.assert(premise.clone());
+            let seed = And(
+                Box::new(Not(Box::new(choice.clone()))),
+                Box::new(Eq(Box::new(Var(word)), Box::new(smtlib::bits64(0, 8)))),
+            );
+            assert_eq!(solver.check_sat_with(&seed, info), Sat);
+            let guard = solver.start_transaction();
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_branch(&choice, info, true), Some(Sat));
+            let mut model = solver.take_stashed_model().unwrap();
+            assert_eq!(model.get_var(word).unwrap().unwrap_exp(), smtlib::bits64(expected, 8));
+            assert_eq!(model.get_exp(&premise).unwrap().unwrap_exp(), Bool(true));
+            drop(model);
+            assert_eq!(z3_timeout::test_query_count() - before, 0);
+            solver.rollback_transaction(guard);
+            assert_eq!(solver.take_stashed_model().unwrap().get_var(word).unwrap().unwrap_exp(), smtlib::bits64(0, 8));
+        }
+    });
+}
+
+#[test]
+fn entry_branch_refutes_the_opposite_of_an_asserted_boolean_equality() {
+    in_default_process("entry_branch_refutes_the_opposite_of_an_asserted_boolean_equality", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for positive in [true, false] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let choice = Var(solver.declare_const(Ty::Bool, info));
+            let equality = if positive {
+                Eq(Box::new(Bool(true)), Box::new(choice.clone()))
+            } else {
+                Not(Box::new(Eq(Box::new(choice.clone()), Box::new(Bool(true)))))
+            };
+            let opposite = if positive { Not(Box::new(choice.clone())) } else { choice.clone() };
+            let live = if positive { choice } else { Not(Box::new(choice)) };
+            solver.assert(equality);
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_branch(&opposite, info, false), Some(Unsat));
+            assert_eq!(z3_timeout::test_query_count() - before, 0);
+            assert_eq!(solver.has_stashed_model(), false);
+            assert_eq!(solver.check_sat_with_for_branch(&live, info, false), Some(Sat));
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+        }
+    });
+}
+
+#[test]
+fn compound_branch_refutes_the_opposite_of_its_original_guard() {
+    in_default_process("compound_branch_refutes_the_opposite_of_its_original_guard", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let [a, b, c] = std::array::from_fn(|_| Var(solver.declare_const(Ty::Bool, info)));
+        let guard = Or(Box::new(a), Box::new(Or(Box::new(b), Box::new(c))));
+        let opposite = Not(Box::new(guard.clone()));
+        let original = solver.translate_exp(&guard);
+        let mut simplified = original.clone();
+        assert_eq!(simplified.simplify(), true);
+        assert_ne!(original.z3_ast, simplified.z3_ast);
+        let tx = solver.start_transaction_with_guard(Some(opposite));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&guard, info, true), Some(Unsat));
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with_for_branch(&guard, info, true), Some(Sat));
+    });
+}
+
+#[test]
+fn compound_branch_repairs_an_unsatisfied_term_after_a_wide_guard() {
+    in_default_process("compound_branch_repairs_an_unsatisfied_term_after_a_wide_guard", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let parts: Vec<_> = (0..52).map(|_| Var(solver.declare_const(Ty::Bool, info))).collect();
+        let word = solver.declare_bitvector(8, info);
+        let target = |value| Eq(Box::new(Var(word)), Box::new(smtlib::bits64(value, 8)));
+        let conjunction =
+            |value| parts.iter().cloned().chain([target(value)]).reduce(|a, b| And(Box::new(a), Box::new(b))).unwrap();
+        let initial = conjunction(0);
+        let goal = conjunction(37);
+        assert_eq!(solver.check_sat_with(&initial, info), Sat);
+        let tx = solver.start_transaction();
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&goal, info, true), Some(Sat));
+        let mut model = solver.take_stashed_model().unwrap();
+        assert_eq!(model.get_exp(&goal).unwrap().unwrap_exp(), Bool(true));
+        assert_eq!(model.get_var(word).unwrap().unwrap_exp(), smtlib::bits64(37, 8));
+        drop(model);
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        solver.rollback_transaction(tx);
+    });
+}
