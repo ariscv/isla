@@ -7,24 +7,26 @@ pub(super) unsafe fn verify_or_complete_array_reads<'ctx>(
     root: Z3_ast,
 ) -> Option<ModelCopy<'ctx>> {
     match evaluate_bool(ctx, model.model, root, false) {
-        Some(true) => Some(model),
-        Some(false) => complete_array_reads(ctx, model.model, root, Some(model)),
+        Some(true) => verify_completed_model(model, root),
+        Some(false) => {
+            let violated = find_violated_conjunct(ctx, model.model, root)?;
+            repair_array_read_premises(ctx, model.model, root, violated)
+        }
         None => verify_unresolved(ctx, model.model, root),
     }
 }
 
 pub(super) unsafe fn verify_array_reads(ctx: &Context, source: Z3_model, root: Z3_ast) -> Option<ModelCopy<'_>> {
     match evaluate_bool(ctx, source, root, false) {
-        Some(true) => {
-            if evaluate_bool(ctx, source, root, true) != Some(true) {
-                return None;
-            }
-            Z3_model_inc_ref(ctx.z3_ctx, source);
-            Some(ModelCopy { ctx, model: source })
-        }
+        Some(true) => verify_completed_model(copy_model(ctx, source), root),
         Some(false) => None,
         None => verify_unresolved(ctx, source, root),
     }
+}
+
+/// 模型补全会写入默认解释，调用方须传入独立模型副本。
+pub(super) unsafe fn verify_completed_model(model: ModelCopy<'_>, root: Z3_ast) -> Option<ModelCopy<'_>> {
+    (evaluate_bool(model.ctx, model.model, root, true) == Some(true)).then_some(model)
 }
 
 unsafe fn verify_unresolved(ctx: &Context, source: Z3_model, root: Z3_ast) -> Option<ModelCopy<'_>> {
@@ -32,12 +34,47 @@ unsafe fn verify_unresolved(ctx: &Context, source: Z3_model, root: Z3_ast) -> Op
         return None;
     }
     // 开启模型补全会写入默认解释。保留原模型用于部分求值，以识别真正缺失的数组。
-    let model = copy_model(ctx, source);
-    if evaluate_bool(ctx, model.model, root, true) == Some(true) {
+    if let Some(model) = verify_completed_model(copy_model(ctx, source), root) {
         return Some(model);
     }
-    drop(model);
-    complete_array_reads(ctx, source, root, None)
+    complete_array_reads(ctx, source, root)
+}
+
+/// 从目标一侧按需检查合取项。找到违例后立即检查它能否产生具体数组写入。
+unsafe fn find_violated_conjunct(ctx: &Context, source: Z3_model, root: Z3_ast) -> Option<Z3_ast> {
+    let z3 = ctx.z3_ctx;
+    if !application(z3, root).is_some_and(|(_, kind)| kind == DeclKind::AND as u32) {
+        return Some(root);
+    }
+    let mut pending: Vec<(Z3_app, std::ops::Range<u32>)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut term = root;
+    loop {
+        if program_control::stopping() {
+            return None;
+        }
+        if seen.insert(term) {
+            match application(z3, term) {
+                Some((app, kind)) if kind == DeclKind::AND as u32 => {
+                    let mut args = 0..Z3_get_app_num_args(z3, app);
+                    if let Some(index) = args.next_back() {
+                        if args.start < args.end {
+                            pending.push((app, args));
+                        }
+                        term = Z3_get_app_arg(z3, app, index);
+                        continue;
+                    }
+                }
+                _ if evaluate_bool(ctx, source, term, false) == Some(false) => return Some(term),
+                _ => (),
+            }
+        }
+        let (app, args) = pending.last_mut()?;
+        term = Z3_get_app_arg(z3, *app, args.next_back().expect("待检查的合取必须有剩余项"));
+        if args.start == args.end {
+            pending.pop();
+        }
+    }
 }
 
 struct ReadSlice<'ctx> {
@@ -59,7 +96,6 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
     ctx: &'ctx Context,
     source: Z3_model,
     root: Z3_ast,
-    candidate: Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
     let z3 = ctx.z3_ctx;
     let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
@@ -112,7 +148,6 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
         return None;
     }
 
-    let model = candidate.unwrap_or_else(|| copy_model(ctx, source));
     let mut arrays = HashMap::new();
     for Cell { decl, select, index, slices } in cells {
         if program_control::stopping() {
@@ -147,10 +182,11 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
             };
         *array = owned_ast(ctx, Z3_mk_store(z3, array.z3_ast, index.z3_ast, value.z3_ast));
     }
+    let model = copy_model(ctx, source);
     for (decl, array) in arrays {
         Z3_add_const_interp(z3, model.model, decl, array.z3_ast);
     }
-    (evaluate_bool(ctx, model.model, root, true) == Some(true)).then_some(model)
+    verify_completed_model(model, root)
 }
 
 pub(super) unsafe fn is_missing_concrete_read(ctx: &Context, source: Z3_model, residual: Z3_ast) -> bool {
@@ -169,7 +205,7 @@ pub(super) unsafe fn repair_array_read_premises<'ctx>(
 ) -> Option<ModelCopy<'ctx>> {
     let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(ctx.z3_ctx);
     read_clause(ctx, source, free, violated)?;
-    complete_array_reads(ctx, source, root, None)
+    complete_array_reads(ctx, source, root)
 }
 
 pub(super) unsafe fn repair_array_read_clause<'ctx>(goal: &Ast<'ctx>, source: Z3_model) -> Option<ModelCopy<'ctx>> {
