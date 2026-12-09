@@ -90,33 +90,32 @@ pub(super) type Delivery<'ir, B> = Option<RemoteArrival<'ir, B>>;
 pub(super) type ArmCell<'ir, B> = JoinCell<Delivery<'ir, B>>;
 
 thread_local! {
-    static REGISTER_INITIALS: RefCell<Option<HashSet<Name>>> = const { RefCell::new(None) };
+    static REGISTER_INITIALS: RefCell<Option<Arc<Mutex<HashSet<Name>>>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn record_register_initial(name: Name) {
-    REGISTER_INITIALS.with_borrow_mut(|inputs| {
+    REGISTER_INITIALS.with_borrow(|inputs| {
         if let Some(inputs) = inputs {
-            inputs.insert(name);
+            inputs.lock().unwrap().insert(name);
         }
     });
 }
 
-pub(super) fn capture_register_initials<T>(run: impl FnOnce() -> T) -> (T, HashSet<Name>) {
-    struct Restore(Option<HashSet<Name>>);
+pub(super) fn capture_register_initials<T>(initials: Arc<Mutex<HashSet<Name>>>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<Mutex<HashSet<Name>>>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             REGISTER_INITIALS.replace(self.0.take());
         }
     }
-    let _restore = Restore(REGISTER_INITIALS.replace(Some(HashSet::new())));
-    let result = run();
-    (result, REGISTER_INITIALS.take().unwrap())
+    let _restore = Restore(REGISTER_INITIALS.replace(Some(initials)));
+    run()
 }
 
 pub(super) fn include_register_initials(inputs: HashSet<Name>) {
-    REGISTER_INITIALS.with_borrow_mut(|parent| {
+    REGISTER_INITIALS.with_borrow(|parent| {
         if let Some(parent) = parent {
-            parent.extend(inputs);
+            parent.lock().unwrap().extend(inputs);
         }
     });
 }
@@ -268,6 +267,8 @@ pub(crate) struct JoinCell<T> {
     inner: Mutex<JoinState<T>>,
     changed: Condvar,
     pub(super) cancelled: Arc<AtomicBool>,
+    // 在交付前公开已经生成的初值，接收方可立即取消冲突臂。
+    pub(super) register_initials: Arc<Mutex<HashSet<Name>>>,
 }
 
 impl<T> JoinCell<T> {
@@ -281,6 +282,7 @@ impl<T> JoinCell<T> {
             }),
             changed: Condvar::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            register_initials: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -457,7 +459,6 @@ pub(crate) struct RemoteArrival<'ir, B> {
     pub(crate) frames: Vec<LocalFrame<'ir, B>>,
     pub(super) timing: crate::timeout::PathTimeSnapshot,
     pub(super) calls: Option<super::stats::loop_observations::Calls>,
-    pub(super) register_initials: HashSet<Name>,
     pub(super) control_entry: Option<super::control_observation::ControlObservation>,
 }
 

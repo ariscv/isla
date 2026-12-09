@@ -212,7 +212,6 @@ fn run_b<'ir, B: BV>(
             frames,
             timing,
             calls: None,
-            register_initials: HashSet::new(),
             control_entry: if slice.is_some() { base.control_observation.clone() } else { None },
         }))
     };
@@ -374,15 +373,14 @@ pub(in crate::executor) fn execute_job<'ir, B: BV>(
         if let Some((index, _)) = slice {
             loop_control::observe_slice("claim", index, tid, state)?;
         }
-        let ((result, register_initials), calls) = stats::loop_observations::capture_calls(|| {
-            region_arm::capture_register_initials(|| {
+        let (result, calls) = stats::loop_observations::capture_calls(|| {
+            region_arm::capture_register_initials(cell.register_initials.clone(), || {
                 run_b(job, replay, tid, cell.cancelled.clone(), scheduler, stop, state, shared)
             })
         });
         let mut packet = result?;
         if let Some(packet) = &mut packet {
             packet.calls = calls;
-            packet.register_initials = register_initials;
         }
         if let Some((index, _)) = slice {
             loop_control::observe_slice("ready", index, tid, state)?;
@@ -541,10 +539,9 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     }
 
     let mut promoted = HashMap::new();
-    let new_initials = !Arc::ptr_eq(initial_state, &base.local_state);
-    if new_initials {
+    let mut incompatible = false;
+    if !Arc::ptr_eq(initial_state, &base.local_state) {
         let base_access = base.local_state.speculative_access.as_ref().unwrap();
-        let mut incompatible = false;
         for arm in a {
             let access = arm.local_state.speculative_access.as_ref().unwrap();
             let locals = access.initial_variables.scope(base_access.call_scope, base.function_name);
@@ -563,11 +560,17 @@ pub(super) fn receive<'ir, 'task, B: BV>(
                 }
             }
         }
-        if incompatible {
-            cell.cancel(reject(base, SpeculativeRejectReason::IncompatibleState));
-            region_arm::observe(state, "serial_retry")?;
-            return Ok(Received::Retry);
+    }
+    let overlaps = || {
+        !promoted.is_empty() && {
+            let remote = cell.register_initials.lock().unwrap();
+            promoted.keys().any(|reg| remote.contains(reg))
         }
+    };
+    if incompatible || overlaps() {
+        cell.cancel(reject(base, SpeculativeRejectReason::IncompatibleState));
+        region_arm::observe(state, "serial_retry")?;
+        return Ok(Received::Retry);
     }
     base.path_timing.pause_active();
     region_arm::observe(state, "waiting").expect("等待观察点不可失败");
@@ -593,15 +596,10 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             state,
         );
     }
-    let result = match cell.take() {
-        Err(ExecError::Timeout | ExecError::EntryPrefixBoundary) if new_initials => Ok(None),
-        Err(ExecError::Smt(error)) if new_initials && !matches!(error, SmtError::ProgramStopped) => Ok(None),
-        result => result,
-    };
-    let result = result.map(|packet| {
+    let result = cell.take().map(|packet| {
         packet.filter(|packet| {
-            // 死臂和错误叶也可能生成初值。先检查依赖，再接收计时与断言。
-            let conflict = promoted.keys().any(|reg| packet.register_initials.contains(reg));
+            // 等待期间新增的初值也可能冲突。死臂和错误叶同样参与检查。
+            let conflict = overlaps();
             if !conflict {
                 base.path_timing.include_parallel(packet.timing);
             }
@@ -613,7 +611,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         region_arm::observe(state, "serial_retry")?;
         return Ok(Received::Retry);
     };
-    region_arm::include_register_initials(std::mem::take(&mut packet.register_initials));
+    region_arm::include_register_initials(std::mem::take(&mut *cell.register_initials.lock().unwrap()));
     let install_promoted = |local: &mut Arc<LocalState<'ir, B>>| {
         for (&reg, &value) in &promoted {
             if local.regs.get_last_if_initialized(reg).is_none() {
