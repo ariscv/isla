@@ -6,7 +6,7 @@ use super::region_engine::{
     finish_register_state, loop_exit_guard, publish_committed_records, publish_region_records,
     record_projected_arrival, LoopDependencies, ReadyFragments, WaveOrder,
 };
-use super::region_summary::{function_effect_summaries, instruction_effect, CachedReject, FunctionEffect};
+use super::region_summary::{instruction_effect, CachedReject, FunctionEffect};
 use super::stats::merge_diagnostics as diagnostics;
 use super::*;
 use crate::config::MergeMode;
@@ -651,7 +651,7 @@ pub(super) fn preflight<B: BV>(
     if ordinary_effect::is_interrupt(instruction, state, shared) {
         return Err(reject(frame, SpeculativeRejectReason::Interrupt));
     }
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     if let Instr::Call(_, _, callee, _, _) = &frame.instrs[frame.pc] {
         if summaries.get(callee).is_some_and(|summary| summary.non_returning) {
             let limits = state.execution_limits.as_ref().unwrap();
@@ -814,7 +814,7 @@ pub(super) fn comparison_consumer<'ir, B: BV>(
     {
         return None;
     }
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
         analysis.comparison_consumer(frame.pc, |slot| {
             frame.vars().get(&slot).map(|value| match value {
@@ -862,7 +862,7 @@ pub(super) fn comparison_jump<'ir, B: BV>(
         return None;
     }
     let limits = state.execution_limits.as_ref().expect("区域准入须有执行配置");
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     let region = with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
         (analysis.comparison_jump(frame.pc, *name) == Some(jump)).then(|| analysis.region(jump).ok()).flatten()
     })?;
@@ -923,7 +923,7 @@ pub(super) fn defer_joined_ctor_branch<'ir, B: BV>(
         return false;
     }
     let limits = state.execution_limits.as_ref().expect("区域准入须有执行配置");
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     region(frame, shared, summaries, limits.region_loop_analysis).is_ok_and(|region| {
         !region.has_back_edge
             && region.kind == RegionKind::Reconvergent
@@ -1133,7 +1133,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
     if frame.region_execution.as_ref().is_some_and(|execution| {
         execution.handles_loop_branches && execution.entry_depth == frame.backtrace.len() && execution.mode == mode
     }) {
-        let summaries = state.effect_summaries(shared);
+        let summaries = shared.effect_summaries();
         if let Ok(candidate) = region(frame, shared, summaries, true) {
             let execution = frame.region_execution.as_mut().unwrap();
             if candidate.has_back_edge
@@ -1208,7 +1208,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                 Err(cached.error(frame, RejectionStage::StaticAdmission))
             }
             None => {
-                let summaries = state.effect_summaries(shared);
+                let summaries = shared.effect_summaries();
                 region_candidate(
                     frame,
                     shared,
@@ -1757,7 +1757,7 @@ pub(super) fn merge_same_pc<'ir, B: BV>(
         if unknown_slots.is_empty() {
             unknown_slots
         } else {
-            let summaries = state.effect_summaries(shared);
+            let summaries = shared.effect_summaries();
             with_function_regions(base, shared, summaries, true, |analysis| {
                 unknown_slots.into_iter().filter(|slot| analysis.slot_unused_at(first.pc, *slot)).collect()
             })
@@ -1867,7 +1867,7 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             && execution.mode == MergeMode::Adaptive)
             .then(|| {
                 let limits = state.execution_limits.as_ref().unwrap();
-                let summaries = state.effect_summaries(shared);
+                let summaries = shared.effect_summaries();
                 with_function_regions(arm, shared, summaries, limits.region_loop_analysis, |analysis| {
                     WaveOrder::new(&execution.region, analysis.cfg())
                 })
@@ -2454,14 +2454,13 @@ pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &Execution
     if !limits.has_force_merge_policy() {
         return Ok(());
     }
-    let summaries = std::sync::OnceLock::new();
     for (function, (_, _, body)) in &shared.functions {
         for (pc, instr) in body.iter().enumerate() {
             if let Instr::Jump(_, _, info) = instr {
                 if limits.merge_mode(*function, *info, None) == MergeMode::Force {
                     let mut cache = shared.function_regions.lock().unwrap();
                     let regions = cache.entry((*function, limits.region_loop_analysis)).or_insert_with(|| {
-                        let summaries = summaries.get_or_init(|| function_effect_summaries(shared));
+                        let summaries = shared.effect_summaries();
                         function_regions(body, shared, summaries, limits.region_loop_analysis)
                     });
                     match regions.region(pc) {
@@ -2769,7 +2768,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             RegionPoint::Instruction(pc) => matches!(frame.instrs.get(pc), Some(Instr::End)),
         };
     let back_edges = if iterative {
-        let summaries = state.region_effect_summaries.get().expect("循环分析必须已具有函数摘要");
+        let summaries = shared.effect_summaries();
         with_function_regions(frame, shared, summaries, true, |analysis| {
             loop_fold::back_edge_predecessors(analysis.cfg(), &region)
         })
@@ -3263,7 +3262,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         match &frame.instrs[pc] {
             Instr::End => return Ok(None),
             Instr::Jump(..) => {
-                let summaries = state.effect_summaries(shared);
+                let summaries = shared.effect_summaries();
                 let candidate = match region(frame, shared, summaries, false) {
                     Ok(candidate) => candidate,
                     Err(error) if local_retry => {

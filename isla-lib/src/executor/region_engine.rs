@@ -906,7 +906,7 @@ fn prepare_state<'ir, B: BV>(
         };
         if !lets && !drop_callee_locals && left.stack_call.is_some() {
             if let RegionPoint::Instruction(pc) = region.join {
-                let summaries = state.effect_summaries(shared);
+                let summaries = shared.effect_summaries();
                 // 复用计入普通赋值和地址逃逸的活跃性分析。
                 region_merge::with_function_regions(base, shared, summaries, true, |analysis| {
                     names.retain(|&name| {

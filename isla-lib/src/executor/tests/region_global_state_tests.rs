@@ -294,9 +294,9 @@ fn global_state_vector_update_preflight_and_merge() {
         ]
     };
     let program = diamond(update(0), update(1), vec![Instr::End]);
-    let summaries = region_summary::function_effect_summaries(&shared);
+    let summaries = shared.effect_summaries();
     for (pc, instruction) in program.iter().enumerate() {
-        assert!(region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, &summaries).is_none());
+        assert!(region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, summaries).is_none());
     }
     let initial = Val::Vector(vec![Val::Bool(false), Val::Bool(false)]);
     let configure = |frame: &mut LocalFrame<'static, B64>| {
@@ -637,8 +637,9 @@ fn global_state_callee_register_and_memory_writes_are_admitted() {
             None,
         ),
     ] {
+        shared.region_effect_summaries.take();
         shared.functions.get_mut(&callee).unwrap().2 = Box::leak(vec![instruction, Instr::End].into_boxed_slice());
-        let summaries = region_summary::function_effect_summaries(&shared);
+        let summaries = shared.effect_summaries();
         let summary = &summaries[&callee];
         assert_eq!(summary.effect, effect);
         assert_eq!(summary.rejection.as_ref().map(|rejection| rejection.reason), reason);

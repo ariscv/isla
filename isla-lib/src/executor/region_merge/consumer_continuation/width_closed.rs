@@ -408,7 +408,7 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
         return Ok(None);
     }
 
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     let globals = frame.lets().keys().copied().chain(frame.regs().iter().map(|(name, _)| *name)).collect();
     let mut scan =
         Scan { shared, summaries, assumptions: &frame.function_assumptions, globals, wrappers: HashMap::new() };

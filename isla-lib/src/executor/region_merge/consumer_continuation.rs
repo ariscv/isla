@@ -55,7 +55,7 @@ pub(super) fn try_join_after_last_use<'ir, 'task, B: BV>(
         return Ok(None);
     }
 
-    let summaries = state.effect_summaries(shared);
+    let summaries = shared.effect_summaries();
     let Some(join) = with_function_regions(frame, shared, summaries, true, |analysis| {
         for next in pc + 1..frame.instrs.len() {
             if local_parent.is_some_and(|execution| !execution.region.nodes.contains(&next)) {
