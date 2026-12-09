@@ -16,7 +16,7 @@ pub(super) mod singleton;
 #[cfg(test)]
 mod singleton_tests;
 use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache, TraceEventLookup};
-pub(super) use prefix_index::{DefinitionInputs, PrefixIndex, TraceEvents, BUFFERED};
+pub(super) use prefix_index::{DefinitionInputs, PrefixIndex, PrefixRewindAction, TraceEvents, BUFFERED};
 use projection::{AnchorProjection, ProjectedFact, ProjectionPurpose};
 pub(crate) use scalar::{OperandBounds, ScalarChoice, ScalarLayout};
 

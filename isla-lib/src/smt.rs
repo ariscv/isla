@@ -785,6 +785,11 @@ fn abbreviation_parts(exp: &Exp<Sym>) -> (Sym, &Exp<Sym>) {
     unreachable!("缩写必须用独立符号和等式表示")
 }
 
+enum EventInput<'a, 'ctx, B> {
+    Recorded(&'a Event<B>),
+    ArmEntry(arm_replay::ReplayEvent<'a, B>, &'a mut join_selection::EntrySelectorIndex<'ctx>),
+}
+
 #[derive(Clone, Debug)]
 pub enum Event<B> {
     /// 文本执行迹在整理时随事件携带守卫，求解器主迹使用独立的守卫索引。
@@ -4014,33 +4019,38 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         EnumId { id }
     }
 
-    fn add_internal(
+    /// 重放时调用方须保证 def 借自 replay 的封存事件。
+    unsafe fn add_internal(
         &mut self,
         def: &Def,
         info: SourceLoc,
-        entry: Option<(arm_replay::EntryExpression<'_>, &mut join_selection::EntrySelectorIndex<'ctx>)>,
-    ) {
+        replay: Option<(arm_replay::ReplayEvent<'_, B>, &mut join_selection::EntrySelectorIndex<'ctx>)>,
+    ) -> Option<finite_domain::DefinitionInputs> {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::Definitions,
         );
         let _ = &cost_scope;
-        if entry.as_ref().is_some_and(|(entry, _)| entry.has_floating_point) {
-            self.floating_point_seen.set(true);
-        }
-        match &def {
+        match def {
             Def::Assert(exp) => {
+                let value_abbreviation = self.def_attrs.is_value_abbreviation();
+                let (entry, inputs) = replay.map_or((None, None), |(replay, _)| {
+                    // exp 由当前重放事件的断言借出。
+                    let (entry, inputs) =
+                        unsafe { replay.expression(exp, value_abbreviation, &self.floating_point_seen) };
+                    (Some(entry), inputs)
+                });
                 if self.def_attrs.is_guard_abbreviation() {
                     let (symbol, guard) = abbreviation_parts(exp);
                     // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
                     let mut metadata = self.decls[&symbol].join.clone();
-                    if let Some((entry, _)) = &entry {
+                    if let Some(entry) = &entry {
                         let frozen = entry.direct_inputs.contains(&symbol).then(|| self.frozen_choice_operand(symbol));
                         metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
                     } else {
                         metadata.set_guard_relation(self.choice_guard(guard));
                     }
                     self.bind_join_metadata(symbol, metadata);
-                } else if self.def_attrs.is_value_abbreviation() {
+                } else if value_abbreviation {
                     let (symbol, old) = abbreviation_parts(exp);
                     let Exp::Var(old) = old else { unreachable!("值缩写必须保留原定义符号") };
                     self.bind_join_metadata(symbol, self.decls[old].join.clone());
@@ -4060,11 +4070,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 // 活动保存点只缓冲断言，查询通过 assumptions 看到它们；
                 // Z3 push/pop 只承载臂条件，回滚不会留下臂内约束。
-                if let Some((entry, _)) = entry {
+                if let Some(entry) = entry {
                     self.defer_arm_entry_assertion(entry.exp);
                 } else if self.savepoints.is_empty() {
                     self.z3_assert(exp)
                 }
+                return inputs;
             }
             Def::DeclareConst(v, ty) => {
                 if query::floating_type(ty) {
@@ -4113,7 +4124,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                 }
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
-                let binding = if let Some((entry, selector_index)) = entry {
+                let (binding, inputs) = if let Some((replay, selector_index)) = replay {
+                    // exp 由当前重放事件的定义借出。
+                    let (entry, inputs) = unsafe { replay.expression(exp, true, &self.floating_point_seen) };
                     let previous = self.decls.contains_key(v) && entry.direct_inputs.contains(v);
                     let frozen = previous.then(|| self.frozen_choice_operand(*v));
                     let rebinding =
@@ -4121,7 +4134,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let metadata = self.defer_join_metadata(*v, &entry, frozen, selector_index);
                     let mut binding = ConstBinding::deferred(self.ctx, entry.exp, rebinding);
                     binding.join = metadata;
-                    binding
+                    (binding, inputs)
                 } else {
                     let join = self.def_attrs.is_join_choice();
                     let relation = self.choice_relation(exp, join);
@@ -4133,12 +4146,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let raw_prefix = !self.savepoints.is_empty() && self.def_attrs.is_deferred_prefix();
                     let mut binding = ConstBinding::new(ast, !raw_prefix, keep_replay);
                     binding.join = metadata;
-                    binding
+                    (binding, None)
                 };
                 self.bind_constant(*v, binding);
                 if self.def_attrs.is_sail_bitvector() {
                     self.tag_bitvector(*v);
                 }
+                return inputs;
             }
             Def::DefineEnum(name, size) => {
                 assert!(*size > 0, "枚举类型至少需要一个成员");
@@ -4159,6 +4173,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             }
         }
+        None
     }
 
     pub fn length(&self, v: Sym) -> Option<u32> {
@@ -4426,16 +4441,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.cycles
     }
 
-    fn add_event_internal(
-        &mut self,
-        event: &Event<B>,
-        entry: Option<(arm_replay::EntryExpression<'_>, &mut join_selection::EntrySelectorIndex<'ctx>)>,
-    ) {
+    fn add_event_internal(&mut self, input: EventInput<'_, 'ctx, B>) -> Option<finite_domain::DefinitionInputs> {
+        let (event, replay) = match input {
+            EventInput::Recorded(event) => (event, None),
+            EventInput::ArmEntry(replay, selectors) => (replay.event(), Some((replay, selectors))),
+        };
         if let Event::Smt(def, attrs, info) = event {
             #[cfg(test)]
             REPLAY_SMT_EVENTS.set(REPLAY_SMT_EVENTS.get() + 1);
-            self.with_def_attrs(*attrs, |solver| solver.add_internal(def, *info, entry))
-        };
+            // 重放时 event 直接取自 replay，且 def 借自同一事件。
+            self.with_def_attrs(*attrs, |solver| unsafe { solver.add_internal(def, *info, replay) })
+        } else {
+            None
+        }
     }
 
     pub(crate) fn replay_events(&mut self, events: &[Event<B>]) {
@@ -4504,7 +4522,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             crate::executor::stats::region_cost::Category::EventBuffer,
         );
         let _ = &cost_scope;
-        self.add_event_internal(&event, None);
+        self.add_event_internal(EventInput::Recorded(&event));
         if let Some(prefix) = &mut self.finite_prefix {
             let trace = finite_domain::TraceEvents::new(&self.trace);
             prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &trace, &[], None);
@@ -4522,7 +4540,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             crate::executor::stats::region_cost::Category::EventBuffer,
         );
         let _ = &cost_scope;
-        self.add_event_internal(&event, None);
+        self.add_event_internal(EventInput::Recorded(&event));
         if !matches!(event.as_ref(), Event::Smt(..))
             || !self.transaction_invalid()
             || matches!(event.as_ref(), Event::Smt(Def::DefineEnum(..), ..))
@@ -4656,7 +4674,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if interruptible && crate::executor::program_control::stopping() {
                     return Err(SmtError::ProgramStopped);
                 }
-                self.add_event_internal(event, None);
+                self.add_event_internal(EventInput::Recorded(event));
                 if let Some(prefix) = &mut self.finite_prefix {
                     prefix.push(segment, offset, event, trace_events.as_ref().unwrap(), &[], None);
                 }
