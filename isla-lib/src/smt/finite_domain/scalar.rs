@@ -847,44 +847,104 @@ impl ScalarLayout {
 
     fn evaluate<E: Copy + Eq>(exp: &Exp<Sym>, lookup: &impl Fn(Sym) -> Result<Self, E>, absent: E) -> Result<Self, E> {
         use Exp::*;
-        let child = |e| Self::evaluate(e, lookup, absent);
-        match exp {
-            Var(sym) => lookup(*sym),
-            Bits(_) | Bits64(_) => {
-                let width = match exp {
-                    Bits(bits) => u32::try_from(bits.len()).map_err(|_| absent)?,
-                    Bits64(bits) => bits.len(),
-                    _ => unreachable!(),
-                };
-                let signed_bits =
-                    signed(exp).map_or(width, |n| 129 - if n < 0 { n.leading_ones() } else { n.leading_zeros() });
-                Ok(Self { width, signed_bits })
-            }
-            SignExtend(n, x) | ZeroExtend(n, x) => {
-                let x = child(x)?;
-                let width = x.width.checked_add(*n).ok_or(absent)?;
-                let signed_bits =
-                    if matches!(exp, SignExtend(..)) { x.signed_bits } else { x.width.saturating_add(1).min(width) };
-                Ok(Self { width, signed_bits })
-            }
-            Extract(hi, lo, _) => Ok(Self::full(hi - lo + 1)),
-            Ite(_, a, b) | Bvmul(a, b) | Bvadd(a, b) | Bvsub(a, b) => {
-                let a = child(a);
-                // 任一值臂确定无布局时，另一值臂即使依赖绑定也不能产生结果。
-                if matches!(a, Err(reason) if reason == absent) {
-                    return a;
+        #[derive(Clone, Copy)]
+        enum BinaryKind {
+            Ite,
+            Bvmul,
+            BvaddSub,
+        }
+        enum Frame<'a, E> {
+            SignExtend(u32),
+            ZeroExtend(u32),
+            BinaryRight(&'a Exp<Sym>, BinaryKind),
+            BinaryFinish(Result<ScalarLayout, E>, BinaryKind),
+        }
+        let mut stack: Vec<Frame<'_, E>> = Vec::new();
+        let mut current = exp;
+        'descend: loop {
+            let mut result = match current {
+                Var(sym) => lookup(*sym),
+                Bits(bits) => u32::try_from(bits.len()).map_err(|_| absent).map(|width| {
+                    let signed_bits = signed(current)
+                        .map_or(width, |n| 129 - if n < 0 { n.leading_ones() } else { n.leading_zeros() });
+                    Self { width, signed_bits }
+                }),
+                Bits64(bits) => {
+                    let width = bits.len();
+                    let signed_bits = signed(current)
+                        .map_or(width, |n| 129 - if n < 0 { n.leading_ones() } else { n.leading_zeros() });
+                    Ok(Self { width, signed_bits })
                 }
-                let b = child(b)?;
-                let a = a?;
-                let max = a.signed_bits.max(b.signed_bits);
-                let signed_bits = match exp {
-                    Ite(..) => max,
-                    Bvmul(..) => a.signed_bits.saturating_add(b.signed_bits),
-                    _ => max.saturating_add(1),
-                };
-                Ok(Self { width: a.width, signed_bits: signed_bits.min(a.width) })
+                SignExtend(n, x) => {
+                    stack.push(Frame::SignExtend(*n));
+                    current = x;
+                    continue 'descend;
+                }
+                ZeroExtend(n, x) => {
+                    stack.push(Frame::ZeroExtend(*n));
+                    current = x;
+                    continue 'descend;
+                }
+                Extract(hi, lo, _) => Ok(Self::full(hi - lo + 1)),
+                Ite(_, a, b) => {
+                    stack.push(Frame::BinaryRight(b, BinaryKind::Ite));
+                    current = a;
+                    continue 'descend;
+                }
+                Bvmul(a, b) => {
+                    stack.push(Frame::BinaryRight(b, BinaryKind::Bvmul));
+                    current = a;
+                    continue 'descend;
+                }
+                Bvadd(a, b) | Bvsub(a, b) => {
+                    stack.push(Frame::BinaryRight(b, BinaryKind::BvaddSub));
+                    current = a;
+                    continue 'descend;
+                }
+                _ => Err(absent),
+            };
+
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::SignExtend(n) => {
+                        result = result.and_then(|x| {
+                            let width = x.width.checked_add(n).ok_or(absent)?;
+                            Ok(Self { width, signed_bits: x.signed_bits })
+                        });
+                    }
+                    Frame::ZeroExtend(n) => {
+                        result = result.and_then(|x| {
+                            let width = x.width.checked_add(n).ok_or(absent)?;
+                            Ok(Self { width, signed_bits: x.width.saturating_add(1).min(width) })
+                        });
+                    }
+                    Frame::BinaryRight(b, kind) => {
+                        // 任一值臂确定无布局时，另一值臂即使依赖绑定也不能产生结果。
+                        if matches!(result, Err(reason) if reason == absent) {
+                            continue;
+                        }
+                        stack.push(Frame::BinaryFinish(result, kind));
+                        current = b;
+                        continue 'descend;
+                    }
+                    Frame::BinaryFinish(a, kind) => {
+                        result = match (a, result) {
+                            (Ok(a), Ok(b)) => {
+                                let max = a.signed_bits.max(b.signed_bits);
+                                let signed_bits = match kind {
+                                    BinaryKind::Ite => max,
+                                    BinaryKind::Bvmul => a.signed_bits.saturating_add(b.signed_bits),
+                                    BinaryKind::BvaddSub => max.saturating_add(1),
+                                };
+                                Ok(Self { width: a.width, signed_bits: signed_bits.min(a.width) })
+                            }
+                            (_, Err(b_err)) => Err(b_err),
+                            (Err(a_err), Ok(_)) => Err(a_err),
+                        };
+                    }
+                }
             }
-            _ => Err(absent),
+            return result;
         }
     }
 }
@@ -927,6 +987,20 @@ fn static_scalar_layout_matches_definition_rules() {
         assert_eq!(ScalarLayout::definition(&exp, &layouts), active, "{exp:?}");
     }
     assert_eq!(ScalarLayout::definition(&Var(input), &Default::default()), None);
+
+    // 深层表达式在 256 KiB 线程栈上必须由显式工作栈完成求值而不栈溢出。
+    let mut deep = bits64(1, 8);
+    for _ in 0..1024 {
+        deep = Bvadd(Box::new(deep), Box::new(bits64(1, 8)));
+    }
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            assert_eq!(ScalarLayout::static_definition(&deep), Ok(fixed(8, 8)));
+            assert_eq!(ScalarLayout::definition(&deep, &Default::default()), Some(fixed(8, 8)));
+        })
+        .unwrap();
+    handle.join().unwrap();
 }
 
 #[cfg(test)]
