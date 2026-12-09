@@ -61,7 +61,9 @@ pub(super) struct Bank<'ctx> {
     models: Vec<Z3_model>,
 }
 
-pub(super) enum ConstantValue {
+pub(crate) type WitnessInputs = Vec<(Sym, ConstantValue)>;
+
+pub(crate) enum ConstantValue {
     Bool(bool),
     Bv64(u32, u64),
     WideBv(u32, Box<CStr>),
@@ -2864,7 +2866,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         })
     }
 
-    pub(super) fn arm_entry_witness(&self) -> Vec<(Sym, ConstantValue)> {
+    pub(crate) fn witness_inputs(&self) -> WitnessInputs {
         if !self.allows_witness_search() {
             return Vec::new();
         }
@@ -2915,7 +2917,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    pub(super) fn remember_arm_entry_witness(&mut self, values: Vec<(Sym, ConstantValue)>) {
+    pub(crate) fn remember_witness_inputs(&mut self, values: WitnessInputs) {
         if values.is_empty() {
             return;
         }
@@ -4249,7 +4251,20 @@ unsafe fn search<'ctx>(
             let children = (0..count).map(|index| (arg(index), positive));
             let require_all = positive == (kind == DeclKind::AND as u32);
             if require_all {
-                pending.extend(children.rev());
+                if count as usize > *budget {
+                    // 已满足的分量留给完整前提验真，保留试值预算处理当前未满足的项。
+                    // 改动若让已满足的分量变假，验真会拒绝此候选。
+                    for (child, side) in children.rev() {
+                        if program_control::stopping() {
+                            return None;
+                        }
+                        if evaluate_bool(ctx, model, child, false) != Some(side) {
+                            pending.push((child, side));
+                        }
+                    }
+                } else {
+                    pending.extend(children.rev());
+                }
             } else {
                 for child in children {
                     if *budget == 0 || program_control::stopping() {
@@ -4894,15 +4909,35 @@ unsafe fn repair_equality<'ctx>(
     }
     let (field, literal, _) = arithmetic::bitvector_constant_operand(z3, app)?;
     let literal = owned_ast(ctx, literal);
-    if let Some((concat, kind)) = application(z3, field) {
+    if let Some((app, kind)) = application(z3, field) {
+        if kind == DeclKind::SIGN_EXT as u32 || kind == DeclKind::ZERO_EXT as u32 {
+            *budget = budget.checked_sub(1)?;
+            // 扩展是单射。只有字面量的高位能由低位重新扩展时，窄等式才等价。
+            let input = owned_ast(ctx, Z3_get_app_arg(z3, app, 0));
+            let width = input.bv_width().unwrap();
+            let low = literal.extract(width - 1, 0);
+            let extra = literal.bv_width().unwrap() - width;
+            let extended =
+                if kind == DeclKind::SIGN_EXT as u32 { low.sign_extend(extra) } else { low.zero_extend(extra) };
+            if evaluate_bool(ctx, source, extended.mk_eq(&literal).z3_ast, false) != Some(true) {
+                return None;
+            }
+            let mut low = low;
+            if !low.simplify_native() {
+                return None;
+            }
+            let narrowed = input.mk_eq(&low);
+            let narrowed = if positive { narrowed } else { narrowed.mk_not() };
+            return repair_equality(&narrowed, source, locked, budget, accept);
+        }
         if kind == DeclKind::CONCAT as u32 {
             let mut end = literal.bv_width().expect("拼接等式的字面量必须是位向量");
             let mut parts = Vec::new();
-            for index in 0..Z3_get_app_num_args(z3, concat) {
+            for index in 0..Z3_get_app_num_args(z3, app) {
                 if program_control::stopping() {
                     return None;
                 }
-                let part = owned_ast(ctx, Z3_get_app_arg(z3, concat, index));
+                let part = owned_ast(ctx, Z3_get_app_arg(z3, app, index));
                 let lo = end - part.bv_width().expect("拼接项必须是位向量");
                 let mut desired = literal.extract(end - 1, lo);
                 if !desired.simplify() {

@@ -32,11 +32,40 @@ pub(super) fn literal(exp: &Exp<Sym>) -> Option<(Sym, bool)> {
     }
 }
 impl<B: BV> Solver<'_, B> {
-    /// 任一必需分量与活动前提互为否定，当前查询即可判死。
-    pub(super) fn branch_prefix_refutes(&self, target: &Ast<'_>, pending: &[Z3_ast]) -> bool {
+    /// 比较布尔常量有时以等式进入前缀，后续跳转只查询被比较的符号。
+    pub(super) fn branch_boolean_literal_refuted(&self, target: &Ast<'_>, pending: &[Z3_ast]) -> bool {
         let z3 = self.ctx.z3_ctx;
         unsafe {
-            let conjuncts = query::flatten_connective(z3, &[target.z3_ast], DeclKind::AND);
+            let Some((app, kind)) = rewrite::application(z3, target.z3_ast) else { return false };
+            let positive = kind != DeclKind::NOT as u32;
+            let symbol = if positive { target.z3_ast } else { Z3_get_app_arg(z3, app, 0) };
+            let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+            if !rewrite::application(z3, symbol)
+                .is_some_and(|(app, kind)| kind == free && Z3_get_app_num_args(z3, app) == 0)
+            {
+                return false;
+            }
+            let symbol = witness_shadow::owned_ast(self.ctx, symbol);
+            let matching = Ast::mk_bool(self.ctx, positive);
+            let opposite = Ast::mk_bool(self.ctx, !positive);
+            let refutations = [
+                symbol.mk_eq(&opposite),
+                opposite.mk_eq(&symbol),
+                symbol.mk_eq(&matching).mk_not(),
+                matching.mk_eq(&symbol).mk_not(),
+            ];
+            let (prefix, _) = self.region_query_complete(pending, None);
+            query::flatten_connective(z3, &prefix, DeclKind::AND)
+                .into_iter()
+                .any(|term| refutations.iter().any(|opposite| opposite.z3_ast == term))
+        }
+    }
+
+    /// 任一必需分量与活动前提互为否定，当前查询即可判死。
+    pub(super) fn branch_prefix_refutes(&self, targets: &[Z3_ast], pending: &[Z3_ast]) -> bool {
+        let z3 = self.ctx.z3_ctx;
+        unsafe {
+            let conjuncts = query::flatten_connective(z3, targets, DeclKind::AND);
             let opposites: Vec<_> = conjuncts
                 .into_iter()
                 .filter_map(|part| {

@@ -313,6 +313,7 @@ fn import_error<'ir, 'task, B: BV>(
         checkpoint,
         frame,
         fork_cond: Some((remap.def(&leaf.fork.0), remap.event(&leaf.fork.1))),
+        witness: Vec::new(),
     }
 }
 

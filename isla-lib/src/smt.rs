@@ -327,6 +327,7 @@ pub(crate) use transaction::EventGuard;
 pub use transaction::SolverTransaction;
 use transaction::{DeclarationUndoLog, DeclarationUndoOp, SolverSavepoint};
 pub use witness::{sample_witness_seed, WitnessRandomization};
+pub(crate) use witness_shadow::WitnessInputs;
 mod dependencies;
 pub mod smtlib;
 mod tactic;
@@ -4888,9 +4889,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         let pending = self.transaction_assertions();
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
-        if self.transaction_depth() > 0
-            && matches!(purpose, query::QueryPurpose::BranchFeasibility | query::QueryPurpose::General)
-            && self.branch_prefix_refutes(&ast, &assumptions)
+        let current_targets = [ast.z3_ast, original_target.z3_ast];
+        let current_targets = &current_targets[..1 + usize::from(unsimplified_target.is_some())];
+        if (matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_))
+            || (self.transaction_depth() > 0
+                && matches!(purpose, query::QueryPurpose::BranchFeasibility | query::QueryPurpose::General)))
+            && self.branch_prefix_refutes(current_targets, &assumptions)
         {
             self.record_check_result(&Unsat, self.z3_solver);
             self.performance_info.assign_cost(exp);
@@ -4934,6 +4938,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         if witness_target.is_some() {
             assumptions.swap_remove(assumptions.len() - 2);
+        }
+        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(None))
+            && self.branch_boolean_literal_refuted(&ast, &assumptions[..pending.len()])
+        {
+            self.record_check_result(&Unsat, self.z3_solver);
+            self.performance_info.assign_cost(exp);
+            return Unsat;
         }
         if matches!(
             purpose,

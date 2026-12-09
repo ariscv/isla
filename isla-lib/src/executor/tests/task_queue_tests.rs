@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn 普通分叉将已证子臂的见证交给调度任务() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::普通分叉将已证子臂的见证交给调度任务"))
+    {
+        return;
+    }
+    use smtlib::Exp::{Bool, Not, Var};
+    crate::smt::configure_tastic(crate::smt::Tactic::Default);
+    let defs = &[];
+    let shared = SharedState::new(
+        Symtab::new(),
+        defs,
+        IRTypeInfo::new(defs),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let choice = solver.declare_const(smtlib::Ty::Bool, info());
+    let value = solver.declare_bitvector(8, info());
+    solver.assert_eq(Var(value), smtlib::bits64(37, 8));
+    let branch = test_name(9010);
+    let mut frame = make_frame(vec![
+        Instr::Jump(Exp::Id(branch), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::End,
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ]);
+    frame.vars_mut().insert(branch, UVal::Init(Val::Symbolic(choice)));
+
+    let point = checkpoint(&mut solver);
+    let state = TaskState::new();
+    for workers in [0, 4] {
+        let task = frame.task_with_checkpoint(TaskId::fresh(), &state, point.clone());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let collect: &Collector<'_, B64, Mutex<Vec<(bool, usize)>>> = &|_, _, outcome, _, mut solver, observed| {
+            let Ok((Run::Finished(Val::Bool(side)), _)) = outcome else {
+                panic!("分叉必须在两臂各返回一个布尔值")
+            };
+            let goal = if side { Var(choice) } else { Not(Box::new(Var(choice))) };
+            let before = crate::smt::test_query_count();
+            assert_eq!(solver.check_sat_with_for_branch(&goal, info(), false), Some(SmtResult::Sat));
+            let mut model = solver.take_stashed_model().unwrap();
+            assert_eq!(model.get_var(choice).unwrap().unwrap_exp(), Bool(side));
+            assert_eq!(model.get_var(value).unwrap().unwrap_exp(), smtlib::bits64(37, 8));
+            observed.lock().unwrap().push((side, crate::smt::test_query_count() - before));
+        };
+        if workers == 0 {
+            start_single(task, &shared, observed.as_ref(), collect);
+        } else {
+            start_multi(workers, None, vec![task], &shared, observed.clone(), collect);
+        }
+        let mut results = observed.lock().unwrap();
+        results.sort_unstable();
+        assert_eq!(results.as_slice(), [(false, 0), (true, 0)]);
+    }
+}
+
+#[test]
 fn idle_join_reservations_share_worker_slots_and_release_unused_slots() {
     use std::sync::Barrier;
 

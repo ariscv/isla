@@ -129,6 +129,7 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             frame,
             checkpoint,
             fork_cond: Some((smtlib::Def::Assert(smtlib::Exp::Var(selector)), Event::Fork(0, selector, 0, location))),
+            witness: Vec::new(),
             state,
             stop_conditions: stop,
         });
