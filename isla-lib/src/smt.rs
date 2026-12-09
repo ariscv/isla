@@ -5065,6 +5065,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return result;
         }
+        let targets = [original_target.z3_ast, unprojected.unwrap_or(&original_target).z3_ast];
+        let targets = &targets[..1 + usize::from(unprojected.is_some())];
+        if let Some(result) = self.locked_query(&assumptions[..pending.len()], targets, Some(exp), info, started) {
+            if result == Sat {
+                self.knowledge.literal = dedup::literal(exp);
+            }
+            self.performance_info.assign_cost(exp);
+            return result;
+        }
         if unprojected.is_some() {
             assumptions.swap_remove(assumptions.len() - 2);
         }
@@ -5318,6 +5327,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             {
                 return result;
             }
+        }
+        let target = original_target.map(|target| target.z3_ast);
+        if let Some(result) = self.locked_query(&assumptions, target.as_slice(), None, info, started) {
+            return result;
         }
         let flat_query = match self.flat_query(&assumptions, pending.len(), &[], original_target, info) {
             Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,

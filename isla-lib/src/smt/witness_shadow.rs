@@ -4,6 +4,7 @@ use super::*;
 use crate::executor::program_control;
 
 mod array_reads;
+mod lock_core;
 mod rotated_range;
 
 use array_reads::{
@@ -888,7 +889,7 @@ mod tests {
         solver.assert(lt(y, x));
         assert_eq!(solver.check_sat(info), Unsat);
         assert_eq!(solver.check_sat_deadline(info, Duration::from_secs(1)), Unsat);
-        assert_eq!(test_query_count(), before + 3);
+        assert_eq!(test_query_count(), before + 6);
     }
 
     #[test]

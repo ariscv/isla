@@ -3,6 +3,11 @@ use super::*;
 use std::rc::Rc;
 use Exp::*;
 
+// 保留原始除法节点，以独立检查求值器对不支持算子的处理。
+fn raw_udiv<'ctx>(lhs: &Ast<'ctx>, rhs: &Ast<'ctx>) -> Ast<'ctx> {
+    unsafe { witness_shadow::owned_ast(lhs.ctx, Z3_mk_bvudiv(lhs.ctx.z3_ctx, lhs.z3_ast, rhs.z3_ast)) }
+}
+
 #[test]
 fn shallow_fold_preserves_literal_widths_and_exact_ast_results() {
     configure_tastic(Tactic::Qfaufbv);
@@ -47,7 +52,7 @@ fn shallow_fold_preserves_literal_widths_and_exact_ast_results() {
         truth.ite(&composite, &two),
         symbol.mk_bvadd(&one),
         composite.mk_bvadd(&one),
-        two.mk_bvudiv(&one),
+        raw_udiv(&two, &one),
     ] {
         assert!(fold_shallow(&input).is_none());
     }
@@ -362,7 +367,9 @@ fn ground_assertions_decline_unknowns_and_keep_the_z3_result() {
     assert_eq!(eval_assertion(&division, |sym| (sym == x).then_some(&bits), |_| None), None);
     let anchor = solver.translate_exp(&Var(x));
     let value = Ast::mk_bv_u64(&ctx, 8, 2);
-    let original = solver.translate_exp(&division);
+    // 除以一的构造器会把原式改写为右移零位；直接构造除法以覆盖不支持的算子。
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let original = raw_udiv(&anchor, &one).mk_eq(&value);
     assert_eq!(AstEvaluator::new(&ctx).evaluate(original.z3_ast, &[(anchor.z3_ast, value.z3_ast)]), None);
     assert_eq!(original.substitute(&anchor, &value).unwrap().structural_bool(), Some(true));
 }

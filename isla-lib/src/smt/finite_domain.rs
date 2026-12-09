@@ -621,7 +621,12 @@ impl<'ctx> Ast<'ctx> {
     }
 
     // 调用方须保活根和替换对中的 AST，且它们都属于 ctx。
-    unsafe fn substitute_many_native(ctx: &'ctx Context, root: Z3_ast, old: &[Z3_ast], new: &[Z3_ast]) -> Option<Self> {
+    pub(super) unsafe fn substitute_many_native(
+        ctx: &'ctx Context,
+        root: Z3_ast,
+        old: &[Z3_ast],
+        new: &[Z3_ast],
+    ) -> Option<Self> {
         #[cfg(test)]
         PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
         assert_eq!(old.len(), new.len());
