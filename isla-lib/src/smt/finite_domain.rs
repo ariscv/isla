@@ -71,27 +71,35 @@ fn union(lhs: Bound, rhs: Bound) -> Bound {
 }
 
 fn resolve<'a, 'prefix: 'a, B: BV>(
-    mut exp: &'a Exp<Sym>,
+    exp: &'a Exp<Sym>,
     prefix: &PathConditions<'prefix, B, impl TraceEventLookup<'prefix, B>>,
 ) -> &'a Exp<Sym> {
-    while let Exp::Var(sym) = exp {
-        let Some(definition) = prefix.definition(*sym) else { break };
-        exp = definition;
-    }
-    exp
+    resolve_aliases(exp, |sym| prefix.definition(sym))
 }
 
 // 只在布尔前提中沿缩写查找源表达式。原生翻译和候选锚点保留真实声明。
 fn resolve_guard<'a, 'prefix: 'a, B: BV>(
-    mut exp: &'a Exp<Sym>,
+    exp: &'a Exp<Sym>,
     prefix: &PathConditions<'prefix, B, impl TraceEventLookup<'prefix, B>>,
 ) -> &'a Exp<Sym> {
-    loop {
-        exp = resolve(exp, prefix);
-        let Exp::Var(sym) = exp else { return exp };
-        let Some(guard) = prefix.guard_abbreviation(*sym) else { return exp };
-        exp = guard;
+    resolve_aliases(exp, |sym| prefix.definition(sym).or_else(|| prefix.guard_abbreviation(sym)))
+}
+
+fn resolve_aliases<'a>(original: &'a Exp<Sym>, definition: impl Fn(Sym) -> Option<&'a Exp<Sym>>) -> &'a Exp<Sym> {
+    let mut exp = original;
+    let mut visited = ahash::AHashSet::new();
+    while let Exp::Var(sym) = exp {
+        if stopping() {
+            return original;
+        }
+        let Some(next) = definition(*sym) else { break };
+        if matches!(next, Exp::Var(_)) && !visited.insert(*sym) {
+            // 等式仍在前缀中，保留原符号供完整查询使用。
+            return original;
+        }
+        exp = next;
     }
+    exp
 }
 
 fn append_direct_inputs(exp: &Exp<Sym>, inputs: &mut Vec<Sym>) -> std::ops::Range<usize> {
@@ -123,8 +131,14 @@ fn implies_equality<B: BV>(
     mut negated: bool,
     visited: &mut HashSet<(*const Exp<Sym>, bool)>,
 ) -> bool {
+    if stopping() {
+        return false;
+    }
     let mut guard = resolve_guard(guard, prefix);
     while let Exp::Not(inner) = guard {
+        if stopping() || !visited.insert((guard, negated)) {
+            return false;
+        }
         negated = !negated;
         guard = resolve_guard(inner, prefix);
     }
@@ -158,9 +172,20 @@ fn unsigned_anchor_upper<B: BV>(
     target: &Exp<Sym>,
     prefix: &PathConditions<'_, B>,
     guard_holds: impl Fn(&Exp<Sym>) -> bool + Copy,
+    memo: &mut ahash::AHashMap<*const Exp<Sym>, Option<Option<u8>>>,
 ) -> Option<u8> {
     use Exp::*;
-    stacker::maybe_grow(32 * 1024, 1024 * 1024, || {
+    if stopping() {
+        return None;
+    }
+    let exp = resolve_guard(exp, prefix);
+    let key = std::ptr::from_ref(exp);
+    if let Some(cached) = memo.get(&key) {
+        return cached.flatten();
+    }
+    // 外层 None 表示正在访问，完成后记录已证明的上界或未知。
+    memo.insert(key, None);
+    let result = stacker::maybe_grow(32 * 1024, 1024 * 1024, || {
         let literal = |value| match resolve(value, prefix) {
             Bits64(bits) => u8::try_from(bits.lower_u64()).ok(),
             Bits(bits) if bits.iter().skip(8).all(|bit| !bit) => {
@@ -176,8 +201,8 @@ fn unsigned_anchor_upper<B: BV>(
             }
             operand == target
         };
-        let upper = |operand| unsigned_anchor_upper(operand, target, prefix, guard_holds);
-        match resolve_guard(exp, prefix) {
+        let mut upper = |operand| unsigned_anchor_upper(operand, target, prefix, guard_holds, memo);
+        match exp {
             And(a, b) => match (upper(a), upper(b)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -202,7 +227,9 @@ fn unsigned_anchor_upper<B: BV>(
             Bvugt(a, b) if matches_anchor(b) => literal(a)?.checked_sub(1),
             _ => None,
         }
-    })
+    });
+    memo.insert(key, Some(result));
+    result
 }
 
 // 掩码覆盖目标切片的每一位时，等式给出切片的唯一候选。
@@ -259,13 +286,21 @@ fn bound<B: BV>(
     use Step::*;
 
     let mut steps = vec![Visit(Predicate(exp, negated))];
+    let mut visiting = ahash::AHashSet::new();
     let mut result = None;
     while let Some(step) = steps.pop() {
+        if stopping() {
+            return None;
+        }
         match step {
             Visit(Predicate(exp, negated)) => {
                 if let Var(sym) = exp {
                     if let Some(cached) = memo.get(&(*sym, negated)) {
                         result = cached.clone();
+                        continue;
+                    }
+                    if visiting.contains(&(*sym, negated)) {
+                        result = None;
                         continue;
                     }
                     if let Some(answer) = prefix
@@ -276,6 +311,7 @@ fn bound<B: BV>(
                         result = answer;
                         continue;
                     }
+                    visiting.insert((*sym, negated));
                     steps.push(Cache(*sym, negated));
                 }
                 #[cfg(test)]
@@ -317,6 +353,7 @@ fn bound<B: BV>(
                 steps.push(Visit(Predicate(guard, inverted)));
             }
             Cache(sym, negated) => {
+                assert!(visiting.remove(&(sym, negated)));
                 memo.insert((sym, negated), result.clone());
             }
             Then { intersection, right } => {
@@ -915,12 +952,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             };
             return Some((lower..=upper).map(literal).collect());
         }
+        let anchor = Exp::Var(source);
+        let mut memo = ahash::AHashMap::new();
         let upper = prefix
             .assertions()
             .filter_map(|exp| {
-                unsigned_anchor_upper(exp, &Exp::Var(source), prefix, |guard| {
-                    prefix.known_choice(self, guard) == Some(true)
-                })
+                unsigned_anchor_upper(
+                    exp,
+                    &anchor,
+                    prefix,
+                    |guard| prefix.known_choice(self, guard) == Some(true),
+                    &mut memo,
+                )
             })
             .min()?;
         let upper = upper.min(u8::MAX >> (8 - width.min(8)));

@@ -81,6 +81,46 @@ fn budget_cleanup_entry_witness_tries_the_last_of_32_alternatives_in_memory() {
 }
 
 #[test]
+fn budget_review_entry_disjunction_repairs_second_branch_or_leaves_full_query() {
+    in_default_process("budget_review_entry_disjunction_repairs_second_branch_or_leaves_full_query", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let eq = |symbol, value| Eq(Box::new(Var(symbol)), Box::new(smtlib::bits64(value, 16)));
+        for seeded in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let word = solver.declare_bitvector(16, info);
+            let inputs: Vec<_> = (0..96).map(|_| solver.declare_bitvector(16, info)).collect();
+            let sum = inputs.iter().copied().map(Var).reduce(|sum, next| Bvadd(Box::new(sum), Box::new(next))).unwrap();
+            solver.assert(Eq(Box::new(sum), Box::new(smtlib::bits64(0, 16))));
+            solver.assert(eq(inputs[0], 0));
+            let (first, second, third) = (eq(word, 1), eq(word, 2), eq(word, 3));
+            let projected = Or(Box::new(first.clone()), Box::new(Or(Box::new(second.clone()), Box::new(third))));
+            let original = And(Box::new(projected.clone()), Box::new(Not(Box::new(first.clone()))));
+            let target = solver.translate_exp(&projected);
+            if seeded {
+                let mut values: Vec<_> = inputs.into_iter().map(|sym| (sym, ConstantValue::Bv64(16, 0))).collect();
+                values.push((word, ConstantValue::Bv64(16, 4)));
+                solver.remember_witness_inputs(&values);
+            }
+            let before = test_query_count();
+            assert_eq!(solver.entry_branch_witness(&target, &[], Some(&original), info), seeded.then_some(Sat));
+            assert_eq!(test_query_count() - before, 0);
+            if seeded {
+                assert_eq!(solver.cached_bool_value(&second).unwrap(), Some(true));
+            } else {
+                // 完整查询入口的投影与原条件须在此前缀下等价。
+                solver.assert(Not(Box::new(first.clone())));
+                let purpose = query::QueryPurpose::EntryBranchFeasibility(Some(&original));
+                assert_eq!(solver.check_sat_with_strategy(&projected, info, purpose), Sat);
+                assert!(test_query_count() > before);
+            }
+            assert_eq!(solver.cached_bool_value(&first).unwrap(), Some(false));
+            assert_eq!(solver.cached_bool_value(&original).unwrap(), Some(true));
+        }
+    });
+}
+
+#[test]
 fn restored_branch_reuses_scalar_witness_from_model_with_array_function() {
     in_default_process("restored_branch_reuses_scalar_witness_from_model_with_array_function", || {
         let ctx = Context::new(Config::new());

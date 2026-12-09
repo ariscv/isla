@@ -10,12 +10,18 @@ enum Atom {
     Expression(*const Exp<Sym>),
 }
 
+#[derive(Clone, Copy)]
+enum Evaluation {
+    Visiting,
+    Done(Option<bool>),
+}
+
 struct Facts<'a, 'p, B> {
     prefix: &'p PathConditions<'a, B>,
     values: HashMap<Atom, bool>,
     clauses: Vec<(&'a Exp<Sym>, bool)>,
     required: AHashSet<(*const Exp<Sym>, bool)>,
-    evaluated: AHashMap<*const Exp<Sym>, Option<bool>>,
+    evaluated: AHashMap<*const Exp<Sym>, Evaluation>,
 }
 
 impl<'a, B: BV> Facts<'a, '_, B> {
@@ -95,10 +101,14 @@ impl<'a, B: BV> Facts<'a, '_, B> {
                 Visit(exp) => {
                     let exp = resolve_guard(exp, self.prefix);
                     let key = exp as *const _;
-                    if let Some(&known) = self.evaluated.get(&key) {
-                        result = known;
+                    if let Some(state) = self.evaluated.get(&key) {
+                        result = match state {
+                            Evaluation::Visiting => None,
+                            Evaluation::Done(known) => *known,
+                        };
                         continue;
                     }
+                    self.evaluated.insert(key, Evaluation::Visiting);
                     pending.push(Cache(key));
                     match exp {
                         Bool(value) => result = Some(*value),
@@ -112,7 +122,7 @@ impl<'a, B: BV> Facts<'a, '_, B> {
                     }
                 }
                 Cache(key) => {
-                    self.evaluated.insert(key, result);
+                    self.evaluated.insert(key, Evaluation::Done(result));
                 }
                 Negate => result = result.map(|value| !value),
                 Right(right, decisive) => {

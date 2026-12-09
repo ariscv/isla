@@ -20,6 +20,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn budget_review_stops_while_building_wide_conjunction() {
+        use crate::executor::program_control::{interrupted, stop_after_checks};
+
+        let ctx = Context::new(Config::new());
+        let mut proof = Proof::new(&ctx);
+        let terms: Vec<_> = (0..4096).map(|_| proof.fresh(Inputs::Atom)).collect();
+        stop_after_checks(64, || {
+            proof.clause(&terms);
+            assert!(interrupted());
+            assert!(proof.clauses.is_empty());
+        });
+        stop_after_checks(64, || {
+            assert!(proof.all(terms).is_none());
+            assert!(interrupted());
+            assert!(proof.clauses.len() < 4096);
+        });
+    }
+
+    #[test]
+    fn budget_review_refutes_equal_bits_in_complement_alias_cycle() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(16, info);
+        let y = solver.declare_bitvector(16, info);
+        let x = solver.translate_exp(&Exp::Var(x));
+        let y = solver.translate_exp(&Exp::Var(y));
+        let assertions = [x.mk_eq(&y.mk_bvnot()), y.mk_eq(&x.mk_bvnot())];
+        let equal = x.extract(15, 15).mk_eq(&y.extract(15, 15));
+        let before = test_query_count();
+        assert!(proves_dead(&equal, &assertions));
+        assert!(!proves_dead(&equal.mk_not(), &assertions));
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn projects_the_last_of_32769_requested_bits() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -261,8 +298,8 @@ impl<'ctx> Proof<'ctx> {
         }
         #[cfg(test)]
         super::deferred_assertions::count_test_obligation_proof();
-        let alternatives = -self.all(group.iter().map(|&(_, goal)| -goal).collect());
-        let goal = self.all(vec![shared, alternatives]);
+        let Some(alternatives) = self.all(group.iter().map(|&(_, goal)| -goal)) else { return };
+        let Some(goal) = self.all([shared, -alternatives]) else { return };
         let conflict = self.refutes(goal, vec![TRUE, goal], solve);
         for literal in self.trail.drain(..) {
             self.values[slot(literal)] = None;
@@ -286,16 +323,21 @@ impl<'ctx> Proof<'ctx> {
     }
 
     fn clause(&mut self, literals: &[Literal]) {
-        if literals.contains(&TRUE) {
-            return;
-        }
         let index = self.clauses.len();
         let mut clause = Vec::new();
-        for literal in literals.iter().copied().filter(|&literal| literal != FALSE) {
-            if clause.contains(&-literal) {
+        let mut seen = (literals.len() > 4).then(AHashSet::new);
+        for &literal in literals {
+            if stopping() || literal == TRUE {
                 return;
             }
-            if !clause.contains(&literal) {
+            if literal == FALSE {
+                continue;
+            }
+            let opposite = -literal;
+            if seen.as_ref().map_or_else(|| clause.contains(&opposite), |seen| seen.contains(&opposite)) {
+                return;
+            }
+            if seen.as_mut().map_or_else(|| !clause.contains(&literal), |seen| seen.insert(literal)) {
                 clause.push(literal);
             }
         }
@@ -305,24 +347,35 @@ impl<'ctx> Proof<'ctx> {
         self.clauses.push(clause.into_boxed_slice());
     }
 
-    fn all(&mut self, mut terms: Vec<Literal>) -> Literal {
-        if terms.contains(&FALSE) {
-            return FALSE;
+    fn all(&mut self, literals: impl IntoIterator<Item = Literal>) -> Option<Literal> {
+        let mut terms = Vec::new();
+        for term in literals {
+            if stopping() {
+                return None;
+            }
+            if term == FALSE {
+                return Some(FALSE);
+            }
+            if term != TRUE {
+                terms.push(term);
+            }
         }
-        terms.retain(|&term| term != TRUE);
         match terms.as_slice() {
-            [] => return TRUE,
-            [only] => return *only,
+            [] => return Some(TRUE),
+            [only] => return Some(*only),
             _ => {}
         }
         let out = self.fresh(Inputs::All(terms.clone().into_boxed_slice()));
-        for &term in &terms {
-            self.clause(&[-out, term]);
+        for term in &mut terms {
+            if stopping() {
+                return None;
+            }
+            self.clause(&[-out, *term]);
+            *term = -*term;
         }
-        terms.iter_mut().for_each(|term| *term = -*term);
         terms.push(out);
         self.clause(&terms);
-        out
+        (!stopping()).then_some(out)
     }
 
     fn choose(&mut self, guard: Literal, yes: Literal, no: Literal, split: bool) -> Literal {
@@ -369,8 +422,12 @@ impl<'ctx> Proof<'ctx> {
             unsafe {
                 let Some((app, kind)) = rewrite::application(ctx, node) else { continue };
                 if kind == DeclKind::AND as u32 {
-                    pending
-                        .extend((0..Z3_get_app_num_args(ctx, app)).rev().map(|index| Z3_get_app_arg(ctx, app, index)));
+                    for index in (0..Z3_get_app_num_args(ctx, app)).rev() {
+                        if stopping() {
+                            return;
+                        }
+                        pending.push(Z3_get_app_arg(ctx, app, index));
+                    }
                 } else if kind == DeclKind::EQ as u32 {
                     let lhs = Z3_get_app_arg(ctx, app, 0);
                     let rhs = Z3_get_app_arg(ctx, app, 1);
@@ -467,18 +524,24 @@ impl<'ctx> Proof<'ctx> {
                         Rule::Constant(value) => value,
                         Rule::Input(key, positive) => signed(input(self, key), positive),
                         Rule::All(terms, positive) => {
-                            let terms = terms.into_iter().map(|(key, side)| signed(input(self, key), side)).collect();
-                            signed(self.all(terms), positive)
+                            let mut literals = Vec::with_capacity(terms.len());
+                            for (key, side) in terms {
+                                if stopping() {
+                                    return None;
+                                }
+                                literals.push(signed(input(self, key), side));
+                            }
+                            signed(self.all(literals)?, positive)
                         }
                         Rule::Choose { guard, yes, no, split } => {
                             self.choose(input(self, guard), input(self, yes), input(self, no), split)
                         }
                         Rule::Equal(a, b) => self.equal(input(self, a), input(self, b)),
                         Rule::BitwiseEqual(a, b, width) => {
-                            let bits = (0..width)
+                            let bits: Vec<_> = (0..width)
                                 .map(|bit| self.equal(input(self, Key::Bit(a, bit)), input(self, Key::Bit(b, bit))))
                                 .collect();
-                            self.all(bits)
+                            self.all(bits)?
                         }
                         Rule::Xor(terms) => {
                             terms.into_iter().fold(FALSE, |value, key| -self.equal(value, input(self, key)))

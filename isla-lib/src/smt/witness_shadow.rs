@@ -3371,18 +3371,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if !self.allows_witness_search() {
             return None;
         }
-        let join_guard = if original_condition.is_none() { Some(self.entry_join_guard(target)?) } else { None };
+        let mut join_guard = if original_condition.is_none() { Some(self.entry_join_guard(target)?) } else { None };
         let premises = self.witness_formula(pending);
         if !query::large_default_query(self, &premises) {
             return None;
         }
-        let original = if let Some(condition) = original_condition {
-            premises.mk_and(&self.translate_exp(condition))
-        } else {
-            premises.mk_and(target)
-        };
-        let projected = premises.mk_and(target);
+        let original_target = original_condition.map(|condition| self.translate_exp(condition));
+        let original = premises.mk_and(original_target.as_ref().unwrap_or(target));
         let alternatives = repair_targets(self.ctx, target.z3_ast, true);
+        if program_control::stopping() {
+            return Some(Error(SmtError::ProgramStopped));
+        }
         if alternatives.len() > 1 {
             for alternative in &alternatives {
                 if program_control::stopping() {
@@ -3392,22 +3391,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     return Some(Sat);
                 }
             }
-        }
-        if program_control::stopping() {
-            return Some(Error(SmtError::ProgramStopped));
-        }
-        // 对汇合守卫和互补分片各保留一次短前提选值。
-        // 多项析取仅由首项启动原生种子，其余项的试值已在留存模型上完成。
-        let seeds = match alternatives.as_slice() {
-            [_] if join_guard.is_some() => {
-                let guard = join_guard.unwrap();
-                vec![guard.clone(), guard.mk_not()]
+            // 析取试值未命中后，只有真实汇合守卫可以启动原生二分。
+            join_guard = join_guard.or_else(|| original_target.as_ref().and_then(|term| self.entry_join_guard(term)));
+            if program_control::stopping() {
+                return Some(Error(SmtError::ProgramStopped));
             }
-            [_] | [_, _] => alternatives,
-            [first, ..] => vec![first.clone()],
-            [] => return None,
-        };
+            join_guard.as_ref()?;
+        }
+        // 已登记的汇合守卫仍可拆为互补的两侧。
+        let seeds = join_guard.map_or(alternatives, |guard| vec![guard.clone(), guard.mk_not()]);
 
+        let projected = premises.mk_and(target);
         let yes = Ast::mk_bool(self.ctx, true);
         let no = Ast::mk_bool(self.ctx, false);
         let label = crate::executor::stats::region_progress::query_label();
