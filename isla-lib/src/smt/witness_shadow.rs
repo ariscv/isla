@@ -1906,7 +1906,7 @@ impl Token {
 }
 impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn with_witness_terms<T>(&self, assumptions: &[Z3_ast], run: impl FnOnce(&[Z3_ast]) -> T) -> T {
-        let (terms, _) = self.region_query_complete(assumptions, false);
+        let (terms, _) = self.region_query_complete(assumptions, None);
         run(&terms)
     }
 

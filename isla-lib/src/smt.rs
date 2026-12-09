@@ -3968,7 +3968,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.translate_exp(exp)
     }
 
-    fn z3_assert(&mut self, exp: &Exp<Sym>) {
+    fn assertion_ast(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::ReplayAssert,
         );
@@ -3992,6 +3992,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if !native && (!arm_entry || self.replay_assertions.is_none()) {
             ast.simplify();
         }
+        ast
+    }
+
+    fn z3_assert(&mut self, exp: &Exp<Sym>) {
+        let ast = self.assertion_ast(exp);
+        self.publish_assertion(ast);
+    }
+
+    fn publish_assertion(&mut self, ast: Ast<'ctx>) {
         if let Some(assertions) = &mut self.replay_assertions {
             assertions.push(ast);
         } else {
@@ -4964,7 +4973,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             _ => false,
         };
         let flat_query = if flat_eligible {
-            match self.flat_query(&assumptions, &derived, unsimplified_target, info) {
+            match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info) {
                 Ok(Some(query::FlatQuery::VerifiedSat)) => {
                     self.knowledge.literal = dedup::literal(exp);
                     self.performance_info.assign_cost(exp);
@@ -4996,7 +5005,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             query
         } else if fresh_prefix_solver {
             if crate::executor::stats::region_progress::needs_footprint() {
-                self.profile_query_footprint(&assumptions);
+                self.profile_query_footprint(&assumptions, pending.len());
             }
             // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
             let _setup = WorkTimer::start(WorkKind::QuerySetup);
@@ -5008,7 +5017,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 已降低的完整查询只运行一次，诊断也不再补做同上下文对照或局部求解。
         let diagnostic_pair = !lowered && diagnostic_dump.as_ref().is_some_and(dump::wants_same_context_pair);
         let diagnostic_before = diagnostic_pair.then(|| self.diagnostic_solver_stats(query.z3_solver));
-        let diagnostic_formula = diagnostic_pair.then(|| self.region_query_complete(&assumptions, false).0);
+        let diagnostic_formula = diagnostic_pair.then(|| self.region_query_complete(&assumptions, None).0);
         let shadow = if lowered { None } else { self.shadow_probe(&assumptions) };
         let budget_profile = if matches!(&purpose, query::QueryPurpose::BooleanProof) && self.transaction_depth() > 0 {
             proof_profile::Token::begin(self.ctx, query.z3_solver)
@@ -5179,7 +5188,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        let flat_query = match self.flat_query(&assumptions, &[], original_target, info) {
+        let flat_query = match self.flat_query(&assumptions, pending.len(), &[], original_target, info) {
             Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,
             Ok(Some(query::FlatQuery::Complete(query))) => Some(query),
             Ok(None) => None,
@@ -5193,7 +5202,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let query = flat_query.or(sat_query).unwrap_or_else(|| {
             if partitioned_errors && !self.incremental_checks && SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
                 if crate::executor::stats::region_progress::needs_footprint() {
-                    self.profile_query_footprint(&assumptions);
+                    self.profile_query_footprint(&assumptions, pending.len());
                 }
                 let _setup = WorkTimer::start(WorkKind::QuerySetup);
                 self.independent_query(&assumptions)

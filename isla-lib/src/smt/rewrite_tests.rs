@@ -464,7 +464,9 @@ fn definitions_published_buffered_guards_goals_and_no_smt_share_rewrite() {
         assert!(ast.rewrite_kind(DeclKind::EQ));
         solver.assert(goal.clone());
         let transaction = solver.start_transaction_with_guard(Some(goal.clone()));
-        solver.assert(goal.clone());
+        let other = solver.declare_bitvector(12, info);
+        let other = solver.define_const(Exp::SignExtend(52, Box::new(Exp::Var(other))), info);
+        solver.assert(Exp::Bvule(Box::new(Exp::Var(other)), Box::new(smtlib::bits64(0x10000000, 64))));
         let buffered = solver.transaction_assertions();
         assert_eq!(buffered.len(), 1, "事务缓冲的重写断言数");
         assert!(buffered.iter().all(|a| a.rewrite_kind(DeclKind::EQ)));

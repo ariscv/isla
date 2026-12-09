@@ -752,11 +752,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 这些断言已经参与模型查询；新增 assert 本身会清除旧模型。
             // 提交只发布缓冲内容，不凭空恢复没有验证过的见证。
             let mut memory_events = 0;
-            for event in &events {
-                if let Event::Smt(Def::Assert(exp), ..) = event.as_ref() {
-                    self.z3_assert(exp);
-                } else {
-                    memory_events += usize::from(event.is_memory_read_or_write());
+            let assertions: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event.as_ref() {
+                    Event::Smt(Def::Assert(exp), ..) => Some((self.assertion_ast(exp), guarded_assertion(exp))),
+                    event => {
+                        memory_events += usize::from(event.is_memory_read_or_write());
+                        None
+                    }
+                })
+                .collect();
+            if !assertions.is_empty() {
+                self.sync_arm_entry_z3();
+                for ast in self.compact_transaction_assertions(assertions) {
+                    self.publish_assertion(ast);
                 }
             }
             let start = self.trace.head.len();
@@ -1283,12 +1292,78 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let timer = WorkTimer::start(WorkKind::BufferTranslate);
         assert_eq!(self.transaction_conditions.len(), self.transaction_condition_scopes.len(), "条件作用域必须对齐");
         let buffered = self.transaction_events.iter().enumerate().filter_map(|(index, event)| match event.as_ref() {
-            Event::Smt(Def::Assert(exp), attrs, _) if include(index, *attrs) => Some(self.translate_exp(exp)),
+            Event::Smt(Def::Assert(exp), attrs, _) if include(index, *attrs) => {
+                Some((self.translate_exp(exp), guarded_assertion(exp)))
+            }
             _ => None,
         });
-        let assertions = buffered.chain(self.transaction_condition_scopes.iter().flatten().cloned()).collect();
+        let mut assertions = self.compact_transaction_assertions(buffered.collect());
+        assertions.extend(self.transaction_condition_scopes.iter().flatten().cloned());
         drop(timer);
         assertions
+    }
+
+    /// 只压缩交给求解器的断言。缓冲事件仍按原顺序供执行迹、投影和错误叶读取。
+    fn compact_transaction_assertions(&self, mut assertions: Vec<(Ast<'ctx>, bool)>) -> Vec<Ast<'ctx>> {
+        if assertions.is_empty() {
+            return Vec::new();
+        }
+        let ctx = self.ctx.z3_ctx;
+        let truth = Ast::mk_bool(self.ctx, true);
+        // 已发布约束始终有效。原生臂条件会被撤销，不能覆盖稳定前缀中的断言。
+        let native_guards = self.transaction_condition_scopes.iter().filter(|scope| scope.is_none()).count();
+        let stable_len = self.native_assertions.len() - native_guards;
+        let published: ahash::AHashSet<_> = self
+            .arm_entry_z3
+            .installed_assertions()
+            .chain(self.native_assertions[..stable_len].iter().map(|ast| ast.z3_ast))
+            .collect();
+        let mut seen = ahash::AHashSet::with_capacity(assertions.len());
+        let mut remove = vec![false; assertions.len()];
+        let mut groups = ahash::AHashMap::<Z3_ast, (usize, Vec<Z3_ast>)>::new();
+        for (index, (assertion, guarded)) in assertions.iter().enumerate() {
+            let ast = assertion.z3_ast;
+            if ast == truth.z3_ast || published.contains(&ast) || !seen.insert(ast) {
+                remove[index] = true;
+                continue;
+            }
+            if !guarded {
+                continue;
+            }
+            // 化简可能改变外层形状。只分解仍为二元析取的断言。
+            let Some((negative, body)) = (unsafe {
+                rewrite::application(ctx, ast)
+                    .filter(|(app, kind)| *kind == DeclKind::OR as u32 && Z3_get_app_num_args(ctx, *app) == 2)
+                    .map(|(app, _)| (Z3_get_app_arg(ctx, app, 0), Z3_get_app_arg(ctx, app, 1)))
+            }) else {
+                continue;
+            };
+            if body == truth.z3_ast || published.contains(&body) || seen.contains(&body) {
+                remove[index] = true;
+                continue;
+            }
+            let (first, bodies) = groups.entry(negative).or_insert_with(|| (index, Vec::new()));
+            bodies.push(body);
+            remove[index] = index != *first;
+        }
+
+        // 构造期间所有原始断言都须存活，组内暂借其子 AST 的句柄。
+        let replacements: Vec<_> = groups
+            .into_iter()
+            .filter(|(_, (_, bodies))| bodies.len() > 1)
+            .map(|(negative, (index, bodies))| unsafe {
+                let conjunction = witness_shadow::owned_ast(
+                    self.ctx,
+                    Z3_mk_and(ctx, bodies.len().try_into().unwrap(), bodies.as_ptr()),
+                );
+                let disjunction = Z3_mk_or(ctx, 2, [negative, conjunction.z3_ast].as_ptr());
+                (index, witness_shadow::owned_ast(self.ctx, disjunction))
+            })
+            .collect();
+        for (index, ast) in replacements {
+            assertions[index].0 = ast;
+        }
+        assertions.into_iter().zip(remove).filter_map(|((ast, _), remove)| (!remove).then_some(ast)).collect()
     }
 
     /// 出口已经证实不可满足。只移除本区域新增的 Sail 断言，检查其余出口约束能否成立。
@@ -1399,6 +1474,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
     }
+}
+
+fn guarded_assertion(exp: &Exp<Sym>) -> bool {
+    matches!(exp, Exp::Or(left, _) if matches!(left.as_ref(), Exp::Not(_)))
 }
 
 fn union_event_guard(condition: &mut Option<Arc<EventGuard>>, guard: Option<&Arc<EventGuard>>) {

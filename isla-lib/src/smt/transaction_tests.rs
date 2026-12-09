@@ -3526,3 +3526,97 @@ fn imported_slice_keeps_event_shared_with_frozen_error_leaf() {
     receiver.rollback_transaction(root);
     assert!(matches!(source, Event::Branch { address: Val::I64(42) }));
 }
+
+#[test]
+fn constraint_dag_compacts_guarded_prefix_and_keeps_events() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let g = solver.declare_const(Ty::Bool, info);
+    let a = solver.declare_const(Ty::Bool, info);
+    let b = solver.declare_const(Ty::Bool, info);
+    let c = solver.declare_const(Ty::Bool, info);
+    let checks = test_query_count();
+    solver.assert(Var(c));
+    assert_eq!(solver.native_assertion_asts().count(), 1);
+    solver.start_transaction();
+    solver.assert(Var(c));
+    solver.start_transaction_with_guard(Some(Var(g)));
+    for exp in [Var(a), Var(c), Var(a), Bool(true), Var(b)] {
+        solver.assert(exp);
+    }
+    solver.commit_transaction();
+    let pending = solver.transaction_assertions();
+    assert_eq!(pending.len(), 1);
+    let expected = Or(Box::new(Not(Box::new(Var(g)))), Box::new(And(Box::new(Var(a)), Box::new(Var(b)))));
+    assert_eq!(pending[0].z3_ast, solver.translate_exp(&expected).z3_ast);
+    assert_eq!(solver.transaction_events.len(), 6);
+    solver.commit_transaction();
+    let terms = solver.native_assertion_asts().collect::<Vec<_>>();
+    assert_eq!(terms.len(), 2);
+    assert_eq!(solver.trace.head.len(), 11);
+    assert_eq!(test_query_count(), checks);
+
+    let unoptimized = [Var(a), Var(c), Var(a), Bool(true), Var(b)].into_iter().fold(Var(c), |prefix, consequent| {
+        let assertion = Or(Box::new(Not(Box::new(Var(g)))), Box::new(consequent));
+        And(Box::new(prefix), Box::new(assertion))
+    });
+    let original = solver.translate_exp(&unoptimized);
+    let optimized = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_and(ctx.z3_ctx, 2, terms.as_ptr())) };
+    for (premise, conclusion) in [(&original, &optimized), (&optimized, &original)] {
+        unsafe {
+            let proof = new_z3_solver(ctx.z3_ctx, Tactic::Default.as_c_str(), None);
+            Z3_solver_inc_ref(ctx.z3_ctx, proof);
+            let counterexample = premise.mk_and(&conclusion.mk_not());
+            Z3_solver_assert(ctx.z3_ctx, proof, counterexample.z3_ast);
+            assert_eq!(Z3_solver_check(ctx.z3_ctx, proof), Z3_L_FALSE);
+            Z3_solver_dec_ref(ctx.z3_ctx, proof);
+        }
+    }
+}
+
+#[test]
+fn constraint_dag_keeps_distinct_binding_versions_and_active_guards() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let a = solver.declare_const(Ty::Bool, info);
+    let b = solver.declare_const(Ty::Bool, info);
+    let c = solver.declare_const(Ty::Bool, info);
+    solver.assert(Var(a));
+    solver.add(DefineConst(a, Var(b)));
+    solver.assert(Var(a));
+    assert_eq!(solver.native_assertion_asts().count(), 2);
+    let arm = solver.start_transaction_with_guard(Some(Var(c)));
+    assert_eq!(solver.native_assertion_asts().count(), 3);
+    solver.rollback_transaction(arm);
+    solver.assert(Var(c));
+    assert_eq!(solver.native_assertion_asts().count(), 3);
+    assert_eq!(solver.check_sat_with(&Not(Box::new(Var(c))), info), Unsat);
+}
+
+#[test]
+fn constraint_dag_keeps_active_guard_after_compact_stable_prefix() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let premise = solver.declare_const(Ty::Bool, info);
+    let guard = solver.declare_const(Ty::Bool, info);
+    solver.assert(Var(premise));
+    let arm = solver.start_transaction_with_guard(Some(Var(guard)));
+    solver.assert(Var(guard));
+    solver.assert(Var(guard));
+    let pending = solver.transaction_assertions();
+    let path_len = pending.len();
+    assert_eq!(path_len, 1, "可撤销的原生臂条件不能覆盖缓冲断言");
+    let target = solver.translate_exp(&Var(premise));
+    let guards = solver.translate_exp(&Var(guard));
+    let (complete, stable) = solver.region_query_complete(&[pending[0].z3_ast, target.z3_ast], Some(path_len));
+    assert_eq!(stable, 2);
+    assert_eq!(complete, [target.z3_ast, guards.z3_ast, guards.z3_ast, target.z3_ast]);
+    solver.rollback_transaction(arm);
+    assert_eq!(solver.check_sat_with(&Not(Box::new(Var(guard))), info), Sat);
+}

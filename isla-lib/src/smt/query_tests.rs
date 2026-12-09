@@ -112,7 +112,7 @@ fn flat_query_rejects_a_slice_that_does_not_satisfy_the_original_target() {
         // 模拟不等价的化简，确认满足试片的模型不能绕过对原始目标的核验。
         let original_target = target.mk_not();
         let before = z3_timeout::test_query_count();
-        let result = solver.flat_query(&[target.z3_ast], &[], Some(&original_target), info).unwrap();
+        let result = solver.flat_query(&[target.z3_ast], 0, &[], Some(&original_target), info).unwrap();
         assert!(matches!(result, Some(query::FlatQuery::Complete(_))));
         assert_eq!(z3_timeout::test_query_count() - before, 4);
         assert!(!solver.has_stashed_model());
@@ -304,7 +304,7 @@ fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
             // 正文另有缓冲前提时，完整快照要保留入口、活动臂及全部缓冲断言。
             let buffered = solver.declare_const(Ty::Bool, info);
             solver.assert(Var(buffered));
-            for i in 0..48 {
+            for i in 48..96 {
                 let sum = Bvadd(Box::new(Var(input)), Box::new(word(i)));
                 solver.assert_eq(Bvsdiv(Box::new(sum), Box::new(Var(divisor))), word((100 + i) / 2));
             }
