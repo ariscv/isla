@@ -94,11 +94,12 @@ impl EmuHost {
         }
     }
 
-    pub(super) fn max_workers(&self) -> usize {
+    pub(super) fn validate_workers(&self, workers: usize) -> Result<(), String> {
         match self {
-            Self::Local => std::thread::available_parallelism().map_or(4, |parallelism| (parallelism.get() / 4).max(4)),
+            Self::Local if workers == 0 => Err("本机差分执行并发数必须大于零".into()),
             // 每个调用拥有一个独立 controller；同一节点只能有一个 owner。
-            Self::Scheduler { .. } => 1,
+            Self::Scheduler { .. } if workers != 1 => Err("scheduler 差分执行并发数必须为 1".into()),
+            _ => Ok(()),
         }
     }
 
@@ -168,9 +169,6 @@ impl Options {
         if known_bugs.is_some() && known_mismatches.is_some() {
             return Err("--difftest-known-bugs 与 --difftest-known-mismatches 不得同时使用".into());
         }
-        if matches.opt_present("fuzz-avoid-known-ppn-overflow") {
-            return Err("选项 --fuzz-avoid-known-ppn-overflow 已被废弃与严厉禁止：SMT 求解必须保持无偏，不为单个硬件 bug 定制求解偏好".into());
-        }
         let option = |name: &str| matches.opt_defined(name).then(|| matches.opt_str(name)).flatten();
         let platform_dir = option("platform-dir").map(PathBuf::from);
         let executor = option("executor");
@@ -229,7 +227,7 @@ impl Options {
             },
             control_percent: matches
                 .opt_str("fuzz-control-percent")
-                .unwrap_or_else(|| "5".into())
+                .unwrap_or_else(|| if matches.opt_present("fuzz-mutations") { "5".into() } else { "0".into() })
                 .parse()
                 .map_err(|e| format!("对照比例无效：{e}"))?,
             certify_all: matches.opt_present("fuzz-certify-all"),
@@ -264,10 +262,9 @@ impl Options {
                         .map(|value| value.parse::<u64>())
                         .transpose()
                         .map_err(|error| error.to_string())?;
-                    if !(1..=host.max_workers()).contains(&workers)
-                        || timeout.is_some_and(|value| !(1..=600).contains(&value))
-                    {
-                        return Err(format!("当前宿主并发为 1..{}，单例超时为 1..600 秒", host.max_workers()));
+                    host.validate_workers(workers)?;
+                    if timeout == Some(0) {
+                        return Err("单例超时必须大于零".into());
                     }
                     if max_cycles == Some(0) {
                         return Err("周期上限必须大于零".into());
@@ -353,15 +350,15 @@ impl Options {
                         Some(_) => return Err("--difftest-host 必须为 local 或 scheduler".into()),
                     };
                     host.validate()?;
-                    let max_workers = host.max_workers();
                     let workers = matches
                         .opt_str("difftest-workers")
                         .map(|value| value.parse::<usize>())
                         .transpose()
                         .map_err(|e| e.to_string())?
                         .unwrap_or_else(|| host.default_workers());
-                    if !(1..=max_workers).contains(&workers) || !(1..=600).contains(&timeout) {
-                        return Err(format!("当前宿主并发为 1..{max_workers}，单例超时为 1..600 秒"));
+                    host.validate_workers(workers)?;
+                    if timeout == 0 {
+                        return Err("单例超时必须大于零".into());
                     }
                     if backend == DifftestBackend::Python && !matches!(host, EmuHost::Local) {
                         return Err("Python 备份后端只支持本机".into());
@@ -433,10 +430,7 @@ impl Options {
             return Err("--fuzz-producers 必须大于零".into());
         }
         if matches!(options.mode, Mode::Campaign) && options.control_percent > 0 && options.mutations.is_none() {
-            return Err(
-                "campaign 的对照使用 replay-log 记录池，需要 --fuzz-mutations；纯路径引导可设 --fuzz-control-percent 0"
-                    .into(),
-            );
+            return Err("campaign 的对照使用 replay-log 记录池，需要 --fuzz-mutations".into());
         }
         if matches!(options.mode, Mode::JudgeOnly) && options.inputs.is_none() {
             return Err("judge-only 需要 --fuzz-inputs mutants.jsonl".into());
@@ -463,12 +457,6 @@ impl Options {
 #[cfg(test)]
 mod cache_fuzz_tests {
     use super::*;
-    #[test]
-    fn local_emu_workers_follow_available_parallelism_with_four_worker_floor() {
-        let expected = std::thread::available_parallelism().map_or(4, |parallelism| parallelism.get() / 4).max(4);
-        assert_eq!(EmuHost::Local.max_workers(), expected);
-    }
-
     #[test]
     fn removed_fuzz_batch_size_is_rejected() {
         assert_eq!(
@@ -541,7 +529,6 @@ mod cache_fuzz_tests {
         }
         for name in [
             "fuzz-certify-all",
-            "fuzz-avoid-known-ppn-overflow",
             "check-samples",
             "check-samples-judge",
             "judge-resident",
@@ -594,15 +581,6 @@ mod cache_fuzz_tests {
         assert_eq!(parse_local_difftest(&["--fuzz-producers", "64"]).unwrap().fuzz_producers, Some(64));
         let error = parse_local_difftest(&["--fuzz-producers", "0"]).unwrap_err();
         assert!(error.contains("--fuzz-producers 必须大于零"), "{error}");
-    }
-
-    #[test]
-    fn legacy_ppn_preference_option_is_rejected() {
-        let error = parse_local_difftest(&["--fuzz-avoid-known-ppn-overflow"]).unwrap_err();
-        assert_eq!(
-            error,
-            "选项 --fuzz-avoid-known-ppn-overflow 已被废弃与严厉禁止：SMT 求解必须保持无偏，不为单个硬件 bug 定制求解偏好"
-        );
     }
 
     #[test]
@@ -659,11 +637,54 @@ mod cache_fuzz_tests {
     }
 
     #[test]
-    fn local_difftest_rejects_workers_above_host_limit() {
-        let max_workers = EmuHost::Local.max_workers();
-        let workers = (max_workers + 1).to_string();
-        let error = parse_local_difftest(&["--difftest-workers", &workers]).unwrap_err();
-        assert!(error.contains(&format!("1..{max_workers}")), "{error}");
+    fn local_difftest_accepts_large_limits_and_rejects_zero() {
+        let options = parse_local_difftest(&["--difftest-workers", "1024", "--difftest-timeout", "601"]).unwrap();
+        let config = options.difftest.unwrap().into_legacy();
+        assert_eq!((config.workers, config.timeout), (1024, 601));
+        assert_eq!(parse_local_difftest(&["--difftest-workers", "0"]).unwrap_err(), "本机差分执行并发数必须大于零");
+        assert_eq!(parse_local_difftest(&["--difftest-timeout", "0"]).unwrap_err(), "单例超时必须大于零");
+    }
+
+    #[test]
+    fn scheduler_difftest_requires_one_worker() {
+        let host = EmuHost::Scheduler {
+            entry: PathBuf::new(),
+            config: PathBuf::new(),
+            node: "测试节点".into(),
+            bundle: "/测试运行包".into(),
+            cores: 4,
+        };
+        assert_eq!(host.validate_workers(1), Ok(()));
+        for workers in [0, 2] {
+            assert_eq!(host.validate_workers(workers), Err("scheduler 差分执行并发数必须为 1".into()));
+        }
+    }
+
+    #[test]
+    fn campaign_control_defaults_follow_mutation_records() {
+        let parser = parser();
+        let mut args = vec![
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "example",
+            "--fuzz-output",
+            "unused",
+            "--path-cache-read",
+            "cache",
+        ];
+        assert_eq!(Options::parse(&parser.parse(&args).unwrap()).unwrap().control_percent, 0);
+        args.extend(["--fuzz-control-percent", "10"]);
+        assert_eq!(
+            Options::parse(&parser.parse(&args).unwrap()).unwrap_err(),
+            "campaign 的对照使用 replay-log 记录池，需要 --fuzz-mutations"
+        );
+        args.extend(["--fuzz-mutations", "mutations.json"]);
+        assert_eq!(Options::parse(&parser.parse(&args).unwrap()).unwrap().control_percent, 10);
+        args[9] = "0";
+        assert_eq!(Options::parse(&parser.parse(&args).unwrap()).unwrap().control_percent, 0);
+        args.drain(8..10);
+        assert_eq!(Options::parse(&parser.parse(&args).unwrap()).unwrap().control_percent, 5);
     }
 
     #[test]

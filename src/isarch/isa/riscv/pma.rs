@@ -210,11 +210,8 @@ impl PmaSize {
     }
 }
 
-/// 符号 size 未声明 size_bounds 时的默认取值域：[4KiB, 2^43]（闭区间）。
-/// 上界 2^43 锚定实测的 emu RAM 顶界（SimMemSize 8190GiB），下界 4KiB
-/// 是最小页粒度（size=0 的 region 无意义，与具体路径的 size>0 校验一致）。
+/// 未声明 size_bounds 时，下界取最小页粒度，上界取 base + size 可表示的最大大小。
 const SYMBOLIC_SIZE_DEFAULT_MIN: u64 = 0x1000;
-const SYMBOLIC_SIZE_DEFAULT_MAX: u64 = 0x80000000000;
 
 /// 区域实际接线的元数据；本阶段不据此改变模型或 testcase 接纳。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +274,7 @@ pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, S
         let size = match region.get("size") {
             Some(Value::String(text)) if text == "symbolic" => {
                 let (min, max) = match region.get("size_bounds") {
-                    None => (SYMBOLIC_SIZE_DEFAULT_MIN, SYMBOLIC_SIZE_DEFAULT_MAX),
+                    None => (SYMBOLIC_SIZE_DEFAULT_MIN, u64::MAX - base),
                     Some(Value::Array(bounds)) if bounds.len() == 2 => {
                         let min = parse_u64_value(&bounds[0], &format!("{}.size_bounds[0]", context))?;
                         let max = parse_u64_value(&bounds[1], &format!("{}.size_bounds[1]", context))?;
@@ -424,4 +421,24 @@ pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, S
     }
 
     Ok(Some(regions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbolic_size_respects_the_end_of_the_address_space() {
+        let config = |base| {
+            format!("[[pma_regions]]\nname = \"ram\"\nbase = \"{base}\"\nsize = \"symbolic\"\nattr = \"ram\"")
+                .parse::<Value>()
+                .unwrap()
+        };
+        let regions = get_pma_regions(&config("0xffffffffffffefff")).unwrap().unwrap();
+        assert_eq!(regions[0].size, PmaSize::Symbolic { min: 0x1000, max: 0x1000 });
+        assert_eq!(
+            get_pma_regions(&config("0xfffffffffffff000")).unwrap_err(),
+            "pma_regions.ram.size_bounds lower bound 0x1000 exceeds upper bound 0xfff"
+        );
+    }
 }

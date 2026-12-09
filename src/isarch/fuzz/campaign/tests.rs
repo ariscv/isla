@@ -1,4 +1,5 @@
 use super::*;
+use crate::isarch::fuzz::LogFeedback;
 use crate::isarch::{fuzz::KnownBugPolicy, target::PreStateCtx};
 use isla_lib::{
     bitvector::b64::B64,
@@ -7,7 +8,7 @@ use isla_lib::{
     smt::{checkpoint, Config, Context, SmtResult, Solver, Sym},
     source_loc::SourceLoc,
 };
-use std::{path::Path, sync::atomic::Ordering, time::Duration};
+use std::{path::Path, time::Duration};
 
 struct NoModel;
 impl Executor for NoModel {
@@ -49,36 +50,100 @@ fn campaign_reassigns_all_sample_ids_after_out_of_order_completion() {
     }
 }
 
+fn test_schedule(pending: usize) -> CampaignSchedule {
+    CampaignSchedule {
+        state: Mutex::new(Schedule {
+            entries: vec![Vec::new()],
+            coverage: CoverageFeedback::default(),
+            hits: vec![0],
+            weighted: FeedbackScheduler::new(vec![1.0], None),
+            baseline: ClassScheduler::new(1, None),
+            pending,
+            idle_producers: Vec::new(),
+        }),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+    }
+}
+
 #[test]
 fn campaign_disconnect_stops_all_producers_before_exiting_sender() {
-    let stop = ProducerStop::default();
+    let schedule = test_schedule(0);
     let (sender, receiver) = crossbeam::channel::bounded(1);
     drop(receiver);
 
-    assert!(!send_prepared(&sender, prepared_for_reassignment(9), &stop));
-    assert!(stop.requested.load(Ordering::SeqCst));
-    assert_eq!(stop.reason(), Some("prepared-disconnected"));
+    assert!(!send_prepared(&sender, prepared_for_reassignment(9), &schedule));
+    assert!(schedule.producer_stop.requested());
+    assert_eq!(schedule.producer_stop.reason(), Some("prepared-disconnected"));
 }
 
 #[test]
 fn campaign_producer_panic_broadcasts_stop_before_join() {
-    let stop = ProducerStop::default();
+    let schedule = test_schedule(0);
     std::thread::scope(|scope| {
         let producer = scope.spawn(|| {
-            let _guard = CampaignStopGuard::new(&stop, "producer-panic");
+            let _guard = CampaignStopGuard::new(&schedule, "producer-panic");
             panic!("测试生产者异常");
         });
-        wait_until(|| stop.requested.load(Ordering::SeqCst), "生产者异常后必须先广播停止，避免 join 等待其他生产者");
-        assert_eq!(stop.reason(), Some("producer-panic"));
+        wait_until(|| schedule.producer_stop.requested(), "生产者异常后必须先广播停止，避免 join 等待其他生产者");
+        assert_eq!(schedule.producer_stop.reason(), Some("producer-panic"));
         assert!(producer.join().is_err());
     });
 }
 
 #[test]
+fn campaign_stop_wakes_schedule_and_full_prepared_queue() {
+    let schedule = test_schedule(0);
+    let (prepared_tx, prepared_rx) = crossbeam::channel::bounded(1);
+    assert!(prepared_tx.send(prepared_for_reassignment(9)).is_ok());
+    let (waiting_tx, waiting_rx) = crossbeam::channel::bounded(0);
+    let (sent_tx, sent_rx) = crossbeam::channel::bounded(1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let state = schedule.state.lock().unwrap();
+            waiting_tx.send(()).unwrap();
+            let (state, wait_result) = schedule
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(5), |_| !schedule.producer_stop.requested())
+                .unwrap();
+            drop(state);
+            assert_eq!(wait_result.timed_out(), false);
+        });
+        scope.spawn(|| {
+            sent_tx.send(send_prepared(&prepared_tx, prepared_for_reassignment(10), &schedule)).unwrap();
+        });
+        waiting_rx.recv().unwrap();
+        schedule.stop("测试取消");
+        let sent = sent_rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(prepared_rx.recv().unwrap().sample.sample_id, 9);
+        drop(prepared_rx);
+        assert_eq!(sent, Ok(false));
+    });
+}
+
+#[test]
 fn campaign_prepared_capacity_covers_workers_and_producers() {
-    assert_eq!(prepared_capacity(5, 2), 20);
+    assert_eq!(prepared_capacity(5, 2), 5);
     assert_eq!(prepared_capacity(2, 17), 17);
-    assert_eq!(prepared_capacity(1, 4), 16);
+    assert_eq!(prepared_capacity(1, 4), 4);
+    assert_eq!(prepared_capacity(0, 0), 1);
+}
+
+#[test]
+fn program_stop_notifies_waiters_and_preserves_first_reason() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::program_stop_notifies_waiters_and_preserves_first_reason"
+    )) {
+        return;
+    }
+    let mut control = program_control::ProgramControl::install();
+    let (sender, receiver) = crossbeam::channel::bounded(1);
+    let listener = program_control::StopListener::new(move || sender.send(program_control::reason()).unwrap());
+    control.set_timeout(Instant::now() - Duration::from_secs(2), Duration::from_secs(1));
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(5)).unwrap(), Some("program-timeout"));
+    drop(listener);
 }
 
 // 活动限时和信号是进程级状态，单独运行会安装活动控制的夹具。
@@ -158,7 +223,6 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
             &shared,
             &crate::isarch::target::RV64::default(),
             &mut NoModel,
-            &mut LogFeedback::default(),
             1,
         );
         assert_eq!((samples.len(), records.len(), judged.len()), (0, 0, 0));
@@ -337,19 +401,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     let normal_target = crate::isarch::target::RV64::default();
     let stopping_target = StopOnModelEvaluation { pre_state: PreStateCtx::new(), bindings: [("value".into(), symbol)] };
     let target: &dyn Target<B64> = if stop_on_model { &stopping_target } else { &normal_target };
-    let (samples, records, _, timing) = run(
-        &options,
-        &corpus,
-        &corpus,
-        &Directory { classes },
-        &paths,
-        &facts,
-        &shared,
-        target,
-        &mut NoModel,
-        &mut LogFeedback::default(),
-        1,
-    );
+    let (samples, records, _, timing) =
+        run(&options, &corpus, &corpus, &Directory { classes }, &paths, &facts, &shared, target, &mut NoModel, 1);
     if stop_on_model {
         assert!(samples.is_empty());
         assert!(records.is_empty());
@@ -395,18 +448,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     let identity =
         ClassIdentity { scenario_config_id: options.scenario.clone(), path_signature: 123, guard_vector: "0".into() };
     let directory = Directory { classes: BTreeMap::from([(identity.clone(), (0, 0))]) };
-    let schedule = CampaignSchedule {
-        state: Mutex::new(Schedule {
-            entries: vec![Vec::new()],
-            coverage: CoverageFeedback::default(),
-            hits: vec![0],
-            weighted: FeedbackScheduler::new(vec![1.0], None),
-            baseline: ClassScheduler::new(1, None),
-            pending: samples.len(),
-            idle_producers: Vec::new(),
-        }),
-        changed: Condvar::new(),
-    };
+    let schedule = test_schedule(samples.len());
     let mut feedback = LogFeedback::default();
     let mut results = Results {
         samples: Vec::new(),
@@ -417,7 +459,6 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         mutant_buckets: BTreeSet::new(),
         observations: Vec::new(),
         corpus_log: BufWriter::new(std::fs::File::create(output.join("corpus-added.jsonl")).unwrap()),
-        log_feedback: &mut feedback,
         difftest: DifftestResults::default(),
     };
     let (sender, prepared) = crossbeam::channel::unbounded();
@@ -452,7 +493,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         &results.samples,
         &results.records,
         &results.judged,
-        results.log_feedback,
+        &mut feedback,
     );
 }
 
@@ -872,7 +913,6 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         &shared,
         &crate::isarch::target::RV64::default(),
         &mut model,
-        &mut LogFeedback::default(),
         threads,
     );
     let rows = lines(&output.join("difftest-results.jsonl"));
@@ -884,7 +924,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     assert_eq!(timing["stop_signal"], if cancel == Some("signal") { json!("SIGINT") } else { Value::Null });
     assert_eq!(timing["cancelled"], cancel.is_some());
     assert_eq!(timing["producers"], expected_producers);
-    assert_eq!(timing["prepared_capacity"], 16);
+    assert_eq!(timing["prepared_capacity"], if expected_producers == 1 { 2 } else { expected_producers });
     let executed = if cancel.is_some() { 2 } else { 3 };
     assert_eq!((samples.len(), records.len(), judged.len(), rows.len()), (executed, executed, executed, executed));
     assert_eq!(
@@ -897,7 +937,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     let feedback = read_summary("feedback-summary.json");
     assert_eq!(feedback["mode"], "coverage");
     assert_eq!(feedback["initial"]["class_value_buckets"], 42);
-    assert_eq!(feedback["initial"]["classes"][0]["potential"], 213);
+    assert_eq!(feedback["initial"]["classes"][0]["potential"], 198);
     let expected_corpus_added = if cancel.is_some() {
         0
     } else if known_bug_policy == KnownBugPolicy::Seed {

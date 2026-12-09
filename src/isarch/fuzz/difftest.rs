@@ -12,14 +12,14 @@ use legacy::{
 #[cfg(test)]
 use super::io;
 use crossbeam::channel::{RecvTimeoutError, Select};
-use isla_lib::executor::samples::Sample;
+use isla_lib::executor::{program_control, samples::Sample};
 use serde_json::{json, Value};
 #[cfg(test)]
 use std::os::unix::process::CommandExt;
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -28,14 +28,9 @@ use std::{
 #[cfg(test)]
 use std::{process::Command, time::Instant};
 
-static CANCELLED: AtomicI32 = AtomicI32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(super) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-extern "C" fn cancelled(signal: libc::c_int) {
-    let _ = CANCELLED.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
-}
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub backend: super::options::DifftestBackend,
@@ -96,54 +91,26 @@ impl Selection {
 }
 
 pub(super) fn cancelled_requested() -> bool {
-    cancellation_reason().is_some()
+    program_control::reason().is_some()
 }
 
-fn cancellation_reason() -> Option<&'static str> {
-    isla_lib::executor::program_control::reason().or_else(|| match CANCELLED.load(Ordering::SeqCst) {
-        libc::SIGINT => Some("SIGINT"),
-        libc::SIGTERM => Some("SIGTERM"),
-        _ => None,
-    })
-}
-
-pub(super) struct CampaignCancellation(Vec<(i32, libc::sigaction)>);
+pub(super) struct CampaignCancellation(Option<program_control::ProgramControl>);
 
 impl CampaignCancellation {
     pub(super) fn reason(&self) -> Option<&'static str> {
-        cancellation_reason()
+        program_control::reason()
     }
 
     pub(super) fn new() -> Self {
         assert!(!ACTIVE.swap(true, Ordering::SeqCst), "一个进程只能管理一场 campaign 的取消信号");
-        CANCELLED.store(0, Ordering::SeqCst);
-        // solve-state 已持有进程信号；共用首次停止原因，不覆盖其处理器。
-        if isla_lib::executor::program_control::active() {
-            return Self(Vec::new());
-        }
-        let mut handlers = Vec::new();
-        unsafe {
-            for signal in [libc::SIGINT, libc::SIGTERM] {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                let mut previous: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = cancelled as *const () as usize;
-                libc::sigemptyset(&mut action.sa_mask);
-                assert_eq!(libc::sigaction(signal, &action, &mut previous), 0);
-                handlers.push((signal, previous));
-            }
-        }
-        Self(handlers)
+        // solve-state 已持有进程信号，共用其首次停止原因。
+        Self((!program_control::active()).then(program_control::ProgramControl::install))
     }
 }
 
 impl Drop for CampaignCancellation {
     fn drop(&mut self) {
-        for (signal, action) in &self.0 {
-            unsafe {
-                assert_eq!(libc::sigaction(*signal, action, std::ptr::null_mut()), 0);
-            }
-        }
-        CANCELLED.store(0, Ordering::SeqCst);
+        drop(self.0.take());
         ACTIVE.store(false, Ordering::SeqCst);
     }
 }
@@ -168,18 +135,19 @@ impl DifftestExecutor {
     }
 
     pub fn new(config: Config) -> Self {
-        assert!((1..=config.host.max_workers()).contains(&config.workers), "执行池并发数超过宿主限制");
+        config.host.validate_workers(config.workers).expect("差分执行池并发数无效");
         assert!(config.max_cycles > 0);
         config.host.validate().expect("宿主配置无效");
         if config.backend == super::options::DifftestBackend::Python {
             assert!(matches!(config.host, super::options::EmuHost::Local));
             assert_eq!(config.testcase.entry_mode, super::testcase::EntryMode::Mprv);
         }
-        assert!((1..=600).contains(&config.timeout));
+        assert!(config.timeout > 0);
         Self::spawn(config.workers, legacy::launch(config))
     }
 
     fn spawn(workers: usize, run: impl Fn(usize, &Sample, &AtomicBool) -> Value + Send + Sync + 'static) -> Self {
+        assert!(workers > 0);
         let run = Arc::new(run);
         let cancellation = CampaignCancellation::new();
         let mut subreaper = 0;
@@ -187,7 +155,7 @@ impl DifftestExecutor {
             assert_eq!(libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper), 0);
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1), 0);
         }
-        let (input_tx, input_rx) = crossbeam::channel::bounded::<(usize, Sample)>(workers * 2);
+        let (input_tx, input_rx) = crossbeam::channel::bounded::<(usize, Sample)>(workers);
         let (output_tx, output) = crossbeam::channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let workers = (0..workers)

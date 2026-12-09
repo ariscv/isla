@@ -1,15 +1,42 @@
-//! solve-state 的整场墙钟与进程信号。信号处理器只记录首次请求。
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc;
+//! solve-state 的整场墙钟与进程信号。
+use std::io::{ErrorKind, Read};
+use std::os::{fd::AsRawFd, unix::net::UnixStream};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const INACTIVE: i32 = -2;
 const TIMEOUT: i32 = -1;
 const RUNNING: i32 = 0;
 static STATE: AtomicI32 = AtomicI32::new(INACTIVE);
+static NOTIFICATION: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
+static NOTIFY_FD: AtomicI32 = AtomicI32::new(-1);
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+// 两端在进程期内保持打开，信号处理器只用非阻塞 write 唤醒读端。
+// 写满意味着已有通知。监听线程以 STATE 为准，忽略先前留下的字节。
+fn notify_stop_listener() {
+    let fd = NOTIFY_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let errno = libc::__errno_location();
+            #[cfg(target_os = "linux")]
+            let saved_errno = *errno;
+            let byte = 0u8;
+            libc::write(fd, (&byte as *const u8).cast(), 1);
+            #[cfg(target_os = "linux")]
+            {
+                *errno = saved_errno;
+            }
+        }
+    }
+}
 
 extern "C" fn request(reason: i32) {
-    let _ = STATE.compare_exchange(RUNNING, reason, Ordering::Relaxed, Ordering::Relaxed);
+    if STATE.compare_exchange(RUNNING, reason, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        notify_stop_listener();
+    }
 }
 
 pub fn active() -> bool {
@@ -17,11 +44,57 @@ pub fn active() -> bool {
 }
 
 pub fn reason() -> Option<&'static str> {
-    match STATE.load(Ordering::Relaxed) {
+    match STATE.load(Ordering::SeqCst) {
         TIMEOUT => Some("program-timeout"),
         libc::SIGINT => Some("SIGINT"),
         libc::SIGTERM => Some("SIGTERM"),
         _ => None,
+    }
+}
+
+pub struct StopListener {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StopListener {
+    pub fn new(on_stop: impl FnOnce() + Send + 'static) -> Self {
+        assert!(active());
+        assert!(!LISTENING.swap(true, Ordering::SeqCst), "只能登记一个进程停止监听者");
+        let (reader, writer) = NOTIFICATION.get_or_init(|| {
+            let (reader, writer) = UnixStream::pair().expect("创建进程停止通知套接字失败");
+            writer.set_nonblocking(true).expect("设置进程停止通知为非阻塞失败");
+            (reader, writer)
+        });
+        NOTIFY_FD.store(writer.as_raw_fd(), Ordering::SeqCst);
+        let done = Arc::new(AtomicBool::new(false));
+        let listening_done = done.clone();
+        let thread = std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut bytes = [0; 64];
+            while !listening_done.load(Ordering::SeqCst) {
+                if reason().is_some() {
+                    on_stop();
+                    break;
+                }
+                match reader.read(&mut bytes) {
+                    Ok(0) => panic!("进程停止通知套接字意外关闭"),
+                    Ok(_) => (),
+                    Err(error) if error.kind() == ErrorKind::Interrupted => (),
+                    Err(error) => panic!("读取进程停止通知失败：{error}"),
+                }
+            }
+        });
+        Self { done, thread: Some(thread) }
+    }
+}
+
+impl Drop for StopListener {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        notify_stop_listener();
+        self.thread.take().unwrap().join().expect("进程停止监听线程异常退出");
+        LISTENING.store(false, Ordering::SeqCst);
     }
 }
 

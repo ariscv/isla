@@ -4,7 +4,7 @@ use super::{
     difftest::{self, DifftestExecutor, Selection},
     feedback::{CoverageFeedback, Feature},
     generation::Job,
-    random_stream, Executor, Feedback, LogFeedback, Mode, Options, Oracle, Scheduler,
+    random_stream, Executor, Feedback, Mode, Options, Oracle, Scheduler,
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
 use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
@@ -23,10 +23,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Condvar, Mutex,
-};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct ClassScheduler {
@@ -238,9 +235,17 @@ impl Schedule {
 struct CampaignSchedule {
     state: Mutex<Schedule>,
     changed: Condvar,
+    producer_stop: ProducerStop,
 }
 
 impl CampaignSchedule {
+    fn stop(&self, reason: &'static str) {
+        // 即使有生产者持锁时发生 panic，也要通知其余线程退出。
+        let state = self.state.lock();
+        self.producer_stop.stop(&self.changed, reason);
+        drop(state);
+    }
+
     fn complete(&self) {
         let mut state = self.state.lock().unwrap();
         state.pending = state.pending.checked_sub(1).expect("已完成结果必须先经过调度");
@@ -287,24 +292,33 @@ impl Prepared {
     }
 }
 
-#[derive(Default)]
 struct ProducerStop {
-    requested: AtomicBool,
     reason: Mutex<Option<&'static str>>,
+    sender: Mutex<Option<Sender<()>>>,
+    cancelled: Receiver<()>,
+}
+
+impl Default for ProducerStop {
+    fn default() -> Self {
+        let (sender, cancelled) = crossbeam::channel::bounded(0);
+        Self { reason: Mutex::new(None), sender: Mutex::new(Some(sender)), cancelled }
+    }
 }
 
 impl ProducerStop {
-    fn finish(&self, reason: &'static str) {
-        let mut current = self.reason.lock().unwrap();
-        if current.is_none() {
-            *current = Some(reason);
-        }
+    // 调用方持有调度锁，避免在生产者检查状态后、开始等待前丢失通知。
+    fn finish(&self, changed: &Condvar, reason: &'static str) {
+        self.reason.lock().unwrap().get_or_insert(reason);
+        changed.notify_all();
     }
 
-    fn stop(&self, reason: &'static str) {
-        if !self.requested.swap(true, Ordering::SeqCst) {
-            self.finish(reason);
-        }
+    fn stop(&self, changed: &Condvar, reason: &'static str) {
+        self.finish(changed, reason);
+        drop(self.sender.lock().unwrap().take());
+    }
+
+    fn requested(&self) -> bool {
+        self.cancelled.try_recv() == Err(TryRecvError::Disconnected)
     }
 
     fn reason(&self) -> Option<&'static str> {
@@ -313,14 +327,14 @@ impl ProducerStop {
 }
 
 struct CampaignStopGuard<'a> {
-    stop: &'a ProducerStop,
+    schedule: &'a CampaignSchedule,
     reason: &'static str,
     armed: bool,
 }
 
 impl<'a> CampaignStopGuard<'a> {
-    fn new(stop: &'a ProducerStop, reason: &'static str) -> Self {
-        Self { stop, reason, armed: true }
+    fn new(schedule: &'a CampaignSchedule, reason: &'static str) -> Self {
+        Self { schedule, reason, armed: true }
     }
 
     fn disarm(mut self) {
@@ -331,13 +345,13 @@ impl<'a> CampaignStopGuard<'a> {
 impl Drop for CampaignStopGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.stop.stop(self.reason);
+            self.schedule.stop(self.reason);
         }
     }
 }
 
 fn prepared_capacity(workers: usize, producers: usize) -> usize {
-    workers.checked_mul(4).expect("预备队列容量溢出").max(producers).max(16)
+    workers.max(producers).max(1)
 }
 
 fn until_program_stop<T>(result: Result<T, ExecError>, operation: &str) -> Option<T> {
@@ -348,23 +362,18 @@ fn until_program_stop<T>(result: Result<T, ExecError>, operation: &str) -> Optio
     }
 }
 
-fn send_prepared(prepared_tx: &Sender<Prepared>, mut prepared: Prepared, stop: &ProducerStop) -> bool {
-    loop {
-        if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
-            return false;
-        }
-        match prepared_tx.send_timeout(prepared, Duration::from_millis(50)) {
-            Ok(()) => return true,
-            Err(crossbeam::channel::SendTimeoutError::Timeout(input)) => {
-                if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
-                    drop(input);
-                    return false;
-                }
-                prepared = input;
-            }
-            Err(crossbeam::channel::SendTimeoutError::Disconnected(_)) => {
-                stop.stop("prepared-disconnected");
-                return false;
+fn send_prepared(prepared_tx: &Sender<Prepared>, prepared: Prepared, schedule: &CampaignSchedule) -> bool {
+    if schedule.producer_stop.requested() {
+        return false;
+    }
+    crossbeam::channel::select! {
+        recv(schedule.producer_stop.cancelled) -> _ => false,
+        send(prepared_tx, prepared) -> result => {
+            if result.is_err() {
+                schedule.stop("prepared-disconnected");
+                false
+            } else {
+                true
             }
         }
     }
@@ -433,7 +442,7 @@ impl DifftestResults {
     }
 }
 
-struct Results<'a> {
+struct Results {
     samples: Vec<Sample>,
     records: Vec<Value>,
     judged: Vec<Option<Value>>,
@@ -442,11 +451,10 @@ struct Results<'a> {
     mutant_buckets: BTreeSet<(ClassIdentity, String)>,
     observations: Vec<Value>,
     corpus_log: BufWriter<std::fs::File>,
-    log_feedback: &'a mut LogFeedback,
     difftest: DifftestResults,
 }
 
-impl Results<'_> {
+impl Results {
     fn push(&mut self, input: Prepared) -> Option<Feature> {
         assert_eq!(input.sample.sample_id as usize, self.samples.len());
         self.samples.push(input.sample);
@@ -497,7 +505,6 @@ impl Results<'_> {
             let added = json!({"identity":feature.identity,"input_id":input_id,
                 "origin":origin,"parent":self.records[index]["parent_corpus_entry"],"sample":sample});
             schedule.coverage.on_corpus_add(index as u64);
-            self.log_feedback.on_corpus_add(index as u64);
             let class_index = classes.iter().position(|key| key == &feature.identity).unwrap();
             let sample = serde_json::from_value(sample.clone()).unwrap();
             schedule.entries[class_index].push(CorpusEntry {
@@ -541,10 +548,11 @@ impl Results<'_> {
         let mut in_flight = BTreeMap::<usize, Feature>::new();
         let mut busy_since: Option<Instant> = None;
         let mut hardware_seconds = 0.0;
-        let mut heartbeat = Instant::now();
+        let heartbeat_interval = Duration::from_secs(30);
+        let mut heartbeat = Instant::now() + heartbeat_interval;
         loop {
             // 关闭待发队列会唤醒可能阻塞在投递上的生产端。硬件结果通道继续收取。
-            if hardware.stop_reason().is_some() {
+            if hardware.stop_reason().is_some() || schedule.producer_stop.requested() {
                 drop(prepared.take());
             }
 
@@ -578,7 +586,6 @@ impl Results<'_> {
                     observed["duplicate_of"] = finding["duplicate_of"].clone();
                     result.record_finding(&finding);
                     feature.mismatch = Some(finding.clone());
-                    self.log_feedback.on_mismatch(index as u64, &finding);
                     result.findings.push(finding);
                 } else {
                     result.agree += 1;
@@ -623,7 +630,7 @@ impl Results<'_> {
                 break;
             }
             if progressed {
-                heartbeat = Instant::now();
+                heartbeat = Instant::now() + heartbeat_interval;
                 continue;
             }
             let mut select = Select::new();
@@ -633,14 +640,18 @@ impl Results<'_> {
             if let Some(queue) = prepared.as_ref().filter(|_| hardware.pending() < workers) {
                 select.recv(queue);
             }
-            let _ = select.ready_timeout(Duration::from_millis(50));
-            if hardware.pending() > 0 && heartbeat.elapsed() >= Duration::from_secs(30) {
+            if prepared.is_some() {
+                select.recv(&schedule.producer_stop.cancelled);
+            }
+            if hardware.pending() == 0 {
+                select.ready();
+            } else if select.ready_timeout(heartbeat.saturating_duration_since(Instant::now())).is_err() {
                 let completed = self.difftest.timing.len();
                 eprintln!(
                     "[FUZZ_CAMPAIGN_HEARTBEAT] {}",
                     json!({"phase":"difftest","completed":completed,"total":completed+hardware.pending()})
                 );
-                heartbeat = Instant::now();
+                heartbeat = Instant::now() + heartbeat_interval;
             }
         }
         assert!(in_flight.is_empty());
@@ -660,7 +671,6 @@ pub(super) fn run<B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     _executor: &mut (impl Executor<Input = super::classifier::Job, Output = super::classifier::Outcome> + Send),
-    feedback: &mut LogFeedback,
     threads: usize,
 ) -> (Vec<Sample>, Vec<Value>, Vec<Option<Value>>, Value) {
     let started = Instant::now();
@@ -734,6 +744,8 @@ pub(super) fn run<B: BV>(
         // 有限配额把对照放在末尾。不限时按每百个编号安排同一比例的对照。
         let guided_budget =
             options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
+        // 命令入口安装整场停止域，每个求解线程自行登记可中断的查询。
+        let program_checks = program_control::active();
         let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
         let mut hardware = options.difftest.clone().map(|settings| settings.start(&options.output));
         let producer_threads = options
@@ -741,7 +753,7 @@ pub(super) fn run<B: BV>(
             .unwrap_or_else(|| threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1)));
         let workers = options.difftest.as_ref().map_or(threads, Selection::workers);
         let prepared_capacity = prepared_capacity(workers, producer_threads);
-        let schedule = CampaignSchedule {
+        let schedule = Arc::new(CampaignSchedule {
             state: Mutex::new(Schedule {
                 entries,
                 coverage,
@@ -752,10 +764,12 @@ pub(super) fn run<B: BV>(
                 idle_producers: vec![None; producer_threads],
             }),
             changed: Condvar::new(),
-        };
-        let stop = ProducerStop::default();
-        // 命令入口安装整场停止域，每个求解线程自行登记可中断的查询。
-        let program_checks = program_control::active();
+            producer_stop: ProducerStop::default(),
+        });
+        let stop_listener = program_control::StopListener::new({
+            let schedule = schedule.clone();
+            move || schedule.stop("cancelled")
+        });
 
         let mut results = Results {
             samples: Vec::new(),
@@ -766,7 +780,6 @@ pub(super) fn run<B: BV>(
             mutant_buckets: BTreeSet::new(),
             observations: Vec::new(),
             corpus_log: BufWriter::new(std::fs::File::create(options.output.join("corpus-added.jsonl")).unwrap()),
-            log_feedback: feedback,
             difftest: DifftestResults {
                 rules: options.difftest.as_ref().into_iter().flat_map(Selection::rule_ids).map(|id| (id, 0)).collect(),
                 ..Default::default()
@@ -778,16 +791,15 @@ pub(super) fn run<B: BV>(
         let (preparation, hardware_seconds) = std::thread::scope(|scope| {
             let classes = &classes;
             let targets_by_path = &targets_by_path;
-            let schedule = &schedule;
+            let schedule = schedule.as_ref();
             let controls = &controls;
             let control_records = &control_records;
-            let stop = &stop;
             let results = &mut results;
             let hardware = &mut hardware;
             #[cfg(test)]
             let test_executor = &test_executor;
             let consumer = scope.spawn(move || {
-                let guard = CampaignStopGuard::new(stop, "consumer-panic");
+                let guard = CampaignStopGuard::new(schedule, "consumer-panic");
                 let seconds = if let Some(hardware) = hardware {
                     results.receive_hardware(
                         options,
@@ -812,11 +824,11 @@ pub(super) fn run<B: BV>(
                 seconds
             });
             let mut producers = Vec::with_capacity(producer_threads);
-            let producer_stop_guard = CampaignStopGuard::new(stop, "producer-panic");
+            let producer_stop_guard = CampaignStopGuard::new(schedule, "producer-panic");
             for producer_index in 0..producer_threads {
                 let prepared_tx = prepared_tx.clone();
                 producers.push(scope.spawn(move || {
-                    let guard = CampaignStopGuard::new(stop, "producer-panic");
+                    let guard = CampaignStopGuard::new(schedule, "producer-panic");
                     let _checks = program_control::CheckScope::enter(program_checks);
                     let mut preparation = Preparation::default();
                     let mut last_scores = Vec::new();
@@ -840,14 +852,14 @@ pub(super) fn run<B: BV>(
                         super::classifier::classify_input(sample, certified, paths, &mut solvers, facts, shared, target)
                     };
                     'produce: loop {
-                        if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
-                            break;
-                        }
                         let scheduled = {
                             let mut state = schedule.state.lock().unwrap();
+                            if schedule.producer_stop.requested() || difftest::cancelled_requested() {
+                                break;
+                            }
                             let (scheduler, position) = state.scheduler(options.feedback);
                             let Some(parent_index) = scheduler.next_batch(1).pop() else {
-                                stop.finish("budget-exhausted");
+                                schedule.producer_stop.finish(&schedule.changed, "budget-exhausted");
                                 break;
                             };
                             let id = position as u64;
@@ -862,7 +874,7 @@ pub(super) fn run<B: BV>(
                             );
                             let scheduled = if is_control {
                                 if options.budget.is_none() && options.control_percent == 100 && controls.is_empty() {
-                                    stop.stop("candidates-exhausted");
+                                    schedule.producer_stop.stop(&schedule.changed, "candidates-exhausted");
                                     break;
                                 }
                                 (!controls.is_empty()).then(|| {
@@ -916,11 +928,10 @@ pub(super) fn run<B: BV>(
                                         let generation = state.coverage.additions.len();
                                         state.idle_producers[producer_index] = Some(generation);
                                         if state.pending == 0 && state.idle_producers.iter().all(|idle| *idle == Some(generation)) {
-                                            stop.stop("candidates-exhausted");
-                                            schedule.changed.notify_all();
+                                            schedule.producer_stop.stop(&schedule.changed, "candidates-exhausted");
                                             break;
                                         }
-                                        drop(schedule.changed.wait_timeout(state, Duration::from_millis(50)).unwrap());
+                                        drop(schedule.changed.wait(state).unwrap());
                                     }
                                     continue 'produce;
                                 };
@@ -1067,7 +1078,7 @@ pub(super) fn run<B: BV>(
                             judged.as_mut().unwrap()["sample"]["class_id"] = json!(directory.classes[identity].0);
                         }
                         let prepared = Prepared { sample, record, judged, certificate, feature, parent_entry };
-                        if !send_prepared(&prepared_tx, prepared, stop) {
+                        if !send_prepared(&prepared_tx, prepared, schedule) {
                             break 'produce;
                         }
                     }
@@ -1093,8 +1104,8 @@ pub(super) fn run<B: BV>(
             let hardware_seconds = consumer.join().unwrap();
             (preparation, hardware_seconds)
         });
-        let production_stop =
-            if difftest::cancelled_requested() { "cancelled" } else { stop.reason().unwrap_or("cancelled") };
+        drop(stop_listener);
+        let production_stop = schedule.producer_stop.reason();
         let cancellation = model_cancellation
             .as_ref()
             .and_then(difftest::CampaignCancellation::reason)
@@ -1103,11 +1114,9 @@ pub(super) fn run<B: BV>(
         let (stop_reason, stop_signal) = match cancellation {
             Some("program-timeout") => ("program-timeout", None),
             Some(signal) => ("signal", Some(signal)),
-            None => {
-                assert_ne!(production_stop, "cancelled", "待发队列在无取消原因时已关闭");
-                (production_stop, None)
-            }
+            None => (production_stop.expect("正常停止必须有明确原因"), None),
         };
+        let schedule = Arc::into_inner(schedule).unwrap_or_else(|| panic!("调度状态仍被引用"));
         let schedule = schedule.state.into_inner().unwrap();
         if cancellation.is_none() {
             assert_eq!(schedule.pending, 0, "正常停止时必须处理全部已调度结果");

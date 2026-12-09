@@ -529,12 +529,12 @@ fn isla_main() -> i32 {
     opts.optopt(
         "",
         "fuzz-control-percent",
-        "campaign 从 replay-log 记录池抽取对照的百分比，默认 5；纯路径引导设 0",
+        "campaign 从 replay-log 记录池抽取对照的百分比，默认 0，传入 --fuzz-mutations 后默认 5",
         "<number>",
     );
     opts.optopt("", "executor", "campaign 执行器：model 或 difftest，默认由 -C 是否声明平台决定", "<executor>");
     opts.optopt("", "platform-dir", "统一平台配置的相对执行资产所在目录", "<dir>");
-    opts.optopt("", "difftest-workers", "执行池并发数，本机默认 4、上限按可用核心数计算，scheduler 固定 1", "<number>");
+    opts.optopt("", "difftest-workers", "执行池并发数，本机默认 4，scheduler 固定 1", "<number>");
     opts.optopt("", "difftest-backend", "差分后端：rust（默认）或 python（显式备份）", "<backend>");
     opts.optopt("", "difftest-host", "emu 执行位置：local（默认）或 scheduler", "<host>");
     opts.optopt("", "difftest-scheduler", "已有 scheduler/scripts/run_remote.py 入口", "<path>");
@@ -542,10 +542,10 @@ fn isla_main() -> i32 {
     opts.optopt("", "difftest-node", "scheduler 节点名，默认 public-4090server", "<name>");
     opts.optopt("", "difftest-remote-bundle", "节点已有 emu 运行包目录", "<path>");
     opts.optopt("", "difftest-scheduler-cores", "每次 emu 声明的资源核数，默认 4", "<number>");
-    opts.optopt("", "difftest-max-cycles", "原生 emu 周期上限，默认 100000", "<number>");
+    opts.optopt("", "difftest-max-cycles", "原生 emu 周期上限，统一平台取配置值，旧版差分默认 100000", "<number>");
     opts.optopt("", "testcase-compiler", "本机 RISC-V GCC，默认 riscv64-unknown-elf-gcc", "<path>");
     opts.optopt("", "testcase-entry-mode", "测试程序入口：mprv（默认）或 s", "<mode>");
-    opts.optopt("", "difftest-timeout", "单例 emu 超时秒数，默认 120，上限 600", "<seconds>");
+    opts.optopt("", "difftest-timeout", "单例 emu 超时秒数，统一平台取配置值，旧版差分默认 120", "<seconds>");
     opts.optopt("", "difftest-allowed-mismatches", "外部规范允许差异 JSON 数组（规则或精确 key）", "<path>");
     opts.optopt("", "difftest-known-bugs", "外部已知硬件缺陷 JSON 数组（规则或精确 key）", "<path>");
     opts.optopt("", "difftest-known-mismatches", "--difftest-known-bugs 的兼容别名", "<path>");
@@ -559,11 +559,6 @@ fn isla_main() -> i32 {
     ] {
         opts.optopt("", &format!("difftest-{name}"), help, "<path>");
     }
-    opts.optflag(
-        "",
-        "fuzz-avoid-known-ppn-overflow",
-        "默认关闭：分页 A/B 优先令活动叶 PTE[53:46]=0；目标类要求超宽时保留并计数，5% 编码对照不受影响",
-    );
     opts.optflag("", "fuzz-certify-all", "验收审计：所有接纳的 mutant 再经认证档，与快档逐字段对拍");
     opts.optopt("", "fuzz-feedback", "campaign 反馈：coverage（默认）或 none（轮转基线）", "<mode>");
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");

@@ -21,7 +21,7 @@ pub use options::{KnownBugPolicy, Mode, Options, TestcaseOptions};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};
-pub use traits::*;
+pub use traits::{Executor, Feedback, LogFeedback, Mutator, Oracle, ReplayScheduler, Scheduler};
 
 pub fn random_stream(seed: u64, scenario: &str, sample_id: u64) -> ChaCha8Rng {
     let mut digest = Sha256::new();

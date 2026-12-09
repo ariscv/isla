@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 fn feedback_tracks_actual_class_buckets_and_only_unknown_signatures_are_novel() {
     use super::feedback::{CoverageFeedback, Feature};
     let mut feedback = CoverageFeedback::default();
-    let mut feature = Feature::example("0", "[0,\"PPN\",\"dram_low\"]");
+    let mut feature = Feature::example("0", "[0,\"PPN\",\"other\"]");
     assert!(feedback.is_novel(&feature));
     feedback.observe(0, &feature);
     assert!(!feedback.is_novel(&feature));
@@ -231,11 +231,6 @@ fn canonical_coordinates_do_not_depend_on_record_numbers() {
     canonical_coordinates(&mut actual);
     assert_eq!(actual["guard_order"], json!([0, 1]));
     assert_eq!(actual["guard_assignment"], json!({"0":false,"1":true}));
-}
-
-#[test]
-fn oracle_has_an_explicit_no_hardware_result() {
-    assert_eq!(NoHardwareOracle.compare(&json!({}), &json!({})), None);
 }
 
 pub(super) fn example_sample() -> isla_lib::executor::samples::Sample {
