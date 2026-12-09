@@ -94,7 +94,8 @@ impl Drop for QueryPermit<'_> {
     fn drop(&mut self) {
         let mut active = self.0.state.active.lock().unwrap();
         *active = active.checked_sub(1).expect("重型查询计数失衡");
-        self.0.state.changed.notify_one();
+        // 已取消的等待者会退出，仍需让独立查询重新竞争这份许可。
+        self.0.state.changed.notify_all();
     }
 }
 

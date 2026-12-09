@@ -3,9 +3,19 @@ use std::sync::mpsc;
 
 #[test]
 fn per_task_spawner_enqueues_child_while_another_root_is_running() {
+    use per_task::TestWorkerEvent::{Idle, Woken};
+
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::per_task_spawner_enqueues_child_while_another_root_is_running"
+    )) {
+        return;
+    }
+
     #[derive(Default)]
     struct Links {
         visited: Mutex<Option<TaskId>>,
+        idle_worker: Mutex<Option<usize>>,
         children: Mutex<Vec<TaskId>>,
         parent: Mutex<Option<TaskId>>,
     }
@@ -29,15 +39,28 @@ fn per_task_spawner_enqueues_child_while_another_root_is_running() {
     let roots = [parent, other_root].map(|id| frame.task_with_checkpoint(id, state, Checkpoint::new()));
     let (child_visited, visit) = mpsc::channel();
     let visit = Mutex::new(visit);
+    let (worker_events, observed) = mpsc::channel();
+    let observed = Arc::new(Mutex::new(observed));
+    let worker_observed = Arc::clone(&observed);
+    per_task::TEST_WORKER_EVENTS.set(Some(worker_events));
     let results = start_multi_per_task(
-        2,
+        3,
         None,
         roots.into(),
         &shared,
-        &move |_, id, result, _, _, links: &Links| {
+        &move |tid, id, result, _, _, links: &Links| {
             assert!(matches!(result, Ok((Run::Finished(_), _))));
             assert!(links.visited.lock().unwrap().replace(id).is_none());
-            if id == other_root {
+            if id == parent {
+                let observed = worker_observed.lock().unwrap();
+                let idle = loop {
+                    if let Idle(idle) = observed.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        break idle;
+                    }
+                };
+                assert_ne!(tid, idle);
+                assert!(links.idle_worker.lock().unwrap().replace(idle).is_none());
+            } else if id == other_root {
                 visit.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
             } else if id == child {
                 child_visited.send(()).unwrap();
@@ -52,8 +75,49 @@ fn per_task_spawner_enqueues_child_while_another_root_is_running() {
         },
     );
     assert_eq!(results.len(), 3);
+    let idle = results[&parent].idle_worker.lock().unwrap().unwrap();
+    assert!(observed.lock().unwrap().try_iter().any(|event| event == Woken(idle)));
+    for id in [parent, other_root, child] {
+        assert_eq!(*results[&id].visited.lock().unwrap(), Some(id));
+    }
     assert_eq!(*results[&parent].children.lock().unwrap(), [child]);
     assert_eq!(*results[&child].parent.lock().unwrap(), Some(parent));
+}
+
+#[test]
+fn per_task_global_steal_leaves_later_roots_visible_to_the_other_worker() {
+    use crossbeam::deque::Injector;
+
+    let [first, second, third] = std::array::from_fn(|_| TaskId::fresh());
+    let global = &Injector::new();
+    let scanned_stealers = &RwLock::new(Vec::new());
+    let limit = Duration::from_secs(3);
+    for root in [first, second, third] {
+        global.push(root);
+    }
+
+    thread::scope(|scope| {
+        let (claimed, first_claim) = mpsc::channel();
+        let (release_first, released) = mpsc::channel();
+        let owner = scope.spawn(move || {
+            let local = Worker::new_lifo();
+            claimed.send(per_task::find_task(&local, global, scanned_stealers)).unwrap();
+            released.recv_timeout(limit).unwrap();
+        });
+        // 模拟另一线程已扫过仍为空的本地队列，再从全局队列取后续根任务。
+        assert_eq!(first_claim.recv_timeout(limit).unwrap(), Some(first));
+        let peer = scope.spawn(move || {
+            let local = Worker::new_lifo();
+            [
+                per_task::find_task(&local, global, scanned_stealers),
+                per_task::find_task(&local, global, scanned_stealers),
+            ]
+        });
+        let observed = peer.join().unwrap();
+        release_first.send(()).unwrap();
+        assert_eq!(observed, [Some(second), Some(third)]);
+        owner.join().unwrap();
+    });
 }
 
 #[test]

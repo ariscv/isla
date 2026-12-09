@@ -4153,6 +4153,63 @@ fn certification_admission_waits_for_stop_notification() {
 }
 
 #[test]
+fn certification_admission_release_wakes_controlled_and_independent_queries() {
+    in_default_process("certification_admission_release_wakes_controlled_and_independent_queries", || {
+        use crate::executor::program_control::{CheckScope, ProgramControl, StopListener};
+        use std::sync::mpsc;
+
+        let _control = ProgramControl::install();
+        let gate = &query::QueryAdmission::new(1);
+        let limit = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let permit = gate.acquire().unwrap();
+            let (dispatching, dispatch_started) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let _blocker = StopListener::new(move || {
+                dispatching.send(()).unwrap();
+                let _ = released.recv();
+            });
+            let release_dispatcher = release;
+            let (finished, completion) = mpsc::channel();
+            for controlled in [true, false] {
+                let (waiting, observed_waiting) = mpsc::channel();
+                let finished = finished.clone();
+                scope.spawn(move || {
+                    let _checks = CheckScope::enter(controlled);
+                    query::TEST_ADMISSION_WAITING.set(Some(waiting));
+                    let _ = finished.send((controlled, gate.acquire()));
+                });
+                observed_waiting.recv_timeout(limit).unwrap();
+                assert_eq!(gate.active(), 1);
+            }
+
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            dispatch_started.recv_timeout(limit).unwrap();
+            drop(permit);
+            // 保留独立查询取得的许可，直到两个结果都已返回。
+            // 因此一次单独的唤醒只能让其中一个等待者完成。
+            let received = completion
+                .recv_timeout(limit)
+                .and_then(|first| completion.recv_timeout(limit).map(|second| [first, second]));
+            drop(release_dispatcher);
+            if received.is_err() {
+                // 让失败用例也能回收等待线程，避免作用域在断言后卡住。
+                drop(completion);
+                drop(gate.acquire().unwrap());
+            }
+            let [first, second] = received.unwrap();
+            let [(controlled, stopped), (independent, permit)] =
+                if first.0 { [first, second] } else { [second, first] };
+            assert!(controlled);
+            assert!(!independent);
+            assert!(matches!(stopped, Err(SmtError::ProgramStopped)));
+            assert!(permit.is_ok());
+        });
+        assert_eq!(gate.active(), 0);
+    });
+}
+
+#[test]
 fn certification_admission_releases_running_and_waiting_queries() {
     in_default_process("certification_admission_releases_running_and_waiting_queries", || {
         use crate::executor::program_control::{self, CheckScope, ProgramControl};

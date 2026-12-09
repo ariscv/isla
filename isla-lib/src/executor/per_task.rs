@@ -3,6 +3,18 @@ use super::*;
 use crossbeam::deque::{Injector, Steal, Stealer};
 use std::sync::mpsc::{self, Sender};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_WORKER_EVENTS: std::cell::Cell<Option<Sender<TestWorkerEvent>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TestWorkerEvent {
+    Idle(usize),
+    Woken(usize),
+}
+
 enum Progress {
     Finished { task_id: TaskId, frac: Fraction, controlled: bool },
     Idle { tid: usize },
@@ -24,12 +36,13 @@ impl<'ir, 'task, B: BV> ForkSink<'ir, 'task, B> for PerTaskForkSink<'_, 'ir, 'ta
     }
 }
 
-fn find_task<T>(local: &Worker<T>, global: &Injector<T>, stealers: &RwLock<Vec<Stealer<T>>>) -> Option<T> {
+pub(super) fn find_task<T>(local: &Worker<T>, global: &Injector<T>, stealers: &RwLock<Vec<Stealer<T>>>) -> Option<T> {
     let stealers = stealers.read().unwrap();
     local.pop().or_else(|| {
         std::iter::repeat_with(|| {
             let stolen: Steal<T> = stealers.iter().map(|s| s.steal()).collect();
-            stolen.or_else(|| global.steal_batch_and_pop(local))
+            // 全局任务留在原队列，避免批量转移时空闲线程同时看到两个空队列。
+            stolen.or_else(|| global.steal())
         })
         .find(|s| !s.is_retry())
         .and_then(|s| s.success())
@@ -156,11 +169,17 @@ where
 
         let mut progress: HashMap<TaskId, Fraction, ahash::RandomState> = HashMap::default();
         let mut is_idle = vec![false; num_threads];
+        #[cfg(test)]
+        let worker_events = TEST_WORKER_EVENTS.take();
         let wake_idle = |is_idle: &mut [bool]| {
             for (tid, idle) in is_idle.iter_mut().enumerate() {
                 if std::mem::take(idle) {
                     // 退出的线程通过独立事件报告异常。
                     let _ = poke_txs[tid].send(());
+                    #[cfg(test)]
+                    if let Some(events) = &worker_events {
+                        events.send(TestWorkerEvent::Woken(tid)).unwrap();
+                    }
                 }
             }
         };
@@ -198,6 +217,10 @@ where
                     // 入队事件可能先于空闲事件到达。登记空闲后再次查看这些队列。
                     if !global.is_empty() || stealers.read().unwrap().iter().any(|stealer| !stealer.is_empty()) {
                         wake_idle(&mut is_idle);
+                    }
+                    #[cfg(test)]
+                    if let Some(events) = worker_events.as_ref().filter(|_| is_idle[tid]) {
+                        events.send(TestWorkerEvent::Idle(tid)).unwrap();
                     }
                 }
                 Progress::WorkAvailable | Progress::Stopped => wake_idle(&mut is_idle),
