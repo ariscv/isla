@@ -73,7 +73,7 @@ pub use per_task::{start_multi_per_task, Collection};
 pub(crate) mod region_arm;
 mod region_engine;
 mod region_merge;
-mod region_summary;
+pub(crate) mod region_summary;
 pub mod samples;
 pub use merge_history::MergeHistory;
 mod merge_path_count;
@@ -4022,7 +4022,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             && !frame.local_state.should_probe(shared_state, f)
                             && !stats::loop_observations::enabled()
                             && !stats::call_census::enabled()
-                            && task_state.effect_summaries(shared_state).get(f).is_some_and(|summary| {
+                            && shared_state.effect_summaries().get(f).is_some_and(|summary| {
                                 !summary.non_returning
                                     && summary.reads_tracked
                                     && summary.effect <= primop::Effect::ReadsState

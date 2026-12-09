@@ -206,8 +206,8 @@ fn check_region_retry_and_rollback() {
         Instr::Goto(3),
         Instr::End,
     ]);
-    let summaries = region_summary::function_effect_summaries(&shared);
-    let region = region_merge::region(&frame, &shared, &summaries, false).unwrap();
+    let summaries = shared.effect_summaries();
+    let region = region_merge::region(&frame, &shared, summaries, false).unwrap();
     let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, info());
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();

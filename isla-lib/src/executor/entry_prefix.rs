@@ -275,8 +275,7 @@ impl<B: BV> Analysis<'_, '_, B> {
                     && Self::reads_deferred(
                         pc,
                         &state,
-                        loop_sites
-                            .get_or_insert_with(|| loop_control::controls(function, body, self.task, self.shared)),
+                        loop_sites.get_or_insert_with(|| loop_control::controls(function, body, self.shared)),
                     ) {
                     Err(())
                 } else {
