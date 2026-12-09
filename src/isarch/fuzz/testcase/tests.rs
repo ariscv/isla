@@ -198,17 +198,19 @@ fn sail_exception_sample_uses_unknown_isla_outcome() {
 }
 
 #[test]
-fn unsupported_satp_mode_uses_bare_page_table_setup() {
+fn unsupported_satp_modes_are_rejected() {
     let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
     sample.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}", 0x8240_0000u64)}));
     sample.post_registers.insert("x1".into(), json!({"bits":format!("{:064b}", 0x8240_0000u64)}));
-    sample.pre_registers.insert("satp".into(), json!({"bits": format!("{:064b}", 15u64 << 60)}));
     platform.isla["scenario"].as_object_mut().unwrap().remove("va");
     platform.isla["scenario"].as_object_mut().unwrap().remove("satp_modes");
 
-    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    assert_eq!(generated.riscv().satp >> 60, 15);
-    assert!(generated.riscv().pte_addresses.is_empty());
+    for (mode, error) in
+        [(1u64, "不支持的 satp 模式：1"), (10, "不支持的 satp 模式：10"), (15, "不支持的 satp 模式：15")]
+    {
+        sample.pre_registers.insert("satp".into(), json!({"bits":format!("{:064b}", mode << 60)}));
+        assert_eq!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().to_string(), error);
+    }
 }
 
 #[test]

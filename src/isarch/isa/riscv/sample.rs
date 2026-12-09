@@ -577,7 +577,7 @@ pub(super) fn prepare(
         0 => 0,
         8 => 3,
         9 => 4,
-        _ => 0,
+        mode => return Err(format!("不支持的 satp 模式：{mode}").into()),
     };
     let status = bits(&pre.get("mstatus").ok_or("缺少 mstatus")?["struct"]["bits"], 64)?;
     let current_privilege =

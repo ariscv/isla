@@ -92,36 +92,39 @@ fn extract_sv39_sv48_with_eleven_pma_attributes() {
     denied.result = sample(9, va, &[], Some("E_Load_Access_Fault")).result;
     let mut access_fault = denied.clone();
     access_fault.pre_registers.insert("pma_regions".into(), sv48.pre_registers["pma_regions"].clone());
+    let mut access_fault_without_pma = access_fault.clone();
+    access_fault_without_pma.pre_registers.remove("pma_regions");
     let sv48_first_level = r#"
         [3,"V",1] [3,"R",0] [3,"W",0] [3,"X",0] [3,"U",0] [3,"G",0] [3,"A",0] [3,"D",0]
         [3,"N",0] [3,"RSW",0] [3,"RSW_60t59b",0] [3,"PBMT",0] [3,"reserved",0]
     "#;
-    let stopped = format!(r#"{sv48_first_level} [3,"PPN","dram_low"]"#);
+    let stopped = format!(r#"{sv48_first_level} [3,"PPN","other"]"#);
     let expected = [
         (
-            71,
+            66,
             r#"
             [2,"V",1] [2,"R",0] [2,"W",0] [2,"X",1] [2,"U",0] [2,"G",0] [2,"A",0] [2,"D",0]
-            [2,"N",0] [2,"RSW",0] [2,"RSW_60t59b",0] [2,"PBMT",0] [2,"reserved",0] [2,"PPN","below_dram"]
+            [2,"N",0] [2,"RSW",0] [2,"RSW_60t59b",0] [2,"PBMT",0] [2,"reserved",0] [2,"PPN","zero"]
         "#
             .into(),
         ),
         (
-            142,
+            132,
             format!(
                 r#"
             {sv48_first_level} [3,"PPN","page_tables"]
             [2,"V",1] [2,"R",1] [2,"W",0] [2,"X",0] [2,"U",1] [2,"G",0] [2,"A",1] [2,"D",1]
-            [2,"N",0] [2,"RSW",0] [2,"RSW_60t59b",0] [2,"PBMT",0] [2,"reserved",0] [2,"PPN","harness"]
+            [2,"N",0] [2,"RSW",0] [2,"RSW_60t59b",0] [2,"PBMT",0] [2,"reserved",0] [2,"PPN","other"]
         "#
             ),
         ),
-        (71, stopped.clone()),
-        (71, stopped),
+        (66, stopped.clone()),
+        (66, stopped.clone()),
+        (66, stopped),
     ];
-    let identities = ["0", "1", "2", "3"].map(|guards| Feature::example(guards, "").identity);
+    let identities = ["0", "1", "2", "3", "4"].map(|guards| Feature::example(guards, "").identity);
     for ((sample, identity), (potential, buckets)) in
-        [sv39, sv48, denied, access_fault].into_iter().zip(identities).zip(expected)
+        [sv39, sv48, denied, access_fault, access_fault_without_pma].into_iter().zip(identities).zip(expected)
     {
         let feature = extract(&sample, &identity, &Riscv64Isa::new());
         assert_eq!(feature.identity, identity);
@@ -132,23 +135,29 @@ fn extract_sv39_sv48_with_eleven_pma_attributes() {
 }
 
 #[test]
-fn extract_ppn_boundaries_and_extended_bits() {
+#[should_panic(expected = "无法读取 1 级 PTE：缺少已知的内存字节：0x80300000")]
+fn extract_rejects_success_without_required_pte_or_platform() {
+    let identity = Feature::example("missing-pte", "").identity;
+    let mut sample = sample(8, 0x8000_0000, &[(0x8020_0010, (0x8030_0000 >> 2) | 1)], None);
+    sample.pre_registers.remove("pma_regions");
+    extract(&sample, &identity, &Riscv64Isa::new());
+}
+
+#[test]
+fn extract_generic_ppn_buckets_and_extended_bits() {
     let identity = Feature::example("0", "").identity;
     for (address, bucket) in [
-        (0x7ffff000, "below_dram"),
-        (0x80000000, "harness"),
-        (0x80100000, "dram_low"),
-        (0x80200000, "root_table"),
-        (1 << 32, "dram_middle"),
-        ((1 << 43) - (1 << 20) - 4096, "dram_middle"),
-        ((1 << 43) - (1 << 20), "dram_top"),
-        (1 << 43, "ge_2p43"),
-        (1 << 48, "ge_2p48"),
+        (0, "zero"),
+        (0x1000, "other"),
+        (0x8000_0000, "other"),
+        (0x8020_0000, "root_table"),
+        (0x0080_0000_0000_0000, "other"),
+        (0x00ff_ffff_ffff_f000, "other"),
     ] {
         let value = 0xd980000000000200 | (address >> 2);
         let sample = sample(8, 0x80000000, &[(0x80200010, value)], Some("E_Load_Page_Fault"));
         let feature = extract(&sample, &identity, &Riscv64Isa::new());
-        assert_eq!(feature.potential, 71);
+        assert_eq!(feature.potential, 66);
         assert_eq!(feature.buckets.len(), 14);
         assert!(feature.buckets.contains(&format!(r#"[2,"PPN","{bucket}"]"#)), "{address:#x}");
         for field in
@@ -176,13 +185,13 @@ fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
         sample(9, va, &[(0x80200ff8, 0x20080401), (0x80201008, 0x200000d3 | (1 << 61)), (0x80000008, u64::MAX)], None);
     sample.pre_registers.insert("menvcfg".into(), json!({"struct":{"bits":bits(PBMTE, 64)}}));
     let enabled = extract(&sample, &identity, &Riscv64Isa::new());
-    assert_eq!(enabled.potential, 142);
+    assert_eq!(enabled.potential, 132);
     assert!(enabled.buckets.contains(r#"[2,"PBMT",1]"#));
 
     sample.pre_registers.remove("menvcfg");
     let disabled = extract(&sample, &identity, &Riscv64Isa::new());
     // 已遇到的叶 PTE 均应计入字段桶；PBMTE 只改变该叶的有效性，不能让缺省 menvcfg 丢掉观察证据。
-    assert_eq!(disabled.potential, 142);
+    assert_eq!(disabled.potential, 132);
     assert!(disabled.buckets.contains(r#"[2,"PBMT",1]"#));
     let leaf = RiscvPte { bits: 0x200000d3 | (1 << 61) };
     assert_eq!(ISA.pte_kind(&leaf, 2, PBMTE), (false, false));
@@ -198,7 +207,7 @@ fn extract_accepts_load_width_serialized_as_bitvector() {
 
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
 
-    assert_eq!(feature.potential, 71);
+    assert_eq!(feature.potential, 66);
     assert!(feature.buckets.contains(r#"[2,"V",1]"#));
 }
 
@@ -246,7 +255,7 @@ fn extract_keeps_pte_buckets_for_naturally_aligned_lw_and_sw() {
         let mut sample = sample(8, 0x8000_0004, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
         set_scalar_instruction(&mut sample, access, 4);
         let feature = extract(&sample, &identity, &Riscv64Isa::new());
-        assert_eq!(feature.potential, 71, "{access:?}");
+        assert_eq!(feature.potential, 66, "{access:?}");
         assert!(feature.buckets.contains(r#"[2,"V",1]"#), "{access:?}");
     }
 }
@@ -257,7 +266,7 @@ fn extract_keeps_pte_buckets_for_unaligned_lw() {
     let mut sample = sample(8, 0x8000_0006, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
     set_scalar_instruction(&mut sample, Access::Load, 4);
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
-    assert_eq!(feature.potential, 71);
+    assert_eq!(feature.potential, 66);
     assert!(feature.buckets.contains(r#"[2,"V",1]"#));
 }
 
@@ -316,7 +325,7 @@ fn extract_records_tail_page_pte_buckets_for_cross_page_access() {
 
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
 
-    assert_eq!(feature.potential, 213);
+    assert_eq!(feature.potential, 198);
     assert!(feature.buckets.contains(r#"[0,"R",0]"#));
     assert!(feature.buckets.contains(r#"[0,"R",1]"#));
 }
@@ -339,7 +348,7 @@ fn extract_stops_before_tail_page_when_first_page_faults() {
 
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
 
-    assert_eq!(feature.potential, 213);
+    assert_eq!(feature.potential, 198);
     assert!(feature.buckets.contains(r#"[0,"R",0]"#));
     assert!(!feature.buckets.contains(r#"[0,"R",1]"#));
 }
@@ -353,7 +362,7 @@ fn extract_wraps_tail_page_after_highest_virtual_address() {
 
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
 
-    assert_eq!(feature.potential, 71);
+    assert_eq!(feature.potential, 66);
     assert!(feature.buckets.contains(r#"[4,"R",0]"#));
     assert!(feature.buckets.contains(r#"[4,"R",1]"#));
 }

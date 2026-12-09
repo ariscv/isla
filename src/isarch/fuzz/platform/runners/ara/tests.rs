@@ -30,7 +30,7 @@ fn sample() -> Sample {
 fn work_dir(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!("ara-{name}-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
-    directory
+    directory.canonicalize().unwrap()
 }
 
 fn artifact(directory: &Path) -> BuiltArtifact {
@@ -99,7 +99,12 @@ fn registry_and_zero_pmp_replay() {
 
 #[test]
 fn rejects_load_windows_outside_the_reserved_ram() {
-    for (start, end) in [(0x7fff_fff0i64, 0x8010_0000i64), (0x8000_0010, 0x8010_0000), (0x8000_0000, 0x8010_0001)] {
+    for (start, end) in [
+        (0x7fff_fff0i64, 0x8010_0000i64),
+        (0x8000_0010, 0x8010_0000),
+        (0x8000_0000, 0x8000_0000),
+        (0x8000_0000, 0x8100_0001),
+    ] {
         let mut settings = config();
         settings.harness["reserved"] = toml::Value::Array(vec![start.into(), end.into()]);
         assert_eq!(
@@ -108,10 +113,10 @@ fn rejects_load_windows_outside_the_reserved_ram() {
         );
     }
     let mut settings = config();
-    settings.harness["reserved"] = toml::Value::Array(vec![0x8000_0000i64.into(), 0x800f_ffffi64.into()]);
+    settings.harness["reserved"] = toml::Value::Array(vec![0x8000_0000i64.into(), 0x8100_0000i64.into()]);
     assert_eq!(
         AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().load_window,
-        [0x8000_0000, 0x800f_ffff]
+        [0x8000_0000, 0x8100_0000]
     );
 }
 
@@ -436,6 +441,7 @@ fn ara_emit_case_checks_expected_memory_writes() {
 
 #[test]
 fn ara_classify_rd_and_memory_mismatch_verdicts() {
+    let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
     let directory = work_dir("post-checks");
     let built = artifact(&directory);
     let mut settings = config();
@@ -480,6 +486,7 @@ fn ara_classify_rd_and_memory_mismatch_verdicts() {
         assert_eq!(observation["spike"]["reason"], json!(ref_reason));
     }
     fs::remove_dir_all(directory).unwrap();
+    drop(signal_lock);
 }
 
 #[test]

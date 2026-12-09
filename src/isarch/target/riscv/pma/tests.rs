@@ -229,7 +229,7 @@ fn pma_regions_validation_hard_fails() {
 }
 
 /// size = "symbolic" 声明符号边界。显式 size_bounds 取闭区间
-/// [下界, 上界]；未声明时用默认域 [4KiB, 2^43]（emu RAM 顶界锚点）。
+/// [下界, 上界]；未声明时用默认域 [4KiB, u64::MAX - base]。
 /// 具体与符号 region 可混排（重叠检查按符号域上界保守处理）。
 #[test]
 fn pma_regions_symbolic_size_parsing() {
@@ -256,7 +256,7 @@ fn pma_regions_symbolic_size_parsing() {
     .parse::<Value>()
     .unwrap();
     let regions = get_pma_regions(&value).unwrap().unwrap();
-    assert_eq!(regions[0].size, PmaSize::Symbolic { min: 0x1000, max: 0x80000000000 });
+    assert_eq!(regions[0].size, PmaSize::Symbolic { min: 0x1000, max: 0xffff_ffff_7fff_ffff });
 
     // 具体与符号混排合法：重叠检查用符号域上界（0x80000000+0x2000 <= 0x90000000 不重叠）
     let value = r#"

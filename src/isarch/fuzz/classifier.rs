@@ -502,7 +502,6 @@ pub fn run<B: BV>(
                 shared,
                 target,
                 &mut executor,
-                &mut feedback,
                 threads,
             )
         } else {

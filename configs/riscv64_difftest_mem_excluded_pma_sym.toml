@@ -217,7 +217,7 @@ region_type = "excluded"
 name = "ram"
 base = "0x80000000"
 size = "symbolic"
-size_bounds = ["0x1000", "0x80000000000"]  # S2：符号边界演示（默认域即此值，这里显式写出）
+size_bounds = ["0x1000", "0x80000000000"]  # S2：显式限定符号区域的大小
 attr = "ram"
 
 # 初态合法域由配置声明。本批模型能力为 S=true、U=true、H=false。

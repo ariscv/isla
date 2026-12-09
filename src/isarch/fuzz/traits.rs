@@ -66,14 +66,6 @@ impl Scheduler for ReplayScheduler {
     }
 }
 
-pub struct NoHardwareOracle;
-impl Oracle for NoHardwareOracle {
-    fn compare(&self, expected: &Value, observed: &Value) -> Option<Value> {
-        let _ = (expected, observed);
-        None
-    }
-}
-
 #[derive(Default)]
 pub struct LogFeedback {
     pub rows: Vec<Value>,
