@@ -1,0 +1,50 @@
+shape conditional-sum-guard
+observe out_value
+
+mode off {
+    fork choose-base-mode at="prop:27" {
+        arm "(= path_mode #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_mode #b0)"
+                return "true"
+                reg out_value "#b01"
+            }
+        }
+        arm "(= path_mode #b1)" {
+            fork choose-out-sum at="prop:29" {
+                arm "(= path_offset #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_mode #b1) (= path_offset #b0))"
+                        return "true"
+                        reg out_value "#b01"
+                    }
+                }
+                arm "(= path_offset #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_mode #b1) (= path_offset #b1))"
+                        return "true"
+                        reg out_value "#b10"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-base-mode at="prop:27" {
+        arm "(= path_mode #b0)"
+        arm "(= path_mode #b1)"
+    }
+    join resume-sum-base at="prop:28"
+    fork choose-out-sum at="prop:29" {
+        arm "(and (= path_mode #b1) (= path_offset #b1))"
+        arm "(or (= path_mode #b0) (and (= path_mode #b1) (= path_offset #b0)))"
+    }
+    join resume-finish-sum-out at="prop:30"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_mode #b0) (and (= path_mode #b1) (= path_offset #b0))) #b01 #b10)"
+    }
+}
