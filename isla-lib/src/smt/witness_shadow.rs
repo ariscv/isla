@@ -6,7 +6,10 @@ use crate::executor::program_control;
 mod array_reads;
 mod rotated_range;
 
-use array_reads::{complete_array_reads, is_missing_concrete_read, verify_array_reads, verify_or_complete_array_reads};
+use array_reads::{
+    complete_array_reads, is_missing_concrete_read, repair_array_read_clause, repair_array_read_premises,
+    verify_array_reads, verify_completed_model, verify_or_complete_array_reads,
+};
 
 const WITNESS_COMPLETION_BUDGET: Duration = Duration::from_secs(1);
 
@@ -142,9 +145,10 @@ impl<'ctx> Bank<'ctx> {
                 return (data, None);
             }
             if current == Some(true) {
-                data["class"] = serde_json::json!("already_satisfied");
-                Z3_model_inc_ref(self.ctx.z3_ctx, source);
-                return (data, Some(ModelCopy { ctx: self.ctx, model: source }));
+                let model = verify_completed_model(copy_model(self.ctx, source), root.z3_ast);
+                data["class"] =
+                    serde_json::json!(if model.is_some() { "already_satisfied" } else { "unverified_model" });
+                return (data, model);
             }
             let Some(missing) = missing_scalars(self.ctx, source, root.z3_ast) else {
                 data["class"] = serde_json::json!("unsupported_traversal");
@@ -178,10 +182,7 @@ impl<'ctx> Bank<'ctx> {
             data["check_milliseconds"] = serde_json::json!(check_started.elapsed().as_secs_f64() * 1000.0);
             data["milliseconds"] = serde_json::json!(started.elapsed().as_secs_f64() * 1000.0);
             if result == Z3_L_TRUE {
-                let model = Z3_solver_get_model(self.ctx.z3_ctx, local.solver);
-                assert!(!model.is_null(), "局部SAT必须提供模型");
-                Z3_model_inc_ref(self.ctx.z3_ctx, model);
-                let model = ModelCopy { ctx: self.ctx, model };
+                let model = copy_query_model(self.ctx, local.solver);
                 let verified = evaluate_bool(self.ctx, model.model, root.z3_ast, true);
                 assert_ne!(verified, Some(false), "局部SAT模型不得违反完整前提");
                 if verified != Some(true) {
@@ -224,7 +225,9 @@ impl<'ctx> Bank<'ctx> {
                 match partial {
                     Some(true) => {
                         // 补全会写入模型。见证池和事务保存点可能共享原模型。
-                        let model = copy_model(self.ctx, *source);
+                        let Some(model) = verify_completed_model(copy_model(self.ctx, *source), root.z3_ast) else {
+                            continue;
+                        };
                         return (
                             serde_json::json!({"sat_claim":true,"method":"retained","attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
                             Some((root, model)),
@@ -234,7 +237,7 @@ impl<'ctx> Bank<'ctx> {
                         partial_false += 1;
                     }
                     None => {
-                        if let Some(model) = complete_array_reads(self.ctx, *source, root.z3_ast, None) {
+                        if let Some(model) = complete_array_reads(self.ctx, *source, root.z3_ast) {
                             return (
                                 serde_json::json!({"sat_claim":true,"method":"retained","attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
                                 Some((root, model)),
@@ -299,6 +302,11 @@ impl<'ctx> Bank<'ctx> {
                             }
                             let field = field.as_ref()?;
                             let premise = first_violated_premise(&root, model.model, &premises)?;
+                            if let Some(verified) =
+                                repair_array_read_premises(self.ctx, model.model, root.z3_ast, premise)
+                            {
+                                return Some(verified);
+                            }
                             try_joint_bitfield(self.ctx, premise, model.model, field, budget, |trial| {
                                 attempts += 1;
                                 verify_or_complete_array_reads(self.ctx, trial, root.z3_ast)
@@ -1189,6 +1197,260 @@ mod tests {
             }
         }
         assert_eq!(z3_timeout::test_query_count(), queries);
+    }
+
+    #[test]
+    fn array_reads_repair_existing_store_after_scalar_bit_flip() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        let word = solver.declare_bitvector(8, info);
+        let index = solver.declare_bitvector(8, info);
+        let array = solver.translate_exp(&Exp::Var(array));
+        let word = solver.translate_exp(&Exp::Var(word));
+        let index = solver.translate_exp(&Exp::Var(index));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let queries = test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let zero = bv(0);
+            let base = owned_ast(&ctx, Z3_mk_const_array(z3, Z3_get_sort(z3, zero.z3_ast), zero.z3_ast));
+            let stored = owned_ast(&ctx, Z3_mk_store(z3, base.z3_ast, bv(9).z3_ast, bv(0x7f).z3_ast));
+            let source = fixed_model(&ctx, &[(&array, &stored), (&word, &zero), (&index, &bv(5))]);
+            let read = array.mk_select(&index);
+            let premise = read.mk_eq(&word);
+            let target = word.extract(5, 5).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+            let root = premise.mk_and(&target);
+            let model = repair_compound(&root, source.model, target.z3_ast, true).expect("应更新已有数组的目标单元");
+            assert_eq!(evaluate_bool(&ctx, model.model, root.z3_ast, true), Some(true));
+            for (evaluation_model, term, expected) in [
+                (model.model, read.clone(), 0x20),
+                (model.model, array.mk_select(&bv(9)), 0x7f),
+                (model.model, array.mk_select(&bv(10)), 0),
+                (source.model, read, 0),
+                (source.model, word, 0),
+            ] {
+                assert_eq!(evaluate_bool(&ctx, evaluation_model, term.mk_eq(&bv(expected)).z3_ast, false), Some(true));
+            }
+        }
+        assert_eq!(test_query_count(), queries);
+    }
+
+    #[test]
+    fn array_reads_native_query_writeback_preserves_solver_model() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let array =
+            solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), SourceLoc::unknown());
+        let array = solver.translate_exp(&Exp::Var(array));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let read = array.mk_select(&bv(4));
+        let initial = read.mk_eq(&bv(0x91));
+        let keep = array.mk_select(&bv(5)).mk_eq(&bv(0x72));
+        let target = read.mk_eq(&bv(0xa6));
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            for (premise, accepted) in [(&keep, true), (&initial, false)] {
+                let query = solver.query_from_assertions(&[initial.z3_ast, keep.z3_ast]);
+                assert_eq!(Z3_solver_check(z3, query.z3_solver), Z3_L_TRUE);
+                let source = query_model(&ctx, query.z3_solver);
+                let root = premise.mk_and(&target);
+                assert_eq!(evaluate_bool(&ctx, source.model, root.z3_ast, false), Some(false));
+
+                // 拒绝场景下前提原本为真，写回后才因目标与前提冲突而被整式核验拒绝。
+                let result = solver.verified_query_model(query.z3_solver, &root).unwrap();
+                assert_eq!(result.is_some(), accepted);
+                if let Some(result) = result {
+                    assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, false), Some(true));
+                }
+                for assertion in [&initial, &keep] {
+                    assert_eq!(evaluate_bool(&ctx, source.model, assertion.z3_ast, false), Some(true));
+                    let native = query_model(&ctx, query.z3_solver);
+                    assert_eq!(evaluate_bool(&ctx, native.model, assertion.z3_ast, false), Some(true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn array_reads_verification_completes_only_an_independent_model() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let known = solver.declare_const(Ty::Bool, info);
+        let missing = solver.declare_const(Ty::Bool, info);
+        let known = solver.translate_exp(&Exp::Var(known));
+        let missing = solver.translate_exp(&Exp::Var(missing));
+        let source = fixed_model(&ctx, &[(&known, &Ast::mk_bool(&ctx, true))]);
+        let root = known.mk_or(&missing);
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let decl = Z3_get_app_decl(z3, Z3_to_app(z3, missing.z3_ast));
+            let candidate = copy_model(&ctx, source.model);
+            assert_eq!(evaluate_bool(&ctx, source.model, root.z3_ast, false), Some(true));
+            let verified = verify_array_reads(&ctx, source.model, root.z3_ast).unwrap();
+            assert_ne!(verified.model, source.model);
+            assert!(!Z3_model_has_interp(z3, source.model, decl));
+            assert_eq!(evaluate_bool(&ctx, verified.model, missing.z3_ast, false), Some(false));
+
+            let verified = verify_or_complete_array_reads(&ctx, candidate, root.z3_ast).unwrap();
+            assert_eq!(evaluate_bool(&ctx, verified.model, missing.z3_ast, false), Some(false));
+        }
+    }
+
+    #[test]
+    fn array_reads_repair_concat_of_existing_and_missing_array_cells() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let array_sort = Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8)));
+        let known = solver.declare_const(array_sort.clone(), info);
+        let missing = solver.declare_const(array_sort, info);
+        let word = solver.declare_bitvector(16, info);
+        let known = solver.translate_exp(&Exp::Var(known));
+        let missing = solver.translate_exp(&Exp::Var(missing));
+        let word = solver.translate_exp(&Exp::Var(word));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let queries = test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let base = owned_ast(&ctx, Z3_mk_const_array(z3, Z3_get_sort(z3, bv(0).z3_ast), bv(0xa0).z3_ast));
+            let source = fixed_model(&ctx, &[(&known, &base), (&word, &Ast::mk_bv_u64(&ctx, 16, 0xa000))]);
+            let high_read = known.mk_select(&bv(1));
+            let low_read = missing.mk_select(&bv(2));
+            let target = word.mk_eq(&Ast::mk_bv_u64(&ctx, 16, 0x3478));
+            let enabled = word.extract(15, 12).mk_eq(&Ast::mk_bv_u64(&ctx, 4, 3));
+            let guarded_read = enabled.mk_not().mk_or(&word.mk_eq(&high_read.mk_concat(&low_read)));
+            let root = guarded_read.mk_and(&target);
+            let model = repair_compound(&root, source.model, target.z3_ast, true).expect("应同时修补两个数组");
+            assert_eq!(evaluate_bool(&ctx, model.model, root.z3_ast, true), Some(true));
+            for (term, expected) in [
+                (high_read.clone(), 0x34),
+                (low_read.clone(), 0x78),
+                (known.mk_select(&bv(2)), 0xa0),
+                (missing.mk_select(&bv(1)), 0),
+            ] {
+                assert_eq!(evaluate_bool(&ctx, model.model, term.mk_eq(&bv(expected)).z3_ast, false), Some(true));
+            }
+            assert_eq!(evaluate_bool(&ctx, source.model, high_read.mk_eq(&bv(0xa0)).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, low_read.mk_eq(&bv(0)).z3_ast, false), None);
+        }
+        assert_eq!(test_query_count(), queries);
+    }
+
+    #[test]
+    fn array_reads_reject_conflicting_concrete_indices_in_existing_array() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        let index = solver.declare_bitvector(8, info);
+        let array = solver.translate_exp(&Exp::Var(array));
+        let index = solver.translate_exp(&Exp::Var(index));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let queries = test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let zero = bv(0);
+            let base = owned_ast(&ctx, Z3_mk_const_array(z3, Z3_get_sort(z3, zero.z3_ast), zero.z3_ast));
+            let source = fixed_model(&ctx, &[(&array, &base), (&index, &bv(4))]);
+            let symbolic_read = array.mk_select(&index);
+            let concrete_read = array.mk_select(&bv(4));
+            let agree = symbolic_read.mk_eq(&bv(3)).mk_and(&concrete_read.mk_eq(&bv(3)));
+            let disagree = symbolic_read.mk_eq(&bv(3)).mk_and(&concrete_read.mk_eq(&bv(5)));
+            assert!(verify_or_complete_array_reads(&ctx, copy_model(&ctx, source.model), agree.z3_ast).is_some());
+            assert!(verify_or_complete_array_reads(&ctx, copy_model(&ctx, source.model), disagree.z3_ast).is_none());
+            assert_eq!(evaluate_bool(&ctx, source.model, concrete_read.mk_eq(&zero).z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count(), queries);
+    }
+
+    #[test]
+    fn array_reads_merge_partially_overlapping_slices_at_the_same_index() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        let index = solver.declare_bitvector(8, info);
+        let array = solver.translate_exp(&Exp::Var(array));
+        let index = solver.translate_exp(&Exp::Var(index));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let nibble = |value| Ast::mk_bv_u64(&ctx, 4, value);
+        let queries = test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let base = owned_ast(&ctx, Z3_mk_const_array(z3, Z3_get_sort(z3, bv(0).z3_ast), bv(0x81).z3_ast));
+            let source = fixed_model(&ctx, &[(&array, &base), (&index, &bv(4))]);
+            let read = array.mk_select(&bv(4));
+            let low = array.mk_select(&index).extract(4, 1).mk_eq(&nibble(0x6));
+            let high = read.extract(6, 3);
+            let agree = low.mk_and(&high.mk_eq(&nibble(0x9)));
+            let disagree = low.mk_and(&high.mk_eq(&nibble(0xb)));
+
+            let fixed = verify_or_complete_array_reads(&ctx, copy_model(&ctx, source.model), agree.z3_ast).unwrap();
+            assert_eq!(evaluate_bool(&ctx, fixed.model, agree.z3_ast, false), Some(true));
+            // 位 0 和位 7 保留原值，其余位按两个位段写回。
+            assert_eq!(evaluate_bool(&ctx, fixed.model, read.mk_eq(&bv(0xcd)).z3_ast, false), Some(true));
+            assert!(verify_or_complete_array_reads(&ctx, copy_model(&ctx, source.model), disagree.z3_ast).is_none());
+            assert_eq!(evaluate_bool(&ctx, source.model, array.mk_eq(&base).z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count(), queries);
+    }
+
+    #[test]
+    fn array_reads_repair_slices_with_boolean_definitions_and_original_target() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        let word = solver.declare_bitvector(8, info);
+        let mut declare_flag = || {
+            let symbol = solver.declare_const(Ty::Bool, info);
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let flags: Vec<_> = (0..20).map(|_| declare_flag()).collect();
+        let memory = solver.translate_exp(&Exp::Var(array));
+        let word = solver.translate_exp(&Exp::Var(word));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let queries = test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let no = Ast::mk_bool(&ctx, false);
+            let base = owned_ast(&ctx, Z3_mk_const_array(z3, Z3_get_sort(z3, bv(0).z3_ast), bv(0xa0).z3_ast));
+            let initial_word = bv(0);
+            let yes = Ast::mk_bool(&ctx, true);
+            let mut bindings = vec![(&memory, &base), (&word, &initial_word)];
+            bindings.extend(flags.iter().zip([&no, &yes].into_iter().cycle()));
+            let source = fixed_model(&ctx, &bindings);
+            let read = memory.mk_select(&bv(7));
+            let original_target = word.extract(3, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 4, 6));
+            let first_def = flags[0].mk_eq(&original_target);
+            let defs =
+                flags.windows(2).fold(first_def, |prefix, pair| prefix.mk_and(&pair[1].mk_eq(&pair[0].mk_not())));
+            let slice = read.extract(3, 0).mk_eq(&word.extract(3, 0));
+            let root = slice.mk_and(&defs).mk_and(&original_target);
+            let model = repair_compound(&root, source.model, original_target.z3_ast, true)
+                .expect("应重算布尔定义链并修补数组位段");
+            assert_eq!(evaluate_bool(&ctx, model.model, root.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model.model, read.mk_eq(&bv(0xa6)).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, read.mk_eq(&bv(0xa0)).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model.model, flags[19].z3_ast, false), Some(false));
+            let direct_target = read.extract(7, 4).mk_eq(&Ast::mk_bv_u64(&ctx, 4, 0xb));
+            let original = word.mk_eq(&initial_word).mk_and(&direct_target);
+            let direct = repair_compound(&original, source.model, direct_target.z3_ast, true)
+                .expect("应直接修补目标里的数组读取");
+            assert_eq!(evaluate_bool(&ctx, direct.model, original.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, direct.model, read.mk_eq(&bv(0xb0)).z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count(), queries);
     }
 
     #[test]
@@ -2099,7 +2361,7 @@ unsafe fn copy_model(ctx: &Context, source: Z3_model) -> ModelCopy<'_> {
 }
 pub(super) fn verify_query_formulas(ctx: &Context, query: Z3_solver, formulas: &[Ast<'_>]) -> Vec<bool> {
     unsafe {
-        let model = query_model(ctx, query);
+        let model = copy_query_model(ctx, query);
         formulas.iter().map(|formula| evaluate_bool(ctx, model.model, formula.z3_ast, true) == Some(true)).collect()
     }
 }
@@ -2111,13 +2373,18 @@ pub(super) fn verify_complete_query(
     original_target: Option<&Ast<'_>>,
 ) -> bool {
     unsafe {
-        let model = query_model(ctx, query);
+        let model = copy_query_model(ctx, query);
         terms
             .iter()
             .copied()
             .chain(original_target.map(|target| target.z3_ast))
             .all(|term| evaluate_bool(ctx, model.model, term, true) == Some(true))
     }
+}
+
+unsafe fn copy_query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
+    let source = query_model(ctx, query);
+    copy_model(ctx, source.model)
 }
 
 unsafe fn query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
@@ -2557,7 +2824,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         premises: &Ast<'ctx>,
     ) -> Result<Option<ModelCopy<'ctx>>, SmtError> {
         unsafe {
-            let model = query_model(self.ctx, query);
+            let model = copy_query_model(self.ctx, query);
             let verified = verify_or_complete_array_reads(self.ctx, model, premises.z3_ast);
             if program_control::stopping() {
                 return Err(SmtError::ProgramStopped);
@@ -2874,13 +3141,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let z3 = self.ctx.z3_ctx;
         let value = unsafe {
-            let model = Z3_solver_get_model(z3, query.z3_solver);
-            assert!(!model.is_null(), "小前提可满足时必须有模型");
-            let mut value = std::ptr::null_mut();
             if witness_time_left(deadline).is_zero() {
                 return Expired;
             }
-            match z3_timeout::program_call(z3, || Z3_model_eval(z3, model, divisor.z3_ast, true, &mut value)) {
+            let model = copy_query_model(self.ctx, query.z3_solver);
+            let mut value = std::ptr::null_mut();
+            match z3_timeout::program_call(z3, || Z3_model_eval(z3, model.model, divisor.z3_ast, true, &mut value)) {
                 None => return Hit(Error(SmtError::ProgramStopped)),
                 Some(_) if witness_time_left(deadline).is_zero() => return Expired,
                 Some(true) if Z3_is_numeral_ast(z3, value) => owned_ast(self.ctx, value),
@@ -3325,8 +3591,7 @@ unsafe fn repair_boolean_definitions<'ctx>(
             Z3_add_const_interp(z3, trial.model, decl, concrete.z3_ast);
         }
     }
-    let verified = verify_or_complete_array_reads(ctx, candidate?, root.z3_ast)?;
-    (evaluate_bool(ctx, verified.model, root.z3_ast, true) == Some(true)).then_some(verified)
+    verify_or_complete_array_reads(ctx, candidate?, root.z3_ast)
 }
 
 /// 保留已试出的目标位，只翻转首个违例前提中相交排斥位段的剩余位。
@@ -3437,6 +3702,11 @@ unsafe fn repair_compound<'ctx>(
             && evaluate_bool(ctx, copy.model, target, false) == Some(true)
         {
             let premise = first_violated_premise(root, copy.model, &premises);
+            if let Some(verified) =
+                premise.and_then(|premise| repair_array_read_premises(ctx, copy.model, root.z3_ast, premise))
+            {
+                return Some(verified);
+            }
             if let Some((locked, premise)) = locked.as_ref().zip(premise) {
                 if let Some(result) = try_joint_bitfield(ctx, premise, copy.model, locked, budget, |trial| {
                     if let Some(verified) = verify_array_reads(ctx, trial.model, root.z3_ast) {
@@ -3492,7 +3762,7 @@ unsafe fn repair_compound<'ctx>(
                 return Some(verified);
             }
         }
-        copy = search(ctx, copy.model, vec![(premise, true)], locked.as_ref(), &mut budget, &mut |trial, _| {
+        let mut accept_premise = |trial, _: &mut usize| {
             let trial = verify_or_complete_array_reads(ctx, trial, premise)?;
             if evaluate_bool(ctx, trial.model, target, false) != Some(true) {
                 return None;
@@ -3503,11 +3773,19 @@ unsafe fn repair_compound<'ctx>(
                 }
             }
             Some(trial)
-        })?;
+        };
+        let premise_ast = owned_ast(ctx, premise);
+        copy = repair_array_read_clause(&premise_ast, copy.model)
+            .and_then(|trial| {
+                budget = budget.checked_sub(1)?;
+                accept_premise(trial, &mut budget)
+            })
+            .or_else(|| {
+                search(ctx, copy.model, vec![(premise, true)], locked.as_ref(), &mut budget, &mut accept_premise)
+            })?;
         repaired_premises.push(premise);
         if let Some(verified) = verify_array_reads(ctx, copy.model, root.z3_ast) {
-            let verified = verify_or_complete_array_reads(ctx, verified, root.z3_ast)?;
-            return (evaluate_bool(ctx, verified.model, root.z3_ast, true) == Some(true)).then_some(verified);
+            return Some(verified);
         }
         // 首个前提已经修好时，给锁定单比特的候选留一次后续试值。
         // 剩余不足四步时，连一层守卫、叶节点和回填都可能走不完。
@@ -3619,7 +3897,15 @@ unsafe fn repair_leaf<'ctx>(
 ) -> Option<ModelCopy<'ctx>> {
     repair_equality(goal, source, locked, budget, &mut accept)
         .or_else(|| repair_zero_remainder(goal, source, locked, budget, &mut accept))
-        .or_else(|| repair_bv_inequality(goal, source, locked, budget, accept))
+        .or_else(|| repair_bv_inequality(goal, source, locked, budget, &mut accept))
+        .or_else(|| {
+            if *budget == 0 || program_control::stopping() {
+                return None;
+            }
+            let copy = repair_array_read_clause(goal, source)?;
+            *budget -= 1;
+            accept(copy, budget)
+        })
 }
 
 /// 二次幂除数的余数是否为零，只取决于被除数的低位。
