@@ -28,6 +28,31 @@ fn in_default_process(name: &str, test: impl FnOnce()) {
 }
 
 #[test]
+fn budget_cleanup_arm_error_proof_walks_and_stops_on_deep_dag() {
+    in_default_process("budget_cleanup_arm_error_proof_walks_and_stops_on_deep_dag", || {
+        use crate::executor::program_control::{interrupted, CheckScope, ProgramControl};
+
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let leaf = solver.translate_exp(&Var(symbol));
+        let target = (0..1024).fold(leaf.clone(), |term, _| term.mk_and(&term));
+        let premise = leaf.mk_not();
+        let before = test_query_count();
+        assert!(arm_error_proof::proves_dead(&target, std::slice::from_ref(&premise)));
+        assert!(!arm_error_proof::proves_dead(&target, std::slice::from_ref(&leaf)));
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(!arm_error_proof::proves_dead(&target, &[premise]));
+        assert!(interrupted());
+        drop(checks);
+        drop(control);
+        assert_eq!(test_query_count() - before, 0);
+    });
+}
+
+#[test]
 fn restored_branch_reuses_scalar_witness_from_model_with_array_function() {
     in_default_process("restored_branch_reuses_scalar_witness_from_model_with_array_function", || {
         let ctx = Context::new(Config::new());

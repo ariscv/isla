@@ -1,12 +1,89 @@
 //! 失败叶的局部反证。只按目标中的 ITE 选择来源，并用该快照的断言传播事实。
 use super::*;
+use crate::executor::program_control::stopping;
+use ahash::{AHashMap, AHashSet};
 
 type Literal = i32;
 
 const TRUE: Literal = 1;
 const FALSE: Literal = -TRUE;
-const MAX_DEPTH: usize = 256;
-const MAX_CHOICES: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Bool(Z3_ast),
+    Equal(Z3_ast, Z3_ast),
+    Bit(Z3_ast, u32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_the_last_of_32769_requested_bits() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let left = solver.declare_bitvector(32_769, info);
+        let right = solver.declare_bitvector(32_769, info);
+        let left = solver.translate_exp(&Exp::Var(left));
+        let right = solver.translate_exp(&Exp::Var(right));
+        let before = test_query_count();
+        let mut proof = Proof::new(&ctx);
+        let equal = proof.encode(Key::equal(left.z3_ast, right.z3_ast)).unwrap();
+        for bit in 0..32_769 {
+            proof.encode(Key::Bit(left.z3_ast, bit)).unwrap();
+        }
+        proof.project_equalities();
+        let first = proof.bits[&(left.z3_ast, 32_768)];
+        let second = proof.bits[&(right.z3_ast, 32_768)];
+        assert!(proof.propagate(vec![TRUE, equal, first, -second]));
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn explores_600_distinct_source_guards_and_restores_assignments() {
+        let ctx = Context::new(Config::new());
+        let mut proof = Proof::new(&ctx);
+        let mut goal = TRUE;
+        for index in 0..600 {
+            let guard = proof.fresh(Inputs::Atom);
+            let witness = proof.fresh(Inputs::Atom);
+            proof.clause(&[-guard, witness]);
+            proof.clause(&[-guard, -witness]);
+            if index == 0 {
+                proof.clause(&[guard, witness]);
+                proof.clause(&[guard, -witness]);
+            }
+            goal = proof.fresh(Inputs::Choose { guard, yes: goal, no: goal, split: true });
+        }
+        assert!(proof.all_sources_conflict(goal));
+        assert!(proof.trail.is_empty());
+        assert!(proof.values.iter().all(Option::is_none));
+    }
+}
+
+impl Key {
+    fn equal(a: Z3_ast, b: Z3_ast) -> Self {
+        if a < b {
+            Self::Equal(a, b)
+        } else {
+            Self::Equal(b, a)
+        }
+    }
+}
+
+enum Rule {
+    Atom,
+    Constant(Literal),
+    Input(Key, bool),
+    All(Vec<(Key, bool)>, bool),
+    Choose { guard: Key, yes: Key, no: Key, split: bool },
+    Equal(Key, Key),
+    BitwiseEqual(Z3_ast, Z3_ast, u32),
+    Xor(Vec<Key>),
+}
 
 #[derive(Clone)]
 enum Inputs {
@@ -30,7 +107,6 @@ struct Proof<'ctx> {
     occurrences: Vec<Vec<usize>>,
     values: Vec<Option<bool>>,
     trail: Vec<Literal>,
-    choices_left: usize,
 }
 
 /// 等式左侧的自由常量可以沿右侧追溯输入；其它约束按共享输入相连。
@@ -49,7 +125,7 @@ pub(super) fn relevant_assertions(goal: &Ast, assertions: &[Ast]) -> Option<Vec<
             if !seen.insert(node) {
                 continue;
             }
-            if crate::executor::program_control::stopping() {
+            if stopping() {
                 return None;
             }
             unsafe {
@@ -99,17 +175,17 @@ pub(super) fn relevant_assertions(goal: &Ast, assertions: &[Ast]) -> Option<Vec<
 pub(super) fn proves_dead(target: &Ast<'_>, assertions: &[Ast<'_>]) -> bool {
     let mut proof = Proof::new(target.ctx);
     proof.collect_aliases(assertions);
-    let Some(goal) = proof.boolean(target.z3_ast, MAX_DEPTH) else { return false };
+    let Some(goal) = proof.encode(Key::Bool(target.z3_ast)) else { return false };
     if goal == FALSE {
         return true;
     }
     // 冻结断言可能提供带守卫的全宽等式。先连接已引用的位，再追溯来源。
     let mut facts = vec![TRUE, goal];
     for assertion in assertions {
-        if crate::executor::program_control::stopping() {
+        if stopping() {
             return false;
         }
-        if let Some(fact) = proof.boolean(assertion.z3_ast, MAX_DEPTH) {
+        if let Some(fact) = proof.encode(Key::Bool(assertion.z3_ast)) {
             facts.push(fact);
         }
     }
@@ -126,12 +202,12 @@ pub(super) fn retain_reachable<'ctx>(
     let mut proof = Proof::new(ctx);
     let goals: Vec<_> = reach_terms
         .iter()
-        .map(|reach| reach.as_ref().and_then(|reach| proof.boolean(reach.z3_ast, MAX_DEPTH)))
+        .map(|reach| reach.as_ref().and_then(|reach| proof.encode(Key::Bool(reach.z3_ast))))
         .collect();
     let common: Vec<_> = groups
         .iter()
         .map(|(factor, _)| match factor {
-            Some(term) => proof.boolean(term.z3_ast, MAX_DEPTH),
+            Some(term) => proof.encode(Key::Bool(term.z3_ast)),
             None => Some(TRUE),
         })
         .collect();
@@ -169,7 +245,6 @@ impl<'ctx> Proof<'ctx> {
             occurrences: vec![Vec::new()],
             values: vec![None],
             trail: Vec::new(),
-            choices_left: MAX_CHOICES,
         }
     }
 
@@ -177,18 +252,17 @@ impl<'ctx> Proof<'ctx> {
         let traced = self.next_choice(goal).is_some();
         self.propagate(facts.clone())
             || ((traced || self.next_choice(goal).is_some())
-                && (self.all_sources_conflict(goal, MAX_DEPTH) || (solve && self.boolean_source_conflict(&facts))))
+                && (self.all_sources_conflict(goal) || (solve && self.boolean_source_conflict(&facts))))
     }
 
     fn refute_group(&mut self, shared: Literal, group: &[(usize, Literal)], refuted: &mut [bool], solve: bool) {
-        if crate::executor::program_control::stopping() {
+        if stopping() {
             return;
         }
         #[cfg(test)]
         super::deferred_assertions::count_test_obligation_proof();
         let alternatives = -self.all(group.iter().map(|&(_, goal)| -goal).collect());
         let goal = self.all(vec![shared, alternatives]);
-        self.choices_left = MAX_CHOICES;
         let conflict = self.refutes(goal, vec![TRUE, goal], solve);
         for literal in self.trail.drain(..) {
             self.values[slot(literal)] = None;
@@ -289,7 +363,7 @@ impl<'ctx> Proof<'ctx> {
             if !seen.insert(node) {
                 continue;
             }
-            if crate::executor::program_control::stopping() {
+            if stopping() {
                 break;
             }
             unsafe {
@@ -325,59 +399,135 @@ impl<'ctx> Proof<'ctx> {
         }
     }
 
-    fn boolean(&mut self, node: Z3_ast, depth: usize) -> Option<Literal> {
-        if let Some(&known) = self.terms.get(&node) {
+    fn cached(&self, key: Key) -> Option<Literal> {
+        match key {
+            Key::Bool(node) => self.terms.get(&node).copied(),
+            Key::Equal(a, b) if a == b => Some(TRUE),
+            Key::Equal(a, b) => self.equalities.get(&(a, b)).copied(),
+            Key::Bit(node, bit) => self.bits.get(&(node, bit)).copied(),
+        }
+    }
+
+    fn encode(&mut self, root: Key) -> Option<Literal> {
+        if stopping() {
+            return None;
+        }
+        if let Some(known) = self.cached(root) {
             return Some(known);
         }
-        let Some(child) = depth.checked_sub(1) else { return Some(self.fresh(Inputs::Atom)) };
+        enum Step {
+            Visit(Key),
+            Finish(Key, Rule),
+        }
+        use Step::*;
+        let mut pending = vec![Visit(root)];
+        let mut active = AHashSet::new();
+        let mut cycles = AHashMap::new();
+        while let Some(step) = pending.pop() {
+            if stopping() {
+                return None;
+            }
+            match step {
+                Visit(key) => {
+                    if self.cached(key).is_some() {
+                        continue;
+                    }
+                    if !active.insert(key) {
+                        // 等式中的别名定义可能成环。回边以自由布尔量表示，只放宽反证公式。
+                        cycles.entry(key).or_insert_with(|| self.fresh(Inputs::Atom));
+                        continue;
+                    }
+                    let rule = match key {
+                        Key::Bool(node) => self.boolean_rule(node),
+                        Key::Equal(a, b) => self.equality_rule(a, b),
+                        Key::Bit(node, bit) => self.bit_rule(node, bit),
+                    };
+                    let mut inputs = Vec::new();
+                    match &rule {
+                        Rule::Atom | Rule::Constant(_) => (),
+                        Rule::Input(key, _) => inputs.push(*key),
+                        Rule::All(terms, _) => inputs.extend(terms.iter().map(|&(key, _)| key)),
+                        Rule::Choose { guard, yes, no, .. } => inputs.extend([*guard, *yes, *no]),
+                        Rule::Equal(a, b) => inputs.extend([*a, *b]),
+                        Rule::BitwiseEqual(a, b, width) => {
+                            for bit in 0..*width {
+                                inputs.extend([Key::Bit(*a, bit), Key::Bit(*b, bit)]);
+                            }
+                        }
+                        Rule::Xor(terms) => inputs.extend(terms.iter().copied()),
+                    }
+                    pending.push(Finish(key, rule));
+                    pending.extend(inputs.into_iter().rev().map(Visit));
+                }
+                Finish(key, rule) => {
+                    let input = |proof: &Self, key: Key| proof.cached(key).unwrap_or_else(|| cycles[&key]);
+                    let signed = |literal: Literal, positive| if positive { literal } else { -literal };
+                    let value = match rule {
+                        Rule::Atom => self.fresh(Inputs::Atom),
+                        Rule::Constant(value) => value,
+                        Rule::Input(key, positive) => signed(input(self, key), positive),
+                        Rule::All(terms, positive) => {
+                            let terms = terms.into_iter().map(|(key, side)| signed(input(self, key), side)).collect();
+                            signed(self.all(terms), positive)
+                        }
+                        Rule::Choose { guard, yes, no, split } => {
+                            self.choose(input(self, guard), input(self, yes), input(self, no), split)
+                        }
+                        Rule::Equal(a, b) => self.equal(input(self, a), input(self, b)),
+                        Rule::BitwiseEqual(a, b, width) => {
+                            let bits = (0..width)
+                                .map(|bit| self.equal(input(self, Key::Bit(a, bit)), input(self, Key::Bit(b, bit))))
+                                .collect();
+                            self.all(bits)
+                        }
+                        Rule::Xor(terms) => {
+                            terms.into_iter().fold(FALSE, |value, key| -self.equal(value, input(self, key)))
+                        }
+                    };
+                    assert!(active.remove(&key));
+                    match key {
+                        Key::Bool(node) => {
+                            self.terms.insert(node, value);
+                        }
+                        Key::Equal(a, b) => self.record_equality(a, b, value),
+                        Key::Bit(node, bit) => {
+                            self.bits.insert((node, bit), value);
+                            self.bit_requests.push((node, bit));
+                        }
+                    }
+                }
+            }
+        }
+        self.cached(root)
+    }
+
+    fn boolean_rule(&self, node: Z3_ast) -> Rule {
         let ctx = self.ctx.z3_ctx;
-        let result = unsafe {
-            let Some((app, kind)) = rewrite::application(ctx, node) else {
-                return Some(self.fresh(Inputs::Atom));
-            };
+        unsafe {
+            let Some((app, kind)) = rewrite::application(ctx, node) else { return Rule::Atom };
             let arg = |i| Z3_get_app_arg(ctx, app, i);
+            let boolean = |index| Key::Bool(arg(index));
             let arity = Z3_get_app_num_args(ctx, app);
             match kind {
-                k if k == DeclKind::TRUE as u32 => TRUE,
-                k if k == DeclKind::FALSE as u32 => FALSE,
-                k if k == DeclKind::NOT as u32 => -self.boolean(arg(0), child)?,
+                k if k == DeclKind::TRUE as u32 => Rule::Constant(TRUE),
+                k if k == DeclKind::FALSE as u32 => Rule::Constant(FALSE),
+                k if k == DeclKind::NOT as u32 => Rule::Input(boolean(0), false),
                 k if k == DeclKind::AND as u32 || k == DeclKind::OR as u32 || k == DeclKind::IMPLIES as u32 => {
                     let and = k == DeclKind::AND as u32;
                     let implies = k == DeclKind::IMPLIES as u32;
-                    let terms = (0..arity)
-                        .map(|i| {
-                            let value = self.boolean(arg(i), child)?;
-                            Some(if and || (implies && i == 0) { value } else { -value })
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    let combined = self.all(terms);
-                    if and {
-                        combined
-                    } else {
-                        -combined
-                    }
+                    Rule::All((0..arity).map(|i| (boolean(i), and || (implies && i == 0))).collect(), and)
                 }
                 k if k == DeclKind::ITE as u32 => {
-                    let guard = self.boolean(arg(0), child)?;
-                    let yes = self.boolean(arg(1), child)?;
-                    let no = self.boolean(arg(2), child)?;
-                    self.choose(guard, yes, no, false)
+                    Rule::Choose { guard: boolean(0), yes: boolean(1), no: boolean(2), split: false }
                 }
-                k if [DeclKind::EQ, DeclKind::IFF, DeclKind::DISTINCT].iter().any(|kind| k == *kind as u32)
-                    && arity == 2 =>
+                k if arity == 2
+                    && [DeclKind::EQ, DeclKind::IFF, DeclKind::DISTINCT].map(|op| op as u32).contains(&k) =>
                 {
-                    let equal = self.compare_terms(arg(0), arg(1), child)?;
-                    if k == DeclKind::DISTINCT as u32 {
-                        -equal
-                    } else {
-                        equal
-                    }
+                    Rule::Input(Key::equal(arg(0), arg(1)), k != DeclKind::DISTINCT as u32)
                 }
-                _ => self.fresh(Inputs::Atom),
+                _ => Rule::Atom,
             }
-        };
-        self.terms.insert(node, result);
-        Some(result)
+        }
     }
 
     fn comparison_literal(ctx: Z3_context, node: Z3_ast) -> bool {
@@ -389,210 +539,167 @@ impl<'ctx> Proof<'ctx> {
         }
     }
 
-    fn compare_terms(&mut self, a: Z3_ast, b: Z3_ast, depth: usize) -> Option<Literal> {
-        if a == b {
-            return Some(TRUE);
+    fn equality_rule(&self, a: Z3_ast, b: Z3_ast) -> Rule {
+        if let Some(&source) = self.aliases.get(&a) {
+            return Rule::Input(Key::equal(source, b), true);
         }
-        let key = if a < b { (a, b) } else { (b, a) };
-        if let Some(&known) = self.equalities.get(&key) {
-            return Some(known);
+        if let Some(&source) = self.aliases.get(&b) {
+            return Rule::Input(Key::equal(a, source), true);
         }
-        let Some(child) = depth.checked_sub(1) else { return Some(self.fresh(Inputs::Atom)) };
         let ctx = self.ctx.z3_ctx;
-        let result = unsafe {
+        unsafe {
             let sort = Z3_get_sort_kind(ctx, Z3_get_sort(ctx, a));
-            if let Some(&source) = self.aliases.get(&a) {
-                self.compare_terms(source, b, child)?
-            } else if let Some(&source) = self.aliases.get(&b) {
-                self.compare_terms(a, source, child)?
-            } else if sort == SortKind::Bool {
-                let lhs = self.boolean(a, child)?;
-                let rhs = self.boolean(b, child)?;
-                self.equal(lhs, rhs)
+            if sort == SortKind::Bool {
+                Rule::Equal(Key::Bool(a), Key::Bool(b))
             } else if sort == SortKind::BV && Z3_is_numeral_ast(ctx, a) && Z3_is_numeral_ast(ctx, b) {
-                let left = CStr::from_ptr(Z3_get_numeral_string(ctx, a)).to_bytes().to_vec();
-                let right = CStr::from_ptr(Z3_get_numeral_string(ctx, b)).to_bytes();
-                if left == right {
-                    TRUE
-                } else {
-                    FALSE
-                }
+                // 同位宽的数值以其 Z3 AST 标识归一化。相同 AST 已在缓存入口返回。
+                Rule::Constant(FALSE)
             } else if let Some(width) = self.bv_width(a).filter(|&width| width <= 8) {
-                let mut bits = Vec::new();
-                for bit in 0..width {
-                    let lhs = self.bit(a, bit, child)?;
-                    let rhs = self.bit(b, bit, child)?;
-                    bits.push(self.equal(lhs, rhs));
-                }
-                self.all(bits)
+                Rule::BitwiseEqual(a, b, width)
             } else {
                 let literal = |node| Self::comparison_literal(ctx, node);
                 let (value, constant) = if literal(b) { (a, b) } else { (b, a) };
                 match rewrite::application(ctx, value) {
                     Some((app, kind)) if kind == DeclKind::ITE as u32 && literal(constant) => {
-                        // 标记、下标等取值也可经 ITE 汇合。把相等条件推入各来源。
-                        let guard = self.boolean(Z3_get_app_arg(ctx, app, 0), child)?;
-                        let yes = self.compare_terms(Z3_get_app_arg(ctx, app, 1), constant, child)?;
-                        let no = self.compare_terms(Z3_get_app_arg(ctx, app, 2), constant, child)?;
-                        self.choose(guard, yes, no, false)
+                        let arg = |i| Z3_get_app_arg(ctx, app, i);
+                        Rule::Choose {
+                            guard: Key::Bool(arg(0)),
+                            yes: Key::equal(arg(1), constant),
+                            no: Key::equal(arg(2), constant),
+                            split: false,
+                        }
                     }
-                    _ if sort == SortKind::Datatype && literal(a) && literal(b) => FALSE,
-                    _ => self.fresh(Inputs::Atom),
+                    _ if sort == SortKind::Datatype && literal(a) && literal(b) => Rule::Constant(FALSE),
+                    _ => Rule::Atom,
                 }
             }
-        };
-        if result.unsigned_abs() != 1 && self.bv_width(a).is_some_and(|width| width > 8) {
-            self.wide_equalities.entry(a).or_default().push((b, result));
-            self.wide_equalities.entry(b).or_default().push((a, result));
         }
-        self.equalities.insert(key, result);
-        if result.unsigned_abs() != 1 {
-            let literal = |node| Self::comparison_literal(ctx, node);
-            let comparison = match (literal(a), literal(b)) {
-                (false, true) => Some((a, b)),
-                (true, false) => Some((b, a)),
-                _ => None,
-            };
-            if let Some((value, constant)) = comparison {
-                let previous = self.literal_tests.get(&value).cloned().unwrap_or_default();
-                for (other, test) in previous {
-                    if self.compare_terms(constant, other, child) == Some(FALSE) {
-                        self.clause(&[-result, -test]);
-                    }
-                }
-                self.literal_tests.entry(value).or_default().push((constant, result));
-            }
-        }
-        Some(result)
     }
 
-    fn bit(&mut self, node: Z3_ast, bit: u32, depth: usize) -> Option<Literal> {
-        if let Some(&known) = self.bits.get(&(node, bit)) {
-            return Some(known);
+    fn record_equality(&mut self, a: Z3_ast, b: Z3_ast, value: Literal) {
+        self.equalities.insert((a, b), value);
+        if value.unsigned_abs() == 1 {
+            return;
         }
-        let Some(child) = depth.checked_sub(1) else { return Some(self.fresh(Inputs::Atom)) };
-        let result = if let Some(&value) = self.aliases.get(&node) {
-            self.bit(value, bit, child)?
-        } else {
-            self.bit_expression(node, bit, child)?
-        };
-        self.bits.insert((node, bit), result);
-        self.bit_requests.push((node, bit));
-        Some(result)
-    }
-
-    fn bit_expression(&mut self, node: Z3_ast, bit: u32, child: usize) -> Option<Literal> {
+        if self.bv_width(a).is_some_and(|width| width > 8) {
+            self.wide_equalities.entry(a).or_default().push((b, value));
+            self.wide_equalities.entry(b).or_default().push((a, value));
+        }
         let ctx = self.ctx.z3_ctx;
-        Some(unsafe {
+        let literal = |node| Self::comparison_literal(ctx, node);
+        let (term, constant) = match (literal(a), literal(b)) {
+            (false, true) => (a, b),
+            (true, false) => (b, a),
+            _ => return,
+        };
+        if let Some(previous) = self.literal_tests.remove(&term) {
+            for &(other, test) in &previous {
+                if stopping() {
+                    break;
+                }
+                if other != constant && matches!(self.equality_rule(constant, other), Rule::Constant(FALSE)) {
+                    self.clause(&[-value, -test]);
+                }
+            }
+            self.literal_tests.insert(term, previous);
+        }
+        self.literal_tests.entry(term).or_default().push((constant, value));
+    }
+
+    fn bit_rule(&self, node: Z3_ast, bit: u32) -> Rule {
+        if let Some(&value) = self.aliases.get(&node) {
+            return Rule::Input(Key::Bit(value, bit), true);
+        }
+        let ctx = self.ctx.z3_ctx;
+        unsafe {
             if Z3_is_numeral_ast(ctx, node) {
                 let mut value = 0;
                 if Z3_get_numeral_uint64(ctx, node, &mut value) {
-                    if value.checked_shr(bit).unwrap_or(0) & 1 == 0 {
-                        FALSE
-                    } else {
-                        TRUE
-                    }
-                } else {
-                    self.fresh(Inputs::Atom)
+                    return Rule::Constant(if value.checked_shr(bit).unwrap_or(0) & 1 == 0 { FALSE } else { TRUE });
                 }
-            } else if let Some((app, kind)) = rewrite::application(ctx, node) {
-                let arg = |i| Z3_get_app_arg(ctx, app, i);
-                match kind {
-                    k if k == DeclKind::ITE as u32 => {
-                        let guard = self.boolean(arg(0), child)?;
-                        let yes = self.bit(arg(1), bit, child)?;
-                        let no = self.bit(arg(2), bit, child)?;
-                        self.choose(guard, yes, no, true)
-                    }
-                    k if k == DeclKind::EXTRACT as u32 => {
-                        let decl = Z3_get_app_decl(ctx, app);
-                        let lo = u32::try_from(Z3_get_decl_int_parameter(ctx, decl, 1)).unwrap();
-                        self.bit(arg(0), lo + bit, child)?
-                    }
-                    k if k == DeclKind::CONCAT as u32 => {
-                        let mut offset = bit;
-                        let mut result = None;
-                        for i in (0..Z3_get_app_num_args(ctx, app)).rev() {
-                            let width = self.bv_width(arg(i)).unwrap();
-                            if offset < width {
-                                result = self.bit(arg(i), offset, child);
-                                break;
-                            }
-                            offset -= width;
-                        }
-                        result?
-                    }
-                    k if k == DeclKind::ZERO_EXT as u32 || k == DeclKind::SIGN_EXT as u32 => {
-                        let width = self.bv_width(arg(0)).unwrap();
-                        if k == DeclKind::ZERO_EXT as u32 && bit >= width {
-                            FALSE
-                        } else {
-                            self.bit(arg(0), bit.min(width - 1), child)?
-                        }
-                    }
-                    k if k == DeclKind::BLSHR as u32 || k == DeclKind::BSHL as u32 => {
-                        if let Some(amount) = finite_domain::ground::ground_shift_amount(self.ctx, arg(1)) {
-                            let width = self.bv_width(node).unwrap();
-                            let source = if k == DeclKind::BLSHR as u32 {
-                                bit.checked_add(amount).filter(|&source| source < width)
-                            } else {
-                                bit.checked_sub(amount)
-                            };
-                            match source {
-                                Some(source) => self.bit(arg(0), source, child)?,
-                                None => FALSE,
-                            }
-                        } else {
-                            self.fresh(Inputs::Atom)
-                        }
-                    }
-                    k if k == DeclKind::BNOT as u32 => -self.bit(arg(0), bit, child)?,
-                    k if k == DeclKind::BXOR as u32 => {
-                        let mut value = FALSE;
-                        for i in 0..Z3_get_app_num_args(ctx, app) {
-                            let next = self.bit(arg(i), bit, child)?;
-                            value = -self.equal(value, next);
-                        }
-                        value
-                    }
-                    k if k == DeclKind::BAND as u32 || k == DeclKind::BOR as u32 => {
-                        let and = k == DeclKind::BAND as u32;
-                        let bits = (0..Z3_get_app_num_args(ctx, app))
-                            .map(|i| self.bit(arg(i), bit, child).map(|value| if and { value } else { -value }))
-                            .collect::<Option<Vec<_>>>()?;
-                        let combined = self.all(bits);
-                        if and {
-                            combined
-                        } else {
-                            -combined
-                        }
-                    }
-                    _ => self.fresh(Inputs::Atom),
-                }
-            } else {
-                self.fresh(Inputs::Atom)
             }
-        })
+            let Some((app, kind)) = rewrite::application(ctx, node) else { return Rule::Atom };
+            let arg = |i| Z3_get_app_arg(ctx, app, i);
+            match kind {
+                k if k == DeclKind::ITE as u32 => Rule::Choose {
+                    guard: Key::Bool(arg(0)),
+                    yes: Key::Bit(arg(1), bit),
+                    no: Key::Bit(arg(2), bit),
+                    split: true,
+                },
+                k if k == DeclKind::EXTRACT as u32 => {
+                    let decl = Z3_get_app_decl(ctx, app);
+                    let lo = u32::try_from(Z3_get_decl_int_parameter(ctx, decl, 1)).unwrap();
+                    Rule::Input(Key::Bit(arg(0), lo + bit), true)
+                }
+                k if k == DeclKind::CONCAT as u32 => {
+                    let mut offset = bit;
+                    for i in (0..Z3_get_app_num_args(ctx, app)).rev() {
+                        let width = self.bv_width(arg(i)).unwrap();
+                        if offset < width {
+                            return Rule::Input(Key::Bit(arg(i), offset), true);
+                        }
+                        offset -= width;
+                    }
+                    panic!("拼接的位投影超出位宽")
+                }
+                k if k == DeclKind::ZERO_EXT as u32 || k == DeclKind::SIGN_EXT as u32 => {
+                    let width = self.bv_width(arg(0)).unwrap();
+                    if k == DeclKind::ZERO_EXT as u32 && bit >= width {
+                        Rule::Constant(FALSE)
+                    } else {
+                        Rule::Input(Key::Bit(arg(0), bit.min(width - 1)), true)
+                    }
+                }
+                k if k == DeclKind::BLSHR as u32 || k == DeclKind::BSHL as u32 => {
+                    let Some(amount) = finite_domain::ground::ground_shift_amount(self.ctx, arg(1)) else {
+                        return Rule::Atom;
+                    };
+                    let width = self.bv_width(node).unwrap();
+                    let source = if k == DeclKind::BLSHR as u32 {
+                        bit.checked_add(amount).filter(|&source| source < width)
+                    } else {
+                        bit.checked_sub(amount)
+                    };
+                    match source {
+                        Some(source) => Rule::Input(Key::Bit(arg(0), source), true),
+                        None => Rule::Constant(FALSE),
+                    }
+                }
+                k if k == DeclKind::BNOT as u32 => Rule::Input(Key::Bit(arg(0), bit), false),
+                k if k == DeclKind::BXOR as u32 => {
+                    Rule::Xor((0..Z3_get_app_num_args(ctx, app)).map(|i| Key::Bit(arg(i), bit)).collect())
+                }
+                k if k == DeclKind::BAND as u32 || k == DeclKind::BOR as u32 => {
+                    let and = k == DeclKind::BAND as u32;
+                    Rule::All((0..Z3_get_app_num_args(ctx, app)).map(|i| (Key::Bit(arg(i), bit), and)).collect(), and)
+                }
+                _ => Rule::Atom,
+            }
+        }
     }
 
     // 已断言的全宽等式也可能位于守卫下。只连接失败位或事实已经
     // 引用的切片，等式为真时才把两侧的位联系起来。
     fn project_equalities(&mut self) {
-        const MAX_PROJECTIONS: usize = 32_768;
-        let mut projected = HashSet::new();
+        let mut projected = AHashSet::new();
         let mut index = 0;
         while let Some(&(node, bit)) = self.bit_requests.get(index) {
             index += 1;
-            if crate::executor::program_control::stopping() || projected.len() >= MAX_PROJECTIONS {
+            if stopping() {
                 break;
             }
-            let Some(edges) = self.wide_equalities.get(&node).cloned() else { continue };
-            for (other, equal) in edges {
-                if !projected.insert((equal, bit)) {
+            let edge_count = self.wide_equalities.get(&node).map_or(0, Vec::len);
+            for edge in 0..edge_count {
+                if stopping() {
+                    return;
+                }
+                let (other, equal) = self.wide_equalities[&node][edge];
+                if !projected.insert((Key::equal(node, other), bit)) {
                     continue;
                 }
                 let source = self.bits[&(node, bit)];
-                let Some(target) = self.bit(other, bit, MAX_DEPTH) else { continue };
+                let Some(target) = self.encode(Key::Bit(other, bit)) else { return };
                 self.clause(&[-equal, -source, target]);
                 self.clause(&[-equal, source, -target]);
                 self.bit_links.entry(slot(source)).or_default().push((equal, target));
@@ -607,6 +714,9 @@ impl<'ctx> Proof<'ctx> {
 
     fn propagate(&mut self, mut pending: Vec<Literal>) -> bool {
         while let Some(literal) = pending.pop() {
+            if stopping() {
+                return false;
+            }
             if let Some(previous) = self.value(literal) {
                 if !previous {
                     return true;
@@ -639,8 +749,11 @@ impl<'ctx> Proof<'ctx> {
 
     fn next_choice(&self, goal: Literal) -> Option<Literal> {
         let mut pending = vec![goal];
-        let mut seen = HashSet::new();
+        let mut seen = AHashSet::new();
         while let Some(value) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             if !seen.insert(slot(value)) {
                 continue;
             }
@@ -675,7 +788,7 @@ impl<'ctx> Proof<'ctx> {
     // 仍然冲突，才能确定所有来源都不可达。
     fn boolean_source_conflict(&self, facts: &[Literal]) -> bool {
         use splr::{Certificate::UNSAT, SolveIF, SolverError::EmptyClause};
-        if crate::executor::program_control::stopping() {
+        if stopping() {
             return false;
         }
         let clauses: Vec<&[Literal]> =
@@ -685,25 +798,42 @@ impl<'ctx> Proof<'ctx> {
             Ok(mut solver) => solver.solve(),
             Err(construction) => construction,
         };
-        !crate::executor::program_control::stopping() && matches!(result, Ok(UNSAT) | Err(EmptyClause))
+        !stopping() && matches!(result, Ok(UNSAT) | Err(EmptyClause))
     }
 
-    fn all_sources_conflict(&mut self, goal: Literal, depth: usize) -> bool {
-        if depth == 0 || self.choices_left == 0 || crate::executor::program_control::stopping() {
-            return false;
-        }
-        let Some(guard) = self.next_choice(goal) else { return false };
-        self.choices_left -= 1;
-        let prefix = self.trail.len();
-        for choice in [guard, -guard] {
-            let conflict = self.propagate(vec![choice]) || self.all_sources_conflict(goal, depth - 1);
-            for literal in self.trail.drain(prefix..) {
-                self.values[slot(literal)] = None;
+    fn all_sources_conflict(&mut self, goal: Literal) -> bool {
+        let start = self.trail.len();
+        let mut pending = Vec::new();
+        let mut visited = AHashSet::new();
+        let conflict = 'search: loop {
+            if stopping() {
+                break false;
             }
-            if !conflict {
-                return false;
+            // 同一来源在一次反证中只展开一次。共享选择的组合交给布尔求解器。
+            let Some(guard) = self.next_choice(goal).filter(|guard| visited.insert(slot(*guard))) else {
+                break false;
+            };
+            let prefix = self.trail.len();
+            pending.push((prefix, Some(-guard)));
+            if !self.propagate(vec![guard]) {
+                continue;
             }
+            loop {
+                let Some((prefix, other)) = pending.pop() else { break 'search true };
+                for literal in self.trail.drain(prefix..) {
+                    self.values[slot(literal)] = None;
+                }
+                if let Some(choice) = other {
+                    pending.push((prefix, None));
+                    if !self.propagate(vec![choice]) {
+                        break;
+                    }
+                }
+            }
+        };
+        for literal in self.trail.drain(start..) {
+            self.values[slot(literal)] = None;
         }
-        true
+        conflict && !stopping()
     }
 }
