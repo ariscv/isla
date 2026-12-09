@@ -1,7 +1,7 @@
 //! 从原生布尔查询的必真合取项中提取单值有限域和取余零测试。
 use crate::executor::program_control::stopping;
 use crate::smt::arithmetic::{bitvector_constant_operand, zero_remainder_operands};
-use crate::smt::prefix_range::{GuardedLeaves, Overlap, OverlapTarget};
+use crate::smt::prefix_range::{GuardedLeaves, Overlap, OverlapTarget, RotatedBounds};
 use crate::smt::rewrite::{
     application, bitvector_width, extract_bitfield, is_bitvector_numeral, sign_extension_base,
     Z3_get_numeral_binary_string,
@@ -228,6 +228,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     let mut seen_guarded = AHashSet::new();
     unsafe {
         let split_bound = pending.last().and_then(|&target| prefix_range::negated_split_bound(ctx, target));
+        let mut rotated = pending.last().and_then(|&target| RotatedBounds::new(&owned_ast(context, target)));
         let mut required = 0;
         while let Some(term) = pending.pop() {
             if stopping() {
@@ -240,6 +241,9 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                 }
             }
             let Some((app, kind)) = application(ctx, term) else { continue };
+            if let Some(rotated) = rotated.as_mut() {
+                rotated.collect(term, kind);
+            }
             if kind == AND {
                 if visited_conjunctions.insert(term) {
                     for i in 0..Z3_get_app_num_args(ctx, app) {
@@ -297,7 +301,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
         if stopping() {
             return SingletonOutcome::Stopped;
         }
-        if domains.is_empty() && pairs.is_empty() {
+        if domains.is_empty() && pairs.is_empty() && rotated.is_none() {
             return SingletonOutcome::Assumptions(Vec::new());
         }
         let mut assumptions = Vec::new();
@@ -309,6 +313,23 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                 }
                 filter(ctx, app, kind, &mut domains);
             }
+        }
+        if rotated.is_some_and(|bounds| {
+            bounds.contradictory(|term, width| {
+                let domain = domains.get(&term)?;
+                let signed = |candidate: &Candidate| {
+                    let value = u128::try_from(&candidate.value).expect("有限域字面量须在原位宽内");
+                    ((value << (u128::BITS - width)) as i128) >> (u128::BITS - width)
+                };
+                Some((domain.candidates.iter().map(signed).min()?, domain.candidates.iter().map(signed).max()?))
+            })
+        }) {
+            return SingletonOutcome::Contradiction;
+        }
+        if stopping() {
+            return SingletonOutcome::Stopped;
+        }
+        if !domains.is_empty() {
             // 保持假设顺序可复现。字面量已有原生引用，无须重建任意宽度常量。
             let mut fixed = Vec::new();
             for (&symbol, domain) in &domains {

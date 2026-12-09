@@ -3,12 +3,12 @@ use super::*;
 
 pub(super) struct RotatedTarget<'ast, 'ctx> {
     target: &'ast Ast<'ctx>,
-    comparisons: Vec<Comparison>,
+    comparisons: Vec<Comparison<'ctx>>,
 }
 
-struct Comparison {
+struct Comparison<'ctx> {
     value: Z3_ast,
-    bound: Z3_ast,
+    bound: Ast<'ctx>,
     width: u32,
     strict: bool,
     positive: bool,
@@ -34,22 +34,30 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
                 if kind == DeclKind::NOT as u32 {
                     pending.push((arg(0), !positive));
                 } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
+                    if kind == DeclKind::AND as u32 {
+                        let conjunction = owned_ast(target.ctx, term);
+                        if let Some((word, bound, strict)) = prefix_range::split_unsigned_bound(&conjunction) {
+                            let width = word.bv_width().unwrap();
+                            if width <= u128::BITS && rotated_operand(z3, word.z3_ast) {
+                                comparisons.push(Comparison { value: word.z3_ast, bound, width, strict, positive });
+                            }
+                        }
+                    }
                     let remaining = BITFIELD_TRAVERSAL_MAX_NODES.saturating_sub(pending.len());
                     pending.extend((0..Z3_get_app_num_args(z3, app)).take(remaining).rev().map(|i| (arg(i), positive)));
                 } else if kind == DeclKind::ITE as u32 {
                     pending.extend([(arg(2), positive), (arg(1), positive)]);
                 } else if kind == DeclKind::ULEQ as u32 || kind == DeclKind::ULT as u32 {
                     let value = arg(0);
-                    let Some((_, op)) = application(z3, value) else { continue };
                     // 第一次读取定义时，减去常量可能已归一化成加法，减零也可能已折叠。
-                    if ![DeclKind::BSUB, DeclKind::BADD, DeclKind::BOR].map(|kind| kind as u32).contains(&op) {
+                    if !rotated_operand(z3, value) {
                         continue;
                     }
                     let width = rewrite::bitvector_width(z3, value);
                     if width <= u128::BITS {
                         comparisons.push(Comparison {
                             value,
-                            bound: arg(1),
+                            bound: owned_ast(target.ctx, arg(1)),
                             strict: kind == DeclKind::ULT as u32,
                             positive,
                             width,
@@ -87,9 +95,9 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
             if budget == 0 || program_control::stopping() {
                 break;
             }
-            let Comparison { value, bound, width, strict, positive } = *comparison;
+            let Comparison { value, ref bound, width, strict, positive } = *comparison;
             let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
-            let (Some(bound), Some(old)) = (bits(bound), bits(value)) else { continue };
+            let (Some(bound), Some(old)) = (bits(bound.z3_ast), bits(value)) else { continue };
             let bounds = match (positive, strict) {
                 (true, false) => Some((0, bound)),
                 (true, true) => bound.checked_sub(1).map(|hi| (0, hi)),
@@ -151,6 +159,11 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
         let conjuncts = premises.get().expect("旋转候选的查询前提必须已展开");
         repair_boolean_definitions(root, copy.model, conjuncts, first)
     }
+}
+
+unsafe fn rotated_operand(z3: Z3_context, value: Z3_ast) -> bool {
+    application(z3, value)
+        .is_some_and(|(_, op)| [DeclKind::BSUB, DeclKind::BADD, DeclKind::BOR].map(|kind| kind as u32).contains(&op))
 }
 
 /// 沿一条数据依赖反演，保留当前模型中未参与该依赖的位。

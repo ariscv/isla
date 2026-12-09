@@ -75,6 +75,38 @@ fn refutes_unsigned_wrap_with_asserted_slice_and_conditional_step() {
 }
 
 #[test]
+fn refutes_inconsistent_rotated_bounds_with_a_finite_step() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let word = variable(&mut solver, 16);
+    let step = variable(&mut solver, 16);
+    let bv = |value| Ast::mk_bv_u64(&ctx, 16, value);
+    fn split<'ctx>(word: &Ast<'ctx>, shift: u32, upper: u64) -> Ast<'ctx> {
+        let high = word.extract(15, shift).mk_eq(&Ast::mk_bv_u64(word.ctx, 16 - shift, 0));
+        let mut low = word.extract(shift - 1, 0);
+        assert!(low.simplify_native());
+        high.mk_and(&low.mk_bvule(&Ast::mk_bv_u64(word.ctx, shift, upper)))
+    }
+    let before = test_query_count();
+    let upper = word.zero_extend(0).mk_bvule(&bv(0x4000));
+    let step_bound = step.mk_eq(&bv(1)).mk_or(&step.mk_eq(&bv(2)));
+    let advanced = word.mk_bvadd(&step);
+    let above_upper = split(&advanced, 15, 0x4000).mk_not();
+    let other_rotation = split(&word.mk_bvadd(&bv(0xc001)), 5, 15).mk_not();
+    assert!(infer(&ctx, &[&upper, &step_bound, &above_upper, &other_rotation]).is_err());
+    assert!(infer(&ctx, &[&step_bound, &above_upper, &other_rotation]).is_ok());
+    assert!(infer(&ctx, &[&upper, &above_upper, &other_rotation]).is_ok());
+    assert!(infer(&ctx, &[&upper, &step_bound, &above_upper.mk_or(&upper), &other_rotation]).is_ok());
+
+    // 同一组上界允许从模数末端绕到零，不能按整数区间排除。
+    let at_end = word.mk_eq(&bv(0xffff));
+    let wrapped = split(&advanced, 2, 1);
+    assert!(infer(&ctx, &[&at_end, &step_bound, &wrapped]).is_ok());
+    assert_eq!(test_query_count() - before, 0);
+}
+
+#[test]
 fn singleton_domain_filters_nested_disjunction_and_conjunction() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
