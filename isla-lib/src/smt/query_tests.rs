@@ -53,6 +53,34 @@ fn budget_cleanup_arm_error_proof_walks_and_stops_on_deep_dag() {
 }
 
 #[test]
+fn budget_cleanup_entry_witness_tries_the_last_of_32_alternatives_in_memory() {
+    in_default_process("budget_cleanup_entry_witness_tries_the_last_of_32_alternatives_in_memory", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let word = solver.declare_bitvector(16, info);
+        let tag = solver.declare_bitvector(16, info);
+        let eq = |symbol, value| Eq(Box::new(Var(symbol)), Box::new(smtlib::bits64(value, 16)));
+        for value in 1..=256 {
+            solver.assert(Not(Box::new(eq(tag, value))));
+        }
+        solver.remember_witness_inputs(&[(word, ConstantValue::Bv64(16, 0)), (tag, ConstantValue::Bv64(16, 0))]);
+        let expected = eq(word, 0x5400);
+        let original = (1..32)
+            .map(|value| eq(tag, value))
+            .chain(std::iter::once(expected.clone()))
+            .reduce(|left, right| Or(Box::new(left), Box::new(right)))
+            .unwrap();
+        let target = solver.translate_exp(&original);
+        let before = test_query_count();
+        assert_eq!(solver.entry_branch_witness(&target, &[], Some(&original), info), Some(Sat));
+        assert_eq!(test_query_count() - before, 0);
+        assert_eq!(solver.cached_bool_value(&expected).unwrap(), Some(true));
+        assert_eq!(solver.cached_bool_value(&eq(tag, 0)).unwrap(), Some(true));
+    });
+}
+
+#[test]
 fn restored_branch_reuses_scalar_witness_from_model_with_array_function() {
     in_default_process("restored_branch_reuses_scalar_witness_from_model_with_array_function", || {
         let ctx = Context::new(Config::new());
