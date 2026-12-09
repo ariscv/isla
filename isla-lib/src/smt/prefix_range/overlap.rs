@@ -2,7 +2,7 @@
 use super::super::arithmetic::zero_remainder_operands;
 use super::super::witness_shadow::owned_ast;
 use super::*;
-use crate::smt::rewrite::is_bitvector_numeral;
+use crate::smt::rewrite::{bitvector_numeral_u128, is_bitvector_numeral};
 use ahash::AHashSet;
 use num_bigint::BigUint;
 
@@ -95,6 +95,70 @@ impl<'ctx> OverlapTarget<'ctx> {
             let comparison = Comparison::strict(ctx, app, op, negated)?;
             Some(Self { goal: goal.clone(), comparison })
         }
+    }
+
+    /// 若起点上界与模差上界的和仍在位宽内，则终点不能小于起点。
+    pub(in crate::smt) unsafe fn refutes_unsigned_wrap(
+        &self,
+        leaves: &[(Z3_app, u32)],
+        domain_upper: impl Fn(Z3_ast) -> Option<u128>,
+    ) -> bool {
+        let Comparison { left: end, right: start, signed } = self.comparison;
+        let context = self.goal.ctx;
+        let ctx = context.z3_ctx;
+        let width = bitvector_width(ctx, start);
+        if signed || width > u128::BITS || !application(ctx, end).is_some_and(|(_, op)| op == DeclKind::BADD as u32) {
+            return false;
+        }
+        let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
+        let mut upper = mask;
+        for &(app, op) in leaves {
+            if stopping() {
+                return false;
+            }
+            if op == DeclKind::ULEQ as u32 && Z3_get_app_arg(ctx, app, 0) == start {
+                if let Some(value) = bitvector_numeral_u128(ctx, Z3_get_app_arg(ctx, app, 1)) {
+                    upper = upper.min(value);
+                }
+            } else if op == EQ {
+                let Some((field, literal, _)) = bitvector_constant_operand(ctx, app) else { continue };
+                let Some((word, lo, hi)) = extract_bitfield(ctx, field) else { continue };
+                if word == start && hi + 1 == width {
+                    let high = bitvector_numeral_u128(ctx, literal).expect("上位段常量必须能用原位宽表示");
+                    upper = upper.min((high << lo) | crate::bitvector::bzhi_u128(u128::MAX, lo));
+                }
+            }
+        }
+        if upper == mask {
+            return false;
+        }
+        let fits = |delta: &Ast<'ctx>| {
+            domain_upper(delta.z3_ast)
+                .or_else(|| delta.structural_unsigned_upper())
+                .is_some_and(|step| step <= mask - upper)
+        };
+        let mut delta = owned_ast(context, end).mk_bvsub(&owned_ast(context, start));
+        if !delta.simplify_native() || stopping() {
+            return false;
+        }
+        if fits(&delta) {
+            return true;
+        }
+        // 两个条件值分别与共同偏移消去，取两边均满足的上界。
+        let choice = if delta.rewrite_kind(DeclKind::ITE) {
+            Some(delta.clone())
+        } else if delta.rewrite_kind(DeclKind::BADD) {
+            delta.rewrite_args().into_iter().find(|term| term.rewrite_kind(DeclKind::ITE))
+        } else {
+            None
+        };
+        let Some(choice) = choice else { return false };
+        choice.rewrite_args().into_iter().skip(1).all(|arm| {
+            !stopping()
+                && delta
+                    .substitute_many(&[choice.z3_ast], &[arm.z3_ast])
+                    .is_some_and(|mut step| step.simplify_native() && fits(&step))
+        })
     }
 
     /// 与有限域共用前缀遍历，仅在否定的析取及其必真子项中寻找配对。

@@ -82,9 +82,10 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
         };
         let mut budget = 32;
         let mut seen = HashSet::new();
-        for comparison in &self.comparisons {
+        let mut rejected = None;
+        'comparisons: for comparison in &self.comparisons {
             if budget == 0 || program_control::stopping() {
-                return None;
+                break;
             }
             let Comparison { value, bound, width, strict, positive } = *comparison;
             let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
@@ -118,7 +119,7 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
             offsets.extend([0, length, length / 2, old_offset.min(length)]);
             for offset in offsets {
                 if budget == 0 || program_control::stopping() {
-                    return None;
+                    break 'comparisons;
                 }
                 let desired = lo + offset;
                 if desired == old || !seen.insert((value, desired)) {
@@ -128,14 +129,27 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
                 if let Some(found) =
                     invert_value(ctx, source, value, desired, &bits, &mut nodes, &mut budget, &mut |copy| {
                         let copy = verify_or_complete_array_reads(ctx, copy, self.target.z3_ast)?;
-                        verify_or_complete_array_reads(ctx, copy, root.z3_ast)
+                        if let Some(verified) = verify_array_reads(ctx, copy.model, root.z3_ast) {
+                            let verified = verify_or_complete_array_reads(ctx, verified, root.z3_ast)?;
+                            return (evaluate_bool(ctx, verified.model, root.z3_ast, true) == Some(true))
+                                .then_some(verified);
+                        }
+                        if rejected.is_none() {
+                            rejected = Some(copy);
+                        }
+                        None
                     })
                 {
                     return Some(found);
                 }
             }
         }
-        None
+        // 每份源模型至多展开一次完整前提，以修补已通过目标验真的候选。
+        let copy = rejected?;
+        let premises = std::cell::OnceCell::new();
+        let first = repairable_premise(root, copy.model, &premises)?;
+        let conjuncts = premises.get().expect("旋转候选的查询前提必须已展开");
+        repair_boolean_definitions(root, copy.model, conjuncts, first)
     }
 }
 

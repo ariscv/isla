@@ -62,7 +62,18 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
                 pending.push(application(ctx, Z3_get_app_arg(ctx, app, i))?);
             }
         } else if kind == EQ {
-            let (term, numeral, _) = bitvector_constant_operand(ctx, app)?;
+            let (mut term, numeral, _) = bitvector_constant_operand(ctx, app)?;
+            if let Some((extended, 0, hi)) = extract_bitfield(ctx, term) {
+                if let Some((extension, op)) = application(ctx, extended) {
+                    if op == DeclKind::SIGN_EXT as u32 || op == DeclKind::ZERO_EXT as u32 {
+                        let source = Z3_get_app_arg(ctx, extension, 0);
+                        // 截回原宽度时，比较覆盖了源值的全部位。
+                        if hi + 1 == bitvector_width(ctx, source) {
+                            term = source;
+                        }
+                    }
+                }
+            }
             let (term_app, term_kind) = application(ctx, term)?;
             if term_kind != free || Z3_get_app_num_args(ctx, term_app) != 0 || symbol.is_some_and(|sym| sym != term) {
                 return None;
@@ -216,9 +227,17 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     let mut guarded_leaves = Vec::new();
     let mut seen_guarded = AHashSet::new();
     unsafe {
+        let split_bound = pending.last().and_then(|&target| prefix_range::negated_split_bound(ctx, target));
+        let mut required = 0;
         while let Some(term) = pending.pop() {
             if stopping() {
                 return SingletonOutcome::Stopped;
+            }
+            if let Some([high, low]) = split_bound {
+                required |= u8::from(high == term) | (u8::from(low == term) << 1);
+                if required == 3 {
+                    return SingletonOutcome::Contradiction;
+                }
             }
             let Some((app, kind)) = application(ctx, term) else { continue };
             if kind == AND {
@@ -263,6 +282,17 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             {
                 leaves.push((app, kind));
             }
+        }
+        if stopping() {
+            return SingletonOutcome::Stopped;
+        }
+        if overlap.is_some_and(|target| {
+            target.refutes_unsigned_wrap(&leaves, |term| {
+                let domain = domains.get(&term)?;
+                u128::try_from(domain.candidates.iter().map(|candidate| &candidate.value).max()?).ok()
+            })
+        }) {
+            return SingletonOutcome::Contradiction;
         }
         if stopping() {
             return SingletonOutcome::Stopped;

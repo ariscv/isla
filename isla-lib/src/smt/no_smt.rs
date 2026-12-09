@@ -125,8 +125,7 @@ impl<B: BV> Solver<'_, B> {
 
     /// 沿零扩展及表达式定义计算无符号上界，不发出求解查询。
     pub fn structural_unsigned_upper(&self, sym: Sym) -> Option<u128> {
-        let value = self.translate_exp(&Exp::Var(sym));
-        unsafe { bitvector_range(self.ctx, value.z3_ast) }.map(|range| range.unsigned_upper)
+        self.translate_exp(&Exp::Var(sym)).structural_unsigned_upper()
     }
 
     /// 返回 true 仅表示实验模式已经处理；未证明时明确计数并加入安全前提。
@@ -348,6 +347,12 @@ struct BitvectorRange {
     min: i128,
     max: i128,
     unsigned_upper: u128,
+}
+
+impl Ast<'_> {
+    pub(super) fn structural_unsigned_upper(&self) -> Option<u128> {
+        unsafe { bitvector_range(self.ctx, self.z3_ast) }.map(|range| range.unsigned_upper)
+    }
 }
 
 impl BitvectorRange {

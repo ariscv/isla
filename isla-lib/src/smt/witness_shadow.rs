@@ -1446,6 +1446,110 @@ mod tests {
     }
 
     #[test]
+    fn repairs_long_boolean_definition_chain_after_bit_flip() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let symbol = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let input = declare(Ty::BitVec(8));
+        let enabled = declare(Ty::Bool);
+        let flags: Vec<_> = (0..12).map(|_| declare(Ty::Bool)).collect();
+        let yes = Ast::mk_bool(&ctx, true);
+        let old = Ast::mk_bv_u64(&ctx, 8, 0x91);
+        let expected = Ast::mk_bv_u64(&ctx, 8, 0x81);
+        let bit_set = input.extract(4, 4).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+        let definitions: Vec<_> = flags
+            .iter()
+            .zip(std::iter::once(&bit_set).chain(&flags))
+            .map(|(flag, dependency)| flag.mk_eq(&dependency.mk_and(&enabled)))
+            .collect();
+        let prefix = definitions.iter().fold(enabled.clone(), |prefix, definition| prefix.mk_and(definition));
+        let target = bit_set.mk_not();
+        let root = prefix.mk_and(&target);
+        let bindings: Vec<_> =
+            [(&input, &old), (&enabled, &yes)].into_iter().chain(flags.iter().map(|flag| (flag, &yes))).collect();
+        let source = fixed_model(&ctx, &bindings);
+        let before = test_query_count();
+        unsafe {
+            let repaired = repair_compound(&root, source.model, target.z3_ast, true).expect("见证应补齐全部布尔定义");
+            assert_eq!(evaluate_bool(&ctx, repaired.model, root.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, input.mk_eq(&expected).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, flags.last().unwrap().z3_ast, true), Some(false));
+            assert_eq!(evaluate_bool(&ctx, source.model, input.mk_eq(&old).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, flags.last().unwrap().z3_ast, true), Some(true));
+            let impossible = root.mk_and(flags.last().unwrap());
+            assert!(repair_compound(&impossible, source.model, target.z3_ast, true).is_none());
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn bit_flip_repairs_a_second_guarded_premise_after_expensive_first_premise() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let symbol = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let input = declare(Ty::BitVec(8));
+        let first_value = declare(Ty::Bool);
+        let second_value = declare(Ty::Bool);
+        let selector = declare(Ty::Bool);
+        let yes = Ast::mk_bool(&ctx, true);
+        let no = Ast::mk_bool(&ctx, false);
+        let old = Ast::mk_bv_u64(&ctx, 8, 0x03);
+        let expected = Ast::mk_bv_u64(&ctx, 8, 0x13);
+        let target = input.extract(4, 4).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+        let conjunction = (0..5).fold(first_value.clone(), |term, _| selector.mk_and(&term));
+        let first = target.mk_not().mk_or(&conjunction);
+        let second = target.mk_not().mk_or(&selector.ite(&second_value, &no));
+        let root = second.mk_and(&first).mk_and(&target);
+        let source = fixed_model(&ctx, &[(&input, &old), (&first_value, &no), (&second_value, &no), (&selector, &yes)]);
+        let before = test_query_count();
+        unsafe {
+            let repaired = repair_compound(&root, source.model, target.z3_ast, true).expect("应核验两条修补后的前提");
+            assert_eq!(evaluate_bool(&ctx, repaired.model, root.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, input.mk_eq(&expected).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, first_value.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, second_value.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, input.mk_eq(&old).z3_ast, true), Some(true));
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn rotated_range_repairs_the_boolean_definitions_of_its_candidate() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let value = solver.declare_const(Ty::BitVec(8), SourceLoc::unknown());
+        let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let value = solver.translate_exp(&Exp::Var(value));
+        let flag = solver.translate_exp(&Exp::Var(flag));
+        let bv = |bits| Ast::mk_bv_u64(&ctx, 8, bits);
+        let source = fixed_model(&ctx, &[(&value, &bv(0x73)), (&flag, &Ast::mk_bool(&ctx, true))]);
+        let definition = flag.mk_eq(&value.extract(6, 6).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1)));
+        let target = bv(6).mk_bvadd(&value).mk_bvule(&bv(26));
+        let aligned = value.extract(3, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 4, 3));
+        let root = definition.mk_and(&aligned).mk_and(&target);
+        let before = test_query_count();
+        unsafe {
+            let rotation = rotated_range::RotatedTarget::new(&target);
+            let model = rotation.repair(&root, source.model).expect("旋转见证应重算其布尔定义");
+            assert_eq!(evaluate_bool(&ctx, model.model, root.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model.model, value.mk_eq(&bv(3)).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, model.model, flag.z3_ast, true), Some(false));
+            assert_eq!(evaluate_bool(&ctx, source.model, value.mk_eq(&bv(0x73)).z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, flag.z3_ast, true), Some(true));
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn repairs_bv_inequality_through_active_ite_and_concat_extract() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -2944,6 +3048,60 @@ unsafe fn repairable_premise(
     None
 }
 
+/// 找到左侧可重算的自由布尔定义。两个自由常量之间的等式没有固定的定义方向。
+unsafe fn boolean_definition(ctx: &Context, term: Z3_ast, free: u32) -> Option<(Z3_func_decl, Z3_ast)> {
+    let z3 = ctx.z3_ctx;
+    let (app, kind) = application(z3, term)?;
+    if kind != DeclKind::EQ as u32 {
+        return None;
+    }
+    let left = Z3_get_app_arg(z3, app, 0);
+    if sort_kind_raw(z3, Z3_get_sort(z3, left)) != SortKind::Bool as u32 {
+        return None;
+    }
+    let right = Z3_get_app_arg(z3, app, 1);
+    let free_decl = |term| {
+        let (app, kind) = application(z3, term)?;
+        (kind == free && Z3_get_app_num_args(z3, app) == 0).then(|| Z3_get_app_decl(z3, app))
+    };
+    match (free_decl(left), free_decl(right)) {
+        (Some(decl), None) => Some((decl, right)),
+        (None, Some(decl)) => Some((decl, left)),
+        _ => None,
+    }
+}
+
+/// 按断言顺序重算定义，使长依赖链共享一份候选模型和一次整式核验。
+unsafe fn repair_boolean_definitions<'ctx>(
+    root: &Ast<'ctx>,
+    source: Z3_model,
+    premises: &[Z3_ast],
+    first: Z3_ast,
+) -> Option<ModelCopy<'ctx>> {
+    let ctx = root.ctx;
+    let z3 = ctx.z3_ctx;
+    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+    boolean_definition(ctx, first, free)?;
+    let mut candidate: Option<ModelCopy<'ctx>> = None;
+    let yes = Ast::mk_bool(ctx, true);
+    let no = Ast::mk_bool(ctx, false);
+    for &term in premises {
+        if program_control::stopping() {
+            return None;
+        }
+        let Some((decl, expr)) = boolean_definition(ctx, term, free) else { continue };
+        let model = candidate.as_ref().map_or(source, |trial| trial.model);
+        let Some(value) = evaluate_bool(ctx, model, expr, false) else { continue };
+        let concrete = if value { &yes } else { &no };
+        if Z3_model_get_const_interp(z3, model, decl) != concrete.z3_ast {
+            let trial = candidate.get_or_insert_with(|| copy_model(ctx, source));
+            Z3_add_const_interp(z3, trial.model, decl, concrete.z3_ast);
+        }
+    }
+    let verified = verify_or_complete_array_reads(ctx, candidate?, root.z3_ast)?;
+    (evaluate_bool(ctx, verified.model, root.z3_ast, true) == Some(true)).then_some(verified)
+}
+
 /// 保留已试出的目标位，只翻转首个违例前提中相交排斥位段的剩余位。
 unsafe fn try_joint_bitfield<'ctx>(
     ctx: &'ctx Context,
@@ -3095,10 +3253,18 @@ unsafe fn repair_compound<'ctx>(
 
     // 先试完只改目标的候选，再在保留目标的前提下修补失败的断言。
     let (mut copy, jointly_repaired, mut violated) = rejected?;
-    let mut budget = 16;
+    const PREMISE_BUDGET: usize = 16;
+    let mut budget = PREMISE_BUDGET;
     let mut repaired_premises: Vec<_> = jointly_repaired.into_iter().collect();
     while budget > 0 && !program_control::stopping() {
         let premise = violated.take().or_else(|| repairable_premise(root, copy.model, &premises))?;
+        // 短前提沿用逐项试值。成功修补数项后，再为可能的长定义链遍历完整前提。
+        if repaired_premises.len() == 3 {
+            let conjuncts = premises.get().expect("候选模型的查询前提必须已展开");
+            if let Some(verified) = repair_boolean_definitions(root, copy.model, conjuncts, premise) {
+                return Some(verified);
+            }
+        }
         copy = search(ctx, copy.model, vec![(premise, true)], locked.as_ref(), &mut budget, &mut |trial, _| {
             let trial = verify_or_complete_array_reads(ctx, trial, premise)?;
             if evaluate_bool(ctx, trial.model, target, false) != Some(true) {
@@ -3115,6 +3281,11 @@ unsafe fn repair_compound<'ctx>(
         if let Some(verified) = verify_array_reads(ctx, copy.model, root.z3_ast) {
             let verified = verify_or_complete_array_reads(ctx, verified, root.z3_ast)?;
             return (evaluate_bool(ctx, verified.model, root.z3_ast, true) == Some(true)).then_some(verified);
+        }
+        // 首个前提已经修好时，给锁定单比特的候选留一次后续试值。
+        // 剩余不足四步时，连一层守卫、叶节点和回填都可能走不完。
+        if repaired_premises.len() == 1 && budget < 4 && locked.as_ref().is_some_and(|field| field.lo == field.hi) {
+            budget = PREMISE_BUDGET;
         }
     }
     None

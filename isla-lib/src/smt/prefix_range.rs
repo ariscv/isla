@@ -7,6 +7,31 @@ use super::*;
 use crate::executor::program_control::stopping;
 pub(super) use overlap::{GuardedLeaves, Overlap, OverlapTarget};
 
+/// 原生化简可将无符号上界拆成高位等式与低位比较。否定整个上界时，
+/// 两项均为查询必真前提才构成反证。
+pub(super) unsafe fn negated_split_bound(ctx: Z3_context, target: Z3_ast) -> Option<[Z3_ast; 2]> {
+    let (not, op) = application(ctx, target)?;
+    if op != DeclKind::NOT as u32 {
+        return None;
+    }
+    let (and, op) = application(ctx, Z3_get_app_arg(ctx, not, 0))?;
+    if op != DeclKind::AND as u32 || Z3_get_app_num_args(ctx, and) != 2 {
+        return None;
+    }
+    let left = Z3_get_app_arg(ctx, and, 0);
+    let right = Z3_get_app_arg(ctx, and, 1);
+    for (high, low) in [(left, right), (right, left)] {
+        let (eq, op) = application(ctx, high)?;
+        if op == DeclKind::EQ as u32
+            && bitvector_constant_operand(ctx, eq).is_some_and(|(field, _, _)| extract_bitfield(ctx, field).is_some())
+            && application(ctx, low).is_some_and(|(_, op)| op == DeclKind::ULEQ as u32 || op == DeclKind::ULT as u32)
+        {
+            return Some([high, low]);
+        }
+    }
+    None
+}
+
 impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn refute_prefix_arithmetic(
         &self,
