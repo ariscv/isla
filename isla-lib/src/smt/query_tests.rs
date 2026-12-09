@@ -1,6 +1,7 @@
 //! 单次查询的调用边界、事务条件、模型及显式增量范围。
 use super::*;
 use smtlib::Exp::*;
+use witness_shadow::ConstantValue;
 
 fn in_tactic_process(name: &str, tactic: Tactic, test: impl FnOnce()) {
     const CHILD: &str = "ISLA_SINGLE_QUERY_TEST_CHILD";
@@ -24,6 +25,33 @@ fn in_tactic_process(name: &str, tactic: Tactic, test: impl FnOnce()) {
 
 fn in_default_process(name: &str, test: impl FnOnce()) {
     in_tactic_process(name, Tactic::Default, test);
+}
+
+#[test]
+fn entry_branch_repairs_the_prefix_of_a_negated_disjunction() {
+    in_default_process("entry_branch_repairs_the_prefix_of_a_negated_disjunction", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let word = solver.declare_bitvector(8, info);
+        let tag = solver.declare_bitvector(8, info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        let eq = |sym, value| Box::new(Eq(Box::new(Var(sym)), Box::new(smtlib::bits64(value, 8))));
+        let premise = Eq(Box::new(Var(flag)), eq(word, 0));
+        solver.assert(premise.clone());
+        solver.remember_witness_inputs(vec![
+            (word, ConstantValue::Bv64(8, 0)),
+            (tag, ConstantValue::Bv64(8, 0)),
+            (flag, ConstantValue::Bool(true)),
+        ]);
+        let target = Not(Box::new(Or(Box::new(Not(eq(word, 1))), eq(tag, 7))));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(Sat));
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        for expected in [*eq(word, 1), *eq(tag, 0), Not(Box::new(Var(flag))), premise, target] {
+            assert_eq!(solver.cached_bool_value(&expected).unwrap(), Some(true));
+        }
+    });
 }
 
 fn flat_query_prefix(solver: &mut Solver<B64>, info: SourceLoc) -> Sym {

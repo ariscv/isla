@@ -84,6 +84,24 @@ fn refutes_unsigned_wrap_with_asserted_slice_and_conditional_step() {
 }
 
 #[test]
+fn refutes_unsigned_wrap_after_boolean_wrapper_is_simplified() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(16, info);
+    solver.assert(Bvule(Box::new(Var(x)), Box::new(bits64(0x180, 16))));
+    let sum = Bvadd(Box::new(Var(x)), Box::new(bits64(7, 16)));
+    let ordered = Bvule(Box::new(Var(x)), Box::new(sum));
+    let target = Not(Box::new(Ite(Box::new(ordered), Box::new(Bool(true)), Box::new(Bool(false)))));
+    let before = test_query_count();
+    assert_eq!(solver.check_sat_with_for_bool(&target, info), Unsat);
+    assert_eq!(test_query_count() - before, 0);
+}
+
+#[test]
 fn refutes_inconsistent_rotated_bounds_with_a_finite_step() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -107,6 +125,41 @@ fn refutes_inconsistent_rotated_bounds_with_a_finite_step() {
     let wrapped = split_bound(&advanced, 2, 1, false);
     assert!(infer(&ctx, &[&at_end, &step_bound, &wrapped]).is_ok());
     assert_eq!(test_query_count() - before, 0);
+}
+
+#[test]
+fn rotated_counterexample_is_refuted_by_a_high_slice_premise() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for boolean_proof in [true, false] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x = solver.declare_bitvector(16, info);
+        solver.assert(Eq(Box::new(Extract(15, 8, Box::new(Var(x)))), Box::new(bits64(0, 8))));
+        let shifted = Bvadd(Box::new(Var(x)), Box::new(bits64(7, 16)));
+        let within = Bvule(Box::new(shifted), Box::new(bits64(0x180, 16)));
+        let counterexample = Not(Box::new(within));
+        let before = test_query_count();
+        let result = if boolean_proof {
+            solver.check_sat_with_for_bool(&counterexample, info)
+        } else {
+            solver.check_sat_with_for_branch(&counterexample, info, false).unwrap()
+        };
+        assert_eq!(result, Unsat);
+        assert_eq!(test_query_count() - before, 0, "布尔证明={boolean_proof}");
+    }
+
+    let mut wrapped = Solver::<B64>::new(&ctx);
+    let y = wrapped.declare_bitvector(16, info);
+    let shifted = Bvadd(Box::new(Var(y)), Box::new(bits64(7, 16)));
+    wrapped.assert(Eq(Box::new(Var(y)), Box::new(bits64(0xffff, 16))));
+    assert_eq!(wrapped.check_sat(info), Sat);
+    let before = test_query_count();
+    assert_eq!(wrapped.check_sat_with_for_bool(&Bvule(Box::new(shifted), Box::new(bits64(6, 16))), info), Sat);
+    assert_eq!(test_query_count() - before, 0);
+    assert_eq!(Model::new(&wrapped).get_var(y).unwrap().unwrap_exp(), bits64(0xffff, 16));
 }
 
 #[test]

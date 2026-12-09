@@ -4,9 +4,7 @@ use rewrite::bitvector_numeral_u128;
 
 struct Bound<'ctx> {
     word: Ast<'ctx>,
-    upper: u128,
-    strict: bool,
-    positive: bool,
+    range: Option<(u128, u128)>,
 }
 
 impl<'ctx> Bound<'ctx> {
@@ -27,21 +25,33 @@ impl<'ctx> Bound<'ctx> {
             let [word, bound] = <[_; 2]>::try_from(term.rewrite_args()).ok().unwrap();
             (word, bound, strict)
         };
-        if word.bv_width().unwrap() > u128::BITS {
+        let width = word.bv_width().unwrap();
+        if width > u128::BITS {
             return None;
         }
         let upper = unsafe { bitvector_numeral_u128(term.ctx.z3_ctx, bound.z3_ast)? };
-        Some(Self { word, upper, strict, positive })
+        let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
+        let range = match (positive, strict) {
+            (true, false) => Some((0, upper)),
+            (true, true) => upper.checked_sub(1).map(|last| (0, last)),
+            (false, false) if upper < mask => Some((upper + 1, mask)),
+            (false, false) => None,
+            (false, true) => Some((upper, mask)),
+        };
+        Some(Self { word, range })
     }
 
-    fn interval(&self, mask: u128) -> Option<(u128, u128)> {
-        match (self.positive, self.strict) {
-            (true, false) => Some((0, self.upper)),
-            (true, true) => Some((0, self.upper.checked_sub(1)?)),
-            (false, false) if self.upper < mask => Some((self.upper + 1, mask)),
-            (false, false) => None,
-            (false, true) => Some((self.upper, mask)),
+    unsafe fn from_high_slice(ctx: &'ctx Context, term: Z3_ast, width: u32) -> Option<Self> {
+        let z3 = ctx.z3_ctx;
+        let (field, literal, _) = bitvector_constant_operand(z3, Z3_to_app(z3, term))?;
+        let (word, lo, hi) = extract_bitfield(z3, field)?;
+        if lo == 0 || hi + 1 != width || bitvector_width(z3, word) != width {
+            return None;
         }
+        // 高位固定时，全部低位取值组成同一个无符号闭区间。
+        let first = bitvector_numeral_u128(z3, literal).unwrap() << lo;
+        let last = first | crate::bitvector::bzhi_u128(u128::MAX, lo);
+        Some(Self { word: witness_shadow::owned_ast(ctx, word), range: Some((first, last)) })
     }
 }
 
@@ -66,13 +76,20 @@ impl<'ctx> RotatedBounds<'ctx> {
     }
 
     pub(in crate::smt) unsafe fn collect(&mut self, term: Z3_ast, kind: u32) {
-        if term == self.target
-            || ![DeclKind::ULEQ, DeclKind::ULT, DeclKind::NOT, DeclKind::AND].map(|kind| kind as u32).contains(&kind)
-        {
+        if term == self.target {
             return;
         }
-        let term = witness_shadow::owned_ast(self.bound.word.ctx, term);
-        if let Some(bound) = Bound::new(&term).filter(|bound| bound.word.bv_width() == self.bound.word.bv_width()) {
+        let ctx = self.bound.word.ctx;
+        let width = self.bound.word.bv_width().unwrap();
+        let premise = if kind == DeclKind::EQ as u32 {
+            Bound::from_high_slice(ctx, term, width)
+        } else if [DeclKind::ULEQ, DeclKind::ULT, DeclKind::NOT, DeclKind::AND].map(|kind| kind as u32).contains(&kind)
+        {
+            Bound::new(&witness_shadow::owned_ast(ctx, term)).filter(|bound| bound.word.bv_width() == Some(width))
+        } else {
+            None
+        };
+        if let Some(bound) = premise {
             self.premises.push(bound);
         }
     }
@@ -80,13 +97,13 @@ impl<'ctx> RotatedBounds<'ctx> {
     pub(in crate::smt) fn contradictory(&self, known: impl Fn(Z3_ast, u32) -> Option<(i128, i128)>) -> bool {
         let width = self.bound.word.bv_width().unwrap();
         let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
-        let Some(initial) = self.bound.interval(mask) else { return true };
+        let Some(initial) = self.bound.range else { return true };
         let mut possible = vec![initial];
         for bound in &self.premises {
             if stopping() {
                 return false;
             }
-            let Some((lower, upper)) = bound.interval(mask) else { return true };
+            let Some((lower, upper)) = bound.range else { return true };
             let mut difference = bound.word.mk_bvsub(&self.bound.word);
             if !difference.simplify_native() {
                 return false;
