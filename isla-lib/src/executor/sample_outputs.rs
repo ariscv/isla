@@ -10,6 +10,7 @@ mod binary;
 
 #[path = "sample_budget.rs"]
 mod budget;
+pub use budget::minimum_streaming_bytes;
 
 /// 每条路径使用独立命名空间；相同路径签名可能在不同 clause 或批次中再次出现。
 pub struct SampleOutputs {

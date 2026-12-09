@@ -3,7 +3,7 @@ use super::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::config::{MergeEnumerationConfig, MergeEnumerationMode, SampleOutputConfig, SampleOutputFormat};
 use isla_lib::error::ExecError;
-use isla_lib::executor::samples::outputs::SampleOutputs;
+use isla_lib::executor::samples::outputs::{minimum_streaming_bytes, SampleOutputs};
 use isla_lib::executor::samples::{Sample, SampleChecker, SamplePath};
 use isla_lib::executor::LocalFrame;
 use isla_lib::ir::{SharedState, Val};
@@ -146,8 +146,11 @@ impl SampleSession {
             })
             .transpose()?;
         let limit = enumeration.and_then(|config| config.max_output_bytes);
-        if limit.is_some_and(|limit| limit < 1024) {
-            return Err("max_output_bytes 至少为1024，必须容纳文件头和正常结束标记".into());
+        if let Some(limit) = limit {
+            let minimum = minimum_streaming_bytes();
+            if limit < minimum {
+                return Err(format!("max_output_bytes 至少为 {minimum} 字节，必须容纳文件头、空汇总和正常结束标记"));
+            }
         }
         let streaming = configured.len() == 1 && enumeration.is_some_and(MergeEnumerationConfig::streams_binary);
         if limit.is_some() && !counting && !streaming {
@@ -485,6 +488,30 @@ pub fn isa_state<B: BV>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_budget_accepts_exact_empty_file_minimum() {
+        let dir = std::env::temp_dir().join(format!("isarch-stream-minimum-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("samples.bin");
+        let mut enumeration = MergeEnumerationConfig {
+            enabled: true,
+            outputs: vec![SampleOutputConfig { format: SampleOutputFormat::Binary, path: path.clone() }],
+            max_output_bytes: Some(752),
+            ..Default::default()
+        };
+        let options = SampleOptions::default();
+        assert_eq!(
+            SampleSession::new(&options, Some(&enumeration)).err().unwrap(),
+            "max_output_bytes 至少为 753 字节，必须容纳文件头、空汇总和正常结束标记"
+        );
+        assert!(!path.exists());
+        enumeration.max_output_bytes = Some(753);
+        SampleSession::new(&options, Some(&enumeration)).unwrap().writer.unwrap().finish();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 753);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn samples_keep_first_reads_from_mutually_exclusive_arms() {
         use isla_lib::bitvector::b64::B64;
