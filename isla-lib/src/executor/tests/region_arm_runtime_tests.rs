@@ -1678,7 +1678,8 @@ fn region_arm_nested_preserves_repeated_register_reads() {
     baseline.sort_by(|a, b| a.results.cmp(&b.results));
     out.sort_by(|a, b| a.results.cmp(&b.results));
     assert_eq!(out, baseline);
-    assert!(out.iter().any(|o| o.events.iter().filter(|e| e.contains("ReadReg")).count() > 1));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].events.iter().filter(|e| e.contains("ReadReg")).count(), 3);
     assert_eq!(log.iter().filter(|(p, _)| p == "imported").count(), 1, "内层读取随顶层 B 臂交付");
 }
 
