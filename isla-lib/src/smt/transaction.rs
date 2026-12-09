@@ -794,20 +794,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assert!(!savepoint.order_register_reads && savepoint.guard.is_none(), "组迹从无条件区域入口分离");
         let prefix = savepoint.token.head_len;
         let groups = arms.iter().map(|arm| self.project_logical_arm(*arm, stats)).collect();
+        let pre_commit_memory_events = self.trace.memory_events;
         self.commit_transaction();
         self.remove_published_suffix(prefix);
         // 主迹即将放弃整个发布后缀，直接移交事件以保留提交快照。
         let committed = &mut self.committed_transaction_events;
         assert_eq!(committed.range(), prefix..self.trace.head.len());
-        let mut memory_events = 0;
-        committed.detached = Some(
-            self.trace
-                .head
-                .drain(prefix..)
-                .inspect(|event| memory_events += usize::from(event.is_memory_read_or_write()))
-                .collect(),
-        );
-        self.trace.memory_events -= memory_events;
+        committed.detached = Some(self.trace.head.drain(prefix..).collect());
+        self.trace.memory_events = pre_commit_memory_events;
         committed.start = 0;
         self.trace.event_guards.retain(|(index, _)| *index < prefix);
         self.trace.checkpoint(self.next_var);

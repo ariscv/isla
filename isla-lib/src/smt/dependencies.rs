@@ -79,8 +79,30 @@ impl<B: BV> Checkpoint<B> {
             .chain(trace.tail.as_ref().as_ref().into_iter().flat_map(Trace::events_rev));
         let tail = smt_dependencies(entry_events, &mut needed, false);
         let tail_count = tail.len();
-        let tail = Arc::new(Some(Trace::from_path_cache_parts(0, tail, Vec::new(), None, Arc::new(None))));
-        let mut body = Trace::from_path_cache_parts(1, head, Vec::new(), None, tail);
+        let tail = Arc::new(Some(
+            Trace {
+                checkpoints: 0,
+                head: tail,
+                event_guards: Vec::new(),
+                sealed_head: None,
+                head_prefix: None,
+                projected: None,
+                tail: Arc::new(None),
+                memory_events: 0,
+            }
+            .seal(),
+        ));
+        let mut body = Trace {
+            checkpoints: 1,
+            head,
+            event_guards: Vec::new(),
+            sealed_head: None,
+            head_prefix: None,
+            projected: None,
+            tail,
+            memory_events: 0,
+        }
+        .seal();
         body.set_projected(projected);
         let counts = [body.local_len(), tail_count];
         let trace = Arc::new(Some(body));

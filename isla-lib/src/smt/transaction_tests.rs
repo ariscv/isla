@@ -1975,9 +1975,11 @@ fn trace_memory_events_count_matches_events_rev_across_checkpoints_projections_a
         solver.add_event(write(flag));
         solver.add_event(read());
     });
-    let groups = solver.commit_region_groups(&[left, right], &crate::executor::stats::ExecutionStats::new(false));
+    let groups =
+        solver.commit_region_groups(&[left, right], &crate::executor::stats::ExecutionStats::new(false)).unwrap();
+    assert_eq!(groups.len(), 2);
     check(solver.trace(), 2);
-    for (group, expected) in groups.unwrap().into_iter().zip([3, 4]) {
+    for (group, expected) in groups.into_iter().zip([3, 4]) {
         solver.select_region_group(group);
         check(solver.trace(), expected);
     }
