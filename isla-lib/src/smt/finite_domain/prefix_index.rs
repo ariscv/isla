@@ -1394,19 +1394,22 @@ impl<'a, B: BV> PathConditions<'a, B> {
         exp: &Exp<Sym>,
         graph: Option<&RefCell<projection::AssertionGraph>>,
     ) -> Option<Z3_ast> {
-        if let Some(key) = *entry {
-            return Some(key);
-        }
-        let ast = solver.translate_projection_assertion(exp);
-        if stopping() {
-            return None;
-        }
-        let key = self.index.asts.keep_stable(ast);
+        let key = match *entry {
+            Some(key) => key,
+            None => {
+                let ast = solver.translate_projection_assertion(exp);
+                if stopping() {
+                    return None;
+                }
+                let key = self.index.asts.keep_stable(ast);
+                *entry = Some(key);
+                key
+            }
+        };
         if let Some(graph) = graph {
-            // 仅在首次发布槽位时登记依赖图根，中断恢复后不重复入队。
+            // 依赖图重置后，已缓存的断言仍须登记为可见根。
             graph.borrow_mut().add_roots([key]);
         }
-        *entry = Some(key);
         Some(key)
     }
 
