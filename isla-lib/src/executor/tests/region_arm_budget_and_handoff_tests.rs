@@ -281,6 +281,75 @@ fn region_arm_delivery_keeps_a_permit_before_parent_calls_resume() {
 }
 
 #[test]
+fn idle_join_cannot_take_a_finishing_arm_parents_permit() {
+    configure_tastic(Tactic::Qfaufbv);
+    let shared = super::empty_shared_state();
+    let info = SourceLoc::unknown();
+    let code = [Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info), Instr::End];
+    let frame = LocalFrame::<B64>::new(Name::from_u32(25), &[], &Ty::Bool, None, &code);
+    let ctx = Context::new(Config::new());
+    let entry = checkpoint(&mut Solver::new(&ctx));
+    let collector = |_, _, _, _: &SharedState<B64>, _: Solver<B64>, _: &()| unreachable!();
+    let (finishing, reached_finish) = mpsc::channel();
+    let (finish, may_finish) = mpsc::channel();
+    let may_finish = Mutex::new(may_finish);
+    let mut state = TaskState::new();
+    state.arm_test_hook = Some(Arc::new(move |point| {
+        if point == "before_worker_finished" {
+            finishing.send(()).unwrap();
+            may_finish.lock().unwrap().recv_timeout(WAIT).unwrap();
+        }
+        Ok(())
+    }));
+    let work = remote_arm(&frame, entry, Default::default());
+    let cell = work.cell.clone();
+    thread::scope(|scope| {
+        let runtime = Arc::new(MultiRuntime::new(2, PathTimeout::unlimited(), true, &shared, Arc::new(()), &collector));
+        let workers = runtime.workers.as_ref().unwrap();
+        let sink = MultiForkSink {
+            runtime: runtime.clone(),
+            arms: Some(Arc::new(region_arm::ArmQueue::new())),
+            state: &state,
+            stop: None,
+            scope,
+        };
+        let worker = scope.spawn({
+            let runtime = runtime.clone();
+            move || runtime.worker_loop(scope, 0)
+        });
+        assert!(runtime.try_reserve_thread());
+        assert!(sink.enqueue_reserved(work, &mut sink.reserve().unwrap()).is_none());
+        reached_finish.recv_timeout(WAIT).unwrap();
+        let parent_sink = MultiForkSink { runtime: runtime.clone(), arms: None, ..sink };
+        let parent = scope.spawn(move || {
+            assert!(matches!(cell.take(), Ok(Some(packet)) if !packet.dead));
+            cell.wait_for_worker(&parent_sink);
+        });
+        let deadline = Instant::now() + WAIT;
+        while runtime.permits.lock().unwrap().sleeping == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let sleeping = runtime.permits.lock().unwrap().sleeping;
+        let filler = runtime.try_reserve_thread();
+        let stolen = sink.reserve_join_slots(1);
+        let granted = stolen.is_some();
+        drop(stolen);
+        finish.send(()).unwrap();
+        parent.join().unwrap();
+        runtime.release_thread(scope);
+        if filler {
+            runtime.release_thread(scope);
+        }
+        runtime.wait_until_finished();
+        workers.close();
+        worker.join().unwrap();
+        assert_eq!(sleeping, 1);
+        assert!(filler);
+        assert!(!granted, "父线程等待收尾时，推迟汇合不能取得远端臂的名额");
+    });
+}
+
+#[test]
 fn region_arm_worker_finishes_cell_when_teardown_panics() {
     configure_tastic(Tactic::Qfaufbv);
     let shared = super::empty_shared_state();

@@ -86,6 +86,8 @@ struct RuntimeStats {
     completed_tasks: usize,
     queued_tasks: usize,
     queued_tasks_peak: usize,
+    idle_join_deferrals: usize,
+    idle_join_dispatched_tasks: usize,
     retained_terminal_paths: usize,
     retained_merge_records: usize,
 }
@@ -166,6 +168,14 @@ impl ExecutionStats {
             let runtime = merge.runtime.get_or_insert_with(RuntimeStats::default);
             runtime.queued_tasks = queued;
             runtime.queued_tasks_peak = runtime.queued_tasks_peak.max(queued);
+        }
+    }
+    pub(super) fn idle_join_dispatched(&self, tasks: usize) {
+        if self.enabled {
+            let mut merge = self.merge.lock().unwrap();
+            let runtime = merge.runtime.get_or_insert_with(RuntimeStats::default);
+            runtime.idle_join_deferrals += 1;
+            runtime.idle_join_dispatched_tasks += tasks;
         }
     }
     /// 完成路径在探索阶段为后续缓存输出保留；计数不改变路径或取值。
@@ -337,6 +347,14 @@ impl ExecutionStats {
             *self.forks.lock().unwrap().entry((function, location)).or_default() += 1;
         }
     }
+    pub(super) fn record_task_fork<B: BV>(&self, task: &Task<'_, '_, B>) {
+        if self.enabled {
+            let Some((_, Event::Fork(_, _, _, info))) = &task.fork_cond else {
+                panic!("分叉子任务必须携带 Fork 事件及源码位置")
+            };
+            self.record_fork(task.frame.function_name, *info);
+        }
+    }
     #[cfg(test)]
     pub(super) fn fork_count(&self) -> usize {
         self.forks.lock().unwrap().values().sum()
@@ -410,13 +428,16 @@ pub(super) struct StatsForkSink<'a, S: ?Sized> {
 
 impl<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized> ForkSink<'ir, 'task, B> for StatsForkSink<'_, S> {
     fn submit(&self, task: Task<'ir, 'task, B>) {
-        if self.stats.enabled {
-            let Some((_, Event::Fork(_, _, _, info))) = &task.fork_cond else {
-                panic!("分叉子任务必须携带 Fork 事件及源码位置")
-            };
-            self.stats.record_fork(task.frame.function_name, *info);
-        }
+        self.stats.record_task_fork(&task);
         self.inner.submit(task);
+    }
+
+    fn idle_worker_slots(&self) -> usize {
+        self.inner.idle_worker_slots()
+    }
+
+    fn reserve_join_slots(&self, count: usize) -> Option<super::JoinReservation<'_, 'ir, 'task, B>> {
+        self.inner.reserve_join_slots(count)
     }
 
     fn arm_scheduler(&self) -> Option<super::region_arm::Scheduler<'_, 'ir, B>> {

@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn idle_join_reservations_share_worker_slots_and_release_unused_slots() {
+    use std::sync::Barrier;
+
+    let shared = empty_shared_state();
+    let state = TaskState::new();
+    let contenders = 8;
+    let held = Barrier::new(contenders + 1);
+    let release = Barrier::new(contenders + 1);
+    let granted = AtomicUsize::new(0);
+    let runtime =
+        Arc::new(MultiRuntime::new(4, PathTimeout::unlimited(), false, &shared, Arc::new(()), &|_, _, _, _, _, _| {}));
+    assert!(runtime.try_reserve_thread() && runtime.try_reserve_thread());
+    assert_eq!(runtime.idle_worker_slots.load(Ordering::Relaxed), 2);
+
+    thread::scope(|scope| {
+        for _ in 0..contenders {
+            let sink = MultiForkSink { runtime: Arc::clone(&runtime), arms: None, state: &state, stop: None, scope };
+            let (held, release, granted) = (&held, &release, &granted);
+            scope.spawn(move || {
+                let reservation = sink.reserve_join_slots(1);
+                granted.fetch_add(usize::from(reservation.is_some()), Ordering::Relaxed);
+                held.wait();
+                release.wait();
+                drop(reservation);
+            });
+        }
+        held.wait();
+        let observed = (granted.load(Ordering::Relaxed), runtime.idle_worker_slots.load(Ordering::Relaxed));
+        let extra = runtime.try_reserve_join_slots(1);
+        release.wait();
+        assert_eq!(observed, (2, 0));
+        assert!(!extra, "已满时并发汇合不能追加普通任务");
+        runtime.release_thread(scope);
+        runtime.release_thread(scope);
+        runtime.wait_until_finished();
+    });
+    assert_eq!(runtime.idle_worker_slots.load(Ordering::Relaxed), 4);
+}
+
+#[test]
 fn 收集器中的原生检查响应程序限时() {
     if !crate::run_in_test_process(concat!(module_path!(), "::收集器中的原生检查响应程序限时")) {
         return;

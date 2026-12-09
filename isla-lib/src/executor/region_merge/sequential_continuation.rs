@@ -188,6 +188,7 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             &execution.region,
             false,
             true,
+            None,
             &base,
             // 到达组可能已跨越原分支的两侧，折叠时使用各组自己的完整守卫。
             [reached, Vec::new()],

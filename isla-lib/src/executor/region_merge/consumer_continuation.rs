@@ -144,6 +144,7 @@ pub(super) fn try_join_after_last_use<'ir, 'task, B: BV>(
             &region,
             true,
             candidate.region_execution.is_none(),
+            None,
             &base,
             [reached, Vec::new()],
             &mut candidate,

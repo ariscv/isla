@@ -1,5 +1,6 @@
 //! 区域推演只调用真实执行循环；此模块负责边界、事务与状态合并。
 use super::concrete_values::ConsumerRetry;
+use super::region_engine::join_groups::IdleJoin;
 use super::region_engine::{
     advance_arm, append_loop_exit, branch_arm, finish_arrivals, finish_prepared_region, finish_region,
     finish_register_state, loop_exit_guard, publish_committed_records, publish_region_records,
@@ -827,6 +828,8 @@ pub(super) enum RegionResult {
     Merged,
     Dead,
     Rejected,
+    /// 根汇合的存活组已取得普通任务名额，等待区域认证后交付。
+    DeferredJoin,
     /// 前沿停在各自的指令边界，尚待本层认证并交付。
     VerifiedPrefix(ExecError),
     /// 当前汇合分成多个组；各组已保留在挂起帧。
@@ -1192,7 +1195,13 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     });
                 }
             };
+            let mut reservation = None;
             let execute = |solver: &mut Solver<B>| {
+                let mut reserve = |count| {
+                    assert!(reservation.is_none(), "一次根区域最多预留一批汇合名额");
+                    reservation = sink.reserve_join_slots(count);
+                    reservation.is_some()
+                };
                 log_phase("execute_start", None);
                 let output = execute_region(
                     condition,
@@ -1210,6 +1219,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     timeout,
                     stop,
                     &ScheduledErrors { errors: &pending_errors, scheduler: sink.arm_scheduler() },
+                    (!nested).then_some(IdleJoin { slots: &|| sink.idle_worker_slots(), reserve: &mut reserve }),
                     match &mut candidate_frame {
                         Some(candidate) => candidate,
                         None => &mut *frame,
@@ -1300,6 +1310,9 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             } else {
                 result
             };
+            if !matches!(result, Ok(RegionResult::DeferredJoin)) {
+                drop(reservation.take());
+            }
             match &result {
                 Ok(_) => {
                     assert!(!solver.transaction_invalid(), "区域提交前保存点必须有效");
@@ -1319,6 +1332,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                         fraction,
                         stop,
                         sink,
+                        reservation.as_mut(),
                         state,
                         shared,
                         solver,
@@ -1397,6 +1411,14 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             } else {
                 Ok(RegionResult::Merged)
             }
+        }
+        Ok(RegionResult::DeferredJoin) => {
+            assert!(!nested && frame.region_arrivals.is_empty());
+            if let Some(attempt) = diagnostics_attempt.as_mut() {
+                attempt.finish_idle_join();
+            }
+            shared.execution_stats.rule_finished(rule, None);
+            Ok(RegionResult::Merged)
         }
         Ok(result) => {
             if let Some(attempt) = diagnostics_attempt.as_mut() {
@@ -1660,7 +1682,7 @@ pub(super) fn merge_same_pc<'ir, B: BV>(
     cost::make_mut(&mut base.local_state).pure_definitions = defs[..common].to_vec();
     let arrivals: Vec<_> =
         arrivals.into_iter().enumerate().map(|(index, frame)| Arrival { source: (0, index), frame }).collect();
-    let plan = JoinPlan::prepare(arrivals, None, true, &base, &region, state, shared, solver, info)?;
+    let plan = JoinPlan::prepare(arrivals, None, true, None, &base, &region, state, shared, solver, info)?;
     Ok(match plan.construct(&base, &region, state, shared, solver, info)? {
         Joined::Complete { arms, pair } => {
             assert!(pair.is_none(), "波前成员都属于同一规划侧");
@@ -1918,6 +1940,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     timeout: PathTimeout,
     stop: Option<&'task StopConditions>,
     sink: &S,
+    idle_join: Option<IdleJoin<'_>>,
     frame: &mut LocalFrame<'ir, B>,
     state: &'task TaskState<B>,
     shared: &SharedState<'ir, B>,
@@ -1951,8 +1974,8 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     };
     if region.has_back_edge && control_retry.is_none() {
         return execute_loop_region(
-            record_id, condition, target, region, base, tid, task_id, fraction, timeout, stop, sink, frame, state,
-            shared, solver, info,
+            record_id, condition, target, region, base, tid, task_id, fraction, timeout, stop, sink, idle_join, frame,
+            state, shared, solver, info,
         );
     }
     if control_retry.as_ref().is_some_and(loop_control::Retry::is_local) {
@@ -2280,6 +2303,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         &region,
         consumer.is_some(),
         frame.region_execution.is_none(),
+        idle_join,
         &base,
         arms,
         frame,
@@ -2608,6 +2632,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     timeout: PathTimeout,
     stop: Option<&'task StopConditions>,
     sink: &S,
+    mut idle_join: Option<IdleJoin<'_>>,
     frame: &mut LocalFrame<'ir, B>,
     state: &'task TaskState<B>,
     shared: &SharedState<'ir, B>,
@@ -2681,6 +2706,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     &root_region,
                     false,
                     original_frame.region_execution.is_none(),
+                    idle_join.take(),
                     &original_base,
                     [exit_prefix, Vec::new()],
                     frame,
@@ -2714,6 +2740,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     &work.region,
                     false,
                     parent.is_none() && original_frame.region_execution.is_none(),
+                    if parent.is_none() && exit_prefix.is_empty() { idle_join.take() } else { None },
                     &work.base,
                     work.arms,
                     &mut work.original,
@@ -2750,6 +2777,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         }
                     }
                     RegionResult::Rejected
+                    | RegionResult::DeferredJoin
                     | RegionResult::Suspended
                     | RegionResult::GuardedExits
                     | RegionResult::VerifiedPrefix(_) => {
@@ -2763,7 +2791,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     parent.active_arm = None;
                 }
             } else {
-                if let RegionResult::Separate { .. } = result {
+                if matches!(result, RegionResult::Separate { .. } | RegionResult::DeferredJoin) {
                     if original_frame.region_execution.is_none() {
                         for exit in &mut exit_prefix {
                             record_projected_arrival(exit, &original_base, &root_region, solver, info);
@@ -2816,6 +2844,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         &root_region,
                         false,
                         restored.region_execution.is_none(),
+                        idle_join.take(),
                         &original_base,
                         [exit_prefix, Vec::new()],
                         &mut restored,
@@ -3178,6 +3207,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
             timeout,
             stop,
             &scheduled,
+            None,
             &mut candidate,
             state,
             shared,
@@ -3307,6 +3337,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         fraction,
         stop,
         sink,
+        None,
         state,
         shared,
         solver,

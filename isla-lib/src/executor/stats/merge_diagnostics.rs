@@ -595,6 +595,11 @@ impl AttemptGuard {
         ATTEMPTS.with(|stack| stack.borrow_mut().last_mut().unwrap().outcome = "segmented");
     }
 
+    pub fn finish_idle_join(&mut self) {
+        self.timing.finish("idle_join".into());
+        ATTEMPTS.with(|stack| stack.borrow_mut().last_mut().unwrap().outcome = "idle_join");
+    }
+
     pub fn finish_verified_prefix(&mut self, error: &ExecError, symtab: &Symtab) {
         self.finish_with_rejection(FailurePhase::ArmExecution, error, error, symtab, "partial_commit_prefix");
     }

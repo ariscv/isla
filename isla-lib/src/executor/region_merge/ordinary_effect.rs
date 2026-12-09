@@ -121,6 +121,7 @@ pub(super) fn finish<'ir, B: BV>(
                     region,
                     false,
                     frame.region_execution.is_none(),
+                    None,
                     base,
                     [normal, Vec::new()],
                     &mut group,

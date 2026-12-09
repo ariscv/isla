@@ -351,6 +351,7 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
     region: &Region,
     consumer: bool,
     project_groups: bool,
+    idle_join: Option<join_groups::IdleJoin<'_>>,
     base: &LocalFrame<'ir, B>,
     arms: [Vec<LocalFrame<'ir, B>>; 2],
     frame: &mut LocalFrame<'ir, B>,
@@ -374,7 +375,27 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
             "finish_arrivals",
         );
     }
-    let keep_separate = consumer || base.region_execution.as_ref().unwrap().mode == crate::config::MergeMode::Adaptive;
+    let execution = base.region_execution.as_ref().unwrap();
+    let keep_separate = consumer || execution.mode == crate::config::MergeMode::Adaptive;
+    let idle_join = idle_join.filter(|_| {
+        keep_separate
+            && !consumer
+            && project_groups
+            && frame.region_execution.is_none()
+            // 延迟模式跳过逐臂可行性检查，根出口可满足只证明至少有一组可行。
+            && !solver.region_queries_deferred()
+            && count >= 2
+            && execution.entry_boundary_exit.is_none()
+            && execution.catch_return.is_none()
+            && state.pc_limit.is_none()
+            && state.interrupts.is_empty()
+            && state.execution_limits.as_ref().is_none_or(|limits| {
+                !limits.tracks_policy_forks()
+                    && limits.max_path_depth.is_none()
+                    && limits.max_backjumps_per_loop.is_none()
+            })
+            && (solver.published_assertion_count() >= 128 || base.region_merge_records.len() >= 64)
+    });
     let arrivals = arms
         .into_iter()
         .enumerate()
@@ -382,23 +403,35 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
             arm.into_iter().enumerate().map(move |(index, frame)| join_groups::Arrival { source: (side, index), frame })
         })
         .collect();
-    let plan =
-        join_groups::JoinPlan::prepare(arrivals, condition, keep_separate, base, region, state, shared, solver, info)?;
+    let plan = join_groups::JoinPlan::prepare(
+        arrivals,
+        condition,
+        keep_separate,
+        idle_join,
+        base,
+        region,
+        state,
+        shared,
+        solver,
+        info,
+    )?;
     match plan.construct(base, region, state, shared, solver, info)? {
         join_groups::Joined::Complete { arms, pair } => {
             finish_prepared_region(record_id, condition, region, base, arms, frame, state, shared, solver, info, pair)
         }
         join_groups::Joined::Groups { frames: groups, reason } => {
-            let error = reject(base, reason);
-            diagnostics::emit_rejection(
-                || serde_json::json!({"stage":"local_join_rejected","difference":"local_join_rejected"}),
-                &error,
-                &shared.symtab,
-                RejectionStage::FinalDelivery,
-            );
+            if let Some(reason) = reason {
+                let error = reject(base, reason);
+                diagnostics::emit_rejection(
+                    || serde_json::json!({"stage":"local_join_rejected","difference":"local_join_rejected"}),
+                    &error,
+                    &shared.symtab,
+                    RejectionStage::FinalDelivery,
+                );
+                shared.execution_stats.merge_rejected(frame.function_name, region.branch_pc, &error);
+                state.speculation_stats.record_reject(reason);
+            }
             let merged_groups = groups.len() < count;
-            shared.execution_stats.merge_rejected(frame.function_name, region.branch_pc, &error);
-            state.speculation_stats.record_reject(reason);
             let mut separate = Vec::with_capacity(groups.len());
             for (mut fragment, combined) in groups {
                 if project_groups && !combined {
@@ -410,7 +443,10 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
             }
             assert!(frame.region_arrivals.is_empty());
             frame.region_arrivals = separate;
-            Ok(RegionResult::Separate { reason, merged_groups })
+            Ok(match reason {
+                Some(reason) => RegionResult::Separate { reason, merged_groups },
+                None => RegionResult::DeferredJoin,
+            })
         }
     }
 }

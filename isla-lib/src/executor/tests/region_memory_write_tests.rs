@@ -125,6 +125,112 @@ fn assert_memory_events(
 }
 
 #[test]
+fn idle_join_dispatch_preserves_guards_values_and_ordered_memory() {
+    use crate::config::MergeMode;
+    use smtlib::Exp::{Not, Var};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for (threads, mode, heavy, different, expected_paths) in [
+        (1, MergeMode::Adaptive, true, true, 1),
+        (2, MergeMode::Force, true, true, 1),
+        (2, MergeMode::Adaptive, false, true, 1),
+        (2, MergeMode::Adaptive, true, false, 1),
+        (2, MergeMode::Adaptive, true, true, 2),
+    ] {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let branch = solver.declare_const(smtlib::Ty::Bool, info());
+        let a = solver.declare_const(smtlib::Ty::Bool, info());
+        let b = solver.declare_const(smtlib::Ty::Bool, info());
+        if heavy {
+            for _ in 0..256 {
+                let fact = solver.declare_const(smtlib::Ty::Bool, info());
+                solver.assert(Var(fact));
+            }
+        }
+        let mut shared = empty_shared_state();
+        shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+        let function = shared.symtab.intern("zidle_join_memory");
+        let dst = test_name(2900);
+        let write = |offset, value| {
+            if different {
+                store(dst, Exp::Bits(B64::new(BASE + offset, 64)), 1, value)
+            } else {
+                Instr::Copy(Loc::Id(dst), Exp::Bool(true), info())
+            }
+        };
+        let program = vec![
+            Instr::Jump(Exp::Id(test_name(0)), 5, info()),
+            write(0, 0xA1),
+            write(1, 0xB2),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(test_name(1)), info()),
+            Instr::Goto(8),
+            write(1, 0xA1),
+            write(0, 0xB2),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(test_name(if different { 2 } else { 1 })), info()),
+            if different { read_byte(dst, BASE) } else { Instr::Copy(Loc::Id(dst), Exp::Bool(true), info()) },
+            Instr::End,
+        ];
+        let mut frame = make_frame(program);
+        frame.function_name = function;
+        for (i, symbol) in [branch, a, b].into_iter().enumerate() {
+            frame.vars_mut().insert(test_name(i as u32), UVal::Init(Val::Symbolic(symbol)));
+        }
+        frame.vars_mut().insert(dst, UVal::Init(Val::Bool(false)));
+        frame.memory_mut().add_concrete_region(BASE..BASE + 2, HashMap::new());
+        if different {
+            crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+        }
+        let limits = super::region_merge_tests::policy_limits(&shared, vec![(function, mode)]);
+        let state = TaskState::new().with_execution_limits(limits);
+        let collected = Arc::new(Mutex::new((0, [0; 2])));
+        start_multi(
+            threads,
+            None,
+            vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
+            &shared,
+            Arc::clone(&collected),
+            &|_, _, result, _, mut solver, collected| {
+                let (Run::Finished(value), frame) = result.unwrap_or_else(|(error, _)| panic!("{error:?}")) else {
+                    panic!("应当交付正常终态")
+                };
+                assert!(frame.get_exception().is_none());
+                let mut collected = collected.lock().unwrap();
+                collected.0 += 1;
+                let context = Context::new(Config::new());
+                let saved = checkpoint(&mut solver);
+                for (i, guard) in [Not(Box::new(Var(branch))), Var(branch)].into_iter().enumerate() {
+                    let mut projected = Solver::from_checkpoint(&context, saved.clone());
+                    projected.assert(guard);
+                    if projected.check_sat(info()) == SmtResult::Unsat {
+                        continue;
+                    }
+                    collected.1[i] += 1;
+                    assert_equivalent(
+                        &mut projected,
+                        smt_value(&value, info()).unwrap(),
+                        Var(if different && i == 1 { b } else { a }),
+                    );
+                    let offsets = if different && i == 1 { [1, 0] } else { [0, 1] };
+                    let events = [
+                        (Access::Write, BASE + offsets[0], 1, 0xA1),
+                        (Access::Write, BASE + offsets[1], 1, 0xB2),
+                        (Access::Read, BASE, 1, if i == 0 { 0xA1 } else { 0xB2 }),
+                    ];
+                    assert_memory_events(&mut projected, solver.trace(), if different { &events } else { &[] }, None);
+                }
+            },
+        );
+        assert_eq!(*collected.lock().unwrap(), (expected_paths, [1, 1]), "{threads} {mode:?} {heavy} {different}");
+        let statistics = shared.execution_stats.merge_json();
+        let runtime = &statistics["runtime"];
+        assert_eq!(runtime["idle_join_deferrals"], expected_paths - 1);
+        assert_eq!(runtime["idle_join_dispatched_tasks"], expected_paths - 1);
+        assert_eq!(runtime["queued_tasks_peak"], 0);
+    }
+}
+
+#[test]
 fn region_memory_write_projections_match_forks() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     for case in 0..5 {

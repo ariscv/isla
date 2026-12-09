@@ -520,6 +520,7 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
             &join.region,
             true,
             candidate.region_execution.is_none(),
+            None,
             &base,
             reached,
             &mut candidate,
