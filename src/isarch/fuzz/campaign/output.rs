@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    os::unix::fs::FileExt,
     path::Path,
     time::Instant,
 };
@@ -122,6 +124,11 @@ impl DifftestResults {
 #[derive(Default, Deserialize, Serialize)]
 struct FeedbackRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
+    sample_id: Option<u64>,
+    // 从每份输出的原始字节位置重放，重复启动不会追加重复行。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rows: BTreeMap<String, (u64, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<Feature>,
     #[serde(skip_serializing_if = "Option::is_none")]
     points: Option<BTreeMap<String, u64>>,
@@ -139,18 +146,90 @@ struct RecordedFinding {
     finding: Option<Value>,
 }
 
+const JOURNAL: &str = "feedback-state.jsonl";
+const CORPUS: &str = "corpus.jsonl";
+const ADMISSIONS: &str = "corpus-added.jsonl";
+const STREAMS: &[&str] = &[
+    CORPUS,
+    ADMISSIONS,
+    "feedback-observations.jsonl",
+    "difftest-results.jsonl",
+    "findings.jsonl",
+    "hardware-timing.jsonl",
+    "schedule-scores.jsonl",
+];
+
+pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
+    let journal = source.join(JOURNAL);
+    io::repair_jsonl(&journal, true);
+    for name in STREAMS.iter().chain(report::STREAMS) {
+        io::repair_jsonl(&source.join(name), false);
+    }
+    let mut committed = BTreeSet::new();
+    let mut streams = BTreeMap::new();
+    for record in read_lines::<FeedbackRecord>(&journal) {
+        if let Some(id) = record.sample_id {
+            assert!(committed.insert(id), "提交日志重复记录样本 {id}");
+        } else {
+            assert!(record.rows.is_empty(), "提交日志缺少样本编号");
+        }
+        for (name, (offset, row)) in record.rows {
+            assert!(
+                STREAMS.contains(&name.as_str()) || report::STREAMS.contains(&name.as_str()),
+                "未知样本输出：{name}"
+            );
+            let path = source.join(&name);
+            let (reader, original_len, expected, writer) = streams.entry(name).or_insert_with(|| {
+                let reader = match File::open(&path) {
+                    Ok(file) => Some(file),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("打开 {} 失败：{error}", path.display()),
+                };
+                let len = reader.as_ref().map_or(0, |file| file.metadata().unwrap().len());
+                assert!(offset <= len, "{} 缺少提交前的历史数据", path.display());
+                (reader, len, offset, None::<JsonLines>)
+            });
+            assert_eq!(*expected, offset, "{} 提交位置不连续", path.display());
+            let end = offset + row.len() as u64 + 1;
+            if offset < *original_len {
+                let mut bytes = vec![0; row.len() + 1];
+                reader
+                    .as_ref()
+                    .unwrap()
+                    .read_exact_at(&mut bytes, offset)
+                    .unwrap_or_else(|error| panic!("{} 提交位置 {offset} 读取失败：{error}", path.display()));
+                assert!(
+                    bytes.last() == Some(&b'\n') && &bytes[..row.len()] == row.as_bytes(),
+                    "{} 提交位置 {offset} 与日志不符",
+                    path.display()
+                );
+            } else {
+                assert!(
+                    !row.contains('\n') && serde_json::from_str::<Value>(&row).is_ok(),
+                    "{} 提交位置 {offset} 的行损坏",
+                    path.display()
+                );
+                let writer = writer.get_or_insert_with(|| JsonLines::open(&path, true));
+                assert_eq!(writer.len(), offset, "{} 恢复位置不连续", path.display());
+                writer.record_text(&row);
+            }
+            *expected = end;
+        }
+    }
+    for (name, (_, original_len, expected, writer)) in streams {
+        assert!(original_len <= expected, "{name} 存在未记录的完整行");
+        if let Some(writer) = writer {
+            writer.sync();
+        }
+    }
+}
+
 pub(super) struct CampaignOutput<'a> {
     isa: Option<&'a dyn Isa>,
     directory: &'a Directory,
     report: ReportWriter<'a>,
-    corpus: JsonLines,
-    admissions: JsonLines,
     feedback: JsonLines,
-    observations: JsonLines,
-    difftest: JsonLines,
-    findings: JsonLines,
-    hardware_timing: JsonLines,
-    scores: JsonLines,
+    streams: BTreeMap<&'static str, JsonLines>,
     hardware: DifftestResults,
     pub(super) completed: usize,
     pub(super) certified: usize,
@@ -165,28 +244,20 @@ impl<'a> CampaignOutput<'a> {
         classes: &[ClassIdentity],
         mut feedback: FeedbackState,
         selection: &FeedbackSelection,
-    ) -> (Self, Schedule) {
-        let corpus_file = options.output.join("corpus.jsonl");
-        let source = options.corpus.as_ref().filter(|path| path.file_name().is_some_and(|name| name == "corpus.jsonl"));
-        let resume = source.is_some_and(|path| {
-            std::fs::canonicalize(path).unwrap()
-                == std::fs::canonicalize(&corpus_file).unwrap_or_else(|_| corpus_file.clone())
-        });
-        if resume {
-            assert!(corpus_file.is_file());
-        }
-        let source_dir = source.and_then(|path| path.parent());
-        let admissions_file = "corpus-added.jsonl";
-        let mut origins = BTreeMap::<u64, &'static str>::new();
-        if let Some(source) = source_dir {
-            for row in read_lines::<Value>(&source.join(admissions_file)) {
+        (source_dir, resume): (Option<&Path>, bool),
+    ) -> (Self, Schedule, Option<u64>) {
+        let admissions = source_dir.map(|source| read_lines::<Value>(&source.join(ADMISSIONS)).collect::<Vec<_>>());
+        let mut origins = BTreeMap::new();
+        if let Some(admissions) = &admissions {
+            for row in admissions {
                 let id = row["sample_id"].as_u64().expect("语料接纳缺少样本编号");
                 let origin = match row["origin"].as_str().unwrap() {
                     "novel" => "novel",
                     "known_bug_seed" => "known_bug_seed",
                     value => panic!("未知语料来源：{value}"),
                 };
-                origins.insert(id, origin);
+                let input_id = row["input_id"].as_str().expect("语料接纳缺少语料标识");
+                assert!(origins.insert(id, (origin, input_id)).is_none(), "语料接纳重复记录样本 {id}");
             }
         }
         let mut entries = classes.iter().map(|_| Vec::new()).collect::<Vec<_>>();
@@ -197,25 +268,24 @@ impl<'a> CampaignOutput<'a> {
                 use feedback::FeedbackSource;
                 model.record(&feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现")));
             }
-            let origin = origins.get(&sample.sample_id).copied().unwrap_or("initial");
-            let prefix = if origin == "initial" { "initial" } else { "mutant" };
-            entries[index].push(CorpusEntry::new(sample.clone(), format!("{prefix}:{}", sample.sample_id), origin));
+            let (origin, input_id) = origins.get(&sample.sample_id).map_or_else(
+                || ("initial", format!("initial:{}", sample.sample_id)),
+                |&(origin, input_id)| (origin, input_id.to_owned()),
+            );
+            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin));
         }
         let mut state = Schedule::new(entries, feedback, selection != &FeedbackSelection::None, Instant::now());
-        let stream = |name| JsonLines::open(&options.output.join(name), resume);
-        let journal = "feedback-state.jsonl";
         let mut output = Self {
             isa,
             directory,
             report: ReportWriter::new(options, isa, directory, resume),
-            corpus: stream("corpus.jsonl"),
-            admissions: stream(admissions_file),
-            feedback: stream(journal),
-            observations: stream("feedback-observations.jsonl"),
-            difftest: stream("difftest-results.jsonl"),
-            findings: stream("findings.jsonl"),
-            hardware_timing: stream("hardware-timing.jsonl"),
-            scores: stream("schedule-scores.jsonl"),
+            feedback: JsonLines::open(&options.output.join(JOURNAL), resume),
+            streams: STREAMS
+                .iter()
+                .chain(report::STREAMS)
+                .filter(|&&name| resume || name != CORPUS)
+                .map(|&name| (name, JsonLines::open(&options.output.join(name), resume)))
+                .collect(),
             hardware: DifftestResults {
                 rules: options
                     .difftest
@@ -230,20 +300,20 @@ impl<'a> CampaignOutput<'a> {
             certified: 0,
         };
 
-        if !resume {
-            for sample in corpus {
-                output.corpus.record(sample);
-            }
-        }
+        let mut journal_max = None;
+        let mut history_max = None;
         if let Some(source) = source_dir {
             if !resume {
-                for row in read_lines::<Value>(&source.join(admissions_file)) {
-                    output.admissions.record(&row);
+                for row in admissions.as_ref().unwrap() {
+                    output.streams.get_mut(ADMISSIONS).unwrap().record(row);
                 }
+                history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
-            for record in read_lines::<FeedbackRecord>(&source.join(journal)) {
+            for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
+                journal_max = journal_max.max(record.sample_id);
                 state.feedback.record(record.model.as_ref(), record.points.as_ref(), Some(&record.perf));
                 if let Some(saved) = &record.difftest {
+                    journal_max = journal_max.max(Some(saved.index as u64));
                     let (_, finding, _) = output.hardware.group(
                         saved.observation.clone(),
                         saved.finding.clone(),
@@ -258,13 +328,29 @@ impl<'a> CampaignOutput<'a> {
                     }
                 }
                 if !resume {
+                    // 新目录导入语料和反馈状态，样本输出位置属于原目录。
+                    record.rows.clear();
                     output.feedback.record(&record);
                 }
             }
         }
+        if !resume {
+            if history_max > journal_max {
+                output.feedback.record(&FeedbackRecord { sample_id: history_max, ..FeedbackRecord::default() });
+            }
+            output.feedback.sync();
+            output.streams[ADMISSIONS].sync();
+            let path = options.output.join(CORPUS);
+            let pending = io::temporary_path(&path);
+            io::write_lines(&pending, corpus);
+            File::open(&pending).unwrap().sync_data().unwrap();
+            std::fs::rename(pending, &path).expect("发布初始语料失败");
+            File::open(&options.output).unwrap().sync_all().unwrap();
+            output.streams.insert(CORPUS, JsonLines::open(&path, true));
+        }
         // 历史记录恢复属于启动阶段，停滞计时从恢复完成后开始。
         state.progress.last_progress = Instant::now();
-        (output, state)
+        (output, state, history_max.max(journal_max))
     }
 
     pub(super) fn record(
@@ -299,6 +385,12 @@ impl<'a> CampaignOutput<'a> {
             let new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
             if let Some(class) = actual_class {
                 state.hits[class] += usize::from(!cancelled);
+                if !cancelled
+                    && state.weighted.is_none()
+                    && options.budget.is_some_and(|budget| state.hits[class] == budget.div_ceil(classes.len()))
+                {
+                    state.rounds.needs_refresh = true;
+                }
                 update_class_findings(&mut state.findings[class], finding.as_ref());
             }
             if let Some((parent, entry)) = input.parent_entry.filter(|_| input.judged.is_some() && !cancelled) {
@@ -315,7 +407,9 @@ impl<'a> CampaignOutput<'a> {
                     let origin = if regression { "known_bug_seed" } else { "novel" };
                     let id = format!("mutant:{index}");
                     state.entries[class].push(CorpusEntry::new(sample.clone(), id.clone(), origin));
-                    state.rounds.active[class] = true;
+                    if options.control_percent < 100 {
+                        state.rounds.active[class] = true;
+                    }
                     state.admitted += 1;
                     (sample, id, origin)
                 })
@@ -335,52 +429,65 @@ impl<'a> CampaignOutput<'a> {
             (added, new_coverage, scores)
         };
 
+        let mut rows = self.report.rows(&input.sample, &input.record, input.judged.as_ref());
         if let Some((sample, id, origin)) = added {
-            self.corpus.record(sample);
-            self.admissions.record(&json!({"sample_id":sample.sample_id,"identity":identity,"input_id":id,
-                "origin":origin,"parent":input.record["parent_corpus_entry"]}));
+            rows.insert(CORPUS, json!(sample));
+            rows.insert(
+                ADMISSIONS,
+                json!({"sample_id":sample.sample_id,"identity":identity,"input_id":id,
+                "origin":origin,"parent":input.record["parent_corpus_entry"]}),
+            );
         }
-        self.report.record(&input.sample, &input.record, input.judged.as_ref());
-        self.completed += 1;
         if let Some(certificate) = &input.certificate {
-            self.report.certified.record(certificate);
-            self.certified += 1;
+            rows.insert("certified.jsonl", certificate.clone());
         }
         let summary = json!({"sample_id":index,"new_coverage":new_coverage,"new_bug":new_bug,
             "novel":new_coverage != 0 || new_bug,"feature":model,"finding":finding,
             "coverage_errors":observed.as_ref().map(|row| &row["coverage_errors"]),
             "evidence":observed.as_ref().map(|row| &row["log"])});
-        self.observations.record(&summary);
-        self.report.observations.record(&summary);
+        rows.insert("observations.jsonl", summary.clone());
+        rows.insert("feedback-observations.jsonl", summary);
         if let Some(scores) = scores {
-            self.scores.record(&json!({"begin":index,"scores":scores}));
+            rows.insert("schedule-scores.jsonl", json!({"begin":index,"scores":scores}));
         }
         if let Some(observed) = &observed {
             let mut row = observed.clone();
             row["sample"] = input.judged.as_ref().unwrap()["sample"].clone();
-            self.difftest.record(&row);
-            self.hardware_timing.record(
-                &json!({"sample_id":index,"wall_seconds":observed["elapsed"],"emu_seconds":observed["elapsed"],
+            rows.insert("difftest-results.jsonl", row);
+            rows.insert(
+                "hardware-timing.jsonl",
+                json!({"sample_id":index,"wall_seconds":observed["elapsed"],"emu_seconds":observed["elapsed"],
                 "simulation_cycles":perf.get("simulation_cycles"),"hardware_cycles":perf.get("hardware_cycles"),
                 "known_rule":observed["mismatch"]["known_rule"]}),
             );
         }
         if let Some(finding) = &finding {
-            self.findings.record(finding);
+            rows.insert("findings.jsonl", finding.clone());
         }
-        if model.is_some() || points.is_some() || !perf.is_empty() || observed.is_some() {
-            self.feedback.record(&FeedbackRecord {
-                model,
-                points,
-                perf,
-                difftest: observed.map(|observation| RecordedFinding {
-                    index,
-                    observation,
-                    finding,
-                    identity: input.record["actual_identity"].clone(),
-                }),
-            });
+        let record = FeedbackRecord {
+            sample_id: Some(input.sample.sample_id),
+            model,
+            points,
+            perf,
+            difftest: observed.map(|observation| RecordedFinding {
+                index,
+                observation,
+                finding,
+                identity: input.record["actual_identity"].clone(),
+            }),
+            rows: rows
+                .iter()
+                .map(|(&name, row)| (name.to_owned(), (self.streams[name].len(), serde_json::to_string(row).unwrap())))
+                .collect(),
+        };
+        self.feedback.record(&record);
+        self.feedback.sync();
+        for (name, (_, row)) in &record.rows {
+            self.streams.get_mut(name.as_str()).unwrap().record_text(row);
         }
+        self.report.accumulate(&rows["ledger.jsonl"]);
+        self.completed += 1;
+        self.certified += usize::from(input.certificate.is_some());
         drop(reservation);
     }
 

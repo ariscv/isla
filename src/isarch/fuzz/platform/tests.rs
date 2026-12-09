@@ -95,6 +95,63 @@ fn registry_uses_injected_factories_and_reports_platform_names() {
 }
 
 #[test]
+fn sigterm_cancels_elf_build_tools_after_startup() {
+    use crate::isarch::fuzz::campaign::tests::run_in_program_control_process;
+    use isla_lib::executor::program_control::ProgramControl;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        os::unix::net::UnixDatagram,
+        time::{Duration, Instant},
+    };
+
+    if !run_in_program_control_process(concat!(module_path!(), "::sigterm_cancels_elf_build_tools_after_startup")) {
+        return;
+    }
+    for tool in ["gcc", "nm", "objdump"] {
+        let control = ProgramControl::install();
+        let output = std::env::temp_dir().join(format!("build-{tool}-{}", std::process::id()));
+        std::fs::create_dir(&output).unwrap();
+        // 使用抽象地址，避免工作树的绝对路径超过 Unix 套接字路径上限。
+        use std::os::linux::net::SocketAddrExt;
+        let address = format!("isla-build-{tool}-{}", std::process::id());
+        let socket =
+            UnixDatagram::bind_addr(&std::os::unix::net::SocketAddr::from_abstract_name(&address).unwrap()).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for name in ["gcc", "nm", "objdump"] {
+            let path = output.join(format!("stub-{name}"));
+            let script = if name == tool {
+                format!("#!/usr/bin/python3\nimport os, signal, socket\nsignal.alarm(4)\nsocket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(str(os.getpid()).encode(), b'\\0{address}')\nwhile True: signal.pause()\n")
+            } else {
+                "#!/bin/sh\nexit 0\n".into()
+            };
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let platform = Platform::from_config(
+            config(),
+            &CliOverrides { compiler: Some(output.join("stub-gcc")), ..CliOverrides::default() },
+        )
+        .unwrap();
+        let observation = std::thread::scope(|scope| {
+            let worker = scope
+                .spawn(|| platform.run_case(&output, 0, &sample(), &AtomicBool::new(false), &FeedbackSelection::None));
+            let mut buf = [0; 24];
+            let len = socket.recv(&mut buf).unwrap();
+            let pid = std::str::from_utf8(&buf[..len]).unwrap().parse::<i32>().unwrap();
+            let started = Instant::now();
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            let result = worker.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(2), "{tool}");
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            result.observation
+        });
+        assert_eq!(observation.bucket, "cancelled", "{tool}");
+        drop(control);
+        std::fs::remove_dir_all(output).unwrap();
+    }
+}
+
+#[test]
 fn xiangshan_runner_emits_lowered_instruction_and_verifies_exit() {
     let config = Arc::new(config());
     let overrides = CliOverrides::default();
@@ -122,7 +179,7 @@ fn xiangshan_runner_emits_lowered_instruction_and_verifies_exit() {
     assert!(prepared.linker.contains("ASSERT(. <= 0x80100000,"));
     let directory = std::env::temp_dir().join(format!("xiangshan-fixed-payload-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
-    let built = build_elf(&prepared, &platform.tools, &directory).unwrap();
+    let built = build_elf(&prepared, &platform.tools, &directory, None).unwrap();
     assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
     assert!(built.disassembly.contains("jal\tzero,80001000 <payload_ins>"));
     runner.verify_elf(&built).unwrap();

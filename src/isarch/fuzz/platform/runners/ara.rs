@@ -381,6 +381,7 @@ SECTIONS {{
         directory: &Path,
         request: ExecutionRequest<'_>,
     ) -> ExecutionResult {
+        let started = Instant::now();
         let index = request.submit_index;
         let stop = request.stop;
         let mut coverage_file = None;
@@ -472,7 +473,7 @@ SECTIONS {{
                 ("log".into(), dut_evidence["log"].clone()),
                 ("exit_code".into(), dut_evidence["process"]["exit_code"].clone()),
                 ("signal".into(), dut_evidence["process"]["signal"].clone()),
-                ("elapsed".into(), dut_evidence["elapsed"].clone()),
+                ("elapsed".into(), json!(started.elapsed().as_secs_f64())),
                 ("log_complete".into(), json!(true)),
                 ("ara".into(), dut_evidence.clone()),
                 ("spike".into(), ref_evidence.clone()),

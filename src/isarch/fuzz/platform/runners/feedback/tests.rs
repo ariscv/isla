@@ -14,11 +14,17 @@ fn perf_preserves_repeated_names_and_metric_kinds() {
                partial [PERF ] damaged [PERF ][time=1] Top.Core: loads, 7\n\
                [PERF ][time=1] Top.Core: queue_max, 8\n\
                [PERF ][time=1] Top.Core: IPC, 1.25\n\
-               instrCnt=20 cycleCnt=16 IPC=1.25\n";
+               instrCnt=20 cycleCnt=16 IPC=1.25\n\
+               Guest cycle spent: 1,234\n";
     let (counters, gauges) = parse_perf(log);
     assert_eq!(
         counters,
-        BTreeMap::from([("Top.Core.loads".into(), 10), ("instrCnt".into(), 20), ("hardware_cycles".into(), 16)])
+        BTreeMap::from([
+            ("Top.Core.loads".into(), 10),
+            ("instrCnt".into(), 20),
+            ("hardware_cycles".into(), 16),
+            ("simulation_cycles".into(), 1234),
+        ])
     );
     assert_eq!(
         gauges,

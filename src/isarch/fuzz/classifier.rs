@@ -463,6 +463,7 @@ pub fn run<B: BV>(
         cache.stages.record("campaign_start", 0.0, json!({"to_campaign_seconds":cache_timing.to_campaign_seconds}));
         let timing = super::campaign::run(
             options,
+            session.campaign_history(),
             &corpus,
             &source_corpus,
             &directory,

@@ -169,7 +169,7 @@ fn emits_and_verifies_the_shared_elf_layout() {
     assert!(prepared.linker.contains("ASSERT(. <= 0x80100000,"));
     assert_eq!(prepared.linker.matches("  .tohost ALIGN(16) : { *(.tohost) } :htif\n").count(), 1);
     let directory = work_dir("elf");
-    let linked = build_elf(&prepared, &platform.tools, &directory).unwrap();
+    let linked = build_elf(&prepared, &platform.tools, &directory, None).unwrap();
     assert_eq!(linked.symbols["_start"], 0x8000_0000);
     assert_eq!(linked.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(linked.symbols["after_test"], 0x8000_1004);
@@ -330,7 +330,7 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
         assert_eq!(prepared.assembly.matches(sequence).count(), 1);
     }
     let directory = work_dir("vector-elf");
-    let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory).unwrap();
+    let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory, None).unwrap();
     assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(runner.verify_elf(&built), Ok(()));
     for (flags, expected) in [
@@ -632,7 +632,7 @@ fn executes_and_compares_observed_outcomes() {
                 dut_log,
                 dut_code,
             ),
-            (&settings.reference.executable, "", ref_log, ref_code),
+            (&settings.reference.executable, "sleep 0.05\n", ref_log, ref_code),
         ] {
             let exit = if status == -15 { "kill -TERM $$".into() } else { format!("exit {status}") };
             std::fs::write(path, format!("#!/bin/sh\n{checks}printf '%s\\n' '{log}'\n{exit}\n")).unwrap();
@@ -659,8 +659,11 @@ fn executes_and_compares_observed_outcomes() {
         assert_eq!(result.evidence["exit_code"], json!(exit_code));
         assert_eq!(result.evidence["signal"], json!(signal));
         assert_eq!(result.evidence["log_complete"], true);
-        assert_eq!(result.evidence["elapsed"].is_f64(), true);
-        assert_eq!(result.evidence["elapsed"], result.evidence["dut"]["elapsed"]);
+        let elapsed = result.evidence["elapsed"].as_f64().unwrap();
+        let dut_elapsed = result.evidence["dut"]["elapsed"].as_f64().unwrap();
+        let spike_elapsed = result.evidence["reference"]["elapsed"].as_f64().unwrap();
+        assert!(spike_elapsed >= 0.05);
+        assert!(elapsed >= dut_elapsed + spike_elapsed);
         assert_eq!(result.evidence["ara"], result.evidence["dut"]);
         assert_eq!(result.evidence["spike"], result.evidence["reference"]);
         assert_eq!(fs::read_to_string(run.join("ara/run.log")).unwrap(), format!("{dut_log}\n"));

@@ -22,6 +22,11 @@ pub use options::{KnownBugPolicy, Mode, Options, TestcaseOptions};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+};
 pub use traits::{Executor, Mutator, Oracle, ReplayScheduler, Scheduler};
 
 pub fn random_stream(seed: u64, scenario: &str, sample_id: u64) -> ChaCha8Rng {
@@ -38,12 +43,61 @@ pub fn random_stream(seed: u64, scenario: &str, sample_id: u64) -> ChaCha8Rng {
 pub struct Session {
     options: Options,
     corpus: Vec<Sample>,
+    campaign_lock: Option<(File, bool)>,
+    campaign_source: Option<(PathBuf, Option<File>)>,
 }
 impl Session {
     pub fn output(&self) -> &std::path::Path {
         &self.options.output
     }
+    fn campaign_history(&self) -> (Option<&Path>, bool) {
+        let (_, resume) = self.campaign_lock.as_ref().expect("campaign 缺少输出目录锁");
+        (self.campaign_source.as_ref().map(|(path, _)| path.as_path()), *resume)
+    }
+
     pub fn new(options: &Options) -> Result<Self, String> {
+        if !options.output.is_absolute() {
+            return Err("--fuzz-output 必须是绝对路径，避免探索阶段改变输出位置".into());
+        }
+        let mut options = options.clone();
+        let campaign = matches!(options.mode, Mode::Campaign);
+        if let Some(path) = &mut options.corpus {
+            *path =
+                path.canonicalize().map_err(|error| corpus::incompatible(format!("{}：{error}", path.display())))?;
+        }
+        let lock_directory = |path: &Path| -> Result<File, String> {
+            let dir = File::open(path).map_err(|error| format!("打开目录 {} 失败：{error}", path.display()))?;
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(format!("无法锁定目录 {}：{}", path.display(), std::io::Error::last_os_error()));
+            }
+            Ok(dir)
+        };
+        let output_lock = (campaign && options.corpus.is_some() && options.output.exists())
+            .then(|| lock_directory(&options.output))
+            .transpose()?;
+        let current_corpus = options.output.join("corpus.jsonl");
+        let resume = campaign && current_corpus.exists();
+        if resume {
+            let current = current_corpus.canonicalize().map_err(|error| error.to_string())?;
+            if options.corpus.as_ref() != Some(&current) {
+                return Err(format!("输出目录已有语料，请使用 --fuzz-corpus {} 续跑", current.display()));
+            }
+        }
+        let campaign_source = if resume {
+            Some((options.output.clone(), None))
+        } else if let Some(path) = options
+            .corpus
+            .as_ref()
+            .filter(|path| campaign && path.file_name().is_some_and(|name| name == "corpus.jsonl"))
+        {
+            let source = path.parent().unwrap();
+            Some((source.to_owned(), Some(lock_directory(source)?)))
+        } else {
+            None
+        };
+        if let Some((source, _)) = &campaign_source {
+            campaign::recover_history(source);
+        }
         let corpus = options
             .corpus
             .as_ref()
@@ -66,23 +120,21 @@ impl Session {
             })
             .transpose()?
             .unwrap_or_default();
-        if !options.output.is_absolute() {
-            return Err("--fuzz-output 必须是绝对路径，避免探索阶段改变输出位置".into());
-        }
-        std::fs::create_dir_all(options.output.parent().unwrap()).map_err(|e| e.to_string())?;
-        if matches!(options.mode, Mode::Campaign) && options.corpus.is_some() {
-            std::fs::create_dir_all(&options.output).map_err(|e| e.to_string())?;
-        } else {
+        if output_lock.is_none() {
+            std::fs::create_dir_all(options.output.parent().unwrap()).map_err(|e| e.to_string())?;
             std::fs::create_dir(&options.output).map_err(|e| format!("fuzz 输出必须是新目录：{e}"))?;
         }
-        let current_corpus = options.output.join("corpus.jsonl");
-        if matches!(options.mode, Mode::Campaign) && current_corpus.exists() {
-            let current = current_corpus.canonicalize().map_err(|error| error.to_string())?;
-            let source = options.corpus.as_ref().and_then(|path| path.canonicalize().ok());
-            if source.as_ref() != Some(&current) {
-                return Err(format!("输出目录已有语料，请使用 --fuzz-corpus {} 续跑", current.display()));
-            }
-        }
+        let campaign_lock = if campaign {
+            Some((
+                match output_lock {
+                    Some(dir) => dir,
+                    None => lock_directory(&options.output)?,
+                },
+                resume,
+            ))
+        } else {
+            None
+        };
         let mut source_records = serde_json::Map::new();
         for name in ["done.json", "samples.manifest.json"] {
             let Some(corpus) = &options.corpus else { continue };
@@ -105,7 +157,7 @@ impl Session {
             manifest["workers"] = serde_json::json!(workers);
             io::write_json(&options.output.join("run-manifest.json"), &manifest);
         }
-        Ok(Self { options: options.clone(), corpus })
+        Ok(Self { options, corpus, campaign_lock, campaign_source })
     }
 }
 

@@ -121,19 +121,21 @@ pub(super) struct ReportWriter<'a> {
     operators: BTreeMap<String, Totals>,
     hits: BTreeMap<ClassIdentity, BTreeMap<String, usize>>,
     transitions: BTreeMap<(String, ClassIdentity, ClassIdentity), usize>,
-    mutants: JsonLines,
-    judged: JsonLines,
-    classified: JsonLines,
-    mutations: JsonLines,
-    ledger: JsonLines,
-    pub(super) observations: JsonLines,
-    pub(super) certified: JsonLines,
 }
+
+pub(super) const STREAMS: &[&str] = &[
+    "mutants.jsonl",
+    "judged.jsonl",
+    "classified.jsonl",
+    "mutations.jsonl",
+    "ledger.jsonl",
+    "observations.jsonl",
+    "certified.jsonl",
+];
 
 impl<'a> ReportWriter<'a> {
     pub fn new(options: &'a Options, isa: Option<&'a dyn Isa>, directory: &'a Directory, resume: bool) -> Self {
         let output = &options.output;
-        let stream = |name| JsonLines::open(&output.join(name), resume);
         let aliases = directory
             .classes
             .keys()
@@ -153,13 +155,6 @@ impl<'a> ReportWriter<'a> {
             operators: BTreeMap::new(),
             hits: BTreeMap::new(),
             transitions: BTreeMap::new(),
-            mutants: stream("mutants.jsonl"),
-            judged: stream("judged.jsonl"),
-            classified: stream("classified.jsonl"),
-            mutations: stream("mutations.jsonl"),
-            ledger: stream("ledger.jsonl"),
-            observations: stream("observations.jsonl"),
-            certified: stream("certified.jsonl"),
         };
         if resume {
             for row in read_lines(&output.join("ledger.jsonl")) {
@@ -169,7 +164,7 @@ impl<'a> ReportWriter<'a> {
         writer
     }
 
-    fn accumulate(&mut self, row: &Value) {
+    pub(super) fn accumulate(&mut self, row: &Value) {
         let operator = row["operator"].as_str().unwrap();
         let status = row["status"].as_str().unwrap();
         self.totals.record(status);
@@ -184,7 +179,7 @@ impl<'a> ReportWriter<'a> {
         }
     }
 
-    pub fn record(&mut self, sample: &Sample, record: &Value, row: Option<&Value>) {
+    pub(super) fn rows(&self, sample: &Sample, record: &Value, row: Option<&Value>) -> BTreeMap<&'static str, Value> {
         let parent = if let Some(identity) = record["parent_corpus_entry"].get("identity") {
             Some(serde_json::from_value::<ClassIdentity>(identity.clone()).unwrap())
         } else if let (Some(path), Some(class_id)) =
@@ -230,14 +225,13 @@ impl<'a> ReportWriter<'a> {
             "guard_vector":actual.as_ref().map(|k|&k.guard_vector),"status":status,"result":result,
             "judge_cause":cause,"parent_identity":parent,"actual_identity":actual});
 
-        self.mutants.record(sample);
-        self.mutations.record(&metadata);
-        self.ledger.record(&ledger);
-        self.accumulate(&ledger);
+        let mut rows =
+            BTreeMap::from([("mutants.jsonl", json!(sample)), ("mutations.jsonl", metadata), ("ledger.jsonl", ledger)]);
         if let Some(row) = row {
-            self.judged.record(row);
-            self.classified.record(&row["sample"]);
+            rows.insert("judged.jsonl", row.clone());
+            rows.insert("classified.jsonl", row["sample"].clone());
         }
+        rows
     }
 
     pub fn finish(&self) {
@@ -293,13 +287,21 @@ pub(super) fn write(
     judged: &[Option<Value>],
 ) {
     let mut writer = ReportWriter::new(options, isa, directory, false);
+    let mut streams = STREAMS
+        .iter()
+        .map(|&name| (name, JsonLines::open(&options.output.join(name), false)))
+        .collect::<BTreeMap<_, _>>();
     for ((sample, record), row) in samples.iter().zip(records).zip(judged) {
-        writer.record(sample, record, row.as_ref());
+        let rows = writer.rows(sample, record, row.as_ref());
+        writer.accumulate(&rows["ledger.jsonl"]);
+        for (name, row) in rows {
+            streams.get_mut(name).unwrap().record(&row);
+        }
     }
     writer.finish();
 }
 
-pub(super) fn next_sample_id(output: &Path, difftest: &Path, corpus: &[Sample]) -> u64 {
+pub(super) fn recorded_max_sample_id(output: &Path, difftest: &Path) -> Option<u64> {
     let ledger = read_lines::<Value>(&output.join("ledger.jsonl")).map(|row| row["sample_id"].as_u64().unwrap());
     let evidence = match std::fs::read_dir(difftest) {
         Ok(entries) => Some(entries),
@@ -310,11 +312,15 @@ pub(super) fn next_sample_id(output: &Path, difftest: &Path, corpus: &[Sample]) 
         let name = entry.unwrap().file_name();
         name.to_str()?.strip_prefix("input-")?.parse::<u64>().ok()
     });
+    ledger.chain(evidence).max()
+}
+
+pub(super) fn next_sample_id(output: &Path, difftest: &Path, corpus: &[Sample], history_max: Option<u64>) -> u64 {
     corpus
         .iter()
         .map(|sample| sample.sample_id)
-        .chain(ledger)
-        .chain(evidence)
+        .chain(recorded_max_sample_id(output, difftest))
+        .chain(history_max)
         .max()
         .map_or(0, |id| id.checked_add(1).expect("样本编号耗尽"))
 }

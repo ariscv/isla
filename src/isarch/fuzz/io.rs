@@ -49,7 +49,10 @@ pub(super) fn temporary_path(path: &Path) -> std::path::PathBuf {
     name.into()
 }
 
-pub(super) struct JsonLines(BufWriter<std::fs::File>);
+pub(super) struct JsonLines {
+    writer: BufWriter<std::fs::File>,
+    len: u64,
+}
 
 impl JsonLines {
     pub fn open(path: &Path, append: bool) -> Self {
@@ -60,13 +63,66 @@ impl JsonLines {
             .truncate(!append)
             .open(path)
             .expect("打开 JSONL 失败");
-        Self(BufWriter::new(file))
+        let len = file.metadata().unwrap().len();
+        Self { writer: BufWriter::new(file), len }
     }
 
     pub fn record(&mut self, row: &impl Serialize) {
-        serde_json::to_writer(&mut self.0, row).expect("写入 JSONL 失败");
-        writeln!(self.0).unwrap();
-        self.0.flush().unwrap();
+        self.record_text(&serde_json::to_string(row).expect("序列化 JSONL 失败"));
+    }
+
+    pub fn record_text(&mut self, row: &str) {
+        writeln!(self.writer, "{row}").unwrap();
+        self.writer.flush().unwrap();
+        self.len += row.len() as u64 + 1;
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn sync(&self) {
+        self.writer.get_ref().sync_data().expect("同步 JSONL 失败");
+    }
+}
+
+// 只有缺少换行符的最后一条能是中断留下的残行。
+pub(super) fn repair_jsonl(path: &Path, commit_log: bool) {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("打开 {} 失败：{error}", path.display()),
+    };
+    let mut reader = BufReader::new(file);
+    let mut row = Vec::new();
+    let mut offset = 0;
+    let mut line = 1;
+    loop {
+        row.clear();
+        let read = reader.read_until(b'\n', &mut row).unwrap();
+        if read == 0 {
+            break;
+        }
+        let complete = row.ends_with(b"\n");
+        let parsed = serde_json::from_slice::<Value>(&row);
+        if let Err(error) = &parsed {
+            let partial_utf8 = std::str::from_utf8(&row).is_err_and(|error| {
+                error.error_len().is_none()
+                    && serde_json::from_slice::<Value>(&row[..error.valid_up_to()]).is_err_and(|error| error.is_eof())
+            });
+            assert!(!complete && (error.is_eof() || partial_utf8), "{} 第 {} 行损坏：{error}", path.display(), line);
+        }
+        if !complete {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            if commit_log || parsed.is_err() {
+                file.set_len(offset).unwrap();
+            } else {
+                file.write_all(b"\n").unwrap();
+            }
+            break;
+        }
+        offset += read as u64;
+        line += 1;
     }
 }
 

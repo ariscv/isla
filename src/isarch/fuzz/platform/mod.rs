@@ -197,7 +197,8 @@ impl Platform {
             ]);
             ExecutionResult::new(index, observation)
         };
-        let result = if stop.load(Ordering::SeqCst) || cancelled_requested() {
+        let cancelled = || stop.load(Ordering::SeqCst) || cancelled_requested();
+        let result = if cancelled() {
             failure("cancelled", "批次已取消".into())
         } else {
             match self.isa.lower(sample) {
@@ -206,7 +207,10 @@ impl Platform {
                 Ok(case) => {
                     let run = || {
                         let prepared = self.runner.emit_case(&case)?;
-                        let artifact = build_elf(&prepared, &self.tools, &directory)?;
+                        let artifact = build_elf(&prepared, &self.tools, &directory, Some(stop))?;
+                        if cancelled() {
+                            return Err("cancelled".into());
+                        }
                         self.runner.verify_elf(&artifact)?;
                         Ok(self.runner.execute(
                             sample,
@@ -218,6 +222,7 @@ impl Platform {
                     };
                     match run() {
                         Ok(result) => result,
+                        Err(reason) if reason == "cancelled" => failure("cancelled", "ELF 构建已取消".into()),
                         Err(reason) => failure("worker-error", reason),
                     }
                 }

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 mod output;
 #[cfg(test)]
 use super::Executor;
+pub(super) use output::recover_history;
 use output::CampaignOutput;
 
 pub(super) struct FeedbackScheduler {
@@ -166,13 +167,21 @@ fn targets_by_path(classes: &[ClassIdentity]) -> BTreeMap<(&str, u64), Vec<usize
 
 struct RoundProgress {
     active: Vec<bool>,
+    in_flight: Vec<usize>,
     served: Vec<bool>,
     completed: usize,
+    needs_refresh: bool,
 }
 
 impl RoundProgress {
     fn new(classes: usize) -> Self {
-        Self { active: vec![true; classes], served: vec![false; classes], completed: 0 }
+        Self {
+            active: vec![true; classes],
+            in_flight: vec![0; classes],
+            served: vec![false; classes],
+            completed: 0,
+            needs_refresh: true,
+        }
     }
 
     fn complete(&mut self, class: usize) {
@@ -181,8 +190,12 @@ impl RoundProgress {
     }
 
     fn advance(&mut self) {
-        if self.active.iter().any(|active| *active)
-            && self.active.iter().zip(&self.served).all(|(&active, &served)| !active || served)
+        if self.served.iter().any(|served| *served)
+            && self
+                .served
+                .iter()
+                .enumerate()
+                .all(|(class, &served)| served || (!self.active[class] && self.in_flight[class] == 0))
         {
             self.completed += 1;
             self.served.fill(false);
@@ -298,6 +311,16 @@ impl Schedule {
             weighted.set_scores(scores);
         }
     }
+
+    fn eligible(&self, parent: usize, entry: usize, target: usize, quota: Option<usize>) -> bool {
+        !self.exhausted.contains(&(parent, entry, target))
+            && (target == parent || quota.is_none_or(|quota| self.hits[target] < quota))
+    }
+
+    fn has_eligible(&self, parent: usize, targets: &[usize], quota: Option<usize>) -> bool {
+        (0..self.entries[parent].len())
+            .any(|entry| targets.iter().any(|&target| self.eligible(parent, entry, target, quota)))
+    }
 }
 
 struct ProducerStop {
@@ -367,25 +390,36 @@ impl CampaignSchedule {
         }
     }
 
-    fn complete(&self) {
+    fn complete(&self, class: usize) {
         let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
         state.pending = state.pending.checked_sub(1).expect("已完成结果必须先经过调度");
+        let rounds = &mut state.rounds;
+        rounds.in_flight[class] = rounds.in_flight[class].checked_sub(1).expect("类结果必须先经过调度");
+        if !rounds.active[class] && rounds.in_flight[class] == 0 {
+            let previous = rounds.completed;
+            rounds.advance();
+            rounds.needs_refresh |= rounds.completed != previous;
+        }
         self.changed.notify_all();
     }
 }
 
 struct Reservation {
     schedule: Arc<CampaignSchedule>,
+    class: usize,
     mutation: Option<MutationKey>,
 }
 
 impl Reservation {
-    fn generated(&mut self, exhausted: bool) {
+    fn generated(&mut self, exhausted: Option<(&[usize], Option<usize>, bool)>) {
         if let Some(key) = self.mutation.take() {
             let mut state = self.schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
             assert!(state.generating.remove(&key));
-            if exhausted {
+            if let Some((targets, quota, has_control)) = exhausted {
                 assert!(state.exhausted.insert(key));
+                let parent = key.0;
+                state.rounds.active[parent] = has_control || state.has_eligible(parent, targets, quota);
+                state.rounds.advance();
             }
             self.schedule.changed.notify_all();
         }
@@ -394,8 +428,8 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.generated(false);
-        self.schedule.complete();
+        self.generated(None);
+        self.schedule.complete(self.class);
     }
 }
 
@@ -435,7 +469,7 @@ struct Submission {
 }
 
 enum Scheduled {
-    Control(Sample, Value),
+    Control(Sample, Value, (usize, usize)),
     Mutation { job: Job, parent_entry: (usize, usize), target_index: usize },
 }
 
@@ -598,6 +632,7 @@ fn consume(
 
 pub(super) fn run<B: BV>(
     options: &Options,
+    history: (Option<&Path>, bool),
     corpus: &[Sample],
     source_corpus: &[Sample],
     directory: &Directory,
@@ -634,9 +669,10 @@ pub(super) fn run<B: BV>(
         Some(Selection::Legacy(config)) => config.output.clone(),
         _ => options.output.join("difftest"),
     };
-    let next_id = usize::try_from(super::report::next_sample_id(&options.output, &difftest_path, corpus))
+    let (mut writer, mut state, history_max) =
+        CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history);
+    let next_id = usize::try_from(super::report::next_sample_id(&options.output, &difftest_path, corpus, history_max))
         .expect("样本编号超出平台范围");
-    let (mut writer, mut state) = CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection);
     let initial_coverage = state.feedback.snapshot();
     let (controls, control_records) = if options.control_percent > 0 {
         let mut replay_options = options.clone();
@@ -647,8 +683,34 @@ pub(super) fn run<B: BV>(
     } else {
         (Vec::new(), Vec::new())
     };
+    let control_parents = control_records
+        .iter()
+        .map(|record| {
+            let id = record["parent_sample_id"].as_u64().expect("对照样本缺少父本编号");
+            let parent = classes.binary_search(directory.entry_identity(id)).unwrap();
+            let entry = state.entries[parent]
+                .iter()
+                .position(|entry| entry.sample.sample_id == id)
+                .expect("对照样本缺少父本语料");
+            (parent, entry)
+        })
+        .collect::<Vec<_>>();
+    let control_classes = control_parents.iter().map(|&(parent, _)| parent).collect::<BTreeSet<_>>();
     state.update_scores(&classes);
-    let quota = options.budget.map(|budget| budget.div_ceil(classes.len()));
+    let quota =
+        options.budget.filter(|_| selection == FeedbackSelection::None).map(|budget| budget.div_ceil(classes.len()));
+    let refresh_round = |state: &mut Schedule| {
+        if state.rounds.needs_refresh {
+            for (parent, base) in classes.iter().enumerate() {
+                state.rounds.active[parent] = control_classes.contains(&parent)
+                    || (options.control_percent < 100
+                        && state.has_eligible(parent, &targets_by_path[&base.path_key()], quota));
+            }
+            state.rounds.needs_refresh = false;
+            state.rounds.advance();
+            state.update_scores(&classes);
+        }
+    };
     let guided_budget =
         options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
     let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
@@ -680,6 +742,9 @@ pub(super) fn run<B: BV>(
         let schedule = &schedule;
         let controls = &controls;
         let control_records = &control_records;
+        let control_parents = &control_parents;
+        let control_classes = &control_classes;
+        let refresh_round = &refresh_round;
         let writer = &mut writer;
         let hardware = &mut hardware;
         #[cfg(test)]
@@ -716,7 +781,18 @@ pub(super) fn run<B: BV>(
                         let mut state = schedule.state.lock().unwrap();
                         loop {
                             if schedule.producer_stop.requested() || difftest::cancelled_requested() { break 'produce; }
-                            if options.budget.is_some_and(|budget| state.progress.completed + state.pending >= budget) {
+                            refresh_round(&mut state);
+                            if options.max_rounds.is_some_and(|limit| state.rounds.completed >= limit) {
+                                schedule.stop_if_ready(&state, options, classes);
+                            }
+                            if schedule.producer_stop.requested() { break 'produce; }
+                            // 最后一圈只等待已经可能结算该圈的在途结果。
+                            let awaiting_final_round = options.max_rounds == Some(state.rounds.completed + 1)
+                                && state.pending != 0
+                                && state.rounds.active.iter().enumerate().all(|(class, &active)| {
+                                    !active || state.rounds.served[class] || state.rounds.in_flight[class] != 0
+                                });
+                            if awaiting_final_round || options.budget.is_some_and(|budget| state.progress.completed + state.pending >= budget) {
                                 state = schedule.changed.wait(state).unwrap();
                                 continue;
                             }
@@ -730,14 +806,8 @@ pub(super) fn run<B: BV>(
                             if !use_control && options.control_percent < 100 {
                                 for &parent in &order {
                                     let base = &classes[parent];
-                                    let within_quota = |target| selection != &FeedbackSelection::None
-                                        || quota.is_none_or(|quota| state.hits[target] < quota);
-                                    let eligible = |entry, target| !state.exhausted.contains(&(parent, entry, target))
-                                        && (target == parent || within_quota(target));
                                     let targets = &targets_by_path[&base.path_key()];
-                                    let still_active = (0..state.entries[parent].len()).any(|entry| targets.iter().any(|target| eligible(entry, *target)));
-
-                                    let available = |entry, target| eligible(entry, target)
+                                    let available = |entry, target| state.eligible(parent, entry, target, quota)
                                         && !state.generating.contains(&(parent, entry, target));
                                     let entry = (0..state.entries[parent].len()).filter(|entry| {
                                         targets.iter().any(|target| available(*entry, *target))
@@ -759,7 +829,6 @@ pub(super) fn run<B: BV>(
                                         } else {
                                             neighbor.expect("选中的父本必须有可调度目标")
                                         };
-                                        state.rounds.active[parent] = true;
                                         let item = &mut state.entries[parent][entry];
                                         item.selections += 1;
                                         let sample = &item.sample;
@@ -774,7 +843,6 @@ pub(super) fn run<B: BV>(
                                             Some((parent, entry, target))));
                                         break;
                                     }
-                                    state.rounds.active[parent] = still_active;
                                 }
                             }
                             if selected.is_none() && !controls.is_empty() {
@@ -785,14 +853,11 @@ pub(super) fn run<B: BV>(
                                 record["control_source_sample_id"] = record["sample_id"].clone();
                                 record["sample_id"] = json!(attempt);
                                 record["form"] = json!("recorded_control");
-                                let parent = classes.iter().position(|key| {
-                                    key.clause_id == sample.clause_id && key.path_signature == record["parent_path_signature"].as_u64().unwrap()
-                                        && directory.classes[key].0 as u64 == record["parent_class_id"].as_u64().unwrap()
-                                }).expect("对照样本缺少父本类");
-                                let parent_id = record["parent_sample_id"].as_u64().unwrap_or(directory.classes[&classes[parent]].1);
-                                record["parent_corpus_entry"] = json!({"identity":classes[parent],"input_id":format!("initial:{parent_id}")});
-                                state.rounds.active[parent] = true;
-                                selected = Some((Scheduled::Control(sample, record), parent, None));
+                                let (parent, entry) = control_parents[index];
+                                let item = &mut state.entries[parent][entry];
+                                item.selections += 1;
+                                record["parent_corpus_entry"] = json!({"identity":classes[parent],"input_id":item.input_id});
+                                selected = Some((Scheduled::Control(sample, record, (parent, entry)), parent, None));
                             }
                             if let Some((scheduled, parent, mutation)) = selected {
                                 if let Some(key) = mutation { assert!(state.generating.insert(key)); }
@@ -800,7 +865,8 @@ pub(super) fn run<B: BV>(
                                 state.baseline.advance_round_robin(parent);
                                 state.attempts += 1;
                                 state.pending += 1;
-                                break (scheduled, parent, Reservation { schedule: schedule.clone(), mutation });
+                                state.rounds.in_flight[parent] += 1;
+                                break (scheduled, parent, Reservation { schedule: schedule.clone(), class: parent, mutation });
                             }
                             if state.pending == 0 {
                                 schedule.producer_stop.stop(&schedule.changed, "candidates-exhausted");
@@ -811,7 +877,7 @@ pub(super) fn run<B: BV>(
                     };
                     let generate_started = Instant::now();
                     let (sample, mut record, parent_entry) = match scheduled {
-                        Scheduled::Control(sample, record) => (sample, record, None),
+                        Scheduled::Control(sample, record, parent_entry) => (sample, record, Some(parent_entry)),
                         Scheduled::Mutation { mut job, parent_entry, target_index } => {
                             preparation.attempts += 1;
                             let key = classes[target_index].path_key();
@@ -820,7 +886,11 @@ pub(super) fn run<B: BV>(
                             });
                             let candidate = until_program_stop(mutator.generate(&job.parent, &job.record, &mut job.rng), "求解器变异失败");
                             let Some(candidate) = candidate else { break 'produce; };
-                            reservation.generated(candidate.is_none());
+                            let exhausted = candidate.is_none().then(|| {
+                                let targets = targets_by_path[&classes[cluster_id].path_key()].as_slice();
+                                (targets, quota, control_classes.contains(&cluster_id))
+                            });
+                            reservation.generated(exhausted);
                             let Some(sample) = candidate else {
                                 preparation.exhausted += 1;
                                 continue;
@@ -916,8 +986,9 @@ pub(super) fn run<B: BV>(
         Some(reason) => (reason, None),
         None => (schedule.producer_stop.reason().expect("正常停止必须有明确原因"), None),
     };
-    let state = schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut state = schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
     assert_eq!(state.pending, 0, "停机后仍有已调度样本");
+    refresh_round(&mut state);
     write_corpus_lineage(&options.output, &state.entries);
     writer.finish(options, &selection, &initial_coverage, &state);
     let panic_message = panic.as_ref().map(|payload| {

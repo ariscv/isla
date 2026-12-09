@@ -53,6 +53,7 @@ fn test_schedule(pending: usize) -> CampaignSchedule {
     let mut state =
         Schedule::new(vec![Vec::new()], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
     state.pending = pending;
+    state.rounds.in_flight[0] = pending;
     CampaignSchedule { state: Mutex::new(state), changed: Condvar::new(), producer_stop: ProducerStop::default() }
 }
 
@@ -221,6 +222,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     let execute = || {
         let timing = run(
             &options,
+            (None, false),
             std::slice::from_ref(&sample),
             std::slice::from_ref(&sample),
             &directory,
@@ -343,6 +345,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit").join(case);
     std::fs::create_dir_all(&output).unwrap();
     let shared_signature = case == "shared-signature";
+    let round_limit = case == "round-after-exhaustion";
     let options = Options {
         mode: Mode::Campaign,
         scenario: "场景".into(),
@@ -357,7 +360,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         control_percent: 0,
         certify_all: false,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
-        max_rounds: None,
+        max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
@@ -370,14 +373,14 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     let mut classes = BTreeMap::new();
     for id in 0..class_count {
         let mut solver = Solver::<B64>::new(&context);
-        let value = if shared_signature || id == class_count - 1 {
+        let value = if shared_signature || id == if round_limit { 0 } else { class_count - 1 } {
             Val::Symbolic(solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, SourceLoc::unknown()))
         } else {
             Val::Bool(false)
         };
         let selector = if shared_signature { 42 } else { id };
         let signature = if shared_signature { 42 } else { id };
-        let clause = if shared_signature { ["A", "B", "C"][id as usize] } else { "" };
+        let clause = if shared_signature || round_limit { ["A", "B", "C"][id as usize] } else { "" };
         let path = SamplePath {
             terminal: Default::default(),
             pre: BTreeMap::from([
@@ -416,8 +419,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         };
         classes.insert(identity, (0, id));
     }
-    let Val::Symbolic(symbol) = paths.last().unwrap().path.result else {
-        panic!("最后一条路径必须有可变异的父本")
+    let Val::Symbolic(symbol) = paths[if round_limit { 0 } else { paths.len() - 1 }].path.result else {
+        panic!("测试路径必须有可变异的父本")
     };
     let normal_target = crate::isarch::target::RV64::default();
     let stopping_target = StopOnModelEvaluation { pre_state: PreStateCtx::new(), bindings: [("value".into(), symbol)] };
@@ -450,7 +453,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
             ]
         );
     }
-    let timing = run(&options, &corpus, &corpus, &directory, &paths, &facts, &shared, target, &mut NoModel, 1);
+    let timing =
+        run(&options, (None, false), &corpus, &corpus, &directory, &paths, &facts, &shared, target, &mut NoModel, 1);
     let samples = lines(&options.output.join("mutants.jsonl"));
     let records = lines(&options.output.join("mutations.jsonl"));
     if stop_on_model {
@@ -466,9 +470,24 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     } else {
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0]["pre_registers"]["value"], json!({"bool":true}));
-        assert_eq!(records[0]["parent_sample_id"], class_count - 1);
+        assert_eq!(records[0]["parent_sample_id"], if round_limit { 0 } else { class_count - 1 });
     }
     timing
+}
+
+#[test]
+fn campaign_stops_at_round_limit_when_second_class_exhausts() {
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_stops_at_round_limit_when_second_class_exhausts"
+    )) {
+        let timing = check_candidate_history("round-after-exhaustion", 2, None, false);
+        assert_eq!(timing["stop_reason"], "max-rounds");
+        assert_eq!(timing["rounds"], 1);
+        assert_eq!(timing["completed_samples"], 1);
+        assert_eq!(timing["solver_attempts"], 2);
+        assert_eq!(timing["exhausted_requests"], 1);
+    }
 }
 
 #[test]
@@ -507,7 +526,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     let directory = Directory { classes: BTreeMap::from([(identity.clone(), (0, 0))]), entries: BTreeMap::new() };
     let selection = FeedbackSelection::None;
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-    let (mut writer, mut state) = CampaignOutput::open(
+    let (mut writer, mut state, _) = CampaignOutput::open(
         &options,
         Some(&isa),
         &directory,
@@ -515,8 +534,10 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         std::slice::from_ref(&identity),
         FeedbackState::new(&selection),
         &selection,
+        (None, false),
     );
     state.pending = samples.len();
+    state.rounds.in_flight[0] = samples.len();
     let schedule = Arc::new(CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),
@@ -541,7 +562,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
             Submission {
                 input,
                 cluster_id: 0,
-                reservation: Reservation { schedule: schedule.clone(), mutation: None },
+                reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
             },
             Some(ExecutionResult::from_json(index, observed)),
         );
@@ -844,6 +865,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     let shared = SharedState::<B64>::empty(Symtab::new());
     let timing = run(
         &options,
+        (None, false),
         std::slice::from_ref(&parent),
         std::slice::from_ref(&parent),
         &directory,
@@ -1022,7 +1044,12 @@ impl StubRunner {
 
 #[test]
 fn campaign_round_limit_drains_in_flight_and_restores_corpus_and_feedback() {
-    check_stub_campaign(true);
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_round_limit_drains_in_flight_and_restores_corpus_and_feedback"
+    )) {
+        check_stub_campaign(true);
+    }
 }
 
 #[test]
@@ -1058,7 +1085,7 @@ fn check_stub_campaign(stop_on_round: bool) {
     };
     let classes = [identity.clone()];
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-    let (mut writer, mut state) = CampaignOutput::open(
+    let (mut writer, mut state, _) = CampaignOutput::open(
         &options,
         Some(&isa),
         &directory,
@@ -1066,9 +1093,11 @@ fn check_stub_campaign(stop_on_round: bool) {
         &classes,
         FeedbackState::new(&options.feedback),
         &options.feedback,
+        (None, false),
     );
     let initial = state.feedback.snapshot();
     state.pending = 7;
+    state.rounds.in_flight[0] = 7;
     let schedule = Arc::new(CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),
@@ -1100,7 +1129,7 @@ fn check_stub_campaign(stop_on_round: bool) {
                     parent_entry: Some((0, parent_index)),
                 },
                 cluster_id: schedule.state.lock().unwrap().baseline.next_batch(1)[0],
-                reservation: Reservation { schedule: schedule.clone(), mutation: None },
+                reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
             })
             .unwrap();
     }
@@ -1109,7 +1138,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         .send(Submission {
             input: prepared_for_reassignment(8),
             cluster_id: 0,
-            reservation: Reservation { schedule: schedule.clone(), mutation: None },
+            reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
         })
         .unwrap();
     drop(sender);
@@ -1156,9 +1185,41 @@ fn check_stub_campaign(stop_on_round: bool) {
         std::fs::remove_dir_all(root).unwrap();
         return;
     }
-    options.corpus = Some(root.join("corpus.jsonl"));
-    let resumed = Session::new(&options).unwrap();
-    let samples = resumed.corpus;
+    let logs = [
+        "corpus.jsonl",
+        "corpus-added.jsonl",
+        "feedback-state.jsonl",
+        "mutants.jsonl",
+        "mutations.jsonl",
+        "ledger.jsonl",
+        "judged.jsonl",
+        "classified.jsonl",
+        "certified.jsonl",
+        "observations.jsonl",
+        "feedback-observations.jsonl",
+        "difftest-results.jsonl",
+        "findings.jsonl",
+        "hardware-timing.jsonl",
+        "schedule-scores.jsonl",
+    ];
+    let history = logs.map(|name| std::fs::read_to_string(root.join(name)).unwrap());
+    let link_dir = root.join("links");
+    std::fs::create_dir(&link_dir).unwrap();
+    let link = link_dir.join("alias.jsonl");
+    std::os::unix::fs::symlink("../corpus.jsonl", &link).unwrap();
+    options.corpus = Some(link);
+    for (name, complete) in logs.iter().zip(&history) {
+        let text = if *name == "feedback-state.jsonl" {
+            format!("{complete}{{\"sample_id\":")
+        } else if let Some((prefix, _)) = complete.trim_end_matches('\n').rsplit_once('\n') {
+            format!("{prefix}\n{{\"sample_id\":")
+        } else {
+            continue;
+        };
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    let session = Session::new(&options).unwrap();
+    let samples = &session.corpus;
     let judged = samples
         .iter()
         .map(|sample| {
@@ -1169,22 +1230,153 @@ fn check_stub_campaign(stop_on_round: bool) {
     let directory = Directory::reconfirm(&options.scenario, &samples, &judged, &root, Some(&isa)).unwrap();
     assert_eq!(directory.classes.len(), 1);
     assert_eq!(directory.entries.len(), 6);
-    let (writer, resumed) = CampaignOutput::open(
+    let (writer, resumed, _) = CampaignOutput::open(
         &options,
         Some(&isa),
         &directory,
-        &samples,
+        samples,
         &classes,
         FeedbackState::new(&options.feedback),
         &options.feedback,
+        session.campaign_history(),
     );
     assert_eq!(resumed.keys.len(), 6);
     assert_eq!(samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(), [0, 1, 7, 5, 4, 3]);
     assert_eq!(resumed.entries[0][2].origin, "known_bug_seed");
+    assert_eq!(resumed.entries[0][2].input_id, "mutant:7");
     assert_eq!(resumed.feedback.model.unwrap().snapshot()["class_value_buckets"], 1);
     assert_eq!(resumed.feedback.verilator.unwrap().snapshot(), json!({"hits":{"point":5}}));
     assert_eq!(resumed.feedback.dut_perf.unwrap().snapshot(), json!({"counters":{"hardware_cycles":16}}));
     drop(writer);
+    drop(session);
+    for _ in 0..2 {
+        Session::new(&options).unwrap();
+        for (name, expected) in logs.iter().zip(&history) {
+            let actual = std::fs::read_to_string(root.join(name)).unwrap();
+            assert!(actual.lines().eq(expected.lines()), "{name} 历史逐行恢复结果不同");
+            assert_eq!(&actual, expected, "{name} 历史原始字节发生变化");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn campaign_resume_rejects_damage_between_complete_rows() {
+    use super::super::{io, Session};
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_resume_rejects_damage_between_complete_rows"
+    )) {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("damaged-campaign-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let corpus = root.join("corpus.jsonl");
+    io::write_lines(&corpus, &[super::super::tests::example_sample()]);
+    let mut options = test_options(&root);
+    options.corpus = Some(corpus);
+    let content = "{\"sample_id\":7}\n{\"sample_id\":\n{\"sample_id\":9}\n";
+    for name in ["ledger.jsonl", "feedback-state.jsonl", "corpus.jsonl"] {
+        let path = root.join(name);
+        std::fs::write(&path, content).unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Session::new(&options)))
+            .err()
+            .expect("中段损坏必须报错");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains(name) && message.contains("第 2 行损坏"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent() {
+    use super::super::{io, Session};
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent"
+    )) {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("imported-campaign-{}", std::process::id()));
+    let source = root.join("source");
+    let output = root.join("run");
+    std::fs::create_dir_all(&source).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
+    let mut parent: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    parent.path_signature = 123;
+    parent.sample_id = 7;
+    parent.class_id = Some(0);
+    let mut representative = parent.clone();
+    representative.sample_id = 0;
+    representative.pre_memory[0].value = Some(2);
+    io::write_lines(&source.join("corpus.jsonl"), &[representative, parent.clone()]);
+    io::write_lines(
+        &source.join("corpus-added.jsonl"),
+        &[json!({"sample_id":7,"input_id":"mutant:7","origin":"novel"})],
+    );
+    io::write_lines(&source.join("ledger.jsonl"), &[json!({"sample_id":41})]);
+    let inputs = root.join("control.jsonl");
+    let mutations = root.join("control.json");
+    let mut witness = parent.clone();
+    witness.sample_id = 0;
+    witness.pre_memory[0].value = Some(1);
+    io::write_lines(&inputs, &[witness]);
+    io::write_json(
+        &mutations,
+        &json!([{"sample_id":0,"operator":"M1","address":2149580800u64,
+        "old_value":0x6cd8d05321u64,"new_value":0x6cd8d05301u64,"bits":[5],
+        "parent_path_signature":123,"parent_class_id":0,"parent_sample_id":7}]),
+    );
+    let mut options = test_options(&output);
+    options.corpus = Some(source.join("corpus.jsonl"));
+    options.inputs = Some(inputs);
+    options.mutations = Some(mutations);
+    options.budget = Some(1);
+    options.control_percent = 100;
+    let identity = ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: String::new(),
+        path_signature: 123,
+        guard_vector: String::new(),
+    };
+    let directory = Directory {
+        entries: BTreeMap::from([(0, identity.clone()), (7, identity.clone())]),
+        classes: BTreeMap::from([(identity.clone(), (0, 0))]),
+    };
+    let session = Session::new(&options).unwrap();
+    let mut model = TestModel {
+        rows: Vec::new(),
+        calls: Vec::new(),
+        result: parent.result.clone(),
+        fast_result: None,
+        output: &output,
+        streaming: false,
+        cancel: None,
+    };
+    let timing = run(
+        &session.options,
+        session.campaign_history(),
+        &session.corpus,
+        &session.corpus,
+        &directory,
+        &[],
+        &[],
+        &SharedState::<B64>::empty(Symtab::new()),
+        &crate::isarch::target::RV64::default(),
+        &mut model,
+        1,
+    );
+    assert_eq!(timing["completed_samples"], 1);
+    let rows = lines(&output.join("mutations.jsonl"));
+    assert_eq!(rows[0]["sample_id"], 42);
+    assert_eq!(rows[0]["parent_sample_id"], 7);
+    assert_eq!(rows[0]["parent_corpus_entry"], json!({"identity":identity,"input_id":"mutant:7"}));
+    let lineage: Value = serde_json::from_slice(&std::fs::read(output.join("corpus-lineage.json")).unwrap()).unwrap();
+    let origins = lineage["origins"].as_array().unwrap();
+    assert_eq!(origins.iter().find(|group| group["origin"] == "initial").unwrap()["children_executed"], 0);
+    assert_eq!(origins.iter().find(|group| group["origin"] == "novel").unwrap()["children_executed"], 1);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1225,7 +1417,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         entries: BTreeMap::from([(parent.sample_id, identity.clone())]),
     };
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-    let (mut writer, mut state) = CampaignOutput::open(
+    let (mut writer, mut state, _) = CampaignOutput::open(
         &options,
         Some(&isa),
         &directory,
@@ -1233,9 +1425,11 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         &classes,
         FeedbackState::new(&options.feedback),
         &options.feedback,
+        (None, false),
     );
     let initial = state.feedback.snapshot();
     state.pending = cases.len();
+    state.rounds.in_flight[0] = cases.len();
     let schedule = Arc::new(CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),
@@ -1264,7 +1458,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
                     parent_entry: Some((0, 0)),
                 },
                 cluster_id: 0,
-                reservation: Reservation { schedule: schedule.clone(), mutation: None },
+                reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
             },
             result,
         );

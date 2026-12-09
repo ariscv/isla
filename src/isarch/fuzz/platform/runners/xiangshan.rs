@@ -460,7 +460,7 @@ pub(in crate::isarch::fuzz) mod legacy {
             linker_name: "xiangshan.ld",
             gcc_flags: GCC_FLAGS,
         };
-        let artifact = build_elf(&prepared, &BuildTools::Gcc(options.compiler.clone()), &output)?;
+        let artifact = build_elf(&prepared, &BuildTools::Gcc(options.compiler.clone()), &output, None)?;
         verify_exit(&artifact)?;
         io::write_json(&output.join("case.json"), &artifact);
         Ok(artifact)

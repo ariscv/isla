@@ -42,7 +42,7 @@ pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, 
         Regex::new(r"\[PERF\s*\]\s*(?:\[[^\]]*\]\s*)*([\w.$/\[\]-]+)\s*:\s*([\w.$/\[\]-]+)\s*[,=:]\s*([0-9][0-9.,]*(?:[eE][+-]?[0-9]+)?)").unwrap()
     });
     static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(instrCnt|cycleCnt|IPC|simCycles|sim_cycles|simulation cycles)\s*[:=]\s*([0-9][0-9.,]*)")
+        Regex::new(r"\b(instrCnt|cycleCnt|IPC|simCycles|sim_cycles|simulation cycles|Guest cycle spent)\s*[:=]\s*([0-9][0-9.,]*)")
             .unwrap()
     });
     let mut counters = BTreeMap::<String, u64>::new();
