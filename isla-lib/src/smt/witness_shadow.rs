@@ -61,7 +61,9 @@ pub(super) struct Bank<'ctx> {
     models: Vec<Z3_model>,
 }
 
-pub(super) enum ConstantValue {
+pub(crate) type WitnessInputs = Vec<(Sym, ConstantValue)>;
+
+pub(crate) enum ConstantValue {
     Bool(bool),
     Bv64(u32, u64),
     WideBv(u32, Box<CStr>),
@@ -2864,7 +2866,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         })
     }
 
-    pub(super) fn arm_entry_witness(&self) -> Vec<(Sym, ConstantValue)> {
+    pub(crate) fn witness_inputs(&self) -> WitnessInputs {
         if !self.allows_witness_search() {
             return Vec::new();
         }
@@ -2915,7 +2917,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    pub(super) fn remember_arm_entry_witness(&mut self, values: Vec<(Sym, ConstantValue)>) {
+    pub(crate) fn remember_witness_inputs(&mut self, values: WitnessInputs) {
         if values.is_empty() {
             return;
         }

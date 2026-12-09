@@ -262,6 +262,7 @@ pub(super) fn retry<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         frame: child,
         checkpoint: point,
         fork_cond: Some((Def::Assert(other), Event::Fork(fork_id, guard, 1, info))),
+        witness: Vec::new(),
         state,
         stop_conditions: stop,
     });

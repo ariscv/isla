@@ -327,6 +327,7 @@ pub(crate) use transaction::EventGuard;
 pub use transaction::SolverTransaction;
 use transaction::{DeclarationUndoLog, DeclarationUndoOp, SolverSavepoint};
 pub use witness::{sample_witness_seed, WitnessRandomization};
+pub(crate) use witness_shadow::WitnessInputs;
 mod dependencies;
 pub mod smtlib;
 mod tactic;

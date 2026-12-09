@@ -167,6 +167,7 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 frame: frozen,
                 checkpoint: solver.region_group_checkpoint(),
                 fork_cond: Some((smtlib::Def::Assert(guard), fork.expect("多个汇合组必须有分叉事件"))),
+                witness: solver.witness_inputs(),
                 state,
                 stop_conditions: stop,
             };

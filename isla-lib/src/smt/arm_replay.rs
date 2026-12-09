@@ -324,7 +324,7 @@ impl Mark {
 pub(crate) struct ArmEntry<B> {
     checkpoint: Checkpoint<B>,
     proven_complement: Option<Sym>,
-    witness: Vec<(Sym, witness_shadow::ConstantValue)>,
+    witness: WitnessInputs,
 }
 
 impl<B> ArmEntry<B> {
@@ -344,7 +344,7 @@ impl<B: BV> Solver<'_, B> {
         // 在冻结入口时核对证明版本。远端重放的前缀冻结在第一臂执行之前。
         let proven = self.has_proven_complement(condition);
         ArmEntry {
-            witness: self.arm_entry_witness(),
+            witness: self.witness_inputs(),
             checkpoint: self.arm_entry_checkpoint(),
             proven_complement: proven.then_some(condition),
         }
@@ -591,7 +591,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
 
     pub(crate) fn restore_entry(&mut self, entry: ArmEntry<B>) -> (&mut Solver<'ctx, B>, usize) {
         let (_, visited) = self.restore(entry.checkpoint);
-        self.solver.remember_arm_entry_witness(entry.witness);
+        self.solver.remember_witness_inputs(entry.witness);
         if let Some(condition) = entry.proven_complement {
             // 已安装的断言和仍缓冲的断言在改绑时可能采用不同绑定。
             // 撤销日志覆盖复用前缀和本轮重放新增的事件。
