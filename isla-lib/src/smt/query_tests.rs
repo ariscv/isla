@@ -4113,6 +4113,46 @@ fn certification_admission_keeps_capacity_and_event_boundary() {
 }
 
 #[test]
+fn certification_admission_waits_for_stop_notification() {
+    in_default_process("certification_admission_waits_for_stop_notification", || {
+        use crate::executor::program_control::{CheckScope, ProgramControl, StopListener};
+        use std::sync::mpsc;
+
+        let _control = ProgramControl::install();
+        let (dispatcher_started, started) = mpsc::channel();
+        let (release_dispatcher, released) = mpsc::channel::<()>();
+        let _blocker = StopListener::new(move || {
+            dispatcher_started.send(()).unwrap();
+            let _ = released.recv();
+        });
+        let gate = query::QueryAdmission::new(1);
+        let permit = gate.acquire().unwrap();
+        let (waiting, observed_waiting) = mpsc::channel();
+        let (finished, observed_finished) = mpsc::channel();
+        let limit = Duration::from_secs(2);
+        std::thread::scope(|scope| {
+            let gate = &gate;
+            scope.spawn(move || {
+                let _checks = CheckScope::enter(true);
+                query::TEST_ADMISSION_WAITING.set(Some(waiting));
+                finished.send(gate.acquire().map(drop)).unwrap();
+            });
+            observed_waiting.recv_timeout(limit).unwrap();
+            assert_eq!(gate.active(), 1);
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            started.recv_timeout(limit).unwrap();
+            // 停止状态已发布，但分发线程仍在第一个回调。等待者应继续阻塞。
+            let before_notification = observed_finished.recv_timeout(Duration::from_millis(100));
+            drop(release_dispatcher);
+            let after_notification = observed_finished.recv_timeout(limit);
+            drop(permit);
+            assert_eq!(before_notification, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(after_notification, Ok(Err(SmtError::ProgramStopped)));
+        });
+    });
+}
+
+#[test]
 fn certification_admission_releases_running_and_waiting_queries() {
     in_default_process("certification_admission_releases_running_and_waiting_queries", || {
         use crate::executor::program_control::{self, CheckScope, ProgramControl};
