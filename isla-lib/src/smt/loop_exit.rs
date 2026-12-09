@@ -73,7 +73,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
         }
-        let (complete, _) = self.region_query_complete(&assumptions, false);
+        let (complete, _) = self.region_query_complete(&assumptions, None);
         let z3 = self.ctx.z3_ctx;
         let original = unsafe {
             witness_shadow::owned_ast(self.ctx, Z3_mk_and(z3, complete.len().try_into().unwrap(), complete.as_ptr()))
