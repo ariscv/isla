@@ -1826,6 +1826,38 @@ mod tests {
     }
 
     #[test]
+    fn compound_guard_repairs_a_scalar_missing_from_the_retained_model() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let symbol = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let left = declare(Ty::Bool);
+        let right = declare(Ty::Bool);
+        let word = declare(Ty::BitVec(8));
+        let yes = Ast::mk_bool(&ctx, true);
+        let no = Ast::mk_bool(&ctx, false);
+        let target = left.mk_and(&right);
+        let expected = word.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 0x35));
+        let root = target.mk_and(&expected);
+        let source = fixed_model(&ctx, &[(&left, &yes), (&right, &no)]);
+        let before = test_query_count();
+        unsafe {
+            let result = repair_compound(&root, source.model, target.z3_ast, true)
+                .expect("应为已命中的复合分支补齐留存见证缺少的标量");
+            assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, right.z3_ast, false), Some(false));
+            assert_eq!(evaluate_bool(&ctx, source.model, expected.z3_ast, false), None);
+            let conflict = root.mk_and(&expected.mk_not());
+            assert!(repair_compound(&conflict, source.model, target.z3_ast, true).is_none());
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn repair_affine_bitfield_handles_nary_bvadd() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -1853,6 +1885,88 @@ mod tests {
                 assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, true), Some(true));
                 let expected = a.mk_eq(&bv(8, expected_a)).mk_and(&b.mk_eq(&bv(8, expected_b)));
                 assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, true), Some(true));
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn affine_bitfield_repairs_symbolic_offset_with_an_active_ite_operand() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let symbol = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let guard = declare(Ty::Bool);
+        let word = declare(Ty::BitVec(8));
+        let offset = declare(Ty::BitVec(8));
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        let yes = Ast::mk_bool(&ctx, true);
+        let value = guard.ite(&word, &bv(8, 0x70));
+        let source = fixed_model(&ctx, &[(&guard, &yes), (&word, &bv(8, 0x30)), (&offset, &bv(8, 5))]);
+        let before = test_query_count();
+        for (sum, high, fixed, input, expected, initial) in [
+            (value.mk_bvadd(&offset), 0, offset.mk_eq(&bv(8, 5)), &word, 0, 0x30),
+            (value.mk_bvsub(&offset), 1, word.mk_eq(&bv(8, 0x30)), &offset, 0x15, 5),
+        ] {
+            let goal = sum.extract(7, 4).mk_eq(&bv(4, high));
+            let root = guard.mk_and(&fixed).mk_and(&goal);
+            unsafe {
+                let result =
+                    repair_compound(&root, source.model, goal.z3_ast, false).expect("应按当前条件分支反演二元符号偏移");
+                let exact = input.mk_eq(&bv(8, expected));
+                assert_eq!(evaluate_bool(&ctx, result.model, exact.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, result.model, root.z3_ast, true), Some(true));
+                let old = input.mk_eq(&bv(8, initial));
+                assert_eq!(evaluate_bool(&ctx, source.model, old.z3_ast, false), Some(true));
+                assert!(repair_compound(&root.mk_and(&old), source.model, goal.z3_ast, false).is_none());
+            }
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
+    fn affine_bitfield_checks_wraparound_and_rejects_stale_operands() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = || {
+            let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let word = declare();
+        let offset = declare();
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let nibble = |value| Ast::mk_bv_u64(&ctx, 4, value);
+        let source = fixed_model(&ctx, &[(&word, &bv(0xe3)), (&offset, &bv(0x15))]);
+        let sum = word.mk_bvadd(&offset);
+        let goal = sum.extract(7, 4).mk_eq(&nibble(0));
+        let root = offset.mk_eq(&bv(0x15)).mk_and(&goal);
+        let before = test_query_count();
+        unsafe {
+            let result = repair_compound(&root, source.model, goal.z3_ast, false)
+                .expect("应将 0x08 - 0x15 按 8 位回绕反演为 0xf3");
+            let expected = word.mk_eq(&bv(0xf3)).mk_and(&sum.mk_eq(&bv(0x08)));
+            assert_eq!(evaluate_bool(&ctx, result.model, expected.z3_ast, false), Some(true));
+
+            let guard = word.mk_bvule(&bv(0xe3));
+            let conditional = guard.ite(&word, &bv(0x70)).mk_bvadd(&bv(0x15));
+            assert_eq!(evaluate_bool(&ctx, source.model, guard.z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, result.model, guard.z3_ast, false), Some(false));
+            for (expression, high) in [
+                (word.mk_bvadd(&word.mk_bvsub(&bv(2))), 0xb),
+                (word.mk_bvsub(&word.mk_bvadd(&bv(2))), 0),
+                (conditional, 0),
+            ] {
+                let goal = expression.extract(7, 4).mk_eq(&nibble(high));
+                let mut budget = 16;
+                let result = repair_equality(&goal, source.model, None, &mut budget, |_, _| {
+                    panic!("共享自由符号或 ite 支路改变后，失效候选不得交给接受回调")
+                });
+                assert!(result.is_none());
+                assert_eq!(budget, 14, "保留低位和低位清零的两个候选都应试过");
             }
         }
         assert_eq!(test_query_count() - before, 0);
@@ -4122,14 +4236,20 @@ unsafe fn repair_compound<'ctx>(
     let mut recomputed_definitions = false;
     while budget > 0 && !program_control::stopping() {
         let premise = violated.take().or_else(|| repairable_premise(root, copy.model, &premises)).or_else(|| {
-            if !single_bit || program_control::stopping() {
+            if program_control::stopping() {
                 return None;
             }
-            // 旧模型可能没有新引入的有限域选择量。只在副本上检查哪些待定前提需要补值。
+            // 留存模型可能缺少臂内声明的标量。只在副本上查出默认解释违反的前提。
             let completed = copy_model(ctx, copy.model);
-            premises.get().expect("查询前提必须已展开").iter().rev().copied().find(|&term| {
-                !program_control::stopping() && evaluate_bool(ctx, completed.model, term, true) == Some(false)
-            })
+            for &premise in premises.get().expect("查询前提必须已展开").iter().rev() {
+                if program_control::stopping() {
+                    return None;
+                }
+                if evaluate_bool(ctx, completed.model, premise, true) == Some(false) {
+                    return Some(premise);
+                }
+            }
+            None
         })?;
         let preserves_premises = |model| {
             evaluate_bool(ctx, model, target, false) == Some(true)
@@ -5062,14 +5182,14 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
     }
     let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, outer));
     let arity = Z3_get_app_num_args(z3, app);
-    let (base_offset, operands) = if arity == 2 {
-        let (inner, offset, offset_on_left) = arithmetic::bitvector_constant_operand(z3, app)?;
-        if subtract && offset_on_left {
-            return None;
+    let literal_offset = (arity == 2).then(|| arithmetic::bitvector_constant_operand(z3, app)).flatten();
+    let (base_offset, operands) = if let Some((inner, offset, offset_on_left)) = literal_offset {
+        let mut offset = owned_ast(ctx, offset);
+        if subtract && !offset_on_left {
+            offset = offset.mk_bvneg();
         }
-        (owned_ast(ctx, offset), vec![(inner, None)])
+        (offset, vec![(inner, None, subtract && offset_on_left)])
     } else {
-        assert!(!subtract && arity >= 3, "仿射位段的加减法操作数个数异常");
         let mut operands = Vec::new();
         let mut sum = Ast::mk_bv_u64(ctx, width, 0);
         let mut unknown = None;
@@ -5078,29 +5198,30 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
                 return None;
             }
             let operand = Z3_get_app_arg(z3, app, index);
-            if rewrite::is_bitvector_numeral(z3, operand) {
-                sum = sum.mk_bvadd(&owned_ast(ctx, operand));
-                continue;
-            }
-            if let Some(value) = concretize_bv(ctx, source, operand) {
-                sum = sum.mk_bvadd(&value);
-                operands.push((operand, Some(value)));
-            } else if unknown.replace(operand).is_some() {
+            let negative = subtract && index == 1;
+            let literal = rewrite::is_bitvector_numeral(z3, operand);
+            let concrete = if literal { Some(owned_ast(ctx, operand)) } else { concretize_bv(ctx, source, operand) };
+            if let Some(value) = concrete {
+                sum = if negative { sum.mk_bvsub(&value) } else { sum.mk_bvadd(&value) };
+                if !literal {
+                    operands.push((operand, Some(value), negative));
+                }
+            } else if unknown.replace((operand, None, negative)).is_some() {
                 return None;
             }
         }
         if !sum.simplify() {
             return None;
         }
-        let operands = if let Some(operand) = unknown { vec![(operand, None)] } else { operands };
+        let operands = if let Some(operand) = unknown { vec![operand] } else { operands };
         (sum, operands)
     };
     let mut outer_candidates = None;
-    for (inner, concrete_operand) in operands {
+    for (inner, concrete_operand, negative) in operands {
         if *budget == 0 || program_control::stopping() {
             return None;
         }
-        let inputs = affine_input_fields(ctx, inner, width);
+        let inputs = affine_input_fields(ctx, source, inner, width);
         if inputs.is_empty() {
             continue;
         }
@@ -5108,7 +5229,13 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
             return None;
         }
         // 只为当前可试值的操作数构造偏移。尚无具体值的操作数已从总和中排除。
-        let offset = concrete_operand.as_ref().map(|value| base_offset.mk_bvsub(value));
+        let offset = concrete_operand.as_ref().map(|value| {
+            if negative {
+                base_offset.mk_bvadd(value)
+            } else {
+                base_offset.mk_bvsub(value)
+            }
+        });
         let offset = offset.as_ref().unwrap_or(&base_offset);
         let (desired_outer, zero_low) = outer_candidates.get_or_insert_with(|| {
             let base = concretize_bv(ctx, source, outer).unwrap_or_else(|| Ast::mk_bv_u64(ctx, width, 0));
@@ -5126,7 +5253,7 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
             if *budget == 0 || program_control::stopping() {
                 return None;
             }
-            let desired_inner = if subtract { desired_outer.mk_bvadd(offset) } else { desired_outer.mk_bvsub(offset) };
+            let desired_inner = if negative { offset.mk_bvsub(desired_outer) } else { desired_outer.mk_bvsub(offset) };
             for &(decl, start, len, output_lo) in &inputs {
                 if *budget == 0 || program_control::stopping() {
                     return None;
@@ -5161,7 +5288,12 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
 }
 
 /// 记录自由符号的起始位、有效位宽及它在偏移操作数中的起始位。
-unsafe fn affine_input_fields(ctx: &Context, inner: Z3_ast, width: u32) -> Vec<(Z3_func_decl, u32, u32, u32)> {
+unsafe fn affine_input_fields(
+    ctx: &Context,
+    model: Z3_model,
+    inner: Z3_ast,
+    width: u32,
+) -> Vec<(Z3_func_decl, u32, u32, u32)> {
     let z3 = ctx.z3_ctx;
     let bv_width = |node| Z3_get_bv_sort_size(z3, Z3_get_sort(z3, node));
     let mut fields = Vec::new();
@@ -5183,6 +5315,13 @@ unsafe fn affine_input_fields(ctx: &Context, inner: Z3_ast, width: u32) -> Vec<(
         if kind == DeclKind::BOR as u32 {
             // 两侧分别提供试值，另一侧的重叠位由原目标求值检验。
             pending.extend((0..Z3_get_app_num_args(z3, app)).rev().map(|i| (arg(i), lo, len, output_lo)));
+            continue;
+        }
+        if kind == DeclKind::ITE as u32 {
+            // 沿源模型中的活跃支路找试值，候选仍须通过包含 ITE 的原目标。
+            if let Some(active) = evaluate_bool(ctx, model, arg(0), false) {
+                pending.push((arg(if active { 1 } else { 2 }), lo, len, output_lo));
+            }
             continue;
         }
         if let Some((part, part_lo, _)) = extract_bitfield(z3, node) {
