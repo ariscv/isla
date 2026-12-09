@@ -578,6 +578,7 @@ impl<B: BV> Checkpoint<B> {
         trace.push_event(Event::Smt(Def::Assert(assertion), DefAttrs::default(), info));
         let mut point = trace.checkpoint(self.next_var);
         point.cycles = self.cycles;
+        point.witnesses = self.witnesses.clone();
         point
     }
 

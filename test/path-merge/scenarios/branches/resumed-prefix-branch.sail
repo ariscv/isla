@@ -1,5 +1,6 @@
 // --- TOML
 // title = "续接处检查已知前缀条件"
+// report_native_checks = { line = 31, count = 0 }
 // intent = "前缀排除零输入，两条区域臂汇合后再次检查前缀条件。"
 // inputs = { path_x = 2 }
 // excluded_inputs = [[0]]

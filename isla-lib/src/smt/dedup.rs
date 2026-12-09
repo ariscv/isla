@@ -71,9 +71,12 @@ impl<B: BV> Solver<'_, B> {
                 .filter_map(|part| {
                     let (app, kind) = rewrite::application(z3, part)?;
                     let inner = if kind == DeclKind::NOT as u32 { Z3_get_app_arg(z3, app, 0) } else { part };
-                    let (_, inner_kind) = rewrite::application(z3, inner)?;
-                    // 大型构造子守卫保留布尔结构。普通字面量沿用查询去重和增量学习。
-                    if ![DeclKind::AND, DeclKind::OR, DeclKind::ITE].map(|kind| kind as u32).contains(&inner_kind) {
+                    let (inner_app, inner_kind) = rewrite::application(z3, inner)?;
+                    let compound = [DeclKind::AND, DeclKind::OR, DeclKind::ITE].map(|kind| kind as u32);
+                    // 续接分支可用已发布的位向量不等式反证对应的等式。
+                    let bitvector_equality = inner_kind == DeclKind::EQ as u32
+                        && Z3_get_sort_kind(z3, Z3_get_sort(z3, Z3_get_app_arg(z3, inner_app, 0))) == SortKind::BV;
+                    if !compound.contains(&inner_kind) && !bitvector_equality {
                         return None;
                     }
                     let inner = witness_shadow::owned_ast(self.ctx, inner);

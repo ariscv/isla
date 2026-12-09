@@ -69,12 +69,20 @@ pub(crate) struct WitnessPool(Option<Arc<[WitnessInputs]>>);
 
 impl WitnessPool {
     pub(crate) fn remap(&mut self, remap: &SymRemap) {
-        if let Some(values) = &mut self.0 {
-            for inputs in Arc::make_mut(values) {
-                for (sym, _) in inputs {
-                    *sym = remap.get(*sym);
+        let Some(mut values) = self.0.take() else { return };
+        if program_control::stopping() {
+            return;
+        }
+        for inputs in Arc::make_mut(&mut values) {
+            for (sym, _) in inputs {
+                if program_control::stopping() {
+                    return;
                 }
+                *sym = remap.get(*sym);
             }
+        }
+        if !program_control::stopping() {
+            self.0 = Some(values);
         }
     }
 
@@ -129,6 +137,40 @@ impl<'ctx> Bank<'ctx> {
             let old = self.models.remove(0);
             unsafe {
                 Z3_model_dec_ref(self.ctx.z3_ctx, old);
+            }
+        }
+    }
+
+    fn remember_imported(&mut self, model: Z3_model) {
+        let z3 = self.ctx.z3_ctx;
+        unsafe {
+            let count = Z3_model_get_num_consts(z3, model);
+            if count == 0 {
+                return;
+            }
+            // 导入模型只含接收方接受的标量。保留带其他解释的完整模型。
+            let previous = self.models.iter().rposition(|&stored| {
+                !program_control::stopping()
+                    && Z3_model_get_num_funcs(z3, stored) == 0
+                    && Z3_model_get_num_consts(z3, stored) == count
+                    && (0..count).all(|index| {
+                        if program_control::stopping() {
+                            return false;
+                        }
+                        let decl = Z3_model_get_const_decl(z3, model, index);
+                        let value = Z3_model_get_const_interp(z3, model, decl);
+                        let stored_value = Z3_model_get_const_interp(z3, stored, decl);
+                        !stored_value.is_null() && Z3_is_eq_ast(z3, value, stored_value)
+                    })
+            });
+            if program_control::stopping() {
+                return;
+            }
+            if let Some(index) = previous {
+                let stored = self.models.remove(index);
+                self.models.push(stored);
+            } else {
+                self.remember(model);
             }
         }
     }
@@ -3099,12 +3141,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return;
         }
         let candidates = pools.iter().filter_map(|pool| pool.0.as_ref()).flat_map(|pool| pool.iter());
-        let mut seen = Vec::new();
         for inputs in candidates.take_while(|_| !program_control::stopping()) {
-            if !seen.contains(&inputs) {
-                self.remember_witness_inputs(inputs);
-                seen.push(inputs);
-            }
+            self.remember_witness_inputs(inputs);
         }
     }
 
@@ -3160,9 +3198,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 };
                 Z3_add_const_interp(z3, candidate.model, decl, value.z3_ast);
             }
-            if Z3_model_get_num_consts(z3, candidate.model) != 0 {
-                self.shadow_witnesses.remember(candidate.model);
-            }
+            self.shadow_witnesses.remember_imported(candidate.model);
         }
     }
 

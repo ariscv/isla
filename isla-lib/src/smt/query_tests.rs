@@ -113,6 +113,143 @@ fn arm_entry_reuses_older_checkpoint_witness_after_worker_finish() {
 }
 
 #[test]
+fn repeated_witness_import_keeps_distinct_model() {
+    in_default_process("repeated_witness_import_keeps_distinct_model", || {
+        let info = SourceLoc::unknown();
+        let eq = |sym, value| Eq(Box::new(Var(sym)), Box::new(smtlib::bits64(value, 8)));
+        let (pool, same_effective_pool) = {
+            let ctx = Context::new(Config::new());
+            let mut sender = Solver::<B64>::new(&ctx);
+            let word = sender.declare_bitvector(8, info);
+            let mismatched = sender.declare_bitvector(8, info);
+            let invisible = sender.declare_const(Ty::Bool, info);
+            assert_eq!(sender.check_sat_with(&eq(word, 37), info), Sat);
+            let pool = sender.witness_pool();
+            sender.assert(eq(mismatched, 7));
+            sender.assert(Var(invisible));
+            assert_eq!(sender.check_sat_with(&eq(word, 37), info), Sat);
+            sender.shadow_witnesses = witness_shadow::Bank::new(&ctx);
+            (pool, sender.witness_pool())
+        };
+
+        let ctx = Context::new(Config::new());
+        let mut receiver = Solver::<B64>::new(&ctx);
+        let word = receiver.declare_bitvector(8, info);
+        let flag = receiver.declare_const(Ty::Bool, info);
+        let goal = And(Box::new(eq(word, 53)), Box::new(Var(flag)));
+        assert_eq!(receiver.check_sat_with(&goal, info), Sat);
+        receiver.clear_stashed_model();
+        for _ in 0..4 {
+            receiver.remember_witness_pool(&pool);
+        }
+        receiver.remember_witness_pool(&same_effective_pool);
+        assert_eq!(receiver.shadow_witnesses.len_for_test(), 2);
+        let before = z3_timeout::test_query_count();
+        assert_eq!(receiver.check_sat_with(&goal, info), Sat);
+        assert_eq!(receiver.cached_bool_value(&goal).unwrap(), Some(true));
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+    });
+}
+
+#[test]
+fn checkpoint_with_assertion_keeps_witness() {
+    in_default_process("checkpoint_with_assertion_keeps_witness", || {
+        let info = SourceLoc::unknown();
+        let (point, goal) = {
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let word = solver.declare_bitvector(8, info);
+            let flag = solver.declare_const(Ty::Bool, info);
+            let goal = Eq(Box::new(Var(word)), Box::new(smtlib::bits64(53, 8)));
+            let seed = And(Box::new(goal.clone()), Box::new(Var(flag)));
+            assert_eq!(solver.check_sat_with(&seed, info), Sat);
+            (checkpoint(&mut solver).with_assertion(Var(flag), info), goal)
+        };
+        let ctx = Context::new(Config::new());
+        let mut restored = Solver::<B64>::from_checkpoint(&ctx, point);
+        assert_eq!(restored.shadow_witnesses.len_for_test(), 1);
+        let before = z3_timeout::test_query_count();
+        assert_eq!(restored.check_sat_with(&goal, info), Sat);
+        assert_eq!(restored.cached_bool_value(&goal).unwrap(), Some(true));
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+    });
+}
+
+#[test]
+fn remote_arm_reuses_renamed_wide_and_enum_witness() {
+    in_default_process("remote_arm_reuses_renamed_wide_and_enum_witness", || {
+        use crate::executor::region_arm::{reserve_arm_symbols, ArmPath, RegionId};
+
+        let info = SourceLoc::unknown();
+        let eq = |a, b| Eq(Box::new(a), Box::new(b));
+        let ctx = Context::new(Config::new());
+        let mut receiver = Solver::<B64>::new(&ctx);
+        let flag = receiver.declare_const(Ty::Bool, info);
+        receiver.assert(Var(flag));
+        let entry = receiver.arm_entry_checkpoint();
+        let start = receiver.next_join_symbol();
+        let (mut suffix, pool, end, wide, choice, wide_value, enum_value, goal) = {
+            let ctx = Context::new(Config::new());
+            let mut worker = Solver::from_checkpoint(&ctx, entry);
+            let tx = worker.start_transaction();
+            let arm = worker.new_logical_arm(None);
+            let result = worker.with_logical_arm(arm, |worker| {
+                let wide = worker.declare_bitvector(129, info);
+                let enum_id = worker.get_enum(Name::from_u32(58), 2);
+                let choice = worker.declare_const(Ty::Enum(enum_id), info);
+                let mut bits = vec![false; 129];
+                bits[128] = true;
+                bits[1] = true;
+                let wide_value = Bits(bits);
+                let enum_value = Enum(EnumMember { enum_id, member: 1 });
+                let goal =
+                    And(Box::new(eq(Var(wide), wide_value.clone())), Box::new(eq(Var(choice), enum_value.clone())));
+                assert_eq!(worker.check_sat_with(&goal, info), Sat);
+                (
+                    worker.export_slice_suffix(),
+                    worker.witness_pool(),
+                    worker.next_join_symbol(),
+                    wide,
+                    choice,
+                    wide_value,
+                    enum_value,
+                    goal,
+                )
+            });
+            worker.rollback_transaction(tx);
+            result
+        };
+
+        let tx = receiver.start_transaction();
+        assert_eq!(receiver.declare_const(Ty::Bool, info), wide);
+        let remap = reserve_arm_symbols(&mut receiver, RegionId::new(vec![0]), ArmPath::new(vec![1]), start..end)
+            .expect("接收方占用了发送端的首个局部符号，必须重命名");
+        assert_ne!(remap.get(wide), wide);
+        assert_ne!(remap.get(choice), choice);
+        let owner = receiver.new_logical_arm(None);
+        suffix.remap_symbols(Some(&remap), &HashMap::new(), &mut HashMap::new());
+        receiver.import_slice_suffix(owner, suffix);
+        let mut remapped_pool = pool.clone();
+        remapped_pool.remap(&remap);
+        receiver.remember_witness_pool(&remapped_pool);
+        assert_eq!(receiver.shadow_witnesses.len_for_test(), 1);
+
+        let goal = remap.exp(&goal);
+        let before = z3_timeout::test_query_count();
+        let (residual, _) = receiver.shadow_witnesses.compatible_inputs(&receiver.translate_exp(&goal), None).unwrap();
+        assert_eq!(residual.get_bool_value(), Some(true));
+        assert_eq!(receiver.check_sat_with(&goal, info), Sat);
+        let mut model = Model::new(&receiver);
+        assert_eq!(model.get_var(remap.get(wide)).unwrap().unwrap_exp(), wide_value);
+        assert_eq!(model.get_var(remap.get(choice)).unwrap().unwrap_exp(), enum_value);
+        assert_eq!(model.get_exp(&goal).unwrap().unwrap_exp(), Bool(true));
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        drop(model);
+        receiver.rollback_transaction(tx);
+    });
+}
+
+#[test]
 fn transaction_consumer_witness_survives_rollback_and_checks_rebound_target() {
     in_default_process("transaction_consumer_witness_survives_rollback_and_checks_rebound_target", || {
         let ctx = Context::new(Config::new());

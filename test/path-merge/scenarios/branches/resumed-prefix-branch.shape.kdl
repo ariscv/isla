@@ -2,7 +2,7 @@ shape resumed-prefix-branch
 observe out_value
 
 mode off {
-    fork choose-value at="prop:28" {
+    fork choose-value at="prop:29" {
         arm "(= path_x #b01)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b01)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-value at="prop:28" {
+    fork choose-value at="prop:29" {
         arm "(= path_x #b01)"
         arm "(or (= path_x #b10) (= path_x #b11))"
     }
-    join resume-value at="prop:29"
+    join resume-value at="prop:30"
     leaf done at="prop:end" kind="normal" {
         guard "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))"
         return "true"
