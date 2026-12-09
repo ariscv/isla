@@ -32,6 +32,14 @@ stride = "0x10"
 [registers.defaults]
 PC = "0x0000000080001000"
 pc_reset_address = "0x0000000080000000"
+satp = "0x0000000000000000"
+
+[symbolic_registers]
+cur_privilege = { allowed = ["Machine"] }
+
+[symbolic_registers.misa]
+pin_mask = "0xffffffffffffffff"
+pin_value = "0x800000000034112d"
 
 [const_primops]
 sys_pmp_count = "0 : %i64"

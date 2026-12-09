@@ -153,16 +153,10 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>) -> Result<Vec<P
         return Err("PMP 项数、地址位宽或粒度超出 RV64 范围".into());
     }
     match (pre.get("pmpcfg_n"), pre.get("pmpaddr_n")) {
-        (None, None) => Err("启用 PMP 的平台需要具体 PMP 前态".into()),
-        (cfg, address) => {
-            let cfg = cfg
-                .map(|cfg| cfg["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 配置必须为向量"))
-                .transpose()?
-                .unwrap_or(&[]);
-            let address = address
-                .map(|address| address["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 地址必须为向量"))
-                .transpose()?
-                .unwrap_or(&[]);
+        (None, _) | (_, None) => Ok(Vec::new()),
+        (Some(cfg), Some(address)) => {
+            let cfg = cfg["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 配置必须为向量")?;
+            let address = address["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 地址必须为向量")?;
             if cfg.len() != address.len() || cfg.len() < pmp.entries {
                 return Err("样本的 PMP 地址与配置条目不完整".into());
             }

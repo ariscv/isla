@@ -4,6 +4,10 @@ includes = ["riscv64_xiangshan_fullsym.toml"]
 [registers.defaults]
 PC = "0x0000000080001000"
 
+[symbolic_registers.misa]
+pin_mask = "0xffffffffffffffff"
+pin_value = "0x800000000034112f"
+
 [const_primops]
 # Sail 类型要求 sys_pmp_count 属于 {0, 16, 64}；香山 CSR 槽位为 64，实际有效条目为 32（32..63 为只读恒零）。
 sys_pmp_count = "64 : %i64"
