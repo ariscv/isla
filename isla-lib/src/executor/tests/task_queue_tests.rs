@@ -1,4 +1,178 @@
 use super::*;
+use std::sync::mpsc;
+
+#[test]
+fn per_task_spawner_enqueues_child_while_another_root_is_running() {
+    use per_task::TestWorkerEvent::{Idle, Woken};
+
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::per_task_spawner_enqueues_child_while_another_root_is_running"
+    )) {
+        return;
+    }
+
+    #[derive(Default)]
+    struct Links {
+        visited: Mutex<Option<TaskId>>,
+        idle_worker: Mutex<Option<usize>>,
+        children: Mutex<Vec<TaskId>>,
+        parent: Mutex<Option<TaskId>>,
+    }
+
+    impl Collection for Links {
+        fn link_child(&self, task_id: TaskId) {
+            self.children.lock().unwrap().push(task_id);
+        }
+
+        fn link_parent(&self, task_id: TaskId) {
+            self.parent.lock().unwrap().replace(task_id);
+        }
+    }
+
+    let shared = empty_shared_state();
+    let frame = make_frame(vec![Instr::End]);
+    let state: &TaskState<B64> = Box::leak(Box::new(TaskState::new()));
+    let parent = TaskId::fresh();
+    let other_root = TaskId::fresh();
+    let child = TaskId::fresh();
+    let roots = [parent, other_root].map(|id| frame.task_with_checkpoint(id, state, Checkpoint::new()));
+    let (child_visited, visit) = mpsc::channel();
+    let visit = Mutex::new(visit);
+    let (worker_events, observed) = mpsc::channel();
+    let observed = Arc::new(Mutex::new(observed));
+    let worker_observed = Arc::clone(&observed);
+    per_task::TEST_WORKER_EVENTS.set(Some(worker_events));
+    let results = start_multi_per_task(
+        3,
+        None,
+        roots.into(),
+        &shared,
+        &move |tid, id, result, _, _, links: &Links| {
+            assert!(matches!(result, Ok((Run::Finished(_), _))));
+            assert!(links.visited.lock().unwrap().replace(id).is_none());
+            if id == parent {
+                let observed = worker_observed.lock().unwrap();
+                let idle = loop {
+                    if let Idle(idle) = observed.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        break idle;
+                    }
+                };
+                assert_ne!(tid, idle);
+                assert!(links.idle_worker.lock().unwrap().replace(idle).is_none());
+            } else if id == other_root {
+                visit.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+            } else if id == child {
+                child_visited.send(()).unwrap();
+            }
+        },
+        &move |links| {
+            if *links.visited.lock().unwrap() == Some(parent) {
+                vec![frame.task_with_checkpoint(child, state, Checkpoint::new())]
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    assert_eq!(results.len(), 3);
+    let idle = results[&parent].idle_worker.lock().unwrap().unwrap();
+    assert!(observed.lock().unwrap().try_iter().any(|event| event == Woken(idle)));
+    for id in [parent, other_root, child] {
+        assert_eq!(*results[&id].visited.lock().unwrap(), Some(id));
+    }
+    assert_eq!(*results[&parent].children.lock().unwrap(), [child]);
+    assert_eq!(*results[&child].parent.lock().unwrap(), Some(parent));
+}
+
+#[test]
+fn per_task_global_steal_leaves_later_roots_visible_to_the_other_worker() {
+    use crossbeam::deque::Injector;
+
+    let [first, second, third] = std::array::from_fn(|_| TaskId::fresh());
+    let global = &Injector::new();
+    let scanned_stealers = &RwLock::new(Vec::new());
+    let limit = Duration::from_secs(3);
+    for root in [first, second, third] {
+        global.push(root);
+    }
+
+    thread::scope(|scope| {
+        let (claimed, first_claim) = mpsc::channel();
+        let (release_first, released) = mpsc::channel();
+        let owner = scope.spawn(move || {
+            let local = Worker::new_lifo();
+            claimed.send(per_task::find_task(&local, global, scanned_stealers)).unwrap();
+            released.recv_timeout(limit).unwrap();
+        });
+        // 模拟另一线程已扫过仍为空的本地队列，再从全局队列取后续根任务。
+        assert_eq!(first_claim.recv_timeout(limit).unwrap(), Some(first));
+        let peer = scope.spawn(move || {
+            let local = Worker::new_lifo();
+            [
+                per_task::find_task(&local, global, scanned_stealers),
+                per_task::find_task(&local, global, scanned_stealers),
+            ]
+        });
+        let observed = peer.join().unwrap();
+        release_first.send(()).unwrap();
+        assert_eq!(observed, [Some(second), Some(third)]);
+        owner.join().unwrap();
+    });
+}
+
+#[test]
+fn per_task_stop_drains_cancelled_roots_and_delivers_independent_roots() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::per_task_stop_drains_cancelled_roots_and_delivers_independent_roots"
+    )) {
+        return;
+    }
+
+    #[derive(Default)]
+    struct Collected(AtomicBool);
+
+    impl Collection for Collected {
+        fn link_child(&self, _: TaskId) {
+            unreachable!()
+        }
+
+        fn link_parent(&self, _: TaskId) {
+            unreachable!()
+        }
+    }
+
+    let _control = program_control::ProgramControl::install();
+    let state = TaskState::new().with_program_control();
+    let independent_state = TaskState::new();
+    let shared = empty_shared_state();
+    let frame = make_frame(vec![Instr::End]);
+    let stopped = TaskId::fresh();
+    let independent = TaskId::fresh();
+    let roots = vec![
+        frame.task_with_checkpoint(stopped, &state, Checkpoint::new()),
+        frame.task_with_checkpoint(independent, &independent_state, Checkpoint::new()),
+    ];
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    let results = start_multi_per_task(
+        2,
+        None,
+        roots,
+        &shared,
+        &move |_, id, result, _, _, collected: &Collected| {
+            assert_eq!(id, independent);
+            assert!(matches!(result, Ok((Run::Finished(_), _))));
+            assert!(!collected.0.swap(true, Ordering::Relaxed));
+        },
+        &|collected| {
+            assert!(collected.0.load(Ordering::Relaxed), "已取消的根任务不得衍生新任务");
+            Vec::new()
+        },
+    );
+    assert_eq!(state.stopped_paths(), 1);
+    assert!(!results[&stopped].0.load(Ordering::Relaxed));
+    assert!(results[&independent].0.load(Ordering::Relaxed));
+}
 
 #[test]
 fn 普通分叉将已证子臂的见证交给调度任务() {
@@ -162,7 +336,9 @@ fn 收集器中的原生检查响应程序限时() {
         if let Some(workers) = workers {
             start_multi(workers, None, vec![task], &shared, control, collect);
         } else {
-            do_work(0, PathTimeout::unlimited(), &Worker::new_lifo(), task, &shared, control.as_ref(), collect);
+            let queue = Worker::new_lifo();
+            let sink = SingleForkSink { queue: &queue };
+            per_task::do_work(0, PathTimeout::unlimited(), &sink, task, &shared, control.as_ref(), collect);
         }
         assert!(!program_control::checks_enabled());
     }

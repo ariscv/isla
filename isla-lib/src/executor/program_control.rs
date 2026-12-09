@@ -1,17 +1,22 @@
 //! solve-state 的整场墙钟与进程信号。
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+const CLOSING: i32 = -3;
 const INACTIVE: i32 = -2;
 const TIMEOUT: i32 = -1;
 const RUNNING: i32 = 0;
 static STATE: AtomicI32 = AtomicI32::new(INACTIVE);
 static NOTIFICATION: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
 static NOTIFY_FD: AtomicI32 = AtomicI32::new(-1);
-static LISTENING: AtomicBool = AtomicBool::new(false);
+type StopCallback = Box<dyn FnOnce() + Send>;
+static STOP_CALLBACKS: Mutex<BTreeMap<usize, StopCallback>> = Mutex::new(BTreeMap::new());
+static NEXT_LISTENER: AtomicUsize = AtomicUsize::new(0);
 
 // 两端在进程期内保持打开，信号处理器只用非阻塞 write 唤醒读端。
 // 写满意味着已有通知。监听线程以 STATE 为准，忽略先前留下的字节。
@@ -48,7 +53,7 @@ extern "C" fn request(reason: i32) {
 }
 
 pub fn active() -> bool {
-    STATE.load(Ordering::Relaxed) != INACTIVE
+    !matches!(STATE.load(Ordering::Relaxed), INACTIVE | CLOSING)
 }
 
 pub fn reason() -> Option<&'static str> {
@@ -61,29 +66,80 @@ pub fn reason() -> Option<&'static str> {
 }
 
 pub struct StopListener {
-    done: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    id: usize,
 }
 
 impl StopListener {
     pub fn new(on_stop: impl FnOnce() + Send + 'static) -> Self {
-        assert!(active());
-        assert!(!LISTENING.swap(true, Ordering::SeqCst), "只能登记一个进程停止监听者");
+        Self::if_active(on_stop).expect("进程停止监听需要已安装的程序控制器")
+    }
+
+    pub(crate) fn if_active(on_stop: impl FnOnce() + Send + 'static) -> Option<Self> {
+        let mut callbacks = STOP_CALLBACKS.lock().unwrap();
+        let state = STATE.load(Ordering::SeqCst);
+        if matches!(state, INACTIVE | CLOSING) {
+            return None;
+        }
+        let id = NEXT_LISTENER
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+            .expect("进程停止监听编号溢出");
+        if state == RUNNING {
+            assert!(callbacks.insert(id, Box::new(on_stop)).is_none());
+        } else {
+            drop(callbacks);
+            on_stop();
+        }
+        Some(Self { id })
+    }
+}
+
+impl Drop for StopListener {
+    fn drop(&mut self) {
+        // 回调被领取后由分发线程负责。撤销时也先解锁，再析构回调捕获的值。
+        let callback = STOP_CALLBACKS.lock().unwrap().remove(&self.id);
+        drop(callback);
+    }
+}
+
+struct StopDispatcher {
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl StopDispatcher {
+    fn new() -> Self {
         let (reader, writer) = NOTIFICATION.get_or_init(|| {
             let (reader, writer) = UnixStream::pair().expect("创建进程停止通知套接字失败");
             writer.set_nonblocking(true).expect("设置进程停止通知为非阻塞失败");
             (reader, writer)
         });
         NOTIFY_FD.store(writer.as_raw_fd(), Ordering::SeqCst);
-        let done = Arc::new(AtomicBool::new(false));
-        let listening_done = done.clone();
         let thread = std::thread::spawn(move || {
             let mut reader = reader;
             let mut bytes = [0; 64];
-            while !listening_done.load(Ordering::SeqCst) {
-                if reason().is_some() {
-                    on_stop();
-                    break;
+            loop {
+                match STATE.load(Ordering::SeqCst) {
+                    CLOSING => return,
+                    RUNNING => (),
+                    TIMEOUT | libc::SIGINT | libc::SIGTERM => {
+                        let callbacks = std::mem::take(&mut *STOP_CALLBACKS.lock().unwrap());
+                        let mut first_panic = None;
+                        for on_stop in callbacks.into_values() {
+                            let Err(panic) = catch_unwind(AssertUnwindSafe(on_stop)) else {
+                                continue;
+                            };
+                            if first_panic.is_none() {
+                                first_panic = Some(panic);
+                            } else if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+                                // 后续异常的载荷也可能在析构时抛出异常。保留第一个异常，避免递归析构。
+                                std::mem::forget(payload);
+                            }
+                        }
+                        if let Some(panic) = first_panic {
+                            resume_unwind(panic);
+                        }
+                        return;
+                    }
+                    state => panic!("进程停止分发线程收到无效状态：{state}"),
                 }
                 match reader.read(&mut bytes) {
                     Ok(0) => panic!("进程停止通知套接字意外关闭"),
@@ -93,16 +149,12 @@ impl StopListener {
                 }
             }
         });
-        Self { done, thread: Some(thread) }
+        Self { thread }
     }
-}
 
-impl Drop for StopListener {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
+    fn close(self) -> std::thread::Result<()> {
         notify_stop_listener();
-        self.thread.take().unwrap().join().expect("进程停止监听线程异常退出");
-        LISTENING.store(false, Ordering::SeqCst);
+        self.thread.join()
     }
 }
 
@@ -149,11 +201,12 @@ pub(crate) fn interrupted() -> bool {
 pub struct ProgramControl {
     previous: Vec<(i32, libc::sigaction)>,
     timer: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    dispatcher: Option<StopDispatcher>,
 }
 
 impl ProgramControl {
     pub fn install() -> Self {
-        assert_eq!(STATE.swap(RUNNING, Ordering::Relaxed), INACTIVE);
+        STATE.compare_exchange(INACTIVE, RUNNING, Ordering::SeqCst, Ordering::SeqCst).expect("进程控制器已安装");
         let mut previous = Vec::new();
         for signal in [libc::SIGINT, libc::SIGTERM] {
             unsafe {
@@ -166,7 +219,7 @@ impl ProgramControl {
                 previous.push((signal, old));
             }
         }
-        Self { previous, timer: None }
+        Self { previous, timer: None, dispatcher: Some(StopDispatcher::new()) }
     }
 
     pub fn set_timeout(&mut self, start: Instant, limit: Duration) {
@@ -200,13 +253,116 @@ impl ProgramControl {
 
 impl Drop for ProgramControl {
     fn drop(&mut self) {
+        // 关闭和停止只能有一方取得 RUNNING。停止获胜时，原因保留到分发结束。
+        let _ = STATE.compare_exchange(RUNNING, CLOSING, Ordering::SeqCst, Ordering::SeqCst);
         if let Some((stop, thread)) = self.timer.take() {
             drop(stop);
             thread.join().unwrap();
         }
+        let dispatched = self.dispatcher.take().unwrap().close();
         for (signal, previous) in &self.previous {
             unsafe { assert_eq!(libc::sigaction(*signal, previous, std::ptr::null_mut()), 0) };
         }
-        STATE.store(INACTIVE, Ordering::Relaxed);
+        let callbacks = std::mem::take(&mut *STOP_CALLBACKS.lock().unwrap());
+        drop(callbacks);
+        STATE.store(INACTIVE, Ordering::SeqCst);
+        if let Err(panic) = dispatched {
+            resume_unwind(panic);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn stop_callback_can_drop_its_listener() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::stop_callback_can_drop_its_listener")) {
+            return;
+        }
+        let control = ProgramControl::install();
+        let handle = Arc::new(Mutex::new(None::<StopListener>));
+        let callback_handle = Arc::clone(&handle);
+        let (finished, completion) = mpsc::channel();
+        let listener = StopListener::new(move || {
+            drop(callback_handle.lock().unwrap().take().unwrap());
+            finished.send(reason()).unwrap();
+        });
+        *handle.lock().unwrap() = Some(listener);
+
+        request(libc::SIGTERM);
+        let closing = std::thread::spawn(move || drop(control));
+        assert_eq!(completion.recv_timeout(LIMIT).unwrap(), Some("SIGTERM"));
+        closing.join().unwrap();
+        assert!(handle.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn stop_dispatches_remaining_callbacks_and_restores_control_after_panic() {
+        if !crate::run_in_test_process(concat!(
+            module_path!(),
+            "::stop_dispatches_remaining_callbacks_and_restores_control_after_panic"
+        )) {
+            return;
+        }
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("后续异常载荷的析构失败");
+            }
+        }
+
+        let control = ProgramControl::install();
+        let _first = StopListener::new(|| std::panic::panic_any(17_u32));
+        let (notified, notification) = mpsc::channel();
+        let notified_second = notified.clone();
+        let _second = StopListener::new(move || notified_second.send((2, reason())).unwrap());
+        let _third = StopListener::new(|| std::panic::panic_any(PanicOnDrop));
+        let _fourth = StopListener::new(move || notified.send((4, reason())).unwrap());
+
+        request(TIMEOUT);
+        request(libc::SIGINT);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(control)));
+        for listener in [2, 4] {
+            assert_eq!(notification.recv_timeout(LIMIT).unwrap(), (listener, Some("program-timeout")));
+        }
+        assert_eq!(*result.unwrap_err().downcast::<u32>().unwrap(), 17);
+        assert!(!active());
+        drop(ProgramControl::install());
+    }
+
+    #[test]
+    fn close_rejects_requests_and_registrations_during_cleanup() {
+        if !crate::run_in_test_process(concat!(
+            module_path!(),
+            "::close_rejects_requests_and_registrations_during_cleanup"
+        )) {
+            return;
+        }
+
+        struct Probe(mpsc::Sender<(Option<&'static str>, bool)>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                request(libc::SIGTERM);
+                let accepted = StopListener::if_active(|| panic!("关闭后不得调用新监听者")).is_some();
+                self.0.send((reason(), accepted)).unwrap();
+            }
+        }
+
+        let control = ProgramControl::install();
+        let (observed, observation) = mpsc::channel();
+        let probe = Probe(observed);
+        let _listener = StopListener::new(move || {
+            drop(probe);
+            panic!("关闭先成功时不得执行回调");
+        });
+        let closing = std::thread::spawn(move || drop(control));
+        assert_eq!(observation.recv_timeout(LIMIT).unwrap(), (None, false));
+        closing.join().unwrap();
+        assert!(!active());
     }
 }

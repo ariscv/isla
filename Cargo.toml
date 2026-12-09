@@ -126,5 +126,5 @@ opt-level = 0
 
 [profile.release]
 opt-level = 3
-panic = "abort"
+panic = "unwind"
 debug = true

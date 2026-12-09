@@ -1,8 +1,8 @@
 //! 查询资源边界：事务内复用完整约束前缀，事务外保留既有策略及显式增量范围。
 use super::*;
-use crate::executor::program_control::stopping;
+use crate::executor::program_control::{self, stopping, StopListener};
 use crate::smt::finite_domain::singleton::DivisorDomains;
-use std::sync::Condvar;
+use std::sync::{Arc, Condvar, LazyLock};
 
 #[cfg(test)]
 thread_local! {
@@ -17,10 +17,14 @@ pub(super) fn take_test_obligation_selectors() -> Vec<usize> {
 
 // 大型前缀搜索和冻结认证共享原生工作空间额度。每个重型查询占一份额度。
 pub(super) const HEAVY_QUERY_CAPACITY: usize = 8;
-pub(super) static HEAVY_QUERIES: QueryAdmission = QueryAdmission::new(HEAVY_QUERY_CAPACITY);
+pub(super) static HEAVY_QUERIES: LazyLock<QueryAdmission> = LazyLock::new(|| QueryAdmission::new(HEAVY_QUERY_CAPACITY));
 
 pub(super) struct QueryAdmission {
     capacity: usize,
+    state: Arc<AdmissionState>,
+}
+
+struct AdmissionState {
     active: Mutex<usize>,
     changed: Condvar,
 }
@@ -30,27 +34,38 @@ pub(super) struct QueryPermit<'a>(&'a QueryAdmission);
 impl QueryAdmission {
     const HEAVY_REPLAY_EVENTS: usize = 4096;
 
-    pub(super) const fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         assert!(capacity > 0);
-        Self { capacity, active: Mutex::new(0), changed: Condvar::new() }
+        Self { capacity, state: Arc::new(AdmissionState { active: Mutex::new(0), changed: Condvar::new() }) }
     }
 
     pub(super) fn acquire(&self) -> Result<QueryPermit<'_>, SmtError> {
-        let mut active = self.active.lock().unwrap();
+        let mut listener = None;
+        let mut active = self.state.active.lock().unwrap();
         loop {
-            if crate::executor::program_control::stopping() {
+            if stopping() {
                 return Err(SmtError::ProgramStopped);
             }
             if *active < self.capacity {
                 *active += 1;
                 return Ok(QueryPermit(self));
             }
-            // 整场限时与信号沿用执行线程的停止协议。等待时释放准入锁。
+            if listener.is_none() && program_control::checks_enabled() && program_control::active() {
+                // 登记时也可能同步收到已发布的停止事件，因此先让出准入锁。
+                drop(active);
+                let state = Arc::clone(&self.state);
+                listener = StopListener::if_active(move || {
+                    let _active = state.active.lock().unwrap();
+                    state.changed.notify_all();
+                });
+                active = self.state.active.lock().unwrap();
+                continue;
+            }
             #[cfg(test)]
             if let Some(waiting) = TEST_ADMISSION_WAITING.take() {
                 let _ = waiting.send(());
             }
-            (active, _) = self.changed.wait_timeout(active, Duration::from_millis(20)).unwrap();
+            active = self.state.changed.wait(active).unwrap();
         }
     }
 
@@ -71,15 +86,16 @@ impl QueryAdmission {
 
     #[cfg(test)]
     pub(super) fn active(&self) -> usize {
-        *self.active.lock().unwrap()
+        *self.state.active.lock().unwrap()
     }
 }
 
 impl Drop for QueryPermit<'_> {
     fn drop(&mut self) {
-        let mut active = self.0.active.lock().unwrap();
+        let mut active = self.0.state.active.lock().unwrap();
         *active = active.checked_sub(1).expect("重型查询计数失衡");
-        self.0.changed.notify_one();
+        // 已取消的等待者会退出，仍需让独立查询重新竞争这份许可。
+        self.0.state.changed.notify_all();
     }
 }
 

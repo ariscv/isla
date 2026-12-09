@@ -1,6 +1,18 @@
 //! 二进制流式写出，支持可选字节预算和显式停止。
 use super::*;
 
+const VERSION: u32 = 2;
+type SummaryFields = [u64; 4];
+type SummaryEntry = [u64; 4];
+const SUMMARY_FIELDS_BYTES: u64 = std::mem::size_of::<SummaryFields>() as u64;
+const SUMMARY_ENTRY_BYTES: u64 = std::mem::size_of::<SummaryEntry>() as u64;
+const EMPTY_FOOTER_BYTES: u64 = 2 * binary::RECORD_BYTES + SUMMARY_FIELDS_BYTES;
+
+/// 流式二进制文件的文件头、空汇总和结束标记所需字节数。
+pub fn minimum_streaming_bytes() -> u64 {
+    binary::header_version(&mut std::io::sink(), VERSION) + EMPTY_FOOTER_BYTES
+}
+
 pub(super) struct BudgetWriter {
     file: File,
     limit: Option<u64>,
@@ -24,9 +36,11 @@ struct Chunk {
 impl BudgetWriter {
     pub(super) fn open(path: &Path, limit: Option<u64>) -> Self {
         let mut file = OpenOptions::new().write(true).create_new(true).open(path).unwrap();
-        binary::header_version(&mut file, 2);
-        let written = file.stream_position().unwrap();
-        assert!(limit.is_none_or(|limit| limit >= written + 112), "预算必须容纳文件头、空汇总和正常结束标记");
+        let written = binary::header_version(&mut file, VERSION);
+        assert!(
+            limit.is_none_or(|limit| limit >= written + EMPTY_FOOTER_BYTES),
+            "预算必须容纳文件头、空汇总和正常结束标记"
+        );
         Self {
             file,
             limit,
@@ -43,8 +57,7 @@ impl BudgetWriter {
     }
 
     fn reserved(&self) -> u64 {
-        // 汇总索引40 + 四个计数32 + 每路径/类32 + EOF40。
-        112 + 32 * (self.paths.len() + self.classes.len()) as u64
+        EMPTY_FOOTER_BYTES + SUMMARY_ENTRY_BYTES * (self.paths.len() + self.classes.len()) as u64
     }
 
     pub(super) fn start_path(&mut self, path: u64, signature: u64) {
@@ -109,11 +122,12 @@ impl BudgetWriter {
         difference(skeleton, &sample, "", &mut delta);
         let mut row = Vec::new();
         binary::encode(&mut row, &json!({"solution_index":solution,"slice_values":slices,"delta":delta}));
-        let mut extra = row.len() as u64 + 32 * (u64::from(fresh_path) + u64::from(fresh_class));
+        let summary_extra = SUMMARY_ENTRY_BYTES * (u64::from(fresh_path) + u64::from(fresh_class));
+        let mut extra = row.len() as u64 + summary_extra;
         if let Some(chunk) = &new_chunk {
             let mut header = Vec::new();
             binary::encode(&mut header, &chunk.header);
-            extra += 40 + header.len() as u64;
+            extra += binary::RECORD_BYTES + header.len() as u64;
         }
         if self.limit.is_some_and(|limit| {
             self.written
@@ -128,7 +142,7 @@ impl BudgetWriter {
             self.reason = 1;
             return false;
         }
-        self.buffered += extra - 32 * (u64::from(fresh_path) + u64::from(fresh_class));
+        self.buffered += extra - summary_extra;
         if let Some(chunk) = new_chunk {
             self.pending.insert(key, chunk);
         }
@@ -160,7 +174,7 @@ impl BudgetWriter {
             ] {
                 self.file.write_all(&value.to_le_bytes()).unwrap();
             }
-            self.buffered -= 40 + (header.len() + chunk.rows.len()) as u64;
+            self.buffered -= binary::RECORD_BYTES + (header.len() + chunk.rows.len()) as u64;
             self.file.write_all(&header).unwrap();
             self.file.write_all(&chunk.rows).unwrap();
             self.written = self.file.stream_position().unwrap();
@@ -198,18 +212,21 @@ impl BudgetWriter {
             self.flush_chunk(key);
         }
         let summary_offset = self.written;
-        let size = 32 + 32 * (self.paths.len() + self.classes.len()) as u64;
-        for value in [0u64, 0, 0, size, 2, self.reason, self.total, self.paths.len() as u64, self.classes.len() as u64]
-        {
+        let size = self.reserved() - 2 * binary::RECORD_BYTES;
+        let summary: SummaryFields = [self.reason, self.total, self.paths.len() as u64, self.classes.len() as u64];
+        for value in [0u64, 0, 0, size, 2].into_iter().chain(summary) {
             self.file.write_all(&value.to_le_bytes()).unwrap();
         }
         for (path, (signature, count, truncated)) in &self.paths {
-            for value in [*path, *signature, *count, u64::from(*truncated)] {
+            let entry: SummaryEntry = [*path, *signature, *count, u64::from(*truncated)];
+            for value in entry {
                 self.file.write_all(&value.to_le_bytes()).unwrap();
             }
         }
         for ((path, class), (count, truncated)) in &self.classes {
-            for value in [*path, class.map_or(u64::MAX, |value| value as u64), *count, u64::from(*truncated)] {
+            let entry: SummaryEntry =
+                [*path, class.map_or(u64::MAX, |value| value as u64), *count, u64::from(*truncated)];
+            for value in entry {
                 self.file.write_all(&value.to_le_bytes()).unwrap();
             }
         }

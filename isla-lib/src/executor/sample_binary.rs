@@ -1,13 +1,17 @@
 //! 带自描述文件头的 40 字节小端类索引；载荷为无损的有类型 JSON 树编码。
 use super::*;
 
+const MAGIC: &[u8; 8] = b"ISLASB1\0";
+pub(super) const RECORD_BYTES: u64 = std::mem::size_of::<[u64; 5]>() as u64;
+
 pub(super) fn header(file: &mut File) {
     header_version(file, 1);
 }
 
-pub(super) fn header_version(file: &mut File, version: u32) {
+pub(super) fn header_version(writer: &mut impl Write, version: u32) -> u64 {
+    let header_bytes = (MAGIC.len() + std::mem::size_of::<[u32; 4]>()) as u32;
     let mut fields = json!({"schema_version":version,"sample_schema_version":1,"compact_schema_version":1,
-        "endianness":"little","record_bytes":40,
+        "endianness":"little","record_bytes":RECORD_BYTES,
         "fields":[["path_signature","u64",0],["class_id","u64",8],["solution_count","u64",16],
                   ["payload_bytes","u64",24],["flags","u64",32]],
         "null_class_id":u64::MAX,"end_flags":u64::MAX,"payload_codec":"typed-json-v1",
@@ -17,11 +21,12 @@ pub(super) fn header_version(file: &mut File, version: u32) {
         fields.as_object_mut().unwrap().remove("summary_layout");
     }
     let metadata = serde_json::to_vec(&fields).unwrap();
-    file.write_all(b"ISLASB1\0").unwrap();
-    for value in [version, 24, 40, u32::try_from(metadata.len()).unwrap()] {
-        file.write_all(&value.to_le_bytes()).unwrap();
+    writer.write_all(MAGIC).unwrap();
+    for value in [version, header_bytes, u32::try_from(RECORD_BYTES).unwrap(), u32::try_from(metadata.len()).unwrap()] {
+        writer.write_all(&value.to_le_bytes()).unwrap();
     }
-    file.write_all(&metadata).unwrap();
+    writer.write_all(&metadata).unwrap();
+    u64::from(header_bytes) + metadata.len() as u64
 }
 
 pub(super) fn class(file: &mut File, header: &Value, source: &Path, count: u64) {
