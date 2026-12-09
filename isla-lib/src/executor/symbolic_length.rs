@@ -915,7 +915,6 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             frame: child,
             checkpoint: point,
             fork_cond: Some((Assert(remainder), Event::Fork(fork_id, sym, 1, info))),
-            witness: Vec::new(),
             state: task_state,
             stop_conditions,
         });

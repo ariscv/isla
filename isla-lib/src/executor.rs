@@ -1789,7 +1789,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
         let ctx = Context::new(cfg);
         let checks =
             program_control::CheckScope::enter(task.state.stopped_paths.is_some() && task.frame.arm_error.is_none());
-        let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond, task.witness);
+        let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond);
         let arms = task
             .state
             .execution_limits
@@ -2740,7 +2740,6 @@ fn restore_entry_tasks<'ir, 'task, B: BV>(
             frame: freeze_frame(&continuation),
             checkpoint,
             fork_cond: None,
-            witness: Vec::new(),
             state,
             stop_conditions: stop,
         });
@@ -3259,7 +3258,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 frame: frozen,
                                 checkpoint: point,
                                 fork_cond: Some((Assert(test_false), Event::Fork(fork_id, v, 1, *info))),
-                                witness: solver.witness_inputs(),
                                 state: task_state,
                                 stop_conditions,
                             });
@@ -4366,7 +4364,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 frame: child_frame,
                                 checkpoint: point.expect("普通分叉必须有检查点"),
                                 fork_cond: Some((Assert(remainder), Event::Fork(fork_id, v, 1, *info))),
-                                witness: solver.witness_inputs(),
                                 state: task_state,
                                 stop_conditions,
                             });
@@ -4551,14 +4548,12 @@ fn restore_task_solver<'ctx, B: BV>(
     ctx: &'ctx Context,
     checkpoint: Checkpoint<B>,
     fork_cond: Option<(Def, Event<B>)>,
-    witness: WitnessInputs,
 ) -> Solver<'ctx, B> {
     let mut solver = Solver::from_checkpoint(ctx, checkpoint);
     if let Some((def, event)) = fork_cond {
         solver.add_event(event);
         solver.add(def);
     }
-    solver.remember_witness_inputs(witness);
     solver
 }
 
@@ -4581,7 +4576,7 @@ fn start_single_with_timeout<'ir, B: BV, R>(
         let ctx = Context::new(cfg);
         let checks =
             program_control::CheckScope::enter(task.state.stopped_paths.is_some() && task.frame.arm_error.is_none());
-        let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond, task.witness);
+        let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond);
         let fork_sink = SingleForkSink { queue: &queue };
         let result = run(
             0,
@@ -4628,7 +4623,7 @@ fn do_work<'ir, 'task, B: BV, R>(
     let ctx = Context::new(cfg);
     let checks =
         program_control::CheckScope::enter(task.state.stopped_paths.is_some() && task.frame.arm_error.is_none());
-    let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond, task.witness);
+    let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond);
     let fork_sink = SingleForkSink { queue };
     let result = run(
         tid,

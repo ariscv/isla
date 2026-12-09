@@ -324,7 +324,6 @@ impl Mark {
 pub(crate) struct ArmEntry<B> {
     checkpoint: Checkpoint<B>,
     proven_complement: Option<Sym>,
-    witness: WitnessInputs,
 }
 
 impl<B> ArmEntry<B> {
@@ -335,7 +334,7 @@ impl<B> ArmEntry<B> {
 
 impl<B> From<Checkpoint<B>> for ArmEntry<B> {
     fn from(checkpoint: Checkpoint<B>) -> Self {
-        Self { checkpoint, proven_complement: None, witness: Vec::new() }
+        Self { checkpoint, proven_complement: None }
     }
 }
 
@@ -343,11 +342,7 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn complementary_arm_entry(&mut self, condition: Sym) -> ArmEntry<B> {
         // 在冻结入口时核对证明版本。远端重放的前缀冻结在第一臂执行之前。
         let proven = self.has_proven_complement(condition);
-        ArmEntry {
-            witness: self.witness_inputs(),
-            checkpoint: self.arm_entry_checkpoint(),
-            proven_complement: proven.then_some(condition),
-        }
+        ArmEntry { checkpoint: self.arm_entry_checkpoint(), proven_complement: proven.then_some(condition) }
     }
 }
 
@@ -355,6 +350,7 @@ pub(crate) struct ArmReplay<'ctx, B> {
     solver: Solver<'ctx, B>,
     marks: Vec<Mark>,
     undo: DeclarationUndoLog<'ctx>,
+    witnesses: WitnessPool,
     #[cfg(feature = "smtperf")]
     performance_undo: Vec<PerformanceUndo>,
 }
@@ -597,6 +593,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
             solver: Solver::new(ctx),
             marks: Vec::new(),
             undo: DeclarationUndoLog::default(),
+            witnesses: WitnessPool::default(),
             #[cfg(feature = "smtperf")]
             performance_undo: Vec::new(),
         }
@@ -608,7 +605,6 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
 
     pub(crate) fn restore_entry(&mut self, entry: ArmEntry<B>) -> (&mut Solver<'ctx, B>, usize) {
         let (_, visited) = self.restore(entry.checkpoint);
-        self.solver.remember_witness_inputs(entry.witness);
         if let Some(condition) = entry.proven_complement {
             // 已安装的断言和仍缓冲的断言在改绑时可能采用不同绑定。
             // 撤销日志覆盖复用前缀和本轮重放新增的事件。
@@ -640,6 +636,8 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
             segment += 1;
             offset = 0;
         }
+        let previous = std::mem::take(&mut self.witnesses);
+        let keeps_entry = common != 0 && common == self.marks.len();
         let mark = common.checked_sub(1).map_or_else(Mark::default, |index| self.marks[index]);
         let assertions = mark.assertions as usize;
         let solver = &mut self.solver;
@@ -784,12 +782,19 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         solver.arm_entry_end = point.next_var;
         solver.cycles = point.cycles;
         solver.arm_body_enums = Some(Vec::new());
+        if keeps_entry {
+            solver.remember_witness_pools(&[&point.witnesses, &previous]);
+        } else {
+            solver.remember_witness_pool(&point.witnesses);
+        }
         (solver, self.marks.len() - common)
     }
 
     pub(crate) fn finish(&mut self) {
         let solver = &mut self.solver;
         assert!(solver.savepoints.is_empty() && solver.declaration_undo.is_empty());
+        // 正文已回滚。仅冻结当前仍可见的入口声明，供同一前缀上的下一臂重新验真。
+        self.witnesses = solver.witness_pool();
         solver.arm_entry_end = 0;
         for name in solver.arm_body_enums.take().expect("必须先恢复入口") {
             solver.enums.enums.remove(&name).unwrap().dec_refs(solver.ctx.z3_ctx);

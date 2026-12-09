@@ -104,6 +104,7 @@ fn verify_prefix(solver: &Solver<B64>) {
             .seal(),
         )),
         cycles: 0,
+        witnesses: WitnessPool::default(),
     };
     let mut replay = Solver::<B64>::from_checkpoint(solver.ctx, point);
     let difference = Exp::Neq(Box::new(Exp::Var(obligation.prefix)), Box::new(reference));
@@ -500,7 +501,13 @@ fn full_obligation_replay(solver: &Solver<B64>, info: SourceLoc) -> SmtResult {
         None,
         state.entry.trace.clone(),
     )));
-    let point = Checkpoint { num: state.entry.num + 1, next_var: solver.next_var, trace, cycles: 0 };
+    let point = Checkpoint {
+        num: state.entry.num + 1,
+        next_var: solver.next_var,
+        trace,
+        cycles: 0,
+        witnesses: WitnessPool::default(),
+    };
     Solver::<B64>::from_checkpoint(solver.ctx, point).check_sat_with(&bad, info)
 }
 

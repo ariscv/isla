@@ -985,6 +985,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn freeze_arm_error(
         &self,
         arm: LogicalArm,
+        read_occurrences: Option<&mut Vec<Option<usize>>>,
+    ) -> (Checkpoint<B>, Vec<(usize, Arc<EventGuard>)>) {
+        let (mut point, guards) = self.freeze_arm_error_trace(arm, read_occurrences);
+        point.witnesses = self.witness_pool();
+        (point, guards)
+    }
+
+    pub(super) fn freeze_arm_error_trace(
+        &self,
+        arm: LogicalArm,
         mut read_occurrences: Option<&mut Vec<Option<usize>>>,
     ) -> (Checkpoint<B>, Vec<(usize, Arc<EventGuard>)>) {
         use error_snapshot::BLOCK;
@@ -1115,6 +1125,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assert!(self.savepoints.is_empty(), "普通任务检查点需要关闭全部保存点");
         let mut point = self.trace.clone().checkpoint(self.next_var);
         point.cycles = self.cycles;
+        point.witnesses = self.witness_pool();
         point
     }
 

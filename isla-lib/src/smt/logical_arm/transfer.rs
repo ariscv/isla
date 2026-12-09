@@ -100,7 +100,7 @@ impl<B: BV> Solver<'_, B> {
                 }
             }
             solver.transaction_conditions.extend(conditions);
-            let snapshot = solver.freeze_arm_error(owner, Some(reads));
+            let snapshot = solver.freeze_arm_error_trace(owner, Some(reads));
             solver.invalidate_error_snapshot(start);
             solver.transaction_conditions.truncate(depth);
             solver.logical_arms.owners.truncate(start);

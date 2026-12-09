@@ -853,7 +853,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             .seal(),
         ));
-        (Checkpoint { num: state.entry.num + 1, next_var: self.next_var, trace, cycles: 0 }, definition_nodes)
+        (
+            Checkpoint {
+                num: state.entry.num + 1,
+                next_var: self.next_var,
+                trace,
+                cycles: 0,
+                witnesses: WitnessPool::default(),
+            },
+            definition_nodes,
+        )
     }
 
     fn check_obligation_batch(
