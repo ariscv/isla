@@ -1,11 +1,59 @@
 //! 大型前缀组的必要算术条件。弱化目标无解即可排除整组。
 mod overlap;
+mod rotated_bounds;
 
 use super::arithmetic::bitvector_constant_operand;
 use super::rewrite::{application, bitvector_width, extract_bitfield};
 use super::*;
 use crate::executor::program_control::stopping;
 pub(super) use overlap::{GuardedLeaves, Overlap, OverlapTarget};
+pub(super) use rotated_bounds::RotatedBounds;
+
+/// 将高位为零与低位比较还原为完整的无符号上界。
+pub(super) fn split_unsigned_bound<'ctx>(goal: &Ast<'ctx>) -> Option<(Ast<'ctx>, Ast<'ctx>, bool)> {
+    let ctx = goal.ctx;
+    let z3 = ctx.z3_ctx;
+    unsafe {
+        let (and, op) = application(z3, goal.z3_ast)?;
+        if op != DeclKind::AND as u32 || Z3_get_app_num_args(z3, and) != 2 {
+            return None;
+        }
+        let left = Z3_get_app_arg(z3, and, 0);
+        let right = Z3_get_app_arg(z3, and, 1);
+        for (high, low) in [(left, right), (right, left)] {
+            let Some((eq, op)) = application(z3, high) else { continue };
+            if op != DeclKind::EQ as u32 {
+                continue;
+            }
+            let Some((field, prefix, _)) = bitvector_constant_operand(z3, eq) else { continue };
+            if !rewrite::bitvector_numeral_u128(z3, prefix).is_some_and(|value| value == 0) {
+                continue;
+            }
+            let Some((word, shift, hi)) = extract_bitfield(z3, field) else { continue };
+            if hi + 1 != bitvector_width(z3, word) || shift == 0 {
+                continue;
+            }
+            let Some((cmp, kind)) = application(z3, low) else { continue };
+            let strict = kind == DeclKind::ULT as u32;
+            if !strict && kind != DeclKind::ULEQ as u32 {
+                continue;
+            }
+            let lower_slice = Z3_get_app_arg(z3, cmp, 0);
+            if bitvector_width(z3, lower_slice) != shift {
+                continue;
+            }
+            let word = witness_shadow::owned_ast(ctx, word);
+            let mut slice = word.extract(shift - 1, 0);
+            if slice.z3_ast != lower_slice && (!slice.simplify_native() || slice.z3_ast != lower_slice) {
+                continue;
+            }
+            let suffix = witness_shadow::owned_ast(ctx, Z3_get_app_arg(z3, cmp, 1));
+            let bound = suffix.zero_extend(hi + 1 - shift);
+            return Some((word, bound, strict));
+        }
+        None
+    }
+}
 
 /// 原生化简可将无符号上界拆成高位等式与低位比较。否定整个上界时，
 /// 两项均为查询必真前提才构成反证。

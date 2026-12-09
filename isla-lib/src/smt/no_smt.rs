@@ -353,6 +353,13 @@ impl Ast<'_> {
     pub(super) fn structural_unsigned_upper(&self) -> Option<u128> {
         unsafe { bitvector_range(self.ctx, self.z3_ast) }.map(|range| range.unsigned_upper)
     }
+
+    pub(super) fn structural_signed_bounds(
+        &self,
+        known: impl Fn(Z3_ast, u32) -> Option<(i128, i128)>,
+    ) -> Option<(i128, i128)> {
+        unsafe { bitvector_range_with(self.ctx, self.z3_ast, known) }.map(|range| (range.min, range.max))
+    }
 }
 
 impl BitvectorRange {
@@ -379,6 +386,14 @@ unsafe fn bv_width(z3: Z3_context, ast: Z3_ast) -> Option<u32> {
 }
 
 unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange> {
+    bitvector_range_with(ctx, root, |_, _| None)
+}
+
+unsafe fn bitvector_range_with(
+    ctx: &Context,
+    root: Z3_ast,
+    known: impl Fn(Z3_ast, u32) -> Option<(i128, i128)>,
+) -> Option<BitvectorRange> {
     enum Visit {
         Enter(Z3_ast),
         OperandsReady(Z3_ast),
@@ -406,6 +421,10 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
         let from_upper = |upper| BitvectorRange::from_upper(upper, mask);
         let full = from_upper(mask);
         let with_signed = |(min, max)| full.intersect_signed(min, max, mask);
+        if let Some((min, max)) = known(ast, width) {
+            bounds.insert(ast, Some(with_signed((min, max))));
+            continue;
+        }
         if let Some(base) = sign_base {
             let range: BitvectorRange = bounds[&base].unwrap();
             bounds.insert(ast, Some(with_signed((range.min, range.max))));
