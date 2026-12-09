@@ -247,14 +247,11 @@ fn input_equal<B: BV>(
             input_equal(value, &input["value"], shared, solver)?
         }
         Val::Symbolic(_) | Val::MixedBits(_) => {
-            let right = if let Some(bits) = input.get("bits") {
-                Exp::Bits(
-                    crate::bitvector::bit_vector_from_str(&format!("#b{}", bits.as_str().unwrap()))
-                        .expect("样本位串无效"),
-                )
-            } else {
-                smt_value(&decode::<B>(input, shared), SourceLoc::unknown())?
-            };
+            if input.get("bits").is_some() {
+                // 复用完整绑定的位宽检查，避免把异宽位串交给 SMT 等式。
+                return equal(value, input, shared, solver);
+            }
+            let right = smt_value(&decode::<B>(input, shared), SourceLoc::unknown())?;
             Exp::Eq(Box::new(smt_value(value, SourceLoc::unknown())?), Box::new(right))
         }
         _ => unreachable!("快档前态必须已通过形状检查"),
@@ -300,7 +297,11 @@ impl<B: BV> SamplePath<B> {
         let mut condition = Exp::Bool(true);
         for (name, value) in &input.pre_registers {
             if let Some(reg) = self.pre.get(name) {
-                condition = and(condition, input_equal(reg, value, shared, solver)?);
+                let eq = input_equal(reg, value, shared, solver)?;
+                if eq == Exp::Bool(false) {
+                    return Ok(None);
+                }
+                condition = and(condition, eq);
             }
         }
         // 一次绑定整次读取，等价于原来的逐字节析取；候选基址必须覆盖全部字节。

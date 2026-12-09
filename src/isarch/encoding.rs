@@ -12,8 +12,14 @@ use isla_lib::smt::{checkpoint, Checkpoint, Config, Context, SmtResult, Solver};
 use isla_lib::source_loc::SourceLoc;
 use std::sync::Mutex;
 
+pub(super) struct Encoded<B> {
+    pub value: Val<B>,
+    pub width: u32,
+    pub checkpoint: Checkpoint<B>,
+}
+
 struct MappingPaths<B> {
-    encoded: Vec<(Val<B>, Checkpoint<B>)>,
+    encoded: Vec<Encoded<B>>,
     rejected: Vec<Checkpoint<B>>,
     error: Option<ExecError>,
 }
@@ -93,9 +99,8 @@ fn mapping_paths<B: BV>(
                     function_name,
                     super::poison_diagnostic(&frame, shared_state)
                 ))),
-                Ok((Run::Finished(value), _)) => {
-                    length_bits(&value, &mut solver, SourceLoc::unknown()).map(|_| Some(value))
-                }
+                Ok((Run::Finished(value), _)) => length_bits(&value, &mut solver, SourceLoc::unknown())
+                    .map(|width| Some(Encoded { value, width, checkpoint: combined })),
                 Ok((Run::Exit | Run::Suspended, _)) => {
                     Err(ExecError::Unreachable(format!("{} 未正常返回编码", function_name)))
                 }
@@ -111,7 +116,7 @@ fn mapping_paths<B: BV>(
             };
             let mut paths = paths.lock().expect("编码收集器锁中毒");
             match outcome {
-                Ok(Some(value)) => paths.encoded.push((value, combined)),
+                Ok(Some(encoding)) => paths.encoded.push(encoding),
                 Ok(None) => (),
                 Err(error) if paths.error.is_none() => paths.error = Some(error),
                 Err(_) => (),
@@ -135,7 +140,7 @@ pub(super) fn encoding_paths<B: BV>(
     pre_regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
     execution: Checkpoint<B>,
-) -> Result<Vec<(Val<B>, Checkpoint<B>)>, ExecError> {
+) -> Result<Vec<Encoded<B>>, ExecError> {
     let mut inputs = instruction.symbolic_variables();
     for (_, reg) in pre_regs.iter() {
         reg.collect_symbolic_variables(&mut inputs);
@@ -415,7 +420,7 @@ mod tests {
             let paths = result.expect("嵌套Sail mapping的默认拒绝不得抹掉合法编码");
             assert_eq!(paths.len(), 2);
             let mut encoded = HashSet::new();
-            for (value, cp) in paths {
+            for Encoded { value, checkpoint: cp, .. } in paths {
                 let Val::Bits(bits) = value else { panic!("编码必须为位串") };
                 encoded.insert(bits.lower_u64());
                 let expected = if bits.lower_u64() == 0x13 { 0 } else { 1 };
@@ -527,8 +532,8 @@ mod tests {
             } else {
                 B64::new(0x93, 32)
             };
-            assert!(matches!(&result[0].0, Val::Bits(bits) if *bits == expected));
-            let mut verified = Solver::from_checkpoint(&ctx, result.into_iter().next().unwrap().1);
+            assert!(matches!(&result[0].value, Val::Bits(bits) if *bits == expected));
+            let mut verified = Solver::from_checkpoint(&ctx, result.into_iter().next().unwrap().checkpoint);
             assert_eq!(verified.check_sat(loc), SmtResult::Sat);
         }
     }
@@ -627,7 +632,7 @@ mod tests {
             assert_eq!(result.len(), 2);
             let values: HashSet<_> = result
                 .into_iter()
-                .map(|(value, _)| match value {
+                .map(|encoding| match encoding.value {
                     Val::Bits(bits) => bits.lower_u64(),
                     other => panic!("预期编码位串，得到 {other:?}"),
                 })

@@ -743,6 +743,7 @@ fn global_state_nested_conditional_write_then_outer_read() {
         result: path.value.clone(),
         memory: vec![],
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let facts = FastFacts::analyze(&sample_path, &mut solver, &path.records).unwrap();
     assert!(facts.is_complete(), "内部读的条件值只依赖初始输入");

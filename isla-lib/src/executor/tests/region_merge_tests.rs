@@ -3989,6 +3989,7 @@ fn sample_run<'ir>(
                 result: value.clone(),
                 memory: Vec::new(),
                 memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
             };
             collector_checker.check_path(&path, &mut solver, shared, frame.path_signature()).unwrap();
             let mut generated = Vec::new();
@@ -4581,6 +4582,7 @@ fn region_merge_memory_constraints_are_guarded_and_reads_survive_checkpoint() {
             .iter()
             .flat_map(|record| record.memory_reads.iter().map(|(index, guard, _)| (*index, guard.clone())))
             .collect(),
+        register_write_guards: BTreeMap::new(),
     };
     let cp = checkpoint(&mut solver);
     let mut replay = Solver::<B64>::from_checkpoint(&context, cp);
@@ -4828,6 +4830,7 @@ fn merge_enumeration_class_cap_1_完整代表跨线程逐字节一致且取规�
                 region: "mem",
             }],
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let mut limits = ExecutionLimits::default();
         limits.merge_enumeration = crate::config::MergeEnumerationConfig {
@@ -4936,6 +4939,7 @@ fn merge_enumeration_stride_只消费dfs序号倍数且预算不变() {
             result: Val::Symbolic(input),
             memory: vec![],
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let directory = std::env::temp_dir().join(format!(
             "fixed-trace-corpus-{}-{}-{stride}-{class_cap}-{path_cap}",

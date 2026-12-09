@@ -26,6 +26,6 @@ pub use trace::{
     TraceWriter,
 };
 mod path;
-pub use path::{Arm, CachedPath, Facts, GuardedRead, PathData, Record};
+pub use path::{Arm, CachedPath, Facts, GuardedRead, LegacyPathData, PathData, Record};
 mod validate;
 pub use validate::PathValidator;

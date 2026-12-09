@@ -109,9 +109,9 @@ fn independent_entries_restore_guards_signatures_exceptions_and_effects() {
         ([true, true, true], 9, 4, 0x20a1_c6ea_7ed9_2da1),
     ];
 
-    let encodings = [(false, false, 0x19, 1), (false, true, 0x5c, 2), (true, false, 0xa4, 3), (true, true, 0xe2, 4)]
+    let encodings = [(false, false, 1), (false, true, 2), (true, false, 3), (true, true, 4)]
         .into_iter()
-        .map(|(a, r, word, value)| {
+        .map(|(a, r, value)| {
             let mut solver = Solver::from_checkpoint(&ctx, base.clone());
             solver.assert(Exp::Var(admitted));
             // 编码分支在等式外保留一层或两层否定。
@@ -122,7 +122,7 @@ fn independent_entries_restore_guards_signatures_exceptions_and_effects() {
             }
             let symbol = solver.define_bitvector(bits64(value, 8), loc);
             solver.add_event(Event::ReadReg(encoder_reg, vec![], Val::Symbolic(symbol)));
-            (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
+            (32, checkpoint(&mut solver))
         })
         .collect();
     // 未合并的叶子分别保留访存事件和异常构造子。双恢复点测试另与直接区域合并对照。
@@ -372,7 +372,7 @@ fn no_smt_entry_process() {
         .map(|side| {
             let mut solver = Solver::from_checkpoint(&ctx, base.clone());
             solver.assert(literal(selector, side));
-            (Val::Bits(B64::new(u64::from(side), 1)), checkpoint(&mut solver))
+            (1, checkpoint(&mut solver))
         })
         .collect();
     let task = TaskState::new();
@@ -422,7 +422,8 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
     let shared_mark = solver.declare_const(isla_lib::smt::smtlib::Ty::BitVec(128), loc);
     let base = checkpoint(&mut solver);
     let mut original_marks = Vec::new();
-    let encodings = [(false, 0x19), (true, 0xa4)]
+    let mut original_encodings = Vec::new();
+    let encodings: Vec<_> = [(false, 0x0085), (true, 0x6004)]
         .into_iter()
         .map(|(a, word)| {
             let mut solver = Solver::from_checkpoint(&ctx, base.clone());
@@ -431,13 +432,15 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
                 solver.mark_bitvector(original_mark);
             }
             original_marks.push(original_mark);
+            original_encodings.push(Val::Symbolic(solver.define_bitvector(bits64(word, 16), loc)));
             solver.assert(literal(left, a));
             solver.assert(literal(right, false));
-            (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
+            (16, checkpoint(&mut solver))
         })
         .collect();
     let mut symtab = Symtab::new();
     let [execute, input, tag, left_field, right_field, _] = fixture_names(&mut symtab);
+    let [pc, next_pc] = ["zPC", "znextPC"].map(|name| symtab.intern(name));
     let body = vec![
         Instr::Init(execute, Ty::Bits(8), IrExp::Call(Op::Bvnot, vec![IrExp::Bits(B64::new(0, 8))]), loc),
         Instr::Copy(Loc::Id(RETURN), IrExp::Id(input), loc),
@@ -446,18 +449,33 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
     let defs = [Def::Val(execute, vec![Ty::Unit], Ty::Unit), Def::Fn(execute, vec![input], body.clone())];
     let shared = state(symtab, &defs);
     let instruction = fixture_value(tag, [(left_field, left), (right_field, right)]);
-    let entries = plan(encodings, &base, execute, &[instruction.clone()], &shared, &TaskState::new());
+    let mut mixed = encodings.clone();
+    mixed[1].0 = 32;
+    let task = TaskState::new();
+    assert_eq!(plan(mixed, &base, execute, &[instruction.clone()], &shared, &task).len(), 2);
+    let entries = plan(encodings, &base, execute, &[instruction.clone()], &shared, &task);
     assert_eq!(entries.len(), 1);
     let entry = &entries[0];
-    let mut frame = entry.with_frame(LocalFrame::new(execute, &[(input, &Ty::Unit)], &Ty::Unit, None, &body), 2);
+    let mut initial = LocalFrame::new(execute, &[(input, &Ty::Unit)], &Ty::Unit, None, &body);
+    initial.regs_mut().insert(pc, false, UVal::Init(Val::Bits(B64::new(0x80001000, 64))));
+    initial.regs_mut().insert(next_pc, false, UVal::Init(Val::Bits(B64::new(0x80001002, 64))));
+    let mut frame = entry.with_frame(initial.clone(), 2);
     let mut solver = Solver::from_checkpoint(&ctx, entry.checkpoint.clone());
     solver.mark_bitvector(shared_mark);
     let new_mark = solver.define_bitvector(bits64(7, 128), loc);
     let siblings = frame.restore_entries(&mut solver).unwrap();
     assert_eq!(siblings.len(), 1);
-    let sibling = Solver::from_checkpoint(&ctx, siblings.into_iter().next().unwrap().1);
-    for ((mut restored, first_flag), original_mark) in
-        [(solver, false), (sibling, true)].into_iter().zip(original_marks)
+    assert_eq!(frame.encoding_root(), 0);
+    let (sibling_frame, sibling) = siblings.into_iter().next().unwrap();
+    assert_eq!(sibling_frame.encoding_root(), 1);
+    let resumed = isla_lib::executor::unfreeze_frame(&isla_lib::executor::freeze_frame(&sibling_frame));
+    let continuation = resumed.new_call(execute, &[], &Ty::Unit, None, &[]);
+    assert_eq!(continuation.encoding_root(), 1);
+    let sibling = Solver::from_checkpoint(&ctx, sibling);
+    for ((mut restored, frame, first_flag, expected), original_mark) in
+        [(solver, frame, false, "0000000010000101"), (sibling, continuation, true, "0110000000000100")]
+            .into_iter()
+            .zip(original_marks)
     {
         assert!(restored.is_sail_bitvector(shared_mark));
         assert!(restored.is_sail_bitvector(new_mark));
@@ -465,6 +483,22 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
         assert_eq!(restored.check_sat_with(&literal(left, !first_flag), loc), SmtResult::Unsat);
         assert_eq!(restored.check_sat_with(&literal(right, true), loc), SmtResult::Unsat);
         assert_eq!(restored.check_sat(loc), SmtResult::Sat);
+        let sample_path = crate::isarch::samples::path(
+            &crate::isarch::target::RV64::default(),
+            initial.regs(),
+            &frame,
+            &shared,
+            &instruction,
+            &original_encodings[frame.encoding_root()],
+            &Val::Unit,
+            &mut restored,
+        );
+        let sample = sample_path
+            .materialize(&mut isla_lib::smt::Model::new(&restored), &shared, "fork", frame.path_signature(), None)
+            .unwrap();
+        assert_eq!(sample.pre_registers["$encoding"]["bits"], expected);
+        assert_eq!(sample.pre_registers["PC"]["bits"], format!("{:064b}", 0x80001000u64));
+        assert_eq!(sample.pre_registers["nextPC"]["bits"], format!("{:064b}", 0x80001002u64));
     }
 }
 
@@ -529,7 +563,7 @@ fn finite_fields_resume_inside_a_callee_at_the_first_consumption() {
                 // 保留编码器可能混用的两种 SMT 位向量字面量表示。
                 solver.assert(equal(Exp::Bits(B64::new(sample, 8).to_vec()), Exp::Var(field)));
                 solver.assert(Exp::Not(Box::new(equal(Exp::Var(word), bits64(0, 8)))));
-                (Val::Bits(B64::new(sample, 8)), checkpoint(&mut solver))
+                (8, checkpoint(&mut solver))
             })
             .collect();
         let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
@@ -594,7 +628,7 @@ fn selector_bindings_preserve_correlated_domains() {
         if coupled {
             solver.assert(equal(Exp::Var(data), Exp::Var(field)));
         }
-        (Val::Bits(B64::new(value, 8)), checkpoint(&mut solver))
+        (8, checkpoint(&mut solver))
     };
     let mut symtab = Symtab::new();
     let root = symtab.intern("zannotate");
@@ -676,7 +710,7 @@ fn enum_fields_are_forwarded_through_local_call_results() {
             let mut arm = Solver::from_checkpoint(&ctx, base.clone());
             let expression = Exp::Enum(EnumMember { enum_id, member });
             arm.assert(Exp::Eq(Box::new(expression), Box::new(Exp::Var(value))));
-            (Val::Bits(B64::new(member as u64, 2)), checkpoint(&mut arm))
+            (2, checkpoint(&mut arm))
         })
         .collect();
     let entries = plan(encodings, &base, root, &[Val::Symbolic(value)], &shared, &TaskState::new());
@@ -739,7 +773,7 @@ fn arbitrary_return_can_reach_a_deferred_consumer() {
         .map(|side| {
             let mut solver = Solver::from_checkpoint(&ctx, base.clone());
             solver.assert(literal(selector, side));
-            (Val::Bits(B64::new(u64::from(side), 1)), checkpoint(&mut solver))
+            (1, checkpoint(&mut solver))
         })
         .collect();
     let task = TaskState::new();
@@ -869,7 +903,7 @@ fn a_single_entry_boundary_reuses_the_merged_prefix() {
         .map(|side| {
             let mut solver = Solver::from_checkpoint(&ctx, base.clone());
             solver.assert(literal(selector, side));
-            (Val::Bits(B64::new(u64::from(side), 1)), checkpoint(&mut solver))
+            (1, checkpoint(&mut solver))
         })
         .collect();
     let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
@@ -971,7 +1005,7 @@ fn a_region_with_two_entry_boundaries_keeps_the_original_joins_and_signatures() 
         .map(|side| {
             let mut solver = Solver::from_checkpoint(&ctx, base.clone());
             solver.assert(literal(selector, side));
-            (Val::Bits(B64::new(u64::from(side), 1)), checkpoint(&mut solver))
+            (1, checkpoint(&mut solver))
         })
         .collect();
     let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
@@ -1092,7 +1126,14 @@ fn frozen_rv64_entry_groups() {
         )
         .unwrap();
         assert_eq!(encodings.len(), raw, "{name}");
-        let planned = plan(encodings, &base, execute, &args, &shared_state, &task);
+        let planned = plan(
+            encodings.into_iter().map(|encoding| (encoding.width, encoding.checkpoint)).collect(),
+            &base,
+            execute,
+            &args,
+            &shared_state,
+            &task,
+        );
         assert_eq!(planned.len(), expected, "{name}");
         let mut indices = planned.iter().flat_map(|entry| entry.members().iter().copied()).collect::<Vec<_>>();
         indices.sort_unstable();

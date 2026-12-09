@@ -451,7 +451,7 @@ impl<B: BV> Target<B> for RV32<B> {
         let mut regs: Vec<String> = (1..32).map(|r| format!("x{}", r)).collect();
         regs.extend((0..32).map(|r| format!("f{}", r)));
         regs.extend((0..32).map(|r| format!("vr{}", r)));
-        regs.push("PC".to_string());
+        regs.extend(["PC".into(), "nextPC".into()]);
         regs.push("cur_privilege".to_string());
         regs.push("mstatus".to_string());
         regs.push("fcsr".to_string());
@@ -462,6 +462,14 @@ impl<B: BV> Target<B> for RV32<B> {
         regs.push("reservation_valid".to_string());
         regs.push("reservation_addr".to_string());
         regs
+    }
+    fn instruction_entry_registers(&self) -> Option<super::InstructionEntryRegisters> {
+        Some(super::InstructionEntryRegisters {
+            pc: "PC",
+            next_pc: "nextPC",
+            reset_address: "pc_reset_address",
+            payload_addr: self.platform.payload_addr,
+        })
     }
     fn must_output_register(&self, reg_name: &str) -> bool {
         matches!(reg_name, "reservation_valid" | "reservation_addr")
@@ -651,7 +659,7 @@ impl<B: BV> Target<B> for RV64<B> {
         let mut regs: Vec<String> = (1..32).map(|r| format!("x{}", r)).collect();
         regs.extend((0..32).map(|r| format!("f{}", r)));
         regs.extend((0..32).map(|r| format!("vr{}", r)));
-        // regs.push("PC".to_string());
+        regs.extend(["PC".into(), "nextPC".into()]);
         regs.push("cur_privilege".to_string());
         regs.push("mstatus".to_string());
         regs.push("fcsr".to_string());
@@ -662,6 +670,14 @@ impl<B: BV> Target<B> for RV64<B> {
         regs.push("reservation_valid".to_string());
         regs.push("reservation_addr".to_string());
         regs
+    }
+    fn instruction_entry_registers(&self) -> Option<super::InstructionEntryRegisters> {
+        Some(super::InstructionEntryRegisters {
+            pc: "PC",
+            next_pc: "nextPC",
+            reset_address: "pc_reset_address",
+            payload_addr: self.platform.payload_addr,
+        })
     }
     fn must_output_register(&self, reg_name: &str) -> bool {
         // V 上下文寄存器沿用原必输出集合；f0-f31/vr0-vr31 也须保留（见 trait

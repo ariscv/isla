@@ -126,6 +126,7 @@ mod tests {
             result: Val::Unit,
             memory: vec![],
             memory_guards: Default::default(),
+            register_write_guards: Default::default(),
         };
         let paths = vec![ResidentPath {
             signature: 42,
@@ -337,6 +338,7 @@ mod tests {
                     post: Default::default(),
                     memory: vec![],
                     memory_guards: Default::default(),
+                    register_write_guards: Default::default(),
                     result: Val::Ctor(
                         if index == 3 { other } else { internal },
                         Box::new(Val::String("site.sail:42: message".into())),
@@ -443,6 +445,7 @@ mod tests {
                 result: Val::Bits(B64::new(7, 8)),
                 memory: vec![],
                 memory_guards: Default::default(),
+                register_write_guards: Default::default(),
             },
             records: Vec::new().into(),
         }];
@@ -515,9 +518,25 @@ mod tests {
         let current_bin = fs::read(directory.join("segments.bin")).unwrap();
         // 写出两种真实旧版布局，验证按清单版本选择二进制解码。
         let legacy_segments: Envelope<LegacyLinkedSegment<B64>> = serde_json::from_slice(&current_json).unwrap();
+        let paths_json = fs::read(directory.join("paths.json")).unwrap();
+        let paths_bin = fs::read(directory.join("paths.bin")).unwrap();
+        let legacy_paths: Envelope<CachedPath<B64, LegacyPathData<B64>>> = serde_json::from_slice(&paths_json).unwrap();
+        fs::write(directory.join("paths.json"), serde_json::to_vec(&legacy_paths).unwrap()).unwrap();
+        fs::write(directory.join("paths.bin"), bincode::serialize(&legacy_paths).unwrap()).unwrap();
+        let mut legacy = original;
+        legacy.as_object_mut().unwrap().remove("encoding_schema_version").unwrap();
+        for encoding in [Encoding::Json, Encoding::Bin] {
+            // v12 已使用新分段布局，路径仍是旧布局。
+            fs::write(directory.join("segments.json"), &current_json).unwrap();
+            fs::write(directory.join("segments.bin"), &current_bin).unwrap();
+            fs::write(directory.join("manifest.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let loaded =
+                load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            assert_eq!(loaded.manifest.encoding_schema_version, 0);
+            assert!(loaded.paths[0].path.register_write_guards.is_empty());
+        }
         fs::write(directory.join("segments.json"), serde_json::to_vec(&legacy_segments).unwrap()).unwrap();
         fs::write(directory.join("segments.bin"), bincode::serialize(&legacy_segments).unwrap()).unwrap();
-        let mut legacy = original;
         legacy["schema_version"] = json!(11);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
@@ -552,7 +571,13 @@ mod tests {
         }
         fs::write(directory.join("segments.json"), current_json).unwrap();
         fs::write(directory.join("segments.bin"), current_bin).unwrap();
+        fs::write(directory.join("paths.json"), paths_json).unwrap();
+        fs::write(directory.join("paths.bin"), paths_bin).unwrap();
         let mut changed: Value = serde_json::from_slice(&manifest).unwrap();
+        changed["encoding_schema_version"] = json!(99);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
+        reject();
+        changed["encoding_schema_version"] = json!(ENCODING_SCHEMA_VERSION);
         changed["schema_version"] = json!(1);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
         reject();
@@ -634,8 +659,8 @@ use isla_lib::{
     bitvector::BV,
     executor::{
         path_cache::{
-            self as dto, CachedPath, Facts, LegacyLinkedSegment, LinkedSegment, NameEnvironment, PathValidator,
-            TracePlan, TraceReader,
+            self as dto, CachedPath, Facts, LegacyLinkedSegment, LegacyPathData, LinkedSegment, NameEnvironment,
+            PathValidator, TracePlan, TraceReader,
         },
         samples::fast::FastFacts,
     },
@@ -685,6 +710,7 @@ impl Stages {
 
 // schema 10 移除模型异常过滤统计，分片格式沿用既有布局。
 pub(super) const CACHE_SCHEMA_VERSION: u32 = 12;
+const ENCODING_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -820,6 +846,8 @@ impl ExplorationSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest<B> {
     pub schema_version: u32,
+    #[serde(default)]
+    pub encoding_schema_version: u32,
     pub bit_width: u32,
     pub batch_id: String,
     pub source: SourceRecord,
@@ -1058,7 +1086,17 @@ fn load_inner<B: BV>(
         }
     };
     let segments = read_segments(encoding);
-    let paths: Vec<CachedPath<B>> = read_data(dir, &manifest.paths, encoding, &manifest.batch_id);
+    let read_paths = |encoding| -> Vec<CachedPath<B>> {
+        match manifest.encoding_schema_version {
+            0 => read_data::<CachedPath<B, LegacyPathData<B>>>(dir, &manifest.paths, encoding, &manifest.batch_id)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            ENCODING_SCHEMA_VERSION => read_data(dir, &manifest.paths, encoding, &manifest.batch_id),
+            version => panic!("缓存编码格式版本 {version} 不兼容，请重新生成缓存"),
+        }
+    };
+    let paths = read_paths(encoding);
     let exception_count = paths
         .iter()
         .filter(|path| matches!(path.path.terminal, isla_lib::executor::samples::Terminal::SailException { .. }))
@@ -1084,7 +1122,7 @@ fn load_inner<B: BV>(
             Encoding::Bin => Encoding::Json,
         };
         let other_segments = read_segments(other);
-        let other_paths = read_data(dir, &manifest.paths, other, &manifest.batch_id);
+        let other_paths = read_paths(other);
         stages.record(
             &format!("cache_read_{}", extension(other)),
             checking.elapsed().as_secs_f64(),

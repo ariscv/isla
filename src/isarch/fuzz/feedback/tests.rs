@@ -60,6 +60,7 @@ fn sample(mode: u64, va: u64, ptes_and_data: &[(u64, u64)], exception: Option<&s
             ),
         ]),
         post_registers: BTreeMap::new(),
+        checks: Default::default(),
         isa_state: BTreeMap::new(),
         pre_memory: ptes_and_data.iter().flat_map(|&(address, value)| word(address, value)).collect(),
         post_memory: Vec::new(),

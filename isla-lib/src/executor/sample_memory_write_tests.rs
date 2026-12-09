@@ -43,6 +43,7 @@ fn samples_guarded_overlapping_writes_feed_reads_and_preserve_initial_bytes() {
             },
         ],
         memory_guards: BTreeMap::from([(0, Var(guard)), (1, Var(guard)), (2, Not(Box::new(Var(guard))))]),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     solver.assert(Not(Box::new(Var(written))));

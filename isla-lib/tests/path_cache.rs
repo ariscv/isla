@@ -134,6 +134,7 @@ fn 完整路径与非连续记录编号往返并重新导出() {
             result: Val::MixedBits(vec![]),
             memory: vec![],
             memory_guards: vec![],
+            register_write_guards: Default::default(),
         },
         records: vec![Record {
             record_id: 998,
@@ -197,6 +198,7 @@ fn 定义中的悬空引用必须拒绝() {
             result: Val::Unit,
             memory: vec![],
             memory_guards: vec![],
+            register_write_guards: Default::default(),
         },
         records: vec![],
         facts: Facts { guard_unique: true, post_unique: true, simple_pre: true },

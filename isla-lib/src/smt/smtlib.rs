@@ -674,7 +674,7 @@ impl<V> Exp<V> {
         visit_children_rev!(self, &mut visit)
     }
 
-    pub(crate) fn subexpressions(&self) -> impl Iterator<Item = &Self> {
+    pub fn subexpressions(&self) -> impl Iterator<Item = &Self> {
         let mut root = Some(self);
         let mut pending = Vec::new();
         std::iter::from_fn(move || {

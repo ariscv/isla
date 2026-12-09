@@ -37,6 +37,7 @@ fn mutation_enum_keeps_allowed_domain_and_selects_deterministically() {
                 result: Val::Unit,
                 memory: Vec::new(),
                 memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
             };
             assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
             let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
@@ -68,22 +69,29 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
     let mut solver = Solver::<B64>::new(&context);
     let x = solver.declare_bitvector(8, SourceLoc::unknown());
     let unused = solver.declare_bitvector(64, SourceLoc::unknown());
+    let encoding = solver.define_bitvector(Exp::ZeroExtend(8, Box::new(Exp::Var(x))), SourceLoc::unknown());
     let g = solver.define_const(
         Exp::Eq(Box::new(Exp::Extract(0, 0, Box::new(Exp::Var(x)))), Box::new(bits64(1, 1))),
         SourceLoc::unknown(),
     );
     let path = SamplePath {
         terminal: Default::default(),
-        pre: BTreeMap::from([("x".into(), Val::Symbolic(x)), ("unused".into(), Val::Symbolic(unused))]),
+        pre: BTreeMap::from([
+            ("x".into(), Val::Symbolic(x)),
+            ("unused".into(), Val::Symbolic(unused)),
+            ("$encoding".into(), Val::Symbolic(encoding)),
+        ]),
         post: BTreeMap::new(),
         result: Val::Unit,
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
     let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
     parent.pre_registers.insert("x".into(), json!({"bits":"00000001"}));
+    parent.pre_registers.insert("$encoding".into(), json!({"bits":"0000000000000001"}));
     parent
         .pre_registers
         .insert("unused".into(), json!({"bits":"0000000000000000000000000000000000000000000000000000000000000000"}));
@@ -96,6 +104,7 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
         let bits = changed.sample.pre_registers["x"]["bits"].as_str().unwrap().to_owned();
         assert_ne!(bits, "00000001");
         assert!(bits.ends_with('1'));
+        assert_eq!(changed.sample.pre_registers["$encoding"], json!({"bits":format!("00000000{bits}")}));
         assert!(values.insert(bits));
         assert_eq!(
             changed.changes.iter().map(|change| change["field"].as_str().unwrap()).collect::<Vec<_>>(),
@@ -130,6 +139,7 @@ fn mutation_a_mutates_an_active_boolean_field() {
         result: Val::Unit,
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     let records = vec![super::tests::judge_record(4, guard)];
@@ -191,6 +201,7 @@ fn mutation_recurses_through_symbolic_ctor_and_guarded_pre_state() {
         result: Val::Vector(vec![Val::Symbolic(ctor_payload), Val::Symbolic(guarded_payload), Val::Symbolic(plain)]),
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
     let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
@@ -234,6 +245,7 @@ fn mutation_a_allows_new_input_with_a_historical_field_value() {
         result: Val::Vector(vec![Val::Symbolic(x), Val::Symbolic(y)]),
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     let parent = |x_value, y_value, solver: &mut Solver<B64>| {
@@ -285,6 +297,7 @@ fn mutation_a_releases_unseen_when_fixed_bits_leave_no_unseen_value() {
         result: Val::Vector(vec![Val::Symbolic(x), Val::Symbolic(y)]),
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     let parent = |x_value, y_value, solver: &mut Solver<B64>| {
@@ -351,6 +364,7 @@ fn mutation_b_switches_symbolic_ctor_without_fixing_inactive_parent_payload() {
         ),
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let transaction = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
     solver.assert(Exp::Eq(Box::new(Exp::Var(tag)), Box::new(left.to_smt())));
@@ -388,6 +402,7 @@ fn mutation_a_deduplicates_guarded_equal_output_values() {
         result: Val::Guarded(guard, Box::new((Val::Symbolic(left), Val::Symbolic(right)))),
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     let parent = |guard_value, solver: &mut Solver<B64>| {
@@ -433,6 +448,7 @@ fn mutation_b_opens_only_bits_related_to_different_guards() {
         result: Val::Unit,
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
@@ -469,6 +485,7 @@ fn mutation_b_preserves_a_coupled_unchanged_guard() {
         result: Val::Unit,
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
@@ -504,6 +521,7 @@ fn dag_export_keeps_definition_order_guards_and_state_references() {
         result: Val::Bool(true),
         memory: Vec::new(),
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     let records = vec![super::tests::judge_record(10, y)];

@@ -217,6 +217,9 @@ impl<B: BV> PathMutator<B> {
         }
         // 结构字段使用 IR 名字编号；路径内稳定，JSON 同时保留完整寄存器字段。
         for (name, value) in &path.pre {
+            if name == "$encoding" {
+                continue;
+            }
             leaves(format!("pre.{name}"), value, Exp::Bool(true), true, &mut values, |n| n.to_string());
         }
         for (i, event) in path.memory.iter().enumerate() {

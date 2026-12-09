@@ -97,6 +97,7 @@ fn fixture() -> (Vec<Segment<B64>>, Vec<CachedPath<B64>>, SharedState<'static, B
         result: value,
         memory: vec![read.clone(), write],
         memory_guards: BTreeMap::from([(0, Exp::Var(condition))]),
+        register_write_guards: Default::default(),
     };
     let record = Record {
         record_id: 1009,

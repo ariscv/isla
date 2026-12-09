@@ -17,6 +17,7 @@ fn fast_facts_skip_only_proven_queries() {
         result: Val::Symbolic(input),
         memory: vec![],
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     let facts = fast::FastFacts::analyze(&path, &mut solver, &[]).unwrap();
@@ -48,6 +49,34 @@ fn fast_facts_skip_only_proven_queries() {
 }
 
 #[test]
+fn fast_binding_rejects_encoding_width_mismatches() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let encoding = solver.declare_bitvector(16, SourceLoc::unknown());
+    solver.assert_eq(Exp::Var(encoding), Exp::Bits64(B64::new(0x0085, 16)));
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("$encoding".into(), Val::Symbolic(encoding))]),
+        post: BTreeMap::new(),
+        result: Val::Unit,
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    let facts = fast::FastFacts::analyze(&path, &mut solver, &[]).unwrap();
+    assert!(facts.is_complete());
+    assert!(sat(&mut solver).unwrap());
+    let mut input = path.materialize(&mut Model::new(&solver), &shared, "fork", 0, None).unwrap();
+    assert_eq!(input.pre_registers["$encoding"], json!({"bits":"0000000010000101"}));
+    input.pre_registers.insert("$encoding".into(), json!({"bits":"00000000000100001000000010010011"}));
+    let before = crate::smt::path_smt_stats().solver_checks;
+    assert!(path.classify(&mut solver, &shared, &input, &[], 0, &facts, |_, _| Ok(())).unwrap().is_none());
+    assert_eq!(crate::smt::path_smt_stats().solver_checks - before, 0);
+}
+
+#[test]
 fn fast_facts_guarded_reads_and_free_symbols() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
@@ -74,6 +103,7 @@ fn fast_facts_guarded_reads_and_free_symbols() {
         result: Val::Symbolic(result),
         memory: vec![event],
         memory_guards: BTreeMap::from([(0, Exp::Var(input))]),
+        register_write_guards: BTreeMap::new(),
     };
     let facts = fast::FastFacts::analyze(&path, &mut solver, &[]).unwrap();
     assert!(facts.guard_unique && facts.post_unique, "非活动读取不应污染结果");
@@ -104,6 +134,7 @@ fn fast_binding_matches_byte_binding_including_wrap_and_missing_bytes() {
             region: "test",
         }],
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let shared = SharedState::empty(crate::ir::Symtab::new());
     solver.assert(Exp::Eq(Box::new(Exp::Var(address)), Box::new(Exp::Bits64(B64::new(u64::MAX, 64)))));
@@ -134,6 +165,7 @@ fn fast_facts_normalize_inactive_free_guard_and_keep_active_one_slow() {
         result: Val::Unit,
         memory: vec![],
         memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
     };
     let record = super::tests::judge_record(12, free);
     assert!(!fast::FastFacts::analyze(&path, &mut solver, &[record]).unwrap().guard_unique);

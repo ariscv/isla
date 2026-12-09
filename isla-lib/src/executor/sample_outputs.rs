@@ -404,6 +404,7 @@ mod tests {
                     truncated: false,
                     pre_registers: BTreeMap::new(),
                     post_registers: BTreeMap::new(),
+                    checks: Default::default(),
                     isa_state: BTreeMap::new(),
                     pre_memory: vec![],
                     post_memory: vec![],
@@ -446,6 +447,7 @@ mod tests {
             truncated: false,
             pre_registers: BTreeMap::new(),
             post_registers: BTreeMap::new(),
+            checks: Default::default(),
             isa_state: BTreeMap::new(),
             pre_memory: Vec::new(),
             post_memory: Vec::new(),
@@ -506,6 +508,7 @@ mod tests {
                         "a/b~c".into(),
                         json!({"bits":format!("{}{}",solution%2,"0".repeat(128))}),
                     )]),
+                    checks: Default::default(),
                     isa_state: BTreeMap::from([("display".into(), format!("解{solution}"))]),
                     pre_memory: vec![MemoryCell { address: 10, value: None, bytes: 1 }],
                     post_memory: (0..=solution)

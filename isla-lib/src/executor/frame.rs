@@ -64,6 +64,7 @@ pub(super) struct SharedEncodings<B> {
     resume_at: Arc<[EntryResume]>,
     prefix: Checkpoint<B>,
     originals: Vec<Checkpoint<B>>,
+    sibling_roots: Box<[usize]>,
 }
 
 #[derive(Clone)]
@@ -228,6 +229,7 @@ pub struct Frame<'ir, B> {
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) loop_control_sites: Option<Arc<[crate::ir::regions::loop_control::Site]>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
+    pub(super) encoding_root: Option<usize>,
     pub(super) shared_encodings: Option<Arc<SharedEncodings<B>>>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
@@ -278,6 +280,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
         loop_control_retry: frame.loop_control_retry.clone(),
         loop_control_sites: frame.loop_control_sites.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
+        encoding_root: frame.encoding_root,
         shared_encodings: frame.shared_encodings.clone(),
         local_state: Arc::clone(&frame.local_state),
         memory: Memory::fork_for_frame(&frame.memory),
@@ -320,6 +323,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) loop_control_sites: Option<Arc<[crate::ir::regions::loop_control::Site]>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
+    encoding_root: Option<usize>,
     shared_encodings: Option<Arc<SharedEncodings<B>>>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
@@ -383,6 +387,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
             loop_control_retry: self.loop_control_retry.clone(),
             loop_control_sites: self.loop_control_sites.clone(),
             execution_limit_state: self.execution_limit_state.clone(),
+            encoding_root: self.encoding_root,
             shared_encodings: self.shared_encodings.clone(),
             local_state: self.local_state.clone(),
             memory: Memory::fork_for_frame(&self.memory),
@@ -430,6 +435,7 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
         loop_control_retry: frame.loop_control_retry.clone(),
         loop_control_sites: frame.loop_control_sites.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
+        encoding_root: frame.encoding_root,
         shared_encodings: frame.shared_encodings.clone(),
         local_state: Arc::clone(&frame.local_state),
         memory: Memory::fork_for_frame(&frame.memory),
@@ -637,12 +643,18 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     /// 为同次探索的多个入口添加等长前缀，防止不同入口的相同分叉序列重用签名。
     /// 单入口保留原签名；入口编号必须来自确定顺序，不能使用 worker 或 TaskId。
     pub fn with_path_root(mut self, index: usize, roots: usize) -> Self {
+        assert!(self.encoding_root.replace(index).is_none(), "路径入口只能设置一次");
         let state = cost::make_mut(&mut self.execution_limit_state);
         assert_eq!(state.total_forks(), 0, "只能给尚未分叉的初始帧设置入口");
         assert_eq!(state.control_flow_steps(), 0, "只能在执行开始前设置路径入口");
         assert_eq!(state.path_signature(), 0, "路径入口只能设置一次");
         state.set_path_signature(Self::root_path_signature(index, roots));
         self
+    }
+
+    pub fn encoding_root(&self) -> usize {
+        assert!(!self.has_shared_entries(), "读取编码前必须展开共享入口");
+        self.encoding_root.expect("执行帧没有编码入口根")
     }
 
     fn root_path_signature(index: usize, roots: usize) -> u64 {
@@ -664,7 +676,8 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             members[1..].iter().map(|&index| Self::root_path_signature(index, roots)).collect();
         let mut frame = self.with_path_root(members[0], roots);
         cost::make_mut(&mut frame.execution_limit_state).encoding_signatures = Some(signatures);
-        frame.shared_encodings = Some(Arc::new(SharedEncodings { resume_at, prefix, originals }));
+        frame.shared_encodings =
+            Some(Arc::new(SharedEncodings { resume_at, prefix, originals, sibling_roots: members[1..].into() }));
         frame
     }
 
@@ -706,9 +719,11 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         Some(
             signatures
                 .iter()
+                .zip(&group.sibling_roots)
                 .zip(originals)
-                .map(|(&signature, point)| {
+                .map(|((&signature, &root), point)| {
                     let mut frame = self.clone();
+                    frame.encoding_root = Some(root);
                     cost::make_mut(&mut frame.execution_limit_state).set_path_signature(signature);
                     (frame, point)
                 })
@@ -865,6 +880,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             loop_control_retry: None,
             loop_control_sites: None,
             execution_limit_state: Arc::new(ExecutionLimitPathState::default()),
+            encoding_root: None,
             shared_encodings: None,
             local_state: Arc::new(LocalState {
                 call_instance: if super::stats::region_progress::enabled() {
@@ -946,6 +962,8 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         new_frame.path_account = self.path_account.clone();
         new_frame.path_smt_stats = self.path_smt_stats.clone();
         new_frame.execution_limit_state = self.execution_limit_state.clone();
+        assert!(!self.has_shared_entries(), "续接执行前必须展开共享入口");
+        new_frame.encoding_root = self.encoding_root;
         cost::make_mut(&mut new_frame.local_state).regs = self.local_state.regs.clone();
         cost::make_mut(&mut new_frame.local_state).lets = self.local_state.lets.clone();
         new_frame.memory = Memory::fork_for_frame(&self.memory);

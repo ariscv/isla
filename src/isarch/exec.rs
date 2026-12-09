@@ -1850,8 +1850,59 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     // 数组和其他目标回调须先于 checkpoint 声明共享符号。
     let initial_memory = target.initialize_memory(initial_memory, &mut solver);
 
+    let entry_registers = target.instruction_entry_registers().and_then(|entry| {
+        let symtab = &shared_state.symtab;
+        let pc = symtab.get(&zencode::encode(entry.pc));
+        let next_pc = symtab.get(&zencode::encode(entry.next_pc));
+        match (pc, next_pc) {
+            (None, None) => None,
+            (Some(pc), Some(next_pc)) => Some((entry, pc, next_pc)),
+            _ => panic!("单指令入口的 PC 与 nextPC 必须同时存在"),
+        }
+    });
+    if let Some((entry, pc, _)) = &entry_registers {
+        // Sail 的 reset 将 pc_reset_address 装入 PC。无寄存器缺省配置的 IR 通过该寄存器提供默认入口。
+        let value = match fixed_inputs.prestate.get(pc).or_else(|| regs.get_last_if_initialized(*pc)) {
+            Some(value) => value,
+            None => {
+                let reset = shared_state.symtab.lookup(&zencode::encode(entry.reset_address));
+                regs.get_last_if_initialized(reset).expect("模型必须初始化复位地址")
+            }
+        };
+        let Val::Bits(address) = value else { panic!("模型入口 PC 必须是具体位向量") };
+        if let Some(payload_addr) = entry.payload_addr {
+            if address.lower_u64() != payload_addr {
+                return Err(ExecError::Type(
+                    format!(
+                        "入口 PC {:#x} 与 platform.harness.payload_addr {payload_addr:#x} 不一致",
+                        address.lower_u64()
+                    ),
+                    SourceLoc::command_line(),
+                ));
+            }
+        }
+        symbolic_regs.assign(*pc, value.clone(), shared_state);
+    }
+
     // pre-state 主动符号化：遍历 target 提供的寄存器、按类型符号化并覆盖，返回 PreStateCtx 供求解后取 pre-state。
     target.setup_pre_state(&mut symbolic_regs, lets, shared_state, &mut solver, &fixed_inputs.prestate)?;
+
+    let constrained_next_pc = entry_registers.as_ref().and_then(|(entry, _, next_pc)| {
+        let referenced = shared_state.initial_constraints.iter().any(|constraint| {
+            constraint.subexpressions().any(|exp| {
+                matches!(exp, Exp::Var(reference) if shared_state.symtab.get_loc(reference).is_some_and(|location| location.id() == *next_pc))
+            })
+        });
+        (referenced || target.initial_state().iter().any(|register| register.name == entry.next_pc))
+            .then_some((*next_pc, referenced))
+    });
+    if let Some((next_pc, true)) = constrained_next_pc {
+        if target.pre_state().get(&next_pc).is_none() {
+            let initial = symbolic(&shared_state.registers[&next_pc], shared_state, &mut solver, SourceLoc::unknown())
+                .expect("入口 nextPC 必须能表示为位向量");
+            symbolic_regs.assign(next_pc, initial, shared_state);
+        }
+    }
 
     // [symbolic_registers] 声明的 CSR 在这里注入——必须在 setup_pre_state
     // 之后（覆盖 reg_list 全量符号化产生的"整寄存器一个符号"，换成带位约束的
@@ -1965,12 +2016,63 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
     let task_state = TaskState::new().with_execution_limits(path_limits).with_program_control();
 
+    let root_encodings: Arc<[Val<B>]> = entry_encodings.iter().map(|encoding| encoding.value.clone()).collect();
+    let root_widths: Vec<_> = entry_encodings.iter().map(|encoding| encoding.width).collect();
+    let mut entry_regs = BTreeMap::new();
+    let mut entry_assertions = BTreeMap::new();
+    for width in root_widths.iter().copied() {
+        if entry_regs.contains_key(&width) {
+            continue;
+        }
+        let mut initial = symbolic_regs.clone();
+        if let Some((_, pc, next_pc)) = &entry_registers {
+            let Val::Bits(address) = symbolic_regs.get_last_if_initialized(*pc).unwrap() else {
+                panic!("模型入口 PC 必须是具体位向量");
+            };
+            let bytes = match width {
+                16 => 2,
+                32 => 4,
+                _ => panic!("单指令入口的编码位宽必须为 16 或 32"),
+            };
+            let sequential = Val::Bits(*address + B::new(bytes, address.len()));
+            if let Some(fixed) = fixed_inputs.prestate.get(next_pc) {
+                if *fixed != sequential {
+                    return Err(ExecError::Type(
+                        "固定前态 nextPC 与单指令顺序地址不一致".into(),
+                        SourceLoc::command_line(),
+                    ));
+                }
+            }
+            if let Some((register, _)) = constrained_next_pc {
+                let loc = SourceLoc::unknown();
+                let constrained =
+                    symbolic_regs.get_last_if_initialized(register).expect("nextPC 初态约束必须绑定入口值");
+                if constrained != &sequential {
+                    let assertion =
+                        Exp::Eq(Box::new(smt_value(constrained, loc)?), Box::new(smt_value(&sequential, loc)?));
+                    entry_assertions.insert(width, assertion);
+                }
+            }
+            initial.assign(*next_pc, sequential, shared_state);
+        }
+        entry_regs.insert(width, initial);
+    }
+    let entry_checkpoints = entry_encodings
+        .into_iter()
+        .map(|encoding| {
+            let mut point = encoding.checkpoint;
+            if let Some(assertion) = entry_assertions.get(&encoding.width) {
+                point = point.with_assertion(assertion.clone(), SourceLoc::unknown());
+            }
+            (encoding.width, point)
+        })
+        .collect();
     let entries = if fixed_inputs.instruction.is_none()
         && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
     {
-        entry::plan(entry_encodings, &cp, function, &fun_args, shared_state, &task_state)
+        entry::plan(entry_checkpoints, &cp, function, &fun_args, shared_state, &task_state)
     } else {
-        entry::entries(entry_encodings)
+        entry::entries(entry_checkpoints)
     };
 
     // 使用checkpoint执行函数，支持错误传播
@@ -2104,10 +2206,11 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                     if samples.checker.is_some() || samples.resident.is_some() || samples.path_cache.write.is_some() {
                         let sample_path = super::samples::path(
                             target,
-                            &symbolic_regs,
+                            &entry_regs[&root_widths[frame.encoding_root()]],
                             frame,
                             shared_state,
                             &fun_args[0],
+                            &root_encodings[frame.encoding_root()],
                             &Val::Unit,
                             &mut solver,
                         );
@@ -2248,10 +2351,11 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             let path_cpu = copy_profile.then(isla_lib::timing::thread_cpu_time);
                             let sample_path = super::samples::path(
                                 target,
-                                &symbolic_regs,
+                                &entry_regs[&root_widths[frame.encoding_root()]],
                                 frame,
                                 shared_state,
                                 &fun_args[0],
+                                &root_encodings[frame.encoding_root()],
                                 ret_val,
                                 &mut solver,
                             );
@@ -2513,7 +2617,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             return;
                         }
                         // 旧 gen 为每个可编码分支具体化一个代表，完整投影见证在上方按原路径枚举。
-                        for (symbolic_encoding, encoding_checkpoint) in encodings {
+                        for encoding in encodings {
+                            let symbolic_encoding = encoding.value;
+                            let encoding_checkpoint = encoding.checkpoint;
                             // 复用当前执行的AST管理器，避免每个终态再次复制完整数学表达式。
                             // 新Solver仍独立保存全部编码／执行约束，不沿用其他分支的断言。
                             let mut solver = Solver::from_checkpoint(solver.context(), encoding_checkpoint);
@@ -3130,7 +3236,6 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
 
     let (args, ret_ty, instrs) = shared_state.functions.get(&function).unwrap();
     let mut initial_frame = LocalFrame::new(function, args, ret_ty, Some(&fun_args), instrs);
-    initial_frame.add_regs(&symbolic_regs);
     initial_frame.add_lets(lets);
     if let Some(memory) = initial_memory {
         initial_frame.set_memory(memory);
@@ -3140,11 +3245,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         .into_iter()
         .map(|entry| {
             let id = TaskId::fresh();
-            entry.with_frame(initial_frame.clone(), encoding_roots).task_with_checkpoint(
-                id,
-                &task_state,
-                entry.checkpoint,
-            )
+            let mut frame = initial_frame.clone();
+            *frame.regs_mut() = entry_regs[&entry.width].clone();
+            entry.with_frame(frame, encoding_roots).task_with_checkpoint(id, &task_state, entry.checkpoint)
         })
         .collect();
     loop {
@@ -3421,6 +3524,7 @@ mod tests {
             result: Val::Symbolic(guard),
             memory,
             memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
         };
         let path = if sail_exception {
             let mut encoded = serde_json::to_value(isla_lib::executor::path_cache::PathData::from(path)).unwrap();
@@ -3682,7 +3786,7 @@ mod tests {
     /// 收到主求解器声明的符号，choice_relation 查询缺失的声明时会 panic。
     /// decode_fixed_instruction 必须传入 decode_register_bindings 生成的具体环境。
     #[test]
-    #[should_panic(expected = "no entry found for key")]
+    #[should_panic(expected = "常量绑定必须存在")]
     fn concrete_function_result外部solver符号寄存器硬失败() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let (shared_state, mstatus_name) = decode_probe_shared_state();
@@ -4247,6 +4351,14 @@ mod tests {
             fn reg_list(&self) -> Vec<String> {
                 vec![if self.renamed.is_some() { "device_status" } else { "mstatus" }.to_string()]
             }
+            fn instruction_entry_registers(&self) -> Option<super::super::target::InstructionEntryRegisters> {
+                Some(super::super::target::InstructionEntryRegisters {
+                    pc: "PC",
+                    next_pc: "nextPC",
+                    reset_address: "pc_reset_address",
+                    payload_addr: Some(0x80001000),
+                })
+            }
             fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<Exp<Sym>>, ExecError> {
                 if self.renamed.is_none() {
                     return Ok(None);
@@ -4291,6 +4403,8 @@ mod tests {
         let register = if renamed { "device_status" } else { "mstatus" };
         let model_register = zencode::encode(register);
         let mstatus = symtab.intern(&model_register);
+        let stage1 = matches!(mode, EncodingFixture::Compressed | EncodingFixture::ExecuteAs);
+        let entry_registers = stage1.then(|| ["zPC", "znextPC", "zx1"].map(|name| symtab.intern(name)));
         let bit = symtab.intern("zbit");
         let condition = symtab.intern("zcondition");
         let model_error = symtab.intern("zModelError");
@@ -4315,24 +4429,25 @@ mod tests {
                 ),
             ]
         };
+        let addi = if matches!(mode, EncodingFixture::Compressed) { 0x00108093 } else { 0x13 };
         let mut normal_body = bit_guard(9);
         normal_body.extend([
             Instr::Jump(isla_lib::ir::Exp::Id(condition), 5, source),
-            Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(0x13, 32)), source),
+            Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(addi, 32)), source),
             Instr::End,
         ]);
         if matches!(mode, EncodingFixture::Split | EncodingFixture::PartialAssembly) {
             normal_body.extend(bit_guard(10));
             normal_body.extend([
                 Instr::Jump(isla_lib::ir::Exp::Id(condition), 10, source),
-                Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(0x13, 32)), source),
+                Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(addi, 32)), source),
                 Instr::End,
                 Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(0x93, 32)), source),
                 Instr::End,
             ]);
         } else {
             normal_body.extend([
-                Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(0x13, 32)), source),
+                Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(addi, 32)), source),
                 Instr::End,
             ]);
         }
@@ -4362,7 +4477,7 @@ mod tests {
                 Instr::Jump(isla_lib::ir::Exp::Id(condition), 5, source),
                 Instr::Goto(7),
                 Instr::End,
-                Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(1, 16)), source),
+                Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(0x0085, 16)), source),
                 Instr::End,
             ]);
         }
@@ -4371,6 +4486,19 @@ mod tests {
             Instr::Copy(Loc::Id(RETURN), isla_lib::ir::Exp::Bits(B64::new(0, 16)), source),
             Instr::End,
         ]);
+        if matches!(mode, EncodingFixture::ExecuteAs) {
+            use isla_lib::ir::Exp;
+            normal_body = vec![
+                Instr::Jump(Exp::Kind(requested, Box::new(Exp::Id(argument))), 2, source),
+                Instr::Goto(4),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x00108093, 32)), source),
+                Instr::End,
+                Instr::Exit(ExitCause::MatchFailure, source),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0, 32)), source),
+                Instr::End,
+            ];
+            compressed_body = vec![Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x0085, 16)), source), Instr::End];
+        }
         for body in [&mut normal_body, &mut compressed_body] {
             for instruction in body.iter_mut() {
                 match instruction {
@@ -4459,6 +4587,10 @@ mod tests {
                 Instr::Call(Loc::Id(RETURN), false, retire, vec![isla_lib::ir::Exp::Id(mstatus)], source),
                 Instr::End,
             ];
+        }
+        if matches!(mode, EncodingFixture::ExecuteAs) {
+            let [_, next_pc, link] = entry_registers.unwrap();
+            execute_body.insert(7, Instr::Copy(Loc::Id(link), isla_lib::ir::Exp::Id(next_pc), source));
         }
         if matches!(mode, EncodingFixture::MergeExecuteAs) {
             let merged = symtab.intern("zmerged");
@@ -4616,6 +4748,9 @@ mod tests {
             Def::Val(compressed, vec![Ty::Union(instruction)], Ty::Bits(16)),
             Def::Fn(compressed, vec![argument], compressed_body),
         ];
+        if let Some(registers) = entry_registers {
+            defs.extend(registers.map(|name| Def::Register(name, Ty::Bits(64), vec![])));
+        }
         add_fixture_decoders(&mut symtab, &mut defs, instruction, requested);
         let mut shared = SharedState::new(
             symtab,
@@ -4630,6 +4765,11 @@ mod tests {
         );
         let mut regs = RegisterBindings::new();
         regs.insert(mstatus, false, UVal::Init(Val::Bits(B64::zeros(64))));
+        if let Some([pc, next_pc, link]) = entry_registers {
+            regs.insert(pc, false, UVal::Init(Val::Bits(B64::new(0x80001000, 64))));
+            regs.insert(next_pc, false, UVal::Init(Val::Bits(B64::new(0xff, 64))));
+            regs.insert(link, false, UVal::Init(Val::Bits(B64::zeros(64))));
+        }
         // 配置约束必须先于编码域判空；矛盾初态与空编码域使用不同路径。
         let expression = match mode {
             EncodingFixture::ContradictoryPrestate => Some("false"),
@@ -4720,6 +4860,11 @@ mod tests {
             initial_lets.insert(isla_lib::ir::HAVE_EXCEPTION, UVal::Init(Val::Bool(false)));
             initial_lets.insert(isla_lib::ir::CURRENT_EXCEPTION, UVal::Init(Val::String(String::new())));
             initial_lets.insert(isla_lib::ir::THROW_LOCATION, UVal::Init(Val::String(String::new())));
+        }
+        if stage1 {
+            options.path_cache.write = Some(cache_dir.clone());
+            options.path_cache.format =
+                vec![super::super::path_cache::Encoding::Json, super::super::path_cache::Encoding::Bin];
         }
         let sample_session = super::super::samples::SampleSession::new(&options, None).unwrap();
         let execution = run_symbolic_execute_with_target(
@@ -4883,6 +5028,55 @@ mod tests {
                 2
             }
         );
+        if stage1 {
+            use super::super::path_cache::{self, Encoding, Stages};
+            use serde_json::json;
+            let context = Context::new(Config::new());
+            for format in [Encoding::Json, Encoding::Bin] {
+                let loaded = path_cache::load::<B64>(
+                    &cache_dir,
+                    format,
+                    true,
+                    &shared,
+                    &clause,
+                    &Stages::new(None, std::time::Instant::now()),
+                );
+                let mut words = std::collections::BTreeSet::new();
+                for path in loaded.paths {
+                    let mut solver = Solver::from_checkpoint(&context, path.checkpoint);
+                    assert!(solver.check_sat(source).is_sat().unwrap());
+                    let mut model = Model::new(&solver);
+                    let sample = path.path.materialize(&mut model, &shared, "fork", path.signature, None).unwrap();
+                    let encoding = sample.pre_registers["$encoding"]["bits"].as_str().unwrap();
+                    let (word, bytes) = match encoding {
+                        "0000000010000101" => (0x0085u32, 2),
+                        "00000000000100001000000010010011" => (0x00108093, 4),
+                        _ => panic!("意外的入口编码 {encoding}"),
+                    };
+                    let concrete_bytes = word.to_le_bytes();
+                    assert!(words.insert(concrete_bytes[..bytes].to_vec()));
+                    let sequential = 0x80001000u64 + bytes as u64;
+                    assert_eq!(sample.pre_registers["PC"], json!({"bits": format!("{:064b}", 0x80001000u64)}));
+                    assert_eq!(sample.pre_registers["nextPC"], json!({"bits": format!("{sequential:064b}")}));
+                    assert_eq!(sample.pre_registers["$instruction"]["ctor"], zencode::decode(&clause));
+                    assert!(sample.checks.preserved_registers.contains("PC"));
+                    if matches!(mode, EncodingFixture::ExecuteAs) {
+                        assert_eq!(
+                            sample.post_registers["x1"],
+                            json!({"bits": "0000000000000000000000000000000010000000000000000001000000000010"})
+                        );
+                        assert!(sample.checks.written_registers.contains("x1"));
+                    }
+                }
+                let expected = if matches!(mode, EncodingFixture::Compressed) {
+                    [vec![0x85, 0x00], vec![0x93, 0x80, 0x10, 0x00]].into()
+                } else {
+                    [vec![0x85, 0x00]].into()
+                };
+                assert_eq!(words, expected);
+            }
+            std::fs::remove_dir_all(&cache_dir).unwrap();
+        }
         let mut encodings = std::collections::BTreeSet::new();
         for case in cases {
             if matches!(mode, EncodingFixture::MergeExecuteAs) {
@@ -4915,10 +5109,12 @@ mod tests {
             let expected_return = Val::<B64>::Ctor(retire, Box::new(Val::Bits(B64::new(post, 64))));
             assert_eq!(case["ret_val"], expected_return.to_str(&shared), "返回值必须与编码分支的后态使用同一模型");
             let encoding = case["test-ins-encdec"].as_str().unwrap();
-            if encoding.starts_with("16'") {
-                assert_eq!(pre & 0x600, 0x400);
-            } else {
-                assert_ne!(pre & 0x200, 0);
+            if !matches!(mode, EncodingFixture::ExecuteAs) {
+                if encoding.starts_with("16'") {
+                    assert_eq!(pre & 0x600, 0x400);
+                } else {
+                    assert_ne!(pre & 0x200, 0);
+                }
             }
             encodings.insert(encoding.to_string());
         }

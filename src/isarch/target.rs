@@ -76,6 +76,13 @@ pub struct InstructionCodec {
     pub decoder: &'static str,
 }
 
+pub struct InstructionEntryRegisters {
+    pub pc: &'static str,
+    pub next_pc: &'static str,
+    pub reset_address: &'static str,
+    pub payload_addr: Option<u64>,
+}
+
 pub trait Target<B: BV>
 where
     Self: Sync,
@@ -93,6 +100,11 @@ where
     }
 
     fn reg_list(&self) -> Vec<String>;
+
+    /// 单指令入口的 PC、nextPC 与可选的回放载荷地址。
+    fn instruction_entry_registers(&self) -> Option<InstructionEntryRegisters> {
+        None
+    }
 
     /// 指令联合类型和汇编转换函数在 IR 中的编码名称。
     fn instruction_union(&self) -> &'static str {
@@ -549,7 +561,13 @@ where
         // pre_state 保存这些符号值，供执行路径结束后的 solve_pre_state 从模型中取回。
         let symtab = &shared_state.symtab;
         let mut assigned = HashSet::new();
+        let entry_registers = self.instruction_entry_registers();
         for reg_name_str in reg_names.into_iter() {
+            let is_pc = entry_registers.as_ref().is_some_and(|entry| reg_name_str == entry.pc);
+            let is_next_pc = entry_registers.as_ref().is_some_and(|entry| reg_name_str == entry.next_pc);
+            if (is_pc || is_next_pc) && !initial_state.iter().any(|entry| entry.name == reg_name_str) {
+                continue;
+            }
             // 某些目标配置可能列出了当前 IR 中不存在的寄存器；这种寄存器不参与本次执行。
             let Some(name) = symtab.get(&zencode::encode(&reg_name_str)) else { continue };
             // shared_state.registers 是寄存器类型表。名称存在但不在类型表中说明 IR 内部不变量被破坏。
@@ -557,6 +575,8 @@ where
                 shared_state.registers.get(&name).unwrap_or_else(|| panic!("防御性编程：{} 不是寄存器", reg_name_str));
             let recorded = if let Some(value) = fixed_prestate.get(&name) {
                 value.clone()
+            } else if is_pc {
+                regs.get_last_if_initialized(name).expect("应用入口 PC 初态约束前必须初始化 PC").clone()
             } else {
                 let resolved;
                 let ty = if matches!(ty, Ty::AnyBits) {
@@ -1013,13 +1033,11 @@ mod tests {
         assert_eq!(pa % rv64.page_size(), 0);
     }
 
-    fn expected_riscv_registers(with_pc: bool) -> Vec<String> {
+    fn expected_riscv_registers() -> Vec<String> {
         let mut expected: Vec<_> = (1..32).map(|n| format!("x{n}")).collect();
         expected.extend((0..32).map(|n| format!("f{n}")));
         expected.extend((0..32).map(|n| format!("vr{n}")));
-        if with_pc {
-            expected.push("PC".into());
-        }
+        expected.extend(["PC".into(), "nextPC".into()]);
         expected.extend(
             [
                 "cur_privilege",
@@ -1055,17 +1073,13 @@ mod tests {
         for register_name in ["x1", "f32", "f100", "fx", "fr", "fcsr", "vlx"] {
             assert!(!target.must_output_register(register_name), "{} 不应是必输出寄存器", register_name);
         }
-        // fd92696 起 reg_list 即 setup_pre_state 的待符号化集合：
-        // x0（恒零）与 PC（取指驱动）不符号化，排除逻辑在数据源完成
-        assert_eq!(["vl", "vstart", "vtype", "vcsr"], ["vl", "vstart", "vtype", "vcsr"]);
-        // reg_list 是主动符号化的状态清单；固定的 x0 与入口 PC 不在其中。
-        assert_eq!(target.reg_list(), expected_riscv_registers(false), "RV64 前态所用的完整寄存器清单及顺序");
+        assert_eq!(target.reg_list(), expected_riscv_registers(), "RV64 前态所用的完整寄存器清单及顺序");
     }
 
     #[test]
     fn riscv_state_registers_include_fcsr() {
-        assert_eq!(rv64().reg_list().get(97).map(String::as_str), Some("fcsr"), "RV64 清单中的 fcsr 位置");
-        assert_eq!(rv32().reg_list().get(98).map(String::as_str), Some("fcsr"), "RV32 清单中的 fcsr 位置");
+        assert_eq!(rv64().reg_list().get(99).map(String::as_str), Some("fcsr"), "RV64 清单中的 fcsr 位置");
+        assert_eq!(rv32().reg_list().get(99).map(String::as_str), Some("fcsr"), "RV32 清单中的 fcsr 位置");
     }
 
     #[test]
@@ -1152,7 +1166,7 @@ mod tests {
         assert_eq!(target.xlen_name(), "rv32");
         assert!(!target.must_output_register("vl"));
         assert!(!target.must_output_register("f0"));
-        assert_eq!(target.reg_list(), expected_riscv_registers(true), "RV32 完整寄存器清单及顺序");
+        assert_eq!(target.reg_list(), expected_riscv_registers(), "RV32 完整寄存器清单及顺序");
     }
 
     #[test]
@@ -1265,7 +1279,7 @@ mod tests {
         let fcsr_name_text = zencode::encode("fcsr");
         let fcsr_name = symtab.intern(&fcsr_name_text);
         let mut target = rv64();
-        target.pre_state.insert(fcsr_name, Val::I64(1));
+        target.pre_state.insert(fcsr_name, Val::List(vec![Val::Unit]));
         let shared_state = SharedState::empty(symtab);
         assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
         let mut model = Model::new(&solver);
