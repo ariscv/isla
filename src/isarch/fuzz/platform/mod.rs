@@ -8,8 +8,8 @@ pub use observation::{DifftestObservation, MismatchVerdict, SideObservation, Sid
 pub(super) use runners::xiangshan::legacy;
 pub use runners::{PlatformRunner, RegisteredRunner};
 
-use self::runners::{build_elf, BuildTools};
-use super::{difftest::cancelled_requested, io};
+use self::runners::{build_elf, BuildTools, ExecutionRequest, ExecutionResult};
+use super::{difftest::cancelled_requested, io, FeedbackSelection};
 use crate::isarch::isa::{riscv::Riscv64Isa, Isa, LowerError};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
@@ -164,7 +164,18 @@ impl Platform {
         self.manifest.as_ref().expect("统一平台必须带有运行快照")
     }
 
-    pub fn run_case(&self, output: &Path, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
+    pub(super) fn supported_feedback(&self) -> Vec<&'static str> {
+        self.runner.supported_feedback()
+    }
+
+    pub fn run_case(
+        &self,
+        output: &Path,
+        index: usize,
+        sample: &Sample,
+        stop: &AtomicBool,
+        feedback: &FeedbackSelection,
+    ) -> ExecutionResult {
         std::fs::create_dir_all(output).unwrap();
         let directory = output.join(format!("input-{index:06}"));
         std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
@@ -184,9 +195,10 @@ impl Platform {
                 ("reason".into(), json!(reason)),
                 ("elf_sha256".into(), Value::Null),
             ]);
-            serde_json::to_value(observation).expect("观测必须能写成 JSON")
+            ExecutionResult::new(index, observation)
         };
-        let result = if stop.load(Ordering::SeqCst) || cancelled_requested() {
+        let cancelled = || stop.load(Ordering::SeqCst) || cancelled_requested();
+        let result = if cancelled() {
             failure("cancelled", "批次已取消".into())
         } else {
             match self.isa.lower(sample) {
@@ -195,18 +207,28 @@ impl Platform {
                 Ok(case) => {
                     let run = || {
                         let prepared = self.runner.emit_case(&case)?;
-                        let artifact = build_elf(&prepared, &self.tools, &directory)?;
+                        let artifact = build_elf(&prepared, &self.tools, &directory, Some(stop))?;
+                        if cancelled() {
+                            return Err("cancelled".into());
+                        }
                         self.runner.verify_elf(&artifact)?;
-                        self.runner.execute(sample, &case, &artifact, &directory, stop)
+                        Ok(self.runner.execute(
+                            sample,
+                            &case,
+                            &artifact,
+                            &directory,
+                            ExecutionRequest { submit_index: index, stop, feedback },
+                        ))
                     };
                     match run() {
-                        Ok(result) => serde_json::to_value(result.observation).expect("观测必须能写成 JSON"),
+                        Ok(result) => result,
+                        Err(reason) if reason == "cancelled" => failure("cancelled", "ELF 构建已取消".into()),
                         Err(reason) => failure("worker-error", reason),
                     }
                 }
             }
         };
-        io::write_json(&directory.join("result.json"), &result);
+        io::write_json(&directory.join("result.json"), &result.observation);
         result
     }
 }

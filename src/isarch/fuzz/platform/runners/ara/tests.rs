@@ -1,5 +1,5 @@
 use super::*;
-use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform};
+use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform, FeedbackSelection};
 use crate::isarch::isa::riscv::RiscvVectorState;
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
@@ -169,7 +169,7 @@ fn emits_and_verifies_the_shared_elf_layout() {
     assert!(prepared.linker.contains("ASSERT(. <= 0x80100000,"));
     assert_eq!(prepared.linker.matches("  .tohost ALIGN(16) : { *(.tohost) } :htif\n").count(), 1);
     let directory = work_dir("elf");
-    let linked = build_elf(&prepared, &platform.tools, &directory).unwrap();
+    let linked = build_elf(&prepared, &platform.tools, &directory, None).unwrap();
     assert_eq!(linked.symbols["_start"], 0x8000_0000);
     assert_eq!(linked.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(linked.symbols["after_test"], 0x8000_1004);
@@ -330,7 +330,7 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
         assert_eq!(prepared.assembly.matches(sequence).count(), 1);
     }
     let directory = work_dir("vector-elf");
-    let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory).unwrap();
+    let built = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &directory, None).unwrap();
     assert_eq!(built.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(runner.verify_elf(&built), Ok(()));
     for (flags, expected) in [
@@ -406,7 +406,18 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
         (vector_sample(2048, 0, 65), false, "other-failure", "unobserved", 65, "init-trap", Some("init-trap")),
     ];
     for (index, (sample, agree, bucket, side, code, outcome, reason)) in cases.into_iter().enumerate() {
-        let result = platform.run_case(&output, index, &sample, &AtomicBool::new(false));
+        let result = serde_json::to_value(
+            platform
+                .run_case(
+                    &output,
+                    index,
+                    &sample,
+                    &AtomicBool::new(false),
+                    &crate::isarch::fuzz::FeedbackSelection::None,
+                )
+                .observation,
+        )
+        .unwrap();
         assert_eq!(result["agree"], agree, "{result:#}");
         assert_eq!(result["bucket"], bucket, "{result:#}");
         assert_eq!(result["isla_consistent_side"], side);
@@ -473,7 +484,9 @@ fn ara_classify_rd_and_memory_mismatch_verdicts() {
         }
         let run = directory.join(index.to_string());
         fs::create_dir(&run).unwrap();
-        let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap();
+        let request =
+            ExecutionRequest { submit_index: index, stop: &AtomicBool::new(false), feedback: &FeedbackSelection::None };
+        let result = runner.execute(&sample, &case, &built, &run, request);
         let observation = serde_json::to_value(result.observation).unwrap();
         assert_eq!(observation["agree"], false);
         assert_eq!(observation["bucket"], bucket);
@@ -619,7 +632,7 @@ fn executes_and_compares_observed_outcomes() {
                 dut_log,
                 dut_code,
             ),
-            (&settings.reference.executable, "", ref_log, ref_code),
+            (&settings.reference.executable, "sleep 0.05\n", ref_log, ref_code),
         ] {
             let exit = if status == -15 { "kill -TERM $$".into() } else { format!("exit {status}") };
             std::fs::write(path, format!("#!/bin/sh\n{checks}printf '%s\\n' '{log}'\n{exit}\n")).unwrap();
@@ -628,7 +641,9 @@ fn executes_and_compares_observed_outcomes() {
         let run = directory.join(index.to_string());
         std::fs::create_dir(&run).unwrap();
         case.expected.cause = isla;
-        let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap().observation;
+        let request =
+            ExecutionRequest { submit_index: index, stop: &AtomicBool::new(false), feedback: &FeedbackSelection::None };
+        let result = runner.execute(&sample, &case, &built, &run, request).observation;
         let ara_command = json!([settings.dut.executable, "-c", "2000000", "-l", "ram,program.elf,elf"]);
         assert_eq!(result.evidence["dut"]["command"], ara_command);
         assert_eq!(result.evidence["command"], ara_command);
@@ -644,8 +659,11 @@ fn executes_and_compares_observed_outcomes() {
         assert_eq!(result.evidence["exit_code"], json!(exit_code));
         assert_eq!(result.evidence["signal"], json!(signal));
         assert_eq!(result.evidence["log_complete"], true);
-        assert_eq!(result.evidence["elapsed"].is_f64(), true);
-        assert_eq!(result.evidence["elapsed"], result.evidence["dut"]["elapsed"]);
+        let elapsed = result.evidence["elapsed"].as_f64().unwrap();
+        let dut_elapsed = result.evidence["dut"]["elapsed"].as_f64().unwrap();
+        let spike_elapsed = result.evidence["reference"]["elapsed"].as_f64().unwrap();
+        assert!(spike_elapsed >= 0.05);
+        assert!(elapsed >= dut_elapsed + spike_elapsed);
         assert_eq!(result.evidence["ara"], result.evidence["dut"]);
         assert_eq!(result.evidence["spike"], result.evidence["reference"]);
         assert_eq!(fs::read_to_string(run.join("ara/run.log")).unwrap(), format!("{dut_log}\n"));

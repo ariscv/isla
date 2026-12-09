@@ -79,6 +79,7 @@ fn golden_difftest_oracle_and_reports_exact() {
             raw["sample_id"] = json!(index);
             let mut sample = example_sample();
             sample.sample_id = index as u64;
+            sample.clause_id = "LOAD".into();
             let exception = if index == 3 { "E_Load_Addr_Align" } else { "E_Load_Page_Fault" };
             sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
             "tuple#%bv64_%union zExceptionType1":{"ctor":exception,"value":{"unit":true}}}}});
@@ -176,13 +177,13 @@ fn golden_difftest_oracle_and_reports_exact() {
         json!([
             {"key":{"isla_cause":13,"dut_cause":4,"ref_cause":13,"isla_consistent_side":"ref",
                 "known_rule":null,"leaf_level":0,"leaf_rsw60t59b_nonzero":false,"leaf_pa_region":"ram"},
-                "count":2,"filtered_samples":0,"representative":4},
+                "clause_id":"LOAD","count":2,"filtered_samples":0,"representative":4},
             {"key":{"isla_cause":13,"dut_cause":5,"ref_cause":13,"isla_consistent_side":"ref",
                 "known_rule":"xs_leaf_ppn_af_over_permission_pf","leaf_level":0,"leaf_rsw60t59b_nonzero":false,"leaf_pa_region":"ram"},
-                "count":2,"filtered_samples":1,"representative":1},
+                "clause_id":"LOAD","count":2,"filtered_samples":1,"representative":1},
             {"key":{"isla_cause":4,"dut_cause":5,"ref_cause":4,"isla_consistent_side":"ref",
                 "known_rule":"misaligned_access_fault_priority","leaf_level":0,"leaf_rsw60t59b_nonzero":false,"leaf_pa_region":"ram"},
-                "count":1,"filtered_samples":1,"representative":3},
+                "clause_id":"LOAD","count":1,"filtered_samples":1,"representative":3},
         ])
     );
     let groups = summary.remove("groups").unwrap();
@@ -194,7 +195,7 @@ fn golden_difftest_oracle_and_reports_exact() {
     assert_eq!(groups.len(), 5);
     assert_eq!(counts, BTreeMap::from([(1, 1), (2, 1), (3, 1), (4, 2), (6, 2)]));
     let duplicate_group = groups.iter().find(|group| group["representative"] == 4).unwrap();
-    let key = json!({"target_class":{"scenario_config_id":"黄金回归","path_signature":123,"guard_vector":"0"},
+    let key = json!({"target_class":{"scenario_config_id":"黄金回归","clause_id":"LOAD","path_signature":123,"guard_vector":"0"},
         "fields":["cause"],"phase":"execute","elf_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0001",
         "outcome":["dut!=ref","cause",13,4,13,null]});
     assert_eq!(duplicate_group, &json!({"key":key,"count":2,"representative":4}));
@@ -214,7 +215,7 @@ fn golden_difftest_oracle_and_reports_exact() {
     let coverage: Value = read_json(&path.join("coverage.json"));
     assert_eq!(
         coverage,
-        json!([{"scene":"黄金回归","identity":{"scenario_config_id":"黄金回归","path_signature":123,"guard_vector":"0"},
+        json!([{"scene":"黄金回归","identity":{"scenario_config_id":"黄金回归","clause_id":"LOAD","path_signature":123,"guard_vector":"0"},
         "path_signature":123,"class_id":0,"operators":{"given":8},"hit":true}])
     );
     let transitions: Value = read_json(&path.join("transitions.json"));

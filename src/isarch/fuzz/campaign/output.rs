@@ -1,0 +1,553 @@
+//! 流式发布 campaign 样本、差分证据与可重放的反馈记录。
+use super::{corpus, CampaignSchedule, ClassIdentity, CorpusEntry, Directory, Schedule, Submission};
+use crate::isarch::fuzz::{
+    feedback::{self, Feature, FeedbackSelection, FeedbackState},
+    io::{self, read_lines, write_json, JsonLines},
+    report::{self, ReportWriter},
+    Options, Oracle,
+};
+use crate::isarch::isa::Isa;
+use isla_lib::executor::samples::Sample;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    os::unix::fs::FileExt,
+    path::Path,
+    time::Instant,
+};
+
+#[derive(Default)]
+pub(super) struct DifftestResults {
+    executed: usize,
+    findings: usize,
+    groups: BTreeMap<String, Value>,
+    root_cause_groups: BTreeMap<String, Value>,
+    rewarded: BTreeSet<String>,
+    pub(super) rules: BTreeMap<String, usize>,
+    agree: usize,
+    infrastructure: usize,
+    pub(super) filtered: usize,
+    duplicate_unknown: usize,
+    allowed_mismatches: usize,
+    known_bugs: usize,
+    new_disagreements: usize,
+}
+
+impl DifftestResults {
+    pub(super) fn record_finding(&mut self, finding: &Value) {
+        self.findings += 1;
+        let category = finding["mismatch_category"].as_str().expect("三方判定缺少差分分类");
+        match category {
+            "allowed_mismatch" => self.allowed_mismatches += 1,
+            "known_bug" => self.known_bugs += 1,
+            "unknown" => (),
+            category => panic!("未知差分分类：{category}"),
+        }
+        if let Some(rule_id) = finding["rule_id"].as_str() {
+            *self.rules.entry(rule_id.into()).or_default() += 1;
+        }
+        if finding["filtered"] == true {
+            self.filtered += 1;
+        } else if category == "unknown" && finding["duplicate"] == true {
+            self.duplicate_unknown += 1;
+        }
+        self.infrastructure += usize::from(finding["infrastructure"] == true);
+    }
+
+    pub(super) fn write_summary(&self, output: &Path) {
+        write_json(
+            &output.join("findings-summary.json"),
+            &json!({"executed":self.executed,"agree":self.agree,"mismatch":self.findings-self.infrastructure,
+                "filtered":self.filtered,"duplicate_unknown":self.duplicate_unknown,
+                "allowed_mismatches":self.allowed_mismatches,"known_bugs":self.known_bugs,
+                "new_disagreements":self.new_disagreements,
+                "infrastructure_failures":self.infrastructure,"rule_counts":self.rules,
+                "groups":self.groups.values().collect::<Vec<_>>(),
+                "root_cause_groups":self.root_cause_groups.values().collect::<Vec<_>>() }),
+        );
+    }
+
+    fn classify(
+        &mut self,
+        isa: &dyn Isa,
+        raw: Value,
+        sample: &Value,
+        identity: &Value,
+        index: usize,
+    ) -> (Value, Option<Value>, bool) {
+        let observed = report::difftest_observation(&raw);
+        let expected = json!({"isla_cause":isa.expected_cause(&sample["result"])});
+        let finding = super::super::oracle::ThreeWayOracle.compare(&expected, &observed);
+        self.group(observed, finding, identity, index)
+    }
+
+    fn group(
+        &mut self,
+        mut observed: Value,
+        mut finding: Option<Value>,
+        identity: &Value,
+        index: usize,
+    ) -> (Value, Option<Value>, bool) {
+        self.executed += 1;
+        let mut new = false;
+        if let Some(finding) = &mut finding {
+            finding["sample_id"] = json!(index);
+            report::group_finding(&mut self.groups, finding, identity, index);
+            if finding["infrastructure"] != true {
+                let key = &observed["mismatch"]["root_cause_key"];
+                // 部分执行器提供一般失配分组。沿用该判定的字段和两侧结局作为根因依据。
+                let root = if key.is_object() { key } else { &observed["mismatch"]["group_key"] };
+                assert!(root.is_object(), "差分分歧必须带根因键");
+                let target = json!({"clause_id":identity["clause_id"],"root_cause":root});
+                let key = io::canonical_json(&target);
+                let group = self.root_cause_groups.entry(key.clone()).or_insert_with(|| {
+                    json!({"key":root,"clause_id":identity["clause_id"],"count":0,"filtered_samples":0,"representative":index})
+                });
+                group["count"] = json!(group["count"].as_u64().unwrap() + 1);
+                let filtered = finding["filtered"] == true;
+                group["filtered_samples"] = json!(group["filtered_samples"].as_u64().unwrap() + u64::from(filtered));
+                new = !filtered && finding["mismatch_category"] == "unknown" && self.rewarded.insert(key);
+                self.new_disagreements += usize::from(new);
+            }
+            observed["classification"] = finding["classification"].clone();
+            observed["duplicate_of"] = finding["duplicate_of"].clone();
+            self.record_finding(finding);
+        } else {
+            self.agree += 1;
+        }
+        (observed, finding, new)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct FeedbackRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample_id: Option<u64>,
+    // 从每份输出的原始字节位置重放，重复启动不会追加重复行。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rows: BTreeMap<String, (u64, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<Feature>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    points: Option<BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    perf: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    difftest: Option<RecordedFinding>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RecordedFinding {
+    index: usize,
+    identity: Value,
+    observation: Value,
+    finding: Option<Value>,
+}
+
+const JOURNAL: &str = "feedback-state.jsonl";
+const CORPUS: &str = "corpus.jsonl";
+const ADMISSIONS: &str = "corpus-added.jsonl";
+const STREAMS: &[&str] = &[
+    CORPUS,
+    ADMISSIONS,
+    "feedback-observations.jsonl",
+    "difftest-results.jsonl",
+    "findings.jsonl",
+    "hardware-timing.jsonl",
+    "schedule-scores.jsonl",
+];
+
+pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
+    let journal = source.join(JOURNAL);
+    io::repair_jsonl(&journal, true);
+    for name in STREAMS.iter().chain(report::STREAMS) {
+        io::repair_jsonl(&source.join(name), false);
+    }
+    let mut committed = BTreeSet::new();
+    let mut streams = BTreeMap::new();
+    for record in read_lines::<FeedbackRecord>(&journal) {
+        if let Some(id) = record.sample_id {
+            assert!(committed.insert(id), "提交日志重复记录样本 {id}");
+        } else {
+            assert!(record.rows.is_empty(), "提交日志缺少样本编号");
+        }
+        for (name, (offset, row)) in record.rows {
+            assert!(
+                STREAMS.contains(&name.as_str()) || report::STREAMS.contains(&name.as_str()),
+                "未知样本输出：{name}"
+            );
+            let path = source.join(&name);
+            let (reader, original_len, expected, writer) = streams.entry(name).or_insert_with(|| {
+                let reader = match File::open(&path) {
+                    Ok(file) => Some(file),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("打开 {} 失败：{error}", path.display()),
+                };
+                let len = reader.as_ref().map_or(0, |file| file.metadata().unwrap().len());
+                assert!(offset <= len, "{} 缺少提交前的历史数据", path.display());
+                (reader, len, offset, None::<JsonLines>)
+            });
+            assert_eq!(*expected, offset, "{} 提交位置不连续", path.display());
+            let end = offset + row.len() as u64 + 1;
+            if offset < *original_len {
+                let mut bytes = vec![0; row.len() + 1];
+                reader
+                    .as_ref()
+                    .unwrap()
+                    .read_exact_at(&mut bytes, offset)
+                    .unwrap_or_else(|error| panic!("{} 提交位置 {offset} 读取失败：{error}", path.display()));
+                assert!(
+                    bytes.last() == Some(&b'\n') && &bytes[..row.len()] == row.as_bytes(),
+                    "{} 提交位置 {offset} 与日志不符",
+                    path.display()
+                );
+            } else {
+                assert!(
+                    !row.contains('\n') && serde_json::from_str::<Value>(&row).is_ok(),
+                    "{} 提交位置 {offset} 的行损坏",
+                    path.display()
+                );
+                let writer = writer.get_or_insert_with(|| JsonLines::open(&path, true));
+                assert_eq!(writer.len(), offset, "{} 恢复位置不连续", path.display());
+                writer.record_text(&row);
+            }
+            *expected = end;
+        }
+    }
+    for (name, (_, original_len, expected, writer)) in streams {
+        assert!(original_len <= expected, "{name} 存在未记录的完整行");
+        if let Some(writer) = writer {
+            writer.sync();
+        }
+    }
+}
+
+pub(super) struct CampaignOutput<'a> {
+    isa: Option<&'a dyn Isa>,
+    directory: &'a Directory,
+    report: ReportWriter<'a>,
+    feedback: JsonLines,
+    streams: BTreeMap<&'static str, JsonLines>,
+    hardware: DifftestResults,
+    pub(super) completed: usize,
+    pub(super) certified: usize,
+}
+
+impl<'a> CampaignOutput<'a> {
+    pub(super) fn open(
+        options: &'a Options,
+        isa: Option<&'a dyn Isa>,
+        directory: &'a Directory,
+        corpus: &[Sample],
+        classes: &[ClassIdentity],
+        mut feedback: FeedbackState,
+        selection: &FeedbackSelection,
+        (source_dir, resume): (Option<&Path>, bool),
+    ) -> (Self, Schedule, Option<u64>) {
+        let admissions = source_dir.map(|source| read_lines::<Value>(&source.join(ADMISSIONS)).collect::<Vec<_>>());
+        let mut origins = BTreeMap::new();
+        if let Some(admissions) = &admissions {
+            for row in admissions {
+                let id = row["sample_id"].as_u64().expect("语料接纳缺少样本编号");
+                let origin = match row["origin"].as_str().unwrap() {
+                    "novel" => "novel",
+                    "known_bug_seed" => "known_bug_seed",
+                    value => panic!("未知语料来源：{value}"),
+                };
+                let input_id = row["input_id"].as_str().expect("语料接纳缺少语料标识");
+                assert!(origins.insert(id, (origin, input_id)).is_none(), "语料接纳重复记录样本 {id}");
+            }
+        }
+        let mut entries = classes.iter().map(|_| Vec::new()).collect::<Vec<_>>();
+        for sample in corpus {
+            let identity = directory.entry_identity(sample.sample_id);
+            let index = classes.binary_search(identity).unwrap();
+            if let Some(model) = feedback.model.as_mut() {
+                use feedback::FeedbackSource;
+                model.record(&feedback::extract(sample, identity, isa.expect("模型覆盖需要指令集实现")));
+            }
+            let (origin, input_id) = origins.get(&sample.sample_id).map_or_else(
+                || ("initial", format!("initial:{}", sample.sample_id)),
+                |&(origin, input_id)| (origin, input_id.to_owned()),
+            );
+            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin));
+        }
+        let mut state = Schedule::new(entries, feedback, selection != &FeedbackSelection::None, Instant::now());
+        let mut output = Self {
+            isa,
+            directory,
+            report: ReportWriter::new(options, isa, directory, resume),
+            feedback: JsonLines::open(&options.output.join(JOURNAL), resume),
+            streams: STREAMS
+                .iter()
+                .chain(report::STREAMS)
+                .filter(|&&name| resume || name != CORPUS)
+                .map(|&name| (name, JsonLines::open(&options.output.join(name), resume)))
+                .collect(),
+            hardware: DifftestResults {
+                rules: options
+                    .difftest
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(super::Selection::rule_ids)
+                    .map(|rule| (rule, 0))
+                    .collect(),
+                ..DifftestResults::default()
+            },
+            completed: 0,
+            certified: 0,
+        };
+
+        let mut journal_max = None;
+        let mut history_max = None;
+        if let Some(source) = source_dir {
+            if !resume {
+                for row in admissions.as_ref().unwrap() {
+                    output.streams.get_mut(ADMISSIONS).unwrap().record(row);
+                }
+                history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
+            }
+            for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
+                journal_max = journal_max.max(record.sample_id);
+                state.feedback.record(record.model.as_ref(), record.points.as_ref(), Some(&record.perf));
+                if let Some(saved) = &record.difftest {
+                    journal_max = journal_max.max(Some(saved.index as u64));
+                    let (_, finding, _) = output.hardware.group(
+                        saved.observation.clone(),
+                        saved.finding.clone(),
+                        &saved.identity,
+                        saved.index,
+                    );
+                    if !saved.identity.is_null() {
+                        let identity = serde_json::from_value(saved.identity.clone()).unwrap();
+                        if let Ok(index) = classes.binary_search(&identity) {
+                            update_class_findings(&mut state.findings[index], finding.as_ref());
+                        }
+                    }
+                }
+                if !resume {
+                    // 新目录导入语料和反馈状态，样本输出位置属于原目录。
+                    record.rows.clear();
+                    output.feedback.record(&record);
+                }
+            }
+        }
+        if !resume {
+            if history_max > journal_max {
+                output.feedback.record(&FeedbackRecord { sample_id: history_max, ..FeedbackRecord::default() });
+            }
+            output.feedback.sync();
+            output.streams[ADMISSIONS].sync();
+            let path = options.output.join(CORPUS);
+            let pending = io::temporary_path(&path);
+            io::write_lines(&pending, corpus);
+            File::open(&pending).unwrap().sync_data().unwrap();
+            std::fs::rename(pending, &path).expect("发布初始语料失败");
+            File::open(&options.output).unwrap().sync_all().unwrap();
+            output.streams.insert(CORPUS, JsonLines::open(&path, true));
+        }
+        // 历史记录恢复属于启动阶段，停滞计时从恢复完成后开始。
+        state.progress.last_progress = Instant::now();
+        (output, state, history_max.max(journal_max))
+    }
+
+    pub(super) fn record(
+        &mut self,
+        options: &Options,
+        classes: &[ClassIdentity],
+        schedule: &CampaignSchedule,
+        submission: Submission,
+        result: Option<super::ExecutionResult>,
+    ) {
+        let Submission { input, cluster_id, reservation } = submission;
+        let PreparedFields { model, points, perf, observed, finding, new_bug, cancelled } =
+            self.feedback_inputs(&input, result);
+        let index = input.sample.sample_id as usize;
+        let identity = input.judged.as_ref().map(|row| self.directory.identity(&options.scenario, row));
+        let actual_class = identity.as_ref().and_then(|class| classes.binary_search(class).ok());
+        let regression = finding.as_ref().is_some_and(|finding| {
+            finding["mismatch_category"] == "known_bug" && finding["known_bug_policy"] == "seed"
+        });
+        let known = finding.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug");
+        let finding_reward = new_bug && options.feedback != FeedbackSelection::None;
+        let can_admit = regression || (!known && (model.is_some() || points.is_some() || finding_reward));
+        let certified_sample =
+            input.certificate.as_ref().filter(|_| actual_class.is_some() && can_admit && !cancelled).map(|row| {
+                let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
+                let key = corpus::input_key(&sample);
+                (sample, key)
+            });
+
+        let (added, new_coverage, scores) = {
+            let mut state = schedule.state.lock().unwrap();
+            let new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
+            if let Some(class) = actual_class {
+                state.hits[class] += usize::from(!cancelled);
+                if !cancelled
+                    && state.weighted.is_none()
+                    && options.budget.is_some_and(|budget| state.hits[class] == budget.div_ceil(classes.len()))
+                {
+                    state.rounds.needs_refresh = true;
+                }
+                update_class_findings(&mut state.findings[class], finding.as_ref());
+            }
+            if let Some((parent, entry)) = input.parent_entry.filter(|_| input.judged.is_some() && !cancelled) {
+                let entry = &mut state.entries[parent][entry];
+                entry.children_executed += 1;
+                entry.children_novel_buckets += new_coverage;
+                entry.children_known_bugs += usize::from(known);
+                entry.children_new_disagreements += usize::from(new_bug);
+            }
+            let credible = !known && (new_coverage != 0 || finding_reward);
+            let added = actual_class.filter(|_| (regression || credible) && !cancelled).and_then(|class| {
+                let (sample, key) = certified_sample.as_ref().expect("新增语料必须先认证");
+                state.keys.insert(*key).then(|| {
+                    let origin = if regression { "known_bug_seed" } else { "novel" };
+                    let id = format!("mutant:{index}");
+                    state.entries[class].push(CorpusEntry::new(sample.clone(), id.clone(), origin));
+                    if options.control_percent < 100 {
+                        state.rounds.active[class] = true;
+                    }
+                    state.admitted += 1;
+                    (sample, id, origin)
+                })
+            });
+            if !cancelled {
+                state.rounds.complete(cluster_id);
+                state.progress.record(new_coverage != 0, new_bug, Instant::now());
+            }
+            let before = state.weighted.as_ref().map(|scheduler| scheduler.scores.clone());
+            state.update_scores(classes);
+            let scores = state
+                .weighted
+                .as_ref()
+                .filter(|scheduler| before.as_ref() != Some(&scheduler.scores))
+                .map(|scheduler| scheduler.scores.clone());
+            schedule.stop_if_ready(&state, options, classes);
+            (added, new_coverage, scores)
+        };
+
+        let mut rows = self.report.rows(&input.sample, &input.record, input.judged.as_ref());
+        if let Some((sample, id, origin)) = added {
+            rows.insert(CORPUS, json!(sample));
+            rows.insert(
+                ADMISSIONS,
+                json!({"sample_id":sample.sample_id,"identity":identity,"input_id":id,
+                "origin":origin,"parent":input.record["parent_corpus_entry"]}),
+            );
+        }
+        if let Some(certificate) = &input.certificate {
+            rows.insert("certified.jsonl", certificate.clone());
+        }
+        let summary = json!({"sample_id":index,"new_coverage":new_coverage,"new_bug":new_bug,
+            "novel":new_coverage != 0 || new_bug,"feature":model,"finding":finding,
+            "coverage_errors":observed.as_ref().map(|row| &row["coverage_errors"]),
+            "evidence":observed.as_ref().map(|row| &row["log"])});
+        rows.insert("observations.jsonl", summary.clone());
+        rows.insert("feedback-observations.jsonl", summary);
+        if let Some(scores) = scores {
+            rows.insert("schedule-scores.jsonl", json!({"begin":index,"scores":scores}));
+        }
+        if let Some(observed) = &observed {
+            let mut row = observed.clone();
+            row["sample"] = input.judged.as_ref().unwrap()["sample"].clone();
+            rows.insert("difftest-results.jsonl", row);
+            rows.insert(
+                "hardware-timing.jsonl",
+                json!({"sample_id":index,"wall_seconds":observed["elapsed"],"emu_seconds":observed["elapsed"],
+                "simulation_cycles":perf.get("simulation_cycles"),"hardware_cycles":perf.get("hardware_cycles"),
+                "known_rule":observed["mismatch"]["known_rule"]}),
+            );
+        }
+        if let Some(finding) = &finding {
+            rows.insert("findings.jsonl", finding.clone());
+        }
+        let record = FeedbackRecord {
+            sample_id: Some(input.sample.sample_id),
+            model,
+            points,
+            perf,
+            difftest: observed.map(|observation| RecordedFinding {
+                index,
+                observation,
+                finding,
+                identity: input.record["actual_identity"].clone(),
+            }),
+            rows: rows
+                .iter()
+                .map(|(&name, row)| (name.to_owned(), (self.streams[name].len(), serde_json::to_string(row).unwrap())))
+                .collect(),
+        };
+        self.feedback.record(&record);
+        self.feedback.sync();
+        for (name, (_, row)) in &record.rows {
+            self.streams.get_mut(name.as_str()).unwrap().record_text(row);
+        }
+        self.report.accumulate(&rows["ledger.jsonl"]);
+        self.completed += 1;
+        self.certified += usize::from(input.certificate.is_some());
+        drop(reservation);
+    }
+
+    fn feedback_inputs(&mut self, input: &super::Prepared, result: Option<super::ExecutionResult>) -> PreparedFields {
+        let Some(mut result) = result else {
+            return PreparedFields { model: input.feature.clone(), ..PreparedFields::default() };
+        };
+        let points = result.read_coverage();
+        let cancelled = result.observation.bucket == "cancelled";
+        let raw = serde_json::to_value(result.observation).unwrap();
+        let row = input.judged.as_ref().expect("差分执行必须有模型认证结果");
+        let (observed, finding, new_bug) = self.hardware.classify(
+            self.isa.expect("差分执行需要指令集实现"),
+            raw,
+            &row["sample"],
+            &input.record["actual_identity"],
+            result.submit_index,
+        );
+        let infra = cancelled || finding.as_ref().is_some_and(|finding| finding["infrastructure"] == true);
+        let model = input.feature.clone().filter(|_| {
+            !infra && finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true)
+        });
+        PreparedFields {
+            model,
+            points: points.filter(|_| !infra),
+            perf: if infra { BTreeMap::new() } else { result.perf_counters },
+            observed: Some(observed),
+            finding,
+            new_bug,
+            cancelled,
+        }
+    }
+
+    pub(super) fn finish(&self, options: &Options, selection: &FeedbackSelection, initial: &Value, state: &Schedule) {
+        self.report.finish();
+        self.hardware.write_summary(&options.output);
+        write_json(
+            &options.output.join("feedback-summary.json"),
+            &json!({
+                "selection":options.feedback,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
+                "corpus_added":state.admitted,"rounds":state.rounds.completed,
+            }),
+        );
+    }
+}
+
+#[derive(Default)]
+struct PreparedFields {
+    model: Option<Feature>,
+    points: Option<BTreeMap<String, u64>>,
+    perf: BTreeMap<String, u64>,
+    observed: Option<Value>,
+    finding: Option<Value>,
+    new_bug: bool,
+    cancelled: bool,
+}
+
+fn update_class_findings(state: &mut (bool, bool), finding: Option<&Value>) {
+    if let Some(finding) = finding.filter(|finding| finding["infrastructure"] != true) {
+        state.0 |= finding["filtered"] == true || finding["mismatch_category"] == "known_bug";
+        state.1 |= finding["filtered"] != true && finding["mismatch_category"] == "unknown";
+    }
+}

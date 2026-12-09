@@ -9,6 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 pub trait SampleCodec {
     fn lower(&self, sample: &Sample) -> Result<LoweredCase, LowerError>;
     fn expected_cause(&self, result: &Value) -> Option<u64>;
+
+    fn corpus_fixed_lists(&self) -> &[&str] {
+        &[]
+    }
+
+    fn corpus_ignored_registers(&self) -> &[&str] {
+        &[]
+    }
 }
 
 pub trait FeedbackExtractor {

@@ -144,10 +144,27 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
             .collect()
     };
     assert!(!files.is_empty(), "未找到历史 mutant 输入");
-    let source_parents: BTreeMap<_, _> = source_corpus
-        .iter()
-        .map(|sample| ((sample.path_signature, sample.class_id.unwrap()), sample.sample_id))
-        .collect();
+    let mut source_parents = BTreeMap::new();
+    for sample in source_corpus {
+        source_parents
+            .entry((sample.clause_id.as_str(), sample.path_signature, sample.class_id.unwrap()))
+            .or_insert(sample.sample_id);
+    }
+    let parent_id = |record: &Value| {
+        if let Some(id) = record["parent_sample_id"].as_u64() {
+            return id;
+        }
+        let path = record["parent_path_signature"].as_u64().unwrap();
+        let class = record["parent_class_id"].as_u64().unwrap() as usize;
+        if let Some(clause) = record["parent_clause_id"].as_str() {
+            return source_parents[&(clause, path, class)];
+        }
+        // 历史记录省略子句时，源语料必须能唯一定位该类。
+        let mut legacy = source_parents.iter().filter(|((_, signature, id), _)| *signature == path && *id == class);
+        let (_, sample_id) = legacy.next().expect("没有找到历史记录的父本");
+        assert!(legacy.next().is_none(), "多子句复用路径签名时，历史记录必须给出父本子句");
+        *sample_id
+    };
     let parents: BTreeMap<_, _> = corpus.iter().map(|sample| (sample.sample_id, sample)).collect();
     let records_by_id: BTreeMap<_, _> = records.iter().map(|r| (r["sample_id"].as_u64().unwrap(), r)).collect();
     assert_eq!(records_by_id.len(), records.len(), "mutant 编号重复");
@@ -159,10 +176,7 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
             let original: Value = serde_json::from_str(line).unwrap();
             let id = original["sample_id"].as_u64().unwrap();
             let record = records_by_id[&id];
-            let parent = parents[&source_parents[&(
-                record["parent_path_signature"].as_u64().unwrap(),
-                record["parent_class_id"].as_u64().unwrap() as usize,
-            )]];
+            let parent = parents[&parent_id(record)];
             let mut input = original.clone();
             let pre_missing = input["pre_registers"].get("fcsr").is_none();
             let isa_missing = input["isa_state"].get("fcsr").is_none();
@@ -192,8 +206,7 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
     let samples = records
         .iter()
         .map(|r| {
-            let parent = parents[&source_parents
-                [&(r["parent_path_signature"].as_u64().unwrap(), r["parent_class_id"].as_u64().unwrap() as usize)]];
+            let parent = parents[&parent_id(r)];
             mutator.mutate(
                 parent,
                 r,
@@ -202,11 +215,11 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
         })
         .collect();
     for record in &mut records {
-        let source_parent_id = source_parents[&(
-            record["parent_path_signature"].as_u64().unwrap(),
-            record["parent_class_id"].as_u64().unwrap() as usize,
-        )];
-        record["parent_class_id"] = json!(parents[&source_parent_id].class_id.unwrap());
+        let source_parent_id = parent_id(record);
+        let parent = parents[&source_parent_id];
+        record["parent_class_id"] = json!(parent.class_id.unwrap());
+        record["parent_clause_id"] = json!(parent.clause_id);
+        record["parent_sample_id"] = json!(source_parent_id);
     }
     let count = records.len();
     // 来源哈希原样保留在记录内，不用它们判定有效性。

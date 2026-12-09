@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 const CLOSING: i32 = -3;
 const INACTIVE: i32 = -2;
 const TIMEOUT: i32 = -1;
+const INTERNAL_ERROR: i32 = -3;
 const RUNNING: i32 = 0;
 static STATE: AtomicI32 = AtomicI32::new(INACTIVE);
 static NOTIFICATION: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
@@ -56,9 +57,14 @@ pub fn active() -> bool {
     !matches!(STATE.load(Ordering::Relaxed), INACTIVE | CLOSING)
 }
 
+pub fn cancel_internal() {
+    request(INTERNAL_ERROR);
+}
+
 pub fn reason() -> Option<&'static str> {
     match STATE.load(Ordering::SeqCst) {
         TIMEOUT => Some("program-timeout"),
+        INTERNAL_ERROR => Some("internal-error"),
         libc::SIGINT => Some("SIGINT"),
         libc::SIGTERM => Some("SIGTERM"),
         _ => None,

@@ -6,29 +6,30 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 impl DifftestExecutor {
-    pub(in crate::isarch::fuzz) fn with_mock_observations(
-        observations: Vec<Value>,
-    ) -> (Self, crossbeam::channel::Receiver<(usize, Sample)>) {
-        let (input, submissions) = crossbeam::channel::unbounded();
+    pub(in crate::isarch::fuzz) fn stub_batch(
+        count: usize,
+        run: impl Fn(usize, Sample) -> ExecutionResult + Send + 'static,
+    ) -> Self {
+        let (input, submitted) = crossbeam::channel::bounded(count);
         let (completed, output) = crossbeam::channel::unbounded();
-        for (index, observation) in observations.into_iter().enumerate() {
-            completed.send((index, observation)).unwrap();
-        }
-        // 预置完成队列，单执行槽始终先派发一个样本，再领取对应的模拟观测。
+        let worker = std::thread::spawn(move || {
+            let batch = submitted.iter().take(count).collect::<Vec<_>>();
+            assert_eq!(batch.len(), count);
+            for (index, sample) in batch.into_iter().rev() {
+                completed.send((index, Ok(run(index, sample)))).unwrap();
+            }
+        });
         let mut subreaper = 0;
         assert_eq!(unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper) }, 0);
-        (
-            Self {
-                input: Some(input),
-                output,
-                pending: 0,
-                stop: Arc::new(AtomicBool::new(false)),
-                workers: Vec::new(),
-                cancellation: CampaignCancellation::new(),
-                subreaper,
-            },
-            submissions,
-        )
+        Self {
+            input: Some(input),
+            output,
+            pending: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            workers: vec![worker],
+            cancellation: CampaignCancellation::new(),
+            subreaper,
+        }
     }
 }
 
@@ -379,7 +380,7 @@ fn native_profile_verification_fails_when_executor_is_created() {
         timeout: Some(5),
     };
 
-    let _executor = DifftestExecutor::new(config);
+    let _executor = DifftestExecutor::new(config, FeedbackSelection::None);
 }
 
 #[test]
@@ -988,9 +989,16 @@ with tarfile.open(p,'w:gz') as a:
         build_command: vec![],
         disassembly: String::new(),
     };
-    let probe =
-        super::host::run(&host, &HostSettings::from(&config), &built, &json!({}), &directory, &AtomicBool::new(false))
-            .unwrap();
+    let probe = super::host::run(
+        &host,
+        &HostSettings::from(&config),
+        &built,
+        &json!({}),
+        &directory,
+        &AtomicBool::new(false),
+        None,
+    )
+    .unwrap();
     assert_eq!(probe.outcome.code(), Some(0));
     assert_eq!(probe.elapsed, 1.2);
     assert_eq!(
@@ -1011,6 +1019,7 @@ with tarfile.open(p,'w:gz') as a:
             &json!({}),
             &cancelled,
             &AtomicBool::new(false),
+            None,
         )
         .unwrap();
         assert!(probe.outcome.cancelled);
@@ -1106,11 +1115,11 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
                 workers: 1,
                 timeout: Some(30),
             };
-            let mut executor = DifftestExecutor::new(config);
+            let mut executor = DifftestExecutor::new(config, FeedbackSelection::None);
             assert!(executor.submit_one(index, sample.clone()));
             let result = loop {
                 if let Some((_, result)) = executor.recv_timeout(std::time::Duration::from_secs(30)) {
-                    break result;
+                    break serde_json::to_value(result.unwrap().observation).unwrap();
                 }
             };
             drop(executor);
@@ -1140,4 +1149,103 @@ fn harness_return_ecall_is_not_the_payload_cause() {
     assert_eq!(actual["isla_consistent_side"], "both");
     assert_eq!(actual["dut_cause"], 0);
     assert_eq!(actual["ref_cause"], 0);
+}
+
+#[test]
+fn broken_coverage_keeps_dut_disagreement() {
+    let root = std::env::temp_dir().join(format!("test-broken-coverage-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("coverage.dat");
+    std::fs::write(&path, "COVERAGE-3\nC 'truncated").unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    let mut sample = parent.clone();
+    sample.sample_id = 1;
+    let mut packet = ExecutionResult::from_json(
+        1,
+        json!({"sample_id":1,"agree":false,"bucket":"dut!=ref",
+        "reason":"rd","mismatch":{"root_cause_key":{"reason":"rd"}}}),
+    );
+    packet.coverage_file = Some(path.clone());
+    super::super::campaign::tests::record_sample_feedback(
+        &root,
+        &parent,
+        vec![(sample, Some(packet))],
+        "verilator_cov".parse().unwrap(),
+    );
+    let row = super::super::io::read_lines::<Value>(&root.join("difftest-results.jsonl")).next().unwrap();
+    assert_eq!(row["classification"], "disagreement");
+    assert_eq!(row["bucket"], "dut!=ref");
+    assert_eq!(row["coverage_errors"], json!([{"path":path,"error":"覆盖文件末行不完整"}]));
+    let lineage: Value =
+        serde_json::from_reader(std::fs::File::open(root.join("corpus-lineage.json")).unwrap()).unwrap();
+    assert_eq!(lineage["origins"][0]["children_executed"], 1);
+    assert_eq!(lineage["origins"][0]["children_new_disagreements"], 1);
+    assert_eq!(path.exists(), false);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn known_bug_seed_admits_one_identical_input_without_new_coverage() {
+    let root = std::env::temp_dir().join(format!("test-known-seed-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    let cases = (1..=2)
+        .map(|index| {
+            let mut sample = parent.clone();
+            sample.sample_id = index as u64;
+            sample.pre_memory[0].value = Some(2);
+            let packet = ExecutionResult::from_json(
+                index,
+                json!({"sample_id":index,"agree":false,"bucket":"dut!=ref",
+            "reason":"rd","mismatch":{"category":"known_bug","policy":"seed","rule_id":"fixture",
+            "root_cause_key":{"rule_id":"fixture"}}}),
+            );
+            (sample, Some(packet))
+        })
+        .collect();
+    super::super::campaign::tests::record_sample_feedback(&root, &parent, cases, FeedbackSelection::None);
+    let corpus = super::super::io::read_lines::<Sample>(&root.join("corpus.jsonl"))
+        .map(|sample| sample.sample_id)
+        .collect::<Vec<_>>();
+    assert_eq!(corpus, [0, 1]);
+    let admissions = super::super::io::read_lines::<Value>(&root.join("corpus-added.jsonl")).collect::<Vec<_>>();
+    assert_eq!(admissions.len(), 1);
+    assert_eq!(admissions[0]["origin"], "known_bug_seed");
+    let coverage = super::super::io::read_lines::<Value>(&root.join("observations.jsonl"))
+        .map(|row| row["new_coverage"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(coverage, [0, 0]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pure_model_records_a_non_memory_sample_without_platform_lowering() {
+    let root = std::env::temp_dir().join(format!("test-model-feedback-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    parent.clause_id = "MRET".into();
+    parent.pre_registers = BTreeMap::from([
+        ("$instruction".into(), json!({"ctor":"MRET","value":{"unit":true}})),
+        ("cur_privilege".into(), json!({"enum":"Machine"})),
+    ]);
+    parent.result = json!({"ctor":"Retire_Success","value":{"unit":true}});
+    let mut sample = parent.clone();
+    sample.sample_id = 1;
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"User"}));
+    sample.result = json!({"ctor":"Illegal_Instruction","value":{"unit":true}});
+    super::super::campaign::tests::record_sample_feedback(
+        &root,
+        &parent,
+        vec![(sample, None)],
+        "model_semantic".parse().unwrap(),
+    );
+    let row = super::super::io::read_lines::<Value>(&root.join("observations.jsonl")).next().unwrap();
+    assert_eq!(row["sample_id"], 1);
+    assert_eq!(row["new_coverage"], 2);
+    assert_eq!(row["feature"]["buckets"], json!(["outcome:Illegal_Instruction", "privilege:User"]));
+    assert_eq!(super::super::io::read_lines::<Value>(&root.join("difftest-results.jsonl")).count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
 }
