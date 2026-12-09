@@ -24,7 +24,6 @@ const ULT: u32 = DeclKind::ULT as u32;
 const ULEQ: u32 = DeclKind::ULEQ as u32;
 const UGT: u32 = DeclKind::UGT as u32;
 const UGEQ: u32 = DeclKind::UGEQ as u32;
-const DOMAIN_LIMIT: usize = 16;
 
 struct Candidate {
     numeral: Z3_ast,
@@ -53,6 +52,7 @@ unsafe fn numeral_value(ctx: Z3_context, numeral: Z3_ast) -> BigUint {
 /// 只有每个析取分支都限制同一个自由符号时，才得到完整的候选上界。
 unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(Z3_ast, Domain)> {
     let mut pending = vec![(app, kind)];
+    let mut seen = AHashSet::new();
     let mut symbol = None;
     let mut numerals = Vec::new();
     while let Some((app, kind)) = pending.pop() {
@@ -60,10 +60,10 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
             return None;
         }
         if kind == OR {
-            let arity = Z3_get_app_num_args(ctx, app);
-            if numerals.len() + pending.len() + arity as usize > DOMAIN_LIMIT {
-                return None;
+            if !seen.insert(app) {
+                continue;
             }
+            let arity = Z3_get_app_num_args(ctx, app);
             for i in (0..arity).rev() {
                 if stopping() {
                     return None;
@@ -71,6 +71,9 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
                 pending.push(application(ctx, Z3_get_app_arg(ctx, app, i))?);
             }
         } else if kind == EQ {
+            if !seen.insert(app) {
+                continue;
+            }
             let (mut term, numeral, _) = bitvector_constant_operand(ctx, app)?;
             if let Some((extended, 0, hi)) = extract_bitfield(ctx, term) {
                 if let Some((extension, op)) = application(ctx, extended) {
@@ -142,9 +145,9 @@ fn intersect_domain(domains: &mut AHashMap<Z3_ast, Domain>, symbol: Z3_ast, boun
     let current = domains
         .entry(symbol)
         .and_modify(|known| {
-            known
-                .candidates
-                .retain(|candidate| bound.candidates.iter().any(|other| candidate.numeral == other.numeral));
+            known.candidates.retain(|candidate| {
+                bound.candidates.binary_search_by_key(&candidate.numeral, |other| other.numeral).is_ok()
+            });
             known.direct |= bound.direct;
         })
         .or_insert(bound);

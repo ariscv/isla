@@ -1148,6 +1148,50 @@ fn slice_queries_bound_shared_boolean_dag_once() {
 }
 
 #[test]
+fn budget_cleanup_guard_conflict_walks_deep_shared_dag() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let bit = solver.declare_const(Ty::Bool, info);
+    let mut term = bit;
+    for _ in 0..512 {
+        term = solver.define_const(And(Box::new(Var(term)), Box::new(Var(term))), info);
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    let reach = Var(term);
+    let guards = [Not(Box::new(Var(bit)))];
+    assert!(guard_conflict::contradiction(&prefix, &reach, &guards));
+    let reach = Or(Box::new(Var(term)), Box::new(Var(bit)));
+    assert!(guard_conflict::contradiction(&prefix, &reach, &guards));
+    assert!(!guard_conflict::contradiction(&prefix, &reach, &[Var(bit)]));
+}
+
+#[test]
+fn budget_cleanup_bound_index_classifies_deep_wide_mask() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let word = solver.declare_bitvector(320, info);
+    let other = solver.declare_bitvector(320, info);
+    let mask = Bits((0..320).map(|i| (276..=287).contains(&i)).collect());
+    let pred = Eq(Box::new(Bvand(Box::new(Var(word)), Box::new(mask))), Box::new(Bits(vec![false; 320])));
+    let mut node = solver.define_const(pred.clone(), info);
+    for _ in 0..128 {
+        node = solver.define_const(And(Box::new(Var(node)), Box::new(Var(node))), info);
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    for exp in [pred, Var(node)] {
+        let shape = bound_index::classify(&exp, &prefix, false);
+        assert_eq!(shape.default_bound(&Extract(287, 276, Box::new(Var(word))), &prefix), None);
+        assert_eq!(shape.default_bound(&Extract(287, 276, Box::new(Var(other))), &prefix), Some(None));
+    }
+}
+
+#[test]
 fn slice_queries_reuse_exact_prefix_and_refresh_on_assertion() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
