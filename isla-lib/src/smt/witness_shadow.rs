@@ -1194,6 +1194,42 @@ mod tests {
     }
 
     #[test]
+    fn premise_repair_propagates_guard_change_through_reverse_definitions() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let symbol = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let flag = declare(Ty::BitVec(8));
+        let mode = declare(Ty::BitVec(8));
+        let a = declare(Ty::Bool);
+        let b = declare(Ty::Bool);
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let no = Ast::mk_bool(&ctx, false);
+        let source = fixed_model(&ctx, &[(&flag, &bv(0)), (&mode, &bv(0)), (&a, &no), (&b, &no)]);
+        let target = flag.extract(4, 4).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+        let old_mode = mode.mk_eq(&bv(0));
+        let guard = mode.mk_eq(&bv(1));
+        let def_a = a.mk_eq(&target.mk_and(&old_mode));
+        let def_b = b.mk_eq(&target.mk_and(&a.mk_not()));
+        let root = guard.mk_and(&def_a).mk_and(&def_b).mk_and(&target);
+        let before = test_query_count();
+
+        unsafe {
+            let repaired = repair_compound(&root, source.model, target.z3_ast, true)
+                .expect("守卫改值后应按依赖重算逆序修补的布尔定义");
+            assert_eq!(evaluate_bool(&ctx, repaired.model, root.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, a.z3_ast, false), Some(false));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, b.z3_ast, false), Some(true));
+            let original = old_mode.mk_and(&flag.mk_eq(&bv(0))).mk_and(&a.mk_not()).mk_and(&b.mk_not());
+            assert_eq!(evaluate_bool(&ctx, source.model, original.z3_ast, false), Some(true));
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn repair_boolean_equality_preserves_missing_array() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -3659,7 +3695,7 @@ unsafe fn boolean_definition(ctx: &Context, term: Z3_ast, free: u32) -> Option<(
     }
 }
 
-/// 按断言顺序重算定义，使长依赖链共享一份候选模型和一次整式核验。
+/// 传播布尔定义，使长依赖链共享一份候选模型和一次整式核验。
 unsafe fn repair_boolean_definitions<'ctx>(
     root: &Ast<'ctx>,
     source: Z3_model,
@@ -3681,23 +3717,38 @@ unsafe fn update_boolean_definitions<'ctx>(
 ) -> Option<ModelCopy<'ctx>> {
     let z3 = ctx.z3_ctx;
     let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
-    let mut candidate: Option<ModelCopy<'ctx>> = None;
-    let yes = Ast::mk_bool(ctx, true);
-    let no = Ast::mk_bool(ctx, false);
+    let mut definitions = Vec::new();
     for &term in premises {
         if program_control::stopping() {
             return None;
         }
-        let Some((decl, expr)) = boolean_definition(ctx, term, free) else { continue };
-        let model = candidate.as_ref().map_or(source, |trial| trial.model);
-        let Some(value) = evaluate_bool(ctx, model, expr, false) else { continue };
-        let concrete = if value { &yes } else { &no };
-        if Z3_model_get_const_interp(z3, model, decl) != concrete.z3_ast {
-            let trial = candidate.get_or_insert_with(|| copy_model(ctx, source));
-            Z3_add_const_interp(z3, trial.model, decl, concrete.z3_ast);
+        definitions.extend(boolean_definition(ctx, term, free));
+    }
+    let mut candidate: Option<ModelCopy<'ctx>> = None;
+    let yes = Ast::mk_bool(ctx, true);
+    let no = Ast::mk_bool(ctx, false);
+    // 无环定义每轮至少稳定一层依赖，定义数足以覆盖最长链。
+    // 下一轮核对是否已达不动点，也避免在循环定义间反复改值。
+    for _ in 0..=definitions.len() {
+        let mut changed = false;
+        for &(decl, expr) in &definitions {
+            if program_control::stopping() {
+                return None;
+            }
+            let model = candidate.as_ref().map_or(source, |trial| trial.model);
+            let Some(value) = evaluate_bool(ctx, model, expr, false) else { continue };
+            let concrete = if value { &yes } else { &no };
+            if Z3_model_get_const_interp(z3, model, decl) != concrete.z3_ast {
+                let trial = candidate.get_or_insert_with(|| copy_model(ctx, source));
+                Z3_add_const_interp(z3, trial.model, decl, concrete.z3_ast);
+                changed = true;
+            }
+        }
+        if !changed {
+            return candidate;
         }
     }
-    candidate
+    None
 }
 
 /// 保留已试出的目标位，只翻转首个违例前提中相交排斥位段的剩余位。

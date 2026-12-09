@@ -25,6 +25,15 @@ fn simplify_assumptions(terms: &mut [Ast<'_>]) {
     }
 }
 
+fn split_bound<'ctx>(word: &Ast<'ctx>, shift: u32, upper: u64, strict: bool) -> Ast<'ctx> {
+    let width = word.bv_width().unwrap();
+    let high = word.extract(width - 1, shift).mk_eq(&Ast::mk_bv_u64(word.ctx, width - shift, 0));
+    let mut low = word.extract(shift - 1, 0);
+    assert!(low.simplify_native());
+    let bound = Ast::mk_bv_u64(word.ctx, shift, upper);
+    high.mk_and(&if strict { low.mk_bvult(&bound) } else { low.mk_bvule(&bound) })
+}
+
 #[test]
 fn refutes_negated_unsigned_bound_when_both_slices_are_asserted() {
     configure_tastic(Tactic::Qfaufbv);
@@ -82,18 +91,12 @@ fn refutes_inconsistent_rotated_bounds_with_a_finite_step() {
     let word = variable(&mut solver, 16);
     let step = variable(&mut solver, 16);
     let bv = |value| Ast::mk_bv_u64(&ctx, 16, value);
-    fn split<'ctx>(word: &Ast<'ctx>, shift: u32, upper: u64) -> Ast<'ctx> {
-        let high = word.extract(15, shift).mk_eq(&Ast::mk_bv_u64(word.ctx, 16 - shift, 0));
-        let mut low = word.extract(shift - 1, 0);
-        assert!(low.simplify_native());
-        high.mk_and(&low.mk_bvule(&Ast::mk_bv_u64(word.ctx, shift, upper)))
-    }
     let before = test_query_count();
     let upper = word.zero_extend(0).mk_bvule(&bv(0x4000));
     let step_bound = step.mk_eq(&bv(1)).mk_or(&step.mk_eq(&bv(2)));
     let advanced = word.mk_bvadd(&step);
-    let above_upper = split(&advanced, 15, 0x4000).mk_not();
-    let other_rotation = split(&word.mk_bvadd(&bv(0xc001)), 5, 15).mk_not();
+    let above_upper = split_bound(&advanced, 15, 0x4000, false).mk_not();
+    let other_rotation = split_bound(&word.mk_bvadd(&bv(0xc001)), 5, 15, false).mk_not();
     assert!(infer(&ctx, &[&upper, &step_bound, &above_upper, &other_rotation]).is_err());
     assert!(infer(&ctx, &[&step_bound, &above_upper, &other_rotation]).is_ok());
     assert!(infer(&ctx, &[&upper, &above_upper, &other_rotation]).is_ok());
@@ -101,9 +104,104 @@ fn refutes_inconsistent_rotated_bounds_with_a_finite_step() {
 
     // 同一组上界允许从模数末端绕到零，不能按整数区间排除。
     let at_end = word.mk_eq(&bv(0xffff));
-    let wrapped = split(&advanced, 2, 1);
+    let wrapped = split_bound(&advanced, 2, 1, false);
     assert!(infer(&ctx, &[&at_end, &step_bound, &wrapped]).is_ok());
     assert_eq!(test_query_count() - before, 0);
+}
+
+#[test]
+fn rotated_bound_keeps_the_witness_on_the_zero_side_of_the_wrap() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let word_sym = solver.declare_bitvector(16, info);
+    let word = solver.translate_exp(&Var(word_sym));
+    let upper = Bvule(Box::new(Var(word_sym)), Box::new(bits64(1, 16)));
+    let rotated = word.mk_bvadd(&Ast::mk_bv_u64(&ctx, 16, 0xffff));
+    let goal = split_bound(&rotated, 2, 1, true);
+    let before = test_query_count();
+
+    assert!(infer(&ctx, &[&solver.translate_exp(&upper), &goal]).is_ok());
+    assert_eq!(test_query_count() - before, 0);
+    solver.assert(upper);
+    let advanced = Bvadd(Box::new(Var(word_sym)), Box::new(bits64(0xffff, 16)));
+    let target = Bvult(Box::new(advanced), Box::new(bits64(1, 16)));
+    assert_eq!(solver.check_sat_with_for_bool(&target, info), Sat);
+    assert_eq!(Model::new(&solver).get_var(word_sym).unwrap().unwrap_exp(), bits64(1, 16));
+}
+
+#[test]
+fn rotated_bounds_refute_zero_and_all_ones_steps_without_native_check() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for value in [0, 0xffff] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let word_sym = solver.declare_bitvector(16, info);
+        let step_sym = solver.declare_bitvector(16, info);
+        let word = solver.translate_exp(&Var(word_sym));
+        let step = solver.translate_exp(&Var(step_sym));
+        let lower = Not(Box::new(Bvult(Box::new(Var(word_sym)), Box::new(bits64(0x8000, 16)))));
+        let fixed_step = Eq(Box::new(Var(step_sym)), Box::new(bits64(value, 16)));
+        let goal = split_bound(&word.mk_bvadd(&step), 15, 0x4000, false);
+        let before = test_query_count();
+
+        let premises = [&solver.translate_exp(&lower), &solver.translate_exp(&fixed_step)];
+        assert!(infer(&ctx, &[premises[0], premises[1], &goal]).is_err(), "步长 {value:#06x}");
+        solver.assert(lower);
+        solver.assert(fixed_step);
+        let advanced = Bvadd(Box::new(Var(word_sym)), Box::new(Var(step_sym)));
+        let target = Bvule(Box::new(advanced), Box::new(bits64(0x4000, 16)));
+        assert_eq!(solver.check_sat_with_for_bool(&target, info), Unsat, "步长 {value:#06x}");
+        assert_eq!(test_query_count() - before, 0, "步长 {value:#06x}");
+    }
+}
+
+#[test]
+fn rotated_bounds_handle_a_128_bit_difference_across_the_sign_boundary() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let word_sym = solver.declare_bitvector(128, info);
+    let step_sym = solver.declare_bitvector(128, info);
+    let bits = |value: u128| Bits((0..128).map(|bit| value & (1 << bit) != 0).collect());
+    let max = i128::MAX as u128;
+    let step_is = |value| Box::new(Eq(Box::new(Var(step_sym)), Box::new(bits(value))));
+    let extremes = Or(step_is(max), step_is(max + 1));
+    let adjacent = Or(step_is(max + 1), step_is(max + 2));
+    let upper = Bvule(Box::new(Var(word_sym)), Box::new(bits(max)));
+    let rotated = Bvsub(Box::new(Var(word_sym)), Box::new(Var(step_sym)));
+    let goal = split_bound(&solver.translate_exp(&rotated), 2, 1, true);
+    let upper_ast = solver.translate_exp(&upper);
+    let infer_step = |domain| infer(&ctx, &[&upper_ast, &solver.translate_exp(domain), &goal]);
+    let before = test_query_count();
+
+    // 跨越符号边界时，差值区间的跨度是 u128::MAX；word = step = i128::MAX 仍是见证。
+    assert!(infer_step(&extremes).is_ok());
+    // 两个候选都落在符号边界的高位一侧时，不可能令旋转值为零。
+    assert!(infer_step(&adjacent).is_err());
+    assert_eq!(test_query_count() - before, 0);
+
+    solver.assert(upper);
+    let transaction = solver.start_transaction();
+    solver.assert(adjacent);
+    let target = Bvule(Box::new(rotated.clone()), Box::new(bits64(0x4000, 128)));
+    assert_eq!(solver.check_sat_with_for_bool(&target, info), Unsat);
+    assert_eq!(test_query_count() - before, 0);
+    solver.rollback_transaction(transaction);
+
+    solver.assert(extremes);
+    let target = Bvult(Box::new(rotated), Box::new(bits64(1, 128)));
+    assert_eq!(solver.check_sat_with_for_bool(&target, info), Sat);
+    assert_eq!(Model::new(&solver).get_var(word_sym).unwrap().unwrap_exp(), bits(max));
 }
 
 #[test]
