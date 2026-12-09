@@ -52,6 +52,7 @@ enum Body {
     Loop,
     ErrorLeaf,
     ErrorInB,
+    ErrorInBWithInitials { overlap: bool },
     WriteThenError,
 }
 
@@ -75,6 +76,10 @@ fn diamond_case(
     let input = shared.symtab.intern("zarm_input");
     shared.registers.insert(input, Ty::Bool);
     let third = test_name(9015);
+    let a_initial = shared.symtab.intern("zouter_initial");
+    let b_initial = shared.symtab.intern("zinner_initial");
+    let error_value = test_name(9021);
+    let initial_read = |dest, reg| Instr::Copy(Loc::Id(dest), Exp::Id(reg), info());
     let b_result = Exp::Call(Op::Or, vec![Exp::Id(input), Exp::Id(flag)]);
     let b = if !matches!(body, Body::Inline | Body::SiblingReuse) {
         let counter = shared.symtab.intern("zscan_index");
@@ -126,6 +131,14 @@ fn diamond_case(
                 } else {
                     set(b_result)
                 },
+                Instr::End,
+            ],
+            Body::ErrorInBWithInitials { overlap } => vec![
+                Instr::Jump(Exp::Id(input), 3, info()),
+                initial_read(scratch, if overlap { a_initial } else { b_initial }),
+                Instr::Goto(4),
+                Instr::Copy(Loc::Id(scratch), Exp::Unit, info()),
+                Instr::PrimopUnary(Loc::Id(RETURN), primop::not_bool::<B64>, Exp::Id(error_value), info()),
                 Instr::End,
             ],
             Body::WriteThenError => vec![
@@ -231,6 +244,10 @@ fn diamond_case(
             Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         ]);
     }
+    if matches!(body, Body::ErrorInBWithInitials { .. }) {
+        code[2] = Instr::Goto(5);
+        code.insert(3, initial_read(test_name(9020), a_initial));
+    }
     code.push(Instr::End);
     let mut frame = make_frame(code);
     let third_sym = matches!(body, Body::ThreeLevels | Body::ThreeLevelsAssert | Body::OverwrittenDiamond)
@@ -240,6 +257,14 @@ fn diamond_case(
     }
     frame.vars_mut().insert(flag, UVal::Init(Val::Symbolic(c)));
     frame.regs_mut().insert(input, false, UVal::Init(Val::Symbolic(x)));
+    if matches!(body, Body::ErrorInBWithInitials { .. }) {
+        shared.registers.insert(a_initial, Ty::Bool);
+        shared.registers.insert(b_initial, Ty::Bool);
+        frame.regs_mut().insert(a_initial, false, UVal::Uninit(&Ty::Bool));
+        frame.regs_mut().insert(b_initial, false, UVal::Uninit(&Ty::Bool));
+        frame.vars_mut().insert(test_name(9020), UVal::Init(Val::Unit));
+        frame.lets_mut().insert(error_value, UVal::Init(Val::Guarded(x, Box::new((Val::Bool(false), Val::I128(1))))));
+    }
     if body == Body::WriteThenError {
         frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::new());
         crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
@@ -251,11 +276,48 @@ fn diamond_case(
         let (value, frame) = match result {
             Ok((Run::Finished(value), frame)) => (value, frame),
             Err((ExecError::Type(..), frame))
-                if matches!(body, Body::ErrorLeaf | Body::ErrorInB | Body::WriteThenError) =>
+                if matches!(
+                    body,
+                    Body::ErrorLeaf | Body::ErrorInB | Body::ErrorInBWithInitials { .. } | Body::WriteThenError
+                ) =>
             {
-                assert!(frame.arm_error().is_none());
+                if matches!(body, Body::ErrorInBWithInitials { .. }) {
+                    assert!(matches!(frame.arm_error(), Some(ExecError::Type(..))));
+                } else {
+                    assert!(frame.arm_error().is_none());
+                }
                 if body == Body::WriteThenError {
                     assert_eq!(solver.trace().events_with_guards_rev().filter(|(e, _)| e.is_memory_write()).count(), 1);
+                }
+                if let Body::ErrorInBWithInitials { overlap } = body {
+                    let a = frame.regs().get_last_if_initialized(a_initial).expect("错误叶必须复用 A 提升的初值");
+                    let read = if overlap { a_initial } else { b_initial };
+                    let value = frame.regs().get_last_if_initialized(read).unwrap();
+                    let reads = solver
+                        .trace()
+                        .events_with_guards_rev()
+                        .filter_map(|(event, _)| match event {
+                            Event::ReadReg(reg, _, value) if [a_initial, b_initial].contains(reg) => {
+                                Some((*reg, value))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(reads, [(read, value)], "错误叶只交付本臂的寄存器读取");
+                    for initial in [a, value] {
+                        let formula = smt_value(initial, info()).unwrap();
+                        assert!(solver.check_sat_with(&formula, info()).is_sat().unwrap());
+                        assert!(solver.check_sat_with(&smtlib::Exp::Not(Box::new(formula)), info()).is_sat().unwrap());
+                    }
+                    let same = smtlib::Exp::Eq(
+                        Box::new(smt_value(a, info()).unwrap()),
+                        Box::new(smt_value(value, info()).unwrap()),
+                    );
+                    assert_eq!(
+                        solver.check_sat_with(&smtlib::Exp::Not(Box::new(same)), info()).is_unsat().unwrap(),
+                        overlap,
+                        "只有同一寄存器的初值必须相等"
+                    );
                 }
                 // 单独收集错误叶的输入域，约定其观察值为 true。
                 (Val::Bool(true), frame)
@@ -658,16 +720,10 @@ fn serial_retry_paths_zero_duplicate_effects() {
     crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
     use region_merge_tests::input;
     let set_ret = |value| Instr::Copy(Loc::Id(RETURN), Exp::Bool(value), info());
-    for (case, a, remote_retry, merge_concrete_values) in [
-        (
-            "提升未初始化寄存器",
-            vec![
-                Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Id(test_name(UNINITIALIZED_REG)), info()),
-                set_ret(true),
-            ],
-            false,
-            true,
-        ),
+    let initial = || Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Id(test_name(UNINITIALIZED_REG)), info());
+    for (case, a, remote_retry, overlap, merge_concrete_values, imported) in [
+        ("A 提升 B 未访问的寄存器", vec![initial(), set_ret(true)], false, false, true, true),
+        ("两臂读取同一未初始化寄存器", vec![initial(), set_ret(true)], false, true, true, false),
         (
             "A 交付多片",
             vec![
@@ -679,8 +735,10 @@ fn serial_retry_paths_zero_duplicate_effects() {
             ],
             false,
             false,
+            false,
+            true,
         ),
-        ("B 主动要求重试", vec![set_ret(true)], true, true),
+        ("B 主动要求重试", vec![set_ret(true)], true, false, true, false),
     ] {
         let b_op = if remote_retry {
             Instr::PrimopBinary(
@@ -690,6 +748,8 @@ fn serial_retry_paths_zero_duplicate_effects() {
                 Exp::Id(test_name(RETRY_LEN)),
                 info(),
             )
+        } else if overlap {
+            initial()
         } else {
             Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Unit, info())
         };
@@ -712,18 +772,37 @@ fn serial_retry_paths_zero_duplicate_effects() {
         code.extend(a);
         code.extend([Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Unit, info()), Instr::End]);
         let observe_claim = wait_for_arm_claim();
+        let (ready, wait_ready) = std::sync::mpsc::channel();
+        let (proceed, wait_proceed) = std::sync::mpsc::channel();
+        let (wait_ready, wait_proceed) = (Mutex::new(wait_ready), Mutex::new(wait_proceed));
         let points = Arc::new(Mutex::new(Vec::new()));
         let log = points.clone();
         let hook = Arc::new(move |point: &str| {
             observe_claim(point);
             log.lock().unwrap().push(point.to_owned());
+            if overlap {
+                match point {
+                    "before_delivery" => {
+                        ready.send(()).unwrap();
+                        wait_proceed.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    "a_join" => wait_ready.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap(),
+                    "waiting" | "serial_retry" => {
+                        let _ = proceed.send(());
+                    }
+                    _ => (),
+                }
+            }
             Ok(())
         });
         let (observed, stats) = run_arm_effects(code, 2, merge_concrete_values, Some(hook));
         let points = points.lock().unwrap();
-        for (point, count) in
-            [("worker_claimed", 1), ("serial_retry", 1), ("waiting", usize::from(remote_retry)), ("imported", 0)]
-        {
+        for (point, count) in [
+            ("worker_claimed", 1),
+            ("serial_retry", usize::from(!imported)),
+            ("waiting", usize::from(imported || remote_retry)),
+            ("imported", usize::from(imported)),
+        ] {
             assert_eq!(points.iter().filter(|p| *p == point).count(), count, "{case}：{points:?}；{stats}");
         }
         assert_eq!(
@@ -746,42 +825,81 @@ fn serial_retry_paths_zero_duplicate_effects() {
 }
 
 #[test]
-fn remote_dead_arm_discards_effects_without_leak() {
+fn remote_error_survives_independent_entry_promotion() {
+    use crate::error::SmtError;
     let code = vec![
-        Instr::Jump(region_merge_tests::input(0), 6, info()),
-        write_test_register(true),
-        write_test_memory(0xd3),
-        Instr::PrimopUnary(Loc::Id(test_name(EFFECT_TMP)), primop::assume::<B64>, Exp::Bool(false), info()),
+        Instr::Jump(region_merge_tests::input(0), 3, info()),
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
-        Instr::Goto(8),
-        write_test_memory(0xa3),
-        Instr::Copy(Loc::Id(RETURN), region_merge_tests::input(1), info()),
+        Instr::Goto(5),
+        Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Id(test_name(UNINITIALIZED_REG)), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    let baseline = run_arm_effects(code.clone(), 1, true, None).0;
-    let observe_claim = wait_for_arm_claim();
-    let points = Arc::new(Mutex::new(Vec::new()));
-    let log = points.clone();
-    let hook = Arc::new(move |point: &str| {
-        observe_claim(point);
-        log.lock().unwrap().push(point.to_owned());
-        Ok(())
-    });
-    let (observed, _) = run_arm_effects(code, 2, true, Some(hook));
-    let points = points.lock().unwrap();
-    for (point, count) in [("worker_claimed", 1), ("imported", 1), ("serial_retry", 0)] {
-        assert_eq!(points.iter().filter(|p| *p == point).count(), count, "{points:?}");
+    for error in [ExecError::Timeout, ExecError::Smt(SmtError::NoSmt { reason: "测试查询", source_loc: info() })] {
+        let observe_claim = wait_for_arm_claim();
+        let points = Arc::new(Mutex::new(Vec::new()));
+        let log = points.clone();
+        let hook = Arc::new(move |point: &str| {
+            observe_claim(point);
+            log.lock().unwrap().push(point.to_owned());
+            if point == "context" {
+                return Err(error.clone());
+            }
+            Ok(())
+        });
+        let (observed, stats) = run_arm_effects(code.clone(), 2, true, Some(hook));
+        let points = points.lock().unwrap();
+        assert_eq!(points.iter().filter(|p| *p == "failed").count(), 1, "{points:?}");
+        assert!(!points.iter().any(|p| p == "serial_retry" || p == "imported"), "{points:?}；{stats}");
+        assert_eq!(observed.len(), 4);
     }
-    assert_eq!(observed, baseline);
-    assert_eq!(
-        observed,
-        [false, true].map(|b| ArmEffects {
-            input: (true, b),
-            returned: Some(ArmReturn::Bool(b)),
-            register: false,
-            writes: vec![VisibleWrite::Memory(0x1000, 0xa3)],
-        })
-    );
+}
+
+#[test]
+fn remote_dead_arm_discards_effects_without_leak() {
+    for overlap in [false, true] {
+        let read = |name| Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Id(test_name(name)), info());
+        let b_read = if overlap { read(UNINITIALIZED_REG) } else { Instr::Goto(4) };
+        let code = vec![
+            Instr::Jump(region_merge_tests::input(0), 7, info()),
+            write_test_register(true),
+            write_test_memory(0xd3),
+            b_read,
+            Instr::PrimopUnary(Loc::Id(test_name(EFFECT_TMP)), primop::assume::<B64>, Exp::Bool(false), info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(10),
+            write_test_memory(0xa3),
+            read(UNINITIALIZED_REG),
+            Instr::Copy(Loc::Id(RETURN), region_merge_tests::input(1), info()),
+            Instr::End,
+        ];
+        let baseline = run_arm_effects(code.clone(), 1, true, None).0;
+        let observe_claim = wait_for_arm_claim();
+        let points = Arc::new(Mutex::new(Vec::new()));
+        let log = points.clone();
+        let hook = Arc::new(move |point: &str| {
+            observe_claim(point);
+            log.lock().unwrap().push(point.to_owned());
+            Ok(())
+        });
+        let (observed, _) = run_arm_effects(code, 2, true, Some(hook));
+        let points = points.lock().unwrap();
+        for (point, count) in
+            [("worker_claimed", 1), ("imported", usize::from(!overlap)), ("serial_retry", usize::from(overlap))]
+        {
+            assert_eq!(points.iter().filter(|p| *p == point).count(), count, "{points:?}");
+        }
+        assert_eq!(observed, baseline);
+        assert_eq!(
+            observed,
+            [false, true].map(|b| ArmEffects {
+                input: (true, b),
+                returned: Some(ArmReturn::Bool(b)),
+                register: false,
+                writes: vec![VisibleWrite::Memory(0x1000, 0xa3)],
+            })
+        );
+    }
 }
 
 #[test]
@@ -1594,6 +1712,36 @@ fn region_arm_nested_execution_errors_reach_the_caller() {
         let error = output.iter().filter(|row| row.results == BTreeSet::from([error_input])).count();
         assert_eq!(error, 1, "{output:?}");
         assert_eq!(output.iter().map(|row| row.results.len()).sum::<usize>(), 4, "{output:?}");
+    }
+}
+
+#[test]
+fn region_arm_nested_error_leaf_reuses_or_retries_register_initials() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::region_arm_nested_error_leaf_reuses_or_retries_register_initials"
+    )) {
+        return;
+    }
+    for overlap in [false, true] {
+        let observe_claim = wait_for_arm_claim();
+        let points = Arc::new(Mutex::new(Vec::new()));
+        let log = points.clone();
+        let hook = Arc::new(move |point: &str| {
+            observe_claim(point);
+            log.lock().unwrap().push(point.to_owned());
+            Ok(())
+        });
+        let (out, _) = diamond_case(4, Some(hook), Body::ErrorInBWithInitials { overlap }, None);
+        let points = points.lock().unwrap();
+        assert_eq!(points.iter().filter(|p| *p == "serial_retry").count(), usize::from(overlap), "{points:?}");
+        assert_eq!(points.iter().filter(|p| *p == "imported_error").count(), usize::from(!overlap), "{points:?}");
+        assert_eq!(out.iter().filter(|row| row.results == BTreeSet::from([(false, false, true)])).count(), 1);
+        assert_eq!(out.iter().map(|row| row.results.len()).sum::<usize>(), 4);
+        assert_eq!(
+            out.into_iter().flat_map(|row| row.results).collect::<BTreeSet<_>>(),
+            BTreeSet::from([(true, true, false), (true, false, true), (false, true, true), (false, false, true),])
+        );
     }
 }
 

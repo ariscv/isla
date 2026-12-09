@@ -374,7 +374,9 @@ pub(in crate::executor) fn execute_job<'ir, B: BV>(
             loop_control::observe_slice("claim", index, tid, state)?;
         }
         let (result, calls) = stats::loop_observations::capture_calls(|| {
-            run_b(job, replay, tid, cell.cancelled.clone(), scheduler, stop, state, shared)
+            region_arm::capture_register_initials(cell.register_initials.clone(), || {
+                run_b(job, replay, tid, cell.cancelled.clone(), scheduler, stop, state, shared)
+            })
         });
         let mut packet = result?;
         if let Some(packet) = &mut packet {
@@ -536,8 +538,36 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         return Ok(Received::Retry);
     }
 
-    // A 提升了初值或交付多个片段时，立即停止基于旧入口的 B，在本地从正确的入口重跑。
-    if a.len() > 1 || !Arc::ptr_eq(initial_state, &base.local_state) {
+    let mut promoted = HashMap::new();
+    let mut incompatible = false;
+    if !Arc::ptr_eq(initial_state, &base.local_state) {
+        let base_access = base.local_state.speculative_access.as_ref().unwrap();
+        for arm in a {
+            let access = arm.local_state.speculative_access.as_ref().unwrap();
+            let locals = access.initial_variables.scope(base_access.call_scope, base.function_name);
+            // 局部槽可在 B 内重新声明。只有寄存器初值拥有跨交付的统一槽身份。
+            incompatible |= locals.is_some_and(|slots| {
+                slots.keys().any(|name| matches!(initial_state.vars.get(name), Some(UVal::Uninit(_))))
+            }) || access
+                .initial_lets
+                .keys()
+                .any(|name| matches!(initial_state.lets.get(name), Some(UVal::Uninit(_))));
+            for (&reg, value) in &access.initial_registers {
+                if initial_state.regs.get_last_if_initialized(reg).is_none() {
+                    // relaxed 寄存器读写保留历史值，需要在执行前安装初值。
+                    incompatible |= !base.regs().can_join_conditional_write(reg);
+                    promoted.entry(reg).or_insert(value);
+                }
+            }
+        }
+    }
+    let overlaps = || {
+        !promoted.is_empty() && {
+            let remote = cell.register_initials.lock().unwrap();
+            promoted.keys().any(|reg| remote.contains(reg))
+        }
+    };
+    if incompatible || overlaps() {
         cell.cancel(reject(base, SpeculativeRejectReason::IncompatibleState));
         region_arm::observe(state, "serial_retry")?;
         return Ok(Received::Retry);
@@ -566,14 +596,28 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             state,
         );
     }
-    let result = cell.take();
-    if let Ok(Some(packet)) = &result {
-        base.path_timing.include_parallel(packet.timing);
-    }
+    let result = cell.take().map(|packet| {
+        packet.filter(|packet| {
+            // 等待期间新增的初值也可能冲突。死臂和错误叶同样参与检查。
+            let conflict = overlaps();
+            if !conflict {
+                base.path_timing.include_parallel(packet.timing);
+            }
+            !conflict
+        })
+    });
     base.path_timing.start_active();
     let Some(mut packet) = result? else {
         region_arm::observe(state, "serial_retry")?;
         return Ok(Received::Retry);
+    };
+    region_arm::include_register_initials(std::mem::take(&mut *cell.register_initials.lock().unwrap()));
+    let install_promoted = |local: &mut Arc<LocalState<'ir, B>>| {
+        for (&reg, &value) in &promoted {
+            if local.regs.get_last_if_initialized(reg).is_none() {
+                cost::make_mut(local).regs.reserve_initial(reg, value.clone());
+            }
+        }
     };
     let phase = |label| {
         if diagnostics::detail_enabled() {
@@ -620,12 +664,14 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             solver,
         );
         rebase_slice(&mut task.frame.control_observation, &mut control_nodes);
+        install_promoted(&mut task.frame.local_state);
         sink.submit_consumer_error(task);
     }
     phase("errors");
     packet.remap_symbols(remap.as_ref(), base.region_merge_records.len(), &mapped_events, &mut mapped_guards);
     for frame in &mut packet.frames {
         rebase_slice(&mut frame.control_observation, &mut control_nodes);
+        install_promoted(&mut frame.local_state);
     }
     if let Some(index) = slice.filter(|_| diagnostics::detail_enabled()) {
         let mut seen = HashSet::new();

@@ -1582,6 +1582,82 @@ fn region_merge_non_returning_helper_exempts_unreached_effects_and_delivers_exce
 }
 
 #[test]
+fn region_merge_instruction_join_preserves_exception_and_reset_reads() {
+    use smtlib::Exp as Formula;
+    for exception in [true, false] {
+        let mut shared = empty_shared_state();
+        let function = helper(&mut shared);
+        let argument = shared.functions[&function].0[0].0;
+        let local = shared.symtab.intern("zjoin_live_local");
+        let scratch = shared.symtab.intern("zjoin_scratch");
+        let throwing = shared.symtab.intern("zjoin_throwing");
+        shared.functions.insert(
+            throwing,
+            (
+                Vec::new(),
+                &Ty::Unit,
+                Box::leak(
+                    vec![
+                        Instr::Copy(Loc::Id(CURRENT_EXCEPTION), Exp::Unit, info()),
+                        Instr::Copy(Loc::Id(HAVE_EXCEPTION), Exp::Bool(true), info()),
+                        Instr::Arbitrary,
+                    ]
+                    .into_boxed_slice(),
+                ),
+            ),
+        );
+        let mut code = vec![
+            Instr::Init(local, Ty::Bool, Exp::Bool(false), info()),
+            Instr::Decl(scratch, Ty::Unit, info()),
+            Instr::Jump(Exp::Id(argument), 5, info()),
+            Instr::Copy(Loc::Id(local), Exp::Bool(false), info()),
+            Instr::Goto(6),
+            Instr::Copy(Loc::Id(local), Exp::Bool(true), info()),
+        ];
+        if exception {
+            code.extend([
+                Instr::Call(Loc::Id(scratch), false, throwing, vec![], info()),
+                Instr::Jump(Exp::Id(HAVE_EXCEPTION), 10, info()),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+                Instr::End,
+                Instr::Copy(Loc::Id(HAVE_EXCEPTION), Exp::Bool(false), info()),
+                Instr::Copy(Loc::Id(RETURN), Exp::Id(local), info()),
+                Instr::End,
+            ]);
+        } else {
+            let loc = Formula::Var(Loc::Id("zjoin_live_local".to_owned()));
+            shared.reset_constraints.push(Formula::Or(Box::new(loc.clone()), Box::new(Formula::Not(Box::new(loc)))));
+            code.extend([
+                Instr::Call(Loc::Id(scratch), false, RESET_REGISTERS, vec![], info()),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+                Instr::End,
+            ]);
+        }
+        shared.functions.get_mut(&function).unwrap().2 = Box::leak(code.into_boxed_slice());
+        assert!(region_summary::function_effect_summaries(&shared)[&throwing].non_returning);
+        let run = |merge| {
+            paths(
+                vec![Instr::Call(Loc::Id(RETURN), false, function, vec![input(0)], info()), Instr::End],
+                &shared,
+                1,
+                merge,
+            )
+        };
+        let merged = run(true);
+        assert_eq!(equivalent_paths(&run(false), &merged, 1, true), (2, 1));
+        assert!(merged[0].exception.is_none());
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::from_checkpoint(&ctx, merged[0].checkpoint.clone());
+        let expected = if exception { Formula::Var(Sym::from_u32(0)) } else { Formula::Bool(true) };
+        let actual = smt_value(&merged[0].value, info()).unwrap();
+        assert!(solver
+            .check_sat_with(&Formula::Not(Box::new(Formula::Eq(Box::new(actual), Box::new(expected)))), info())
+            .is_unsat()
+            .unwrap());
+    }
+}
+
+#[test]
 fn region_merge_non_returning_requires_all_paths_and_preserves_normal_writes() {
     let mut shared = empty_shared_state();
     let function = helper(&mut shared);

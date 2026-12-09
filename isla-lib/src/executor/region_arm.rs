@@ -6,9 +6,11 @@ use super::{Fraction, Frame, PathTimeout, SourceLoc, TaskId, TaskState};
 use crate::bitvector::BV;
 use crate::error::ExecError;
 use crate::executor::frame::LocalFrame;
+use crate::ir::Name;
 use crate::smt::smtlib::Exp;
 use crate::smt::{ArmEntry, Checkpoint, DeferredArmAssertions, Event, SliceSuffix, Solver, Sym, SymRemap};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -86,6 +88,38 @@ pub(super) struct ArmJob<'ir, B: BV> {
 
 pub(super) type Delivery<'ir, B> = Option<RemoteArrival<'ir, B>>;
 pub(super) type ArmCell<'ir, B> = JoinCell<Delivery<'ir, B>>;
+
+thread_local! {
+    static REGISTER_INITIALS: RefCell<Option<Arc<Mutex<HashSet<Name>>>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn record_register_initial(name: Name) {
+    REGISTER_INITIALS.with_borrow(|inputs| {
+        if let Some(inputs) = inputs {
+            inputs.lock().unwrap().insert(name);
+        }
+    });
+}
+
+pub(super) fn capture_register_initials<T>(initials: Arc<Mutex<HashSet<Name>>>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<Mutex<HashSet<Name>>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REGISTER_INITIALS.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(REGISTER_INITIALS.replace(Some(initials)));
+    run()
+}
+
+pub(super) fn include_register_initials(inputs: HashSet<Name>) {
+    REGISTER_INITIALS.with_borrow(|parent| {
+        if let Some(parent) = parent {
+            parent.lock().unwrap().extend(inputs);
+        }
+    });
+}
+
 pub(super) struct QueuedArm<'ir, B: BV> {
     pub job: ArmJob<'ir, B>,
     pub cell: Arc<ArmCell<'ir, B>>,
@@ -233,6 +267,8 @@ pub(crate) struct JoinCell<T> {
     inner: Mutex<JoinState<T>>,
     changed: Condvar,
     pub(super) cancelled: Arc<AtomicBool>,
+    // 在交付前公开已经生成的初值，接收方可立即取消冲突臂。
+    pub(super) register_initials: Arc<Mutex<HashSet<Name>>>,
 }
 
 impl<T> JoinCell<T> {
@@ -246,6 +282,7 @@ impl<T> JoinCell<T> {
             }),
             changed: Condvar::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            register_initials: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 

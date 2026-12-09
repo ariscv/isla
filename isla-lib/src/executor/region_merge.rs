@@ -641,7 +641,7 @@ fn function_regions<B: BV>(
     )
 }
 
-fn with_function_regions<'ir, B: BV, T>(
+pub(super) fn with_function_regions<'ir, B: BV, T>(
     frame: &LocalFrame<'ir, B>,
     shared: &SharedState<'ir, B>,
     summaries: &HashMap<Name, FunctionEffect>,

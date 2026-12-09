@@ -16,7 +16,7 @@ use petgraph::visit::{EdgeRef, Reversed};
 use petgraph::Direction;
 
 use super::ssa::{Edge, Terminator, CFG};
-use super::{Exp, Instr, LabeledInstr, Loc, Name, Op, RETURN, SAIL_ASSERT};
+use super::{Exp, Instr, LabeledInstr, Loc, Name, Op, RESET_REGISTERS, RETURN, SAIL_ASSERT};
 use crate::bitvector::BV;
 use crate::primop;
 
@@ -625,6 +625,7 @@ struct FunctionAnalysis {
     cfg: RegionCfg,
     full_cfg: RegionCfg,
     future_reads: Vec<HashSet<Name>>,
+    reset_reachable: Vec<bool>,
     address_taken: HashSet<Name>,
     comparison_consumers: HashMap<usize, ComparisonConsumer>,
     loop_controls: OnceLock<Arc<[loop_control::Site]>>,
@@ -907,7 +908,7 @@ impl<B: BV> FunctionRegions<B> {
                     terminal_calls: &self.terminal_calls,
                 },
             );
-            // 活跃性保留异常边；只按完整图证明的常量事实排除不可达边。
+            // 无正常返回的函数仍可能以异常返回并恢复调用者。活跃性保留调用后继和异常边。
             let mut full_cfg = RegionCfg::new(
                 &self.instrs,
                 RegionOptions {
@@ -915,13 +916,16 @@ impl<B: BV> FunctionRegions<B> {
                     filter_assertion_failures: false,
                     recreated_slot_liveness: false,
                     have_exception: None,
-                    terminal_calls: &self.terminal_calls,
+                    terminal_calls: &[],
                 },
             );
             let mut reads = vec![HashSet::new(); self.instrs.len() + 1];
+            let mut reset_reachable = vec![false; reads.len()];
             let mut address_taken = HashSet::new();
             let mut single_reads = HashMap::new();
             for (pc, instr) in self.instrs.iter().enumerate() {
+                // 重置约束和函数假设可按名字读取当前帧中的任意局部槽。
+                reset_reachable[pc] = matches!(instr, Instr::Call(_, _, callee, _, _) if *callee == RESET_REGISTERS);
                 let (expressions, destination, implicit_read) = instruction_operands(instr);
                 reads[pc].extend(implicit_read);
                 if let Some(loc) = destination {
@@ -993,7 +997,9 @@ impl<B: BV> FunctionRegions<B> {
                         .filter(|name| Some(*name) != recreated)
                         .copied()
                         .collect();
-                    if !additions.is_empty() {
+                    let new_reset = reset_reachable[source] && !reset_reachable[target];
+                    if !additions.is_empty() || new_reset {
+                        reset_reachable[target] |= new_reset;
                         reads[target].extend(additions);
                         if !queued[target] {
                             queued[target] = true;
@@ -1006,6 +1012,7 @@ impl<B: BV> FunctionRegions<B> {
                 cfg,
                 full_cfg,
                 future_reads: reads,
+                reset_reachable,
                 address_taken,
                 comparison_consumers,
                 loop_controls: OnceLock::new(),
@@ -1151,7 +1158,9 @@ impl<B: BV> FunctionRegions<B> {
 
     pub(crate) fn reference_unused(&self, pc: usize, name: Name) -> bool {
         let analysis = self.analysis();
-        !analysis.address_taken.contains(&name) && !analysis.future_reads[pc].contains(&name)
+        !analysis.reset_reachable[pc]
+            && !analysis.address_taken.contains(&name)
+            && !analysis.future_reads[pc].contains(&name)
     }
 
     fn compute_region(&self, branch_pc: usize) -> Result<Region, RegionRejection> {
@@ -1218,6 +1227,7 @@ impl<B: BV> FunctionRegions<B> {
                 }
             }
         }
+        let reset_after = boundary.iter().any(|ix| analysis.reset_reachable[ix.index()]);
         for ix in boundary {
             live_after.extend(analysis.future_reads[ix.index()].iter().copied());
         }
@@ -1226,7 +1236,8 @@ impl<B: BV> FunctionRegions<B> {
             .declarations
             .iter()
             .filter_map(|(name, pcs)| {
-                (*name != RETURN
+                (!reset_after
+                    && *name != RETURN
                     && pcs.is_subset(&nodes)
                     && !analysis.address_taken.contains(name)
                     && !live_after.contains(name))
@@ -1697,7 +1708,7 @@ mod tests {
             copy(RETURN, Exp::Bool(false)),
             Instr::Goto(6),
             Instr::Call(Loc::Id(RETURN), false, callee, vec![], info),
-            copy(name(1), Exp::Bool(true)),
+            copy(RETURN, Exp::Id(name(1))),
             Instr::Goto(6),
             Instr::End,
         ];
@@ -1720,6 +1731,7 @@ mod tests {
             regions.cfg().successors(3).collect::<Vec<_>>(),
             vec![(RegionPoint::FunctionExit, EdgeKind::Terminate)]
         );
+        assert!(!regions.reference_unused(3, name(1)), "被调函数可能以异常返回，调用后的局部读取仍可达");
     }
 
     #[test]

@@ -533,6 +533,57 @@ fn region_join_plan_struct_bridge_preserves_path_results() {
 }
 
 #[test]
+fn instruction_join_drops_dead_callee_locals() {
+    let mut shared = empty_shared_state();
+    let dead = shared.symtab.intern("zjoin_dead_local");
+    let overwritten = shared.symtab.intern("zjoin_overwritten_local");
+    let mut frame =
+        make_frame(vec![Instr::Goto(1), Instr::Copy(Loc::Id(overwritten), Exp::Bool(true), info()), Instr::End]);
+    frame.stack_call = Some(Arc::new(|_, _, _, _| panic!("指令汇合不可调用返回回调")));
+    frame.vars_mut().insert(dead, UVal::Init(Val::String("入口值".into())));
+    frame.vars_mut().insert(overwritten, UVal::Init(Val::Bool(false)));
+    frame.vars_mut().insert(RETURN, UVal::Init(Val::I128(17)));
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        has_back_edge: false,
+        join: RegionPoint::Instruction(1),
+        nodes: Default::default(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
+    let ctx = Context::new(Config::new());
+    for analyze_loops in [false, true] {
+        let limits = ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(analyze_loops);
+        let state = TaskState::new().with_execution_limits(limits);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let choice = solver.declare_const(smtlib::Ty::Bool, info());
+        let tx = solver.start_transaction();
+        let mut left = branch_arm(&base, 1, smtlib::Exp::Var(choice), solver.new_logical_arm(None));
+        let mut right =
+            branch_arm(&base, 1, smtlib::Exp::Not(Box::new(smtlib::Exp::Var(choice))), solver.new_logical_arm(None));
+        left.vars_mut().insert(dead, UVal::Init(Val::String("左臂".into())));
+        right.vars_mut().insert(dead, UVal::Init(Val::String("右臂".into())));
+        let joined = region_merge::fold_exit_frontiers(
+            left,
+            right,
+            &mut None,
+            &base,
+            &region,
+            &state,
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .expect("未再使用的不同字符串不应拆分指令汇合");
+        assert!(!joined.vars().contains_key(&dead));
+        assert!(matches!(joined.vars().get(&overwritten), Some(UVal::Init(Val::Bool(false)))));
+        assert!(matches!(joined.vars().get(&RETURN), Some(UVal::Init(Val::I128(17)))));
+        solver.rollback_transaction(tx);
+    }
+}
+
+#[test]
 fn region_exit_fold_drops_locals_across_successive_folds() {
     let mut shared = empty_shared_state();
     let index = shared.symtab.intern("zexit_fold_index");
