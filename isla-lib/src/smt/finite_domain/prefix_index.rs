@@ -1,5 +1,6 @@
-use super::scalar::{ArmFacts, ScalarLayout};
+use super::scalar::{ArmFacts, ScalarLayout, UnresolvedLayout};
 use super::*;
+use crate::smt::arm_replay::ReplayDefinition;
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
@@ -642,7 +643,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         event: &Event<B>,
         trace: &TraceEvents<'_, B>,
         buffered: &[Arc<Event<B>>],
-        inputs: Option<DefinitionInputs>,
+        replay: Option<ReplayDefinition>,
     ) -> PrefixRewindAction {
         #[cfg(test)]
         PREFIX_EVENT_VISITS.set(PREFIX_EVENT_VISITS.get() + 1);
@@ -655,18 +656,24 @@ impl<'ctx> PrefixIndex<'ctx> {
             }
             if self.symbols[id] == UNBOUND {
                 self.symbols[id] = position;
-                if let Event::Smt(Def::DefineConst(_, exp), ..) = event {
-                    self.record_inputs(sym, inputs.unwrap_or_else(|| DefinitionInputs::local(exp)));
-                }
-                if super::scalar::enabled() {
-                    let layout = match event {
-                        Event::Smt(Def::DeclareConst(_, Ty::BitVec(width)), ..) => Some(ScalarLayout::full(*width)),
-                        Event::Smt(Def::DefineConst(_, exp), ..) => ScalarLayout::definition(exp, &self.layouts),
-                        _ => None,
-                    };
-                    if let Some(layout) = layout {
-                        self.layouts.insert(sym, layout);
+                let layout = match event {
+                    Event::Smt(Def::DeclareConst(_, Ty::BitVec(width)), ..) => Some(ScalarLayout::full(*width)),
+                    Event::Smt(Def::DefineConst(_, exp), ..) => {
+                        let (inputs, layout) = match replay {
+                            Some(replay) => (replay.inputs, replay.layout),
+                            None => (DefinitionInputs::local(exp), Err(UnresolvedLayout::Dynamic)),
+                        };
+                        self.record_inputs(sym, inputs);
+                        match layout {
+                            Ok(fixed) => Some(fixed),
+                            Err(UnresolvedLayout::Absent) => None,
+                            Err(UnresolvedLayout::Dynamic) => ScalarLayout::definition(exp, &self.layouts),
+                        }
                     }
+                    _ => None,
+                };
+                if let Some(layout) = layout {
+                    self.layouts.insert(sym, layout);
                 }
             } else {
                 self.rebindings += 1;
@@ -711,7 +718,8 @@ impl<'ctx> PrefixIndex<'ctx> {
                 }
                 assert!(self.abbreviations.insert(symbol, position).is_none());
                 if attrs.is_value_abbreviation() {
-                    self.record_inputs(symbol, inputs.unwrap_or_else(|| DefinitionInputs::local(value)));
+                    let inputs = replay.map_or_else(|| DefinitionInputs::local(value), |replay| replay.inputs);
+                    self.record_inputs(symbol, inputs);
                 }
                 PrefixRewindAction::abbreviation(symbol, *attrs)
             } else {

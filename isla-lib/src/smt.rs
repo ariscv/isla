@@ -4034,7 +4034,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         def: &Def,
         info: SourceLoc,
         replay: Option<(arm_replay::ReplayEvent<'_, B>, &mut join_selection::EntrySelectorIndex<'ctx>)>,
-    ) -> Option<finite_domain::DefinitionInputs> {
+    ) -> Option<arm_replay::ReplayDefinition> {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::Definitions,
         );
@@ -4053,7 +4053,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
                     let mut metadata = self.decls[&symbol].join.clone();
                     if let Some(entry) = &entry {
-                        let frozen = entry.direct_inputs.contains(&symbol).then(|| self.frozen_choice_operand(symbol));
+                        let frozen = entry.self_references.then(|| self.frozen_choice_operand(symbol));
                         metadata.defer_guard_relation(self.ctx, entry.exp.guard(), frozen);
                     } else {
                         metadata.set_guard_relation(self.choice_guard(guard));
@@ -4133,17 +4133,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                 }
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
-                let (binding, inputs) = if let Some((replay, selector_index)) = replay {
+                let (binding, definition) = if let Some((replay, selector_index)) = replay {
                     // exp 由当前重放事件的定义借出。
-                    let (entry, inputs) = unsafe { replay.expression(exp, true, &self.floating_point_seen) };
-                    let previous = self.decls.contains_key(v) && entry.direct_inputs.contains(v);
+                    let (entry, definition) = unsafe { replay.expression(exp, true, &self.floating_point_seen) };
+                    let previous = entry.self_references && self.decls.contains_key(v);
                     let frozen = previous.then(|| self.frozen_choice_operand(*v));
                     let rebinding =
                         frozen.as_ref().map(|operand| arm_replay::EntryRebinding::Constant(*v, operand.native.clone()));
                     let metadata = self.defer_join_metadata(*v, &entry, frozen, selector_index);
                     let mut binding = ConstBinding::deferred(self.ctx, entry.exp, rebinding);
                     binding.join = metadata;
-                    (binding, inputs)
+                    (binding, definition)
                 } else {
                     let join = self.def_attrs.is_join_choice();
                     let relation = self.choice_relation(exp, join);
@@ -4161,7 +4161,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if self.def_attrs.is_sail_bitvector() {
                     self.tag_bitvector(*v);
                 }
-                return inputs;
+                return definition;
             }
             Def::DefineEnum(name, size) => {
                 assert!(*size > 0, "枚举类型至少需要一个成员");
@@ -4450,7 +4450,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.cycles
     }
 
-    fn add_event_internal(&mut self, input: EventInput<'_, 'ctx, B>) -> Option<finite_domain::DefinitionInputs> {
+    fn add_event_internal(&mut self, input: EventInput<'_, 'ctx, B>) -> Option<arm_replay::ReplayDefinition> {
         let (event, replay) = match input {
             EventInput::Recorded(event) => (event, None),
             EventInput::ArmEntry(replay, selectors) => (replay.event(), Some((replay, selectors))),

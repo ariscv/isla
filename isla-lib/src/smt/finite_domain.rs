@@ -18,6 +18,7 @@ mod singleton_tests;
 use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache, TraceEventLookup};
 pub(super) use prefix_index::{DefinitionInputs, PrefixIndex, PrefixRewindAction, TraceEvents, BUFFERED};
 use projection::{AnchorProjection, ProjectedFact, ProjectionPurpose};
+pub(super) use scalar::UnresolvedLayout;
 pub(crate) use scalar::{OperandBounds, ScalarChoice, ScalarLayout};
 
 #[derive(Clone)]

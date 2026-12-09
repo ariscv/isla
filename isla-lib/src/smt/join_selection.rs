@@ -339,7 +339,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn defer_join_metadata(
         &mut self,
         symbol: Sym,
-        entry: &EntryExpression<'_>,
+        entry: &EntryExpression,
         frozen: Option<Rc<FrozenChoiceOperand<'ctx>>>,
         selector_index: &mut EntrySelectorIndex<'ctx>,
     ) -> JoinMetadata<'ctx> {
