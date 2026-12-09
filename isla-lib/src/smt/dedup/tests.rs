@@ -238,7 +238,7 @@ fn local_second_arm_reuses_proven_complement_after_guarded_first_arm_commit() {
             assert!(!solver.has_stashed_model());
             solver.assert(Var(condition));
             assert_eq!(solver.check_sat_for_arm(info), Some(Unsat));
-            assert_eq!(test_query_count() - before, if nested { 1 } else { 4 });
+            assert_eq!(test_query_count() - before, 1);
             solver.rollback_transaction(second);
             if let Some(root) = root {
                 solver.rollback_transaction(root);
@@ -307,12 +307,7 @@ fn region_arm_local_complement_requires_unchanged_bindings_and_parent_constraint
         let second = solver.start_transaction_with_guard(Some(complement));
         let before = test_query_count();
         assert_eq!(solver.check_sat_for_arm(info), Some(expected));
-        let checks = match change {
-            Change::RebindCondition => 2,
-            Change::ParentAssertion | Change::OtherGuard => 4,
-            Change::RebindFunction | Change::Abbreviation | Change::Deferred => 1,
-        };
-        assert_eq!(test_query_count() - before, checks);
+        assert_eq!(test_query_count() - before, 1);
         solver.rollback_transaction(second);
         solver.rollback_transaction(root);
     }

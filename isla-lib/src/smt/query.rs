@@ -506,27 +506,6 @@ pub(super) struct ResourceBudget {
 }
 
 impl<'ctx> QuerySolver<'ctx> {
-    /// 约束核和假设核都需要支持增量假设的原生求解器。
-    pub(super) fn for_core(ctx: &'ctx Context, seed: SolverSeed) -> Self {
-        let z3_solver = unsafe {
-            new_z3_solver(ctx.z3_ctx, Tactic::Default.as_c_str(), seed.value().map(|value| (c"random_seed", value)))
-        };
-        Self { ctx, z3_solver, independent: true }
-    }
-
-    pub(super) fn unsat_core(&self) -> Vec<Ast<'ctx>> {
-        unsafe {
-            let z3 = self.ctx.z3_ctx;
-            let vector = Z3_solver_get_unsat_core(z3, self.z3_solver);
-            Z3_ast_vector_inc_ref(z3, vector);
-            let terms = (0..Z3_ast_vector_size(z3, vector))
-                .map(|i| witness_shadow::owned_ast(self.ctx, Z3_ast_vector_get(z3, vector, i)))
-                .collect();
-            Z3_ast_vector_dec_ref(z3, vector);
-            terms
-        }
-    }
-
     unsafe fn with_assertions(ctx: &'ctx Context, z3_solver: Z3_solver, assertions: &[Z3_ast]) -> Self {
         let query = Self { ctx, z3_solver, independent: true };
         rewrite::narrow::assert_all(ctx, z3_solver, assertions);
@@ -1409,7 +1388,7 @@ mod tests {
         solver.add(Def::DefineConst(x, Exp::Bool(false)));
         let before = test_query_count();
         assert!(solver.check_sat_with_for_bool(&Exp::Var(g), info).is_unsat().unwrap());
-        assert_eq!(test_query_count(), before + 2, "改绑后的假前提需要空假设核确证");
+        assert_eq!(test_query_count(), before + 1, "旧见证不能忽略改绑后的假前提");
         solver.rollback_transaction(tx);
         assert!(solver.check_sat(info).is_sat().unwrap());
         assert_eq!(solver.cached_bool_value(&Exp::Var(parent)).unwrap(), Some(true));

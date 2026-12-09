@@ -832,9 +832,7 @@ fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
             assert_eq!(Model::new(solver).get_var(guard).unwrap().unwrap_exp(), Bool(side));
             assert_eq!(Model::new(solver).get_var(branch).unwrap().unwrap_exp(), Bool(true));
             assert_eq!(solver.check_sat_with(&entry_eq(Var(input), word(99)), info), Unsat);
-            let (checked, assumptions) = z3_timeout::last_solver_query();
-            assert_ne!(checked, solver.z3_solver as usize);
-            assert_eq!(assumptions, 0, "原约束本身已矛盾，解释核不需要锁定等式");
+            assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 4));
             // 正文另有缓冲前提时，完整快照要保留入口、活动臂及全部缓冲断言。
             let buffered = solver.declare_const(Ty::Bool, info);
             solver.assert(Var(buffered));
@@ -845,7 +843,7 @@ fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
             assert_eq!(solver.check_sat_with(&Not(Box::new(Var(buffered))), info), Unsat);
             let (checked, assumptions) = z3_timeout::last_solver_query();
             assert_ne!(checked, solver.z3_solver as usize, "重型缓冲前提不能反复在主求解器中位爆破");
-            assert_eq!(assumptions, 0);
+            assert_eq!(assumptions, 4);
             assert_eq!(solver.check_sat(info), Sat);
             assert_eq!(Model::new(solver).get_var(buffered).unwrap().unwrap_exp(), Bool(true));
             solver.rollback_transaction(tx);
@@ -2036,7 +2034,7 @@ fn delivered_slice_model_is_rechecked_against_the_current_branch_prefix() {
             assert_eq!(expected, Sat);
             let before = z3_timeout::test_query_count();
             assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(expected));
-            assert_eq!(z3_timeout::test_query_count() - before, if change_slice { 4 } else { 1 });
+            assert_eq!(z3_timeout::test_query_count() - before, if change_slice { 3 } else { 1 });
             assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
             assert_eq!(solver.cached_bool_value(&second).unwrap(), Some(change_slice));
         }
@@ -3123,21 +3121,12 @@ fn entry_and(left: Exp<Sym>, right: Exp<Sym>) -> Exp<Sym> {
 }
 
 fn entry_check(solver: &mut Solver<B64>, target: &Exp<Sym>, info: SourceLoc) -> SmtResult {
-    entry_check_counts(solver, target, info, (1, 0))
-}
-
-fn entry_check_counts(
-    solver: &mut Solver<B64>,
-    target: &Exp<Sym>,
-    info: SourceLoc,
-    expected: (usize, usize),
-) -> SmtResult {
     let before = z3_timeout::test_query_count();
     let result = solver.check_sat_with_strategy(target, info, query::QueryPurpose::EntryBranchFeasibility(None));
-
+    assert_eq!(z3_timeout::test_query_count() - before, 1);
     let (checked, assumptions) = z3_timeout::last_solver_query();
     assert_ne!(checked, solver.z3_solver as usize, "大型入口查询应在独立求解器中运行");
-    assert_eq!((z3_timeout::test_query_count() - before, assumptions), expected);
+    assert_eq!(assumptions, 0);
     result
 }
 
@@ -3281,13 +3270,12 @@ fn entry_sat_lowering_restores_both_polarities_and_enum_model() {
         for (condition, choice, member, total) in
             [(target.clone(), true, 1, 129), (Not(Box::new(target.clone())), false, 2, 131)]
         {
-            // 相反极性先释放旧控制量，再核对新的枚举成员和位向量取值。
             let count = z3_timeout::test_query_count();
             assert_eq!(solver.check_sat_with_for_branch(&condition, info, false), Some(Sat));
-            assert_eq!(z3_timeout::test_query_count() - count, if choice { 1 } else { 3 });
+            assert_eq!(z3_timeout::test_query_count() - count, 1);
             let (checked, assumptions) = z3_timeout::last_solver_query();
             assert_ne!(checked, before);
-            assert_eq!(assumptions, if choice { 0 } else { 3 });
+            assert_eq!(assumptions, 0);
             for formula in [&condition, &tagged, &xor_matches] {
                 assert_eq!(solver.cached_bool_value(formula).unwrap(), Some(true));
             }
@@ -3452,10 +3440,7 @@ fn entry_sat_lowering_preserves_published_buffered_and_active_constraints() {
             let model = solver.stashed_model;
             let version = solver.knowledge.version;
             let trace_len = solver.trace().to_vec().len();
-            assert_eq!(
-                entry_check_counts(&mut solver, &target, info, if source == "已发布" { (1, 0) } else { (2, 0) }),
-                Unsat
-            );
+            assert_eq!(entry_check(&mut solver, &target, info), Unsat);
             assert_eq!(solver.z3_solver, main);
             assert_eq!(solver.transaction_depth(), 1);
             assert_eq!(unsafe { Z3_solver_get_num_scopes(ctx, main) }, if source == "活动臂" { 1 } else { 0 });
@@ -3476,10 +3461,7 @@ fn entry_sat_lowering_preserves_published_buffered_and_active_constraints() {
             assert_eq!(solver.stashed_model, published_model);
             assert!(solver.transaction_assertions().is_empty());
             let live = if source == "已发布" { Not(Box::new(target)) } else { target };
-            assert_eq!(
-                entry_check_counts(&mut solver, &live, info, if source == "已发布" { (1, 0) } else { (1, 1) }),
-                Sat
-            );
+            assert_eq!(entry_check(&mut solver, &live, info), Sat);
             assert_eq!(solver.cached_bool_value(&live).unwrap(), Some(true));
             assert_eq!(solver.cached_bool_value(&Var(published)).unwrap(), Some(true));
         }
@@ -3504,7 +3486,7 @@ fn entry_sat_lowering_uses_current_binding_and_polarity() {
         assert_eq!(entry_check(&mut solver, &target, info), Sat);
         assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
         solver.add_with_location(Def::DefineConst(binding, Var(new)), info);
-        assert_eq!(entry_check_counts(&mut solver, &target, info, (2, 0)), Unsat);
+        assert_eq!(entry_check(&mut solver, &target, info), Unsat);
         let opposite = Not(Box::new(target));
         let before = z3_timeout::test_query_count();
         assert_eq!(solver.check_sat_with_for_branch(&opposite, info, false), Some(Sat));
@@ -3977,7 +3959,7 @@ fn arm_close_repairs_witness_for_active_inequality_guard_without_z3() {
             solver.assert(premise.clone());
             assert_eq!(solver.check_sat_with(&Eq(var(), bits(0)), info), Sat);
 
-            for (guard, expected, queries) in [(Bvugt(var(), bits(6)), Sat, 0), (Bvugt(var(), bits(10)), Unsat, 4)] {
+            for (guard, expected, queries) in [(Bvugt(var(), bits(6)), Sat, 0), (Bvugt(var(), bits(10)), Unsat, 1)] {
                 assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(false));
                 let start = |solver: &mut Solver<B64>| solver.start_transaction_with_guard(Some(guard.clone()));
                 let tx = if lazy { solver.with_deferred_region_queries(start) } else { start(&mut solver) };
@@ -4114,7 +4096,7 @@ fn repair_retained_witness_with_already_true_target() {
             solver.assert(Not(var(flag)));
             let before = z3_timeout::test_query_count();
             assert_eq!(solver.check_sat_with_for_bool(&target, info), Unsat);
-            assert_eq!(z3_timeout::test_query_count() - before, 4);
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
             solver.rollback_transaction(blocked);
             solver.rollback_transaction(transaction);
         }
@@ -4336,8 +4318,8 @@ fn repair_bv_inequality_handles_wide_128_bitvectors() {
 }
 
 #[test]
-fn boolean_proof_releases_the_conflicting_witness_before_certifying() {
-    in_default_process("boolean_proof_releases_the_conflicting_witness_before_certifying", || {
+fn boolean_proof_checks_complete_context_once_after_witness_conflict() {
+    in_default_process("boolean_proof_checks_complete_context_once_after_witness_conflict", || {
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
         let info = SourceLoc::unknown();
@@ -4355,7 +4337,7 @@ fn boolean_proof_releases_the_conflicting_witness_before_certifying() {
         // 旧见证固定 y 为零，但完整查询可以同时修改 x 和 y。
         let before = z3_timeout::test_query_count();
         assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
-        assert_eq!(z3_timeout::test_query_count() - before, 3);
+        assert_eq!(z3_timeout::test_query_count() - before, 2);
         for condition in [&premise, &goal] {
             assert_eq!(solver.cached_bool_value(condition).unwrap(), Some(true));
         }

@@ -5067,13 +5067,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let targets = [original_target.z3_ast, unprojected.unwrap_or(&original_target).z3_ast];
         let targets = &targets[..1 + usize::from(unprojected.is_some())];
-        if let Some(result) = self.locked_query(&assumptions[..pending.len()], targets, Some(exp), info, started) {
-            if result == Sat {
-                self.knowledge.literal = dedup::literal(exp);
-            }
-            self.performance_info.assign_cost(exp);
-            return result;
-        }
         if unprojected.is_some() {
             assumptions.swap_remove(assumptions.len() - 2);
         }
@@ -5171,7 +5164,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             native_assumptions
         };
         let check_started = Instant::now();
-        let native = timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, native_assumptions, info);
+        let native = if lowered {
+            timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, native_assumptions, info)
+        } else {
+            self.check_assumptions_with_witness_locks(query.z3_solver, native_assumptions, targets, info, false)
+        };
         let check_elapsed = check_started.elapsed();
         if let Some(depth0) = depth0 {
             depth0.finish(native.unwrap_or(Z3_L_UNDEF));
@@ -5329,9 +5326,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         let target = original_target.map(|target| target.z3_ast);
-        if let Some(result) = self.locked_query(&assumptions, target.as_slice(), None, info, started) {
-            return result;
-        }
         let flat_query = match self.flat_query(&assumptions, pending.len(), &[], original_target, info) {
             Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,
             Ok(Some(query::FlatQuery::Complete(query))) => Some(query),
@@ -5363,7 +5357,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
-        let native = timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, query.assumptions(&assumptions), info);
+        let native = if lowered {
+            timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, query.assumptions(&assumptions), info)
+        } else {
+            self.check_assumptions_with_witness_locks(
+                query.z3_solver,
+                query.assumptions(&assumptions),
+                target.as_slice(),
+                info,
+                true,
+            )
+        };
         if let Some(depth0) = depth0 {
             depth0.finish(native.unwrap_or(Z3_L_UNDEF));
         }
