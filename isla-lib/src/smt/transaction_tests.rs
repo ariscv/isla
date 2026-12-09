@@ -433,7 +433,7 @@ fn arm_replay_installs_all_entry_assertions_at_base_scope() {
     assert_eq!(solver.check_sat(info), Sat);
     assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 0));
     // 持有旧求解器的引用，排除分配器复用地址。
-    let previous = solver.query_solver(&[], 0, false);
+    let previous = solver.query_solver(&[], 0, false).unwrap();
     let translations = ARM_ENTRY_ASSERT_TRANSLATIONS.get();
     replay.finish();
     let (solver, _) = replay.restore(short);

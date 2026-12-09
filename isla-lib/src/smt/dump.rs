@@ -507,15 +507,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let setup_ms = setup.elapsed().as_secs_f64() * 1000.0;
             let started = std::time::Instant::now();
             // 诊断单独有原生timeout；不用执行侧包装器，避免把诊断计入路径查询/SMT计数。
-            let result = Z3_solver_check(self.ctx.z3_ctx, fresh);
+            let result = super::z3_timeout::program_call(self.ctx.z3_ctx, || Z3_solver_check(self.ctx.z3_ctx, fresh));
             let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
             let after = self.diagnostic_solver_stats(fresh);
-            let reason = if result == Z3_L_UNDEF {
-                CStr::from_ptr(Z3_solver_get_reason_unknown(self.ctx.z3_ctx, fresh)).to_string_lossy().into_owned()
-            } else {
-                String::new()
+            let (result, reason) = match result {
+                Some(Z3_L_TRUE) => ("sat", String::new()),
+                Some(Z3_L_FALSE) => ("unsat", String::new()),
+                Some(Z3_L_UNDEF) => (
+                    "unknown",
+                    CStr::from_ptr(Z3_solver_get_reason_unknown(self.ctx.z3_ctx, fresh)).to_string_lossy().into_owned(),
+                ),
+                None => ("unknown", "program-stopped".to_string()),
+                Some(result) => panic!("Z3 返回无效的求解结果：{result}"),
             };
-            serde_json::json!({"result":if result==Z3_L_TRUE {"sat"} else if result==Z3_L_FALSE {"unsat"} else {"unknown"},"check_milliseconds":wall_ms,"setup_milliseconds":setup_ms,"statistics_before":before,"statistics_after":after,"reason_unknown":reason,"timeout_ms":timeout_ms,"seed":self.seed.value(),"assertions":assertions.len(),"scopes":0,"same_context":true,"same_ast":true})
+            serde_json::json!({"result":result,"check_milliseconds":wall_ms,"setup_milliseconds":setup_ms,"statistics_before":before,"statistics_after":after,"reason_unknown":reason,"timeout_ms":timeout_ms,"seed":self.seed.value(),"assertions":assertions.len(),"scopes":0,"same_context":true,"same_ast":true})
         }
     }
 }

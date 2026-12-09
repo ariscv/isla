@@ -410,8 +410,8 @@ impl Drop for EntryAssertion<'_> {
 
 impl<'ctx> ArmEntryZ3Sync<'ctx> {
     pub(super) fn installed_assertions(&self) -> impl Iterator<Item = Z3_ast> + '_ {
-        assert!(!self.dirty.get(), "必须同步入口断言后再读取已安装断言");
-        self.desired.iter().map(|entry| entry.ast.get())
+        assert!(!self.dirty.get() || crate::executor::program_control::stopping(), "必须先同步入口断言");
+        self.desired[..self.installed.get()].iter().map(|entry| entry.ast.get())
     }
 }
 
@@ -482,10 +482,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    pub(super) fn sync_arm_entry_z3(&self) {
+    pub(super) fn sync_arm_entry_z3(&self) -> bool {
+        use crate::executor::program_control::stopping;
+        use crate::smt::finite_domain::singleton::DivisorDomains;
+
         let entry = &self.arm_entry_z3;
         if !entry.dirty.get() {
-            return;
+            return true;
+        }
+        if stopping() {
+            return false;
         }
         assert!(self.transaction_condition_scopes.iter().all(Option::is_some), "同步入口断言前不能叠加原生事务作用域");
 
@@ -493,21 +499,27 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let native = self.z3_solver;
         let installed = entry.installed.get();
         assert!(installed <= entry.common_prefix.get(), "回退已安装的入口断言后必须重建求解器");
-        let total = entry.desired.len();
+        let mut domains = DivisorDomains::default();
         unsafe {
             assert_eq!(Z3_solver_get_num_scopes(ctx, native), 0);
             for (index, assertion) in entry.desired.iter().enumerate().skip(installed) {
-                rewrite::narrow::assert_with_prefix(
-                    self.ctx,
-                    native,
-                    &[self.translate_entry_assertion(assertion)],
-                    entry.desired[..index].iter().map(|entry| entry.ast.get()),
-                );
+                if stopping() {
+                    return false;
+                }
+                let original = self.translate_entry_assertion(assertion);
+                let lowered = rewrite::narrow::lower_in_batch(self.ctx, original, &mut domains, |scanned| {
+                    entry.desired[scanned..index].iter().map(|entry| entry.ast.get())
+                });
+                if stopping() {
+                    return false;
+                }
+                Z3_solver_assert(ctx, native, lowered.as_ref().map_or(original, |ast| ast.z3_ast));
+                entry.installed.set(index + 1);
+                entry.common_prefix.set(index + 1);
             }
         }
-        entry.installed.set(total);
-        entry.common_prefix.set(total);
         entry.dirty.set(false);
+        true
     }
 }
 

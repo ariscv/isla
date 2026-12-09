@@ -36,6 +36,15 @@ struct Domain {
     direct: bool,
 }
 
+/// 一次连续安装所见的必真断言。撤销或更换前缀后重新创建。
+#[derive(Default)]
+pub(in crate::smt) struct DivisorDomains {
+    scanned: usize,
+    visited: AHashSet<Z3_ast>,
+    bounds: AHashMap<Z3_ast, Domain>,
+    contradictory: bool,
+}
+
 unsafe fn numeral_value(ctx: Z3_context, numeral: Z3_ast) -> BigUint {
     let bits = CStr::from_ptr(Z3_get_numeral_binary_string(ctx, numeral)).to_bytes();
     BigUint::parse_bytes(bits, 2).expect("位向量字面量必须是二进制整数")
@@ -192,12 +201,33 @@ pub(in crate::smt) fn lower_zero_remainders<'ctx>(
     roots: &[Z3_ast],
     prefix: impl IntoIterator<Item = Z3_ast>,
 ) -> Option<Vec<Ast<'ctx>>> {
-    if !context.has_unbounded_rewriting() || context.config.proof || context.config.unsat_core {
+    lower_zero_remainders_in_batch(context, roots, &mut DivisorDomains::default(), |_| prefix)
+}
+
+pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item = Z3_ast>>(
+    context: &'ctx Context,
+    roots: &[Z3_ast],
+    state: &mut DivisorDomains,
+    prefix_from: impl FnOnce(usize) -> I,
+) -> Option<Vec<Ast<'ctx>>> {
+    if roots.is_empty()
+        || !context.has_unbounded_rewriting()
+        || context.config.proof
+        || context.config.unsat_core
+        || state.contradictory
+        || stopping()
+    {
         return None;
     }
     let ctx = context.z3_ctx;
     unsafe {
-        let mut pending = roots.to_vec();
+        let mut pending = Vec::with_capacity(roots.len());
+        for &root in roots {
+            if stopping() {
+                return None;
+            }
+            pending.push(root);
+        }
         let mut visited = AHashSet::new();
         let mut tests = Vec::new();
         while let Some(term) = pending.pop() {
@@ -213,28 +243,30 @@ pub(in crate::smt) fn lower_zero_remainders<'ctx>(
                     tests.push((term, operands));
                 }
             }
-            pending.extend((0..Z3_get_app_num_args(ctx, app)).map(|i| Z3_get_app_arg(ctx, app, i)));
+            for i in 0..Z3_get_app_num_args(ctx, app) {
+                if stopping() {
+                    return None;
+                }
+                pending.push(Z3_get_app_arg(ctx, app, i));
+            }
         }
         if tests.is_empty() {
             return None;
         }
-        let facts: Vec<_> = prefix.into_iter().chain(roots.iter().copied()).collect();
+        // 首次遇到零余数测试才读前缀。随后只读上次扫描结束后新增的断言。
+        let mut scanned = state.scanned;
+        let facts = prefix_from(scanned).into_iter().chain(roots.iter().copied()).inspect(|_| scanned += 1);
         let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
-        let mut domains = AHashMap::new();
-        for term in query::flatten_connective(ctx, &facts, DeclKind::AND) {
-            if stopping() {
-                return None;
-            }
-            let Some((app, kind)) = application(ctx, term) else { continue };
-            if matches!(kind, EQ | OR) {
+        query::visit_flattened_connective(ctx, facts, DeclKind::AND, &mut state.visited, |term| {
+            if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
                 if let Some((symbol, bound)) = domain(ctx, app, kind, free) {
-                    if !intersect_domain(&mut domains, symbol, bound) {
-                        return None;
-                    }
+                    state.contradictory = !intersect_domain(&mut state.bounds, symbol, bound);
                 }
             }
-        }
-        if domains.is_empty() {
+            (!state.contradictory).then_some(())
+        })?;
+        state.scanned = scanned;
+        if state.bounds.is_empty() {
             return None;
         }
         let mut replacements = Vec::new();
@@ -243,7 +275,7 @@ pub(in crate::smt) fn lower_zero_remainders<'ctx>(
                 return None;
             }
             let Some(RemainderPower { dividend, divisor, low_width, singleton }) =
-                remainder_power(context, operands, &domains)
+                remainder_power(context, operands, &state.bounds)
             else {
                 continue;
             };
@@ -272,7 +304,18 @@ pub(in crate::smt) fn lower_zero_remainders<'ctx>(
         // 合取仅用于共享一次代入遍历，提交时仍按原始顺序交付各根。
         let conjunction =
             owned_ast(context, Z3_mk_and(ctx, roots.len().try_into().expect("原生断言数超出 Z3 接口"), roots.as_ptr()));
-        conjunction.substitute_bindings(&replacements).map(|term| term.rewrite_args())
+        let conjunction = conjunction.substitute_bindings(&replacements)?;
+        let app = rewrite::ast_as_app_unchecked(ctx, conjunction.z3_ast);
+        let arity = Z3_get_app_num_args(ctx, app);
+        assert_eq!(arity as usize, roots.len(), "代入后的合取必须保留各断言");
+        let mut terms = Vec::with_capacity(roots.len());
+        for index in 0..arity {
+            if stopping() {
+                return None;
+            }
+            terms.push(conjunction.rewrite_child(app, index));
+        }
+        Some(terms)
     }
 }
 

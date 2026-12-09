@@ -3946,7 +3946,11 @@ unsafe fn first_violated_premise(
     model: Z3_model,
     premises: &std::cell::OnceCell<Vec<Z3_ast>>,
 ) -> Option<Z3_ast> {
-    let premises = premises.get_or_init(|| query::flatten_connective(root.ctx.z3_ctx, &[root.z3_ast], DeclKind::AND));
+    if premises.get().is_none() {
+        let terms = query::flatten_connective(root.ctx.z3_ctx, &[root.z3_ast], DeclKind::AND)?;
+        premises.set(terms).expect("查询前提只能展开一次");
+    }
+    let premises = premises.get().unwrap();
     for &premise in premises.iter().rev() {
         if program_control::stopping() {
             return None;
@@ -3971,7 +3975,7 @@ unsafe fn repairable_premise(
     let ctx = root.ctx;
     let z3 = ctx.z3_ctx;
     let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
-    for &premise in premises.get().expect("查询前提必须已展开").iter().rev() {
+    for &premise in premises.get()?.iter().rev() {
         if program_control::stopping() {
             return None;
         }
