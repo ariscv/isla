@@ -18,8 +18,7 @@ pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
     if !limits.can_schedule_slices()
         || !region_arm::transferable_entry(frame)
         || solver.transaction_invalid()
-        || (solver.transaction_depth() != 0
-            && (solver.current_logical_arm().is_none() || solver.current_logical_arm() != frame.region_arm))
+        || solver.transaction_depth() != 0
         || region.has_back_edge
         || state.reverse_region_ready
     {
