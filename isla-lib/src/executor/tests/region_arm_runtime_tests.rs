@@ -1337,7 +1337,7 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
             }
             output.lock().unwrap().push(inputs);
         });
-        assert_eq!(imports.load(Ordering::Relaxed), if workers > 1 { 3 } else { 0 }, "串行和并行各自导入的 B 臂数");
+        assert_eq!(imports.load(Ordering::Relaxed), if workers > 1 { 1 } else { 0 }, "只有顶层区域导入 B 臂");
         let mut output = std::mem::take(&mut *output.lock().unwrap());
         output.sort();
         output
@@ -1594,11 +1594,7 @@ fn check_deferred_indices(nested: bool, name: &str) {
         .unwrap();
         assert_eq!(matches!(result, region_merge::RegionResult::Merged), safe);
         assert_eq!(frame.region_replay.is_some(), !safe, "越界时应按符号断言拒绝");
-        assert_eq!(
-            imported.load(Ordering::Relaxed),
-            usize::from(parallel) * (1 + usize::from(nested)),
-            "B 必须被 A 实际导入"
-        );
+        assert_eq!(imported.load(Ordering::Relaxed), if parallel { 1 } else { 0 }, "只有顶层 B 臂参与远端导入");
         let (remap, events) = observable_trace(&solver);
         events
             .into_iter()
@@ -1612,10 +1608,9 @@ fn check_deferred_indices(nested: bool, name: &str) {
 }
 
 fn check_nested_b(body: Body, label: &'static str) {
-    let (expected_records, expected_tasks) = match body {
-        Body::Loop => (2, 1),
-        Body::Nested | Body::NestedAssert => (2, 2),
-        Body::ThreeLevels | Body::ThreeLevelsAssert => (3, 3),
+    let expected_records = match body {
+        Body::Loop | Body::Nested | Body::NestedAssert => 2,
+        Body::ThreeLevels | Body::ThreeLevelsAssert => 3,
         _ => unreachable!("该夹具只覆盖循环和嵌套区域"),
     };
     let (baseline, stats) = diamond_case(1, None, body, None);
@@ -1637,11 +1632,11 @@ fn check_nested_b(body: Body, label: &'static str) {
         Ok(())
     });
     assert_eq!(diamond_case(1, Some(single), body, None).0, baseline);
-    assert_eq!(exhausted.load(Ordering::Relaxed), expected_tasks, "单线程触及名额上限的次数：{label}");
+    assert_eq!(exhausted.load(Ordering::Relaxed), 1, "只有顶层区域申请线程名额：{label}");
     assert_eq!(diamond_case(2, None, body, None).0, baseline);
     let (observed, log, _) = ordered(4, "worker_claimed", "a_join", label);
     let imports = log.iter().filter(|(point, _)| point == "imported").count();
-    assert_eq!(imports, expected_tasks, "并行执行导入的 B 臂数：{label}");
+    assert_eq!(imports, 1, "并行执行只导入顶层 B 臂：{label}");
     assert_eq!(observed, baseline);
 }
 
@@ -1683,8 +1678,9 @@ fn region_arm_nested_preserves_repeated_register_reads() {
     baseline.sort_by(|a, b| a.results.cmp(&b.results));
     out.sort_by(|a, b| a.results.cmp(&b.results));
     assert_eq!(out, baseline);
-    assert!(out.iter().any(|o| o.events.iter().filter(|e| e.contains("ReadReg")).count() > 1));
-    assert_eq!(log.iter().filter(|(p, _)| p == "imported").count(), 2);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].events.iter().filter(|e| e.contains("ReadReg")).count(), 3);
+    assert_eq!(log.iter().filter(|(p, _)| p == "imported").count(), 1, "内层读取随顶层 B 臂交付");
 }
 
 #[test]
@@ -1794,7 +1790,7 @@ fn region_arm_nested_loop_observes_cancellation_and_path_deadline() {
 }
 
 #[test]
-fn region_arm_waiter_runs_nested_b_without_another_thread() {
+fn region_arm_nested_b_stays_local_with_an_idle_helper() {
     let (idle, wait_idle) = std::sync::mpsc::channel();
     let (claimed, wait_claim) = std::sync::mpsc::channel();
     let wait_idle = Mutex::new(wait_idle);
@@ -1816,13 +1812,25 @@ fn region_arm_waiter_runs_nested_b_without_another_thread() {
         }
         Ok(())
     });
-    let observed = diamond_case(2, Some(hook), Body::Nested, None).0;
+    let (observed, _) = diamond_case(2, Some(hook), Body::Nested, None);
     assert_eq!(observed, diamond_case(1, None, Body::Nested, None).0);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].records.len(), 2);
+    assert_eq!(
+        observed[0].results,
+        BTreeSet::from([(true, true, false), (true, false, true), (false, true, true), (false, false, false)])
+    );
     let log = threads.lock().unwrap();
-    let root = log.iter().find(|(p, _)| p == "a_join").unwrap().1;
-    let helpers: Vec<_> = log.iter().filter(|(p, _)| p == "helping").map(|(_, id)| *id).collect();
-    assert_eq!(helpers, [root]);
-    assert_eq!(log.iter().filter(|(p, _)| p == "imported").count(), 2);
+    let at = |point| log.iter().filter(move |(p, _)| p == point).map(|(_, id)| *id).collect::<Vec<_>>();
+    let claims = at("worker_claimed");
+    let joins = at("a_join");
+    // 唯一一次派发跨线程执行，唯一一次重放只恢复顶层入口的两个布尔声明。
+    assert_eq!((claims.len(), joins.len()), (1, 1));
+    assert_ne!(claims[0], joins[0]);
+    assert_eq!(at("imported"), [joins[0]]);
+    assert_eq!(at("helping").len(), 0);
+    let replays: Vec<_> = log.iter().filter_map(|(p, _)| p.strip_prefix("replayed/")).collect();
+    assert_eq!(replays, ["2"]);
 }
 
 #[test]
@@ -1861,21 +1869,24 @@ fn check_sequential_siblings_reuse() {
 }
 
 #[test]
-fn region_arm_nested_worker_panic_wakes_parent() {
-    let count = Arc::new(AtomicUsize::new(0));
-    let contexts = count.clone();
+fn region_arm_worker_panic_wakes_parent() {
+    let (idle, wait_idle) = std::sync::mpsc::channel();
+    let wait_idle = Mutex::new(wait_idle);
     let observe_claim = wait_for_arm_claim();
     let hook = Arc::new(move |point: &str| {
         observe_claim(point);
-        if point == "context" && contexts.fetch_add(1, Ordering::Relaxed) == 1 {
-            panic!("内层 B 注入 panic");
+        match point {
+            "idle_helper" => idle.send(()).unwrap(),
+            "before_delivery" => {
+                wait_idle.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                panic!("顶层 B 臂注入 panic");
+            }
+            _ => (),
         }
         Ok(())
     });
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| diamond_case(4, Some(hook), Body::Nested, None)));
-    assert_eq!(count.load(Ordering::Relaxed), 3, "触发内层 B 的上下文创建次数");
-    assert!(result.is_err(), "作用域必须把 worker panic 传播到运行入口");
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| diamond(2, Some(hook)))).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>().copied(), Some("顶层 B 臂注入 panic"));
 }
 
 #[test]
