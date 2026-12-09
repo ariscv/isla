@@ -1,8 +1,8 @@
 //! 在有符号整数区间内证明位向量算术的结果位宽，再用模运算重建低位。
 use super::{
     application, bitvector_width, extract_bitfield, sign_extension_base, sort_kind_raw, stopping, Ast, Context,
-    DeclKind, Sort, SortKind, Z3_app, Z3_ast, Z3_context, Z3_get_app_arg, Z3_get_app_num_args, Z3_get_numeral_string,
-    Z3_get_numeral_uint64, Z3_get_sort,
+    DeclKind, Sort, SortKind, Z3_app, Z3_ast, Z3_context, Z3_dec_ref, Z3_get_app_arg, Z3_get_app_num_args,
+    Z3_get_numeral_string, Z3_get_numeral_uint64, Z3_get_sort, Z3_inc_ref, Z3_is_app,
 };
 use crate::smt::witness_shadow::owned_ast;
 use ahash::AHashMap;
@@ -23,6 +23,23 @@ const ULE: u32 = DeclKind::ULEQ as u32;
 const ULT: u32 = DeclKind::ULT as u32;
 const UGE: u32 = DeclKind::UGEQ as u32;
 const UGT: u32 = DeclKind::UGT as u32;
+
+// 键和值都持有原生引用，以免 Z3 回收并复用地址。相同的键和值共用一个引用。
+#[derive(Default)]
+pub(in crate::smt) struct LoweredTerms(AHashMap<Z3_ast, Z3_ast>);
+
+impl LoweredTerms {
+    pub(in crate::smt) fn clear(&mut self, z3: Z3_context) {
+        for (input, output) in self.0.drain() {
+            unsafe {
+                if output != input {
+                    Z3_dec_ref(z3, output);
+                }
+                Z3_dec_ref(z3, input);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -129,31 +146,38 @@ struct Node {
 }
 
 #[derive(Default)]
-struct Analysis(AHashMap<Z3_ast, Node>);
+pub(in crate::smt) struct Analysis<'ctx> {
+    nodes: AHashMap<Z3_ast, Node>,
+    projections: AHashMap<u32, AHashMap<Z3_ast, Ast<'ctx>>>,
+}
 
-impl Analysis {
+impl<'ctx> Analysis<'ctx> {
+    unsafe fn shape(&self, z3: Z3_context, node: Z3_ast) -> Shape {
+        self.nodes.get(&node).map_or_else(|| Shape::of(z3, node), |entry| entry.shape)
+    }
+
     unsafe fn visit(&mut self, z3: Z3_context, root: Z3_ast, shape: Shape) -> Option<&Bounds> {
-        let mut pending = vec![(root, shape, false)];
+        if self.nodes.contains_key(&root) {
+            return self.nodes[&root].bounds.as_ref();
+        }
+        let mut pending = vec![(root, Some(shape), false)];
         while let Some((node, shape, ready)) = pending.pop() {
-            if self.0.contains_key(&node) {
-                continue;
-            }
             if stopping() {
                 return None;
             }
-            if ready {
+            if self.nodes.contains_key(&node) {
+                continue;
+            }
+            let shape = shape.unwrap_or_else(|| Shape::of(z3, node));
+            if ready || matches!(shape, Shape::Opaque | Shape::Literal | Shape::ZeroPrefix { .. }) {
                 let bounds = self.bounds(z3, node, shape);
-                self.0.insert(node, Node { shape, bounds });
+                self.nodes.insert(node, Node { shape, bounds });
             } else {
-                pending.push((node, shape, true));
-                for child in shape.children(z3) {
-                    if !self.0.contains_key(&child) {
-                        pending.push((child, Shape::of(z3, child), false));
-                    }
-                }
+                pending.push((node, Some(shape), true));
+                pending.extend(shape.children(z3).map(|child| (child, None, false)));
             }
         }
-        self.0[&root].bounds.as_ref()
+        self.nodes[&root].bounds.as_ref()
     }
 
     unsafe fn bounds(&self, z3: Z3_context, node: Z3_ast, shape: Shape) -> Option<Bounds> {
@@ -170,7 +194,7 @@ impl Analysis {
             }
             Shape::Extend { base, signed } => {
                 let source_width = bitvector_width(z3, base);
-                match self.0[&base].bounds.as_ref() {
+                match self.nodes[&base].bounds.as_ref() {
                     Some(base) if signed || base.nonnegative() => {
                         Bounds { min: base.min.clone(), max: base.max.clone() }
                     }
@@ -183,7 +207,7 @@ impl Analysis {
             }
             Shape::ZeroPrefix { suffix_width } => Bounds::full(suffix_width, false),
             Shape::Operation { kind, .. } => {
-                let mut children = shape.children(z3).map(|child| self.0[&child].bounds.as_ref());
+                let mut children = shape.children(z3).map(|child| self.nodes[&child].bounds.as_ref());
                 let left = children.next().unwrap()?;
                 if kind == NEG {
                     Bounds { min: -&left.max, max: -&left.min }
@@ -225,12 +249,19 @@ impl Analysis {
     }
 
     /// 低 k 位投影与模 2^k 的算术及选择可交换。保留选择条件与所有共享子项。
-    unsafe fn project<'ctx, const N: usize>(&self, ast: &Ast<'ctx>, roots: [Z3_ast; N], width: u32) -> [Ast<'ctx>; N] {
-        let ctx = ast.ctx;
+    unsafe fn project<const N: usize>(
+        &mut self,
+        ctx: &'ctx Context,
+        roots: [Z3_ast; N],
+        width: u32,
+    ) -> Option<[Ast<'ctx>; N]> {
         let z3 = ctx.z3_ctx;
-        let mut outputs = AHashMap::new();
+        let outputs = self.projections.entry(width).or_default();
         let mut pending = roots.map(|node| (node, false)).to_vec();
         while let Some((node, ready)) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             if outputs.contains_key(&node) {
                 continue;
             }
@@ -238,7 +269,7 @@ impl Analysis {
                 outputs.insert(node, owned_ast(ctx, node));
                 continue;
             }
-            let shape = self.0[&node].shape;
+            let shape = self.nodes[&node].shape;
             let output = match shape {
                 Shape::Extend { base, signed } => {
                     let source_width = bitvector_width(z3, base);
@@ -261,7 +292,9 @@ impl Analysis {
                     let mut children = shape.children(z3).map(|child| &outputs[&child]);
                     let left = children.next().unwrap();
                     match kind {
-                        ADD => children.fold(left.clone(), |sum, term| sum.mk_bvadd(term)),
+                        ADD => {
+                            children.try_fold(left.clone(), |sum, term| (!stopping()).then(|| sum.mk_bvadd(term)))?
+                        }
                         SUB => left.mk_bvsub(children.next().unwrap()),
                         MUL => {
                             let right = children.next().unwrap();
@@ -286,7 +319,7 @@ impl Analysis {
                     continue;
                 }
                 Shape::Literal => {
-                    let value = &self.0[&node].bounds.as_ref().unwrap().min & (power_of_two(width) - 1u8);
+                    let value = &self.nodes[&node].bounds.as_ref().unwrap().min & (power_of_two(width) - 1u8);
                     if let Ok(value) = u64::try_from(&value) {
                         Ast::mk_bv_u64(ctx, width, value)
                     } else {
@@ -299,98 +332,108 @@ impl Analysis {
             };
             outputs.insert(node, output);
         }
-        roots.map(|root| outputs[&root].clone())
-    }
-}
-
-pub(in crate::smt) unsafe fn rewrite<'ctx>(ast: &Ast<'ctx>, app: Z3_app, kind: u32) -> Option<Ast<'ctx>> {
-    let z3 = ast.ctx.z3_ctx;
-    let arithmetic = matches!(kind, ADD | SUB);
-    let comparison = matches!(kind, EQ | SLE | SLT | SGE | SGT | ULE | ULT | UGE | UGT);
-    if !arithmetic && !comparison {
-        return None;
+        Some(roots.map(|root| outputs[&root].clone()))
     }
 
-    let [left, right] = [0, 1].map(|i| Z3_get_app_arg(z3, app, i));
-    if kind == EQ && sort_kind_raw(z3, Z3_get_sort(z3, left)) != SortKind::BV as u32 {
-        return None;
-    }
-    let left_shape = Shape::of(z3, left);
-    if matches!(left_shape, Shape::Opaque) {
-        return None;
-    }
-    let right_shape = Shape::of(z3, right);
-    if matches!(right_shape, Shape::Opaque)
-        || (matches!(left_shape, Shape::Literal) && matches!(right_shape, Shape::Literal))
-    {
-        return None;
-    }
-    let width = bitvector_width(z3, left);
-    let mut analysis = Analysis::default();
-    if arithmetic {
-        let shape = Shape::Operation { app, kind, first: 0, arity: Z3_get_app_num_args(z3, app) };
-        let bounds = analysis.visit(z3, ast.z3_ast, shape)?;
-        let signed = !bounds.nonnegative();
-        let narrow = u32::try_from(bounds.width(signed)).unwrap();
-        if narrow >= width {
+    pub(in crate::smt) unsafe fn rewrite(
+        &mut self,
+        ctx: &'ctx Context,
+        node: Z3_ast,
+        app: Z3_app,
+        kind: u32,
+    ) -> Option<Ast<'ctx>> {
+        let z3 = ctx.z3_ctx;
+        let arithmetic = matches!(kind, ADD | SUB);
+        let comparison = matches!(kind, EQ | SLE | SLT | SGE | SGT | ULE | ULT | UGE | UGT);
+        if !arithmetic && !comparison {
             return None;
         }
-        let [low] = analysis.project(ast, [ast.z3_ast], narrow);
-        return Some(if signed { low.sign_extend(width - narrow) } else { low.zero_extend(width - narrow) });
-    }
 
-    let left_bounds = analysis.visit(z3, left, left_shape)?;
-    let left_unsigned = left_bounds.nonnegative().then(|| left_bounds.width(false));
-    let left_signed = left_bounds.width(true);
-    let right_bounds = analysis.visit(z3, right, right_shape)?;
+        let [left, right] = [0, 1].map(|i| Z3_get_app_arg(z3, app, i));
+        if kind == EQ && sort_kind_raw(z3, Z3_get_sort(z3, left)) != SortKind::BV as u32 {
+            return None;
+        }
+        let left_shape = self.shape(z3, left);
+        if matches!(left_shape, Shape::Opaque) {
+            return None;
+        }
+        let right_shape = self.shape(z3, right);
+        if matches!(right_shape, Shape::Opaque)
+            || (matches!(left_shape, Shape::Literal) && matches!(right_shape, Shape::Literal))
+        {
+            return None;
+        }
+        // 一位已经是最小位宽，无须构造区间。
+        let width = bitvector_width(z3, left);
+        if width == 1 {
+            return None;
+        }
+        if arithmetic {
+            let shape = Shape::Operation { app, kind, first: 0, arity: Z3_get_app_num_args(z3, app) };
+            let bounds = self.visit(z3, node, shape)?;
+            let signed = !bounds.nonnegative();
+            let narrow = u32::try_from(bounds.width(signed)).unwrap();
+            if narrow >= width {
+                return None;
+            }
+            let [low] = self.project(ctx, [node], narrow)?;
+            return Some(if signed { low.sign_extend(width - narrow) } else { low.zero_extend(width - narrow) });
+        }
 
-    // 同一种扩展在无符号顺序下也严格递增。只要可能为负，就为两侧都保留符号位。
-    let (narrow, signed) = match (left_unsigned, right_bounds.nonnegative()) {
-        (Some(left), true) => (left.max(right_bounds.width(false)), false),
-        _ => (left_signed.max(right_bounds.width(true)), true),
-    };
-    if narrow >= u64::from(width) {
-        return None;
+        let left_bounds = self.visit(z3, left, left_shape)?;
+        let left_unsigned = left_bounds.nonnegative().then(|| left_bounds.width(false));
+        let left_signed = left_bounds.width(true);
+        let right_bounds = self.visit(z3, right, right_shape)?;
+
+        // 同一种扩展在无符号顺序下也严格递增。只要可能为负，就为两侧都保留符号位。
+        let (narrow, signed) = match (left_unsigned, right_bounds.nonnegative()) {
+            (Some(left), true) => (left.max(right_bounds.width(false)), false),
+            _ => (left_signed.max(right_bounds.width(true)), true),
+        };
+        if narrow >= u64::from(width) {
+            return None;
+        }
+        let [a, b] = self.project(ctx, [left, right], u32::try_from(narrow).unwrap())?;
+        Some(match kind {
+            EQ => a.mk_eq(&b),
+            SLE if signed => a.mk_bvsle(&b),
+            SLT if signed => a.mk_bvslt(&b),
+            SGE if signed => a.mk_bvsge(&b),
+            SGT if signed => a.mk_bvsgt(&b),
+            SLE | ULE => a.mk_bvule(&b),
+            SLT | ULT => a.mk_bvult(&b),
+            SGE | UGE => a.mk_bvuge(&b),
+            SGT | UGT => a.mk_bvugt(&b),
+            _ => unreachable!(),
+        })
     }
-    let [a, b] = analysis.project(ast, [left, right], u32::try_from(narrow).unwrap());
-    Some(match kind {
-        EQ => a.mk_eq(&b),
-        SLE if signed => a.mk_bvsle(&b),
-        SLT if signed => a.mk_bvslt(&b),
-        SGE if signed => a.mk_bvsge(&b),
-        SGT if signed => a.mk_bvsgt(&b),
-        SLE | ULE => a.mk_bvule(&b),
-        SLT | ULT => a.mk_bvult(&b),
-        SGE | UGE => a.mk_bvuge(&b),
-        SGT | UGT => a.mk_bvugt(&b),
-        _ => unreachable!(),
-    })
 }
 
 /// 原生提交使用等价式。调用方在遍历期间保活原始断言，供结构判定和见证修补使用。
 pub(in crate::smt) unsafe fn lower<'ctx>(ctx: &'ctx Context, roots: &[Z3_ast]) -> Option<Vec<Ast<'ctx>>> {
-    if roots.is_empty() || !ctx.has_unbounded_rewriting() || ctx.config.proof || ctx.config.unsat_core {
+    if roots.is_empty() || !ctx.has_unbounded_rewriting() || ctx.config.proof || ctx.config.unsat_core || stopping() {
         return None;
     }
 
     let z3 = ctx.z3_ctx;
-    let mut outputs: AHashMap<Z3_ast, Option<Ast<'ctx>>> = AHashMap::new();
-    let mut pending: Vec<_> = roots.iter().map(|&root| (root, false)).collect();
+    let mut cache = ctx.lowered_terms.borrow_mut();
+    let outputs = &mut cache.0;
+    let mut pending: Vec<_> =
+        roots.iter().filter(|&root| !outputs.contains_key(root)).map(|&root| (root, false)).collect();
+    // 已被改写替换的中间输入也必须保活，区间和投影表用其地址作为键。
+    let mut rebuilt_inputs = Vec::new();
+    let mut analysis = Analysis::default();
     let mut args = Vec::new();
     while let Some((node, ready)) = pending.pop() {
-        if outputs.contains_key(&node) {
-            continue;
-        }
         if stopping() {
             return None;
         }
-        let Some((app, kind)) = application(z3, node) else {
-            outputs.insert(node, None);
+        if outputs.contains_key(&node) || !Z3_is_app(z3, node) {
             continue;
-        };
+        }
+        let app = super::ast_as_app_unchecked(z3, node);
         let arity = Z3_get_app_num_args(z3, app);
         if arity == 0 {
-            outputs.insert(node, None);
             continue;
         }
         if !ready {
@@ -402,25 +445,40 @@ pub(in crate::smt) unsafe fn lower<'ctx>(ctx: &'ctx Context, roots: &[Z3_ast]) -
         let mut changed = false;
         for i in 0..arity {
             let child = Z3_get_app_arg(z3, app, i);
-            let rewritten = outputs[&child].as_ref();
-            changed |= rewritten.is_some();
-            args.push(rewritten.map_or(child, |term| term.z3_ast));
+            let output = outputs.get(&child).copied().unwrap_or(child);
+            changed |= output != child;
+            args.push(output);
         }
         let rebuilt =
             if changed { Some(owned_ast(ctx, super::Z3_update_term(z3, node, arity, args.as_ptr()))) } else { None };
+        let kind = super::decl_kind_raw(z3, super::Z3_get_app_decl(z3, app));
         let rewritten = if matches!(kind, ADD | SUB | EQ | SLE | SLT | SGE | SGT | ULE | ULT | UGE | UGT) {
-            let input = rebuilt.as_ref().cloned().unwrap_or_else(|| owned_ast(ctx, node));
-            let app = super::ast_as_app_unchecked(z3, input.z3_ast);
-            rewrite(&input, app, kind).inspect(|_| super::hit(4))
+            let input = rebuilt.as_ref().map_or(node, |term| term.z3_ast);
+            let input_app = if rebuilt.is_some() { super::ast_as_app_unchecked(z3, input) } else { app };
+            let rewritten = analysis.rewrite(ctx, input, input_app, kind);
+            if stopping() {
+                return None;
+            }
+            rewritten.inspect(|_| super::hit(4))
         } else {
             None
         };
-        outputs.insert(node, rewritten.or(rebuilt));
+        let output = if rewritten.is_some() {
+            rebuilt_inputs.extend(rebuilt);
+            rewritten
+        } else {
+            rebuilt
+        };
+        let output_ast = output.as_ref().map_or(node, |term| term.z3_ast);
+        Z3_inc_ref(z3, node);
+        if output_ast != node {
+            Z3_inc_ref(z3, output_ast);
+        }
+        outputs.insert(node, output_ast);
     }
 
-    roots.iter().any(|root| outputs[root].is_some()).then(|| {
-        roots.iter().map(|&root| outputs[&root].as_ref().cloned().unwrap_or_else(|| owned_ast(ctx, root))).collect()
-    })
+    (!stopping() && roots.iter().any(|root| outputs.get(root).is_some_and(|output| output != root)))
+        .then(|| roots.iter().map(|&root| owned_ast(ctx, outputs.get(&root).copied().unwrap_or(root))).collect())
 }
 
 pub(in crate::smt) unsafe fn assert_all(ctx: &Context, solver: super::Z3_solver, roots: &[Z3_ast]) {

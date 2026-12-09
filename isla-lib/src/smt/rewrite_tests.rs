@@ -25,7 +25,7 @@ pub(super) fn equivalent(context: &Context, a: &Ast, b: &Ast) {
 fn narrow(ast: Ast<'_>) -> Ast<'_> {
     unsafe {
         let (app, kind) = rewrite::application(ast.ctx.z3_ctx, ast.z3_ast).unwrap();
-        rewrite::narrow::rewrite(&ast, app, kind).unwrap_or(ast)
+        rewrite::narrow::Analysis::default().rewrite(ast.ctx, ast.z3_ast, app, kind).unwrap_or(ast)
     }
 }
 
@@ -118,6 +118,29 @@ fn effective_width_rejects_modular_overflow_and_false_sign_extension() {
 }
 
 #[test]
+fn effective_width_rejects_negation_overflow_at_signed_minimum() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let input = variable(&mut solver, 1);
+    let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+    let minimum = Ast::mk_bv_u64(&ctx, 8, 128);
+    let selected = input.mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+    let operand = selected.ite(&minimum, &zero);
+    let negated = operand.mk_bvneg();
+    let original = negated.mk_bvslt(&zero);
+    let result = narrow(original.clone());
+    assert_eq!(result.z3_ast, original.z3_ast);
+    equivalent(&ctx, &result, &selected);
+    let extended = negated.sign_extend(120).mk_bvslt(&zero.zero_extend(120));
+    let result = narrow(extended.clone());
+    assert!(result.rewrite_kind(DeclKind::SLT));
+    assert!(result.rewrite_args().iter().all(|arg| arg.bv_width() == Some(8)));
+    equivalent(&ctx, &extended, &result);
+    equivalent(&ctx, &result, &selected);
+}
+
+#[test]
 fn effective_width_translates_normalized_extensions_and_wide_nary_sum() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -176,10 +199,18 @@ fn effective_width_uses_one_signed_bit_for_zero_and_minus_one() {
     let bit = variable(&mut solver, 1);
     let wide = bit.sign_extend(127);
     let zero = Ast::mk_bv_u64(&ctx, 128, 0);
-    for original in [wide.mk_bvsgt(&zero), wide.mk_bvuge(&zero), wide.mk_eq(&zero)] {
+    for (original, expected) in [
+        (wide.mk_bvsgt(&zero), [false, false]),
+        (wide.mk_bvuge(&zero), [true, true]),
+        (wide.mk_eq(&zero), [true, false]),
+    ] {
         let result = narrow(original.clone());
         assert!(result.rewrite_args().iter().all(|arg| arg.bv_width() == Some(1)));
         equivalent(&ctx, &original, &result);
+        for (value, expected) in [0, 1].into_iter().zip(expected) {
+            let input = bit.mk_eq(&Ast::mk_bv_u64(&ctx, 1, value));
+            equivalent(&ctx, &input.mk_and(&result.mk_eq(&Ast::mk_bool(&ctx, expected))), &input);
+        }
     }
 }
 
@@ -192,14 +223,46 @@ fn effective_width_reuses_shared_choice_arms_across_deep_dags() {
     let y = variable(&mut solver, 8);
     let mut left = x.zero_extend(120);
     let mut right = y.zero_extend(120);
+    let mut inputs = x.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 0)).mk_and(&y.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 255)));
     for i in 0..40 {
         let selector = variable(&mut solver, 8).mk_eq(&Ast::mk_bv_u64(&ctx, 8, i));
         (left, right) = (selector.ite(&left, &right), selector.ite(&right, &left));
+        inputs = inputs.mk_and(&selector.mk_eq(&Ast::mk_bool(&ctx, i != 39)));
     }
     let original = left.mk_bvule(&right);
     let rewritten = narrow(original.clone());
     assert!(rewritten.rewrite_args().iter().all(|arg| arg.bv_width() == Some(8)));
     equivalent(&ctx, &original, &rewritten);
+    let args = rewritten.rewrite_args();
+    equivalent(&ctx, &inputs.mk_and(&args[0].mk_eq(&Ast::mk_bv_u64(&ctx, 8, 255))), &inputs);
+    equivalent(&ctx, &inputs.mk_and(&args[1].mk_eq(&Ast::mk_bv_u64(&ctx, 8, 0))), &inputs);
+    equivalent(&ctx, &inputs.mk_and(&rewritten.mk_not()), &inputs);
+}
+
+#[test]
+fn native_effective_width_reuses_lowered_nodes_across_submissions() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::native_effective_width_reuses_lowered_nodes_across_submissions"
+    )) {
+        return;
+    }
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = variable(&mut solver, 8).zero_extend(120);
+    let y = variable(&mut solver, 8).zero_extend(120);
+    let shared = x.mk_bvadd(&y).mk_bvule(&Ast::mk_bv_u64(&ctx, 128, 255));
+    let negated = shared.mk_not();
+    let lower = |ast: &Ast| unsafe { rewrite::narrow::lower(&ctx, &[ast.z3_ast]).unwrap().pop().unwrap() };
+    let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
+    let before = hits();
+    equivalent(&ctx, &shared, &lower(&shared));
+    let after_first = hits();
+    assert!(after_first > before);
+    equivalent(&ctx, &negated, &lower(&negated));
+    equivalent(&ctx, &shared, &lower(&shared));
+    assert_eq!(hits(), after_first);
 }
 
 #[test]

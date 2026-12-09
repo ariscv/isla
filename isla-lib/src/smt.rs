@@ -1483,6 +1483,7 @@ pub struct Context {
     arm_entry_generation: Cell<usize>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
+    lowered_terms: RefCell<rewrite::narrow::LoweredTerms>,
 }
 
 #[cfg(test)]
@@ -1533,6 +1534,7 @@ impl Context {
                 arm_entry_generation: Cell::new(0),
                 structural_bools: RefCell::default(),
                 small_simplifications: RefCell::default(),
+                lowered_terms: RefCell::default(),
             }
         }
     }
@@ -1561,6 +1563,7 @@ impl Drop for Context {
         }
         self.structural_bools.get_mut().clear(self.z3_ctx);
         self.small_simplifications.get_mut().clear(self.z3_ctx);
+        self.lowered_terms.get_mut().clear(self.z3_ctx);
         unsafe { Z3_del_context(self.z3_ctx) }
         memory_reclaim::trim_process_heap(self.config.solver_options.memory, native_bytes);
         #[cfg(test)]
