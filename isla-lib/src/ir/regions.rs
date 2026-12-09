@@ -624,10 +624,23 @@ impl RegionCfg {
 struct FunctionAnalysis {
     cfg: RegionCfg,
     full_cfg: RegionCfg,
-    single_reads: HashMap<Name, Option<usize>>,
     future_reads: Vec<HashSet<Name>>,
     address_taken: HashSet<Name>,
+    comparison_consumers: HashMap<usize, ComparisonConsumer>,
     loop_controls: OnceLock<Arc<[loop_control::Site]>>,
+}
+
+struct ComparisonConsumer {
+    pc: usize,
+    direct_jump: bool,
+    entry_locals: HashMap<Name, bool>,
+}
+
+#[derive(Clone, Copy)]
+enum ComparisonSlot {
+    Boolean,
+    Other,
+    Entry(Name),
 }
 
 /// 调用者持有的函数缓存。借用不可变指令序列，避免函数改写后复用陈旧结果。
@@ -681,11 +694,14 @@ pub fn instruction_operands<B>(instr: &Instr<Name, B>) -> (Vec<&Exp<Name>>, Opti
     (expressions, destination, implicit_read)
 }
 
-fn boolean_guard_operand(exp: &Exp<Name>, boolean: &impl Fn(Name) -> bool) -> bool {
+fn boolean_guard_operand(exp: &Exp<Name>, boolean: &mut impl FnMut(Name) -> bool) -> bool {
     match exp {
         Exp::Id(name) => boolean(*name),
         Exp::Bool(_) => true,
-        Exp::Call(Op::Not | Op::And | Op::Or, args) => args.iter().all(|arg| boolean_guard_operand(arg, boolean)),
+        Exp::Call(Op::Not, args) if args.len() == 1 => boolean_guard_operand(&args[0], boolean),
+        Exp::Call(Op::And | Op::Or, args) if args.len() == 2 => {
+            args.iter().all(|arg| boolean_guard_operand(arg, boolean))
+        }
         _ => false,
     }
 }
@@ -747,102 +763,133 @@ impl<B: BV> FunctionRegions<B> {
     /// 仅接受比较赋值后沿直线运行到唯一读者的本地布尔槽。
     pub(crate) fn comparison_jump(&self, pc: usize, name: Name) -> Option<usize> {
         let analysis = self.analysis();
-        let jump = (*analysis.single_reads.get(&name)?)?;
-        if !matches!(&self.instrs[jump], Instr::Jump(Exp::Id(input), ..) if *input == name) {
-            return None;
-        }
+        let consumer = analysis.comparison_consumers.get(&pc)?;
         let declarations = analysis.full_cfg.declarations.get(&name)?;
-        if jump <= pc || declarations.len() != 1 || declarations.first()? >= &pc {
-            return None;
-        }
-        let straight_line = (pc + 1..=jump).all(|next| {
-            (next == jump || matches!(&self.instrs[next], Instr::Decl(other, ..) if *other != name))
-                && analysis.full_cfg.predecessors(next).eq(std::iter::once(next - 1))
-        });
-        straight_line.then_some(jump)
+        (consumer.direct_jump && declarations.len() == 1 && declarations.first()? < &pc).then_some(consumer.pc)
     }
 
-    /// 沿本次执行的顺序追踪只读一次的局部比较结果，直到第一个实际消费守卫的指令。
-    pub(crate) fn comparison_consumer(
+    /// 静态链按 PC 缓存。运行时只检查链入口需要的本地槽位及布尔类型。
+    pub(crate) fn comparison_consumer(&self, pc: usize, active_local: impl Fn(Name) -> Option<bool>) -> Option<usize> {
+        let consumer = self.analysis().comparison_consumers.get(&pc)?;
+        consumer
+            .entry_locals
+            .iter()
+            .all(|(name, boolean)| active_local(*name).is_some_and(|is_boolean| !boolean || is_boolean))
+            .then_some(consumer.pc)
+    }
+
+    /// 沿唯一前驱的直线追踪每个只在一条指令中读取的布尔结果。
+    fn analyze_comparison_consumer(
         &self,
         pc: usize,
         mut name: Name,
-        active_local: impl Fn(Name) -> Option<bool>,
-    ) -> Option<usize> {
-        let analysis = self.analysis();
-        let declarations = &analysis.full_cfg.declarations;
+        cfg: &RegionCfg,
+        single_reads: &HashMap<Name, Option<usize>>,
+        address_taken: &HashSet<Name>,
+        mut sources: HashSet<Name>,
+    ) -> Option<ComparisonConsumer> {
         let private = |name| {
             !matches!(name, RETURN | crate::ir::HAVE_EXCEPTION | crate::ir::CURRENT_EXCEPTION)
-                && !analysis.address_taken.contains(&name)
+                && !address_taken.contains(&name)
         };
-        let local_at = |name, next| {
-            private(name)
-                && (active_local(name).is_some()
-                    || declarations.get(&name).is_some_and(|sites| sites.range(pc + 1..next).next().is_some()))
-        };
-        if !private(name) || active_local(name).is_none() {
+        if !private(name) {
             return None;
         }
-        // 有些布尔原语会用具体的短路值掩盖另一项的类型错误。只允许已经确定为布尔值的项参与组合。
-        let initial = name;
-        let mut boolean_slots = HashMap::new();
-        let mut reader = (*analysis.single_reads.get(&name)?)?;
-        for (next, instr) in self.instrs.iter().enumerate().skip(pc + 1) {
-            if next > reader {
+        let mut reader = (*single_reads.get(&name)?)?;
+        let mut slots = HashMap::from([(name, ComparisonSlot::Boolean)]);
+        let mut entry_locals = HashMap::from([(name, false)]);
+        let slot_at = |name, slots: &HashMap<_, _>, entry: &mut HashMap<_, _>| {
+            if !private(name) {
                 return None;
             }
-            let boolean = |exp: &Exp<Name>| {
-                boolean_guard_operand(exp, &|slot| {
-                    local_at(slot, next)
-                        && (slot == initial
-                            || boolean_slots.get(&slot).copied().or_else(|| active_local(slot)) == Some(true))
-                })
-            };
-            let operand = |exp: &Exp<Name>| match exp {
-                Exp::Id(slot) => local_at(*slot, next),
-                Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) => true,
-                _ => boolean(exp),
-            };
-            let (destination, is_boolean) = match instr {
-                Instr::Jump(exp, ..) if next == reader && boolean(exp) => return Some(next),
+            Some(slots.get(&name).copied().unwrap_or_else(|| {
+                entry.entry(name).or_insert(false);
+                ComparisonSlot::Entry(name)
+            }))
+        };
+        let boolean = |exp: &Exp<Name>, slots: &HashMap<_, _>, entry: &mut HashMap<_, _>| {
+            boolean_guard_operand(exp, &mut |slot| match slot_at(slot, slots, entry) {
+                Some(ComparisonSlot::Boolean) => true,
+                Some(ComparisonSlot::Entry(source)) => {
+                    entry.insert(source, true);
+                    true
+                }
+                _ => false,
+            })
+        };
+        let operand = |exp: &Exp<Name>, slots: &HashMap<_, _>, entry: &mut HashMap<_, _>| match exp {
+            Exp::Id(slot) => slot_at(*slot, slots, entry),
+            Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) => Some(ComparisonSlot::Other),
+            exp => boolean(exp, slots, entry).then_some(ComparisonSlot::Boolean),
+        };
+        let mut direct = true;
+        for (next, instr) in self.instrs.iter().enumerate().skip(pc + 1) {
+            if next > reader || !cfg.predecessors(next).eq(std::iter::once(next - 1)) {
+                return None;
+            }
+            let (destination, kind) = match instr {
+                Instr::Jump(exp, target, _)
+                    if next == reader && *target > next && boolean(exp, &slots, &mut entry_locals) =>
+                {
+                    let direct_jump = direct && matches!(exp, Exp::Id(input) if *input == name);
+                    return Some(ComparisonConsumer { pc: next, direct_jump, entry_locals });
+                }
                 Instr::PrimopBinary(_, f, Exp::Id(input), _, _)
                     if next == reader && *input == name && primop::is_assertion(*f) =>
                 {
-                    return Some(next);
+                    return Some(ComparisonConsumer { pc: next, direct_jump: false, entry_locals });
                 }
-                Instr::Decl(slot, ty, _) if *slot != name && private(*slot) => {
-                    boolean_slots.insert(*slot, matches!(ty, super::Ty::Bool));
-                    continue;
+                Instr::Decl(slot, ty, _) if private(*slot) => {
+                    let kind =
+                        if matches!(ty, super::Ty::Bool) { ComparisonSlot::Boolean } else { ComparisonSlot::Other };
+                    (*slot, kind)
                 }
-                Instr::Init(slot, _, exp, _) if private(*slot) && operand(exp) => (*slot, boolean(exp)),
-                Instr::Copy(Loc::Id(slot), exp, _) if local_at(*slot, next) && operand(exp) => (*slot, boolean(exp)),
+                Instr::Init(slot, _, exp, _) if private(*slot) => (*slot, operand(exp, &slots, &mut entry_locals)?),
+                Instr::Copy(Loc::Id(slot), exp, _) => {
+                    slot_at(*slot, &slots, &mut entry_locals)?;
+                    (*slot, operand(exp, &slots, &mut entry_locals)?)
+                }
                 Instr::PrimopUnary(Loc::Id(slot), f, exp, _)
-                    if std::ptr::fn_addr_eq(*f, primop::not_bool::<B> as primop::Unary<B>)
-                        && local_at(*slot, next)
-                        && boolean(exp) =>
+                    if std::ptr::fn_addr_eq(*f, primop::not_bool::<B> as primop::Unary<B>) =>
                 {
-                    (*slot, true)
+                    slot_at(*slot, &slots, &mut entry_locals)?;
+                    if !boolean(exp, &slots, &mut entry_locals) {
+                        return None;
+                    }
+                    (*slot, ComparisonSlot::Boolean)
                 }
-                Instr::PrimopBinary(Loc::Id(slot), f, lhs, rhs, _)
-                    if local_at(*slot, next)
-                        && ((primop::deferred_comparison(*f).is_some() && operand(lhs) && operand(rhs))
-                            || ([primop::and_bool::<B> as primop::Binary<B>, primop::or_bool::<B>]
-                                .into_iter()
-                                .any(|op| std::ptr::fn_addr_eq(*f, op))
-                                && boolean(lhs)
-                                && boolean(rhs))) =>
-                {
-                    (*slot, true)
+                Instr::PrimopBinary(Loc::Id(slot), f, lhs, rhs, _) => {
+                    slot_at(*slot, &slots, &mut entry_locals)?;
+                    // Sail 的 neq_bool 展开为 eq_bool 和 not_bool。
+                    if [primop::and_bool::<B> as primop::Binary<B>, primop::or_bool::<B>, primop::eq_bool::<B>]
+                        .into_iter()
+                        .any(|op| std::ptr::fn_addr_eq(*f, op))
+                    {
+                        if !boolean(lhs, &slots, &mut entry_locals) || !boolean(rhs, &slots, &mut entry_locals) {
+                            return None;
+                        }
+                        if next == reader && std::ptr::fn_addr_eq(*f, primop::eq_bool::<B> as primop::Binary<B>) {
+                            lhs.collect_ids(&mut sources);
+                            rhs.collect_ids(&mut sources);
+                        }
+                    } else if next != reader && primop::deferred_comparison(*f).is_some() {
+                        operand(lhs, &slots, &mut entry_locals)?;
+                        operand(rhs, &slots, &mut entry_locals)?;
+                    } else {
+                        return None;
+                    }
+                    (*slot, ComparisonSlot::Boolean)
                 }
                 _ => return None,
             };
-            if destination == name {
+            if destination == name || sources.contains(&destination) {
                 return None;
             }
-            boolean_slots.insert(destination, is_boolean);
+            direct &= matches!(instr, Instr::Decl(..));
+            slots.insert(destination, kind);
             if next == reader {
                 name = destination;
-                reader = (*analysis.single_reads.get(&name)?)?;
+                reader = (*single_reads.get(&name)?)?;
             }
         }
         None
@@ -871,11 +918,6 @@ impl<B: BV> FunctionRegions<B> {
                     terminal_calls: &self.terminal_calls,
                 },
             );
-            if let Some(constants) = &self.constant_returns {
-                let branches = full_cfg.constant_branches(&self.instrs, constants);
-                cfg.retain_constant_branches(&branches);
-                full_cfg.retain_constant_branches(&branches);
-            }
             let mut reads = vec![HashSet::new(); self.instrs.len() + 1];
             let mut address_taken = HashSet::new();
             let mut single_reads = HashMap::new();
@@ -903,6 +945,32 @@ impl<B: BV> FunctionRegions<B> {
                 if self.recreated_slot_liveness {
                     reads[pc].extend(destination.map(Loc::id));
                 }
+            }
+            // 常量边裁剪前判定唯一前驱，避免其它 CFG 边进入比较链。
+            let mut comparison_consumers = HashMap::new();
+            for (pc, instr) in self.instrs.iter().enumerate() {
+                if let Instr::PrimopBinary(Loc::Id(name), operation, lhs, rhs, _) = instr {
+                    if primop::deferred_comparison(*operation).is_some() {
+                        let mut sources = HashSet::new();
+                        lhs.collect_ids(&mut sources);
+                        rhs.collect_ids(&mut sources);
+                        if let Some(consumer) = self.analyze_comparison_consumer(
+                            pc,
+                            *name,
+                            &full_cfg,
+                            &single_reads,
+                            &address_taken,
+                            sources,
+                        ) {
+                            comparison_consumers.insert(pc, consumer);
+                        }
+                    }
+                }
+            }
+            if let Some(constants) = &self.constant_returns {
+                let branches = full_cfg.constant_branches(&self.instrs, constants);
+                cfg.retain_constant_branches(&branches);
+                full_cfg.retain_constant_branches(&branches);
             }
             // 槽位活跃性：live_in = 用到 ∪ (⋃ live_in(successor) − 重新建槽)。
             // 只在 Decl/Init 截断；Init 右侧读取已保留在本指令的用途中。
@@ -937,9 +1005,9 @@ impl<B: BV> FunctionRegions<B> {
             FunctionAnalysis {
                 cfg,
                 full_cfg,
-                single_reads,
                 future_reads: reads,
                 address_taken,
+                comparison_consumers,
                 loop_controls: OnceLock::new(),
             }
         })
@@ -1225,7 +1293,7 @@ mod tests {
         ];
         let consumer = |body: &[Instr<Name, B64>], pc, slot| {
             FunctionRegions::new(body, HAVE_EXCEPTION)
-                .comparison_consumer(pc, slot, |name| (name == left || name == slot).then_some(true))
+                .comparison_consumer(pc, |name| (name == left || name == slot).then_some(true))
         };
         assert_eq!(consumer(&body, 1, left), Some(7));
         assert_eq!(consumer(&body, 3, right), Some(7));

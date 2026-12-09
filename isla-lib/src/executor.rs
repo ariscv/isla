@@ -2952,18 +2952,15 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     Val::Bool(jump)
                 } else {
                     match value {
-                        Val::Symbolic(v) => match solver.structural_bool(&smtlib::Exp::Var(v)) {
-                            Some(value) => {
-                                shared_state.execution_stats.folded_condition(value);
-                                Val::Bool(value)
+                        Val::Symbolic(v) if !consumes_comparison => {
+                            match solver.structural_bool(&smtlib::Exp::Var(v)) {
+                                Some(value) => {
+                                    shared_state.execution_stats.folded_condition(value);
+                                    Val::Bool(value)
+                                }
+                                None => Val::Symbolic(v),
                             }
-                            None if consumes_comparison => {
-                                // 极性证明可跳过已知可行的一侧，普通分支也能复用两侧均可行的结果。
-                                let _scope = stats::region_progress::QueryScope::enter("branch_feasibility");
-                                primop::try_concretize_bool_exp(smtlib::Exp::Var(v), solver, *info)?
-                            }
-                            None => Val::Symbolic(v),
-                        },
+                        }
                         value => value,
                     }
                 };
@@ -3105,6 +3102,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 let Some(sides) = region_merge::branch_feasibility(
                                     v,
                                     *target,
+                                    consumes_comparison,
                                     frame,
                                     task_state,
                                     shared_state,

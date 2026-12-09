@@ -405,6 +405,7 @@ pub(super) fn feasible<B: BV>(
 pub(super) fn branch_feasibility<B: BV>(
     condition: Sym,
     target: usize,
+    consumes_comparison: bool,
     frame: &mut LocalFrame<B>,
     state: &TaskState<B>,
     shared: &SharedState<B>,
@@ -414,9 +415,18 @@ pub(super) fn branch_feasibility<B: BV>(
     let _scope = stats::region_progress::QueryScope::enter("branch_feasibility");
     let yes = smtlib::Exp::Var(condition);
     let no = smtlib::Exp::Not(Box::new(yes.clone()));
+    // 在查询任一侧前记住完整前缀见证的极性，另一侧的查询可能替换该见证。
+    let witnessed = if consumes_comparison { solver.cached_bool_value(&yes)? } else { None };
     let tracks_policy_forks = state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks);
     let mut sides = [false; 2];
-    for (side, guard) in sides.iter_mut().zip([&yes, &no]) {
+    for (side, (polarity, guard)) in sides.iter_mut().zip([(true, &yes), (false, &no)]) {
+        if witnessed == Some(polarity) {
+            *side = true;
+            continue;
+        }
+        if consumes_comparison && witnessed.is_none() && solver.refutes_comparison_guard(guard) {
+            continue;
+        }
         let feasible = if tracks_policy_forks && frame.region_execution.is_some() {
             solver.with_region_resume_queries(|solver| feasible(frame, solver, guard, info, shared))
         } else {
@@ -743,7 +753,7 @@ pub(super) fn comparison_consumer<'ir, B: BV>(
     }
     let summaries = state.effect_summaries(shared);
     with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
-        analysis.comparison_consumer(frame.pc, *name, |slot| {
+        analysis.comparison_consumer(frame.pc, |slot| {
             frame.vars().get(&slot).map(|value| match value {
                 UVal::Init(Val::Bool(_)) | UVal::Uninit(Ty::Bool) => true,
                 UVal::Init(Val::Symbolic(symbol)) => solver.is_bool(*symbol),

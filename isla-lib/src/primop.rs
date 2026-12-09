@@ -145,6 +145,7 @@ pub(crate) fn smt_u64_width<V>(value: u64, width: u32) -> Exp<V> {
 }
 
 // 用当前路径约束尝试把布尔表达式具体化为 true/false。
+// 这里只证明布尔值的极性。Jump 的两侧可达性由分支判定处理。
 //
 // 这里处理的是“条件”本身，而不是证明某个符号值等于唯一常数：
 // one-of 约束下的 `num_elem <= vlen` 可能可证明为 true，
@@ -157,11 +158,7 @@ pub(crate) fn smt_u64_width<V>(value: u64, width: u32) -> Exp<V> {
 //
 // 例：若已有 assert(num_elem == 1 | num_elem == 2 | num_elem == 4)，
 // `0 < num_elem` 会返回 true，而 `num_elem == 2` 仍返回 symbolic。
-pub(crate) fn try_concretize_bool_exp<B: BV>(
-    exp: Exp<Sym>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
+fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     let keep_symbol = |exp, solver: &mut Solver<B>| match exp {
         Exp::Var(value) => value,
         exp => solver.define_const(exp, info),
