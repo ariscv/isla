@@ -221,6 +221,7 @@ pub(super) struct SolverSavepoint<'ctx, B> {
     arm_error_prefix: OnceCell<Arc<TraceHead<B>>>,
     arm_error_blocks: RefCell<error_snapshot::SnapshotBlocks<B>>,
     pub(super) events_len: usize,
+    memo_mark: (u64, usize),
     // 只表示不支持的操作；新层继承父层状态，普通断言不会置位。
     pub(super) invalid: bool,
     declaration_undo_len: usize,
@@ -382,6 +383,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 arm_error_prefix: OnceCell::new(),
                 arm_error_blocks: RefCell::default(),
                 events_len: self.transaction_events.len(),
+                memo_mark: self.call_memo.mark(),
                 invalid: self.transaction_invalid(),
                 declaration_undo_len: self.declaration_undo.len(),
                 def_attrs: self.def_attrs,
@@ -481,6 +483,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         );
         assert_eq!(self.trace.head.len(), tx.head_len, "保存点期间不能改写已发布的迹");
         let mut savepoint = self.savepoints.pop().unwrap();
+        self.call_memo.rollback(savepoint.memo_mark);
         if savepoint.guard.is_some() {
             if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
                 self.sync_arm_entry_z3();
@@ -854,6 +857,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.logical_arms.mark_register_read(occurrence);
     }
 
+    pub(crate) fn replay_region_register_read(&mut self, event: Event<B>, guard: Option<Exp<Sym>>, occurrence: usize) {
+        self.add_event_with_guard(event, guard);
+        self.logical_arms.mark_register_read(occurrence);
+    }
+
     /// 将已 alpha 重命名的远端臂事件加入当前保存点。
     ///
     /// 后缀携带纯 SMTLIB 和执行迹数据，断言已应用远端臂的守卫。当前保存点提交时
@@ -910,7 +918,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 同值同序号的读取可共用位置，前提是该位置已有守卫依赖，且经过的事件在守卫下不可见。
-    fn project_register_reads(&self, arm: Option<LogicalArm>) -> (HashMap<usize, Option<Arc<EventGuard>>>, usize) {
+    pub(super) fn project_register_reads(
+        &self,
+        arm: Option<LogicalArm>,
+    ) -> (HashMap<usize, Option<Arc<EventGuard>>>, usize) {
         let mut reads = RegisterReadCandidates::new();
         let mut projected = HashMap::<usize, Option<Arc<EventGuard>>>::new();
         let mut timeline = BTreeSet::new();
@@ -1095,6 +1106,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 各组共用事务前的迹和已提交 SMT 约束，分别发布组内非 SMT 事件。
     pub(crate) fn select_region_group(&mut self, effects: RegionGroupEffects<B>) {
         assert!(self.savepoints.is_empty(), "切换已发布的组迹需要关闭全部保存点");
+        self.call_memo.clear();
         self.remove_published_suffix(0);
         self.trace.event_guards.clear();
         self.trace.record_event_guards(0, effects.events.iter().map(|(guard, event)| (guard.as_ref(), event)));

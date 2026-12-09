@@ -230,12 +230,12 @@ impl fmt::Display for Sym {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EnumId {
     id: Name,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EnumMember {
     pub enum_id: EnumId,
     pub member: usize,
@@ -1840,6 +1840,7 @@ macro_rules! z3_float_binary_op {
 
 mod arithmetic;
 mod arm_replay;
+pub(crate) mod call_memo;
 mod const_binding;
 mod decl_table;
 mod join_selection;
@@ -2594,6 +2595,7 @@ thread_local! {
 /// assert!(solver.check_sat(SourceLoc::unknown()) == SmtResult::Unsat);
 pub struct Solver<'ctx, B> {
     trace: Trace<B>,
+    call_memo: call_memo::Memo<B>,
     next_var: u32,
     def_attrs: DefAttrs,
     cycles: i128,
@@ -3611,6 +3613,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 def_attrs: DefAttrs::default(),
                 cycles: 0,
                 trace: Trace::new(),
+                call_memo: call_memo::Memo::default(),
                 decls: DeclTable::default(),
                 sail_bitvectors: HashSet::new(),
                 func_decls: HashMap::new(),
@@ -4114,6 +4117,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 let previous = self.func_decls.insert(*v, fd);
                 if previous.is_some() {
+                    self.call_memo.clear();
                     self.invalidate_deferred_prefix();
                     self.knowledge.constrain();
                     self.clear_stashed_model();
@@ -4342,6 +4346,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return;
         };
         // 冻结时读取完整声明表，随后原位替换旧绑定。
+        self.call_memo.clear();
         self.freeze_arm_entry_binding(sym, false);
         let previous = std::mem::replace(self.decls.get_mut(&sym).unwrap(), binding);
         // 改绑可能改变缓冲断言的含义，清除已有见证。

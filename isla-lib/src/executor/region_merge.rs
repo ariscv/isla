@@ -262,6 +262,28 @@ impl<B: BV> AccessLog<B> {
         }
     }
 
+    fn read_footprint(
+        &mut self,
+        reg: Name,
+        accessor: &[Accessor],
+        guard: Option<&smtlib::Exp<Sym>>,
+    ) -> Option<smtlib::Exp<Sym>> {
+        if self.writes.modified_regs.contains(&reg) {
+            return None;
+        }
+        let current = self.guard.as_ref().expect("区域读取必须有臂条件");
+        let combined = guard.map(|guard| smtlib::Exp::And(Box::new(current.clone()), Box::new(guard.clone())));
+        let guard = combined.as_ref().unwrap_or(current);
+        if let Some(index) = self.reads.iter().position(|(name, path, _)| *name == reg && path == accessor) {
+            if &self.read_guards[index] != guard {
+                union_read_guard(&mut Arc::make_mut(&mut self.read_guards)[index], guard, |expr| expr);
+            }
+            None
+        } else {
+            Some(combined.unwrap_or_else(|| current.clone()))
+        }
+    }
+
     /// 每个臂在实际读取处缓冲事件，投影时按读取序号复用事件。
     pub fn record_read(
         &mut self,
@@ -273,18 +295,8 @@ impl<B: BV> AccessLog<B> {
     ) -> Result<(), ExecError> {
         let cost_scope = cost::Scope::enter(cost::Category::StateMerge);
         let _ = &cost_scope;
-        let footprint = if self.writes.modified_regs.contains(&reg) {
-            false
-        } else if let Some(index) = self.reads.iter().position(|(name, path, _)| *name == reg && *path == accessor) {
-            let guard = self.guard.as_ref().expect("区域读取必须有臂条件");
-            if &self.read_guards[index] != guard {
-                union_read_guard(&mut Arc::make_mut(&mut self.read_guards)[index], guard, |expr| expr);
-            }
-            false
-        } else {
-            true
-        };
-        if !footprint && !traced {
+        let footprint = self.read_footprint(reg, &accessor, None);
+        if footprint.is_none() && !traced {
             return Ok(());
         }
 
@@ -294,13 +306,47 @@ impl<B: BV> AccessLog<B> {
             let occurrence = self.read_occurrences.next(reg, &accessor);
             solver.add_region_register_read(Event::ReadReg(reg, accessor.clone(), observed.clone()), occurrence);
         }
-        if footprint {
+        if let Some(guard) = footprint {
             self.initial_registers.entry(reg).or_insert_with(|| value.clone());
             self.writes.read_regs.insert(reg);
-            Arc::make_mut(&mut self.read_guards).push(self.guard.clone().expect("区域读取必须有臂条件"));
+            Arc::make_mut(&mut self.read_guards).push(guard);
             Arc::make_mut(&mut self.reads).push((reg, accessor, observed));
         }
         Ok(())
+    }
+}
+
+pub(super) fn replay_call_read<B: BV>(
+    state: &mut LocalState<B>,
+    read: &crate::smt::call_memo::Read<B>,
+    solver: &mut Solver<B>,
+) {
+    let reg = read.register;
+    if read.value.is_none() {
+        solver.record_memo_untraced_read(reg, &read.accessors, read.guard.as_ref());
+    }
+    if let Some(access) = &mut state.speculative_access {
+        if let Some(guard) = access.read_footprint(reg, &read.accessors, read.guard.as_ref()) {
+            let raw = state.regs.get_last_if_initialized(reg).expect("命中备忘录的寄存器必须已有值");
+            access.initial_registers.entry(reg).or_insert_with(|| raw.clone());
+            access.writes.read_regs.insert(reg);
+            Arc::make_mut(&mut access.read_guards).push(guard);
+            Arc::make_mut(&mut access.reads).push((
+                reg,
+                read.accessors.clone(),
+                read.value.as_ref().unwrap_or(raw).clone(),
+            ));
+        }
+        if let Some(value) = &read.value {
+            let occurrence = access.read_occurrences.next(reg, &read.accessors);
+            solver.replay_region_register_read(
+                Event::ReadReg(reg, read.accessors.clone(), value.clone()),
+                read.guard.clone(),
+                occurrence,
+            );
+        }
+    } else if let Some(value) = &read.value {
+        solver.add_event_with_guard(Event::ReadReg(reg, read.accessors.clone(), value.clone()), read.guard.clone());
     }
 }
 
