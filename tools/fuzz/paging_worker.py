@@ -8,7 +8,6 @@ import argparse
 import contextlib
 import ctypes
 import json
-import math
 import os
 from pathlib import Path
 import signal
@@ -135,7 +134,7 @@ def main():
     parser.add_argument('--timeout', type=float, default=120)
     parser.add_argument('--compiler', default='riscv64-unknown-elf-gcc')
     args = parser.parse_args()
-    assert math.isfinite(args.timeout) and args.timeout >= 1
+    assert 0 < args.timeout <= 600
     try:
         if (args.output.parent / 'CANCEL').exists():
             # 启动器所在进程环境可能已退出；只通知持有本输出目录的 Rust 父进程。

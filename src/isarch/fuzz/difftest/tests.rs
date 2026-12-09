@@ -3,6 +3,7 @@ use super::observe::{finish_result, MismatchRules, MismatchTable};
 use super::*;
 use crate::isarch::fuzz::testcase::{self, EntryMode, Platform};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 impl DifftestExecutor {
     pub(in crate::isarch::fuzz) fn with_mock_observations(
@@ -364,7 +365,7 @@ fn native_profile_verification_fails_when_executor_is_created() {
         backend: crate::isarch::fuzz::options::DifftestBackend::Rust,
         host: crate::isarch::fuzz::options::EmuHost::Local,
         testcase: crate::isarch::fuzz::TestcaseOptions::default(),
-        max_cycles: 100000,
+        max_cycles: Some(100_000),
         worker: root.join("unused"),
         profile,
         lock,
@@ -375,7 +376,7 @@ fn native_profile_verification_fails_when_executor_is_created() {
         known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
         output: root.join("output"),
         workers: 1,
-        timeout: 5,
+        timeout: Some(5),
     };
 
     let _executor = DifftestExecutor::new(config);
@@ -436,7 +437,7 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
         backend: crate::isarch::fuzz::options::DifftestBackend::Rust,
         host: crate::isarch::fuzz::options::EmuHost::Local,
         testcase: crate::isarch::fuzz::TestcaseOptions::default(),
-        max_cycles: 100000,
+        max_cycles: Some(100_000),
         worker: directory.join("unused"),
         profile,
         lock,
@@ -447,7 +448,7 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
         known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
         output: directory.clone(),
         workers: 1,
-        timeout: 5,
+        timeout: Some(5),
     };
     let cached = super::native::load_cached_profile(&config, &config.host);
     let mut changed_profile = fixture["profile"].clone();
@@ -767,15 +768,24 @@ fn native_observer_captures_payload_inside_nemu_execution_batch() {
     let directory = root.join(format!("output/testcase-l2l3/observer-unit-{nonce}"));
     std::fs::create_dir_all(&directory).unwrap();
     let fake = directory.join("fake-nemu.c");
-    std::fs::write(&fake,r#"
+    std::fs::write(
+        &fake,
+        r#"
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 static uint64_t state[175]={[82]=80};
 void difftest_regcpy(void *out,bool direction,bool restore){memcpy(out,state,sizeof(state));}
 void difftest_exec(uint64_t count){state[82]+=count*4;}
-void difftest_memcpy(uint64_t address,void *out,size_t size,bool direction){uint32_t trap=0x0005006b;memcpy(out,&trap,size);}
-"#).unwrap();
+void difftest_memcpy(uint64_t address,void *out,size_t size,bool direction){
+ if(getenv("ISLA_TEST_STALL"))sleep(2);
+ uint32_t trap=0x0005006b;memcpy(out,&trap,size);
+}
+"#,
+    )
+    .unwrap();
     let driver = directory.join("driver.c");
     std::fs::write(
         &driver,
@@ -783,8 +793,14 @@ void difftest_memcpy(uint64_t address,void *out,size_t size,bool direction){uint
 #include <stdint.h>
 #include <stdbool.h>
 #include <dlfcn.h>
+#include <signal.h>
 #include <stdlib.h>
 int main(int argc,char **argv){
+ if(getenv("ISLA_TEST_STALL")){
+  sigset_t mask;
+  if(signal(SIGALRM,SIG_IGN)==SIG_ERR || sigemptyset(&mask) || sigaddset(&mask,SIGALRM) ||
+     sigprocmask(SIG_BLOCK,&mask,NULL))abort();
+ }
  void *h=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);if(!h)abort();
  void (*exec)(uint64_t)=dlsym(h,"difftest_exec");
  void (*copy)(void *,bool,bool)=dlsym(h,"difftest_regcpy");
@@ -797,6 +813,21 @@ int main(int argc,char **argv){
     assert!(Command::new("gcc").args(["-shared", "-fPIC", "-o"]).arg(&nemu).arg(&fake).status().unwrap().success());
     let executable = directory.join("driver");
     assert!(Command::new("gcc").arg("-o").arg(&executable).arg(&driver).arg("-ldl").status().unwrap().success());
+    let observer_command = |observer: &Path, output: &Path, exit: &str| {
+        std::fs::create_dir(output).unwrap();
+        let mut command = Command::new(&executable);
+        command
+            .arg(observer)
+            .current_dir(output)
+            .env("XIANGSHAN_DIFF_SO", &nemu)
+            .env("PAYLOAD_PC", "84")
+            .env("EXIT_LOW", exit)
+            .env("EXIT_HIGH", exit)
+            .env_remove("ISLA_NEMU_MAX_STEPS")
+            .env_remove("ISLA_NEMU_TIMEOUT_SECS")
+            .env_remove("ISLA_TEST_STALL");
+        command
+    };
     for (label, source, observed) in [
         ("old", "tests/difftest_fixtures/observer.c", false),
         ("new", "src/isarch/fuzz/platform/runners/nemu_observer.c", true),
@@ -813,18 +844,7 @@ int main(int argc,char **argv){
             .unwrap()
             .success());
         let output = directory.join(label);
-        std::fs::create_dir(&output).unwrap();
-        let run = Command::new(&executable)
-            .arg(&observer)
-            .current_dir(&output)
-            .env("XIANGSHAN_DIFF_SO", &nemu)
-            .env("PAYLOAD_PC", "84")
-            .env("EXIT_LOW", "88")
-            .env("EXIT_HIGH", "88")
-            .env_remove("ISLA_NEMU_MAX_STEPS")
-            .env_remove("ISLA_NEMU_TIMEOUT_SECS")
-            .output()
-            .unwrap();
+        let run = observer_command(&observer, &output, "88").output().unwrap();
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
         let trace_path = output.join("native-nemu-trace.jsonl");
         assert_eq!(trace_path.exists(), observed, "{label}");
@@ -841,21 +861,13 @@ int main(int argc,char **argv){
         }
     }
 
-    for (label, max_steps, expected_rows, expected_last_step, expected_status) in
-        [("unlimited", None, 2004, 2002, 0), ("limited", Some("2001"), 2002, 2000, 1536)]
-    {
+    for (label, max_steps, expected_rows, expected_last_step, expected_pc, expected_status) in [
+        ("unlimited", None, 2004, 2002, 8092, 0),
+        ("at-limit", Some("2002"), 2004, 2002, 8092, 0),
+        ("limited", Some("2001"), 2003, 2001, 8088, 6 << 8),
+    ] {
         let output = directory.join(label);
-        std::fs::create_dir(&output).unwrap();
-        let mut command = Command::new(&executable);
-        command
-            .arg(directory.join("new.so"))
-            .current_dir(&output)
-            .env("XIANGSHAN_DIFF_SO", &nemu)
-            .env("PAYLOAD_PC", "84")
-            .env("EXIT_LOW", "8092")
-            .env("EXIT_HIGH", "8092")
-            .env_remove("ISLA_NEMU_MAX_STEPS")
-            .env_remove("ISLA_NEMU_TIMEOUT_SECS");
+        let mut command = observer_command(&directory.join("new.so"), &output, "8092");
         if let Some(max_steps) = max_steps {
             command.env("ISLA_NEMU_MAX_STEPS", max_steps);
         }
@@ -865,11 +877,40 @@ int main(int argc,char **argv){
         assert_eq!(trace.lines().count(), expected_rows, "{label}");
         let last: Value = serde_json::from_str(trace.lines().last().unwrap()).unwrap();
         assert_eq!(last["step"], expected_last_step, "{label}");
+        assert_eq!(last["pc"], expected_pc, "{label}");
         let stderr = String::from_utf8(run.stderr).unwrap();
         assert_eq!(
             stderr.lines().find(|line| line.starts_with("ECFG3_NATIVE ")).unwrap(),
             format!("ECFG3_NATIVE child_status={expected_status}")
         );
+    }
+
+    for (index, (key, value, diagnostic, child_status)) in [
+        ("ISLA_NEMU_TIMEOUT_SECS", "1", None, libc::SIGALRM),
+        ("ISLA_NEMU_TIMEOUT_SECS", "0", Some("ISLA_NEMU_TIMEOUT_SECS 必须为正整数"), 5 << 8),
+        ("ISLA_NEMU_TIMEOUT_SECS", "1x", Some("ISLA_NEMU_TIMEOUT_SECS 必须为正整数"), 5 << 8),
+        ("ISLA_NEMU_TIMEOUT_SECS", "4294967296", Some("ISLA_NEMU_TIMEOUT_SECS 超出 alarm 秒数上限"), 5 << 8),
+        ("ISLA_NEMU_MAX_STEPS", "-1", Some("ISLA_NEMU_MAX_STEPS 必须为正整数"), 5 << 8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = directory.join(format!("env-{index}"));
+        let mut command = observer_command(&directory.join("new.so"), &output, "84");
+        command.env(key, value);
+        if diagnostic.is_none() {
+            command.env("ISLA_TEST_STALL", "1");
+        }
+        let run = command.output().unwrap();
+        assert!(run.status.success(), "{key}={value}");
+        let stderr = String::from_utf8(run.stderr).unwrap();
+        let mut expected = Vec::new();
+        if let Some(diagnostic) = diagnostic {
+            expected.push(diagnostic.to_owned());
+        }
+        expected.push(format!("ECFG3_NATIVE child_status={child_status}"));
+        expected.push("ECFG3_REF pc=0x58 mcause=0 mtval=0x0 mepc=0x0 x2=0x0".to_owned());
+        assert_eq!(stderr.lines().collect::<Vec<_>>(), expected, "{key}={value}");
     }
 }
 
@@ -890,6 +931,7 @@ assert task['cores']==4
 assert task['argv']==['/usr/bin/env','python3','./launch-emu.py','~/emu-bundle/run-emu.sh','100000']
 assert task['outputs']==['native-nemu-trace.jsonl','emu-execution.json']
 assert task['environment']['PAYLOAD_PC']=='0x50'
+assert task['environment']['ISLA_NEMU_TIMEOUT_SECS']=='120'
 assert task['links']['riscv64-nemu-interpreter-so']=='~/emu-bundle/riscv64-nemu-interpreter-so'
 assert get('--node')=='public-4090server'
 d=pathlib.Path(get('--run-dir'));d.mkdir()
@@ -923,7 +965,7 @@ with tarfile.open(p,'w:gz') as a:
         backend: DifftestBackend::Rust,
         host: host.clone(),
         testcase: crate::isarch::fuzz::TestcaseOptions::default(),
-        max_cycles: 100000,
+        max_cycles: None,
         worker: root.join("worker"),
         profile: root.join("profile"),
         lock: root.join("lock"),
@@ -934,7 +976,7 @@ with tarfile.open(p,'w:gz') as a:
         known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
         output: root.clone(),
         workers: 1,
-        timeout: 1,
+        timeout: None,
     };
     let built = testcase::Built {
         elf,
@@ -1051,7 +1093,7 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
                     cores: 4,
                 },
                 testcase: crate::isarch::fuzz::TestcaseOptions::default(),
-                max_cycles: 100000,
+                max_cycles: Some(100_000),
                 worker: root.join("tools/fuzz/paging_worker.py"),
                 profile: profile.clone(),
                 lock: lock.clone(),
@@ -1062,7 +1104,7 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
                 known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
                 output: case.join(label),
                 workers: 1,
-                timeout: 30,
+                timeout: Some(30),
             };
             let mut executor = DifftestExecutor::new(config);
             assert!(executor.submit_one(index, sample.clone()));

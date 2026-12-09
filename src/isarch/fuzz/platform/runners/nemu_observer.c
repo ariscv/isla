@@ -36,9 +36,23 @@ static void native(uint64_t *before) {
  observed=1;fflush(NULL);pid_t child=fork();if(child<0)abort();
  if(child==0){
   uint64_t timeout = limit_from_env("ISLA_NEMU_TIMEOUT_SECS");
+  if (timeout > UINT_MAX) {
+   fprintf(stderr, "ISLA_NEMU_TIMEOUT_SECS 超出 alarm 秒数上限\n");
+   _exit(5);
+  }
   uint64_t max_steps = limit_from_env("ISLA_NEMU_MAX_STEPS");
-  /* 超出 alarm 参数范围时，整组进程仍受外层超时控制。 */
-  if (timeout && timeout <= UINT_MAX) alarm((unsigned int)timeout);
+  if (timeout) {
+   struct sigaction action = {.sa_handler = SIG_DFL};
+   sigset_t signals;
+   sigemptyset(&action.sa_mask);
+   sigemptyset(&signals);
+   sigaddset(&signals, SIGALRM);
+   if (sigaction(SIGALRM, &action, NULL) || sigprocmask(SIG_UNBLOCK, &signals, NULL)) {
+    perror("恢复 NEMU 的 SIGALRM 失败");
+    _exit(5);
+   }
+   alarm((unsigned int)timeout);
+  }
   void (*copy)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");
   void (*mem)(uint64_t,void *,size_t,bool)=dlsym(original(),"difftest_memcpy");
   void (*exec)(uint64_t)=dlsym(original(),"difftest_exec");
@@ -48,10 +62,11 @@ static void native(uint64_t *before) {
   uint64_t *csr=dlsym(original(),"csr_array");if(csr)fprintf(f,"{\"event\":\"csr\",\"mnstatus\":%lu}\n",csr[0x744]);
   fprintf(f,"{\"event\":\"start\",\"pc\":%lu,\"mode\":%lu,\"mstatus\":%lu,\"satp\":%lu,\"guided_exec\":false}\n",state[82],state[64],state[65],state[75]);fflush(f);
   uint64_t low=strtoull(getenv("EXIT_LOW"),0,0), high=strtoull(getenv("EXIT_HIGH"),0,0);
-  for(uint64_t step=0; !max_steps || step<max_steps; step++){
+  for(uint64_t step=0;;step++){
    copy(state,false,false);
    fprintf(f,"{\"event\":\"step\",\"step\":%" PRIu64 ",\"pc\":%lu,\"mcause\":%lu,\"mtval\":%lu,\"mepc\":%lu,\"x2\":%lu}\n",step,state[82],state[73],state[69],state[67],state[2]);fflush(f);
    if(state[82]>=low && state[82]<=high){uint32_t ins;mem(state[82],&ins,4,false);if(ins==0x0005006b){fclose(f);_exit(0);}}
+   if(max_steps && step==max_steps)break;
    exec(1);
   }
   fclose(f);_exit(6);

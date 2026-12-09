@@ -92,6 +92,8 @@ fn extract_sv39_sv48_with_eleven_pma_attributes() {
     denied.result = sample(9, va, &[], Some("E_Load_Access_Fault")).result;
     let mut access_fault = denied.clone();
     access_fault.pre_registers.insert("pma_regions".into(), sv48.pre_registers["pma_regions"].clone());
+    let mut access_fault_without_pma = access_fault.clone();
+    access_fault_without_pma.pre_registers.remove("pma_regions");
     let sv48_first_level = r#"
         [3,"V",1] [3,"R",0] [3,"W",0] [3,"X",0] [3,"U",0] [3,"G",0] [3,"A",0] [3,"D",0]
         [3,"N",0] [3,"RSW",0] [3,"RSW_60t59b",0] [3,"PBMT",0] [3,"reserved",0]
@@ -117,11 +119,12 @@ fn extract_sv39_sv48_with_eleven_pma_attributes() {
             ),
         ),
         (66, stopped.clone()),
+        (66, stopped.clone()),
         (66, stopped),
     ];
-    let identities = ["0", "1", "2", "3"].map(|guards| Feature::example(guards, "").identity);
+    let identities = ["0", "1", "2", "3", "4"].map(|guards| Feature::example(guards, "").identity);
     for ((sample, identity), (potential, buckets)) in
-        [sv39, sv48, denied, access_fault].into_iter().zip(identities).zip(expected)
+        [sv39, sv48, denied, access_fault, access_fault_without_pma].into_iter().zip(identities).zip(expected)
     {
         let feature = extract(&sample, &identity, &Riscv64Isa::new());
         assert_eq!(feature.identity, identity);
@@ -129,6 +132,15 @@ fn extract_sv39_sv48_with_eleven_pma_attributes() {
         assert_eq!(feature.buckets, buckets.split_whitespace().map(str::to_owned).collect());
         assert!(feature.mismatch.is_none());
     }
+}
+
+#[test]
+#[should_panic(expected = "无法读取 1 级 PTE：缺少已知的内存字节：0x80300000")]
+fn extract_rejects_success_without_required_pte_or_platform() {
+    let identity = Feature::example("missing-pte", "").identity;
+    let mut sample = sample(8, 0x8000_0000, &[(0x8020_0010, (0x8030_0000 >> 2) | 1)], None);
+    sample.pre_registers.remove("pma_regions");
+    extract(&sample, &identity, &Riscv64Isa::new());
 }
 
 #[test]

@@ -42,7 +42,11 @@ pub(in crate::isarch::fuzz) struct HostSettings {
 
 impl From<&Config> for HostSettings {
     fn from(config: &Config) -> Self {
-        Self { observer: config.observer.clone(), max_cycles: config.max_cycles, timeout: config.timeout }
+        Self {
+            observer: config.observer.clone(),
+            max_cycles: config.max_cycles.unwrap_or(100_000),
+            timeout: config.timeout.unwrap_or(120),
+        }
     }
 }
 
@@ -536,6 +540,7 @@ pub(in crate::isarch::fuzz) fn normalize_legacy_observation(result: &mut Value) 
 }
 
 fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
+    let settings = HostSettings::from(config);
     let directory = config.output.join(format!("input-{index:06}"));
     std::fs::create_dir_all(&config.output).unwrap();
     std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
@@ -573,24 +578,24 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
         .arg("--files")
         .arg(&files)
         .arg("--observer")
-        .arg(&config.observer)
+        .arg(&settings.observer)
         .arg("--output")
         .arg(&directory)
         .arg("--timeout")
-        .arg(config.timeout.to_string())
+        .arg(settings.timeout.to_string())
         .arg("--compiler")
         .arg(&config.testcase.compiler)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("TMPDIR", &directory)
-        .env("ISLA_NEMU_TIMEOUT_SECS", config.timeout.to_string())
-        .env("ISLA_NEMU_MAX_STEPS", config.max_cycles.to_string())
+        .env("ISLA_NEMU_TIMEOUT_SECS", settings.timeout.to_string())
+        .env("ISLA_NEMU_MAX_STEPS", settings.max_cycles.to_string())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let started = Instant::now();
     let mut result = match run_command(
         &mut command,
         Some(stop),
-        Duration::from_secs(config.timeout).saturating_add(Duration::from_secs(30)),
+        Duration::from_secs(settings.timeout).saturating_add(Duration::from_secs(30)),
     ) {
         Ok(outcome) => {
             if outcome.code() == Some(0) {

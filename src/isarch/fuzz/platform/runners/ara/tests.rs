@@ -30,7 +30,7 @@ fn sample() -> Sample {
 fn work_dir(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!("ara-{name}-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
-    directory
+    directory.canonicalize().unwrap()
 }
 
 fn artifact(directory: &Path) -> BuiltArtifact {

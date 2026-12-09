@@ -102,7 +102,8 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
     if (va & 0xfff) + instruction.width > 4096 {
         page_vas.push(va.wrapping_add(4096 - (va & 0xfff)));
     }
-    let fault_tval = memory_cause(&sample.result).filter(|&cause| cause != 0).map(|_| {
+    let cause = memory_cause(&sample.result);
+    let fault_tval = cause.filter(|&cause| cause != 0).map(|_| {
         bits(&sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"], 64)
             .expect("访存异常地址必须为具体 64 位值")
     });
@@ -118,38 +119,28 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
         for level in (0..levels).rev() {
             let address = pte_address(table, page_va, level);
             let no_bytes = || (0..8).all(|offset| !memory.contains_key(&(address + offset)));
-            let readable = regions.map_or_else(
-                || !no_bytes(),
-                |regions| {
-                    regions
-                        .iter()
-                        .find_map(|value| {
-                            let region = &value["struct"];
-                            let base = bits(&region["base"], 64).unwrap();
-                            let end = u128::from(base) + u128::from(bits(&region["size"], 64).unwrap());
-                            (base <= address && u128::from(address) + 8 <= end && end <= 1 << 64).then(|| {
-                                region["attributes"]["struct"]["readable"]["bool"]
-                                    .as_bool()
-                                    .expect("PMA readable 必须为布尔值")
-                            })
+            if let Some(regions) = regions {
+                let readable = regions
+                    .iter()
+                    .find_map(|value| {
+                        let region = &value["struct"];
+                        let base = bits(&region["base"], 64).unwrap();
+                        let end = u128::from(base) + u128::from(bits(&region["size"], 64).unwrap());
+                        (base <= address && u128::from(address) + 8 <= end && end <= 1 << 64).then(|| {
+                            region["attributes"]["struct"]["readable"]["bool"]
+                                .as_bool()
+                                .expect("PMA readable 必须为布尔值")
                         })
-                        .unwrap_or(false)
-                },
-            );
-            if !readable {
-                assert!(no_bytes(), "PMA 拒绝读取的 PTE 地址出现在 pre_memory：{address:#x}");
-                break;
-            }
-            // 无平台配置时，以记录中的 PTE 读取为证据。
-            if platform.is_none() && no_bytes() {
-                break;
+                    })
+                    .unwrap_or(false);
+                assert!(readable || no_bytes(), "PMA 拒绝读取的 PTE 地址出现在 pre_memory：{address:#x}");
             }
             let value = match read_word(&memory, address) {
                 Ok(value) => value,
                 // 访问异常可以在实际读取之前结束遍历，例如 PTE 位于不能用于页表的设备区域。
                 Err(_)
                     if no_bytes()
-                        && matches!(memory_cause(&sample.result), Some(cause) if cause == access_fault || cause == 4 || cause == 6) =>
+                        && matches!(cause, Some(cause) if cause == access_fault || cause == 4 || cause == 6) =>
                 {
                     break
                 }

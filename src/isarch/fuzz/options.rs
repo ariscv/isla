@@ -295,15 +295,21 @@ impl Options {
                     };
                     let timeout = matches
                         .opt_str("difftest-timeout")
-                        .unwrap_or_else(|| "120".into())
-                        .parse::<u64>()
+                        .map(|value| value.parse::<u64>())
+                        .transpose()
                         .map_err(|e| e.to_string())?;
+                    if timeout == Some(0) {
+                        return Err("单例超时必须大于零".into());
+                    }
                     let backend = match matches.opt_str("difftest-backend").as_deref() {
                         None | Some("rust") => DifftestBackend::Rust,
                         Some("python") => DifftestBackend::Python,
                         Some(_) => return Err("--difftest-backend 必须为 rust 或 python".into()),
                     };
                     if backend == DifftestBackend::Python {
+                        if timeout.is_some_and(|timeout| timeout > 600) {
+                            return Err("Python 备份后端的 --difftest-timeout 不得超过 600 秒".into());
+                        }
                         if matches.opt_present("difftest-allowed-mismatches")
                             || known_bugs.is_some()
                             || known_mismatches.is_some()
@@ -357,18 +363,15 @@ impl Options {
                         .map_err(|e| e.to_string())?
                         .unwrap_or_else(|| host.default_workers());
                     host.validate_workers(workers)?;
-                    if timeout == 0 {
-                        return Err("单例超时必须大于零".into());
-                    }
                     if backend == DifftestBackend::Python && !matches!(host, EmuHost::Local) {
                         return Err("Python 备份后端只支持本机".into());
                     }
                     let max_cycles = matches
                         .opt_str("difftest-max-cycles")
-                        .unwrap_or_else(|| "100000".into())
-                        .parse::<u64>()
+                        .map(|value| value.parse::<u64>())
+                        .transpose()
                         .map_err(|e| e.to_string())?;
-                    if max_cycles == 0 {
+                    if max_cycles == Some(0) {
                         return Err("emu 周期上限必须大于零".into());
                     }
                     let testcase = TestcaseOptions::parse(matches)?;
@@ -513,6 +516,7 @@ mod cache_fuzz_tests {
             "difftest-backend",
             "difftest-host",
             "difftest-workers",
+            "difftest-worker",
             "difftest-max-cycles",
             "difftest-files",
             "difftest-profile",
@@ -572,7 +576,9 @@ mod cache_fuzz_tests {
     #[test]
     fn local_difftest_defaults_to_four_workers() {
         let options = parse_local_difftest(&[]).unwrap();
-        assert_eq!(options.difftest.unwrap().into_legacy().workers, 4);
+        let config = options.difftest.unwrap().into_legacy();
+        assert_eq!(config.workers, 4);
+        assert_eq!((config.timeout, config.max_cycles), (None, None));
     }
 
     #[test]
@@ -638,11 +644,30 @@ mod cache_fuzz_tests {
 
     #[test]
     fn local_difftest_accepts_large_limits_and_rejects_zero() {
-        let options = parse_local_difftest(&["--difftest-workers", "1024", "--difftest-timeout", "601"]).unwrap();
+        let options = parse_local_difftest(&[
+            "--difftest-backend",
+            "rust",
+            "--difftest-workers",
+            "1024",
+            "--difftest-timeout",
+            "601",
+        ])
+        .unwrap();
         let config = options.difftest.unwrap().into_legacy();
-        assert_eq!((config.workers, config.timeout), (1024, 601));
+        assert_eq!((config.workers, config.timeout), (1024, Some(601)));
         assert_eq!(parse_local_difftest(&["--difftest-workers", "0"]).unwrap_err(), "本机差分执行并发数必须大于零");
         assert_eq!(parse_local_difftest(&["--difftest-timeout", "0"]).unwrap_err(), "单例超时必须大于零");
+    }
+
+    #[test]
+    fn python_backend_timeout_stops_at_six_hundred_seconds() {
+        let options = parse_local_difftest(&["--difftest-backend", "python", "--difftest-timeout", "600"]).unwrap();
+        let config = options.difftest.unwrap().into_legacy();
+        assert_eq!((config.backend, config.timeout), (DifftestBackend::Python, Some(600)));
+        assert_eq!(
+            parse_local_difftest(&["--difftest-backend", "python", "--difftest-timeout", "601"]).unwrap_err(),
+            "Python 备份后端的 --difftest-timeout 不得超过 600 秒"
+        );
     }
 
     #[test]

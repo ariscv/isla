@@ -2,7 +2,7 @@
 use crate::isarch::fuzz::difftest::cancelled_requested;
 use serde_json::{json, Value};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -109,24 +109,58 @@ pub(in crate::isarch::fuzz) fn run_command(
     if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
         return Ok(ProcessOutcome { status: None, cancelled: true, timed_out: false });
     }
-    let mut child = command.spawn().map_err(|e| format!("启动外部进程失败：{e}"))?;
+    let child = command.spawn().map_err(|e| format!("启动外部进程失败：{e}"))?;
+    Ok(wait_for_child(child, stop, timeout))
+}
+
+fn wait_for_child(mut child: Child, stop: Option<&AtomicBool>, timeout: Duration) -> ProcessOutcome {
     let started = Instant::now();
     loop {
-        if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-            let status = ProcessOutcome::signed_status(stop_process(&mut child));
-            return Ok(ProcessOutcome { status: Some(status), cancelled: true, timed_out: false });
-        }
-        if started.elapsed() > timeout {
-            let status = ProcessOutcome::signed_status(stop_process(&mut child));
-            return Ok(ProcessOutcome { status: Some(status), cancelled: false, timed_out: true });
-        }
         if let Some(status) = child.try_wait().unwrap() {
-            return Ok(ProcessOutcome {
+            return ProcessOutcome {
                 status: Some(ProcessOutcome::signed_status(status)),
                 cancelled: false,
                 timed_out: false,
-            });
+            };
+        }
+        if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
+            let status = ProcessOutcome::signed_status(stop_process(&mut child));
+            return ProcessOutcome { status: Some(status), cancelled: true, timed_out: false };
+        }
+        if started.elapsed() > timeout {
+            let status = ProcessOutcome::signed_status(stop_process(&mut child));
+            return ProcessOutcome { status: Some(status), cancelled: false, timed_out: true };
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_child_keeps_its_exit_status_after_cancellation() {
+        let child = Command::new("sh").args(["-c", "exit 7"]).process_group(0).spawn().unwrap();
+        let stop = AtomicBool::new(false);
+        // 等到内核报告子进程退出，保留状态供监督循环回收。
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        loop {
+            let result =
+                unsafe { libc::waitid(libc::P_PID, child.id(), info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
+            if result == 0 {
+                break;
+            }
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
+        }
+        stop.store(true, Ordering::SeqCst);
+
+        let outcome = wait_for_child(child, Some(&stop), Duration::from_secs(30));
+        assert_eq!(outcome.code(), Some(7));
+        assert_eq!(
+            outcome.evidence(),
+            json!({"exit_code":7,"signal":null,"terminated":false,
+            "cancelled":false,"timed_out":false})
+        );
     }
 }

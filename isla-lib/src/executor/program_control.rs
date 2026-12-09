@@ -24,7 +24,15 @@ fn notify_stop_listener() {
             #[cfg(target_os = "linux")]
             let saved_errno = *errno;
             let byte = 0u8;
-            libc::write(fd, (&byte as *const u8).cast(), 1);
+            while libc::write(fd, (&byte as *const u8).cast(), 1) == -1 {
+                #[cfg(target_os = "linux")]
+                let interrupted = *errno == libc::EINTR;
+                #[cfg(not(target_os = "linux"))]
+                let interrupted = std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+                if !interrupted {
+                    break;
+                }
+            }
             #[cfg(target_os = "linux")]
             {
                 *errno = saved_errno;

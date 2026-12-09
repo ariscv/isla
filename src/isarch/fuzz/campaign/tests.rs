@@ -876,7 +876,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
             backend: DifftestBackend::Python,
             host: EmuHost::Local,
             testcase: TestcaseOptions::default(),
-            max_cycles: 100000,
+            max_cycles: Some(100_000),
             worker,
             profile: output.join("profile"),
             lock: output.join("lock"),
@@ -887,7 +887,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
             known_bug_policy,
             output: output.join("difftest"),
             workers: 2,
-            timeout: 5,
+            timeout: Some(5),
         })),
     };
     let identity =

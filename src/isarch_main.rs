@@ -542,10 +542,10 @@ fn isla_main() -> i32 {
     opts.optopt("", "difftest-node", "scheduler 节点名，默认 public-4090server", "<name>");
     opts.optopt("", "difftest-remote-bundle", "节点已有 emu 运行包目录", "<path>");
     opts.optopt("", "difftest-scheduler-cores", "每次 emu 声明的资源核数，默认 4", "<number>");
-    opts.optopt("", "difftest-max-cycles", "原生 emu 周期上限，统一平台取配置值，旧版差分默认 100000", "<number>");
+    opts.optopt("", "difftest-max-cycles", "原生 emu 周期上限，缺省值由平台或旧版适配层决定", "<number>");
     opts.optopt("", "testcase-compiler", "本机 RISC-V GCC，默认 riscv64-unknown-elf-gcc", "<path>");
     opts.optopt("", "testcase-entry-mode", "测试程序入口：mprv（默认）或 s", "<mode>");
-    opts.optopt("", "difftest-timeout", "单例 emu 超时秒数，统一平台取配置值，旧版差分默认 120", "<seconds>");
+    opts.optopt("", "difftest-timeout", "单例 emu 超时秒数，缺省值由平台或旧版适配层决定", "<seconds>");
     opts.optopt("", "difftest-allowed-mismatches", "外部规范允许差异 JSON 数组（规则或精确 key）", "<path>");
     opts.optopt("", "difftest-known-bugs", "外部已知硬件缺陷 JSON 数组（规则或精确 key）", "<path>");
     opts.optopt("", "difftest-known-mismatches", "--difftest-known-bugs 的兼容别名", "<path>");

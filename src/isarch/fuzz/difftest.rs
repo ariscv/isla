@@ -36,7 +36,7 @@ pub struct Config {
     pub backend: super::options::DifftestBackend,
     pub host: super::options::EmuHost,
     pub testcase: super::TestcaseOptions,
-    pub max_cycles: u64,
+    pub max_cycles: Option<u64>,
     pub worker: PathBuf,
     pub profile: PathBuf,
     pub lock: PathBuf,
@@ -47,7 +47,7 @@ pub struct Config {
     pub known_bug_policy: super::options::KnownBugPolicy,
     pub output: PathBuf,
     pub workers: usize,
-    pub timeout: u64,
+    pub timeout: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,13 +136,13 @@ impl DifftestExecutor {
 
     pub fn new(config: Config) -> Self {
         config.host.validate_workers(config.workers).expect("差分执行池并发数无效");
-        assert!(config.max_cycles > 0);
+        assert_ne!(config.max_cycles, Some(0));
         config.host.validate().expect("宿主配置无效");
         if config.backend == super::options::DifftestBackend::Python {
             assert!(matches!(config.host, super::options::EmuHost::Local));
             assert_eq!(config.testcase.entry_mode, super::testcase::EntryMode::Mprv);
         }
-        assert!(config.timeout > 0);
+        assert_ne!(config.timeout, Some(0));
         Self::spawn(config.workers, legacy::launch(config))
     }
 
@@ -273,7 +273,7 @@ else:
             backend: super::super::options::DifftestBackend::Python,
             host: super::super::options::EmuHost::Local,
             testcase: super::super::TestcaseOptions::default(),
-            max_cycles: 100000,
+            max_cycles: Some(100_000),
             worker,
             profile: root.join("profile"),
             lock: root.join("lock"),
@@ -284,7 +284,7 @@ else:
             known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
             output: root.clone(),
             workers: 2,
-            timeout: 1,
+            timeout: Some(1),
         };
         io::write_json(&config.files, &json!({"emu":config.worker,"nemu":config.worker}));
         let mut executor = DifftestExecutor::new(config.clone());
