@@ -6,9 +6,11 @@ use super::{Fraction, Frame, PathTimeout, SourceLoc, TaskId, TaskState};
 use crate::bitvector::BV;
 use crate::error::ExecError;
 use crate::executor::frame::LocalFrame;
+use crate::ir::Name;
 use crate::smt::smtlib::Exp;
 use crate::smt::{ArmEntry, Checkpoint, DeferredArmAssertions, Event, SliceSuffix, Solver, Sym, SymRemap};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -86,6 +88,39 @@ pub(super) struct ArmJob<'ir, B: BV> {
 
 pub(super) type Delivery<'ir, B> = Option<RemoteArrival<'ir, B>>;
 pub(super) type ArmCell<'ir, B> = JoinCell<Delivery<'ir, B>>;
+
+thread_local! {
+    static REGISTER_INITIALS: RefCell<Option<HashSet<Name>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn record_register_initial(name: Name) {
+    REGISTER_INITIALS.with_borrow_mut(|inputs| {
+        if let Some(inputs) = inputs {
+            inputs.insert(name);
+        }
+    });
+}
+
+pub(super) fn capture_register_initials<T>(run: impl FnOnce() -> T) -> (T, HashSet<Name>) {
+    struct Restore(Option<HashSet<Name>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REGISTER_INITIALS.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(REGISTER_INITIALS.replace(Some(HashSet::new())));
+    let result = run();
+    (result, REGISTER_INITIALS.take().unwrap())
+}
+
+pub(super) fn include_register_initials(inputs: HashSet<Name>) {
+    REGISTER_INITIALS.with_borrow_mut(|parent| {
+        if let Some(parent) = parent {
+            parent.extend(inputs);
+        }
+    });
+}
+
 pub(super) struct QueuedArm<'ir, B: BV> {
     pub job: ArmJob<'ir, B>,
     pub cell: Arc<ArmCell<'ir, B>>,
@@ -422,6 +457,7 @@ pub(crate) struct RemoteArrival<'ir, B> {
     pub(crate) frames: Vec<LocalFrame<'ir, B>>,
     pub(super) timing: crate::timeout::PathTimeSnapshot,
     pub(super) calls: Option<super::stats::loop_observations::Calls>,
+    pub(super) register_initials: HashSet<Name>,
     pub(super) control_entry: Option<super::control_observation::ControlObservation>,
 }
 

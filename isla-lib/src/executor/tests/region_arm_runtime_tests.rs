@@ -658,16 +658,10 @@ fn serial_retry_paths_zero_duplicate_effects() {
     crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
     use region_merge_tests::input;
     let set_ret = |value| Instr::Copy(Loc::Id(RETURN), Exp::Bool(value), info());
-    for (case, a, remote_retry, merge_concrete_values) in [
-        (
-            "提升未初始化寄存器",
-            vec![
-                Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Id(test_name(UNINITIALIZED_REG)), info()),
-                set_ret(true),
-            ],
-            false,
-            true,
-        ),
+    let initial = || Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Id(test_name(UNINITIALIZED_REG)), info());
+    for (case, a, remote_retry, overlap, merge_concrete_values, imported) in [
+        ("A 提升 B 未访问的寄存器", vec![initial(), set_ret(true)], false, false, true, true),
+        ("两臂读取同一未初始化寄存器", vec![initial(), set_ret(true)], false, true, true, false),
         (
             "A 交付多片",
             vec![
@@ -679,8 +673,10 @@ fn serial_retry_paths_zero_duplicate_effects() {
             ],
             false,
             false,
+            false,
+            true,
         ),
-        ("B 主动要求重试", vec![set_ret(true)], true, true),
+        ("B 主动要求重试", vec![set_ret(true)], true, false, true, false),
     ] {
         let b_op = if remote_retry {
             Instr::PrimopBinary(
@@ -690,6 +686,8 @@ fn serial_retry_paths_zero_duplicate_effects() {
                 Exp::Id(test_name(RETRY_LEN)),
                 info(),
             )
+        } else if overlap {
+            initial()
         } else {
             Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Unit, info())
         };
@@ -721,9 +719,12 @@ fn serial_retry_paths_zero_duplicate_effects() {
         });
         let (observed, stats) = run_arm_effects(code, 2, merge_concrete_values, Some(hook));
         let points = points.lock().unwrap();
-        for (point, count) in
-            [("worker_claimed", 1), ("serial_retry", 1), ("waiting", usize::from(remote_retry)), ("imported", 0)]
-        {
+        for (point, count) in [
+            ("worker_claimed", 1),
+            ("serial_retry", usize::from(!imported)),
+            ("waiting", usize::from(imported || remote_retry || overlap)),
+            ("imported", usize::from(imported)),
+        ] {
             assert_eq!(points.iter().filter(|p| *p == point).count(), count, "{case}：{points:?}；{stats}");
         }
         assert_eq!(

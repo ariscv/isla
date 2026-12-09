@@ -633,11 +633,12 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         info: SourceLoc,
     ) -> Result<Option<&'a Val<B>>, ExecError> {
         let Some(register) = self.map.get(&id) else { return Ok(None) };
-        if !register.relaxed
-            && register.initialization == Initialization::Value
-            && register.read_last_if_initialized().is_some()
-        {
+        let initialized = register.read_last_if_initialized().is_some();
+        if !register.relaxed && register.initialization == Initialization::Value && initialized {
             return Ok(self.get_last_if_initialized(id));
+        }
+        if !initialized {
+            crate::executor::region_arm::record_register_initial(id);
         }
         let register = cost::make_mut(&mut self.map).get_mut(&id).unwrap();
         register.read(shared_state, solver, info).map(Some)
@@ -652,8 +653,12 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         info: SourceLoc,
     ) -> Result<Option<&'a Val<B>>, ExecError> {
         let Some(register) = self.map.get(&id) else { return Ok(None) };
-        if register.initialization == Initialization::Value && register.read_last_if_initialized().is_some() {
+        let initialized = register.read_last_if_initialized().is_some();
+        if register.initialization == Initialization::Value && initialized {
             return Ok(self.get_last_if_initialized(id));
+        }
+        if !initialized {
+            crate::executor::region_arm::record_register_initial(id);
         }
         let register = cost::make_mut(&mut self.map).get_mut(&id).unwrap();
         register.initialization = Initialization::Value;
@@ -669,7 +674,10 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
     ) -> Result<Val<B>, ExecError> {
         let initial = match &self.map[&id].value {
             RelaxedVal::Init { last_write, .. } => return Ok(last_write.clone()),
-            RelaxedVal::Uninit(ty) => crate::primop_util::symbolic_terms(ty, shared.typedefs(), terms, info)?,
+            RelaxedVal::Uninit(ty) => {
+                crate::executor::region_arm::record_register_initial(id);
+                crate::primop_util::symbolic_terms(ty, shared.typedefs(), terms, info)?
+            }
         };
         self.assign(id, initial.clone(), shared);
         Ok(initial)

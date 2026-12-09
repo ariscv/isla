@@ -212,6 +212,7 @@ fn run_b<'ir, B: BV>(
             frames,
             timing,
             calls: None,
+            register_initials: HashSet::new(),
             control_entry: if slice.is_some() { base.control_observation.clone() } else { None },
         }))
     };
@@ -373,12 +374,15 @@ pub(in crate::executor) fn execute_job<'ir, B: BV>(
         if let Some((index, _)) = slice {
             loop_control::observe_slice("claim", index, tid, state)?;
         }
-        let (result, calls) = stats::loop_observations::capture_calls(|| {
-            run_b(job, replay, tid, cell.cancelled.clone(), scheduler, stop, state, shared)
+        let ((result, register_initials), calls) = stats::loop_observations::capture_calls(|| {
+            region_arm::capture_register_initials(|| {
+                run_b(job, replay, tid, cell.cancelled.clone(), scheduler, stop, state, shared)
+            })
         });
         let mut packet = result?;
         if let Some(packet) = &mut packet {
             packet.calls = calls;
+            packet.register_initials = register_initials;
         }
         if let Some((index, _)) = slice {
             loop_control::observe_slice("ready", index, tid, state)?;
@@ -536,11 +540,34 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         return Ok(Received::Retry);
     }
 
-    // A 提升了初值或交付多个片段时，立即停止基于旧入口的 B，在本地从正确的入口重跑。
-    if a.len() > 1 || !Arc::ptr_eq(initial_state, &base.local_state) {
-        cell.cancel(reject(base, SpeculativeRejectReason::IncompatibleState));
-        region_arm::observe(state, "serial_retry")?;
-        return Ok(Received::Retry);
+    let mut promoted = HashMap::new();
+    let new_initials = !Arc::ptr_eq(initial_state, &base.local_state);
+    if new_initials {
+        let base_access = base.local_state.speculative_access.as_ref().unwrap();
+        let mut incompatible = false;
+        for arm in a {
+            let access = arm.local_state.speculative_access.as_ref().unwrap();
+            let locals = access.initial_variables.scope(base_access.call_scope, base.function_name);
+            // 局部槽可在 B 内重新声明。只有寄存器初值拥有跨交付的统一槽身份。
+            incompatible |= locals.is_some_and(|slots| {
+                slots.keys().any(|name| matches!(initial_state.vars.get(name), Some(UVal::Uninit(_))))
+            }) || access
+                .initial_lets
+                .keys()
+                .any(|name| matches!(initial_state.lets.get(name), Some(UVal::Uninit(_))));
+            for (&reg, value) in &access.initial_registers {
+                if initial_state.regs.get_last_if_initialized(reg).is_none() {
+                    // relaxed 寄存器读写保留历史值，需要在执行前安装初值。
+                    incompatible |= !base.regs().can_join_conditional_write(reg);
+                    promoted.entry(reg).or_insert(value);
+                }
+            }
+        }
+        if incompatible {
+            cell.cancel(reject(base, SpeculativeRejectReason::IncompatibleState));
+            region_arm::observe(state, "serial_retry")?;
+            return Ok(Received::Retry);
+        }
     }
     base.path_timing.pause_active();
     region_arm::observe(state, "waiting").expect("等待观察点不可失败");
@@ -566,14 +593,33 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             state,
         );
     }
-    let result = cell.take();
-    if let Ok(Some(packet)) = &result {
-        base.path_timing.include_parallel(packet.timing);
-    }
+    let result = match cell.take() {
+        Err(ExecError::Timeout | ExecError::EntryPrefixBoundary) if new_initials => Ok(None),
+        Err(ExecError::Smt(error)) if new_initials && !matches!(error, SmtError::ProgramStopped) => Ok(None),
+        result => result,
+    };
+    let result = result.map(|packet| {
+        packet.filter(|packet| {
+            // 死臂和错误叶也可能生成初值。先检查依赖，再接收计时与断言。
+            let conflict = promoted.keys().any(|reg| packet.register_initials.contains(reg));
+            if !conflict {
+                base.path_timing.include_parallel(packet.timing);
+            }
+            !conflict
+        })
+    });
     base.path_timing.start_active();
     let Some(mut packet) = result? else {
         region_arm::observe(state, "serial_retry")?;
         return Ok(Received::Retry);
+    };
+    region_arm::include_register_initials(std::mem::take(&mut packet.register_initials));
+    let install_promoted = |local: &mut Arc<LocalState<'ir, B>>| {
+        for (&reg, &value) in &promoted {
+            if local.regs.get_last_if_initialized(reg).is_none() {
+                cost::make_mut(local).regs.reserve_initial(reg, value.clone());
+            }
+        }
     };
     let phase = |label| {
         if diagnostics::detail_enabled() {
@@ -620,12 +666,14 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             solver,
         );
         rebase_slice(&mut task.frame.control_observation, &mut control_nodes);
+        install_promoted(&mut task.frame.local_state);
         sink.submit_consumer_error(task);
     }
     phase("errors");
     packet.remap_symbols(remap.as_ref(), base.region_merge_records.len(), &mapped_events, &mut mapped_guards);
     for frame in &mut packet.frames {
         rebase_slice(&mut frame.control_observation, &mut control_nodes);
+        install_promoted(&mut frame.local_state);
     }
     if let Some(index) = slice.filter(|_| diagnostics::detail_enabled()) {
         let mut seen = HashSet::new();

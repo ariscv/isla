@@ -881,19 +881,6 @@ fn prepare_state<'ir, B: BV>(
     // 顶层 End 会把完整帧交给收集器，仍保留收集器可读的槽位。
     let both_at_end = at_end(left) && at_end(right);
     let drop_callee_locals = both_at_end && left.stack_call.is_some();
-    let split_loop_exit = match region.join {
-        RegionPoint::Instruction(pc)
-            if region.has_back_edge
-                && left.stack_call.is_some()
-                && base.region_execution.as_ref().unwrap().local_control_slice.is_some()
-                && base.loop_control_sites.as_ref().is_some_and(|sites| {
-                    sites.iter().any(|site| site.region.as_deref().is_some_and(|owner| std::ptr::eq(owner, region)))
-                }) =>
-        {
-            Some(pc)
-        }
-        _ => None,
-    };
     if drop_callee_locals {
         merged.vars_mut().retain(|name, _| *name == RETURN);
     }
@@ -907,7 +894,7 @@ fn prepare_state<'ir, B: BV>(
         if lets && std::ptr::eq(a, original) && std::ptr::eq(b, original) {
             continue;
         }
-        let names: std::collections::BTreeSet<_> = {
+        let mut names: std::collections::BTreeSet<_> = {
             let mut scan = shared.execution_stats.measure_merge_scan(Kind::JoinLocalNames);
             if !lets && drop_callee_locals {
                 scan.items = 1;
@@ -917,6 +904,23 @@ fn prepare_state<'ir, B: BV>(
                 a.keys().chain(b.keys()).copied().collect()
             }
         };
+        if !lets && !drop_callee_locals && left.stack_call.is_some() {
+            if let RegionPoint::Instruction(pc) = region.join {
+                let summaries = state.effect_summaries(shared);
+                // 复用计入普通赋值和地址逃逸的活跃性分析。
+                region_merge::with_function_regions(base, shared, summaries, true, |analysis| {
+                    names.retain(|&name| {
+                        if name == RETURN || !analysis.slot_unused_at(pc, name) {
+                            return true;
+                        }
+                        if original.contains_key(&name) {
+                            merged.vars_mut().remove(&name);
+                        }
+                        false
+                    });
+                });
+            }
+        }
         #[cfg(test)]
         MERGE_SLOT_VISITS.set(MERGE_SLOT_VISITS.get() + names.len());
         for name in names {
@@ -944,16 +948,6 @@ fn prepare_state<'ir, B: BV>(
                     let bindings = if lets { merged.lets_mut() } else { merged.vars_mut() };
                     bindings.insert(name, left_slot.unwrap().clone());
                 }
-                continue;
-            }
-            // 拆片恢复的循环控制槽可能在入口已存在。退出后，只有续点仍会使用的槽须合并。
-            if !lets
-                && name != RETURN
-                && split_loop_exit.is_some_and(|pc| {
-                    shared.function_regions.lock().unwrap()[&(base.function_name, true)].slot_unused_at(pc, name)
-                })
-            {
-                merged.vars_mut().remove(&name);
                 continue;
             }
             let reads_guarded = |payload: Option<(&[crate::ir::regions::SlotProjection], Name)>| {
