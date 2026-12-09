@@ -149,7 +149,8 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
         let premises = std::cell::OnceCell::new();
         let first = repairable_premise(root, copy.model, &premises)?;
         let conjuncts = premises.get().expect("旋转候选的查询前提必须已展开");
-        repair_boolean_definitions(root, copy.model, conjuncts, first)
+        let (repaired, _) = repair_boolean_definitions(root, copy.model, conjuncts, first)?;
+        verify_or_complete_array_reads(root.ctx, repaired, root.z3_ast)
     }
 }
 
