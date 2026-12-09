@@ -4827,7 +4827,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 目标化简可能把旋转比较拆成高位等式和低位比较；同时保留化简前的目标供见证试值与扁平查询核验。
         let original_target = target.unwrap_or_else(|| self.translate_exp(exp));
         let mut ast = original_target.clone();
-        let overlap = if matches!(purpose, query::QueryPurpose::BooleanProof) {
+        let overlap = if matches!(purpose, query::QueryPurpose::BooleanProof | query::QueryPurpose::BranchFeasibility) {
             prefix_range::OverlapTarget::new(&ast)
         } else {
             None

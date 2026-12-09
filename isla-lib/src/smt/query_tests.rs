@@ -1903,6 +1903,26 @@ fn prefix_range_refutes_overlap_with_a_symbolically_shifted_start() {
 }
 
 #[test]
+fn prefix_range_refutes_overlap_in_branch_feasibility() {
+    in_default_process("prefix_range_refutes_overlap_in_branch_feasibility", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let bits = |value, width| Box::new(smtlib::bits64(value, width));
+        let aligned = |n| Concat(Box::new(Var(n)), bits(0, 3));
+        let start_input = solver.declare_bitvector(21, info);
+        let end_input = solver.declare_bitvector(21, info);
+        let start = aligned(start_input);
+        let middle = aligned(end_input);
+        let end = Bvadd(Box::new(start.clone()), bits(8, 24));
+        solver.assert(Bvult(Box::new(start), Box::new(middle.clone())));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&Bvult(Box::new(middle), Box::new(end)), info, true), Some(Unsat));
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+    });
+}
+
+#[test]
 fn prefix_range_derives_the_only_guard_that_permits_overlap() {
     in_default_process("prefix_range_derives_the_only_guard_that_permits_overlap", || {
         let ctx = Context::new(Config::new());
