@@ -481,8 +481,30 @@ pub(in crate::smt) unsafe fn lower<'ctx>(ctx: &'ctx Context, roots: &[Z3_ast]) -
         .then(|| roots.iter().map(|&root| owned_ast(ctx, outputs.get(&root).copied().unwrap_or(root))).collect())
 }
 
+pub(in crate::smt) unsafe fn lower_with_prefix<'ctx>(
+    ctx: &'ctx Context,
+    roots: &[Z3_ast],
+    prefix: impl IntoIterator<Item = Z3_ast>,
+) -> Option<Vec<Ast<'ctx>>> {
+    if let Some(rewritten) = crate::smt::finite_domain::singleton::lower_zero_remainders(ctx, roots, prefix) {
+        let roots: Vec<_> = rewritten.iter().map(|ast| ast.z3_ast).collect();
+        lower(ctx, &roots).or(Some(rewritten))
+    } else {
+        lower(ctx, roots)
+    }
+}
+
 pub(in crate::smt) unsafe fn assert_all(ctx: &Context, solver: super::Z3_solver, roots: &[Z3_ast]) {
-    let lowered = lower(ctx, roots);
+    assert_with_prefix(ctx, solver, roots, std::iter::empty());
+}
+
+pub(in crate::smt) unsafe fn assert_with_prefix(
+    ctx: &Context,
+    solver: super::Z3_solver,
+    roots: &[Z3_ast],
+    prefix: impl IntoIterator<Item = Z3_ast>,
+) {
+    let lowered = lower_with_prefix(ctx, roots, prefix);
     for (index, &original) in roots.iter().enumerate() {
         let assertion = lowered.as_ref().map_or(original, |terms| terms[index].z3_ast);
         super::Z3_solver_assert(ctx.z3_ctx, solver, assertion);

@@ -496,8 +496,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let total = entry.desired.len();
         unsafe {
             assert_eq!(Z3_solver_get_num_scopes(ctx, native), 0);
-            for assertion in &entry.desired[installed..] {
-                rewrite::narrow::assert_all(self.ctx, native, &[self.translate_entry_assertion(assertion)]);
+            for (index, assertion) in entry.desired.iter().enumerate().skip(installed) {
+                rewrite::narrow::assert_with_prefix(
+                    self.ctx,
+                    native,
+                    &[self.translate_entry_assertion(assertion)],
+                    entry.desired[..index].iter().map(|entry| entry.ast.get()),
+                );
             }
         }
         entry.installed.set(total);

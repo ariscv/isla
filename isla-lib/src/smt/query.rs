@@ -796,7 +796,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 reusable.prefix.truncate(common);
                 for z3_ast in &complete[common..] {
                     Z3_solver_push(self.ctx.z3_ctx, reusable.z3_solver);
-                    rewrite::narrow::assert_all(self.ctx, reusable.z3_solver, &[*z3_ast]);
+                    rewrite::narrow::assert_with_prefix(
+                        self.ctx,
+                        reusable.z3_solver,
+                        &[*z3_ast],
+                        reusable.prefix.iter().map(|ast| ast.z3_ast),
+                    );
                     // 旧接口只返回裸AST；在下一次prefix比较之前必须保有其引用。
                     Z3_inc_ref(self.ctx.z3_ctx, *z3_ast);
                     reusable.prefix.push(Ast { ctx: self.ctx, z3_ast: *z3_ast });
@@ -879,15 +884,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 同 Context、同配置和种子，复制完整逻辑式。
     pub(super) fn independent_query(&self, assumptions: &[Z3_ast]) -> QuerySolver<'ctx> {
-        let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
-        self.with_witness_terms(assumptions, |assertions| unsafe {
-            let z3_solver = new_z3_solver(
-                self.ctx.z3_ctx,
-                config.tactic.as_c_str(),
-                self.seed.value().map(|seed| (config.seed_param, seed)),
-            );
-            QuerySolver::with_assertions(self.ctx, z3_solver, assertions)
-        })
+        self.with_witness_terms(assumptions, |assertions| self.query_from_assertions(assertions))
     }
 
     /// 每条回边之间只采第一条真实查询；复用已经翻译的断言，不额外translate或check。

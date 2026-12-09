@@ -2989,9 +2989,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         let z3 = self.ctx.z3_ctx;
         unsafe {
-            if Z3_model_get_num_funcs(z3, model) != 0 {
-                return Vec::new();
-            }
+            // 数组可能在模型中带有函数解释。可移交的标量仍可用于重建候选，
+            // 接收方在使用之前照常核验全部断言。
             (0..Z3_model_get_num_consts(z3, model))
                 .filter_map(|index| {
                     let decl = Z3_model_get_const_decl(z3, model, index);

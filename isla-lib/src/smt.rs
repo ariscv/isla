@@ -4019,7 +4019,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assert_native(&mut self, ast: Ast<'ctx>) {
-        unsafe { rewrite::narrow::assert_all(self.ctx, self.z3_solver, &[ast.z3_ast]) };
+        unsafe {
+            rewrite::narrow::assert_with_prefix(self.ctx, self.z3_solver, &[ast.z3_ast], self.native_assertion_asts())
+        };
         self.native_assertions.push(ast);
     }
 
@@ -5130,7 +5132,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 native_assumptions.iter().copied().chain(derived.iter().map(|term| term.z3_ast)).collect::<Vec<_>>();
             &augmented
         };
-        let lowered_assumptions = unsafe { rewrite::narrow::lower(self.ctx, native_assumptions) };
+        let lowered_assumptions =
+            unsafe { rewrite::narrow::lower_with_prefix(self.ctx, native_assumptions, self.native_assertion_asts()) };
         let narrowed;
         let native_assumptions = if let Some(terms) = &lowered_assumptions {
             narrowed = terms.iter().map(|term| term.z3_ast).collect::<Vec<_>>();
