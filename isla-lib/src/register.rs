@@ -76,6 +76,7 @@
 
 use ahash;
 use std::collections::{hash_map, BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::bitvector::BV;
@@ -105,6 +106,12 @@ pub struct Register<'ir, B> {
     relaxed: bool,
     value: RelaxedVal<'ir, B>,
     initialization: Initialization,
+    revision: u64,
+}
+
+fn fresh_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |revision| revision.checked_add(1)).expect("寄存器版本溢出")
 }
 
 impl<'ir, B: BV> RelaxedVal<'ir, B> {
@@ -203,7 +210,13 @@ impl<'ir, B: BV> RelaxedVal<'ir, B> {
 }
 
 impl<'ir, B: BV> Register<'ir, B> {
+    fn memo_revision(&self) -> Option<u64> {
+        (!self.relaxed && self.initialization == Initialization::Value && self.read_last_if_initialized().is_some())
+            .then_some(self.revision)
+    }
+
     pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
+        self.revision = fresh_revision();
         match &mut self.value {
             RelaxedVal::Uninit(_) => (),
             RelaxedVal::Init { last_write, last_read, old_writes } => {
@@ -264,6 +277,7 @@ impl<'ir, B: BV> Register<'ir, B> {
     }
 
     pub fn write(&mut self, value: Val<B>) {
+        self.revision = fresh_revision();
         self.initialization = Initialization::Value;
         if self.relaxed {
             self.value.write(value)
@@ -541,12 +555,15 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         }
     }
 
-    pub(crate) fn update_values(&mut self, mut update: impl FnMut(Name, &mut Val<B>)) {
+    pub(crate) fn update_values(&mut self, mut update: impl FnMut(Name, &mut Val<B>) -> bool) {
         for (&name, register) in cost::make_mut(&mut self.map).iter_mut() {
             if let RelaxedVal::Init { last_write, last_read, old_writes } = &mut register.value {
-                update(name, last_write);
+                let mut changed = update(name, last_write);
                 for value in last_read.iter_mut().chain(old_writes.iter_mut()) {
-                    update(name, value);
+                    changed |= update(name, value);
+                }
+                if changed {
+                    register.revision = fresh_revision();
                 }
             }
         }
@@ -605,7 +622,12 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
             UVal::Uninit(ty) => {
                 cost::make_mut(&mut self.map).insert(
                     id,
-                    Register { relaxed, value: RelaxedVal::Uninit(ty), initialization: Initialization::Value },
+                    Register {
+                        relaxed,
+                        value: RelaxedVal::Uninit(ty),
+                        initialization: Initialization::Value,
+                        revision: fresh_revision(),
+                    },
                 );
             }
             UVal::Init(value) => {
@@ -614,6 +636,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
                     Register {
                         relaxed,
                         initialization: Initialization::Value,
+                        revision: fresh_revision(),
                         value: RelaxedVal::Init { last_write: value, last_read: None, old_writes: Vec::new() },
                     },
                 );
@@ -633,6 +656,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         info: SourceLoc,
     ) -> Result<Option<&'a Val<B>>, ExecError> {
         let Some(register) = self.map.get(&id) else { return Ok(None) };
+        solver.record_memo_register(id, register.memo_revision());
         let initialized = register.read_last_if_initialized().is_some();
         if !register.relaxed && register.initialization == Initialization::Value && initialized {
             return Ok(self.get_last_if_initialized(id));
@@ -653,6 +677,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         info: SourceLoc,
     ) -> Result<Option<&'a Val<B>>, ExecError> {
         let Some(register) = self.map.get(&id) else { return Ok(None) };
+        solver.record_memo_register(id, register.memo_revision());
         let initialized = register.read_last_if_initialized().is_some();
         if register.initialization == Initialization::Value && initialized {
             return Ok(self.get_last_if_initialized(id));
@@ -765,8 +790,9 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        cost::make_mut(&mut self.map).get_mut(&id).unwrap().value =
-            RelaxedVal::Init { last_write, last_read, old_writes };
+        let register = cost::make_mut(&mut self.map).get_mut(&id).unwrap();
+        register.revision = fresh_revision();
+        register.value = RelaxedVal::Init { last_write, last_read, old_writes };
         Ok(())
     }
 
@@ -923,6 +949,10 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         } else {
             None
         }
+    }
+
+    pub(crate) fn memo_revision(&self, id: Name) -> Option<u64> {
+        self.map.get(&id).and_then(Register::memo_revision)
     }
 
     pub fn forget_last_reads(&mut self) {

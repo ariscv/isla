@@ -205,6 +205,9 @@ fn get_id_and_initialize<'state, 'ir, B: BV>(
                     }
                     if !for_write {
                         let traced = !shared_state.untraced_registers.contains(&id);
+                        if !traced {
+                            solver.record_memo_untraced_read(id, accessor, None);
+                        }
                         match &mut local_state.speculative_access {
                             Some(access) => access.record_read(id, accessor.to_vec(), value, traced, solver)?,
                             None if traced => {
@@ -216,6 +219,7 @@ fn get_id_and_initialize<'state, 'ir, B: BV>(
                     Borrowed(value)
                 }
                 None => match if matches!(local_state.lets.get(&id), Some(UVal::Uninit(_))) {
+                    solver.record_memo_effect();
                     get_and_initialize(
                         id,
                         cost::make_mut(&mut local_state.lets),
@@ -231,7 +235,10 @@ fn get_id_and_initialize<'state, 'ir, B: BV>(
                         UVal::Uninit(_) => unreachable!("已初始化的 let 槽必须有值"),
                     })
                 } {
-                    Some(value) => Borrowed(value),
+                    Some(value) => {
+                        solver.record_memo_let(id, value);
+                        Borrowed(value)
+                    }
                     None => match shared_state.type_info.enum_members.get(&id) {
                         Some((member, enum_size, enum_id)) => {
                             let enum_id = solver.get_enum(*enum_id, *enum_size);
@@ -441,6 +448,8 @@ fn read_register_from_vector<'ir, B: BV>(
             Ok(value)
         }
         SymbolicIndex(i) => {
+            // 这一路径的读事件与普通/区域寄存器访问模式有关。
+            solver.record_memo_effect();
             // See above case for unwrap safety
             let mut chain = read_register(
                 &mut local_state.regs,
@@ -1023,8 +1032,10 @@ fn assign_with_accessor<'ir, B: BV>(
             if local_state.vars.contains_key(id) {
                 local_state.vars.insert(*id, UVal::Init(v));
             } else if local_state.lets.contains_key(id) {
+                solver.record_memo_effect();
                 cost::make_mut(&mut local_state.lets).insert(*id, UVal::Init(v));
             } else {
+                solver.record_memo_effect();
                 if !shared_state.untraced_registers.contains(id) {
                     crate::primop_util::prepare_register_event(&mut v, solver, info)?;
                     solver.add_event(Event::WriteReg(*id, accessor.iter().rev().cloned().collect(), v.clone()));
@@ -3926,6 +3937,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             }
                         }
                         if frame.local_state.should_probe(shared_state, f) {
+                            solver.record_memo_effect();
                             let mut observed = args.clone();
                             for value in &mut observed {
                                 crate::primop_util::materialize_overlays(value, solver, *info)?;
@@ -4001,6 +4013,60 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         }
 
                         solver.observe_scenario_join_probe(*f);
+                        let memo = if stop_conditions.is_none()
+                            && frame.function_assumptions.is_empty()
+                            && !task_state
+                                .execution_limits
+                                .as_ref()
+                                .is_some_and(ExecutionLimits::has_control_flow_budget)
+                            && !frame.local_state.should_probe(shared_state, f)
+                            && !stats::loop_observations::enabled()
+                            && !stats::call_census::enabled()
+                            && task_state.effect_summaries(shared_state).get(f).is_some_and(|summary| {
+                                !summary.non_returning
+                                    && summary.reads_tracked
+                                    && summary.effect <= primop::Effect::ReadsState
+                            }) {
+                            let result =
+                                solver.begin_readonly_call(*f, &args, &frame.local_state.regs, &frame.local_state.lets);
+                            if task_state.stopping() {
+                                return Err(ExecError::ProgramStopped);
+                            }
+                            match result {
+                                Ok(entry) => {
+                                    let local = cost::make_mut(&mut frame.local_state);
+                                    let occurrences_at_entry = local
+                                        .speculative_access
+                                        .as_ref()
+                                        .filter(|_| entry.has_relative_occurrences)
+                                        .map(|access| access.read_occurrences.clone());
+                                    for read in &entry.reads {
+                                        if task_state.stopping() {
+                                            return Err(ExecError::ProgramStopped);
+                                        }
+                                        region_merge::replay_call_read(
+                                            local,
+                                            read,
+                                            occurrences_at_entry.as_ref(),
+                                            solver,
+                                        );
+                                    }
+                                    if shared_state.trace_functions.contains(f) {
+                                        solver.trace_return(*f);
+                                    }
+                                    let mut result = entry.value.clone();
+                                    if shared_state.registers.contains_key(&loc.id()) || matches!(loc, Loc::Addr(_)) {
+                                        primop::sym_bits::concretize(&mut result, solver, *info)?;
+                                    }
+                                    assign(tid, loc, result, local, shared_state, solver, *info)?;
+                                    frame.pc += 1;
+                                    continue 'main_loop;
+                                }
+                                Err(capture) => Some((frame.forks(), capture)),
+                            }
+                        } else {
+                            None
+                        };
                         let slice_scope = frame.region_execution.as_ref().and_then(|execution| {
                             execution
                                 .continuation_pc
@@ -4051,6 +4117,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         // Set up a closure to restore our state when
                         // the function we call returns
                         frame.stack_call = Some(Arc::new(move |mut ret, frame, shared_state, solver| {
+                            if let Some((forks, capture)) = &memo {
+                                solver.finish_readonly_call(capture, &ret, frame.forks() == *forks);
+                            }
                             if shared_state.registers.contains_key(&loc.id()) || matches!(loc, Loc::Addr(_)) {
                                 primop::sym_bits::concretize(&mut ret, solver, *info)?;
                             }
@@ -5306,6 +5375,7 @@ mod tests {
     mod nested_enum_tests;
     mod nested_merge_failure_tests;
     mod read_size_tests;
+    mod readonly_call_tests;
     mod region_any_depth_tests;
     mod region_arm_budget_and_handoff_tests;
     mod region_arm_runtime_tests;

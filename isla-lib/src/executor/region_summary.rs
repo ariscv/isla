@@ -11,16 +11,20 @@ mod tests;
 pub(super) struct FunctionEffect {
     pub effect: Effect,
     pub non_returning: bool,
+    pub(super) reads_tracked: bool,
     pub(super) rejection: Option<CachedReject>,
     pub(super) constant_return: Option<bool>,
 }
 impl FunctionEffect {
     fn join(&mut self, other: Self) -> bool {
-        let changed = other.effect > self.effect || (self.rejection.is_none() && other.rejection.is_some());
+        let changed = other.effect > self.effect
+            || (self.rejection.is_none() && other.rejection.is_some())
+            || (self.reads_tracked && !other.reads_tracked);
         if other.rejection.is_some() && (other.effect > self.effect || self.rejection.is_none()) {
             self.rejection = other.rejection;
         }
         self.effect = self.effect.max(other.effect);
+        self.reads_tracked &= other.reads_tracked;
         changed
     }
 }
@@ -161,6 +165,7 @@ pub(super) fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashM
         let mut summary = FunctionEffect {
             effect: Effect::Pure,
             non_returning: non_returning.contains(function),
+            reads_tracked: true,
             rejection: None,
             constant_return: constant_returns.get(function).copied(),
         };
@@ -182,6 +187,9 @@ pub(super) fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashM
                 continue;
             }
             let mut effect = direct_effect(instr, shared);
+            // 只有内建寄存器读取提供运行时快照。原语还可读取周期、内存和宿主状态。
+            let reads_tracked = effect != Effect::ReadsState
+                || matches!(instr, Instr::Call(_, _, REG_DEREF | READ_REGISTER_FROM_VECTOR, _, _));
             let rejection = if matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee))
             {
                 None
@@ -225,7 +233,13 @@ pub(super) fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashM
             {
                 effect = effect.max(Effect::WritesState);
             }
-            summary.join(FunctionEffect { effect, non_returning: false, rejection, constant_return: None });
+            summary.join(FunctionEffect {
+                effect,
+                non_returning: false,
+                reads_tracked,
+                rejection,
+                constant_return: None,
+            });
             if let Instr::Call(_, _, callee, _, _) = instr {
                 if let Some(callee) = nodes.get(callee) {
                     graph.update_edge(nodes[function], *callee, ());

@@ -82,8 +82,7 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
                         return None;
                     }
                     let mut selected = value.clone();
-                    select_value(&mut selected, solver, &mut selection);
-                    (&selected != value).then_some((name, UVal::Init(selected)))
+                    select_value(&mut selected, solver, &mut selection).then_some((name, UVal::Init(selected)))
                 })
                 .collect();
             if !selected_lets.is_empty() {
@@ -133,18 +132,25 @@ fn val_matches<'ctx, B: BV>(value: &Val<B>, solver: &Solver<'ctx, B>, selection:
     }
 }
 
-fn select_value<'ctx, B: BV>(value: &mut Val<B>, solver: &mut Solver<'ctx, B>, selection: &mut BranchSelection<'ctx>) {
+fn select_value<'ctx, B: BV>(
+    value: &mut Val<B>,
+    solver: &mut Solver<'ctx, B>,
+    selection: &mut BranchSelection<'ctx>,
+) -> bool {
     if let Val::Symbolic(symbol) = value {
-        *symbol = solver.select_join_symbol(*symbol, selection);
-        return;
+        let selected = solver.select_join_symbol(*symbol, selection);
+        return std::mem::replace(symbol, selected) != selected;
     }
     let symbols = value.symbolic_variables();
     let choices: HashMap<_, _> = symbols
         .iter()
         .filter_map(|&guard| solver.selected_join_guard(guard, selection).map(|truth| (guard, truth)))
         .collect();
+    let mut changed = false;
     if !choices.is_empty() {
+        let before = value.clone();
         super::super::concrete_values::select_known(value, &choices);
+        changed = *value != before;
     }
     let substitutions: HashMap<_, _> = symbols
         .into_iter()
@@ -154,6 +160,9 @@ fn select_value<'ctx, B: BV>(value: &mut Val<B>, solver: &mut Solver<'ctx, B>, s
         })
         .collect();
     if !substitutions.is_empty() {
-        *value = value.remap_symbols(&SymRemap::for_value_substitution(substitutions));
+        let selected = value.remap_symbols(&SymRemap::for_value_substitution(substitutions));
+        changed |= selected != *value;
+        *value = selected;
     }
+    changed
 }

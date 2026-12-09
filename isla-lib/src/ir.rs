@@ -266,20 +266,20 @@ pub enum Op {
     Bvmul,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BitsSegment<B> {
     Symbolic(Sym),
     Concrete(B),
 }
 
 /// 写入时已检查下标范围。不同宽度的符号下标在读取时按无符号数比较。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum VectorIndex {
     Concrete(usize),
     Symbolic(Sym),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct VectorWrite<B> {
     pub(crate) index: VectorIndex,
     pub(crate) guard: Option<Sym>,
@@ -304,6 +304,12 @@ impl<B: PartialEq> PartialEq for OverlayVector<B> {
 
 impl<B: Eq> Eq for OverlayVector<B> {}
 
+impl<B: std::hash::Hash> std::hash::Hash for OverlayVector<B> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.uniform_base, &self.base, &self.writes).hash(state);
+    }
+}
+
 impl<B: Serialize> Serialize for OverlayVector<B> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // published 仅为运行时派生缓存，不随延迟写入向量序列化。
@@ -319,7 +325,7 @@ impl<'de, B: Deserialize<'de>> Deserialize<'de> for OverlayVector<B> {
 }
 
 /// 位向量的文本格式。整数十六进制省略前导零，十进制解释为补码。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TextFormat {
     Bits,
     Hex,
@@ -327,7 +333,7 @@ pub enum TextFormat {
 }
 
 /// 按 `Name` 升序排列且键唯一的字段表。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StructFields<B>(Vec<(Name, Val<B>)>);
 
 impl<B> StructFields<B> {
@@ -579,7 +585,7 @@ fn struct_fields_order_independent_eq_and_overwrite() {
 ///
 /// Note that the equality trait implements a literal equality, see
 /// [crate::primop] for a semantic comparison.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Val<B> {
     Symbolic(Sym),
     I64(i64),

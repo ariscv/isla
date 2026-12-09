@@ -66,6 +66,7 @@ DEFAULTS = {
     "capability_xfails": None,
     "finite_merge": False,
     "thread_matrix": False,
+    "threads": 2,
     **dict.fromkeys(LOOP_CHECKS),
 }
 
@@ -356,6 +357,7 @@ def read_scene(path):
     require(isinstance(primops, dict) and all(name and isinstance(value, str) for name, value in primops.items()),
             "const_primops 须为原语名到值字符串的表")
     overrides = scene["path_merge"]
+    require(is_count(scene["threads"]) and scene["threads"] > 0, "threads 须为正整数")
     require(isinstance(overrides, dict) and all(NAME.fullmatch(key) and type(value) in (bool, int, str)
                                                for key, value in overrides.items())
             and not (overrides.keys() & {"enabled", "strategy"}),
@@ -1217,7 +1219,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                     or root_rejection_count is not None or read_data_ite)
         diagnostic_level = "detail" if detailed else (
             "summary" if loop_observations else None)
-        command.extend(["-p", "prop", "-T", str(threads if threads is not None else 2),
+        command.extend(["-p", "prop", "-T", str(threads if threads is not None else scene["threads"]),
                    "--dump-paths", str(target), "--scenario-observations",
                    "--scenario-stats", str(stats),
                    *(["--dump-paths-jsonl"] if capture_shape else []),

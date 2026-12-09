@@ -221,6 +221,7 @@ pub(super) struct SolverSavepoint<'ctx, B> {
     arm_error_prefix: OnceCell<Arc<TraceHead<B>>>,
     arm_error_blocks: RefCell<error_snapshot::SnapshotBlocks<B>>,
     pub(super) events_len: usize,
+    memo_mark: (u64, usize),
     // 只表示不支持的操作；新层继承父层状态，普通断言不会置位。
     pub(super) invalid: bool,
     declaration_undo_len: usize,
@@ -382,6 +383,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 arm_error_prefix: OnceCell::new(),
                 arm_error_blocks: RefCell::default(),
                 events_len: self.transaction_events.len(),
+                memo_mark: self.call_memo.mark(),
                 invalid: self.transaction_invalid(),
                 declaration_undo_len: self.declaration_undo.len(),
                 def_attrs: self.def_attrs,
@@ -481,6 +483,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         );
         assert_eq!(self.trace.head.len(), tx.head_len, "保存点期间不能改写已发布的迹");
         let mut savepoint = self.savepoints.pop().unwrap();
+        self.call_memo.rollback(savepoint.memo_mark);
         if savepoint.guard.is_some() {
             if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
                 self.sync_arm_entry_z3();
@@ -724,7 +727,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 prefix.remove_suffix(BUFFERED, &self.transaction_events, 0);
             }
             if self.logical_arms.has_register_reads() {
-                let (mut reads, _) = self.project_register_reads(None);
+                let (mut reads, _) = self.project_register_reads(None, None);
                 let mut owners = self.logical_arms.group_events(None).enumerate();
                 self.transaction_events.retain(|_| {
                     let (index, (_, _, read)) = owners.next().unwrap();
@@ -827,7 +830,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut events = Vec::new();
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
         let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
-        let (mut reads, inspected) = self.project_register_reads(Some(arm));
+        let (mut reads, inspected) = self.project_register_reads(Some(arm), None);
         scan.items = inspected + self.transaction_events.len();
         for (index, ((event, guard), (selected, owner))) in self
             .transaction_events
@@ -851,6 +854,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub(crate) fn add_region_register_read(&mut self, event: Event<B>, occurrence: usize) {
         self.add_event(event);
+        self.logical_arms.mark_register_read(occurrence);
+    }
+
+    pub(crate) fn replay_region_register_read(&mut self, event: Event<B>, guard: Option<Exp<Sym>>, occurrence: usize) {
+        self.add_event_with_guard(event, guard);
         self.logical_arms.mark_register_read(occurrence);
     }
 
@@ -910,7 +918,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 同值同序号的读取可共用位置，前提是该位置已有守卫依赖，且经过的事件在守卫下不可见。
-    fn project_register_reads(&self, arm: Option<LogicalArm>) -> (HashMap<usize, Option<Arc<EventGuard>>>, usize) {
+    pub(super) fn project_register_reads(
+        &self,
+        arm: Option<LogicalArm>,
+        memo_start: Option<usize>,
+    ) -> (HashMap<usize, Option<Arc<EventGuard>>>, usize) {
         let mut reads = RegisterReadCandidates::new();
         let mut projected = HashMap::<usize, Option<Arc<EventGuard>>>::new();
         let mut timeline = BTreeSet::new();
@@ -922,7 +934,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .zip(&self.transaction_event_guards)
             .zip(self.logical_arms.group_owners(arm))
             .enumerate()
+            .skip(memo_start.unwrap_or(0))
         {
+            if memo_start.is_some() && crate::executor::program_control::stopping() {
+                break;
+            }
             let Some(occurrence) = owner.register_read else {
                 // 首次读取前的定义对所有候选位置都可见。
                 if !reads.is_empty() && owner.is_smt() {
@@ -935,6 +951,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 continue;
             };
+            // 调用备忘录的候选位置来自本次调用的可见读取。
+            if memo_start.is_some() && !selected {
+                continue;
+            }
             let entry = RegisterReadSelection::at(&mut reads, event, occurrence, index);
             if !selected {
                 continue;
@@ -948,6 +968,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 });
             let can_share = guard_available
                 && timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
+                    if memo_start.is_some() && crate::executor::program_control::stopping() {
+                        return false;
+                    }
                     let other = projected.get(previous).unwrap_or(&self.transaction_event_guards[*previous]).as_ref();
                     match (guard, other) {
                         (Some(guard), Some(other)) => {
@@ -967,7 +990,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             timeline.insert(position);
             entry.selected = Some(position);
         }
-        (projected, self.transaction_events.len())
+        (projected, self.transaction_events.len() - memo_start.unwrap_or(0))
     }
 
     /// 在排除正常域之前，冻结当前臂的前缀和完整到达条件。
@@ -1105,6 +1128,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 各组共用事务前的迹和已提交 SMT 约束，分别发布组内非 SMT 事件。
     pub(crate) fn select_region_group(&mut self, effects: RegionGroupEffects<B>) {
         assert!(self.savepoints.is_empty(), "切换已发布的组迹需要关闭全部保存点");
+        self.call_memo.clear();
         self.remove_published_suffix(0);
         self.trace.event_guards.clear();
         self.trace.record_event_guards(0, effects.events.iter().map(|(guard, event)| (guard.as_ref(), event)));

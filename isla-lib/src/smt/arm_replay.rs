@@ -665,6 +665,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
             perf.start();
         }
         solver.declaration_undo = std::mem::take(&mut self.undo);
+        solver.call_memo.clear();
         solver.rewind_declarations(mark.declarations as usize);
         if common < self.marks.len() {
             if let Some(prefix) = &mut solver.finite_prefix {
