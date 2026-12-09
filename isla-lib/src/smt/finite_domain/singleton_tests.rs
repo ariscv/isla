@@ -424,6 +424,39 @@ fn singleton_domain_rewrites_nonnegative_remainder_zero_test() {
 }
 
 #[test]
+fn native_remainder_mask_uses_the_largest_possible_power_as_its_width() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let d = variable(&mut solver, 8);
+    let x = variable(&mut solver, 16);
+    let eq = |value| d.mk_eq(&Ast::mk_bv_u64(&ctx, 8, value));
+    let domain = eq(1).mk_or(&eq(2)).mk_or(&eq(8));
+    let original = x.mk_bvsrem(&d.sign_extend(8)).mk_eq(&Ast::mk_bv_u64(&ctx, 16, 0)).mk_not();
+    let before = z3_timeout::test_query_count();
+    let roots = [domain.z3_ast, original.z3_ast];
+    let rewritten = singleton::lower_zero_remainders(&ctx, &roots, []).unwrap();
+    let zero = Ast::mk_bv_u64(&ctx, 3, 0);
+    let mask = d.sign_extend(8).extract(2, 0).mk_bvsub(&Ast::mk_bv_u64(&ctx, 3, 1));
+    let expected = x.extract(2, 0).mk_bvand(&mask).mk_eq(&zero).mk_not();
+    assert_eq!(asts(&rewritten), [domain.z3_ast, expected.z3_ast]);
+    for (divisor, dividend, expected) in [(1, 0xffff, false), (2, 0xfffd, true), (8, 0xfff8, false), (8, 9, true)] {
+        let concrete = rewritten[1]
+            .substitute_and_simplify(&[
+                (d.clone(), Ast::mk_bv_u64(&ctx, 8, divisor)),
+                (x.clone(), Ast::mk_bv_u64(&ctx, 16, dividend)),
+            ])
+            .unwrap();
+        assert_eq!(concrete.get_bool_value(), Some(expected));
+    }
+    for excluded in [0, 3, 128] {
+        let broader = domain.mk_or(&eq(excluded));
+        assert!(singleton::lower_zero_remainders(&ctx, &[original.z3_ast], [broader.z3_ast]).is_none());
+    }
+    assert_eq!(z3_timeout::test_query_count() - before, 0);
+}
+
+#[test]
 fn singleton_remainder_zero_covers_negative_signed_and_unsigned_and_multi_pow2() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

@@ -4019,7 +4019,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn assert_native(&mut self, ast: Ast<'ctx>) {
-        unsafe { rewrite::narrow::assert_all(self.ctx, self.z3_solver, &[ast.z3_ast]) };
+        let original = ast.z3_ast;
+        unsafe {
+            let lowered = rewrite::narrow::lower_with_prefix(self.ctx, &[original], self.native_assertion_asts());
+            let assertion = lowered.as_ref().map_or(original, |terms| terms[0].z3_ast);
+            // 单条发布必须和活动原生作用域的断言记录配对。
+            Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, assertion);
+        }
         self.native_assertions.push(ast);
     }
 
@@ -4893,6 +4899,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
 
         let pending = self.transaction_assertions();
+        if crate::executor::program_control::stopping() {
+            return Error(SmtError::ProgramStopped);
+        }
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         let current_targets = [ast.z3_ast, original_target.z3_ast];
         let current_targets = &current_targets[..1 + usize::from(unsimplified_target.is_some())];
@@ -5092,10 +5101,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.profile_query_footprint(&assumptions, pending.len());
             }
             // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
-            let _setup = WorkTimer::start(WorkKind::QuerySetup);
             self.independent_query(&assumptions)
         } else {
-            self.query_solver(&assumptions, pending.len(), snapshot_requested)
+            match self.query_solver(&assumptions, pending.len(), snapshot_requested) {
+                Ok(query) => query,
+                Err(error) => return Error(error),
+            }
         };
         let diagnostic_dump = self.diagnostic_query_dump(exp);
         // 已降低的完整查询只运行一次，诊断也不再补做同上下文对照或局部求解。
@@ -5130,7 +5141,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 native_assumptions.iter().copied().chain(derived.iter().map(|term| term.z3_ast)).collect::<Vec<_>>();
             &augmented
         };
-        let lowered_assumptions = unsafe { rewrite::narrow::lower(self.ctx, native_assumptions) };
+        let lowered_assumptions =
+            unsafe { rewrite::narrow::lower_with_prefix(self.ctx, native_assumptions, self.native_assertion_asts()) };
         let narrowed;
         let native_assumptions = if let Some(terms) = &lowered_assumptions {
             narrowed = terms.iter().map(|term| term.z3_ast).collect::<Vec<_>>();
@@ -5264,6 +5276,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let started = Instant::now();
         let pending = self.transaction_assertions();
+        if crate::executor::program_control::stopping() {
+            return Error(SmtError::ProgramStopped);
+        }
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
@@ -5303,17 +5318,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let lowered = flat_query.is_some() || sat_query.is_some();
         // 已有错误叶来自具体控制片时，汇合后的正常域要同时覆盖这些互斥片。
         // 完整前提一次装入，避免增量假设使位向量首查失去预处理。
-        let query = flat_query.or(sat_query).unwrap_or_else(|| {
+        let query = if let Some(query) = flat_query.or(sat_query) {
+            query
+        } else {
             if partitioned_errors && !self.incremental_checks && SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
                 if crate::executor::stats::region_progress::needs_footprint() {
                     self.profile_query_footprint(&assumptions, pending.len());
                 }
-                let _setup = WorkTimer::start(WorkKind::QuerySetup);
                 self.independent_query(&assumptions)
             } else {
-                self.query_solver(&assumptions, pending.len(), false)
+                match self.query_solver(&assumptions, pending.len(), false) {
+                    Ok(query) => query,
+                    Err(error) => return Error(error),
+                }
             }
-        });
+        };
         let shadow = if lowered { None } else { self.shadow_probe(&assumptions) };
         let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget();
@@ -5443,12 +5462,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let started = Instant::now();
         let pending = self.transaction_assertions();
+        if crate::executor::program_control::stopping() {
+            return Error(SmtError::ProgramStopped);
+        }
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback("terminal_model");
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
         }
-        let query = self.query_solver(&assumptions, pending.len(), false);
+        let query = match self.query_solver(&assumptions, pending.len(), false) {
+            Ok(query) => query,
+            Err(error) => return Error(error),
+        };
         let shadow = self.shadow_probe(&assumptions);
         let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
@@ -5492,9 +5517,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 输出当前求解器的声明与断言，供外部工具重放。
     pub fn write_smtlib(&self, mut output: impl Write) -> std::io::Result<()> {
-        self.sync_arm_entry_z3();
+        if !self.sync_arm_entry_z3() || crate::executor::program_control::stopping() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
         let assertions: Vec<_> = self.native_assertion_asts().collect();
         let snapshot = self.query_from_assertions(&assertions);
+        if crate::executor::program_control::stopping() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
         unsafe {
             let text = Z3_solver_to_string(self.ctx.z3_ctx, snapshot.z3_solver);
             output.write_all(CStr::from_ptr(text).to_bytes())

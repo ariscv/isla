@@ -1,5 +1,7 @@
 //! 查询资源边界：事务内复用完整约束前缀，事务外保留既有策略及显式增量范围。
 use super::*;
+use crate::executor::program_control::stopping;
+use crate::smt::finite_domain::singleton::DivisorDomains;
 use std::sync::Condvar;
 
 #[cfg(test)]
@@ -217,22 +219,50 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast], allow_
 }
 
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
-pub(super) unsafe fn flatten_connective(ctx: Z3_context, roots: &[Z3_ast], connective: DeclKind) -> Vec<Z3_ast> {
-    let mut pending: Vec<_> = roots.iter().rev().copied().collect();
-    let mut visited = ahash::AHashSet::new();
+pub(super) unsafe fn flatten_connective(
+    ctx: Z3_context,
+    roots: &[Z3_ast],
+    connective: DeclKind,
+) -> Option<Vec<Z3_ast>> {
     let mut terms = Vec::new();
-    while let Some(term) = pending.pop() {
-        if !visited.insert(term) {
-            continue;
-        }
-        match rewrite::application(ctx, term) {
-            Some((app, kind)) if kind == connective as u32 => {
-                pending.extend((0..Z3_get_app_num_args(ctx, app)).rev().map(|i| Z3_get_app_arg(ctx, app, i)));
+    visit_flattened_connective(ctx, roots.iter().copied(), connective, &mut ahash::AHashSet::new(), |term| {
+        terms.push(term);
+        Some(())
+    })?;
+    Some(terms)
+}
+
+pub(super) unsafe fn visit_flattened_connective(
+    ctx: Z3_context,
+    roots: impl IntoIterator<Item = Z3_ast>,
+    connective: DeclKind,
+    visited: &mut ahash::AHashSet<Z3_ast>,
+    mut visit: impl FnMut(Z3_ast) -> Option<()>,
+) -> Option<()> {
+    let mut pending = Vec::new();
+    for root in roots {
+        pending.push(root);
+        while let Some(term) = pending.pop() {
+            if stopping() {
+                return None;
             }
-            _ => terms.push(term),
+            if !visited.insert(term) {
+                continue;
+            }
+            match rewrite::application(ctx, term) {
+                Some((app, kind)) if kind == connective as u32 => {
+                    for i in (0..Z3_get_app_num_args(ctx, app)).rev() {
+                        if stopping() {
+                            return None;
+                        }
+                        pending.push(Z3_get_app_arg(ctx, app, i));
+                    }
+                }
+                _ => visit(term)?,
+            }
         }
     }
-    terms
+    (!stopping()).then_some(())
 }
 
 unsafe fn new_sat_lowering_solver(ctx: Z3_context, enum_ite: bool) -> Z3_solver {
@@ -299,7 +329,7 @@ pub(super) struct RegionQuery<'ctx> {
 }
 
 impl<'ctx> RegionQuery<'ctx> {
-    fn with_base<B: BV>(solver: &Solver<'ctx, B>, base: &[Z3_ast]) -> Self {
+    fn with_base<B: BV>(solver: &Solver<'ctx, B>, base: &[Z3_ast]) -> Result<Self, SmtError> {
         let ctx = solver.ctx;
         let config = SMT_CONFIG.get().unwrap();
         unsafe {
@@ -308,15 +338,23 @@ impl<'ctx> RegionQuery<'ctx> {
                 config.tactic.as_c_str(),
                 solver.seed.value().map(|seed| (config.seed_param, seed)),
             );
+            let mut query = Self { ctx, z3_solver, prefix: Vec::with_capacity(base.len()), base_len: base.len() };
             if !base.is_empty() {
                 let conjunction = witness_shadow::owned_ast(
                     ctx,
                     Z3_mk_and(ctx.z3_ctx, base.len().try_into().expect("基础断言数超出Z3接口"), base.as_ptr()),
                 );
-                rewrite::narrow::assert_all(ctx, z3_solver, &[conjunction.z3_ast]);
+                if !rewrite::narrow::assert_all(ctx, z3_solver, &[conjunction.z3_ast]) {
+                    return Err(SmtError::ProgramStopped);
+                }
             }
-            let prefix = base.iter().map(|&ast| witness_shadow::owned_ast(ctx, ast)).collect();
-            Self { ctx, z3_solver, prefix, base_len: base.len() }
+            for &ast in base {
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                query.prefix.push(witness_shadow::owned_ast(ctx, ast));
+            }
+            Ok(query)
         }
     }
 }
@@ -622,8 +660,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         original_target: Option<&Ast<'ctx>>,
         info: SourceLoc,
     ) -> Result<Option<FlatQuery<'ctx>>, SmtError> {
-        use crate::executor::program_control::stopping;
-
         const MIN_DAG_NODES: usize = 2000;
         const MIN_DISJUNCTS: usize = 8;
         const SLICE_ATTEMPTS: usize = 4;
@@ -668,12 +704,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             let slice = {
                 let _setup = WorkTimer::start(WorkKind::QuerySetup);
-                let mut conjuncts = unsafe { flatten_connective(ctx, &complete, DeclKind::AND) };
+                let mut conjuncts =
+                    unsafe { flatten_connective(ctx, &complete, DeclKind::AND) }.ok_or(SmtError::ProgramStopped)?;
                 let mut largest = Vec::new();
                 let mut selected = 0;
                 for (index, &term) in conjuncts.iter().enumerate() {
+                    if stopping() {
+                        return Err(SmtError::ProgramStopped);
+                    }
                     if unsafe { rewrite::application(ctx, term) }.is_some_and(|(_, kind)| kind == DeclKind::OR as u32) {
-                        let disjuncts = unsafe { flatten_connective(ctx, &[term], DeclKind::OR) };
+                        let disjuncts = unsafe { flatten_connective(ctx, &[term], DeclKind::OR) }
+                            .ok_or(SmtError::ProgramStopped)?;
                         if disjuncts.len() > largest.len() {
                             selected = index;
                             largest = disjuncts;
@@ -756,11 +797,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assumptions: &[Z3_ast],
         path_len: usize,
         snapshot_requested: bool,
-    ) -> QuerySolver<'ctx> {
+    ) -> Result<QuerySolver<'ctx>, SmtError> {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
         if crate::executor::stats::region_progress::needs_footprint() {
             self.profile_query_footprint(assumptions, path_len);
         }
-        let setup = WorkTimer::start(WorkKind::QuerySetup);
+        let _setup = WorkTimer::start(WorkKind::QuerySetup);
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
         // 实验性的原生快照边界：同一完整公式在首次check前批量装入，不预先push。
         // 只改变求解调用形态；结果及模型仍须满足全部已发布/缓冲/活动臂前提。
@@ -781,7 +825,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     query.prefix.iter().zip(&complete).take_while(|(old, new)| old.z3_ast == **new).count()
                 });
                 if self.region_query.as_ref().is_none_or(|query| query.base_len != stable_len || common < stable_len) {
-                    self.region_query = Some(RegionQuery::with_base(self, &complete[..stable_len]));
+                    self.region_query = Some(RegionQuery::with_base(self, &complete[..stable_len])?);
                     common = stable_len;
                 }
                 let reusable = self.region_query.as_mut().unwrap();
@@ -794,17 +838,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     );
                 }
                 reusable.prefix.truncate(common);
-                for z3_ast in &complete[common..] {
+                let mut domains = DivisorDomains::default();
+                for &original in &complete[common..] {
+                    if stopping() {
+                        return Err(SmtError::ProgramStopped);
+                    }
+                    let lowered = rewrite::narrow::lower_in_batch(self.ctx, original, &mut domains, |scanned| {
+                        reusable.prefix[scanned..].iter().map(|ast| ast.z3_ast)
+                    });
+                    if stopping() {
+                        return Err(SmtError::ProgramStopped);
+                    }
                     Z3_solver_push(self.ctx.z3_ctx, reusable.z3_solver);
-                    rewrite::narrow::assert_all(self.ctx, reusable.z3_solver, &[*z3_ast]);
-                    // 旧接口只返回裸AST；在下一次prefix比较之前必须保有其引用。
-                    Z3_inc_ref(self.ctx.z3_ctx, *z3_ast);
-                    reusable.prefix.push(Ast { ctx: self.ctx, z3_ast: *z3_ast });
+                    Z3_solver_assert(
+                        self.ctx.z3_ctx,
+                        reusable.z3_solver,
+                        lowered.as_ref().map_or(original, |ast| ast.z3_ast),
+                    );
+                    reusable.prefix.push(witness_shadow::owned_ast(self.ctx, original));
                 }
                 Z3_solver_inc_ref(self.ctx.z3_ctx, reusable.z3_solver);
                 // 全部假设已逐项断言；外层不再以assumptions重复提交。
-                drop(setup);
-                return QuerySolver { ctx: self.ctx, z3_solver: reusable.z3_solver, independent: true };
+                return Ok(QuerySolver { ctx: self.ctx, z3_solver: reusable.z3_solver, independent: true });
             }
         }
 
@@ -813,15 +868,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let independent = config.tactic == Tactic::Default
             && (snapshot_requested || self.floating_point_seen.get())
             && !self.incremental_checks;
-        unsafe {
-            if !independent {
-                Z3_solver_inc_ref(self.ctx.z3_ctx, self.z3_solver);
-                drop(setup);
-                return QuerySolver { ctx: self.ctx, z3_solver: self.z3_solver, independent };
-            }
-            let query = self.independent_query(assumptions);
-            drop(setup);
-            query
+        if independent {
+            Ok(self.copy_query(assumptions))
+        } else {
+            unsafe { Z3_solver_inc_ref(self.ctx.z3_ctx, self.z3_solver) };
+            Ok(QuerySolver { ctx: self.ctx, z3_solver: self.z3_solver, independent })
         }
     }
 
@@ -835,6 +886,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assertions: &[Z3_ast],
     ) -> QuerySolver<'query> {
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
+        self.build_query_from_assertions(ctx, assertions)
+    }
+
+    fn build_query_from_assertions<'query>(&self, ctx: &'query Context, assertions: &[Z3_ast]) -> QuerySolver<'query> {
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
         unsafe {
             let z3_solver = new_z3_solver(
@@ -879,15 +934,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 同 Context、同配置和种子，复制完整逻辑式。
     pub(super) fn independent_query(&self, assumptions: &[Z3_ast]) -> QuerySolver<'ctx> {
-        let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
-        self.with_witness_terms(assumptions, |assertions| unsafe {
-            let z3_solver = new_z3_solver(
-                self.ctx.z3_ctx,
-                config.tactic.as_c_str(),
-                self.seed.value().map(|seed| (config.seed_param, seed)),
-            );
-            QuerySolver::with_assertions(self.ctx, z3_solver, assertions)
-        })
+        let _setup = WorkTimer::start(WorkKind::QuerySetup);
+        self.copy_query(assumptions)
+    }
+
+    fn copy_query(&self, assumptions: &[Z3_ast]) -> QuerySolver<'ctx> {
+        self.with_witness_terms(assumptions, |assertions| self.build_query_from_assertions(self.ctx, assertions))
     }
 
     /// 每条回边之间只采第一条真实查询；复用已经翻译的断言，不额外translate或check。
@@ -1350,7 +1402,7 @@ mod tests {
         let goal = solver.translate_exp(&Exp::Var(target));
         let mut assumptions = pending.iter().map(|a| a.z3_ast).collect::<Vec<_>>();
         assumptions.push(goal.z3_ast);
-        let query = solver.query_solver(&assumptions, pending.len(), true);
+        let query = solver.query_solver(&assumptions, pending.len(), true).unwrap();
         assert!(
             unsafe { Z3_solver_get_num_scopes(context.z3_ctx, query.z3_solver) } <= 1,
             "25条已提交前提应固化为一个基础断言，只给当前目标保留scope"
@@ -1419,7 +1471,7 @@ mod tests {
         solver.assert(Exp::Not(Box::new(Exp::Var(x))));
         let pending = solver.transaction_assertions();
         let assumptions = pending.iter().map(|ast| ast.z3_ast).collect::<Vec<_>>();
-        let query = solver.query_solver(&assumptions, pending.len(), false);
+        let query = solver.query_solver(&assumptions, pending.len(), false).unwrap();
         let before = solver.diagnostic_solver_stats(query.z3_solver);
         let (assertions, _) = solver.region_query_complete(&assumptions, None);
         let replay = solver.diagnostic_fresh_query(&assertions, 1000);
@@ -1481,7 +1533,7 @@ mod tests {
         let goal = solver.translate_exp(&Exp::Var(target));
         let mut assumptions = pending.iter().map(|a| a.z3_ast).collect::<Vec<_>>();
         assumptions.push(goal.z3_ast);
-        let query = solver.query_solver(&assumptions, pending.len(), true);
+        let query = solver.query_solver(&assumptions, pending.len(), true).unwrap();
         assert_eq!(
             unsafe { Z3_solver_get_num_scopes(context.z3_ctx, query.z3_solver) },
             0,
@@ -1549,12 +1601,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         assert!(self.transaction_depth() > 0, "前缀固化只用于活动区域");
         let pending = self.transaction_assertions();
+        if stopping() {
+            return;
+        }
         let assumptions = pending.iter().map(|a| a.z3_ast).collect::<Vec<_>>();
         let (complete, stable_len) = self.region_query_complete(&assumptions, Some(pending.len()));
         unsafe {
             let before_scopes =
                 Z3_solver_get_num_scopes(self.ctx.z3_ctx, self.region_query.as_ref().unwrap().z3_solver);
-            let query = RegionQuery::with_base(self, &complete[..stable_len]);
+            let Ok(query) = RegionQuery::with_base(self, &complete[..stable_len]) else { return };
             let fresh = query.z3_solver;
             self.region_query = Some(query);
             if crate::executor::stats::region_progress::enabled() {

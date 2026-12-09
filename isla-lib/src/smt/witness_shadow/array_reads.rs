@@ -101,7 +101,7 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
     let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
     let mut assignments = HashMap::new();
     let mut cells: Vec<Cell<'ctx>> = Vec::new();
-    for part in query::flatten_connective(z3, &[root], DeclKind::AND).into_iter().rev() {
+    for part in query::flatten_connective(z3, &[root], DeclKind::AND)?.into_iter().rev() {
         if program_control::stopping() {
             return None;
         }
@@ -115,7 +115,7 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
         } else if truth == Z3_L_UNDEF && residual.z3_ast != part {
             // 部分求值可能已选定守卫，并将缺失数组的拼接等式拆成若干读取。
             let mut reads = Vec::new();
-            for term in query::flatten_connective(z3, &[residual.z3_ast], DeclKind::AND) {
+            for term in query::flatten_connective(z3, &[residual.z3_ast], DeclKind::AND)? {
                 reads.extend(read_clause(ctx, source, free, term)?);
             }
             reads
@@ -226,7 +226,7 @@ unsafe fn read_clause<'ctx>(
             return read_equality(ctx, source, free, branch);
         }
         let mut reads = Vec::new();
-        for conjunct in query::flatten_connective(z3, &[branch], DeclKind::AND).into_iter().rev() {
+        for conjunct in query::flatten_connective(z3, &[branch], DeclKind::AND)?.into_iter().rev() {
             if evaluate_bool(ctx, source, conjunct, false) != Some(true) {
                 reads.extend(read_equality(ctx, source, free, conjunct)?);
             }

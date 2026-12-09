@@ -408,10 +408,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.sat = sat;
             self.clear_stashed_model();
             self.last_check_sat = false;
-            let scope = if lazy {
+            // 入口同步中断时，条件仍须能随保存点撤销。
+            let scope = if lazy || !self.sync_arm_entry_z3() {
                 Some(condition)
             } else {
-                self.sync_arm_entry_z3();
                 let native_scope = crate::executor::stats::region_cost::Scope::enter(
                     crate::executor::stats::region_cost::Category::NativeScope,
                 );
@@ -581,7 +581,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Guard);
         let _ = &cost_scope;
         assert!(!self.savepoints.is_empty(), "推测臂条件必须位于事务中");
-        let deferred_ast = self.lazy_condition_scopes().then(|| self.translate_exp(condition));
+        let deferred_ast =
+            (self.lazy_condition_scopes() || !self.sync_arm_entry_z3()).then(|| self.translate_exp(condition));
         let native = deferred_ast.is_none();
         let saved = self.knowledge;
         // 暂时加入的臂条件不能使用调用者见证；纯定义范围退出后可归还它。
@@ -594,7 +595,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.clear_stashed_model();
         self.last_check_sat = false;
         if native {
-            self.sync_arm_entry_z3();
             unsafe {
                 let native_scope = crate::executor::stats::region_cost::Scope::enter(
                     crate::executor::stats::region_cost::Category::NativeScope,

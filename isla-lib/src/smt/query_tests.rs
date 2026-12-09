@@ -28,6 +28,213 @@ fn in_default_process(name: &str, test: impl FnOnce()) {
 }
 
 #[test]
+fn restored_branch_reuses_scalar_witness_from_model_with_array_function() {
+    in_default_process("restored_branch_reuses_scalar_witness_from_model_with_array_function", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        let word = solver.declare_bitvector(8, info);
+        let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        let bv = |value| Box::new(smtlib::bits64(value, 8));
+        let word_value = Eq(Box::new(Var(word)), bv(37));
+        let read = Eq(Box::new(Select(Box::new(Var(array)), Box::new(Var(word)))), bv(53));
+        solver.assert(Eq(Box::new(Var(flag)), Box::new(Bool(true))));
+        solver.assert(word_value.clone());
+        solver.assert(read.clone());
+        let before = z3_timeout::test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let model = Z3_mk_model(z3);
+            Z3_model_inc_ref(z3, model);
+            for (symbol, value) in [(flag, Bool(true)), (word, *bv(37))] {
+                let ast = solver.translate_exp(&Var(symbol));
+                let value = solver.translate_exp(&value);
+                Z3_add_const_interp(z3, model, Z3_get_app_decl(z3, Z3_to_app(z3, ast.z3_ast)), value.z3_ast);
+            }
+            let byte = solver.translate_exp(&bv(53));
+            let sort = Z3_get_sort(z3, byte.z3_ast);
+            let function = Z3_mk_fresh_func_decl(z3, c"witness_array".as_ptr(), 1, &sort, sort);
+            Z3_add_func_interp(z3, model, function, byte.z3_ast);
+            let array = solver.translate_exp(&Var(array));
+            let value = witness_shadow::owned_ast(&ctx, Z3_mk_as_array(z3, function));
+            Z3_add_const_interp(z3, model, Z3_get_app_decl(z3, Z3_to_app(z3, array.z3_ast)), value.z3_ast);
+            assert_eq!(Z3_model_get_num_funcs(z3, model), 1);
+            solver.shadow_witnesses.remember(model);
+            Z3_model_dec_ref(z3, model);
+        }
+        let point = checkpoint(&mut solver);
+        let inputs = solver.witness_inputs();
+        let other = Context::new(Config::new());
+        let mut restored = Solver::<B64>::from_checkpoint(&other, point);
+        restored.remember_witness_inputs(inputs);
+        assert_eq!(restored.check_sat_with_for_branch(&Var(flag), info, false), Some(Sat));
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        for premise in [Var(flag), word_value, read] {
+            assert_eq!(restored.cached_bool_value(&premise).unwrap(), Some(true));
+        }
+    });
+}
+
+#[test]
+fn native_query_lowers_nested_zero_remainder_under_active_divisor_domain() {
+    in_default_process("native_query_lowers_nested_zero_remainder_under_active_divisor_domain", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let dividend = solver.declare_bitvector(16, info);
+        let divisor = solver.declare_bitvector(16, info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        let bv = |value| Box::new(smtlib::bits64(value, 16));
+        let fixed = Eq(Box::new(Var(divisor)), bv(8));
+        let rem = Eq(Box::new(Bvsrem(Box::new(Var(dividend)), Box::new(Var(divisor)))), bv(0));
+        let goal = Eq(Box::new(Var(flag)), Box::new(Not(Box::new(rem))));
+        let original = solver.translate_exp(&goal);
+        let before = z3_timeout::test_query_count();
+        solver.assert(fixed);
+        solver.assert(goal);
+        let actual = unsafe {
+            let z3 = ctx.z3_ctx;
+            let assertions = Z3_solver_get_assertions(z3, solver.z3_solver);
+            Z3_ast_vector_inc_ref(z3, assertions);
+            assert_eq!(Z3_ast_vector_size(z3, assertions), 2);
+            let target = witness_shadow::owned_ast(&ctx, Z3_ast_vector_get(z3, assertions, 1));
+            Z3_ast_vector_dec_ref(z3, assertions);
+            target
+        };
+        let flag = solver.translate_exp(&Var(flag));
+        let dividend = solver.translate_exp(&Var(dividend));
+        let low_zero = dividend.extract(2, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 3, 0));
+        assert_eq!(actual.z3_ast, flag.mk_eq(&low_zero.mk_not()).z3_ast);
+        for (value, side, expected) in [(0xfff8, false, true), (0xfff9, true, true), (24, true, false)] {
+            let actual = actual
+                .substitute_and_simplify(&[
+                    (dividend.clone(), Ast::mk_bv_u64(&ctx, 16, value)),
+                    (flag.clone(), Ast::mk_bool(&ctx, side)),
+                ])
+                .unwrap();
+            assert_eq!(actual.get_bool_value(), Some(expected));
+        }
+        let without_domain = Solver::<B64>::new(&ctx);
+        let query = without_domain.query_from_assertions(&[original.z3_ast]);
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let assertions = Z3_solver_get_assertions(z3, query.z3_solver);
+            Z3_ast_vector_inc_ref(z3, assertions);
+            assert_eq!(Z3_ast_vector_size(z3, assertions), 1);
+            assert_eq!(Z3_ast_vector_get(z3, assertions, 0), original.z3_ast);
+            Z3_ast_vector_dec_ref(z3, assertions);
+        }
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+    });
+}
+
+#[test]
+fn native_zero_remainder_uses_only_the_current_divisor_scope() {
+    in_default_process("native_zero_remainder_uses_only_the_current_divisor_scope", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(16, info);
+        let d = solver.declare_bitvector(16, info);
+        let bv = |value| Box::new(smtlib::bits64(value, 16));
+        let zero_remainder = Eq(Box::new(Bvsrem(Box::new(Var(x)), Box::new(Var(d)))), bv(0));
+        let native = solver.z3_solver;
+
+        for (dividend, cases) in [(4, &[(8, Unsat, 3), (2, Sat, 1)][..]), (i16::MIN as u16 as u64, &[(8, Sat, 3)])] {
+            let outer = solver.start_transaction_with_guard(Some(Eq(Box::new(Var(x)), bv(dividend))));
+            for &(divisor, ref expected, low_width) in cases {
+                let inner = solver.start_transaction_with_guard(Some(Eq(Box::new(Var(d)), bv(divisor))));
+                let original = solver.translate_exp(&zero_remainder);
+                let lowered = unsafe {
+                    rewrite::narrow::lower_with_prefix(&ctx, &[original.z3_ast], solver.native_assertion_asts())
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                };
+                let low = solver.translate_exp(&Var(x)).extract(low_width - 1, 0);
+                assert_eq!(lowered.z3_ast, low.mk_eq(&Ast::mk_bv_u64(&ctx, low_width, 0)).z3_ast);
+                assert_eq!(&solver.check_sat_with(&zero_remainder, info), expected);
+                assert_eq!(z3_timeout::last_solver_query().0, native as usize);
+                solver.rollback_transaction(inner);
+            }
+            solver.rollback_transaction(outer);
+        }
+    });
+}
+
+#[test]
+fn native_zero_remainder_keeps_prefix_rewrites_out_of_the_context_cache() {
+    in_default_process("native_zero_remainder_keeps_prefix_rewrites_out_of_the_context_cache", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, info);
+        let d = solver.declare_bitvector(8, info);
+        let x = solver.translate_exp(&Var(x));
+        let d = solver.translate_exp(&Var(d));
+        let bound = d.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 8));
+        let remainder = x.mk_bvurem(&d).mk_eq(&Ast::mk_bv_u64(&ctx, 8, 0));
+        let wide = x.zero_extend(120).mk_bvule(&Ast::mk_bv_u64(&ctx, 128, 42));
+        let root = remainder.mk_and(&wide);
+        let roots = [root.z3_ast];
+        let prefix = [bound.z3_ast];
+        let rewritten = finite_domain::singleton::lower_zero_remainders(&ctx, &roots, prefix).unwrap();
+        let hits = || rewrite::diagnostics()["effective-width"].as_u64().unwrap();
+        let before = hits();
+        assert!(unsafe { rewrite::narrow::lower_with_prefix(&ctx, &roots, prefix) }.is_some());
+        let after = hits();
+        assert!(after > before, "临时改写仍应执行位宽缩窄");
+        assert!(unsafe { rewrite::narrow::lower(&ctx, &[rewritten[0].z3_ast]) }.is_some());
+        assert!(hits() > after, "临时改写的缩窄结果不能进入上下文缓存");
+    });
+}
+
+#[test]
+fn native_zero_remainder_batch_visits_only_new_prefix_assertions() {
+    in_default_process("native_zero_remainder_batch_visits_only_new_prefix_assertions", || {
+        use finite_domain::singleton::DivisorDomains;
+
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(8, info);
+        let d = solver.declare_bitvector(8, info);
+        let x = solver.translate_exp(&Var(x));
+        let d = solver.translate_exp(&Var(d));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let two = d.mk_eq(&bv(2));
+        let choices = two.mk_or(&d.mk_eq(&bv(8)));
+        let remainder = x.mk_bvurem(&d).mk_eq(&bv(0));
+        let mut domains = DivisorDomains::default();
+        let mut prefix = vec![choices.z3_ast];
+        let mut scanned = 0;
+        let mut install = |root: &Ast| {
+            let lowered = unsafe {
+                rewrite::narrow::lower_in_batch(&ctx, root.z3_ast, &mut domains, |first| {
+                    prefix[first..].iter().copied().inspect(|_| scanned += 1)
+                })
+            };
+            prefix.push(root.z3_ast);
+            (lowered, scanned)
+        };
+
+        let (first, scanned) = install(&remainder);
+        let first = first.unwrap();
+        assert_eq!(scanned, 1);
+        let (repeat, scanned) = install(&remainder);
+        assert_eq!(repeat.unwrap().z3_ast, first.z3_ast);
+        assert_eq!(scanned, 1);
+        let (bound, scanned) = install(&two);
+        assert!(bound.is_none());
+        assert_eq!(scanned, 1);
+        let (narrowed, scanned) = install(&remainder);
+        assert_eq!(narrowed.unwrap().z3_ast, x.extract(0, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 0)).z3_ast);
+        assert_eq!(scanned, 2);
+    });
+}
+
+#[test]
 fn entry_branch_repairs_the_prefix_of_a_negated_disjunction() {
     in_default_process("entry_branch_repairs_the_prefix_of_a_negated_disjunction", || {
         let ctx = Context::new(Config::new());
@@ -343,7 +550,7 @@ fn heavy_arm_suffix_checks_do_not_accumulate_main_solver_search() {
             assert_eq!(solver.check_sat(info), Sat);
             assert_eq!(Model::new(solver).get_var(buffered).unwrap().unwrap_exp(), Bool(true));
             solver.rollback_transaction(tx);
-            previous = Some(solver.query_solver(&[], 0, false));
+            previous = Some(solver.query_solver(&[], 0, false).unwrap());
             replay.finish();
         }
         // 保留旧求解器的引用，确保地址比较不受原生分配器复用影响。
@@ -486,7 +693,7 @@ fn default_snapshot_keeps_context_configuration_and_explicit_seed() {
         seeded.assert(Neq(Box::new(Var(byte)), Box::new(smtlib::bits64(0, 8))));
         let mut values = Vec::new();
         for _ in 0..3 {
-            let query = seeded.query_solver(&[], 0, false);
+            let query = seeded.query_solver(&[], 0, false).unwrap();
             drop(query);
             assert_eq!(seeded.check_sat(info), Sat);
             values.push(Model::new(&seeded).get_var(byte).unwrap().unwrap_exp());
@@ -1088,10 +1295,10 @@ fn default_region_queries_reuse_complete_prefix_without_leaking_assumptions() {
         let pending = solver.transaction_assertions();
         let mut assumptions = pending.iter().map(|ast| ast.z3_ast).collect::<Vec<_>>();
         assumptions.push(positive.z3_ast);
-        let first = solver.query_solver(&assumptions, pending.len(), true);
+        let first = solver.query_solver(&assumptions, pending.len(), true).unwrap();
         assert_eq!(unsafe { Z3_solver_check(context.z3_ctx, first.z3_solver) }, Z3_L_TRUE);
         *assumptions.last_mut().unwrap() = negative.z3_ast;
-        let second = solver.query_solver(&assumptions, pending.len(), true);
+        let second = solver.query_solver(&assumptions, pending.len(), true).unwrap();
         assert_eq!(first.z3_solver, second.z3_solver, "同一完整前缀的区域查询必须复用solver");
         assert_eq!(
             unsafe { Z3_solver_check(context.z3_ctx, second.z3_solver) },
@@ -1708,6 +1915,62 @@ fn extended_zero_remainder_recognition_stops_on_request() {
         assert!(equality.divisibility_operands().is_none(), "收到停止信号后应退出余数扩展链的识别");
         drop(checks);
         drop(control);
+    });
+}
+
+#[test]
+fn native_assertion_batch_stops_on_request() {
+    in_default_process("native_assertion_batch_stops_on_request", || {
+        use crate::executor::program_control::{CheckScope, ProgramControl};
+
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        let term = Ast::mk_bool(&ctx, false);
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        unsafe {
+            let roots = [term.z3_ast; 128];
+            rewrite::narrow::assert_all(&ctx, solver.z3_solver, &roots);
+            let z3 = ctx.z3_ctx;
+            let assertions = Z3_solver_get_assertions(z3, solver.z3_solver);
+            Z3_ast_vector_inc_ref(z3, assertions);
+            assert_eq!(Z3_ast_vector_size(z3, assertions), 0);
+            Z3_ast_vector_dec_ref(z3, assertions);
+        }
+        drop(checks);
+        drop(control);
+    });
+}
+
+#[test]
+fn interrupted_arm_entry_install_can_resume_after_guard_rollback() {
+    in_default_process("interrupted_arm_entry_install_can_resume_after_guard_rollback", || {
+        use crate::executor::program_control::{CheckScope, ProgramControl};
+
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&ctx);
+        let flag = parent.declare_const(Ty::Bool, info);
+        parent.assert(Var(flag));
+        let mut replay = arm_replay::ArmReplay::new(&ctx);
+        let (solver, _) = replay.restore(parent.arm_entry_checkpoint());
+
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        let guard = Not(Box::new(Var(flag)));
+        let transaction = solver.start_transaction_with_guard(Some(guard.clone()));
+        assert_eq!(solver.check_sat(info), Error(SmtError::ProgramStopped));
+        assert_eq!(solver.native_assertion_asts().count(), 0);
+        solver.rollback_transaction(transaction);
+        drop(checks);
+        drop(control);
+
+        assert_eq!(solver.check_sat_with(&guard, info), Unsat);
+        assert_eq!(solver.native_assertion_asts().count(), 1);
+        assert_eq!(solver.check_sat(info), Sat);
+        replay.finish();
     });
 }
 

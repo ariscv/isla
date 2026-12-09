@@ -36,6 +36,15 @@ struct Domain {
     direct: bool,
 }
 
+/// 一次连续安装所见的必真断言。撤销或更换前缀后重新创建。
+#[derive(Default)]
+pub(in crate::smt) struct DivisorDomains {
+    scanned: usize,
+    visited: AHashSet<Z3_ast>,
+    bounds: AHashMap<Z3_ast, Domain>,
+    contradictory: bool,
+}
+
 unsafe fn numeral_value(ctx: Z3_context, numeral: Z3_ast) -> BigUint {
     let bits = CStr::from_ptr(Z3_get_numeral_binary_string(ctx, numeral)).to_bytes();
     BigUint::parse_bytes(bits, 2).expect("位向量字面量必须是二进制整数")
@@ -126,6 +135,187 @@ unsafe fn extended_symbol(ctx: Z3_context, term: Z3_ast, domains: &AHashMap<Z3_a
             (term, false)
         }
         _ => (term, false),
+    }
+}
+
+fn intersect_domain(domains: &mut AHashMap<Z3_ast, Domain>, symbol: Z3_ast, bound: Domain) -> bool {
+    let current = domains
+        .entry(symbol)
+        .and_modify(|known| {
+            known
+                .candidates
+                .retain(|candidate| bound.candidates.iter().any(|other| candidate.numeral == other.numeral));
+            known.direct |= bound.direct;
+        })
+        .or_insert(bound);
+    !current.candidates.is_empty()
+}
+
+struct RemainderPower<'ctx> {
+    dividend: Ast<'ctx>,
+    divisor: Ast<'ctx>,
+    low_width: u32,
+    singleton: bool,
+}
+
+unsafe fn remainder_power<'ctx>(
+    context: &'ctx Context,
+    (signed, dividend, divisor): (bool, Z3_ast, Z3_ast),
+    domains: &AHashMap<Z3_ast, Domain>,
+) -> Option<RemainderPower<'ctx>> {
+    let ctx = context.z3_ctx;
+    let mut divisor = owned_ast(context, divisor);
+    // 缩窄余数的低位截取可化简为自由符号或更窄的扩展。
+    if divisor.rewrite_kind(DeclKind::EXTRACT) && !divisor.simplify_small() {
+        return None;
+    }
+    let (symbol, sign_extend) = extended_symbol(ctx, divisor.z3_ast, domains);
+    let domain = domains.get(&symbol)?;
+    let width = bitvector_width(ctx, divisor.z3_ast);
+    let symbol_width = bitvector_width(ctx, symbol);
+    let power_bits = if sign_extend && width > symbol_width {
+        // 源符号位置位时，扩展会增加置位数。
+        symbol_width - 1
+    } else {
+        width - u32::from(signed)
+    };
+    let mut low_width = 0;
+    for candidate in &domain.candidates {
+        let bits = candidate.value.bits();
+        if stopping() || bits > u64::from(power_bits) || candidate.value.count_ones() != 1 {
+            return None;
+        }
+        low_width = low_width.max(u32::try_from(bits - 1).unwrap());
+    }
+    assert!(!domain.candidates.is_empty(), "用于改写的除数域必须非空");
+    let mut dividend = owned_ast(context, dividend);
+    if dividend.rewrite_kind(DeclKind::EXTRACT) && !dividend.simplify_small() {
+        return None;
+    }
+    Some(RemainderPower { dividend, divisor, low_width, singleton: domain.candidates.len() == 1 })
+}
+
+/// 从必真的除数域建立本次查询的等价改写。只替换零余数测试，保留提供除数域的断言。
+pub(in crate::smt) fn lower_zero_remainders<'ctx>(
+    context: &'ctx Context,
+    roots: &[Z3_ast],
+    prefix: impl IntoIterator<Item = Z3_ast>,
+) -> Option<Vec<Ast<'ctx>>> {
+    lower_zero_remainders_in_batch(context, roots, &mut DivisorDomains::default(), |_| prefix)
+}
+
+pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item = Z3_ast>>(
+    context: &'ctx Context,
+    roots: &[Z3_ast],
+    state: &mut DivisorDomains,
+    prefix_from: impl FnOnce(usize) -> I,
+) -> Option<Vec<Ast<'ctx>>> {
+    if roots.is_empty()
+        || !context.has_unbounded_rewriting()
+        || context.config.proof
+        || context.config.unsat_core
+        || state.contradictory
+        || stopping()
+    {
+        return None;
+    }
+    let ctx = context.z3_ctx;
+    unsafe {
+        let mut pending = Vec::with_capacity(roots.len());
+        for &root in roots {
+            if stopping() {
+                return None;
+            }
+            pending.push(root);
+        }
+        let mut visited = AHashSet::new();
+        let mut tests = Vec::new();
+        while let Some(term) = pending.pop() {
+            if stopping() {
+                return None;
+            }
+            if !visited.insert(term) {
+                continue;
+            }
+            let Some((app, kind)) = application(ctx, term) else { continue };
+            if kind == EQ {
+                if let Some(operands) = zero_remainder_operands(ctx, app) {
+                    tests.push((term, operands));
+                }
+            }
+            for i in 0..Z3_get_app_num_args(ctx, app) {
+                if stopping() {
+                    return None;
+                }
+                pending.push(Z3_get_app_arg(ctx, app, i));
+            }
+        }
+        if tests.is_empty() {
+            return None;
+        }
+        // 首次遇到零余数测试才读前缀。随后只读上次扫描结束后新增的断言。
+        let mut scanned = state.scanned;
+        let facts = prefix_from(scanned).into_iter().chain(roots.iter().copied()).inspect(|_| scanned += 1);
+        let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
+        query::visit_flattened_connective(ctx, facts, DeclKind::AND, &mut state.visited, |term| {
+            if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
+                if let Some((symbol, bound)) = domain(ctx, app, kind, free) {
+                    state.contradictory = !intersect_domain(&mut state.bounds, symbol, bound);
+                }
+            }
+            (!state.contradictory).then_some(())
+        })?;
+        state.scanned = scanned;
+        if state.bounds.is_empty() {
+            return None;
+        }
+        let mut replacements = Vec::new();
+        for (term, operands) in tests {
+            if stopping() {
+                return None;
+            }
+            let Some(RemainderPower { dividend, divisor, low_width, singleton }) =
+                remainder_power(context, operands, &state.bounds)
+            else {
+                continue;
+            };
+            let test = if low_width == 0 {
+                Ast::mk_bool(context, true)
+            } else {
+                let low = dividend.extract(low_width - 1, 0);
+                let zero = Ast::mk_bv_u64(context, low_width, 0);
+                if singleton {
+                    low.mk_eq(&zero)
+                } else {
+                    // 截取后，最大的二次幂自身变成零，减一仍给出全一掩码。
+                    let one = Ast::mk_bv_u64(context, low_width, 1);
+                    let mask = divisor.extract(low_width - 1, 0).mk_bvsub(&one);
+                    low.mk_bvand(&mask).mk_eq(&zero)
+                }
+            };
+            replacements.push((owned_ast(context, term), test));
+        }
+        if replacements.is_empty() || stopping() {
+            return None;
+        }
+        if let [root] = roots {
+            return owned_ast(context, *root).substitute_bindings(&replacements).map(|term| vec![term]);
+        }
+        // 合取仅用于共享一次代入遍历，提交时仍按原始顺序交付各根。
+        let conjunction =
+            owned_ast(context, Z3_mk_and(ctx, roots.len().try_into().expect("原生断言数超出 Z3 接口"), roots.as_ptr()));
+        let conjunction = conjunction.substitute_bindings(&replacements)?;
+        let app = rewrite::ast_as_app_unchecked(ctx, conjunction.z3_ast);
+        let arity = Z3_get_app_num_args(ctx, app);
+        assert_eq!(arity as usize, roots.len(), "代入后的合取必须保留各断言");
+        let mut terms = Vec::with_capacity(roots.len());
+        for index in 0..arity {
+            if stopping() {
+                return None;
+            }
+            terms.push(conjunction.rewrite_child(app, index));
+        }
+        Some(terms)
     }
 }
 
@@ -267,16 +457,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                     return SingletonOutcome::Stopped;
                 }
                 if let Some((symbol, bound)) = bound {
-                    let current = domains
-                        .entry(symbol)
-                        .and_modify(|known| {
-                            known.candidates.retain(|candidate| {
-                                bound.candidates.iter().any(|other| candidate.numeral == other.numeral)
-                            });
-                            known.direct |= bound.direct;
-                        })
-                        .or_insert(bound);
-                    if current.candidates.is_empty() {
+                    if !intersect_domain(&mut domains, symbol, bound) {
                         return SingletonOutcome::Contradiction;
                     }
                 }
@@ -360,41 +541,20 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                 if kind != EQ {
                     continue;
                 }
-                let Some((signed, dividend, divisor)) = zero_remainder_operands(ctx, app) else { continue };
-                let mut divisor = owned_ast(context, divisor);
-                // 缩窄余数的低位截取可化简为自由符号或更窄的扩展。
-                if divisor.rewrite_kind(DeclKind::EXTRACT) && !divisor.simplify_small() {
-                    return SingletonOutcome::Stopped;
-                }
-                let (symbol, sign_extend) = extended_symbol(ctx, divisor.z3_ast, &domains);
-                let Some(domain) = domains.get(&symbol) else { continue };
-                let width = bitvector_width(ctx, divisor.z3_ast);
-                let symbol_width = bitvector_width(ctx, symbol);
-                let mut power_bits = width - u32::from(signed);
-                if sign_extend && width > symbol_width {
-                    // 源符号位置位时，扩展会增加置位数。
-                    power_bits = symbol_width - 1;
-                }
-                let all_powers = domain.candidates.iter().all(|candidate| {
-                    !stopping() && candidate.value.bits() <= u64::from(power_bits) && candidate.value.count_ones() == 1
-                });
+                let Some(operands) = zero_remainder_operands(ctx, app) else { continue };
+                let power = remainder_power(context, operands, &domains);
                 if stopping() {
                     return SingletonOutcome::Stopped;
                 }
-                let single = domain.candidates.len() == 1;
-                let bits = domain.candidates[0].value.bits();
-                if !all_powers || (single && bits == 1) {
+                let Some(RemainderPower { dividend, divisor, low_width, singleton }) = power else { continue };
+                if low_width == 0 {
                     continue;
                 }
-                let mut dividend = owned_ast(context, dividend);
-                if dividend.rewrite_kind(DeclKind::EXTRACT) && !dividend.simplify_small() {
-                    return SingletonOutcome::Stopped;
-                }
                 // 正二次幂的余数为零，当且仅当掩码 d - 1 保留的被除数低位全零。
-                let test = if single {
-                    let low_width = u32::try_from(bits - 1).unwrap();
+                let test = if singleton {
                     dividend.extract(low_width - 1, 0).mk_eq(&Ast::mk_bv_u64(context, low_width, 0))
                 } else {
+                    let width = divisor.bv_width().expect("余数的除数必须是位向量");
                     let one = Ast::mk_bv_u64(context, width, 1);
                     dividend.mk_bvand(&divisor.mk_bvsub(&one)).mk_eq(&Ast::mk_bv_u64(context, width, 0))
                 };

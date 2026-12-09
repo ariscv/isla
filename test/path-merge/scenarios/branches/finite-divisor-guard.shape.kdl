@@ -1,0 +1,50 @@
+shape finite-divisor-guard
+observe out_value
+
+mode off {
+    fork choose-require-domain-divisor at="prop:30" {
+        arm "(= path_divisor #b01)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_divisor #b01)"
+                return "true"
+                reg out_value "#x24"
+            }
+        }
+        arm "(= path_divisor #b10)" {
+            fork test-remainder at="prop:32" {
+                arm "(= path_low #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_divisor #b10) (= path_low #b0))"
+                        return "true"
+                        reg out_value "#x24"
+                    }
+                }
+                arm "(= path_low #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_divisor #b10) (= path_low #b1))"
+                        return "true"
+                        reg out_value "#x39"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-require-domain-divisor at="prop:30" {
+        arm "(= path_divisor #b01)"
+        arm "(= path_divisor #b10)"
+    }
+    join resume-require-domain-divisor at="prop:30"
+    fork test-remainder at="prop:32" {
+        arm "(and (= path_divisor #b10) (= path_low #b1))"
+        arm "(or (= path_divisor #b01) (and (= path_divisor #b10) (= path_low #b0)))"
+    }
+    join resume-division at="prop:33"
+    leaf done at="prop:end" kind="normal" {
+        guard "(or (= path_divisor #b01) (= path_divisor #b10))"
+        return "true"
+        reg out_value "(ite (or (= path_divisor #b01) (and (= path_divisor #b10) (= path_low #b0))) #x24 #x39)"
+    }
+}

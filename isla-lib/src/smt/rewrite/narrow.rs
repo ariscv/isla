@@ -4,6 +4,7 @@ use super::{
     DeclKind, Sort, SortKind, Z3_app, Z3_ast, Z3_context, Z3_dec_ref, Z3_get_app_arg, Z3_get_app_num_args,
     Z3_get_numeral_string, Z3_get_numeral_uint64, Z3_get_sort, Z3_inc_ref, Z3_is_app,
 };
+use crate::smt::finite_domain::singleton::{self, DivisorDomains};
 use crate::smt::witness_shadow::owned_ast;
 use ahash::AHashMap;
 use num_bigint::{BigInt, Sign};
@@ -414,14 +415,28 @@ pub(in crate::smt) unsafe fn lower<'ctx>(ctx: &'ctx Context, roots: &[Z3_ast]) -
     if roots.is_empty() || !ctx.has_unbounded_rewriting() || ctx.config.proof || ctx.config.unsat_core || stopping() {
         return None;
     }
+    lower_terms(ctx, roots, &mut ctx.lowered_terms.borrow_mut().0, true)
+}
 
+unsafe fn lower_terms<'ctx>(
+    ctx: &'ctx Context,
+    roots: &[Z3_ast],
+    outputs: &mut AHashMap<Z3_ast, Z3_ast>,
+    cache_in_context: bool,
+) -> Option<Vec<Ast<'ctx>>> {
     let z3 = ctx.z3_ctx;
-    let mut cache = ctx.lowered_terms.borrow_mut();
-    let outputs = &mut cache.0;
-    let mut pending: Vec<_> =
-        roots.iter().filter(|&root| !outputs.contains_key(root)).map(|&root| (root, false)).collect();
+    let mut pending = Vec::new();
+    for &root in roots {
+        if stopping() {
+            return None;
+        }
+        if !outputs.contains_key(&root) {
+            pending.push((root, false));
+        }
+    }
     // 已被改写替换的中间输入也必须保活，区间和投影表用其地址作为键。
     let mut rebuilt_inputs = Vec::new();
+    let mut local_outputs = Vec::new();
     let mut analysis = Analysis::default();
     let mut args = Vec::new();
     while let Some((node, ready)) = pending.pop() {
@@ -438,12 +453,20 @@ pub(in crate::smt) unsafe fn lower<'ctx>(ctx: &'ctx Context, roots: &[Z3_ast]) -
         }
         if !ready {
             pending.push((node, true));
-            pending.extend((0..arity).map(|i| (Z3_get_app_arg(z3, app, i), false)));
+            for i in 0..arity {
+                if stopping() {
+                    return None;
+                }
+                pending.push((Z3_get_app_arg(z3, app, i), false));
+            }
             continue;
         }
         args.clear();
         let mut changed = false;
         for i in 0..arity {
+            if stopping() {
+                return None;
+            }
             let child = Z3_get_app_arg(z3, app, i);
             let output = outputs.get(&child).copied().unwrap_or(child);
             changed |= output != child;
@@ -470,9 +493,13 @@ pub(in crate::smt) unsafe fn lower<'ctx>(ctx: &'ctx Context, roots: &[Z3_ast]) -
             rebuilt
         };
         let output_ast = output.as_ref().map_or(node, |term| term.z3_ast);
-        Z3_inc_ref(z3, node);
-        if output_ast != node {
-            Z3_inc_ref(z3, output_ast);
+        if cache_in_context {
+            Z3_inc_ref(z3, node);
+            if output_ast != node {
+                Z3_inc_ref(z3, output_ast);
+            }
+        } else {
+            local_outputs.extend(output);
         }
         outputs.insert(node, output_ast);
     }
@@ -481,10 +508,53 @@ pub(in crate::smt) unsafe fn lower<'ctx>(ctx: &'ctx Context, roots: &[Z3_ast]) -
         .then(|| roots.iter().map(|&root| owned_ast(ctx, outputs.get(&root).copied().unwrap_or(root))).collect())
 }
 
-pub(in crate::smt) unsafe fn assert_all(ctx: &Context, solver: super::Z3_solver, roots: &[Z3_ast]) {
-    let lowered = lower(ctx, roots);
+pub(in crate::smt) unsafe fn lower_with_prefix<'ctx>(
+    ctx: &'ctx Context,
+    roots: &[Z3_ast],
+    prefix: impl IntoIterator<Item = Z3_ast>,
+) -> Option<Vec<Ast<'ctx>>> {
+    let rewritten = singleton::lower_zero_remainders(ctx, roots, prefix);
+    lower_after_zero_remainders(ctx, roots, rewritten)
+}
+
+pub(in crate::smt) unsafe fn lower_in_batch<'ctx, I: IntoIterator<Item = Z3_ast>>(
+    ctx: &'ctx Context,
+    root: Z3_ast,
+    domains: &mut DivisorDomains,
+    prefix_from: impl FnOnce(usize) -> I,
+) -> Option<Ast<'ctx>> {
+    let roots = [root];
+    let rewritten = singleton::lower_zero_remainders_in_batch(ctx, &roots, domains, prefix_from);
+    lower_after_zero_remainders(ctx, &roots, rewritten).map(|mut terms| terms.pop().unwrap())
+}
+
+unsafe fn lower_after_zero_remainders<'ctx>(
+    ctx: &'ctx Context,
+    roots: &[Z3_ast],
+    rewritten: Option<Vec<Ast<'ctx>>>,
+) -> Option<Vec<Ast<'ctx>>> {
+    let Some(rewritten) = rewritten else { return lower(ctx, roots) };
+    let mut roots = Vec::with_capacity(rewritten.len());
+    for term in &rewritten {
+        if stopping() {
+            return None;
+        }
+        roots.push(term.z3_ast);
+    }
+    // 前缀改写的根和中间项都只在本次调用内持有。
+    let lowered = lower_terms(ctx, &roots, &mut AHashMap::new(), false);
+    (!stopping()).then(|| lowered.unwrap_or(rewritten))
+}
+
+/// 返回是否已安装完整批次。中断的批次不能用于求解或保存为可复用的基础层。
+pub(in crate::smt) unsafe fn assert_all(ctx: &Context, solver: super::Z3_solver, roots: &[Z3_ast]) -> bool {
+    let lowered = lower_with_prefix(ctx, roots, std::iter::empty());
     for (index, &original) in roots.iter().enumerate() {
+        if stopping() {
+            return false;
+        }
         let assertion = lowered.as_ref().map_or(original, |terms| terms[index].z3_ast);
         super::Z3_solver_assert(ctx.z3_ctx, solver, assertion);
     }
+    true
 }

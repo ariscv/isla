@@ -55,9 +55,9 @@ impl<B: BV> Solver<'_, B> {
                 matching.mk_eq(&symbol).mk_not(),
             ];
             let (prefix, _) = self.region_query_complete(pending, None);
-            query::flatten_connective(z3, &prefix, DeclKind::AND)
-                .into_iter()
-                .any(|term| refutations.iter().any(|opposite| opposite.z3_ast == term))
+            query::flatten_connective(z3, &prefix, DeclKind::AND).is_some_and(|terms| {
+                terms.into_iter().any(|term| refutations.iter().any(|opposite| opposite.z3_ast == term))
+            })
         }
     }
 
@@ -65,7 +65,7 @@ impl<B: BV> Solver<'_, B> {
     pub(super) fn branch_prefix_refutes(&self, targets: &[Z3_ast], pending: &[Z3_ast]) -> bool {
         let z3 = self.ctx.z3_ctx;
         unsafe {
-            let conjuncts = query::flatten_connective(z3, targets, DeclKind::AND);
+            let Some(conjuncts) = query::flatten_connective(z3, targets, DeclKind::AND) else { return false };
             let opposites: Vec<_> = conjuncts
                 .into_iter()
                 .filter_map(|part| {
@@ -87,8 +87,8 @@ impl<B: BV> Solver<'_, B> {
             if opposites.iter().any(|opposite| prefix.contains(&opposite.z3_ast)) {
                 return true;
             }
-            let premises = query::flatten_connective(z3, &prefix, DeclKind::AND);
-            opposites.iter().any(|opposite| premises.contains(&opposite.z3_ast))
+            query::flatten_connective(z3, &prefix, DeclKind::AND)
+                .is_some_and(|premises| opposites.iter().any(|opposite| premises.contains(&opposite.z3_ast)))
         }
     }
 

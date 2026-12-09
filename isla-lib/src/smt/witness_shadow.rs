@@ -2989,9 +2989,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         let z3 = self.ctx.z3_ctx;
         unsafe {
-            if Z3_model_get_num_funcs(z3, model) != 0 {
-                return Vec::new();
-            }
+            // 数组可能在模型中带有函数解释。可移交的标量仍可用于重建候选，
+            // 接收方在使用之前照常核验全部断言。
             (0..Z3_model_get_num_consts(z3, model))
                 .filter_map(|index| {
                     let decl = Z3_model_get_const_decl(z3, model, index);
@@ -3947,7 +3946,11 @@ unsafe fn first_violated_premise(
     model: Z3_model,
     premises: &std::cell::OnceCell<Vec<Z3_ast>>,
 ) -> Option<Z3_ast> {
-    let premises = premises.get_or_init(|| query::flatten_connective(root.ctx.z3_ctx, &[root.z3_ast], DeclKind::AND));
+    if premises.get().is_none() {
+        let terms = query::flatten_connective(root.ctx.z3_ctx, &[root.z3_ast], DeclKind::AND)?;
+        premises.set(terms).expect("查询前提只能展开一次");
+    }
+    let premises = premises.get().unwrap();
     for &premise in premises.iter().rev() {
         if program_control::stopping() {
             return None;
@@ -3972,7 +3975,7 @@ unsafe fn repairable_premise(
     let ctx = root.ctx;
     let z3 = ctx.z3_ctx;
     let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
-    for &premise in premises.get().expect("查询前提必须已展开").iter().rev() {
+    for &premise in premises.get()?.iter().rev() {
         if program_control::stopping() {
             return None;
         }
