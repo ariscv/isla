@@ -28,6 +28,99 @@ fn in_default_process(name: &str, test: impl FnOnce()) {
 }
 
 #[test]
+fn budget_cleanup_arm_error_proof_walks_and_stops_on_deep_dag() {
+    in_default_process("budget_cleanup_arm_error_proof_walks_and_stops_on_deep_dag", || {
+        use crate::executor::program_control::{interrupted, CheckScope, ProgramControl};
+
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let leaf = solver.translate_exp(&Var(symbol));
+        let target = (0..1024).fold(leaf.clone(), |term, _| term.mk_and(&term));
+        let premise = leaf.mk_not();
+        let before = test_query_count();
+        assert!(arm_error_proof::proves_dead(&target, std::slice::from_ref(&premise)));
+        assert!(!arm_error_proof::proves_dead(&target, std::slice::from_ref(&leaf)));
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(!arm_error_proof::proves_dead(&target, &[premise]));
+        assert!(interrupted());
+        drop(checks);
+        drop(control);
+        assert_eq!(test_query_count() - before, 0);
+    });
+}
+
+#[test]
+fn budget_cleanup_entry_witness_tries_the_last_of_32_alternatives_in_memory() {
+    in_default_process("budget_cleanup_entry_witness_tries_the_last_of_32_alternatives_in_memory", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let word = solver.declare_bitvector(16, info);
+        let tag = solver.declare_bitvector(16, info);
+        let eq = |symbol, value| Eq(Box::new(Var(symbol)), Box::new(smtlib::bits64(value, 16)));
+        for value in 1..=256 {
+            solver.assert(Not(Box::new(eq(tag, value))));
+        }
+        solver.remember_witness_inputs(&[(word, ConstantValue::Bv64(16, 0)), (tag, ConstantValue::Bv64(16, 0))]);
+        let expected = eq(word, 0x5400);
+        let original = (1..32)
+            .map(|value| eq(tag, value))
+            .chain(std::iter::once(expected.clone()))
+            .reduce(|left, right| Or(Box::new(left), Box::new(right)))
+            .unwrap();
+        let target = solver.translate_exp(&original);
+        let before = test_query_count();
+        assert_eq!(solver.entry_branch_witness(&target, &[], Some(&original), info), Some(Sat));
+        assert_eq!(test_query_count() - before, 0);
+        assert_eq!(solver.cached_bool_value(&expected).unwrap(), Some(true));
+        assert_eq!(solver.cached_bool_value(&eq(tag, 0)).unwrap(), Some(true));
+    });
+}
+
+#[test]
+fn budget_review_entry_disjunction_repairs_second_branch_or_leaves_full_query() {
+    in_default_process("budget_review_entry_disjunction_repairs_second_branch_or_leaves_full_query", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let eq = |symbol, value| Eq(Box::new(Var(symbol)), Box::new(smtlib::bits64(value, 16)));
+        for seeded in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let word = solver.declare_bitvector(16, info);
+            let inputs: Vec<_> = (0..96).map(|_| solver.declare_bitvector(16, info)).collect();
+            let sum = inputs.iter().copied().map(Var).reduce(|sum, next| Bvadd(Box::new(sum), Box::new(next))).unwrap();
+            solver.assert(Eq(Box::new(sum), Box::new(smtlib::bits64(0, 16))));
+            solver.assert(eq(inputs[0], 0));
+            let (first, second, third) = (eq(word, 1), eq(word, 2), eq(word, 3));
+            let projected = Or(Box::new(first.clone()), Box::new(Or(Box::new(second.clone()), Box::new(third))));
+            let original = And(Box::new(projected.clone()), Box::new(Not(Box::new(first.clone()))));
+            let target = solver.translate_exp(&projected);
+            if seeded {
+                let mut values: Vec<_> = inputs.into_iter().map(|sym| (sym, ConstantValue::Bv64(16, 0))).collect();
+                values.push((word, ConstantValue::Bv64(16, 4)));
+                solver.remember_witness_inputs(&values);
+            }
+            let before = test_query_count();
+            assert_eq!(solver.entry_branch_witness(&target, &[], Some(&original), info), seeded.then_some(Sat));
+            assert_eq!(test_query_count() - before, 0);
+            if seeded {
+                assert_eq!(solver.cached_bool_value(&second).unwrap(), Some(true));
+            } else {
+                // 完整查询入口的投影与原条件须在此前缀下等价。
+                solver.assert(Not(Box::new(first.clone())));
+                let purpose = query::QueryPurpose::EntryBranchFeasibility(Some(&original));
+                assert_eq!(solver.check_sat_with_strategy(&projected, info, purpose), Sat);
+                assert!(test_query_count() > before);
+            }
+            assert_eq!(solver.cached_bool_value(&first).unwrap(), Some(false));
+            assert_eq!(solver.cached_bool_value(&original).unwrap(), Some(true));
+        }
+    });
+}
+
+#[test]
 fn restored_branch_reuses_scalar_witness_from_model_with_array_function() {
     in_default_process("restored_branch_reuses_scalar_witness_from_model_with_array_function", || {
         let ctx = Context::new(Config::new());

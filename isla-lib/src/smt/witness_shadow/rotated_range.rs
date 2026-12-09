@@ -19,12 +19,11 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
         let z3 = target.ctx.z3_ctx;
         let mut comparisons = Vec::new();
         let mut pending = vec![(target.z3_ast, true)];
-        let mut seen = HashSet::new();
-        for _ in 0..BITFIELD_TRAVERSAL_MAX_NODES {
+        let mut seen = ahash::AHashSet::new();
+        while let Some((term, positive)) = pending.pop() {
             if program_control::stopping() {
                 break;
             }
-            let Some((term, positive)) = pending.pop() else { break };
             if !seen.insert((term, positive)) {
                 continue;
             }
@@ -43,8 +42,12 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
                             }
                         }
                     }
-                    let remaining = BITFIELD_TRAVERSAL_MAX_NODES.saturating_sub(pending.len());
-                    pending.extend((0..Z3_get_app_num_args(z3, app)).take(remaining).rev().map(|i| (arg(i), positive)));
+                    for i in (0..Z3_get_app_num_args(z3, app)).rev() {
+                        if program_control::stopping() {
+                            return Self { target, comparisons };
+                        }
+                        pending.push((arg(i), positive));
+                    }
                 } else if kind == DeclKind::ITE as u32 {
                     pending.extend([(arg(2), positive), (arg(1), positive)]);
                 } else if kind == DeclKind::ULEQ as u32 || kind == DeclKind::ULT as u32 {
@@ -133,21 +136,18 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
                 if desired == old || !seen.insert((value, desired)) {
                     continue;
                 }
-                let mut nodes = BITFIELD_TRAVERSAL_MAX_NODES;
-                if let Some(found) =
-                    invert_value(ctx, source, value, desired, &bits, &mut nodes, &mut budget, &mut |copy| {
-                        let copy = verify_or_complete_array_reads(ctx, copy, self.target.z3_ast)?;
-                        if let Some(verified) = verify_array_reads(ctx, copy.model, root.z3_ast) {
-                            let verified = verify_or_complete_array_reads(ctx, verified, root.z3_ast)?;
-                            return (evaluate_bool(ctx, verified.model, root.z3_ast, true) == Some(true))
-                                .then_some(verified);
-                        }
-                        if rejected.is_none() {
-                            rejected = Some(copy);
-                        }
-                        None
-                    })
-                {
+                if let Some(found) = invert_value(ctx, source, value, desired, &bits, &mut budget, &mut |copy| {
+                    let copy = verify_or_complete_array_reads(ctx, copy, self.target.z3_ast)?;
+                    if let Some(verified) = verify_array_reads(ctx, copy.model, root.z3_ast) {
+                        let verified = verify_or_complete_array_reads(ctx, verified, root.z3_ast)?;
+                        return (evaluate_bool(ctx, verified.model, root.z3_ast, true) == Some(true))
+                            .then_some(verified);
+                    }
+                    if rejected.is_none() {
+                        rejected = Some(copy);
+                    }
+                    None
+                }) {
                     return Some(found);
                 }
             }
@@ -176,7 +176,6 @@ unsafe fn invert_value<'ctx>(
     term: Z3_ast,
     desired: u128,
     bits: &impl Fn(Z3_ast) -> Option<u128>,
-    nodes: &mut usize,
     budget: &mut usize,
     accept: &mut dyn FnMut(ModelCopy<'ctx>) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
@@ -191,10 +190,10 @@ unsafe fn invert_value<'ctx>(
     }
     let z3 = ctx.z3_ctx;
     let mut pending = vec![Step::Visit(term, desired)];
+    let mut seen = ahash::AHashSet::new();
     'search: while let Some(step) = pending.pop() {
         let (child, inverse) = match step {
             Step::Visit(term, desired) => {
-                *nodes = nodes.checked_sub(1)?;
                 if *budget == 0 || program_control::stopping() {
                     return None;
                 }
@@ -202,8 +201,11 @@ unsafe fn invert_value<'ctx>(
                 let width = rewrite::bitvector_width(z3, term);
                 let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
                 let desired = desired & mask;
+                if !seen.insert((term, desired)) {
+                    continue;
+                }
                 let arg = |index| Z3_get_app_arg(z3, app, index);
-                if bitfield(ctx, term, 0).is_some() {
+                if bitfield(ctx, term).is_some() {
                     let value = if let Ok(desired) = u64::try_from(desired) {
                         Ast::mk_bv_u64(ctx, width, desired)
                     } else {
@@ -256,7 +258,7 @@ unsafe fn invert_value<'ctx>(
                 }
             }
             Step::Operands { app, index, arity, desired, mut operation } => {
-                if *nodes == 0 || *budget == 0 || program_control::stopping() {
+                if *budget == 0 || program_control::stopping() {
                     return None;
                 }
                 let arg = |index| Z3_get_app_arg(z3, app, index);
@@ -292,7 +294,7 @@ unsafe fn invert_value<'ctx>(
                 (child, inverse)
             }
         };
-        if *nodes == 0 || *budget == 0 || program_control::stopping() {
+        if *budget == 0 || program_control::stopping() {
             return None;
         }
         let mask = crate::bitvector::bzhi_u128(u128::MAX, rewrite::bitvector_width(z3, child));

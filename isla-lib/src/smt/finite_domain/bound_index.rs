@@ -1,6 +1,8 @@
 //! 普通断言对不同被比项的上界。命中索引后仍由原 bound 核对结构并生成候选。
 use super::*;
+use ahash::{AHashMap, AHashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Term {
@@ -23,12 +25,13 @@ fn fingerprint(exp: &Exp<Sym>) -> u64 {
 }
 
 // 未命中等式时只有 None 和空域。把等式从 None 收紧为有限候选，不能扩大空域。
-// 哈希碰撞只增加必查位置。对不能在预算内分类的子式保留原查询。
+// 哈希碰撞只增加必查位置。中断时保留原查询。
 #[derive(Clone, Debug)]
 pub(super) enum Shape {
     Empty,
     Check,
-    Keys(Vec<Term>),
+    Unbounded,
+    Keys(Arc<AHashSet<Term>>),
 }
 
 impl Shape {
@@ -49,23 +52,40 @@ impl Shape {
                     other
                 }
             }
-            (Keys(mut a), Keys(b)) => {
+            (Unbounded, other) | (other, Unbounded) => {
                 if intersection {
-                    for k in b {
-                        if !a.contains(&k) {
-                            a.push(k);
-                        }
-                    }
-                } else if a.iter().chain(&b).any(|k| matches!(k, Term::Masked { .. })) {
-                    // 一个切片可同时命中自身及掩码源两个键。并域要求两侧均有界，
-                    // 查较短一侧即可覆盖全部命中，直接交键会漏掉异键的同一切片。
-                    if b.len() < a.len() {
-                        a = b;
-                    }
+                    other
                 } else {
-                    a.retain(|k| b.contains(k));
+                    Unbounded
                 }
-                Keys(a)
+            }
+            (Keys(a), Keys(b)) => {
+                if Arc::ptr_eq(&a, &b) {
+                    return Keys(a);
+                }
+                let (mut smaller, mut larger) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                if intersection {
+                    // 小集合并入大集合，独占的大集合沿合取链转移。
+                    let keys = Arc::make_mut(&mut larger);
+                    for &key in smaller.iter() {
+                        if stopping() {
+                            return Check;
+                        }
+                        keys.insert(key);
+                    }
+                    Keys(larger)
+                } else {
+                    // 一个切片可同时命中自身及掩码源两个键。并域要求两侧均有界，
+                    // 有掩码时查较小的一侧，避免交键漏掉异键的同一切片。
+                    if !smaller.iter().chain(larger.iter()).any(|k| matches!(k, Term::Masked { .. })) {
+                        Arc::make_mut(&mut smaller).retain(|key| larger.contains(key));
+                    }
+                    if smaller.is_empty() {
+                        Unbounded
+                    } else {
+                        Keys(smaller)
+                    }
+                }
             }
         }
     }
@@ -74,10 +94,8 @@ impl Shape {
         match self {
             Shape::Empty => Some(Some(Vec::new())),
             Shape::Check => None,
+            Shape::Unbounded => Some(None),
             Shape::Keys(keys) => {
-                if keys.is_empty() {
-                    return Some(None);
-                }
                 if keys.contains(&Term::Exact(fingerprint(target))) {
                     return None;
                 }
@@ -93,11 +111,6 @@ impl Shape {
             }
         }
     }
-
-    fn terminal(&self, intersection: bool) -> bool {
-        (intersection && matches!(self, Self::Empty))
-            || (!intersection && matches!(self, Self::Keys(keys) if keys.is_empty()))
-    }
 }
 
 pub(super) fn classify<'a, B: BV>(
@@ -105,84 +118,173 @@ pub(super) fn classify<'a, B: BV>(
     prefix: &PathConditions<'a, B, impl TraceEventLookup<'a, B>>,
     negated: bool,
 ) -> Shape {
-    fn walk<'a, B: BV>(
-        exp: &Exp<Sym>,
-        prefix: &PathConditions<'a, B, impl TraceEventLookup<'a, B>>,
-        negated: bool,
-        budget: &mut usize,
-    ) -> Shape {
-        use Exp::*;
-        if *budget == 0 {
+    use Exp::*;
+    enum Step<'a> {
+        Predicate(&'a Exp<Sym>, bool),
+        Arm { guard: &'a Exp<Sym>, inverted: bool, value: &'a Exp<Sym>, negated: bool },
+        Finish(Key),
+        Join(bool),
+    }
+    type Key = (*const Exp<Sym>, bool);
+    enum State {
+        Visiting,
+        Done(usize),
+    }
+    enum Operation {
+        Value(Shape),
+        Combine { intersection: bool, left: usize, right: usize },
+    }
+    use Step::*;
+
+    // 先按后序记录结构与消费次数，再求值。回边保留原查询，合取链的每层结果可直接转移。
+    let mut pending = vec![Predicate(exp, negated)];
+    let mut memo = AHashMap::new();
+    let mut graph: Vec<(Operation, usize)> = Vec::new();
+    let mut stack = Vec::new();
+    while let Some(step) = pending.pop() {
+        if stopping() {
             return Shape::Check;
         }
-        *budget -= 1;
-        let term = resolve(exp, prefix);
-        if let Exp::Var(sym) = term {
-            if let Some(shape) = prefix.index.abbreviation_shape(*sym, negated) {
-                return shape.clone();
-            }
-        }
-        let exp = resolve_guard(term, prefix);
-        let mut descend = |child, negated| walk(child, prefix, negated, budget);
-        match exp {
-            Eq(lhs, rhs) | Neq(lhs, rhs) if matches!(exp, Eq(..)) != negated => {
-                let (lhs, rhs) = (resolve(lhs, prefix), resolve(rhs, prefix));
-                let mut keys = Vec::new();
-                for (field, known) in [(lhs, rhs), (rhs, lhs)] {
-                    if matches!(known, Bits64(_) | Bits(_)) {
-                        keys.push(Term::Exact(fingerprint(field)));
-                        if let Bvand(a, b) = field {
-                            let (a, b) = (resolve(a, prefix), resolve(b, prefix));
-                            for (source, mask) in [(a, b), (b, a)] {
-                                let bits;
-                                let mask = match mask {
-                                    Bits64(value) => {
-                                        bits = value.to_vec();
-                                        &bits
-                                    }
-                                    Bits(value) if value.len() <= 256 => value,
-                                    Bits(_) => return Shape::Check,
-                                    _ => continue,
-                                };
-                                let source = fingerprint(source);
-                                let mut first = None;
-                                for (i, set) in mask.iter().copied().chain([false]).enumerate() {
-                                    if set {
-                                        first.get_or_insert(i as u32);
-                                    } else if let Some(low) = first.take() {
-                                        keys.push(Term::Masked { source, low, high: i as u32 - 1 });
+        let operation = match step {
+            Predicate(exp, negated) => {
+                let term = resolve(exp, prefix);
+                if let Var(sym) = term {
+                    if let Some(shape) = prefix.index.abbreviation_shape(*sym, negated) {
+                        stack.push(graph.len());
+                        graph.push((Operation::Value(shape.clone()), 0));
+                        continue;
+                    }
+                }
+                let exp = resolve_guard(term, prefix);
+                if matches!(exp, Not(..) | And(..) | Or(..) | Ite(..)) {
+                    let key = (exp as *const _, negated);
+                    match memo.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => match *entry.get() {
+                            State::Visiting => {
+                                stack.push(graph.len());
+                                graph.push((Operation::Value(Shape::Check), 0));
+                                continue;
+                            }
+                            State::Done(node) => {
+                                stack.push(node);
+                                continue;
+                            }
+                        },
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(State::Visiting);
+                            pending.push(Finish(key));
+                        }
+                    }
+                }
+                Operation::Value(match exp {
+                    Eq(lhs, rhs) | Neq(lhs, rhs) if matches!(exp, Eq(..)) != negated => {
+                        let (lhs, rhs) = (resolve(lhs, prefix), resolve(rhs, prefix));
+                        let mut keys = AHashSet::new();
+                        for (field, known) in [(lhs, rhs), (rhs, lhs)] {
+                            if matches!(known, Bits64(_) | Bits(_)) {
+                                keys.insert(Term::Exact(fingerprint(field)));
+                                if let Bvand(a, b) = field {
+                                    let (a, b) = (resolve(a, prefix), resolve(b, prefix));
+                                    for (source, mask) in [(a, b), (b, a)] {
+                                        let bits;
+                                        let mask = match mask {
+                                            Bits64(value) => {
+                                                bits = value.to_vec();
+                                                &bits
+                                            }
+                                            Bits(value) => value,
+                                            _ => continue,
+                                        };
+                                        let source = fingerprint(source);
+                                        let mut first = None;
+                                        for (i, set) in mask.iter().copied().chain([false]).enumerate() {
+                                            if stopping() {
+                                                return Shape::Check;
+                                            }
+                                            if set {
+                                                first.get_or_insert(i as u32);
+                                            } else if let Some(low) = first.take() {
+                                                keys.insert(Term::Masked { source, low, high: i as u32 - 1 });
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        if keys.is_empty() {
+                            Shape::Unbounded
+                        } else {
+                            Shape::Keys(Arc::new(keys))
+                        }
                     }
-                }
-                keys.dedup();
-                Shape::Keys(keys)
+                    Bool(v) if *v == negated => Shape::Empty,
+                    Not(child) => {
+                        pending.push(Predicate(child, !negated));
+                        continue;
+                    }
+                    And(a, b) | Or(a, b) => {
+                        pending.extend([
+                            Join(matches!(exp, And(..)) != negated),
+                            Predicate(b, negated),
+                            Predicate(a, negated),
+                        ]);
+                        continue;
+                    }
+                    Ite(guard, yes, no) => {
+                        pending.extend([
+                            Join(false),
+                            Arm { guard, inverted: true, value: no, negated },
+                            Arm { guard, inverted: false, value: yes, negated },
+                        ]);
+                        continue;
+                    }
+                    _ => Shape::Unbounded,
+                })
             }
-            Bool(v) if *v == negated => Shape::Empty,
-            Not(child) => descend(child, !negated),
-            And(a, b) | Or(a, b) => {
-                let intersection = matches!(exp, And(..)) != negated;
-                let left = descend(a, negated);
-                if left.terminal(intersection) {
-                    left
-                } else {
-                    left.combine(descend(b, negated), intersection)
-                }
+            Arm { guard, inverted, value, negated } => {
+                pending.extend([Join(true), Predicate(value, negated), Predicate(guard, inverted)]);
+                continue;
             }
-            Ite(guard, yes, no) => {
-                let yes = descend(guard, false).combine(descend(yes, negated), true);
-                if yes.terminal(false) {
-                    return yes;
-                }
-                let no = descend(guard, true).combine(descend(no, negated), true);
-                yes.combine(no, false)
+            Finish(key) => {
+                memo.insert(key, State::Done(*stack.last().unwrap()));
+                continue;
             }
-            _ => Shape::Keys(Vec::new()),
-        }
+            Join(intersection) => {
+                let right = stack.pop().unwrap();
+                let left = stack.pop().unwrap();
+                graph[left].1 += 1;
+                graph[right].1 += 1;
+                Operation::Combine { intersection, left, right }
+            }
+        };
+        stack.push(graph.len());
+        graph.push((operation, 0));
     }
-    walk(exp, prefix, negated, &mut 96)
+    let root = stack.pop().unwrap();
+    assert!(stack.is_empty());
+    drop(memo);
+
+    let mut values: Vec<(Option<Shape>, usize)> = Vec::with_capacity(graph.len());
+    for (op, uses) in graph {
+        if stopping() {
+            return Shape::Check;
+        }
+        let mut consume = |index| {
+            let (value, remaining): &mut (Option<Shape>, usize) = &mut values[index];
+            *remaining -= 1;
+            if *remaining == 0 {
+                value.take().unwrap()
+            } else {
+                value.as_ref().unwrap().clone()
+            }
+        };
+        let shape = match op {
+            Operation::Value(shape) => shape,
+            Operation::Combine { intersection, left, right } => consume(left).combine(consume(right), intersection),
+        };
+        values.push((Some(shape), uses));
+    }
+    values[root].0.take().unwrap()
 }
 
 #[derive(Default)]
@@ -202,8 +304,9 @@ impl BoundIndex {
         match &shape {
             Shape::Empty => self.empty.push(i),
             Shape::Check => self.check.push(i),
+            Shape::Unbounded => (),
             Shape::Keys(keys) => {
-                for k in keys {
+                for k in keys.iter() {
                     let positions = self.by_term.entry(*k).or_default();
                     if positions.is_empty() {
                         if let Term::Masked { source, low, high } = *k {
@@ -228,8 +331,9 @@ impl BoundIndex {
             match self.roots.pop().unwrap() {
                 Shape::Empty => assert_eq!(self.empty.pop(), Some(i)),
                 Shape::Check => assert_eq!(self.check.pop(), Some(i)),
+                Shape::Unbounded => (),
                 Shape::Keys(keys) => {
-                    for key in keys {
+                    for &key in keys.iter() {
                         let list = self.by_term.get_mut(&key).unwrap();
                         assert_eq!(list.pop(), Some(i));
                         if list.is_empty() {
@@ -299,7 +403,13 @@ impl BoundIndex {
             + self
                 .roots
                 .iter()
-                .map(|s| if let Shape::Keys(k) = s { k.capacity() * size_of::<Term>() } else { 0 })
+                .map(|s| {
+                    if let Shape::Keys(keys) = s {
+                        crate::executor::stats::memory_stats::map_bytes::<Term, ()>(keys.capacity())
+                    } else {
+                        0
+                    }
+                })
                 .sum::<usize>()
     }
 }

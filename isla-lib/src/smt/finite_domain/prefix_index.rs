@@ -693,7 +693,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 if matches!(rhs, Exp::Bits(_) | Exp::Bits64(_)) {
                     bound_index::Shape::Check
                 } else {
-                    bound_index::Shape::Keys(Vec::new())
+                    bound_index::Shape::Unbounded
                 }
             } else {
                 bound_index::classify(exp, &view, false)

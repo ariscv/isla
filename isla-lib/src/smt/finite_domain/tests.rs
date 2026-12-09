@@ -1148,6 +1148,138 @@ fn slice_queries_bound_shared_boolean_dag_once() {
 }
 
 #[test]
+fn budget_cleanup_guard_conflict_walks_deep_shared_dag() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let bit = solver.declare_const(Ty::Bool, info);
+    let mut term = bit;
+    for _ in 0..512 {
+        term = solver.define_const(And(Box::new(Var(term)), Box::new(Var(term))), info);
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    let reach = Var(term);
+    let guards = [Not(Box::new(Var(bit)))];
+    assert!(guard_conflict::contradiction(&prefix, &reach, &guards));
+    let reach = Or(Box::new(Var(term)), Box::new(Var(bit)));
+    assert!(guard_conflict::contradiction(&prefix, &reach, &guards));
+    assert!(!guard_conflict::contradiction(&prefix, &reach, &[Var(bit)]));
+}
+
+#[test]
+fn budget_review_cyclic_guard_keeps_the_error_leaf() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let g = solver.declare_const(Ty::Bool, info);
+    let p = solver.declare_const(Ty::Bool, info);
+    solver.add_event(Event::Smt(
+        Def::Assert(Eq(Box::new(Var(g)), Box::new(Or(Box::new(Var(g)), Box::new(Var(p)))))),
+        DefAttrs { attrs: 16 },
+        info,
+    ));
+    let negated = Not(Box::new(Var(g)));
+    assert!(!solver.arm_error_guard_is_dead(&negated));
+    assert!(!solver.arm_error_guard_is_dead(&Var(g)));
+    let tx = solver.start_transaction();
+    solver.with_transaction_condition(&Var(p), |solver| {
+        assert!(solver.arm_error_guard_is_dead(&negated));
+    });
+    solver.rollback_transaction(tx);
+}
+
+#[test]
+fn budget_review_bound_index_classifies_cyclic_guard_without_cached_shape() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let g = solver.declare_const(Ty::Bool, info);
+    let p = solver.declare_const(Ty::Bool, info);
+    let other = solver.declare_const(Ty::Bool, info);
+    for (sym, expr) in [(g, Or(Box::new(Var(g)), Box::new(Var(p)))), (other, Var(p))] {
+        solver.add_event(Event::Smt(Def::Assert(Eq(Box::new(Var(sym)), Box::new(expr))), DefAttrs { attrs: 16 }, info));
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    assert!(prefix.index.abbreviation_shape(g, true).is_none());
+    let negated = Not(Box::new(Var(g)));
+    assert!(matches!(bound_index::classify(&negated, &prefix, false), bound_index::Shape::Check));
+    assert_eq!(bound(&negated, &Var(p), &prefix, false, &mut HashMap::new()), None);
+}
+
+#[test]
+fn budget_review_resolves_pure_alias_cycles() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let a = solver.declare_const(Ty::Bool, info);
+    let b = solver.declare_const(Ty::Bool, info);
+    for (sym, alias) in [(a, b), (b, a)] {
+        solver.add_event(Event::Smt(
+            Def::Assert(Eq(Box::new(Var(sym)), Box::new(Var(alias)))),
+            DefAttrs { attrs: 32 },
+            info,
+        ));
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    assert_eq!(resolve(&Var(a), &prefix), &Var(a));
+    assert_eq!(resolve_guard(&Var(b), &prefix), &Var(b));
+}
+
+#[test]
+fn budget_review_bound_index_collects_every_deep_conjunction_key() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let words: Vec<_> = (0..4096).map(|_| solver.declare_bitvector(8, info)).collect();
+    let mut guard = solver.define_const(equal(words[0], 7), info);
+    for &word in &words[1..] {
+        guard = solver.define_const(And(Box::new(Var(guard)), Box::new(equal(word, 7))), info);
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    let bound_index::Shape::Keys(keys) = bound_index::classify(&Var(guard), &prefix, false) else {
+        panic!("合取应收集每个被比项的键");
+    };
+    assert_eq!(keys.len(), words.len());
+    let root = bound_index::Shape::Keys(keys);
+    for word in words {
+        assert_eq!(root.default_bound(&Var(word), &prefix), None);
+    }
+}
+
+#[test]
+fn budget_cleanup_bound_index_classifies_deep_wide_mask() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let word = solver.declare_bitvector(320, info);
+    let other = solver.declare_bitvector(320, info);
+    let mask = Bits((0..320).map(|i| (276..=287).contains(&i)).collect());
+    let pred = Eq(Box::new(Bvand(Box::new(Var(word)), Box::new(mask))), Box::new(Bits(vec![false; 320])));
+    let mut node = solver.define_const(pred.clone(), info);
+    for _ in 0..128 {
+        node = solver.define_const(And(Box::new(Var(node)), Box::new(Var(node))), info);
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    for exp in [pred, Var(node)] {
+        let shape = bound_index::classify(&exp, &prefix, false);
+        assert_eq!(shape.default_bound(&Extract(287, 276, Box::new(Var(word))), &prefix), None);
+        assert_eq!(shape.default_bound(&Extract(287, 276, Box::new(Var(other))), &prefix), Some(None));
+    }
+}
+
+#[test]
 fn slice_queries_reuse_exact_prefix_and_refresh_on_assertion() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

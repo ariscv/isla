@@ -359,7 +359,7 @@ fn singleton_filter_extracts_narrow_slices_from_wide_extensions() {
 }
 
 #[test]
-fn singleton_domain_intersects_bounds_and_limits_disjunction_size() {
+fn budget_cleanup_singleton_domain_intersects_32_shared_candidates() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -368,11 +368,13 @@ fn singleton_domain_intersects_bounds_and_limits_disjunction_size() {
     let left = eq(1).mk_or(&eq(2)).mk_or(&eq(3));
     let right = eq(2).mk_or(&eq(4)).mk_or(&eq(2));
     assert_eq!(asts(&infer(&ctx, &[&left, &right]).unwrap()), [eq(2).z3_ast]);
-    let sixteen = (2..=16).map(eq).fold(eq(1), |domain, next| domain.mk_or(&next));
-    let seventeen = sixteen.mk_or(&eq(17));
-    let lower = w.mk_bvuge(&Ast::mk_bv_u64(&ctx, 8, 16));
-    assert_eq!(asts(&infer(&ctx, &[&sixteen, &lower]).unwrap()), [eq(16).z3_ast]);
-    assert!(infer(&ctx, &[&seventeen, &lower, &eq(17).mk_not()]).unwrap().is_empty());
+    let domain = (2..=32).map(eq).fold(eq(1), |domain, next| domain.mk_or(&next));
+    let shared = (0..40).fold(domain, |domain, _| domain.mk_or(&domain));
+    let lower = w.mk_bvuge(&Ast::mk_bv_u64(&ctx, 8, 32));
+    let before = test_query_count();
+    assert_eq!(asts(&infer(&ctx, &[&shared, &lower]).unwrap()), [eq(32).z3_ast]);
+    assert!(infer(&ctx, &[&shared, &lower, &eq(32).mk_not()]).is_err());
+    assert_eq!(test_query_count() - before, 0);
 }
 
 #[test]
