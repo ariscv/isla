@@ -4837,7 +4837,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         drop(translation);
         let unsimplified_target = (original_target.z3_ast != ast.z3_ast).then_some(&original_target);
-        if let Some(value) = ast.get_bool_value() {
+        let original_condition = match purpose {
+            query::QueryPurpose::EntryBranchFeasibility(original) => original,
+            _ => None,
+        };
+        // 投影恒真时仍须核验投影前的构造子条件。
+        if let Some(value) = ast.get_bool_value().filter(|&value| !value || original_condition.is_none()) {
             let result = if value {
                 self.check_sat_for_exit(info, false, None, unsimplified_target)
             } else {
@@ -4863,7 +4868,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 已有见证满足当前全部已发布及缓冲断言。仅在同一见证把新增条件
         // 求值为 true 时复用 Sat；false 或非具体结果仍走完整求解，绝不据此判 Unsat。
         {
-            match self.cached_bool_value(exp) {
+            let cached = self.cached_bool_value(exp).and_then(|value| match (value, original_condition) {
+                (Some(true), Some(original)) => self.cached_bool_value(original),
+                _ => Ok(value),
+            });
+            match cached {
                 Ok(Some(true)) => {
                     self.last_check_sat = true;
                     self.asserts_since_check = 0;
@@ -4879,6 +4888,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         let pending = self.transaction_assertions();
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
+        if self.transaction_depth() > 0
+            && matches!(purpose, query::QueryPurpose::BranchFeasibility | query::QueryPurpose::General)
+            && self.branch_prefix_refutes(&ast, &assumptions)
+        {
+            self.record_check_result(&Unsat, self.z3_solver);
+            self.performance_info.assign_cost(exp);
+            return Unsat;
+        }
         if matches!(purpose, query::QueryPurpose::PrefixGroupFeasibility)
             && self.with_witness_terms(&assumptions, |terms| {
                 let premises: Vec<_> =
@@ -4890,7 +4907,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Unsat;
         }
-        if let Some(original) = unsimplified_target {
+        // 原条件作为必真项，化简后的投影仍是见证修补的目标。
+        let unprojected = original_condition.map(|condition| self.translate_exp(condition));
+        let unprojected = unprojected.as_ref().filter(|original| original.z3_ast != ast.z3_ast);
+        if let Some(original) = unprojected {
+            assumptions.push(original.z3_ast);
+        }
+        let witness_target =
+            unsimplified_target.filter(|target| unprojected.is_none_or(|original| original.z3_ast != target.z3_ast));
+        if let Some(original) = witness_target {
             assumptions.push(original.z3_ast);
         }
         assumptions.push(ast.z3_ast);
@@ -4907,7 +4932,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
-        if unsimplified_target.is_some() {
+        if witness_target.is_some() {
             assumptions.swap_remove(assumptions.len() - 2);
         }
         if matches!(
@@ -4981,6 +5006,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             self.performance_info.assign_cost(exp);
             return result;
+        }
+        if unprojected.is_some() {
+            assumptions.swap_remove(assumptions.len() - 2);
         }
 
         let snapshot_requested = purpose.requests_snapshot(self, &ast);
@@ -5125,6 +5153,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             eprintln!("{point}");
         }
         self.record_check_result(&result, query.z3_solver);
+        if result == Sat
+            && self.transaction_depth() > 0
+            && matches!(purpose, query::QueryPurpose::BranchFeasibility)
+            && [DeclKind::AND, DeclKind::OR, DeclKind::NOT, DeclKind::ITE]
+                .into_iter()
+                .any(|kind| ast.rewrite_kind(kind))
+        {
+            // 回滚会撤销当前模型的有效标记。相邻分支仍可把这个模型用作待验真的试值。
+            if let Some(model) = self.stashed_model {
+                self.shadow_witnesses.remember(model);
+            }
+        }
         if reusable_range && result == Unsat {
             // 保留同一路径近期复用的反例，限制跨长循环持有的 AST 数量。
             const MAX_RANGE_REFUTATIONS: usize = 32;
