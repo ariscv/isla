@@ -39,6 +39,7 @@ fn shallow_fold_preserves_literal_widths_and_exact_ast_results() {
     ] {
         assert_eq!(fold_shallow(&input).unwrap().z3_ast, expected.z3_ast);
     }
+    let division = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_bvudiv(ctx.z3_ctx, two.z3_ast, one.z3_ast)) };
     for input in [
         symbol.clone(),
         member,
@@ -47,7 +48,7 @@ fn shallow_fold_preserves_literal_widths_and_exact_ast_results() {
         truth.ite(&composite, &two),
         symbol.mk_bvadd(&one),
         composite.mk_bvadd(&one),
-        two.mk_bvudiv(&one),
+        division,
     ] {
         assert!(fold_shallow(&input).is_none());
     }
@@ -362,7 +363,11 @@ fn ground_assertions_decline_unknowns_and_keep_the_z3_result() {
     assert_eq!(eval_assertion(&division, |sym| (sym == x).then_some(&bits), |_| None), None);
     let anchor = solver.translate_exp(&Var(x));
     let value = Ast::mk_bv_u64(&ctx, 8, 2);
-    let original = solver.translate_exp(&division);
+    // 构造原生除法，以覆盖求值器尚未处理的运算。
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let quotient = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_bvudiv(ctx.z3_ctx, anchor.z3_ast, one.z3_ast)) };
+    let original = quotient.mk_eq(&two);
     assert_eq!(AstEvaluator::new(&ctx).evaluate(original.z3_ast, &[(anchor.z3_ast, value.z3_ast)]), None);
     assert_eq!(original.substitute(&anchor, &value).unwrap().structural_bool(), Some(true));
 }
