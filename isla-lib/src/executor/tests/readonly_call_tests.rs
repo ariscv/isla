@@ -361,6 +361,100 @@ fn memo_update_values_invalidates_the_previous_result() {
 }
 
 #[test]
+fn readonly_call_replays_complete_guarded_read_events() {
+    use smtlib::Exp::{And, Bool, Not, Or, Var};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let [function, register, field] = [520, 521, 522].map(test_name);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let g = Var(solver.declare_const(smtlib::Ty::Bool, info()));
+    let h = Var(solver.declare_const(smtlib::Ty::Bool, info()));
+    let gh = And(Box::new(g.clone()), Box::new(h.clone()));
+    let not_g = Not(Box::new(g.clone()));
+    let path = vec![Accessor::Field(field)];
+    let value = Val::Bits(B64::new(1, 2));
+    let event = Event::ReadReg(register, path.clone(), value.clone());
+    let mut regs = RegisterBindings::new();
+    regs.insert(register, false, UVal::Init(value.clone()));
+    let lets = Bindings::default();
+
+    let tx = solver.start_transaction();
+    let arm = solver.new_logical_arm(None);
+    solver.with_logical_arm(arm, |solver| {
+        let capture = solver.begin_readonly_call(function, &[], &regs, &lets).err().unwrap();
+        let checks = crate::smt::thread_smt_check_count();
+        solver.record_memo_register(register, regs.memo_revision(register));
+        solver.with_transaction_condition(&g, |solver| {
+            solver.with_transaction_condition(&h, |solver| solver.add_region_register_read(event.clone(), 0));
+        });
+        solver.with_transaction_condition(&not_g, |solver| solver.add_region_register_read(event, 1));
+        let result = Val::Symbolic(Sym::from_u32(1));
+        solver.finish_readonly_call(&capture, &result, true);
+        let entry = solver.begin_readonly_call(function, &[], &regs, &lets).ok().unwrap();
+        assert_eq!(entry.value, result);
+        assert!(entry.has_relative_occurrences);
+
+        let mut frame = make_frame_with_bindings(vec![Instr::End], &regs, &lets);
+        let local = Arc::make_mut(&mut frame.local_state);
+        let occurrences = region_merge::ReadOccurrences::default();
+        local.speculative_access = Some(region_merge::AccessLog {
+            writes: Default::default(),
+            reads: Default::default(),
+            read_guards: Default::default(),
+            read_occurrences: occurrences.clone(),
+            guard: Some(Bool(true)),
+            initial_registers: Default::default(),
+            initial_variables: Default::default(),
+            initial_lets: Default::default(),
+            call_scope: 0,
+            function,
+            location: info(),
+        });
+        for read in &entry.reads {
+            region_merge::replay_call_read(local, read, Some(&occurrences), solver);
+        }
+        let access = local.speculative_access.as_ref().unwrap();
+        assert_eq!(access.reads.as_slice(), [(register, path.clone(), value.clone())]);
+        assert_eq!(
+            access.read_guards.as_slice(),
+            [Or(
+                Box::new(And(Box::new(Bool(true)), Box::new(gh.clone()))),
+                Box::new(And(Box::new(Bool(true)), Box::new(not_g.clone()))),
+            )],
+        );
+        let observed: Vec<_> = solver
+            .export_arm_suffix(arm)
+            .unwrap()
+            .into_iter()
+            .map(|item| {
+                let Event::ReadReg(name, accessors, value) = item.event.as_ref() else {
+                    panic!("只应记录寄存器读取")
+                };
+                (
+                    *name,
+                    accessors.clone(),
+                    value.clone(),
+                    item.guard.map(|g| g.expression().clone()),
+                    item.register_read_occurrence,
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                (register, path.clone(), value.clone(), Some(gh.clone()), Some(0)),
+                (register, path.clone(), value.clone(), Some(not_g.clone()), Some(1)),
+                (register, path.clone(), value.clone(), Some(gh), Some(0)),
+                (register, path, value, Some(not_g), Some(1)),
+            ],
+        );
+        assert_eq!(crate::smt::thread_smt_check_count() - checks, 0);
+    });
+    solver.rollback_transaction(tx);
+}
+
+#[test]
 fn memo_no_smt_and_path_cache_roundtrip_preserve_the_read_sequence() {
     use crate::executor::path_cache::{LinkedSegment, TracePlan, TraceReader};
 

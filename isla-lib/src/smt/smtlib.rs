@@ -52,7 +52,7 @@ pub enum Ty {
     RoundingMode,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FPRoundingMode {
     RoundNearestTiesToEven,
     RoundNearestTiesToAway,
@@ -61,7 +61,7 @@ pub enum FPRoundingMode {
     RoundTowardZero,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FPConstant {
     NaN,
     /// If negative is true, then -∞ rather than +∞, and similarly for the Zero constructor
@@ -73,7 +73,7 @@ pub enum FPConstant {
     },
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FPUnary {
     Abs,
     Neg,
@@ -102,7 +102,7 @@ impl FPUnary {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FPRoundingUnary {
     Sqrt,
     RoundToIntegral,
@@ -129,7 +129,7 @@ impl FPRoundingUnary {
 /// Note that SMTLIB is slightly inconsistent w.r.t. whether it uses
 /// le or leq as a suffix for less than or equal to between bitvectors
 /// and floating point. We follow SMTLIB exactly here.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FPBinary {
     Rem,
     Min,
@@ -149,7 +149,7 @@ impl FPBinary {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FPRoundingBinary {
     Add,
     Sub,
@@ -847,8 +847,15 @@ impl<V> Drop for Exp<V> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXP_EQUALITY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<V: PartialEq> PartialEq for Exp<V> {
     fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        EXP_EQUALITY_CHECKS.set(EXP_EQUALITY_CHECKS.get() + 1);
         use Exp::*;
         let mut left = self.subexpressions();
         let mut right = other.subexpressions();
