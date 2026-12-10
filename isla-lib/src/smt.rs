@@ -5228,6 +5228,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             eprintln!("{point}");
         }
         self.record_check_result(&result, query.z3_solver);
+        if result == Sat {
+            if let Some(model) = self.stashed_model {
+                unsafe { query.complete_model(model) };
+            }
+        }
         if result == Sat
             && self.transaction_depth() > 0
             && matches!(purpose, query::QueryPurpose::BranchFeasibility)
@@ -5396,6 +5401,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         self.slow_query_finish(slow_query, query.z3_solver, None, info, z3_result);
         self.record_check_result(&result, query.z3_solver);
+        if result == Sat {
+            if let Some(model) = self.stashed_model {
+                unsafe { query.complete_model(model) };
+            }
+        }
         drop(query_scope);
         result
     }
@@ -5542,6 +5552,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Error(query.failure(info, check_started.elapsed(), resource_budget))
         };
         self.record_check_result(&result, query.z3_solver);
+        if result == Sat {
+            if let Some(model) = self.stashed_model {
+                unsafe { query.complete_model(model) };
+            }
+        }
         result
     }
 

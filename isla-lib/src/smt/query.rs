@@ -178,8 +178,28 @@ fn large_query_dag(ctx: Z3_context, roots: &[Z3_ast]) -> bool {
     false
 }
 
-/// 识别可降低的完整公式，统计共享节点并记录是否需要消除枚举值 ITE。
-unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast], allow_array: bool) -> Option<(usize, bool)> {
+unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Z3_ast]) {
+    let z3 = ctx.z3_ctx;
+    for &ast in asts {
+        let mut evaluated = ptr::null_mut();
+        let _ = Z3_model_eval(z3, model, ast, true, &mut evaluated);
+    }
+}
+
+struct SatLoweringFragment {
+    nodes: usize,
+    enum_ite: bool,
+    array_indices: Vec<Z3_ast>,
+}
+
+/// 识别可降低的完整公式，统计共享节点、枚举值 ITE 及自由数组读索引。
+/// Z3 的 `ackermannize_bv` 默认最多处理 1000 对同数组读，超过则放弃降低以免返回 Unknown。
+unsafe fn sat_lowering_fragment(
+    context: &Context,
+    assertions: &[Z3_ast],
+    allow_array: bool,
+) -> Option<SatLoweringFragment> {
+    const MAX_ACKERMANN_PAIRS: usize = 1000;
     let ctx = context.z3_ctx;
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let boolean_ops = DeclKind::TRUE as u32..=DeclKind::IMPLIES as u32;
@@ -188,6 +208,8 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast], allow_
     let mut pending = assertions.to_vec();
     let mut visited = ahash::AHashSet::new();
     let mut enums = HashSet::new();
+    let mut array_reads: HashMap<Z3_ast, usize> = HashMap::new();
+    let mut array_indices = Vec::new();
     let mut enum_ite = false;
     while let Some(node) = pending.pop() {
         if !visited.insert(node) {
@@ -222,7 +244,10 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast], allow_
                 {
                     return None;
                 }
-                pending.push(Z3_get_app_arg(ctx, app, 1));
+                *array_reads.entry(array).or_insert(0) += 1;
+                let index = Z3_get_app_arg(ctx, app, 1);
+                array_indices.push(index);
+                pending.push(index);
             }
             kind if kind == free && arity == 0 => (),
             kind if boolean_ops.contains(&kind) || bitvector_ops.contains(&kind) || enum_ops.contains(&kind) => {
@@ -231,7 +256,11 @@ unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast], allow_
             _ => return None,
         }
     }
-    Some((visited.len(), enum_ite))
+    let ackermann_pairs: usize = array_reads.values().map(|&k| k.saturating_mul(k.saturating_sub(1)) / 2).sum();
+    if ackermann_pairs > MAX_ACKERMANN_PAIRS {
+        return None;
+    }
+    Some(SatLoweringFragment { nodes: visited.len(), enum_ite, array_indices })
 }
 
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
@@ -393,6 +422,7 @@ pub(super) struct QuerySolver<'ctx> {
     ctx: &'ctx Context,
     pub(super) z3_solver: Z3_solver,
     independent: bool,
+    pub(super) complete_on_sat: Vec<Z3_ast>,
 }
 
 pub(super) enum FlatQuery<'ctx> {
@@ -451,7 +481,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let ctx = self.ctx;
         let z3_solver = unsafe { new_z3_solver(ctx.z3_ctx, Tactic::Default.as_c_str(), None) };
-        let query = QuerySolver { ctx, z3_solver, independent: false };
+        let query = QuerySolver { ctx, z3_solver, independent: false, complete_on_sat: Vec::new() };
         let mut selectors = Vec::new();
         let mut formulas = Vec::new();
         for &(guard, point, _) in leaves {
@@ -488,7 +518,7 @@ impl<B: BV> ArmErrorQueries<'_, B> {
         let active = self.active.get_or_insert_with(|| {
             let ctx = self.ctx;
             let z3_solver = unsafe { new_z3_solver(ctx.z3_ctx, Tactic::Default.as_c_str(), None) };
-            QuerySolver { ctx, z3_solver, independent: false }
+            QuerySolver { ctx, z3_solver, independent: false, complete_on_sat: Vec::new() }
         });
         let result = active.check_arm_error(verifier, target, info);
         self.checked += 1;
@@ -507,9 +537,13 @@ pub(super) struct ResourceBudget {
 
 impl<'ctx> QuerySolver<'ctx> {
     unsafe fn with_assertions(ctx: &'ctx Context, z3_solver: Z3_solver, assertions: &[Z3_ast]) -> Self {
-        let query = Self { ctx, z3_solver, independent: true };
+        let query = Self { ctx, z3_solver, independent: true, complete_on_sat: Vec::new() };
         rewrite::narrow::assert_all(ctx, z3_solver, assertions);
         query
+    }
+
+    pub(super) unsafe fn complete_model(&self, model: Z3_model) {
+        complete_model_asts(self.ctx, model, &self.complete_on_sat);
     }
 
     pub(super) fn set_timeout_ms(&self, milliseconds: u32) {
@@ -696,12 +730,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let (mut complete, _) = self.region_query_complete(assumptions, None);
         complete.extend(derived.iter().map(|ast| ast.z3_ast));
         let ctx = self.ctx.z3_ctx;
-        let Some((nodes, enum_ite)) = (unsafe { sat_lowering_fragment(self.ctx, &complete, false) }) else {
+        let Some(fragment) = (unsafe { sat_lowering_fragment(self.ctx, &complete, true) }) else {
             return Ok(None);
         };
-        if nodes < MIN_DAG_NODES {
+        if fragment.nodes < MIN_DAG_NODES {
             return Ok(None);
         }
+        let enum_ite = fragment.enum_ite;
         {
             // Z3 的 tactic 求解器还会读取当前全局不可满足核配置。
             let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
@@ -796,6 +831,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                         if verified {
                             self.record_check_result(&Sat, query.z3_solver);
+                            if let Some(model) = self.stashed_model {
+                                unsafe { complete_model_asts(self.ctx, model, &fragment.array_indices) };
+                            }
                             return Ok(Some(FlatQuery::VerifiedSat));
                         }
                     }
@@ -805,7 +843,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if stopping() {
             return Err(SmtError::ProgramStopped);
         }
-        Ok(Some(FlatQuery::Complete(self.query_from_assertions(&complete))))
+        let solver = {
+            let _setup = WorkTimer::start(WorkKind::QuerySetup);
+            unsafe {
+                let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
+                set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
+                let mut query = QuerySolver::with_assertions(self.ctx, z3_solver, &complete);
+                query.complete_on_sat = fragment.array_indices;
+                query
+            }
+        };
+        Ok(Some(FlatQuery::Complete(solver)))
     }
 
     pub(super) fn query_solver(
@@ -875,7 +923,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 Z3_solver_inc_ref(self.ctx.z3_ctx, reusable.z3_solver);
                 // 全部假设已逐项断言；外层不再以assumptions重复提交。
-                return Ok(QuerySolver { ctx: self.ctx, z3_solver: reusable.z3_solver, independent: true });
+                return Ok(QuerySolver {
+                    ctx: self.ctx,
+                    z3_solver: reusable.z3_solver,
+                    independent: true,
+                    complete_on_sat: Vec::new(),
+                });
             }
         }
 
@@ -888,7 +941,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Ok(self.copy_query(assumptions))
         } else {
             unsafe { Z3_solver_inc_ref(self.ctx.z3_ctx, self.z3_solver) };
-            Ok(QuerySolver { ctx: self.ctx, z3_solver: self.z3_solver, independent })
+            Ok(QuerySolver { ctx: self.ctx, z3_solver: self.z3_solver, independent, complete_on_sat: Vec::new() })
         }
     }
 
@@ -941,10 +994,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if target.is_none() && !large_query_dag(ctx, assertions) {
                 return None;
             }
-            let (_, enum_ite) = sat_lowering_fragment(self.ctx, assertions, true)?;
-            let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
+            let fragment = sat_lowering_fragment(self.ctx, assertions, true)?;
+            let z3_solver = new_sat_lowering_solver(ctx, fragment.enum_ite);
             set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
-            Some(QuerySolver::with_assertions(self.ctx, z3_solver, assertions))
+            let mut query = QuerySolver::with_assertions(self.ctx, z3_solver, assertions);
+            query.complete_on_sat = fragment.array_indices;
+            Some(query)
         })
     }
 
