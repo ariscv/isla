@@ -4126,7 +4126,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 let previous = self.func_decls.insert(*v, fd);
                 if previous.is_some() {
-                    self.call_memo.clear();
+                    self.clear_call_memo();
                     self.invalidate_deferred_prefix();
                     self.knowledge.constrain();
                     self.clear_stashed_model();
@@ -4355,7 +4355,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return;
         };
         // 冻结时读取完整声明表，随后原位替换旧绑定。
-        self.call_memo.clear();
+        self.clear_call_memo();
         self.freeze_arm_entry_binding(sym, false);
         let previous = std::mem::replace(self.decls.get_mut(&sym).unwrap(), binding);
         // 改绑可能改变缓冲断言的含义，清除已有见证。

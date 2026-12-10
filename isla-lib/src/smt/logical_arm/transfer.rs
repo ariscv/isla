@@ -99,10 +99,10 @@ impl<B: BV> Solver<'_, B> {
                     solver.logical_arms.mark_cycle(&solver.transaction_events);
                 }
             }
-            solver.transaction_conditions.extend(conditions);
+            solver.extend_transaction_conditions(conditions);
             let snapshot = solver.freeze_arm_error_trace(owner, Some(reads));
             solver.invalidate_error_snapshot(start);
-            solver.transaction_conditions.truncate(depth);
+            solver.truncate_transaction_conditions(depth);
             solver.logical_arms.owners.truncate(start);
             solver.transaction_events.truncate(start);
             solver.transaction_event_guards.truncate(start);

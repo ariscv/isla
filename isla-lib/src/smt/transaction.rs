@@ -429,7 +429,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             };
             self.transaction_choice_guards.push(choice_guard);
             self.transaction_condition_scopes.push(scope);
-            self.transaction_conditions.push(self.savepoints.last().unwrap().guard.clone().unwrap());
+            self.push_transaction_condition(self.savepoints.last().unwrap().guard.clone().unwrap());
             if let Some(prefix) = &mut self.finite_prefix {
                 prefix.push_guard(self.transaction_conditions.last().unwrap());
             }
@@ -496,7 +496,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 self.native_assertions.pop().expect("原生作用域必须有臂条件断言");
             }
-            self.transaction_conditions.pop().unwrap();
+            self.pop_transaction_condition();
             self.transaction_choice_guards.pop().unwrap();
         }
         self.clear_stashed_model();
@@ -608,7 +608,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         self.transaction_choice_guards.push(self.choice_guard(condition));
         self.transaction_condition_scopes.push(deferred_ast);
-        self.transaction_conditions.push(condition.clone());
+        self.push_transaction_condition(condition.clone());
         if let Some(prefix) = &mut self.finite_prefix {
             prefix.push_guard(condition);
         }
@@ -648,7 +648,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             self.native_assertions.truncate(native_len);
         }
-        self.transaction_conditions.pop().unwrap();
+        self.pop_transaction_condition();
         self.transaction_choice_guards.pop().unwrap();
         self.guard_transaction_events(events_len, Cow::Borrowed(condition));
         self.clear_stashed_model();
@@ -712,7 +712,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 self.native_assertions.pop().expect("原生作用域必须有臂条件断言");
             }
-            self.transaction_conditions.pop().unwrap();
+            self.pop_transaction_condition();
             self.transaction_choice_guards.pop().unwrap();
             self.guard_transaction_events(savepoint.events_len, Cow::Owned(guard));
             // 已缓存的模型满足全部前提、活动臂条件与缓冲断言。
@@ -1128,7 +1128,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 各组共用事务前的迹和已提交 SMT 约束，分别发布组内非 SMT 事件。
     pub(crate) fn select_region_group(&mut self, effects: RegionGroupEffects<B>) {
         assert!(self.savepoints.is_empty(), "切换已发布的组迹需要关闭全部保存点");
-        self.call_memo.clear();
+        self.clear_call_memo();
         self.remove_published_suffix(0);
         self.trace.event_guards.clear();
         self.trace.record_event_guards(0, effects.events.iter().map(|(guard, event)| (guard.as_ref(), event)));
