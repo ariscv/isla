@@ -1,6 +1,7 @@
 //! 对原始定义建立共享表达式图。沿一组输入赋值遍历，只展开当前 ITE 值臂。
 use super::*;
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 type Formula = Exp<Sym>;
@@ -21,6 +22,7 @@ thread_local! {
     pub(super) static JOINT_SOURCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static GUARD_DECLARATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EVALUATION_COUNTS: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
 }
 #[cfg(test)]
 fn record_joint_residual(residual: &Ast<'_>) {
@@ -33,21 +35,20 @@ fn record_joint_residual(residual: &Ast<'_>) {
     });
 }
 
-#[derive(Default)]
-struct Evaluated<'ctx> {
-    values: HashMap<*const Expression, Ast<'ctx>>,
-}
 type Node = Rc<Expression>;
 
-struct Expression(Kind);
+struct Expression {
+    index: usize,
+    kind: Kind,
+}
 
 impl Drop for Expression {
     fn drop(&mut self) {
-        if matches!(self.0, Kind::Input(_) | Kind::Constant(_)) {
+        if matches!(self.kind, Kind::Input(_) | Kind::Constant(_)) {
             return;
         }
         let mut pending = Vec::new();
-        let mut kind = std::mem::replace(&mut self.0, Kind::Input(0));
+        let mut kind = std::mem::replace(&mut self.kind, Kind::Input(0));
         loop {
             match kind {
                 Kind::Input(_) | Kind::Constant(_) => (),
@@ -56,7 +57,7 @@ impl Drop for Expression {
                 Kind::Select(guard, yes, no) => pending.extend([guard, yes, no]),
             }
             let Some(mut owned) = std::iter::from_fn(|| pending.pop()).find_map(Rc::into_inner) else { break };
-            kind = std::mem::replace(&mut owned.0, Kind::Input(0));
+            kind = std::mem::replace(&mut owned.kind, Kind::Input(0));
         }
     }
 }
@@ -117,6 +118,15 @@ struct ChoiceGraph {
     guards: HashMap<Z3_ast, usize>,
     narrow_inputs: HashMap<Z3_ast, usize>,
     inputs: Vec<Input>,
+    node_count: usize,
+}
+
+impl ChoiceGraph {
+    fn node(&mut self, kind: Kind) -> Node {
+        let index = self.node_count;
+        self.node_count += 1;
+        Rc::new(Expression { index, kind })
+    }
 }
 
 // 当前证明的节点持有原生引用，借用时验证所属 Context。
@@ -208,7 +218,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             });
             index
         });
-        Some(Rc::new(Expression(Kind::Input(index))))
+        Some(self.state.node(Kind::Input(index)))
     }
 
     fn symbol_input(&mut self, exp: &Formula, sym: Sym, defined: bool) -> Option<Node> {
@@ -243,14 +253,14 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             choices,
             free: matches!(resolve(exp, self.prefix), Var(_)),
         });
-        Some(Rc::new(Expression(Kind::Input(index))))
+        Some(self.state.node(Kind::Input(index)))
     }
 
     fn guard_input(&mut self, guard: &Formula) -> Node {
         use Exp::*;
         let mut anchor = self.solver.translate_exp(guard);
         if let Some(value) = anchor.structural_bool() {
-            return Rc::new(Expression(Kind::Constant(ChoiceAst::keep(Ast::mk_bool(self.solver.ctx, value)))));
+            return self.state.node(Kind::Constant(ChoiceAst::keep(Ast::mk_bool(self.solver.ctx, value))));
         }
         let index = *self.state.guards.entry(anchor.z3_ast).or_insert_with(|| {
             // 守卫已化简，别名可指向更早的声明。用同一原生节点核对声明身份。
@@ -278,7 +288,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             });
             index
         });
-        Rc::new(Expression(Kind::Input(index)))
+        self.state.node(Kind::Input(index))
     }
 
     fn build_definition(&mut self, exp: &Formula, width_refutation: bool) -> Option<Node> {
@@ -316,7 +326,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                         }
                     }
                     Bool(_) | Bits(_) | Bits64(_) | Enum(_) => {
-                        Some(Rc::new(Expression(Kind::Constant(ChoiceAst::keep(self.solver.translate_exp(exp))))))
+                        Some(self.state.node(Kind::Constant(ChoiceAst::keep(self.solver.translate_exp(exp)))))
                     }
                     Ite(g, yes, no) => {
                         pending.extend([Step::No(g, no), Step::Visit(yes, None)]);
@@ -377,9 +387,9 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                     self.state.symbols[mode].insert(sym, node.clone());
                     node
                 }
-                Step::Unary(op) => result.map(|v| Rc::new(Expression(Kind::Unary(op, v)))),
+                Step::Unary(op) => result.map(|v| self.state.node(Kind::Unary(op, v))),
                 Step::Extract(exp, hi, lo, anonymous) => match result {
-                    Some(v) => Some(Rc::new(Expression(Kind::Unary(Unary::Extract(hi, lo), v)))),
+                    Some(v) => Some(self.state.node(Kind::Unary(Unary::Extract(hi, lo), v))),
                     None if self.width_bounds && anonymous => self.narrow_input(exp, None, hi - lo + 1),
                     None => None,
                 },
@@ -391,14 +401,14 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 }
                 Step::Binary(op, left) => result.and_then(|right| {
                     let small = matches!(op, Binary::Bvand | Binary::Bvor | Binary::Bvlshr);
-                    let node = Expression(Kind::Binary(op, left, right));
+                    let node = self.state.node(Kind::Binary(op, left, right));
                     if small {
                         node.reachable_inputs().into_iter().try_fold(1usize, |count, i| {
                             let count = count.checked_mul(self.state.inputs[i].choices.len())?;
                             (count <= SCALAR_PROOF_BUDGET).then_some(count)
                         })?;
                     }
-                    Some(Rc::new(node))
+                    Some(node)
                 }),
                 Step::No(g, no) => {
                     if let Some(yes) = result.take() {
@@ -417,36 +427,36 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 }
                 Step::Select(g, yes, no) => {
                     let guard = result.unwrap_or_else(|| self.guard_input(g));
-                    Some(Rc::new(Expression(Kind::Select(guard, yes, no))))
+                    Some(self.state.node(Kind::Select(guard, yes, no)))
                 }
             };
         }
         result
     }
     // 两种投影共用同一棵按需展开的选择树。返回 false 表示调用方已提前结束遍历。
-    fn visit(
+    fn visit<'node>(
         &self,
-        root: &Expression,
-        compared: Option<&Expression>,
-        mut accept: impl FnMut(Ast<'ctx>, &[(usize, usize)], &[Option<Ast<'ctx>>], &Evaluated<'ctx>) -> bool,
+        root: &'node Expression,
+        compared: Option<&'node Expression>,
+        mut accept: impl FnMut(Ast<'ctx>, &[(usize, usize)], &[Option<Ast<'ctx>>], &Evaluation<'node, 'ctx>) -> bool,
     ) -> bool {
         let mut assignments = vec![None; self.state.inputs.len()];
         let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut checkpoints: Vec<EvaluationCheckpoint> = Vec::new();
+        let mut evaluated = Evaluation::new(self.state.node_count, root, compared);
         loop {
             if stopping() {
                 return false;
             }
-            let mut evaluated = Evaluated::default();
-            let result = root.evaluate(self.solver.ctx, &assignments, &mut evaluated).and_then(|value| {
-                if let Some(compared) = compared {
-                    compared.evaluate(self.solver.ctx, &assignments, &mut evaluated)?;
+            let frozen = checkpoints.last().map_or(0, |point| point.pending_len);
+            match evaluated.resume(self.solver.ctx, &assignments, frozen) {
+                Err(EvaluationPending::Input(index)) => {
+                    stack.push((index, 0));
+                    checkpoints.push(evaluated.checkpoint());
                 }
-                Ok(value)
-            });
-            match result {
-                Err(EvaluationPending::Input(index)) => stack.push((index, 0)),
                 Err(EvaluationPending::Stopped) => return false,
-                Ok(value) => {
+                Ok(()) => {
+                    let value = evaluated.get(root).unwrap().clone();
                     if !accept(value, &stack, &assignments, &evaluated) {
                         return false;
                     }
@@ -454,12 +464,14 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             }
             while let Some((index, next)) = stack.last_mut() {
                 if let Some(choice) = self.state.inputs[*index].choices.get(*next) {
+                    evaluated.restore(checkpoints.last().unwrap());
                     assignments[*index] = Some(self.solver.translate_exp(choice));
                     *next += 1;
                     break;
                 }
                 assignments[*index] = None;
                 stack.pop();
+                checkpoints.pop().unwrap();
             }
             if stack.is_empty() {
                 return true;
@@ -512,10 +524,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         // 将本组合已求出的值一起代回守卫，无需为同一定义另建一组枚举。
         let (predicates, scalars): (Vec<_>, Vec<_>) = self.state.symbols[usize::from(self.width_bounds)]
             .iter()
-            .filter_map(|(&sym, node)| {
-                let node = node.as_ref()?;
-                Some((sym, Rc::as_ptr(node)))
-            })
+            .filter_map(|(&sym, node)| Some((sym, node.as_deref()?)))
             .partition(|(sym, _)| self.solver.is_bool(*sym));
         self.visit(root, compared.map(|(_, expr)| expr), |mut ast, stack, _, evaluated| {
             let Some(value) = required_constant(ast.finite_bits(), "长度候选必须为位向量常量") else {
@@ -529,7 +538,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             }
             let mut projected = HashMap::from([(target, Some(value))]);
             if let Some((sym, expr)) = compared {
-                let mut ast = evaluated.values[&std::ptr::from_ref(expr)].clone();
+                let mut ast = evaluated.get(expr).unwrap().clone();
                 let Some(constant) = required_constant(ast.finite_bits(), "比较操作数必须为位向量常量")
                 else {
                     return false;
@@ -542,10 +551,8 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                     projected.insert(sym, Some(input.choices[next - 1].clone()));
                 }
             }
-            let (symbols, roots): (Vec<_>, Vec<_>) = predicates
-                .iter()
-                .filter_map(|(sym, node)| evaluated.values.get(node).map(|value| (*sym, value)))
-                .unzip();
+            let (symbols, roots): (Vec<_>, Vec<_>) =
+                predicates.iter().filter_map(|(sym, node)| evaluated.get(node).map(|value| (*sym, value))).unzip();
             let Some(truths) = batch::assigned_bools(&roots) else {
                 return false;
             };
@@ -555,7 +562,6 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             for (sym, node) in &scalars {
                 if let std::collections::hash_map::Entry::Vacant(entry) = projected.entry(*sym) {
                     let literal = evaluated
-                        .values
                         .get(node)
                         .filter(|value| value.bv_width().is_some())
                         .and_then(|value| value.clone().finite_bits());
@@ -617,7 +623,7 @@ impl Expression {
             if !seen.insert((std::ptr::from_ref(node), required)) {
                 continue;
             }
-            match &node.0 {
+            match &node.kind {
                 Kind::Input(index) => {
                     inputs.insert(*index);
                     if required {
@@ -633,46 +639,111 @@ impl Expression {
         }
         (inputs, required_inputs)
     }
+}
 
-    // 返回本次求值所需的下一个输入。多个操作数引用同一输入时复用其赋值。
-    fn evaluate<'ctx>(
-        &self,
+#[derive(Clone, Copy)]
+enum EvaluationStep<'node> {
+    Visit(&'node Expression),
+    Select(&'node Expression),
+    Selected(&'node Expression, &'node Expression),
+    Apply(&'node Expression),
+}
+
+struct EvaluationCheckpoint {
+    pending_len: usize,
+    head: Option<NonZeroUsize>,
+    trail_len: usize,
+}
+
+struct Evaluation<'node, 'ctx> {
+    values: Vec<Option<Ast<'ctx>>>,
+    trail: Vec<usize>,
+    pending: Vec<(EvaluationStep<'node>, Option<NonZeroUsize>)>,
+    head: Option<NonZeroUsize>,
+}
+
+impl<'node, 'ctx> Evaluation<'node, 'ctx> {
+    fn new(node_count: usize, root: &'node Expression, compared: Option<&'node Expression>) -> Self {
+        let mut evaluated = Self { values: vec![None; node_count], trail: Vec::new(), pending: Vec::new(), head: None };
+        if let Some(compared) = compared {
+            evaluated.push(EvaluationStep::Visit(compared));
+        }
+        evaluated.push(EvaluationStep::Visit(root));
+        evaluated
+    }
+
+    fn get(&self, node: &Expression) -> Option<&Ast<'ctx>> {
+        self.values[node.index].as_ref()
+    }
+
+    fn push(&mut self, step: EvaluationStep<'node>) {
+        self.pending.push((step, self.head));
+        self.head = Some(NonZeroUsize::new(self.pending.len()).unwrap());
+    }
+
+    fn checkpoint(&self) -> EvaluationCheckpoint {
+        EvaluationCheckpoint { pending_len: self.pending.len(), head: self.head, trail_len: self.trail.len() }
+    }
+
+    fn restore(&mut self, point: &EvaluationCheckpoint) {
+        self.pending.truncate(point.pending_len);
+        self.head = point.head;
+        for index in self.trail.drain(point.trail_len..).rev() {
+            self.values[index] = None;
+        }
+    }
+
+    // 续行栈借助下标共享栈尾。输入帧保存的前缀只读，其后的栈项可立即弹出并复用。
+    fn resume(
+        &mut self,
         ctx: &'ctx Context,
         assignments: &[Option<Ast<'ctx>>],
-        cache: &mut Evaluated<'ctx>,
-    ) -> Result<Ast<'ctx>, EvaluationPending> {
-        enum Step<'a> {
-            Visit(&'a Expression),
-            Select(&'a Expression, &'a Expression, &'a Expression, &'a Expression),
-            Selected(&'a Expression, &'a Expression),
-            Apply(&'a Expression),
-        }
-        let mut pending = vec![Step::Visit(self)];
-        while let Some(step) = pending.pop() {
+        frozen_steps: usize,
+    ) -> Result<(), EvaluationPending> {
+        use EvaluationStep::*;
+        while let Some(head) = self.head {
+            let index = head.get() - 1;
+            let (step, tail) = self.pending[index];
+            self.head = tail;
+            if index >= frozen_steps {
+                debug_assert_eq!(self.pending.len(), head.get());
+                self.pending.pop();
+            }
             let (node, value) = match step {
-                Step::Visit(node) => {
-                    if cache.values.contains_key(&std::ptr::from_ref(node)) {
+                Visit(node) => {
+                    if self.get(node).is_some() {
                         continue;
                     }
-                    match &node.0 {
+                    match &node.kind {
                         Kind::Constant(v) => (node, v.get(ctx)),
-                        Kind::Input(i) => (node, assignments[*i].clone().ok_or(EvaluationPending::Input(*i))?),
-                        Kind::Select(g, yes, no) => {
-                            pending.extend([Step::Select(node, g, yes, no), Step::Visit(g)]);
+                        Kind::Input(i) => {
+                            let Some(value) = assignments[*i].clone() else {
+                                self.push(step);
+                                return Err(EvaluationPending::Input(*i));
+                            };
+                            (node, value)
+                        }
+                        Kind::Select(guard, _, _) => {
+                            self.push(Select(node));
+                            self.push(Visit(guard));
                             continue;
                         }
                         Kind::Unary(_, v) => {
-                            pending.extend([Step::Apply(node), Step::Visit(v)]);
+                            self.push(Apply(node));
+                            self.push(Visit(v));
                             continue;
                         }
                         Kind::Binary(_, a, b) => {
-                            pending.extend([Step::Apply(node), Step::Visit(b), Step::Visit(a)]);
+                            self.push(Apply(node));
+                            self.push(Visit(b));
+                            self.push(Visit(a));
                             continue;
                         }
                     }
                 }
-                Step::Select(node, g, yes, no) => {
-                    let mut guard = cache.values[&std::ptr::from_ref(g)].clone();
+                Select(node) => {
+                    let Kind::Select(guard, yes, no) = &node.kind else { unreachable!() };
+                    let mut guard = self.get(guard).unwrap().clone();
                     let chosen = if required_constant(guard.structural_bool(), "有限域守卫必须为常量")
                         .ok_or(EvaluationPending::Stopped)?
                     {
@@ -680,15 +751,16 @@ impl Expression {
                     } else {
                         no
                     };
-                    pending.extend([Step::Selected(node, chosen), Step::Visit(chosen)]);
+                    self.push(Selected(node, chosen));
+                    self.push(Visit(chosen));
                     continue;
                 }
-                Step::Selected(node, chosen) => (node, cache.values[&std::ptr::from_ref(chosen)].clone()),
-                Step::Apply(node) => (
+                Selected(node, chosen) => (node, self.get(chosen).unwrap().clone()),
+                Apply(node) => (
                     node,
-                    match &node.0 {
+                    match &node.kind {
                         Kind::Unary(op, v) => {
-                            let value = &cache.values[&Rc::as_ptr(v)];
+                            let value = self.get(v).unwrap();
                             match op {
                                 Unary::ZeroExtend(width) => value.zero_extend(*width),
                                 Unary::SignExtend(width) => value.sign_extend(*width),
@@ -698,8 +770,8 @@ impl Expression {
                             }
                         }
                         Kind::Binary(op, a, b) => {
-                            let lhs = &cache.values[&Rc::as_ptr(a)];
-                            let rhs = &cache.values[&Rc::as_ptr(b)];
+                            let lhs = self.get(a).unwrap();
+                            let rhs = self.get(b).unwrap();
                             match op {
                                 Binary::Bvadd => lhs.mk_bvadd(rhs),
                                 Binary::Bvsub => lhs.mk_bvsub(rhs),
@@ -729,9 +801,17 @@ impl Expression {
                     },
                 ),
             };
-            cache.values.insert(node, value);
+            #[cfg(test)]
+            EVALUATION_COUNTS.with_borrow_mut(|counts| {
+                if let Some(counts) = counts {
+                    counts[node.index] += 1;
+                }
+            });
+            debug_assert!(self.values[node.index].is_none());
+            self.values[node.index] = Some(value);
+            self.trail.push(node.index);
         }
-        Ok(cache.values[&std::ptr::from_ref(self)].clone())
+        Ok(())
     }
 }
 
@@ -1502,6 +1582,118 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 #[cfg(test)]
 #[path = "arithmetic_reference.rs"]
 mod reference;
+
+#[cfg(test)]
+fn visit_test_input(solver: &mut Solver<'_, crate::bitvector::b64::B64>, choices: &[u64]) -> Sym {
+    let input = solver.declare_bitvector(8, SourceLoc::unknown());
+    solver.assert(
+        choices
+            .iter()
+            .map(|&value| Exp::Eq(Box::new(Exp::Var(input)), Box::new(bits64(value, 8))))
+            .reduce(|left, right| Exp::Or(Box::new(left), Box::new(right)))
+            .unwrap(),
+    );
+    input
+}
+
+#[cfg(test)]
+#[test]
+fn choice_visit_reuses_shared_outer_values() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::new(&ctx);
+    let x = visit_test_input(&mut solver, &[1, 2]);
+    let y = visit_test_input(&mut solver, &[3, 4]);
+    let shared =
+        solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(x)), Box::new(bits64(1, 8))), SourceLoc::unknown());
+    let prefix = PathConditions::new(&solver).unwrap();
+    solver.with_choice_graph(&prefix, |graph| {
+        let root = graph.build(&Exp::Bvadd(Box::new(Exp::Var(shared)), Box::new(Exp::Var(y)))).unwrap();
+        let compared = graph.build(&Exp::Bvsub(Box::new(Exp::Var(shared)), Box::new(Exp::Var(y)))).unwrap();
+        let shared = graph.build(&Exp::Var(shared)).unwrap();
+        let mut values = Vec::new();
+        EVALUATION_COUNTS.set(Some(vec![0; graph.state.node_count]));
+        let complete = graph.visit(&root, Some(&compared), |mut value, _, _, evaluated| {
+            let mut other = evaluated.get(&compared).unwrap().clone();
+            values.push((value.finite_bits().unwrap(), other.finite_bits().unwrap()));
+            true
+        });
+        let counts = EVALUATION_COUNTS.take().unwrap();
+        assert!(complete);
+        assert_eq!(values, [(5, 255), (6, 254), (6, 0), (7, 255)].map(|(a, b)| (bits64(a, 8), bits64(b, 8))));
+        assert_eq!(counts[shared.index], 2, "共享节点求值次数");
+        assert_eq!(counts[root.index], 4, "主根求值次数");
+        assert_eq!(counts[compared.index], 4, "比较根求值次数");
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn choice_visit_clears_unselected_arms() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::new(&ctx);
+    let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let x_input = visit_test_input(&mut solver, &[0, 1]);
+    let y_input = visit_test_input(&mut solver, &[2, 3]);
+    let mut arm = |input| {
+        solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(input)), Box::new(bits64(1, 8))), SourceLoc::unknown())
+    };
+    let x = arm(x_input);
+    let y = arm(y_input);
+    let prefix = PathConditions::new(&solver).unwrap();
+    solver.with_choice_graph(&prefix, |graph| {
+        let root =
+            graph.build(&Exp::Ite(Box::new(Exp::Var(flag)), Box::new(Exp::Var(x)), Box::new(Exp::Var(y)))).unwrap();
+        let [x_input, x, y_input, y] = [x_input, x, y_input, y].map(|sym| graph.build(&Exp::Var(sym)).unwrap());
+        let indices = [&x_input, &y_input].map(|input| {
+            let Kind::Input(index) = input.kind else { panic!("值臂必须引用有限域输入") };
+            index
+        });
+        let mut values = Vec::new();
+        let mut assigned = Vec::new();
+        let mut arms = Vec::new();
+        assert!(graph.visit(&root, None, |mut value, _, assignments, evaluated| {
+            values.push(value.finite_bits().unwrap());
+            assigned.push(indices.map(|index| assignments[index].is_some()));
+            arms.push([&x_input, &x, &y_input, &y].map(|node| evaluated.get(node).is_some()));
+            true
+        }));
+        assert_eq!(values, [1, 2, 3, 4].map(|value| bits64(value, 8)));
+        assert_eq!(assigned, [[true, false], [true, false], [false, true], [false, true]]);
+        assert_eq!(
+            arms,
+            [
+                [true, true, false, false],
+                [true, true, false, false],
+                [false, false, true, true],
+                [false, false, true, true]
+            ]
+        );
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn choice_visit_stops_at_second_candidate() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::new(&ctx);
+    let input = visit_test_input(&mut solver, &[1, 2, 3]);
+    let prefix = PathConditions::new(&solver).unwrap();
+    solver.with_choice_graph(&prefix, |graph| {
+        let root = graph.build(&Exp::Var(input)).unwrap();
+        let mut values = Vec::new();
+        let mut visits = 0;
+        assert!(!graph.visit(&root, None, |mut value, _, _, _| {
+            visits += 1;
+            values.push(value.finite_bits().unwrap());
+            visits != 2
+        }));
+        assert_eq!(visits, 2);
+        assert_eq!(values, [1, 2].map(|value| bits64(value, 8)));
+    });
+}
 
 #[cfg(test)]
 #[test]

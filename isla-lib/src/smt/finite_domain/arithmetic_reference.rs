@@ -34,10 +34,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut assignments = vec![None; graph.state.inputs.len()];
         let mut stack: Vec<(usize, usize)> = Vec::new();
         loop {
-            match root.evaluate(self.ctx, &assignments, &mut Evaluated::default()) {
+            let mut evaluated = Evaluation::new(graph.state.node_count, &root, None);
+            match evaluated.resume(self.ctx, &assignments, 0) {
                 Err(EvaluationPending::Input(index)) => stack.push((index, 0)),
                 Err(EvaluationPending::Stopped) => return None,
-                Ok(value) => {
+                Ok(()) => {
+                    let value = evaluated.get(&root).unwrap().clone();
                     let mut projected = HashMap::new();
                     let mut anchors = Vec::new();
                     let mut values = Vec::new();
