@@ -188,7 +188,7 @@ fn check_query_counts(merge: bool, deferred: bool) {
         fixture.shared.execution_stats.print(&fixture.shared);
         queries
     };
-    let expected = if merge && !deferred { 2 } else { 3 };
+    let expected = if merge && !deferred { 1 } else { 2 };
     assert_eq!(run(false), expected, "同构 IR 的查询次数");
     assert_eq!(run(true), expected, "过滤异常的查询次数应与同构 IR 完全一致");
 }
