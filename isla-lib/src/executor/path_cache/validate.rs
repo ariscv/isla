@@ -503,16 +503,32 @@ impl<'a, B: BV> PathValidator<'a, B> {
             assert!(path.path.post.contains_key(name), "缓存寄存器写回条件缺少对应后态");
             validator.exp(guard);
         }
-        let records = path.records.iter().map(|r| (r.record_id, r)).collect::<HashMap<_, _>>();
-        assert_eq!(records.len(), path.records.len(), "缓存记录编号重复");
-        for record in &path.records {
+        let record_index: HashMap<u64, usize> =
+            path.records.iter().enumerate().map(|(idx, record)| (record.record_id, idx)).collect();
+        assert_eq!(record_index.len(), path.records.len(), "缓存记录编号重复");
+        // 0 表示未访问，1 表示在当前链中，2 表示父链完整且无环。
+        let mut state = vec![0u8; path.records.len()];
+        let mut chain = Vec::new();
+        for (start_idx, record) in path.records.iter().enumerate() {
             validator.name(record.function);
             validator.constant(record.condition);
-            let mut seen = HashSet::new();
-            let mut next = Some(record.record_id);
-            while let Some(id) = next {
-                assert!(seen.insert(id), "缓存父记录成环");
-                next = records.get(&id).expect("缓存父记录不存在").parent_record;
+            if state[start_idx] == 0 {
+                let mut idx = start_idx;
+                loop {
+                    state[idx] = 1;
+                    chain.push(idx);
+                    let Some(parent_id) = path.records[idx].parent_record else { break };
+                    let &parent_idx = record_index.get(&parent_id).expect("缓存父记录不存在");
+                    match state[parent_idx] {
+                        0 => idx = parent_idx,
+                        1 => panic!("缓存父记录成环"),
+                        2 => break,
+                        _ => unreachable!(),
+                    }
+                }
+                for idx in chain.drain(..) {
+                    state[idx] = 2;
+                }
             }
             assert_eq!(
                 record.parent_record.is_none(),
@@ -557,6 +573,84 @@ impl<'a, B: BV> PathValidator<'a, B> {
 mod tests {
     use super::*;
     use crate::{bitvector::b64::B64, source_loc::SourceLoc};
+
+    fn 校验父记录(parents: impl IntoIterator<Item = (u64, Option<u64>)>) {
+        let names = NameEnvironment { symbols: vec!["f".into()], mangled_names: vec![], enums: vec![], files: vec![] };
+        let segment = LinkedSegment {
+            id: 0,
+            parent: None,
+            checkpoints: 0,
+            event_count: 1,
+            head_prefix: None,
+            guards: Default::default(),
+            events: vec![Event::Smt(Def::DeclareConst(0, Ty::Bool), DefAttrs { bits: 0 }, SourceLoc::unknown())],
+        };
+        let path = CachedPath::<B64> {
+            signature: 0,
+            checkpoint: CheckpointData { num: 1, next_var: 1, leaf: Some(0) },
+            path: PathData {
+                terminal: Default::default(),
+                pre: Default::default(),
+                post: Default::default(),
+                result: Val::Unit,
+                memory: vec![],
+                memory_guards: vec![],
+                register_write_guards: Default::default(),
+            },
+            records: parents
+                .into_iter()
+                .map(|(record_id, parent_record)| Record {
+                    record_id,
+                    parent_record,
+                    arm: if parent_record.is_some() { Arm::Then } else { Arm::Root },
+                    function: Name::from_u32(0),
+                    branch_pc: 0,
+                    join: RegionPoint::FunctionExit,
+                    condition: 0,
+                    source_loc: SourceLoc::unknown(),
+                    depth: 0,
+                    dead: false,
+                    value_symbols: vec![],
+                    input_symbols: vec![],
+                    single_arm_reads: vec![],
+                    memory_reads: vec![],
+                })
+                .collect(),
+            facts: Facts { guard_unique: true, post_unique: true, simple_pre: true },
+            pure_definitions: vec![],
+        };
+        PathValidator::validate_read(&names, &[], &[], &[segment], &[path]);
+    }
+
+    #[test]
+    fn 父记录深链通过校验() {
+        校验父记录((0_u64..20_000).rev().map(|id| (id, id.checked_sub(1))));
+    }
+
+    #[test]
+    fn 父记录分叉共享已校验祖先() {
+        let branches = [(1_010, Some(1_000)), (1_020, Some(1_000))];
+        let ancestors = (0_u64..=100).map(|id| (id * 10, id.checked_sub(1).map(|parent| parent * 10)));
+        校验父记录(branches.into_iter().chain(ancestors));
+    }
+
+    #[test]
+    #[should_panic(expected = "缓存父记录成环")]
+    fn 父记录自环() {
+        校验父记录([(10, Some(10))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "缓存父记录成环")]
+    fn 父记录带尾巴的三节点环() {
+        校验父记录([(10, Some(20)), (20, Some(30)), (30, Some(40)), (40, Some(20))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "缓存父记录不存在")]
+    fn 父记录缺失() {
+        校验父记录([(10, Some(20)), (20, Some(30))]);
+    }
 
     #[test]
     #[should_panic(expected = "缓存引用未声明的常量 v19")]
