@@ -186,6 +186,8 @@ unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Z3_ast]) {
     }
 }
 
+const MAX_ACKERMANN_PAIRS: usize = 4096;
+
 struct SatLoweringFragment {
     nodes: usize,
     enum_ite: bool,
@@ -193,13 +195,12 @@ struct SatLoweringFragment {
 }
 
 /// 识别可降低的完整公式，统计共享节点、枚举值 ITE 及自由数组读索引。
-/// Z3 的 `ackermannize_bv` 默认最多处理 1000 对同数组读，超过则放弃降低以免返回 Unknown。
+/// 与 `new_sat_lowering_solver` 中 `ackermannize_bv` 的 `div0_ackermann_limit` 保持同上限，避免返回 Unknown。
 unsafe fn sat_lowering_fragment(
     context: &Context,
     assertions: &[Z3_ast],
     allow_array: bool,
 ) -> Option<SatLoweringFragment> {
-    const MAX_ACKERMANN_PAIRS: usize = 1000;
     let ctx = context.z3_ctx;
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let boolean_ops = DeclKind::TRUE as u32..=DeclKind::IMPLIES as u32;
@@ -336,6 +337,20 @@ unsafe fn new_sat_lowering_solver(ctx: Z3_context, enum_ite: bool) -> Z3_solver 
             let params = Z3_mk_params(ctx);
             Z3_params_inc_ref(ctx, params);
             Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, c"blast_distinct".as_ptr()), true);
+            let configured = Z3_tactic_using_params(ctx, step, params);
+            Z3_tactic_inc_ref(ctx, configured);
+            Z3_params_dec_ref(ctx, params);
+            Z3_tactic_dec_ref(ctx, step);
+            step = configured;
+        } else if name == c"ackermannize_bv" {
+            let params = Z3_mk_params(ctx);
+            Z3_params_inc_ref(ctx, params);
+            Z3_params_set_uint(
+                ctx,
+                params,
+                Z3_mk_string_symbol(ctx, c"div0_ackermann_limit".as_ptr()),
+                MAX_ACKERMANN_PAIRS as u32,
+            );
             let configured = Z3_tactic_using_params(ctx, step, params);
             Z3_tactic_inc_ref(ctx, configured);
             Z3_params_dec_ref(ctx, params);
