@@ -4,6 +4,62 @@ use std::rc::Rc;
 use Exp::*;
 
 #[test]
+fn ground_projection_resolves_absorbing_booleans_and_equal_arms() {
+    let p = Sym::from_u32(1);
+    let x = Sym::from_u32(2);
+    let before = AST_SIMPLIFY_CALLS.get();
+    for (exp, expected, visits) in [
+        (And(Box::new(Bool(false)), Box::new(Var(p))), Bool(false), 0),
+        (Or(Box::new(Bool(true)), Box::new(Var(p))), Bool(true), 0),
+        (And(Box::new(Var(p)), Box::new(Bool(false))), Bool(false), 1),
+        (Or(Box::new(Var(p)), Box::new(Bool(true))), Bool(true), 1),
+        (Ite(Box::new(Var(p)), Box::new(bits64(6, 8)), Box::new(bits64(6, 8))), bits64(6, 8), 1),
+        (Ite(Box::new(Var(p)), Box::new(Bool(true)), Box::new(Bool(true))), Bool(true), 1),
+        (Ite(Box::new(Bool(true)), Box::new(bits64(7, 8)), Box::new(Var(x))), bits64(7, 8), 0),
+    ] {
+        let accessed = Cell::new(0);
+        let lookup = |sym| {
+            assert!(sym == p || sym == x);
+            accessed.set(accessed.get() + 1);
+            None
+        };
+        assert_eq!(eval_projected(&exp, lookup), Some(expected), "{exp:?}");
+        assert_eq!(accessed.get(), visits);
+    }
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+}
+
+#[test]
+fn ground_projection_adds_with_exact_wide_widths() {
+    let x = Sym::from_u32(1);
+    let before = AST_SIMPLIFY_CALLS.get();
+    for width in [65, 129] {
+        let ones = Bits(vec![true; width]);
+        let exp = Bvadd(Box::new(Var(x)), Box::new(Bits((0..width).map(|i| i == 1).collect())));
+        let expected = Bits((0..width).map(|i| i == 0).collect());
+        assert_eq!(eval_projected(&exp, |sym| (sym == x).then_some(&ones)), Some(expected));
+    }
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+}
+
+#[test]
+fn ground_projection_uses_smt_signed_division_at_full_width() {
+    let before = AST_SIMPLIFY_CALLS.get();
+    let wide = |width, from| Bits((0..width).map(|i| i >= from).collect());
+    for (lhs, rhs, expected) in [
+        (bits64(0xf9, 8), bits64(2, 8), bits64(0xfd, 8)),
+        (bits64(0xf9, 8), bits64(0, 8), bits64(1, 8)),
+        (bits64(7, 8), bits64(0, 8), bits64(0xff, 8)),
+        (wide(65, 64), wide(65, 0), wide(65, 64)),
+        (wide(129, 128), bits64(2, 129), wide(129, 127)),
+        (wide(129, 128), wide(129, 0), wide(129, 128)),
+    ] {
+        assert_eq!(eval_projected(&Bvsdiv(Box::new(lhs), Box::new(rhs)), |_| None), Some(expected));
+    }
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+}
+
+#[test]
 fn shallow_fold_preserves_literal_widths_and_exact_ast_results() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

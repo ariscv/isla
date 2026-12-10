@@ -69,6 +69,33 @@ impl B129 {
         let tag = tag ^ carry_left ^ carry_right ^ (self.tag && b_low & 1 != 0) ^ (rhs.tag && a_low & 1 != 0);
         Self { tag, bits, len: self.len }
     }
+
+    pub(crate) fn wrapping_signed_div(self, rhs: Self) -> Self {
+        let width = self.len;
+        assert_eq!(width, rhs.len);
+        let negative = |value: Self| value.tag || (width < Self::MAX_WIDTH && value.bits >> (width - 1) != 0);
+        let (lhs_negative, rhs_negative) = (negative(self), negative(rhs));
+        if rhs == Self::zeros(width) {
+            return if lhs_negative { Self::new(1, width) } else { Self::ones(width) };
+        }
+        let lhs = if lhs_negative { -self } else { self };
+        let rhs = if rhs_negative { -rhs } else { rhs };
+        let quotient = match (lhs.tag, rhs.tag) {
+            (_, true) => Self::new(u64::from(lhs.tag), width),
+            (false, false) => Self::from_u128(lhs.bits / rhs.bits, width),
+            (true, false) if rhs.bits == 1 => lhs,
+            (true, false) => {
+                // 第 129 位表示 2^128。先除 2^128 - 1，再计入被减掉的 1。
+                let carry = u128::from(u128::MAX % rhs.bits == rhs.bits - 1);
+                Self::from_u128(u128::MAX / rhs.bits + carry, width)
+            }
+        };
+        if lhs_negative != rhs_negative {
+            -quotient
+        } else {
+            quotient
+        }
+    }
 }
 
 impl fmt::LowerHex for B129 {
