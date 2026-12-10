@@ -4,6 +4,7 @@ use super::*;
 use crate::executor::program_control;
 
 mod array_reads;
+mod fast_eval;
 mod lock_core;
 mod rotated_range;
 
@@ -2990,6 +2991,11 @@ unsafe fn evaluate_ast(ctx: &Context, model: Z3_model, ast: Z3_ast, completion: 
 }
 
 unsafe fn evaluate_bool(ctx: &Context, model: Z3_model, ast: Z3_ast, completion: bool) -> Option<bool> {
+    if !completion {
+        if let Some(value) = fast_eval::eval_bool_fast(ctx, model, ast) {
+            return Some(value);
+        }
+    }
     let result = evaluate_ast(ctx, model, ast, completion)?;
     match Z3_get_bool_value(ctx.z3_ctx, result) {
         Z3_L_TRUE => Some(true),
@@ -2999,6 +3005,9 @@ unsafe fn evaluate_bool(ctx: &Context, model: Z3_model, ast: Z3_ast, completion:
 }
 
 unsafe fn concretize_bv(ctx: &Context, model: Z3_model, ast: Z3_ast) -> Option<Ast<'_>> {
+    if let Some(value) = fast_eval::eval_bv_fast(ctx, model, ast) {
+        return Some(value);
+    }
     let result = evaluate_ast(ctx, model, ast, false)?;
     rewrite::is_bitvector_numeral(ctx.z3_ctx, result).then(|| owned_ast(ctx, result))
 }
