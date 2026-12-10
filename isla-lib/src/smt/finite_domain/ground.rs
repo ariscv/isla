@@ -52,7 +52,10 @@ enum Op {
     Bvadd,
     Bvsub,
     Bvmul,
+    Bvudiv,
     Bvsdiv,
+    Bvurem,
+    Bvsrem,
     Bvshl,
     Bvlshr,
     Bvashr,
@@ -103,7 +106,8 @@ fn evaluate<const PARTIAL: bool, K: Copy, I: Hash + Eq>(
         match step {
             Step::Visit(node) => {
                 if let Some(&value) = memo.get(&key(node)) {
-                    values.push(value.expect("有限域求值的定义链含环"));
+                    // 循环缩写的回边视为未知，其他操作数仍可能决定当前表达式。
+                    values.push(if PARTIAL { value.flatten() } else { value.expect("有限域 AST 含环") });
                     continue;
                 }
                 memo.insert(key(node), None);
@@ -251,7 +255,10 @@ impl Op {
             Bvadd => Value::Bits(args[1..].iter().try_fold(a, |acc, arg| Some(acc + arg.bits()?))?),
             Bvsub => Value::Bits(a - b),
             Bvmul => Value::Bits(args[1..].iter().try_fold(a, |acc, arg| Some(acc.wrapping_mul(arg.bits()?)))?),
-            Bvsdiv => Value::Bits(a.wrapping_signed_div(b)),
+            Bvudiv => Value::Bits(a.unsigned_div_rem(b).0),
+            Bvsdiv => Value::Bits(a.signed_div_rem(b).0),
+            Bvurem => Value::Bits(a.unsigned_div_rem(b).1),
+            Bvsrem => Value::Bits(a.signed_div_rem(b).1),
             Bvshl => Value::Bits(a << b),
             Bvlshr => Value::Bits(a >> b),
             Bvashr => {
@@ -295,6 +302,8 @@ impl Op {
             BNOT => Op::Bvnot, BNEG => Op::Bvneg, BAND => Op::Bvand, BOR => Op::Bvor,
             BXOR => Op::Bvxor, BNAND => Op::Bvnand, BNOR => Op::Bvnor, BXNOR => Op::Bvxnor,
             BADD => Op::Bvadd, BSUB => Op::Bvsub, BMUL => Op::Bvmul,
+            BUDIV => Op::Bvudiv, BUDIV_I => Op::Bvudiv,
+            BUREM => Op::Bvurem, BUREM_I => Op::Bvurem, BSREM => Op::Bvsrem, BSREM_I => Op::Bvsrem,
             BSHL => Op::Bvshl, BLSHR => Op::Bvlshr, BASHR => Op::Bvashr,
             ULT => Op::Bvult, ULEQ => Op::Bvule, UGT => Op::Bvugt, UGEQ => Op::Bvuge,
             SLT => Op::Bvslt, SLEQ => Op::Bvsle, SGT => Op::Bvsgt, SGEQ => Op::Bvsge,
@@ -438,7 +447,10 @@ fn exp_term<'a, K>(
         Bvadd(a, b) => binary(Op::Bvadd, a, b),
         Bvsub(a, b) => binary(Op::Bvsub, a, b),
         Bvmul(a, b) => binary(Op::Bvmul, a, b),
+        Bvudiv(a, b) => binary(Op::Bvudiv, a, b),
         Bvsdiv(a, b) => binary(Op::Bvsdiv, a, b),
+        Bvurem(a, b) => binary(Op::Bvurem, a, b),
+        Bvsrem(a, b) => binary(Op::Bvsrem, a, b),
         Bvshl(a, b) => binary(Op::Bvshl, a, b),
         Bvlshr(a, b) => binary(Op::Bvlshr, a, b),
         Bvashr(a, b) => binary(Op::Bvashr, a, b),

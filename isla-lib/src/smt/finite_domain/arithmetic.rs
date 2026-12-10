@@ -1442,6 +1442,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                         )
                                         .is_some(),
                                 };
+                                if stopping() {
+                                    return false;
+                                }
                             }
                             if changed {
                                 #[cfg(test)]
@@ -1449,7 +1452,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 let substituted = source
                                     .map_var(&mut |sym| {
                                         Ok::<_, std::convert::Infallible>(
-                                            projected[sym].clone().unwrap_or(Exp::Var(*sym)),
+                                            projected
+                                                .get(sym)
+                                                .and_then(Option::as_ref)
+                                                .cloned()
+                                                .unwrap_or(Exp::Var(*sym)),
                                         )
                                     })
                                     .unwrap();

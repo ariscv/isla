@@ -60,6 +60,32 @@ fn ground_projection_uses_smt_signed_division_at_full_width() {
 }
 
 #[test]
+fn ground_projection_uses_smt_unsigned_division_and_remainders_at_full_width() {
+    let before = AST_SIMPLIFY_CALLS.get();
+    let ones = |width| Bits(vec![true; width]);
+    let top = |width| Bits((0..width).map(|i| i == width - 1).collect());
+    for (lhs, rhs, quotient, unsigned_rem, signed_rem) in [
+        (bits64(1, 1), bits64(0, 1), bits64(1, 1), bits64(1, 1), bits64(1, 1)),
+        (bits64(1, 1), bits64(1, 1), bits64(1, 1), bits64(0, 1), bits64(0, 1)),
+        (bits64(0xf9, 8), bits64(3, 8), bits64(83, 8), bits64(0, 8), bits64(0xff, 8)),
+        (bits64(7, 8), bits64(0xfd, 8), bits64(0, 8), bits64(7, 8), bits64(1, 8)),
+        (bits64(0xf9, 8), bits64(0xfd, 8), bits64(0, 8), bits64(0xf9, 8), bits64(0xff, 8)),
+        (top(65), bits64(2, 65), Bits((0..65).map(|i| i == 63).collect()), bits64(0, 65), bits64(0, 65)),
+        (ones(128), ones(128), bits64(1, 128), bits64(0, 128), bits64(0, 128)),
+        (top(129), bits64(0, 129), ones(129), top(129), top(129)),
+        (top(129), ones(129), bits64(0, 129), top(129), bits64(0, 129)),
+        (ones(129), top(129), bits64(1, 129), Bits((0..129).map(|i| i < 128).collect()), ones(129)),
+        (ones(129), bits64(2, 129), Bits((0..129).map(|i| i < 128).collect()), bits64(1, 129), ones(129)),
+        (top(129), bits64(3, 129), Bits((0..129).map(|i| i < 128 && i % 2 == 0).collect()), bits64(1, 129), ones(129)),
+    ] {
+        for (op, expected) in [(Bvudiv as fn(_, _) -> _, quotient), (Bvurem, unsigned_rem), (Bvsrem, signed_rem)] {
+            assert_eq!(eval_projected(&op(Box::new(lhs.clone()), Box::new(rhs.clone())), |_| None), Some(expected));
+        }
+    }
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+}
+
+#[test]
 fn shallow_fold_preserves_literal_widths_and_exact_ast_results() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -412,17 +438,17 @@ fn ground_assertions_decline_unknowns_and_keep_the_z3_result() {
     let mut solver = Solver::<B64>::new(&ctx);
     let x = solver.declare_bitvector(8, SourceLoc::unknown());
     let condition = Eq(Box::new(Var(x)), Box::new(bits64(2, 8)));
-    let division = Eq(Box::new(Bvudiv(Box::new(Var(x)), Box::new(bits64(3, 8)))), Box::new(bits64(0, 8)));
+    let modulo = Eq(Box::new(Bvsmod(Box::new(Var(x)), Box::new(bits64(3, 8)))), Box::new(bits64(2, 8)));
     assert_eq!(eval_assertion(&condition, |_| None, |_| None), None);
     let bits = bits64(2, 8);
-    assert_eq!(eval_assertion(&division, |sym| (sym == x).then_some(&bits), |_| None), None);
+    assert_eq!(eval_assertion(&modulo, |sym| (sym == x).then_some(&bits), |_| None), None);
     let anchor = solver.translate_exp(&Var(x));
     let value = Ast::mk_bv_u64(&ctx, 8, 2);
-    // 构造原生除法，以覆盖求值器尚未处理的运算。
-    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    // 构造原生有符号模运算，以覆盖求值器尚未处理的运算。
+    let three = Ast::mk_bv_u64(&ctx, 8, 3);
     let two = Ast::mk_bv_u64(&ctx, 8, 2);
-    let quotient = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_bvudiv(ctx.z3_ctx, anchor.z3_ast, one.z3_ast)) };
-    let original = quotient.mk_eq(&two);
+    let modulo = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_bvsmod(ctx.z3_ctx, anchor.z3_ast, three.z3_ast)) };
+    let original = modulo.mk_eq(&two);
     assert_eq!(AstEvaluator::new(&ctx).evaluate(original.z3_ast, &[(anchor.z3_ast, value.z3_ast)]), None);
     assert_eq!(original.substitute(&anchor, &value).unwrap().structural_bool(), Some(true));
 }

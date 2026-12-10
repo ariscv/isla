@@ -1102,10 +1102,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             match step {
                 Step::Visit(current) => {
-                    if projected.contains_key(&current) {
+                    if projected.contains_key(&current) || visiting.contains(&current) {
                         continue;
                     }
-                    assert!(!visiting.contains(&current), "有限域投影的定义链含环：{current:?}");
                     if !updates.contains_key(&current) {
                         let (_, definitions) = ground::eval_candidate(
                             ground::CandidateNode::Symbol(current),
@@ -1199,12 +1198,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if !cache_entries.is_empty() {
             let mut cache = prefix.index.definitions.borrow_mut();
             for (current, expression, value) in cache_entries {
-                let entries = cache.entry(current).or_default();
-                // 每个定义只留最近八种赋值，淘汰只影响下次是否重新计算。
-                if entries.len() == 8 {
-                    entries.remove(0);
-                }
-                entries.push((expression, value));
+                cache.entry(current).or_default().push((expression, value));
             }
         }
         projected.extend(updates);
@@ -1270,10 +1264,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     ) -> Option<bool> {
         let (value, definitions) = ground::eval_candidate(
             ground::CandidateNode::Expression(guard),
-            |sym| projected.get(&sym),
+            |sym| projected.get(&sym).filter(|value| value.is_some()),
             |sym| -> Option<&Exp<Sym>> { definition(sym) },
         );
-        projected.extend(definitions);
+        // 未知定义仍需由符号残余路径求值。这里只复用已经确定的值。
+        projected.extend(definitions.into_iter().filter(|(_, value)| value.is_some()));
         match value {
             Some(Exp::Bool(truth)) => Some(truth),
             None => None,
@@ -1298,14 +1293,38 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 Exp::Var(sym) => prefix.guard_abbreviation(*sym).unwrap_or(guard),
                 _ => guard,
             };
-            let truth = if order_dependencies.is_some() {
-                self.project_order_guard(guard, prefix, projected, order_dependencies)
-            } else {
-                self.project_guard(guard, projected, |sym| {
-                    prefix.definition(sym).or_else(|| prefix.guard_abbreviation(sym))
+            let truth = order_dependencies
+                .and_then(|affected| self.project_order_guard(guard, prefix, projected, Some(affected)))
+                .or_else(|| {
+                    if stopping() {
+                        return None;
+                    }
+                    self.project_guard(guard, projected, |sym| {
+                        prefix.definition(sym).or_else(|| prefix.guard_abbreviation(sym))
+                    })
+                });
+            if let Some(truth) = truth {
+                return !truth;
+            }
+            if stopping() {
+                return true;
+            }
+            let mut inputs = Vec::new();
+            append_direct_inputs(guard, &mut inputs);
+            for sym in inputs {
+                self.project_finite_definition_with_dependencies(sym, prefix, projected, None);
+                if stopping() {
+                    return true;
+                }
+            }
+            let substituted = guard
+                .map_var(&mut |sym| {
+                    Ok::<_, std::convert::Infallible>(
+                        projected.get(sym).and_then(Option::as_ref).cloned().unwrap_or(Exp::Var(*sym)),
+                    )
                 })
-            };
-            truth == Some(false)
+                .unwrap();
+            self.translate_exp(&substituted).structural_bool() == Some(false)
         })
     }
 
@@ -1462,6 +1481,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     ) else {
                         return FiniteDomain::Unknown;
                     };
+                    if stopping() {
+                        return FiniteDomain::Unknown;
+                    }
                     if self.region_queries_deferred() {
                         let excluded =
                             self.projected_guards_exclude(prefix, &mut projected, Some(definition_dependencies));

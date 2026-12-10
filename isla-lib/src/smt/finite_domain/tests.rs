@@ -639,6 +639,68 @@ fn active_guard_projection_stops_at_first_false_guard() {
 }
 
 #[test]
+fn active_guard_projection_prunes_inline_remainders_and_symbolic_residuals() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let f = solver.fresh();
+    solver.add(Def::DeclareFun(f, vec![Ty::BitVec(8)], Ty::BitVec(8)));
+    let call = |arg| Box::new(App(f, vec![arg]));
+    let modulo = solver.define_bitvector(Bvsmod(Box::new(Var(x)), Box::new(bits64(3, 8))), loc);
+    let guard = |op: fn(_, _) -> _| Eq(Box::new(op(Box::new(Var(x)), Box::new(bits64(3, 8)))), Box::new(bits64(2, 8)));
+    for (guard, pure) in [
+        (guard(Bvurem), true),
+        (guard(Bvsmod), false),
+        (equal(modulo, 2), false),
+        (Neq(call(Var(x)), call(bits64(4, 8))), false),
+    ] {
+        let tx = solver.start_transaction_with_guard(Some(guard));
+        let prefix = PathConditions::new(&solver).unwrap();
+        let affected = prefix.affected_definitions([x]).unwrap();
+        for order in [None, Some(affected.as_ref())] {
+            let before = AST_SIMPLIFY_CALLS.get();
+            let kept: Vec<_> = [bits64(4, 8), bits64(5, 8)]
+                .into_iter()
+                .filter(|value| {
+                    let mut projected = HashMap::from([(x, Some(value.clone()))]);
+                    !solver.projected_guards_exclude(&prefix, &mut projected, order)
+                })
+                .collect();
+            assert_eq!(kept, [bits64(5, 8)]);
+            if pure {
+                assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+            }
+        }
+        solver.rollback_transaction(tx);
+    }
+}
+
+#[test]
+fn definition_projection_caches_more_than_eight_candidate_values() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let modulo = solver.define_bitvector(Bvsmod(Box::new(Var(x)), Box::new(bits64(3, 8))), loc);
+    let prefix = PathConditions::new(&solver).unwrap();
+    let project = |n| {
+        let mut projected = HashMap::from([(x, Some(bits64(n, 8)))]);
+        solver.project_finite_definition(modulo, &prefix, &mut projected)
+    };
+    for (n, expected) in [0, 1, 2, 0, 1, 2, 0, 1, 2].into_iter().enumerate() {
+        assert_eq!(project(n as u64), Some(bits64(expected, 8)));
+    }
+    let before = PROJECT_DEFINITION_TRANSLATIONS.get();
+    assert_eq!(project(0), Some(bits64(0, 8)));
+    assert_eq!(PROJECT_DEFINITION_TRANSLATIONS.get() - before, 0);
+}
+
+#[test]
 fn projection_matches_recursive_definition_walk_on_a_diamond() {
     fn recursive(
         solver: &Solver<'_, B64>,
@@ -1352,6 +1414,38 @@ fn budget_review_cyclic_guard_keeps_the_error_leaf() {
 }
 
 #[test]
+fn active_guard_projection_keeps_unknown_cyclic_guard_candidates() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let g = solver.declare_const(Ty::Bool, loc);
+    let p = solver.define_const(equal(x, 4), loc);
+    let q = solver.declare_const(Ty::Bool, loc);
+    let recurrence = Or(Box::new(Var(g)), Box::new(Var(p)));
+    solver.add_event(Event::Smt(Def::Assert(Eq(Box::new(Var(g)), Box::new(recurrence))), DefAttrs { attrs: 16 }, loc));
+    let tx = solver.start_transaction_with_guard(Some(not(Var(g))));
+    // 先判定仍为未知的内层守卫，外层守卫仍能读取 g 的缩写。
+    let inner = solver.start_transaction_with_guard(Some(Distinct(vec![Var(g), Var(q)])));
+    let prefix = PathConditions::new(&solver).unwrap();
+    let affected = prefix.affected_definitions([x]).unwrap();
+    for order in [None, Some(affected.as_ref())] {
+        let kept: Vec<_> = [bits64(4, 8), bits64(5, 8)]
+            .into_iter()
+            .filter(|value| {
+                let mut projected = HashMap::from([(x, Some(value.clone()))]);
+                !solver.projected_guards_exclude(&prefix, &mut projected, order)
+            })
+            .collect();
+        assert_eq!(kept, [bits64(5, 8)]);
+    }
+    solver.rollback_transaction(inner);
+    solver.rollback_transaction(tx);
+}
+
+#[test]
 fn budget_review_bound_index_classifies_cyclic_guard_without_cached_shape() {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);
@@ -1875,6 +1969,56 @@ fn joint_projection_preserves_candidate_order_and_residuals_after_source_rebuild
     assert_eq!(actual, [(bits64(1, 8), true), (bits64(2, 8), true)]);
     assert_eq!(JOINT_RESIDUALS.take().unwrap(), ["true", "true"]);
     assert_eq!(JOINT_SOURCE_REBUILDS.get(), 4, "每个候选重建缩写约束及其引用断言");
+}
+
+#[test]
+fn joint_projection_stops_during_second_assertion_input() {
+    use super::arithmetic::{JOINT_SOURCE_REBUILDS, JOINT_SOURCE_VISITS};
+    use crate::executor::program_control::{interrupted, stop_after_checks};
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let y = solver.declare_bitvector(8, loc);
+    solver.assert(Or(Box::new(equal(x, 1)), Box::new(equal(x, 2))));
+    let sum = solver.define_bitvector(Bvadd(Box::new(Var(x)), Box::new(Var(y))), loc);
+    // 已赋值的 x 令 changed 为真。取消发生于随后展开的 sum 仍在求值时。
+    solver.assert(Or(Box::new(equal(x, 0)), Box::new(equal(sum, 7))));
+    let prefix = PathConditions::new(&solver).unwrap();
+    let mut values = Vec::new();
+    let mut collect = |mut value: Ast, _| {
+        values.push(value.finite_bits().unwrap());
+        true
+    };
+    JOINT_SOURCE_VISITS.set(0);
+    PROJECT_DEFINITION_VISITS.set(0);
+    PROJECT_DEFINITION_REBUILDS.set(0);
+    JOINT_SOURCE_REBUILDS.set(0);
+    let stopped = stop_after_checks(100, || {
+        let result = solver.combined_values(&prefix, &Var(x), &mut collect);
+        (result, interrupted())
+    });
+    assert_eq!(stopped, (None, true));
+    assert_eq!(
+        (
+            JOINT_SOURCE_VISITS.get(),
+            PROJECT_DEFINITION_VISITS.get(),
+            PROJECT_DEFINITION_REBUILDS.get(),
+            JOINT_SOURCE_REBUILDS.get(),
+        ),
+        (1, 1, 0, 0)
+    );
+    assert!(values.is_empty());
+    assert_eq!(
+        solver.combined_values(&prefix, &Var(x), |mut value, _| {
+            values.push(value.finite_bits().unwrap());
+            true
+        }),
+        Some(())
+    );
+    assert_eq!(values, [bits64(1, 8), bits64(2, 8)]);
 }
 
 #[test]
