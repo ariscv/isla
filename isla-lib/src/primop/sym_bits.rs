@@ -273,8 +273,16 @@ fn require<B: BV>(condition: Term, operation: &str, solver: &mut Solver<B>, info
     }
     if (solver.no_smt() && solver.finite_domain_predicate(&condition) == Some(true))
         || solver.range_check_handled(&condition, info)
-        || solver.check_sat_with_for_range(&Exp::Not(Box::new(condition.clone())), info).is_unsat()?
     {
+        return Ok(());
+    }
+    if let Exp::Eq(left, right) = &condition {
+        if solver.prove_equal_bit_width(left, right) {
+            return Ok(());
+        }
+    }
+    let counterexample = Exp::Not(Box::new(condition.clone()));
+    if solver.check_sat_with_for_range(&counterexample, info).is_unsat()? {
         return Ok(());
     }
     if solver.check_sat_with_for_range(&condition, info).is_unsat()? {
