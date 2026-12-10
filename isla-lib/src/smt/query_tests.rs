@@ -756,10 +756,23 @@ fn flat_query_skips_lowering_above_ackermann_pair_limit() {
     in_default_process("flat_query_skips_lowering_above_ackermann_pair_limit", || {
         let ctx = Context::new(Config::new());
         let info = SourceLoc::unknown();
+        // 48 次符号读（1128 对 <= 4096）应走 sat_lowering 并返回 Sat。
         let mut solver = Solver::<B64>::new(&ctx);
         flat_query_prefix(&mut solver, info);
         let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
-        for i in 0..46u64 {
+        for i in 0..48u64 {
+            let idx = solver.declare_const(Ty::BitVec(8), info);
+            solver.assert_eq(Select(Box::new(Var(mem)), Box::new(Var(idx))), Bits64(B64::new(i, 8)));
+        }
+        let target = solver.declare_const(Ty::Bool, info);
+        assert_eq!(solver.check_sat_with(&Var(target), info), Sat);
+        assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
+
+        // 92 次符号读（4186 对 > 4096）应跳过 sat_lowering，走原生求解返回 Sat。
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        for i in 0..92u64 {
             let idx = solver.declare_const(Ty::BitVec(8), info);
             solver.assert_eq(Select(Box::new(Var(mem)), Box::new(Var(idx))), Bits64(B64::new(i, 8)));
         }
