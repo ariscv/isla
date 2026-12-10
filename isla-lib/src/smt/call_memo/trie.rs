@@ -68,6 +68,7 @@ impl<B: BV> CallKeys<B> {
         chains: &GuardChains,
         guard_chain: GuardChainId,
         entry: Entry<B>,
+        track_rollback: bool,
     ) {
         let key_id = self.key_id(hash, function, args).unwrap_or_else(|| {
             let bucket = CallKeyBucket { hash, function, args: args.to_vec(), root: TrieNode::default() };
@@ -86,12 +87,18 @@ impl<B: BV> CallKeys<B> {
         for guard in chains.path(guard_chain) {
             node = node.children.entry(guard).or_default();
         }
-        self.writes.push(WriteRecord { serial: entry.serial, key_id, guard_chain });
+        if track_rollback {
+            self.writes.push(WriteRecord { serial: entry.serial, key_id, guard_chain });
+        }
         node.entry = Some(Arc::new(entry));
     }
 }
 
 impl<B> CallKeys<B> {
+    pub(super) fn clear_writes(&mut self) {
+        self.writes.clear();
+    }
+
     pub(super) fn rollback(&mut self, serial: u64, chains: &GuardChains) {
         while self.writes.last().is_some_and(|write| write.serial > serial) {
             let write = self.writes.pop().unwrap();
@@ -138,7 +145,7 @@ impl<B> TrieNode<B> {
         let (mut edges, mut entries) = (0, 0);
         loop {
             if stopping() {
-                break;
+                return None;
             }
             if let Some(entry) = &node.entry {
                 #[cfg(test)]
@@ -150,28 +157,38 @@ impl<B> TrieNode<B> {
                 }
             }
             if node.children.len() <= covered.len() {
-                pending.extend(node.children.iter().filter_map(|(guard, child)| {
+                for (guard, child) in &node.children {
+                    if stopping() {
+                        return None;
+                    }
                     #[cfg(test)]
                     {
                         edges += 1;
                     }
-                    covered.contains_key(guard).then_some(child)
-                }));
+                    if covered.contains_key(guard) {
+                        pending.push(child);
+                    }
+                }
             } else {
-                pending.extend(covered.keys().filter_map(|guard| {
+                for guard in covered.keys() {
+                    if stopping() {
+                        return None;
+                    }
                     #[cfg(test)]
                     {
                         edges += 1;
                     }
-                    node.children.get(guard)
-                }));
+                    if let Some(child) = node.children.get(guard) {
+                        pending.push(child);
+                    }
+                }
             }
             let Some(next) = pending.pop() else { break };
             node = next;
         }
         #[cfg(test)]
         LOOKUP_COUNTS.set((edges, entries));
-        best
+        best.filter(|_| !stopping())
     }
 
     fn remove(&mut self, path: &[GuardId], serial: u64) {
@@ -208,6 +225,10 @@ impl<B> Drop for TrieNode<B> {
 
 #[cfg(test)]
 impl<B: BV> CallKeys<B> {
+    pub(super) fn writes_len(&self) -> usize {
+        self.writes.len()
+    }
+
     pub(super) fn root_children(&self, hash: u64, function: Name, args: &[Val<B>]) -> usize {
         let id = self.key_id(hash, function, args).unwrap();
         self.keys[id.0 as usize].as_ref().unwrap().root.children.len()
@@ -218,4 +239,47 @@ impl<B: BV> CallKeys<B> {
 thread_local! {
     // 每次查找实际检查的子边和条目数。
     pub(super) static LOOKUP_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+    use crate::executor::program_control::{interrupted, stop_after_checks};
+    use crate::smt::call_memo::guards::GuardInterner;
+    use crate::smt::smtlib::Exp;
+    use crate::smt::Sym;
+
+    #[test]
+    fn call_memo_interrupted_lookup_discards_the_old_entry() {
+        let entry = |serial| Entry::<B64> {
+            serial,
+            registers: Vec::new(),
+            lets: Vec::new(),
+            symbols: Vec::new(),
+            guarded_without_occurrences: false,
+            reads: Vec::new(),
+            has_relative_occurrences: false,
+            value: Val::Bool(false),
+        };
+        let mut guards = GuardInterner::default();
+        let [child, sibling, other, third, fourth] =
+            [0, 1, 2, 3, 4].map(|id| guards.intern(&Exp::Var(Sym::from_u32(id))));
+        let root = TrieNode {
+            entry: Some(Arc::new(entry(1))),
+            children: AHashMap::from([
+                (child, TrieNode { entry: Some(Arc::new(entry(2))), children: AHashMap::new() }),
+                (sibling, TrieNode::default()),
+            ]),
+        };
+        let visible = AHashMap::from([(child, 1)]);
+        assert_eq!(root.lookup(&visible, |_| true).unwrap().serial, 2);
+        let smaller_covered = AHashMap::from([(other, 1)]);
+        let smaller_children = AHashMap::from([(other, 1), (third, 1), (fourth, 1)]);
+        for (covered, checks) in [(&visible, 0), (&visible, 2), (&smaller_covered, 1), (&smaller_children, 1)] {
+            let (serial, stopped) =
+                stop_after_checks(checks, || (root.lookup(covered, |_| true).map(|entry| entry.serial), interrupted()));
+            assert_eq!((serial, stopped), (None, true));
+        }
+    }
 }

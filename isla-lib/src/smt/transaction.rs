@@ -1,5 +1,6 @@
 //! 求解器保存点及事务交付。日志共用一个缓冲，各层保存自己的起始偏移。
 use super::*;
+use call_memo::MemoMark;
 use finite_domain::BUFFERED;
 use std::borrow::{Borrow, Cow};
 use std::cell::OnceCell;
@@ -221,7 +222,7 @@ pub(super) struct SolverSavepoint<'ctx, B> {
     arm_error_prefix: OnceCell<Arc<TraceHead<B>>>,
     arm_error_blocks: RefCell<error_snapshot::SnapshotBlocks<B>>,
     pub(super) events_len: usize,
-    memo_mark: (u64, usize),
+    memo_mark: MemoMark,
     // 只表示不支持的操作；新层继承父层状态，普通断言不会置位。
     pub(super) invalid: bool,
     declaration_undo_len: usize,
@@ -483,7 +484,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         );
         assert_eq!(self.trace.head.len(), tx.head_len, "保存点期间不能改写已发布的迹");
         let mut savepoint = self.savepoints.pop().unwrap();
-        self.call_memo.rollback(savepoint.memo_mark);
         if savepoint.guard.is_some() {
             if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
                 self.sync_arm_entry_z3();
@@ -499,6 +499,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.pop_transaction_condition();
             self.transaction_choice_guards.pop().unwrap();
         }
+        self.call_memo.rollback(savepoint.memo_mark);
+        debug_assert_eq!(self.call_memo.active_depth(), self.transaction_conditions.len());
         self.clear_stashed_model();
         self.rewind_declarations(savepoint.declaration_undo_len);
         self.def_attrs = savepoint.def_attrs;
@@ -786,6 +788,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.last_committed_transaction = Some((savepoint.token, self.trace.head.len()));
             self.logical_arms.clear();
             self.rebase_deferred_assertions(0);
+            self.call_memo.commit_outermost();
         }
         self.knowledge.literal = complement;
         // 内层提交保留定义、带条件事件与统计；父层回滚仍可完整撤销。

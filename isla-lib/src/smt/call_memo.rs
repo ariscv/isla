@@ -9,6 +9,14 @@ use crate::register::RegisterBindings;
 use guards::{GuardChainId, GuardChains, GuardId, GuardInterner};
 use trie::CallKeys;
 
+pub(super) struct MemoMark {
+    serial: u64,
+    dependencies: usize,
+    clear_epoch: u64,
+    guards_len: usize,
+    chains_len: usize,
+}
+
 pub(super) struct Memo<B> {
     calls: CallKeys<B>,
     hasher: ahash::RandomState,
@@ -18,7 +26,9 @@ pub(super) struct Memo<B> {
     active_covered: ahash::AHashMap<GuardId, u32>,
     prefix: Arc<()>,
     serial: u64,
+    clear_epoch: u64,
     dependencies: Vec<Dependency<B>>,
+    dependency_base: usize,
     register_reads: ahash::AHashMap<(Name, u64), usize>,
     dependency_floor: usize,
     remote_dispatches: u64,
@@ -37,7 +47,9 @@ impl<B> Default for Memo<B> {
             active_covered: Default::default(),
             prefix: Arc::new(()),
             serial: 0,
+            clear_epoch: 0,
             dependencies: Vec::new(),
+            dependency_base: 0,
             register_reads: Default::default(),
             dependency_floor: 0,
             remote_dispatches: 0,
@@ -48,11 +60,18 @@ impl<B> Default for Memo<B> {
 }
 
 impl<B> Memo<B> {
-    pub(super) fn mark(&self) -> (u64, usize) {
-        (self.serial, self.dependencies.len())
+    pub(super) fn mark(&self) -> MemoMark {
+        MemoMark {
+            serial: self.serial,
+            dependencies: self.dependency_end(),
+            clear_epoch: self.clear_epoch,
+            guards_len: self.guards.len(),
+            chains_len: self.chains.len(),
+        }
     }
 
-    pub(super) fn rollback(&mut self, (serial, dependencies): (u64, usize)) {
+    pub(super) fn rollback(&mut self, mark: MemoMark) {
+        let dependencies = mark.dependencies.saturating_sub(self.dependency_base);
         while self.dependencies.len() > dependencies {
             if let Some(Dependency::Register(name, revision, previous)) = self.dependencies.pop() {
                 if let Some(index) = previous {
@@ -63,12 +82,22 @@ impl<B> Memo<B> {
             }
         }
         self.dependency_floor = self.dependency_floor.min(self.dependencies.len());
-        if self.serial != serial {
-            self.calls.rollback(serial, &self.chains);
+        if self.serial != mark.serial {
+            self.calls.rollback(mark.serial, &self.chains);
+        }
+        if self.clear_epoch == mark.clear_epoch {
+            debug_assert!((self.active_chain.0 as usize) <= mark.chains_len);
+            self.chains.truncate(mark.chains_len, &mut self.guards);
+            self.guards.truncate(mark.guards_len);
         }
     }
 
+    pub(super) fn commit_outermost(&mut self) {
+        self.calls.clear_writes();
+    }
+
     fn clear(&mut self, conditions: &[Exp<Sym>]) {
+        self.clear_epoch = self.clear_epoch.wrapping_add(1);
         self.calls = CallKeys::default();
         self.clear_dependencies();
         self.prefix = Arc::new(());
@@ -81,13 +110,14 @@ impl<B> Memo<B> {
         }
     }
 
-    fn active_depth(&self) -> usize {
+    pub(super) fn active_depth(&self) -> usize {
         self.chains.depth(self.active_chain) as usize
     }
 
     fn push_guard(&mut self, condition: &Exp<Sym>) {
-        let guard = self.guards.intern_root(condition);
+        let guard = self.guards.intern(condition);
         self.active_chain = self.chains.intern(self.active_chain, guard);
+        self.guards.retain_root_exp(guard, self.active_chain, condition);
         self.guards.for_each_covered(guard, |id| {
             let count = self.active_covered.entry(id).or_insert(0);
             *count = count.checked_add(1).expect("活动守卫覆盖计数溢出");
@@ -109,7 +139,13 @@ impl<B> Memo<B> {
         });
     }
 
+    fn dependency_end(&self) -> usize {
+        self.dependency_base.checked_add(self.dependencies.len()).expect("调用备忘录依赖位置溢出")
+    }
+
     fn clear_dependencies(&mut self) {
+        // 保持活动保存点的依赖位置有效，清空后写入的依赖必须能继续回滚。
+        self.dependency_base = self.dependency_end();
         self.dependencies.clear();
         self.register_reads.clear();
         self.dependency_floor = 0;
@@ -134,6 +170,7 @@ pub(crate) struct Capture<B> {
     function: Name,
     args: Vec<Val<B>>,
     guard_chain: GuardChainId,
+    guard_chain_generation: u32,
     trace_checkpoint: usize,
     transaction: Option<SolverTransaction>,
     event_start: usize,
@@ -297,6 +334,7 @@ impl<B: BV> Solver<'_, B> {
             function,
             args: args.to_vec(),
             guard_chain: self.call_memo.active_chain,
+            guard_chain_generation: self.call_memo.chains.generation(self.call_memo.active_chain),
             trace_checkpoint: self.trace.checkpoints,
             transaction,
             event_start: if transaction.is_some() { self.transaction_events.len() } else { head_len(&self.trace) },
@@ -320,6 +358,7 @@ impl<B: BV> Solver<'_, B> {
             || capture.transaction != self.savepoints.first().map(|saved| saved.token)
             || capture.arm != self.current_logical_arm()
             || capture.guard_chain != self.call_memo.active_chain
+            || capture.guard_chain_generation != self.call_memo.chains.generation(self.call_memo.active_chain)
         {
             return;
         }
@@ -513,6 +552,7 @@ impl<B: BV> Solver<'_, B> {
             &self.call_memo.chains,
             capture.guard_chain,
             entry,
+            capture.transaction.is_some(),
         );
     }
 }
@@ -699,6 +739,133 @@ mod tests {
             solver.rollback_transaction(tx);
             assert_eq!(hit(solver, other), None);
         });
+    }
+
+    #[test]
+    fn call_memo_rollback_truncates_guards_with_and_without_writes() {
+        let function = Name::from_u32(520);
+        let context = context();
+        let mut solver = Solver::new(&context);
+        declare(&mut solver, 6);
+        let outer = solver.start_transaction_with_guard(Some(and(var(0), var(1))));
+        let sizes = |solver: &Solver<B64>| (solver.call_memo.guards.sizes(), solver.call_memo.chains.sizes());
+        assert_eq!(sizes(&solver), ((3, 3, 1), (1, 1)));
+        for write in [false, true] {
+            let tx = solver.start_transaction_with_guard(Some(and(var(2), var(3))));
+            solver.with_transaction_condition(&var(0), |solver| {
+                solver.with_transaction_condition(&var(4), |solver| {
+                    if write {
+                        save(solver, function, 5);
+                        assert_eq!(hit(solver, function), Some(value(5)));
+                    }
+                    assert_eq!(sizes(solver), ((7, 7, 4), (4, 4)));
+                });
+            });
+            solver.rollback_transaction(tx);
+            assert_eq!(sizes(&solver), ((3, 3, 1), (1, 1)));
+            assert_eq!(solver.call_memo.active_depth(), 1);
+            assert_eq!(solver.call_memo.active_covered.len(), 3);
+            assert!(solver.call_memo.active_covered.values().all(|&count| count == 1));
+        }
+        let tx = solver.start_transaction_with_guard(Some(and(var(2), var(3))));
+        solver.with_transaction_condition(&var(0), |solver| {
+            solver.with_transaction_condition(&var(4), |solver| assert_eq!(hit(solver, function), None));
+        });
+        solver.rollback_transaction(tx);
+        solver.rollback_transaction(outer);
+        assert_eq!(sizes(&solver), ((0, 0, 0), (0, 0)));
+    }
+
+    #[test]
+    fn call_memo_clear_before_rollback_preserves_rebuilt_active_chain() {
+        let [function, other] = [520, 521].map(Name::from_u32);
+        let context = context();
+        let mut solver = Solver::new(&context);
+        declare(&mut solver, 5);
+        let tx = solver.start_transaction_with_guard(Some(var(0)));
+        solver.with_transaction_condition(&and(var(1), var(2)), |_| {});
+        let inner = solver.start_transaction_with_guard(Some(var(3)));
+        save(&mut solver, function, 4);
+        solver.clear_call_memo();
+        assert_eq!(solver.call_memo.active_depth(), 2);
+        assert_eq!(solver.transaction_conditions.len(), 2);
+        save(&mut solver, other, 4);
+        assert_eq!(hit(&mut solver, other), Some(value(4)));
+        solver.rollback_transaction(inner);
+        assert_eq!(solver.call_memo.active_depth(), 1);
+        assert_eq!(solver.transaction_conditions, [var(0)]);
+        assert_eq!(solver.call_memo.guards.sizes(), (2, 2, 2));
+        assert_eq!(solver.call_memo.chains.sizes(), (2, 2));
+        solver.with_transaction_condition(&var(3), |solver| {
+            assert_eq!(hit(solver, function), None);
+            assert_eq!(hit(solver, other), None);
+        });
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.call_memo.active_depth(), 0);
+        assert_eq!(solver.transaction_conditions.len(), 0);
+    }
+
+    #[test]
+    fn call_memo_reused_chain_id_cannot_revive_a_rolled_back_capture() {
+        let function = Name::from_u32(520);
+        let context = context();
+        let mut solver = Solver::new(&context);
+        declare(&mut solver, 3);
+        solver.start_transaction();
+        let tx = solver.start_transaction_with_guard(Some(var(0)));
+        let capture = begin(&mut solver, function).err().unwrap();
+        solver.rollback_transaction(tx);
+        let sibling = solver.start_transaction_with_guard(Some(var(1)));
+        solver.finish_readonly_call(&capture, &value(2), true);
+        assert_eq!(hit(&mut solver, function), None);
+        solver.rollback_transaction(sibling);
+    }
+
+    #[test]
+    fn call_memo_rollback_discards_dependencies_recorded_after_the_log_was_cleared() {
+        let [function, other, register] = [520, 521, 522].map(Name::from_u32);
+        let context = context();
+        let mut solver = Solver::new(&context);
+        declare(&mut solver, 1);
+        solver.start_transaction();
+        let first = begin(&mut solver, function).err().unwrap();
+        solver.record_memo_register(register, Some(1));
+        assert_eq!(solver.call_memo.dependencies.len(), 1);
+        let tx = solver.start_transaction();
+        solver.finish_readonly_call(&first, &value(0), false);
+        drop(first);
+        assert_eq!(solver.call_memo.dependencies.len(), 0);
+        let second = begin(&mut solver, other).err().unwrap();
+        solver.with_transaction_condition(&var(0), |solver| {
+            solver.record_memo_untraced_read(register, &[], None);
+        });
+        assert_eq!(solver.call_memo.dependencies.len(), 1);
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.call_memo.dependencies.len(), 0);
+        solver.finish_readonly_call(&second, &value(0), true);
+    }
+
+    #[test]
+    fn call_memo_keeps_write_records_until_outermost_commit() {
+        let [outside, outer, inner] = [520, 521, 522].map(Name::from_u32);
+        let context = context();
+        let mut solver = Solver::new(&context);
+        declare(&mut solver, 3);
+        save(&mut solver, outside, 0);
+        assert_eq!(solver.call_memo.calls.writes_len(), 0);
+        solver.start_transaction();
+        save(&mut solver, outer, 1);
+        assert_eq!(solver.call_memo.calls.writes_len(), 1);
+        solver.start_transaction();
+        save(&mut solver, inner, 2);
+        assert_eq!(solver.call_memo.calls.writes_len(), 2);
+        solver.commit_transaction();
+        assert_eq!(solver.call_memo.calls.writes_len(), 2);
+        solver.commit_transaction();
+        assert_eq!(solver.call_memo.calls.writes_len(), 0);
+        assert_eq!(hit(&mut solver, outside), Some(value(0)));
+        assert_eq!(hit(&mut solver, outer), Some(value(1)));
+        assert_eq!(hit(&mut solver, inner), Some(value(2)));
     }
 
     #[test]

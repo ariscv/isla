@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ahash::{AHashMap, AHashSet};
 
 use crate::bitvector::b64::B64;
@@ -33,45 +35,67 @@ macro_rules! guard_keys {
 expression_variants!(guard_keys [], Sym, Sym, EnumMember);
 
 struct GuardNode {
+    key: Arc<GuardKey>,
     and_children: Option<(GuardId, GuardId)>,
-    root_exp: Option<Exp<Sym>>,
+    root_exp: Option<(GuardChainId, Exp<Sym>)>,
 }
 
 #[derive(Default)]
 pub(super) struct GuardInterner {
-    ids: AHashMap<GuardKey, GuardId>,
+    ids: AHashMap<Arc<GuardKey>, GuardId>,
     nodes: Vec<GuardNode>,
     #[cfg(test)]
     pub(super) visits: usize,
 }
 
 impl GuardInterner {
-    pub(super) fn intern_root(&mut self, exp: &Exp<Sym>) -> GuardId {
-        let root = exp
-            .try_fold(|node, children| {
-                #[cfg(test)]
-                {
-                    self.visits += 1;
-                }
-                let key = GuardKey::new(node, children);
-                let and_children = match key {
-                    GuardKey::And(left, right) => Some((left, right)),
-                    _ => None,
-                };
-                let id = *self.ids.entry(key).or_insert_with(|| {
-                    let id = GuardId(self.nodes.len().try_into().expect("守卫 ID 溢出"));
-                    self.nodes.push(GuardNode { and_children, root_exp: None });
-                    id
-                });
-                Ok::<_, std::convert::Infallible>(id)
-            })
-            .unwrap();
-        self.nodes[root.0 as usize].root_exp.get_or_insert_with(|| exp.clone());
-        root
+    #[cfg(test)]
+    pub(super) fn sizes(&self) -> (usize, usize, usize) {
+        (self.nodes.len(), self.ids.len(), self.nodes.iter().filter(|node| node.root_exp.is_some()).count())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(super) fn intern(&mut self, exp: &Exp<Sym>) -> GuardId {
+        exp.try_fold(|node, children| {
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
+            let key = GuardKey::new(node, children);
+            if let Some(&id) = self.ids.get(&key) {
+                return Ok(id);
+            }
+            let and_children = match key {
+                GuardKey::And(left, right) => Some((left, right)),
+                _ => None,
+            };
+            let id = GuardId(self.nodes.len().try_into().expect("守卫 ID 溢出"));
+            let key = Arc::new(key);
+            self.ids.insert(Arc::clone(&key), id);
+            self.nodes.push(GuardNode { key, and_children, root_exp: None });
+            Ok::<_, std::convert::Infallible>(id)
+        })
+        .unwrap()
+    }
+
+    pub(super) fn retain_root_exp(&mut self, guard: GuardId, chain: GuardChainId, exp: &Exp<Sym>) {
+        self.nodes[guard.0 as usize].root_exp.get_or_insert_with(|| (chain, exp.clone()));
+    }
+
+    pub(super) fn truncate(&mut self, len: usize) {
+        debug_assert!(len <= self.nodes.len());
+        while self.nodes.len() > len {
+            let node = self.nodes.pop().unwrap();
+            assert_eq!(self.ids.remove(&node.key), Some(GuardId(self.nodes.len().try_into().unwrap())));
+        }
     }
 
     pub(super) fn root_exp(&self, guard: GuardId) -> &Exp<Sym> {
-        self.nodes[guard.0 as usize].root_exp.as_ref().expect("守卫链只能引用已压入的顶层守卫")
+        let (_, exp) = self.nodes[guard.0 as usize].root_exp.as_ref().expect("守卫链只能引用已压入的顶层守卫");
+        exp
     }
 
     pub(super) fn for_each_covered(&self, root: GuardId, mut visit: impl FnMut(GuardId)) {
@@ -91,7 +115,7 @@ impl GuardInterner {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct GuardChainId(u32);
+pub(super) struct GuardChainId(pub(super) u32);
 
 impl GuardChainId {
     pub(super) const EMPTY: Self = Self(0);
@@ -101,22 +125,59 @@ pub(super) struct GuardChainNode {
     pub(super) parent: GuardChainId,
     pub(super) guard: GuardId,
     depth: u32,
+    generation: u32,
 }
 
 #[derive(Default)]
 pub(super) struct GuardChains {
     ids: AHashMap<(GuardChainId, GuardId), GuardChainId>,
     nodes: Vec<GuardChainNode>,
+    generation: u32,
 }
 
 impl GuardChains {
+    #[cfg(test)]
+    pub(super) fn sizes(&self) -> (usize, usize) {
+        (self.nodes.len(), self.ids.len())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub(super) fn intern(&mut self, parent: GuardChainId, guard: GuardId) -> GuardChainId {
         let depth = self.depth(parent).checked_add(1).expect("守卫链深度溢出");
         *self.ids.entry((parent, guard)).or_insert_with(|| {
             let id = u32::try_from(self.nodes.len() + 1).expect("守卫链 ID 溢出");
-            self.nodes.push(GuardChainNode { parent, guard, depth });
+            self.nodes.push(GuardChainNode { parent, guard, depth, generation: self.generation });
             GuardChainId(id)
         })
+    }
+
+    pub(super) fn truncate(&mut self, len: usize, guards: &mut GuardInterner) {
+        debug_assert!(len <= self.nodes.len());
+        if self.nodes.len() > len {
+            // 保留链的代次稳定，已删除链的编号可在新代次复用。
+            self.generation = self.generation.checked_add(1).expect("守卫链代次溢出");
+        }
+        while self.nodes.len() > len {
+            let node = self.nodes.pop().unwrap();
+            let id = self.ids.remove(&(node.parent, node.guard)).expect("截断的守卫链必须在索引中");
+            debug_assert_eq!(id.0 as usize, self.nodes.len() + 1);
+            // 已驻留的子表达式也可能在保存点内首次成为顶层守卫。
+            let root_exp = &mut guards.nodes[node.guard.0 as usize].root_exp;
+            if root_exp.as_ref().is_some_and(|(owner, _)| *owner == id) {
+                *root_exp = None;
+            }
+        }
+    }
+
+    pub(super) fn generation(&self, id: GuardChainId) -> u32 {
+        if id == GuardChainId::EMPTY {
+            0
+        } else {
+            self.node(id).generation
+        }
     }
 
     pub(super) fn node(&self, id: GuardChainId) -> &GuardChainNode {
