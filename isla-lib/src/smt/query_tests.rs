@@ -720,6 +720,33 @@ fn flat_query_leaves_small_array_and_quantified_queries_on_the_existing_path() {
 }
 
 #[test]
+fn flat_query_lowers_large_free_bv_array_select_queries() {
+    in_default_process("flat_query_lowers_large_free_bv_array_select_queries", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        let addr = solver.declare_const(Ty::BitVec(8), info);
+        let val = solver.declare_const(Ty::BitVec(8), info);
+        solver.assert_eq(Select(Box::new(Var(mem)), Box::new(Var(addr))), Var(val));
+        let target = Eq(Box::new(Var(val)), Box::new(Bits64(B64::new(0x5a, 8))));
+        assert_eq!(solver.check_sat_with(&target, info), Sat);
+        assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
+        let mut model = Model::new(&solver);
+        assert_eq!(model.get_var(val).unwrap().unwrap_exp(), Bits64(B64::new(0x5a, 8)));
+        drop(model);
+
+        let unsat_target = And(
+            Box::new(Eq(Box::new(Var(val)), Box::new(Bits64(B64::new(0x5a, 8))))),
+            Box::new(Eq(Box::new(Var(val)), Box::new(Bits64(B64::new(0xa5, 8))))),
+        );
+        assert_eq!(solver.check_sat_with(&unsat_target, info), Unsat);
+        assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
+    });
+}
+
+#[test]
 fn small_boolean_proof_reuses_incremental_solver_with_large_prefix() {
     in_default_process("small_boolean_proof_reuses_incremental_solver_with_large_prefix", || {
         let ctx = Context::new(Config::new());

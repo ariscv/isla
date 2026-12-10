@@ -696,7 +696,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let (mut complete, _) = self.region_query_complete(assumptions, None);
         complete.extend(derived.iter().map(|ast| ast.z3_ast));
         let ctx = self.ctx.z3_ctx;
-        let Some((nodes, enum_ite)) = (unsafe { sat_lowering_fragment(self.ctx, &complete, false) }) else {
+        let Some((nodes, enum_ite)) = (unsafe { sat_lowering_fragment(self.ctx, &complete, true) }) else {
             return Ok(None);
         };
         if nodes < MIN_DAG_NODES {
@@ -805,7 +805,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if stopping() {
             return Err(SmtError::ProgramStopped);
         }
-        Ok(Some(FlatQuery::Complete(self.query_from_assertions(&complete))))
+        let solver = {
+            let _setup = WorkTimer::start(WorkKind::QuerySetup);
+            unsafe {
+                let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
+                set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
+                QuerySolver::with_assertions(self.ctx, z3_solver, &complete)
+            }
+        };
+        Ok(Some(FlatQuery::Complete(solver)))
     }
 
     pub(super) fn query_solver(
