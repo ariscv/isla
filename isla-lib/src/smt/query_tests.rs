@@ -728,21 +728,44 @@ fn flat_query_lowers_large_free_bv_array_select_queries() {
         flat_query_prefix(&mut solver, info);
         let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
         let addr = solver.declare_const(Ty::BitVec(8), info);
-        let val = solver.declare_const(Ty::BitVec(8), info);
-        solver.assert_eq(Select(Box::new(Var(mem)), Box::new(Var(addr))), Var(val));
-        let target = Eq(Box::new(Var(val)), Box::new(Bits64(B64::new(0x5a, 8))));
+        let addr2 = solver.declare_const(Ty::BitVec(8), info);
+        let read1 = Select(Box::new(Var(mem)), Box::new(Var(addr)));
+        let read2 = Select(Box::new(Var(mem)), Box::new(Var(addr2)));
+        let target = Eq(Box::new(read1.clone()), Box::new(Bits64(B64::new(0x5a, 8))));
         assert_eq!(solver.check_sat_with(&target, info), Sat);
         assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
         let mut model = Model::new(&solver);
-        assert_eq!(model.get_var(val).unwrap().unwrap_exp(), Bits64(B64::new(0x5a, 8)));
+        assert_eq!(model.get_exp(&read1).unwrap().unwrap_exp(), Bits64(B64::new(0x5a, 8)));
         drop(model);
 
+        // 同一数组、相等地址、不同读值必须判定为 Unsat。
         let unsat_target = And(
-            Box::new(Eq(Box::new(Var(val)), Box::new(Bits64(B64::new(0x5a, 8))))),
-            Box::new(Eq(Box::new(Var(val)), Box::new(Bits64(B64::new(0xa5, 8))))),
+            Box::new(Eq(Box::new(Var(addr)), Box::new(Var(addr2)))),
+            Box::new(And(
+                Box::new(Eq(Box::new(read1), Box::new(Bits64(B64::new(0x5a, 8))))),
+                Box::new(Eq(Box::new(read2), Box::new(Bits64(B64::new(0xa5, 8))))),
+            )),
         );
         assert_eq!(solver.check_sat_with(&unsat_target, info), Unsat);
         assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
+    });
+}
+
+#[test]
+fn flat_query_skips_lowering_above_ackermann_pair_limit() {
+    in_default_process("flat_query_skips_lowering_above_ackermann_pair_limit", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        for i in 0..46u64 {
+            let idx = solver.declare_const(Ty::BitVec(8), info);
+            solver.assert_eq(Select(Box::new(Var(mem)), Box::new(Var(idx))), Bits64(B64::new(i, 8)));
+        }
+        let target = solver.declare_const(Ty::Bool, info);
+        assert_eq!(solver.check_sat_with(&Var(target), info), Sat);
+        assert_eq!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
     });
 }
 
