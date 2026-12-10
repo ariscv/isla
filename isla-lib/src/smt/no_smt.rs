@@ -149,6 +149,42 @@ impl<B: BV> Solver<'_, B> {
         Some((range.min, range.max))
     }
 
+    /// 共享常量选择的两条位宽可按偏移判等，前提是符号扩展前的偏移不会回绕。
+    pub(crate) fn prove_equal_bit_width(&mut self, left: &Exp<Sym>, right: &Exp<Sym>) -> bool {
+        let prove = || {
+            let (left, left_outer) = self.translate_exp(left).split_constant_offset()?;
+            let (right, right_outer) = self.translate_exp(right).split_constant_offset()?;
+            let left = left.syntactic_sign_extension_base()?;
+            let right = right.syntactic_sign_extension_base()?;
+            let (left, left_inner) = left.split_constant_offset()?;
+            let (right, right_inner) = right.split_constant_offset()?;
+            if left.z3_ast != right.z3_ast || !left.rewrite_kind(DeclKind::ITE) {
+                return None;
+            }
+
+            // 只读取共享选择的常量值臂，无需求守卫的取值，也不展开其他符号运算。
+            let z3 = self.ctx.z3_ctx;
+            let width = unsafe { bv_width(z3, left.z3_ast) }?;
+            let [_, yes, no]: [_; 3] = left.rewrite_args().try_into().ok().expect("条件选择有三个操作数");
+            let yes = unsafe { bitvector_numeral_u128(z3, yes.z3_ast) }?;
+            let no = unsafe { bitvector_numeral_u128(z3, no.z3_ast) }?;
+            let (yes, no) = (signed_bits(yes, width), signed_bits(no, width));
+            let signed_max = i128::MAX >> (128 - width);
+            let min = yes.min(no).checked_add(left_inner.min(right_inner))?;
+            let max = yes.max(no).checked_add(left_inner.max(right_inner))?;
+            Some(
+                min >= !signed_max
+                    && max <= signed_max
+                    && left_inner.wrapping_add(left_outer) == right_inner.wrapping_add(right_outer),
+            )
+        };
+        if prove() != Some(true) {
+            return false;
+        }
+        self.record_check_result(&Unsat, self.z3_solver);
+        true
+    }
+
     pub(crate) fn structural_scalar(&mut self, sym: Sym, ty: &crate::ir::Ty<Name>) -> Option<Val<B>> {
         if matches!(ty, crate::ir::Ty::Bool) {
             return self.structural_bool(&Exp::Var(sym)).map(Val::Bool);
@@ -176,12 +212,12 @@ impl<B: BV> Solver<'_, B> {
         ast.simplify();
         let bits = unsafe { bitvector_numeral_u128(self.ctx.z3_ctx, ast.z3_ast)? };
         let width = self.length(sym)?;
-        if width == 128 {
-            Some(bits as i128)
-        } else {
-            Some(((bits << (128 - width)) as i128) >> (128 - width))
-        }
+        Some(signed_bits(bits, width))
     }
+}
+
+fn signed_bits(bits: u128, width: u32) -> i128 {
+    ((bits << (128 - width)) as i128) >> (128 - width)
 }
 
 type StructuralBoolKey = (Z3_ast, bool);
@@ -240,6 +276,48 @@ fn release_cached_asts(z3: Z3_context, input: Z3_ast, output: Z3_ast) {
 }
 
 impl<'ctx> Ast<'ctx> {
+    fn syntactic_sign_extension_base(&self) -> Option<Self> {
+        let z3 = self.ctx.z3_ctx;
+        unsafe {
+            let (base, repeated) = rewrite::sign_extension_base(z3, self.z3_ast)?;
+            if let Some(repeated) = repeated {
+                let high = rewrite::bitvector_width(z3, base) - 1;
+                if rewrite::extract_bitfield(z3, repeated) != Some((base, high, high)) {
+                    return None;
+                }
+            }
+            Z3_inc_ref(z3, base);
+            Some(Self { ctx: self.ctx, z3_ast: base })
+        }
+    }
+
+    /// 位向量加减常量可按模累积。遇到第二个符号加数时停止判定。
+    fn split_constant_offset(mut self) -> Option<(Self, i128)> {
+        let z3 = self.ctx.z3_ctx;
+        let width = unsafe { bv_width(z3, self.z3_ast) }.filter(|&width| width <= 128)?;
+        let mut offset = 0u128;
+        while !crate::executor::program_control::stopping() {
+            if self.rewrite_kind(DeclKind::BADD) {
+                let mut base = None;
+                for arg in self.rewrite_args() {
+                    if let Some(value) = unsafe { bitvector_numeral_u128(z3, arg.z3_ast) } {
+                        offset = offset.wrapping_add(value);
+                    } else if base.replace(arg).is_some() {
+                        return None;
+                    }
+                }
+                self = base?;
+            } else if self.rewrite_kind(DeclKind::BSUB) {
+                let [base, subtrahend]: [_; 2] = self.rewrite_args().try_into().ok().expect("位向量减法有两个操作数");
+                offset = offset.wrapping_sub(unsafe { bitvector_numeral_u128(z3, subtrahend.z3_ast) }?);
+                self = base;
+            } else {
+                return Some((self, signed_bits(offset, width)));
+            }
+        }
+        None
+    }
+
     pub(super) fn structural_bool(&mut self) -> Option<bool> {
         #[cfg(test)]
         finite_domain::STRUCTURAL_BOOLS.set(finite_domain::STRUCTURAL_BOOLS.get() + 1);
@@ -431,7 +509,7 @@ unsafe fn bitvector_range_with(
             continue;
         }
         if let Some(value) = bitvector_numeral_u128(z3, ast) {
-            let signed = ((value << (128 - width)) as i128) >> (128 - width);
+            let signed = signed_bits(value, width);
             bounds.insert(ast, Some(with_signed((signed, signed))));
             continue;
         }

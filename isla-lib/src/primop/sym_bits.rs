@@ -276,12 +276,13 @@ fn require<B: BV>(condition: Term, operation: &str, solver: &mut Solver<B>, info
     {
         return Ok(());
     }
-    // 位宽由同一组输入派生时，联合枚举可直接排除不等宽，无需查询完整路径。
-    let equal_width = matches!(&condition, Exp::Eq(..));
+    if let Exp::Eq(left, right) = &condition {
+        if solver.prove_equal_bit_width(left, right) {
+            return Ok(());
+        }
+    }
     let counterexample = Exp::Not(Box::new(condition.clone()));
-    if (equal_width && solver.finite_domain_predicate_impossible(&counterexample))
-        || solver.check_sat_with_for_range(&counterexample, info).is_unsat()?
-    {
+    if solver.check_sat_with_for_range(&counterexample, info).is_unsat()? {
         return Ok(());
     }
     if solver.check_sat_with_for_range(&condition, info).is_unsat()? {

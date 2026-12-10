@@ -1037,7 +1037,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.visit_combined_values(prefix, exp, false, accept).map(|_| ())
     }
 
-    pub(crate) fn finite_domain_predicate_impossible(&self, exp: &Formula) -> bool {
+    pub(in crate::smt) fn finite_domain_predicate_impossible(&self, exp: &Formula) -> bool {
         let Some(prefix) = PathConditions::new(self) else { return false };
         self.visit_combined_values(&prefix, exp, true, |_, _| false) == Some(true)
     }

@@ -662,18 +662,89 @@ fn bitwise_and_proves_equal_computed_widths_without_checking_the_path() -> Resul
         subrange_internal(Val::Bits(B64::new(0b10110100, 16)), Val::Symbolic(hi), Val::I128(2), &mut solver, info)?;
     let right = zero_extend(Val::Bits(B64::zeros(2)), Val::Symbolic(other_len), &mut solver, info)?;
     let right = not_bits(right, &mut solver, info)?;
-    let before = crate::smt::test_query_count();
-    let result = and_bits(left.clone(), right, &mut solver, info)?;
-    assert_eq!(crate::smt::test_query_count() - before, 0);
+    solver.assert(binary(Exp::Bvslt, Exp::Var(other_len), int(12)));
+    for state in [(false, 1), (true, 0)] {
+        if state.0 {
+            assert_eq!(solver.check_sat(info), SmtResult::Sat);
+        }
+        assert_eq!((solver.last_check_was_sat(), solver.asserts_since_check()), state);
+        let before = crate::smt::test_query_count();
+        let result = and_bits(left.clone(), right.clone(), &mut solver, info)?;
+        assert_eq!(crate::smt::test_query_count() - before, 0);
+        assert_eq!((solver.last_check_was_sat(), solver.asserts_since_check()), (false, 0));
 
-    for (guard, width) in [(true, 6), (false, 11)] {
-        let transaction = solver.start_transaction_with_guard(Some(binary(Exp::Eq, Exp::Var(short), Exp::Bool(guard))));
-        solver.assert_test_bitvector(&result, B64::new(0b101101, width));
-        solver.rollback_transaction(transaction);
+        for (guard, width) in [(true, 6), (false, 11)] {
+            let transaction =
+                solver.start_transaction_with_guard(Some(binary(Exp::Eq, Exp::Var(short), Exp::Bool(guard))));
+            solver.assert_test_bitvector(&result, B64::new(0b101101, width));
+            solver.rollback_transaction(transaction);
+        }
     }
 
     let mismatch = solver.define_const(signed(offset(1)), info);
     let mismatch = zeros(Val::Symbolic(mismatch), &mut solver, info)?;
     assert!(matches!(and_bits(left, mismatch, &mut solver, info), Err(ExecError::Type(_, _))));
+    Ok(())
+}
+
+#[test]
+fn width_equality_checks_signed_wraparound_before_extension() -> Result<(), ExecError> {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::width_equality_checks_signed_wraparound_before_extension"
+    )) {
+        return Ok(());
+    }
+    configure_tastic(Tactic::Default);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let wraps = solver.declare_const(Ty::Bool, info);
+    let size = solver.define_const(choose(Exp::Var(wraps), bits64(127, 8), bits64(126, 8)), info);
+    let signed = |term| Exp::SignExtend(120, Box::new(term));
+    let left = binary(Exp::Bvadd, signed(Exp::Var(size)), int(1));
+    let right = signed(binary(Exp::Bvadd, Exp::Var(size), bits64(1, 8)));
+    let Err(ExecError::RetryCondition(equal, _)) = require(binary(Exp::Eq, left, right), "and_bits", &mut solver, info)
+    else {
+        panic!("只有未回绕的臂等宽，必须按条件重试");
+    };
+    assert_eq!(solver.check_sat_with(&binary(Exp::Eq, equal, Exp::Var(wraps)), info), SmtResult::Unsat);
+    Ok(())
+}
+
+#[test]
+fn bitwise_and_uses_range_query_for_independent_width_inputs() -> Result<(), ExecError> {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::bitwise_and_uses_range_query_for_independent_width_inputs"
+    )) {
+        return Ok(());
+    }
+    configure_tastic(Tactic::Default);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let mut size = bits64(8, 64);
+    for _ in 0..16 {
+        let guard = solver.declare_const(Ty::Bool, info);
+        let increment = choose(Exp::Var(guard), bits64(1, 64), bits64(0, 64));
+        size = Exp::Var(solver.define_const(binary(Exp::Bvadd, size, increment), info));
+    }
+    let signed_offset = |n| Exp::SignExtend(64, Box::new(binary(Exp::Bvsub, size.clone(), bits64(n, 64))));
+    let len = solver.define_const(binary(Exp::Bvsub, signed_offset(1), int(1)), info);
+    let other_len = solver.define_const(signed_offset(2), info);
+    let cap = 22;
+    let data = solver.define_bitvector(bits64(0b101101, cap), info);
+    let left = Val::SymBits { data, len, cap };
+    let data = solver.define_bitvector(low_mask(cap, Exp::Var(other_len)), info);
+    let right = Val::SymBits { data, len: other_len, cap };
+    let before = crate::smt::test_query_count();
+    let result = and_bits(left, right, &mut solver, info)?;
+    assert_eq!(crate::smt::test_query_count() - before, 1);
+    let Val::SymBits { data, len, cap } = result else { panic!("结果必须保留符号位宽") };
+    assert_eq!(cap, 22);
+    let different_width = binary(Exp::Neq, Exp::Var(len), Exp::Var(other_len));
+    let different_data = binary(Exp::Neq, Exp::Var(data), bits64(0b101101, cap));
+    assert_eq!(solver.check_sat_with(&binary(Exp::Or, different_width, different_data), info), SmtResult::Unsat);
     Ok(())
 }
