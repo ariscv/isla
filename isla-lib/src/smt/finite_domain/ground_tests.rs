@@ -47,7 +47,7 @@ fn shallow_fold_preserves_literal_widths_and_exact_ast_results() {
         truth.ite(&composite, &two),
         symbol.mk_bvadd(&one),
         composite.mk_bvadd(&one),
-        two.mk_bvudiv(&one),
+        two.mk_bvudiv(&Ast::mk_bv_u64(&ctx, 8, 3)),
     ] {
         assert!(fold_shallow(&input).is_none());
     }
@@ -356,7 +356,7 @@ fn ground_assertions_decline_unknowns_and_keep_the_z3_result() {
     let mut solver = Solver::<B64>::new(&ctx);
     let x = solver.declare_bitvector(8, SourceLoc::unknown());
     let condition = Eq(Box::new(Var(x)), Box::new(bits64(2, 8)));
-    let division = Eq(Box::new(Bvudiv(Box::new(Var(x)), Box::new(bits64(1, 8)))), Box::new(bits64(2, 8)));
+    let division = Eq(Box::new(Bvudiv(Box::new(Var(x)), Box::new(bits64(3, 8)))), Box::new(bits64(0, 8)));
     assert_eq!(eval_assertion(&condition, |_| None, |_| None), None);
     let bits = bits64(2, 8);
     assert_eq!(eval_assertion(&division, |sym| (sym == x).then_some(&bits), |_| None), None);
