@@ -362,7 +362,11 @@ fn ground_assertions_decline_unknowns_and_keep_the_z3_result() {
     assert_eq!(eval_assertion(&division, |sym| (sym == x).then_some(&bits), |_| None), None);
     let anchor = solver.translate_exp(&Var(x));
     let value = Ast::mk_bv_u64(&ctx, 8, 2);
-    let original = solver.translate_exp(&division);
+    // 构造原生除法，以覆盖求值器尚未处理的运算。
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let quotient = unsafe { witness_shadow::owned_ast(&ctx, Z3_mk_bvudiv(ctx.z3_ctx, anchor.z3_ast, one.z3_ast)) };
+    let original = quotient.mk_eq(&two);
     assert_eq!(AstEvaluator::new(&ctx).evaluate(original.z3_ast, &[(anchor.z3_ast, value.z3_ast)]), None);
     assert_eq!(original.substitute(&anchor, &value).unwrap().structural_bool(), Some(true));
 }
