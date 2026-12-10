@@ -638,3 +638,42 @@ fn fill_capacity_from_a_scaled_signed_field_preserves_each_width() -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn bitwise_and_proves_equal_computed_widths_without_checking_the_path() -> Result<(), ExecError> {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::bitwise_and_proves_equal_computed_widths_without_checking_the_path"
+    )) {
+        return Ok(());
+    }
+    configure_tastic(Tactic::Default);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let short = solver.declare_const(Ty::Bool, info);
+    let size = solver.define_const(choose(Exp::Var(short), bits64(8, 64), bits64(13, 64)), info);
+    let offset = |n| binary(Exp::Bvsub, Exp::Var(size), bits64(n, 64));
+    let signed = |term| Exp::SignExtend(64, Box::new(term));
+    let hi = solver.define_const(signed(offset(1)), info);
+    let other_len = solver.define_const(signed(offset(2)), info);
+
+    let left =
+        subrange_internal(Val::Bits(B64::new(0b10110100, 16)), Val::Symbolic(hi), Val::I128(2), &mut solver, info)?;
+    let right = zero_extend(Val::Bits(B64::zeros(2)), Val::Symbolic(other_len), &mut solver, info)?;
+    let right = not_bits(right, &mut solver, info)?;
+    let before = crate::smt::test_query_count();
+    let result = and_bits(left.clone(), right, &mut solver, info)?;
+    assert_eq!(crate::smt::test_query_count() - before, 0);
+
+    for (guard, width) in [(true, 6), (false, 11)] {
+        let transaction = solver.start_transaction_with_guard(Some(binary(Exp::Eq, Exp::Var(short), Exp::Bool(guard))));
+        solver.assert_test_bitvector(&result, B64::new(0b101101, width));
+        solver.rollback_transaction(transaction);
+    }
+
+    let mismatch = solver.define_const(signed(offset(1)), info);
+    let mismatch = zeros(Val::Symbolic(mismatch), &mut solver, info)?;
+    assert!(matches!(and_bits(left, mismatch, &mut solver, info), Err(ExecError::Type(_, _))));
+    Ok(())
+}

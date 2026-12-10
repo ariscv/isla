@@ -273,7 +273,14 @@ fn require<B: BV>(condition: Term, operation: &str, solver: &mut Solver<B>, info
     }
     if (solver.no_smt() && solver.finite_domain_predicate(&condition) == Some(true))
         || solver.range_check_handled(&condition, info)
-        || solver.check_sat_with_for_range(&Exp::Not(Box::new(condition.clone())), info).is_unsat()?
+    {
+        return Ok(());
+    }
+    // 位宽由同一组输入派生时，联合枚举可直接排除不等宽，无需查询完整路径。
+    let equal_width = matches!(&condition, Exp::Eq(..));
+    let counterexample = Exp::Not(Box::new(condition.clone()));
+    if (equal_width && solver.finite_domain_predicate_impossible(&counterexample))
+        || solver.check_sat_with_for_range(&counterexample, info).is_unsat()?
     {
         return Ok(());
     }
