@@ -570,26 +570,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                     }
                 }
             }
-            let contradicted = self.solver.transaction_conditions.iter().rev().any(|guard| {
-                if stopping() {
-                    return true;
-                }
-                // 只在候选投影中读取缩写的来源，原生翻译仍使用独立常量。
-                let guard = match guard {
-                    Exp::Var(sym) => self.prefix.guard_abbreviation(*sym).unwrap_or(guard),
-                    _ => guard,
-                };
-                let reduced = guard
-                    .map_var(&mut |sym| {
-                        Ok::<_, std::convert::Infallible>(
-                            self.solver
-                                .project_finite_definition(*sym, self.prefix, &mut projected)
-                                .unwrap_or(Exp::Var(*sym)),
-                        )
-                    })
-                    .unwrap();
-                self.solver.translate_exp(&reduced).structural_bool() == Some(false)
-            });
+            let contradicted = self.solver.projected_guards_exclude(self.prefix, &mut projected, None);
             if stopping() {
                 return false;
             }
@@ -1461,6 +1442,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                         )
                                         .is_some(),
                                 };
+                                if stopping() {
+                                    return false;
+                                }
                             }
                             if changed {
                                 #[cfg(test)]
@@ -1468,7 +1452,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 let substituted = source
                                     .map_var(&mut |sym| {
                                         Ok::<_, std::convert::Infallible>(
-                                            projected[sym].clone().unwrap_or(Exp::Var(*sym)),
+                                            projected
+                                                .get(sym)
+                                                .and_then(Option::as_ref)
+                                                .cloned()
+                                                .unwrap_or(Exp::Var(*sym)),
                                         )
                                     })
                                     .unwrap();

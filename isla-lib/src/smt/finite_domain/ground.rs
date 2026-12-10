@@ -11,6 +11,13 @@ enum Value {
 }
 
 impl Value {
+    fn expression(self) -> Exp<Sym> {
+        match self {
+            Self::Bool(truth) => Exp::Bool(truth),
+            Self::Bits(bits) => crate::primop_util::smt_sbits(bits),
+        }
+    }
+
     fn boolean(self) -> Option<bool> {
         match self {
             Self::Bool(value) => Some(value),
@@ -45,6 +52,10 @@ enum Op {
     Bvadd,
     Bvsub,
     Bvmul,
+    Bvudiv,
+    Bvsdiv,
+    Bvurem,
+    Bvsrem,
     Bvshl,
     Bvlshr,
     Bvashr,
@@ -73,20 +84,21 @@ enum Term<K> {
 
 enum Step<K> {
     Visit(K),
-    Apply(K, Op, usize),
-    Select(K, K, K),
+    Apply(Op, usize),
+    ShortCircuit(Op, K),
+    Select(K, K),
     Save(K),
 }
 
-fn evaluate<K: Copy, I: Hash + Eq>(
+fn evaluate<const PARTIAL: bool, K: Copy, I: Hash + Eq>(
     root: K,
     key: impl Fn(K) -> I,
     mut term: impl FnMut(K) -> Option<Term<K>>,
     mut skip: impl FnMut(K),
+    memo: &mut ahash::AHashMap<I, Option<Option<Value>>>,
 ) -> Option<Value> {
     let mut pending = vec![Step::Visit(root)];
     let mut values = Vec::new();
-    let mut memo = ahash::AHashMap::<I, Option<Value>>::new();
     while let Some(step) = pending.pop() {
         if stopping() {
             return None;
@@ -94,58 +106,99 @@ fn evaluate<K: Copy, I: Hash + Eq>(
         match step {
             Step::Visit(node) => {
                 if let Some(&value) = memo.get(&key(node)) {
-                    values.push(value.expect("有限域求值的定义链含环"));
+                    // 循环缩写的回边视为未知，其他操作数仍可能决定当前表达式。
+                    values.push(if PARTIAL { value.flatten() } else { value.expect("有限域 AST 含环") });
                     continue;
                 }
-                match term(node)? {
-                    Term::Constant(value) => {
-                        memo.insert(key(node), Some(value));
-                        values.push(value);
+                memo.insert(key(node), None);
+                pending.push(Step::Save(node));
+                match term(node) {
+                    None if PARTIAL => values.push(None),
+                    None => return None,
+                    Some(Term::Constant(value)) => {
+                        values.push(Some(value));
                     }
-                    Term::Alias(target) => {
-                        memo.insert(key(node), None);
-                        pending.push(Step::Save(node));
+                    Some(Term::Alias(target)) => {
                         pending.push(Step::Visit(target));
                     }
-                    Term::Unary(op, a) => {
-                        pending.push(Step::Apply(node, op, 1));
+                    Some(Term::Unary(op, a)) => {
+                        pending.push(Step::Apply(op, 1));
                         pending.push(Step::Visit(a));
                     }
-                    Term::Binary(op, a, b) => {
-                        pending.push(Step::Apply(node, op, 2));
+                    Some(Term::Binary(op @ (Op::And | Op::Or), a, b)) if PARTIAL => {
+                        pending.push(Step::ShortCircuit(op, b));
+                        pending.push(Step::Visit(a));
+                    }
+                    Some(Term::Binary(op, a, b)) => {
+                        pending.push(Step::Apply(op, 2));
                         pending.push(Step::Visit(b));
                         pending.push(Step::Visit(a));
                     }
-                    Term::Ite(guard, yes, no) => {
-                        pending.push(Step::Select(node, yes, no));
+                    Some(Term::Ite(guard, yes, no)) => {
+                        pending.push(Step::Select(yes, no));
                         pending.push(Step::Visit(guard));
                     }
-                    Term::Many(op, nodes) => {
-                        pending.push(Step::Apply(node, op, nodes.len()));
+                    Some(Term::Many(op, nodes)) => {
+                        pending.push(Step::Apply(op, nodes.len()));
                         pending.extend(nodes.into_iter().rev().map(Step::Visit));
                     }
                 }
             }
-            Step::Apply(node, op, count) => {
+            Step::Apply(op, count) => {
                 let start = values.len() - count;
-                let value = op.apply(&values[start..])?;
+                let args = &values[start..];
+                let value = match op {
+                    Op::Ite => args[0].filter(|yes| Some(*yes) == args[1]),
+                    Op::And | Op::Or if PARTIAL => {
+                        let absorbing = Some(Value::Bool(matches!(op, Op::Or)));
+                        if args.contains(&absorbing) {
+                            absorbing
+                        } else {
+                            args[0].and(args[1])
+                        }
+                    }
+                    _ if count <= 2 => {
+                        let mut concrete = [Value::Bool(false); 2];
+                        args.iter()
+                            .zip(&mut concrete)
+                            .try_for_each(|(arg, value)| arg.map(|arg| *value = arg))
+                            .and_then(|()| op.apply(&concrete[..count]))
+                    }
+                    _ => args.iter().copied().collect::<Option<Vec<_>>>().and_then(|args| op.apply(&args)),
+                };
+                if !PARTIAL && value.is_none() {
+                    return None;
+                }
                 values.truncate(start);
-                memo.insert(key(node), Some(value));
                 values.push(value);
             }
-            Step::Select(node, yes, no) => {
-                let guard = values.pop().expect("ITE 守卫必须已求值").boolean()?;
-                let (chosen, unchosen) = if guard { (yes, no) } else { (no, yes) };
-                skip(unchosen);
-                pending.push(Step::Save(node));
-                pending.push(Step::Visit(chosen));
+            Step::ShortCircuit(op, right) => {
+                let absorbing = Some(Value::Bool(matches!(op, Op::Or)));
+                if values.last() != Some(&absorbing) {
+                    pending.push(Step::Apply(op, 2));
+                    pending.push(Step::Visit(right));
+                }
+            }
+            Step::Select(yes, no) => {
+                let guard = values.pop().expect("ITE 守卫必须已求值").and_then(Value::boolean);
+                if let Some(guard) = guard {
+                    let (chosen, unchosen) = if guard { (yes, no) } else { (no, yes) };
+                    skip(unchosen);
+                    pending.push(Step::Visit(chosen));
+                } else if PARTIAL {
+                    pending.push(Step::Apply(Op::Ite, 2));
+                    pending.push(Step::Visit(no));
+                    pending.push(Step::Visit(yes));
+                } else {
+                    return None;
+                }
             }
             Step::Save(node) => {
                 memo.insert(key(node), Some(*values.last().unwrap()));
             }
         }
     }
-    values.pop()
+    values.pop().expect("求值栈必须保留根节点结果")
 }
 
 impl Op {
@@ -202,6 +255,10 @@ impl Op {
             Bvadd => Value::Bits(args[1..].iter().try_fold(a, |acc, arg| Some(acc + arg.bits()?))?),
             Bvsub => Value::Bits(a - b),
             Bvmul => Value::Bits(args[1..].iter().try_fold(a, |acc, arg| Some(acc.wrapping_mul(arg.bits()?)))?),
+            Bvudiv => Value::Bits(a.unsigned_div_rem(b).0),
+            Bvsdiv => Value::Bits(a.signed_div_rem(b).0),
+            Bvurem => Value::Bits(a.unsigned_div_rem(b).1),
+            Bvsrem => Value::Bits(a.signed_div_rem(b).1),
             Bvshl => Value::Bits(a << b),
             Bvlshr => Value::Bits(a >> b),
             Bvashr => {
@@ -245,6 +302,8 @@ impl Op {
             BNOT => Op::Bvnot, BNEG => Op::Bvneg, BAND => Op::Bvand, BOR => Op::Bvor,
             BXOR => Op::Bvxor, BNAND => Op::Bvnand, BNOR => Op::Bvnor, BXNOR => Op::Bvxnor,
             BADD => Op::Bvadd, BSUB => Op::Bvsub, BMUL => Op::Bvmul,
+            BUDIV => Op::Bvudiv, BUDIV_I => Op::Bvudiv,
+            BUREM => Op::Bvurem, BUREM_I => Op::Bvurem, BSREM => Op::Bvsrem, BSREM_I => Op::Bvsrem,
             BSHL => Op::Bvshl, BLSHR => Op::Bvlshr, BASHR => Op::Bvashr,
             ULT => Op::Bvult, ULEQ => Op::Bvule, UGT => Op::Bvugt, UGEQ => Op::Bvuge,
             SLT => Op::Bvslt, SLEQ => Op::Bvsle, SGT => Op::Bvsgt, SGEQ => Op::Bvsge,
@@ -288,10 +347,7 @@ pub(super) fn eval_projected<'a>(
     exp: &'a Exp<Sym>,
     assignment: impl Fn(Sym) -> Option<&'a Exp<Sym>>,
 ) -> Option<Exp<Sym>> {
-    Some(match eval_value(exp, assignment, |_| None)? {
-        Value::Bool(truth) => Exp::Bool(truth),
-        Value::Bits(bits) => crate::primop_util::smt_sbits(bits),
-    })
+    eval_value(exp, assignment, |_| None).map(Value::expression)
 }
 
 fn eval_value<'a>(
@@ -299,60 +355,119 @@ fn eval_value<'a>(
     assignment: impl Fn(Sym) -> Option<&'a Exp<Sym>>,
     definition: impl Fn(Sym) -> Option<&'a Exp<Sym>>,
 ) -> Option<Value> {
-    use Exp::*;
-    evaluate(
+    evaluate::<true, _, _>(
         exp,
         |node| node as *const Exp<Sym>,
-        |node| {
-            let unary = |op, a: &'a Exp<Sym>| Some(Term::Unary(op, a));
-            let binary = |op, a: &'a Exp<Sym>, b: &'a Exp<Sym>| Some(Term::Binary(op, a, b));
-            match node {
-                Var(sym) => Some(Term::Alias(assignment(*sym).or_else(|| definition(*sym))?)),
-                Bool(b) => Some(Term::Constant(Value::Bool(*b))),
-                Bits64(b) if !b.is_empty() => Some(Term::Constant(Value::Bits(B129::new(b.lower_u64(), b.len())))),
-                Bits(bits) if (1..=129).contains(&bits.len()) => {
-                    let low = bits.iter().take(128).rev().fold(0u128, |word, &bit| (word << 1) | u128::from(bit));
-                    let value = B129::from_u128(low, bits.len() as u32);
-                    let value = if bits.get(128) == Some(&true) { value.set_slice(128, B129::BIT_ONE) } else { value };
-                    Some(Term::Constant(Value::Bits(value)))
-                }
-                Not(a) => unary(Op::Not, a),
-                And(a, b) => binary(Op::And, a, b),
-                Or(a, b) => binary(Op::Or, a, b),
-                Eq(a, b) => binary(Op::Eq, a, b),
-                Neq(a, b) => binary(Op::Neq, a, b),
-                Ite(a, b, c) => Some(Term::Ite(a, b, c)),
-                Bvnot(a) => unary(Op::Bvnot, a),
-                Bvneg(a) => unary(Op::Bvneg, a),
-                Bvand(a, b) => binary(Op::Bvand, a, b),
-                Bvor(a, b) => binary(Op::Bvor, a, b),
-                Bvxor(a, b) => binary(Op::Bvxor, a, b),
-                Bvnand(a, b) => binary(Op::Bvnand, a, b),
-                Bvnor(a, b) => binary(Op::Bvnor, a, b),
-                Bvxnor(a, b) => binary(Op::Bvxnor, a, b),
-                Bvadd(a, b) => binary(Op::Bvadd, a, b),
-                Bvsub(a, b) => binary(Op::Bvsub, a, b),
-                Bvmul(a, b) => binary(Op::Bvmul, a, b),
-                Bvshl(a, b) => binary(Op::Bvshl, a, b),
-                Bvlshr(a, b) => binary(Op::Bvlshr, a, b),
-                Bvashr(a, b) => binary(Op::Bvashr, a, b),
-                Bvult(a, b) => binary(Op::Bvult, a, b),
-                Bvule(a, b) => binary(Op::Bvule, a, b),
-                Bvugt(a, b) => binary(Op::Bvugt, a, b),
-                Bvuge(a, b) => binary(Op::Bvuge, a, b),
-                Bvslt(a, b) => binary(Op::Bvslt, a, b),
-                Bvsle(a, b) => binary(Op::Bvsle, a, b),
-                Bvsgt(a, b) => binary(Op::Bvsgt, a, b),
-                Bvsge(a, b) => binary(Op::Bvsge, a, b),
-                Extract(hi, lo, a) => unary(Op::Extract(*hi, *lo), a),
-                ZeroExtend(n, a) => unary(Op::ZeroExtend(*n), a),
-                SignExtend(n, a) => unary(Op::SignExtend(*n), a),
-                Concat(a, b) => binary(Op::Concat, a, b),
-                _ => None,
+        |exp| exp_term(exp, |node| node, |sym| assignment(sym).or_else(|| definition(sym))),
+        |_| (),
+        &mut ahash::AHashMap::new(),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CandidateNode<'a> {
+    Expression(&'a Exp<Sym>),
+    Symbol(Sym),
+}
+
+/// 只读取本候选的赋值与定义。缺失和未支持的子表达式保留为未知。
+/// 按符号登记实际访问的定义，供调用者直接复用共享节点的具体值。
+pub(super) fn eval_candidate<'a>(
+    root: CandidateNode<'a>,
+    assigned: impl Fn(Sym) -> Option<&'a Option<Exp<Sym>>>,
+    mut definition: impl FnMut(Sym) -> Option<&'a Exp<Sym>>,
+) -> (Option<Exp<Sym>>, Vec<(Sym, Option<Exp<Sym>>)>) {
+    use CandidateNode::{Expression, Symbol};
+    let mut memo = ahash::AHashMap::new();
+    let key = |node| match node {
+        Expression(exp) => (exp as *const Exp<Sym>, None),
+        Symbol(sym) => (std::ptr::null(), Some(sym)),
+    };
+    let mut visited = Vec::new();
+    let value = evaluate::<true, _, _>(
+        root,
+        key,
+        |node| match node {
+            Expression(exp) => exp_term(exp, Expression, |sym| Some(Symbol(sym))),
+            Symbol(sym) => {
+                let exp = match assigned(sym) {
+                    Some(value) => value.as_ref()?,
+                    None => {
+                        let exp = definition(sym)?;
+                        visited.push(sym);
+                        exp
+                    }
+                };
+                Some(Term::Alias(Expression(exp)))
             }
         },
         |_| (),
-    )
+        &mut memo,
+    );
+    if stopping() {
+        return (None, Vec::new());
+    }
+    let definitions =
+        visited.into_iter().map(|sym| (sym, memo[&key(Symbol(sym))].unwrap().map(Value::expression))).collect();
+    (value.map(Value::expression), definitions)
+}
+
+fn exp_term<'a, K>(
+    exp: &'a Exp<Sym>,
+    node: impl Fn(&'a Exp<Sym>) -> K,
+    variable: impl Fn(Sym) -> Option<K>,
+) -> Option<Term<K>> {
+    use Exp::*;
+    let unary = |op, a| Some(Term::Unary(op, node(a)));
+    let binary = |op, a, b| Some(Term::Binary(op, node(a), node(b)));
+    match exp {
+        Var(sym) => variable(*sym).map(Term::Alias),
+        Bool(b) => Some(Term::Constant(Value::Bool(*b))),
+        Bits64(b) if !b.is_empty() => Some(Term::Constant(Value::Bits(B129::new(b.lower_u64(), b.len())))),
+        Bits(bits) if (1..=129).contains(&bits.len()) => {
+            let low = bits.iter().take(128).rev().fold(0u128, |word, &bit| (word << 1) | u128::from(bit));
+            let value = B129::from_u128(low, bits.len() as u32);
+            let value = if bits.get(128) == Some(&true) { value.set_slice(128, B129::BIT_ONE) } else { value };
+            Some(Term::Constant(Value::Bits(value)))
+        }
+        Not(a) => unary(Op::Not, a),
+        And(a, b) => binary(Op::And, a, b),
+        Or(a, b) => binary(Op::Or, a, b),
+        Eq(a, b) => binary(Op::Eq, a, b),
+        Neq(a, b) => binary(Op::Neq, a, b),
+        Ite(a, b, c) => Some(Term::Ite(node(a), node(b), node(c))),
+        Bvnot(a) => unary(Op::Bvnot, a),
+        Bvneg(a) => unary(Op::Bvneg, a),
+        Bvand(a, b) => binary(Op::Bvand, a, b),
+        Bvor(a, b) => binary(Op::Bvor, a, b),
+        Bvxor(a, b) => binary(Op::Bvxor, a, b),
+        Bvnand(a, b) => binary(Op::Bvnand, a, b),
+        Bvnor(a, b) => binary(Op::Bvnor, a, b),
+        Bvxnor(a, b) => binary(Op::Bvxnor, a, b),
+        Bvadd(a, b) => binary(Op::Bvadd, a, b),
+        Bvsub(a, b) => binary(Op::Bvsub, a, b),
+        Bvmul(a, b) => binary(Op::Bvmul, a, b),
+        Bvudiv(a, b) => binary(Op::Bvudiv, a, b),
+        Bvsdiv(a, b) => binary(Op::Bvsdiv, a, b),
+        Bvurem(a, b) => binary(Op::Bvurem, a, b),
+        Bvsrem(a, b) => binary(Op::Bvsrem, a, b),
+        Bvshl(a, b) => binary(Op::Bvshl, a, b),
+        Bvlshr(a, b) => binary(Op::Bvlshr, a, b),
+        Bvashr(a, b) => binary(Op::Bvashr, a, b),
+        Bvult(a, b) => binary(Op::Bvult, a, b),
+        Bvule(a, b) => binary(Op::Bvule, a, b),
+        Bvugt(a, b) => binary(Op::Bvugt, a, b),
+        Bvuge(a, b) => binary(Op::Bvuge, a, b),
+        Bvslt(a, b) => binary(Op::Bvslt, a, b),
+        Bvsle(a, b) => binary(Op::Bvsle, a, b),
+        Bvsgt(a, b) => binary(Op::Bvsgt, a, b),
+        Bvsge(a, b) => binary(Op::Bvsge, a, b),
+        Extract(hi, lo, a) => unary(Op::Extract(*hi, *lo), a),
+        ZeroExtend(n, a) => unary(Op::ZeroExtend(*n), a),
+        SignExtend(n, a) => unary(Op::SignExtend(*n), a),
+        Concat(a, b) => binary(Op::Concat, a, b),
+        _ => None,
+    }
 }
 
 // 读绑定时，其直接操作数已经翻译。只读取已存在的常量，不遍历长定义 DAG。
@@ -436,7 +551,7 @@ impl<'a> AstEvaluator<'a> {
         let changed = Cell::new(false);
         let has_changes = replacements.iter().any(|&(anchor, value)| anchor != value);
         let mut skipped = Vec::new();
-        let truth = evaluate(
+        let truth = evaluate::<false, _, _>(
             root,
             |node| node,
             |node| unsafe {
@@ -452,6 +567,7 @@ impl<'a> AstEvaluator<'a> {
                     skipped.push(node);
                 }
             },
+            &mut ahash::AHashMap::new(),
         )?
         .boolean()?;
         // 命中标记覆盖整个同时代入式。求值已命中时，无需检查跳过的子图。
@@ -582,25 +698,10 @@ impl AstEvaluator<'_> {
         true
     }
 
-    /// 只把由字面量、已选条件臂和吸收元直接算出的值当作稳定的投影。
-    pub(super) fn projected_literal(&self, root: Z3_ast) -> Option<Exp<Sym>> {
-        let value = self.project_value(root, None, &mut 64)?;
-        Some(match value {
-            Value::Bool(truth) => Exp::Bool(truth),
-            Value::Bits(bits) => crate::primop_util::smt_sbits(bits),
-        })
-    }
-
     pub(super) fn has_witness(&self, root: Z3_ast, desired: bool) -> bool {
         [false, true]
             .into_iter()
             .any(|fill| self.project_value(root, Some(fill), &mut 64).and_then(Value::boolean) == Some(desired))
-    }
-
-    /// 两组具体赋值得到不同结果，就能证明残余在任何引用状态下都不是常量。
-    pub(super) fn varies(&self, root: Z3_ast) -> bool {
-        let Some(first) = self.project_value(root, Some(false), &mut 64) else { return false };
-        self.project_value(root, Some(true), &mut 64).is_some_and(|other| first != other)
     }
 
     // 探测预算只限制求证开销。未得到证明时，调用者继续执行原生投影。

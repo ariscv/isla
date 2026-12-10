@@ -1081,6 +1081,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         projected: &mut HashMap<Sym, Option<Exp<Sym>>>,
         dependencies: Option<&ahash::AHashSet<Sym>>,
     ) -> Option<Exp<Sym>> {
+        if stopping() {
+            return None;
+        }
         if let Some(value) = projected.get(&sym) {
             return value.clone();
         }
@@ -1089,93 +1092,120 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Project(Sym, &'a Exp<Sym>, &'a [Sym]),
         }
         let mut pending = vec![Step::Visit(sym)];
-        let mut visiting = HashSet::new();
+        let mut visiting = ahash::AHashSet::new();
+        let mut updates = HashMap::new();
+        let mut residuals = ahash::AHashSet::new();
+        let mut cache_entries = Vec::new();
         while let Some(step) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             match step {
                 Step::Visit(current) => {
-                    if projected.contains_key(&current) {
+                    if projected.contains_key(&current) || visiting.contains(&current) {
                         continue;
                     }
-                    if dependencies.is_some_and(|affected| !affected.contains(&current)) {
-                        projected.insert(current, None);
+                    if !updates.contains_key(&current) {
+                        let (_, definitions) = ground::eval_candidate(
+                            ground::CandidateNode::Symbol(current),
+                            |input| updates.get(&input).or_else(|| projected.get(&input)),
+                            |input| {
+                                let definition = prefix.definition(input)?;
+                                if dependencies.is_some_and(|affected| !affected.contains(&input))
+                                    && !matches!(definition, Exp::Bool(_) | Exp::Bits(_) | Exp::Bits64(_))
+                                {
+                                    return None;
+                                }
+                                #[cfg(test)]
+                                PROJECT_DEFINITION_VISITS.set(PROJECT_DEFINITION_VISITS.get() + 1);
+                                Some(definition)
+                            },
+                        );
+                        for (input, value) in definitions {
+                            if value.is_none() {
+                                residuals.insert(input);
+                            }
+                            updates.insert(input, value);
+                        }
+                        updates.entry(current).or_insert(None);
+                    }
+                    if !residuals.remove(&current) {
                         continue;
                     }
-                    let Some(definition) = prefix.definition(current) else {
-                        projected.insert(current, None);
-                        continue;
-                    };
-                    #[cfg(test)]
-                    PROJECT_DEFINITION_VISITS.set(PROJECT_DEFINITION_VISITS.get() + 1);
-                    assert!(visiting.insert(current), "有限域投影的定义链含环：{current:?}");
+                    let definition = prefix.definition(current).expect("符号残余必须引用定义");
                     let inputs = prefix.definition_inputs(current).expect("定义必须已登记直接输入");
+                    visiting.insert(current);
                     pending.push(Step::Project(current, definition, inputs));
-                    // 栈后入先出。倒序压入使定义仍按表达式原顺序求值。
-                    pending.extend(
-                        inputs.iter().rev().filter(|input| !projected.contains_key(input)).copied().map(Step::Visit),
-                    );
+                    pending.extend(inputs.iter().rev().copied().map(Step::Visit));
                 }
                 Step::Project(current, definition, inputs) => {
-                    let value = if inputs.iter().any(|input| projected[input].is_some()) {
+                    let assigned = |input| updates.get(input).or_else(|| projected.get(input)).unwrap().as_ref();
+                    if inputs.iter().any(|input| assigned(input).is_some()) {
                         #[cfg(test)]
                         PROJECT_DEFINITION_REBUILDS.set(PROJECT_DEFINITION_REBUILDS.get() + 1);
                         let expression = definition
                             .map_var(&mut |input| {
-                                Ok::<_, std::convert::Infallible>(projected[input].clone().unwrap_or(Exp::Var(*input)))
+                                Ok::<_, std::convert::Infallible>(assigned(input).cloned().unwrap_or(Exp::Var(*input)))
                             })
                             .unwrap();
-                        let assigned = |sym: Sym| projected[&sym].as_ref();
-                        let direct = if self.ctx.has_unbounded_rewriting() {
-                            ground::eval_projected(definition, assigned)
-                        } else {
-                            ground::eval_assertion(definition, assigned, |_| None).map(Exp::Bool)
+                        let cacheable = self.ctx.has_unbounded_rewriting() && self.replay_mode == ReplayMode::None;
+                        if cacheable {
+                            let cache = prefix.index.definitions.borrow();
+                            if let Some((_, value)) = cache
+                                .get(&current)
+                                .and_then(|entries| entries.iter().rev().find(|(expr, _)| expr == &expression))
+                            {
+                                updates.insert(current, value.clone());
+                                visiting.remove(&current);
+                                continue;
+                            }
+                        }
+                        #[cfg(test)]
+                        PROJECT_DEFINITION_TRANSLATIONS.set(PROJECT_DEFINITION_TRANSLATIONS.get() + 1);
+                        let mut ast = self.translate_exp(&expression);
+                        let z3 = self.ctx.z3_ctx;
+                        let sort = unsafe { Z3_get_sort_kind(z3, Z3_get_sort(z3, ast.z3_ast)) };
+                        let value = match sort {
+                            SortKind::Bool => ast.structural_bool().map(Exp::Bool),
+                            SortKind::BV => ast.finite_bits(),
+                            _ => None,
                         };
-                        direct.or_else(|| {
-                            let unbounded = self.ctx.has_unbounded_rewriting();
-                            let cacheable = unbounded && self.replay_mode == ReplayMode::None;
-                            if cacheable {
-                                let cache = prefix.index.definitions.borrow();
-                                if let Some((_, value)) = cache
-                                    .get(&current)
-                                    .and_then(|entries| entries.iter().rev().find(|(expr, _)| expr == &expression))
-                                {
-                                    return value.clone();
-                                }
-                            }
-                            let mut ast = self.translate_exp(&expression);
-                            let evaluator = ground::AstEvaluator::new(self.ctx);
-                            let literal = cacheable.then(|| evaluator.projected_literal(ast.z3_ast)).flatten();
-                            let certified = literal.is_some();
-                            let value = literal.or_else(|| {
-                                ast.finite_bits().or_else(|| {
-                                    if unbounded && ast.bv_width().is_some() {
-                                        None
-                                    } else {
-                                        ast.structural_bool().map(Exp::Bool)
-                                    }
-                                })
-                            });
-                            if cacheable && (certified || (value.is_none() && evaluator.varies(ast.z3_ast))) {
-                                let mut cache = prefix.index.definitions.borrow_mut();
-                                let entries = cache.entry(current).or_default();
-                                // 每个定义只留最近八种赋值，淘汰只影响下次是否重新计算。
-                                if entries.len() == 8 {
-                                    entries.remove(0);
-                                }
-                                entries.push((expression, value.clone()));
-                            }
-                            value
-                        })
-                    } else {
-                        None
-                    };
-                    projected.insert(current, value);
+                        if stopping() {
+                            return None;
+                        }
+                        // 自由常量已证为非具体值。其他符号残余仍可能受原生引用数影响。
+                        let free = || unsafe {
+                            rewrite::application(z3, ast.z3_ast).is_some_and(|(app, kind)| {
+                                Z3_get_app_num_args(z3, app) == 0
+                                    && kind == self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3)
+                            })
+                        };
+                        if cacheable && (value.is_some() || free()) {
+                            cache_entries.push((current, expression, value.clone()));
+                        }
+                        updates.insert(current, value);
+                    }
                     visiting.remove(&current);
                 }
             }
         }
+        if stopping() {
+            return None;
+        }
+        for input in residuals {
+            updates.remove(&input);
+        }
+        if !cache_entries.is_empty() {
+            let mut cache = prefix.index.definitions.borrow_mut();
+            for (current, expression, value) in cache_entries {
+                cache.entry(current).or_default().push((expression, value));
+            }
+        }
+        projected.extend(updates);
         projected[&sym].clone()
     }
 
+    #[cfg(test)]
     fn project_finite_definition(
         &self,
         sym: Sym,
@@ -1206,29 +1236,96 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         ) {
             return None;
         }
-        let mut changed = false;
-        let substituted = atom
-            .map_var(&mut |v| {
-                let mut operand = *v;
-                // 只追踪别名和位宽转换。无关守卫无需展开其余定义。
-                while !matches!(projected.get(&operand), Some(Some(_))) {
-                    let Some(mut term) = prefix.definition(operand) else { break };
-                    while let SignExtend(_, x) | ZeroExtend(_, x) | Extract(_, _, x) = term {
-                        term = x;
+        self.project_guard(atom, projected, |sym| {
+            if dependencies.is_some_and(|affected| !affected.contains(&sym)) {
+                return None;
+            }
+            let definition = prefix.definition(sym)?;
+            let mut operand = definition;
+            // 顺序比较只沿别名与位宽转换读取候选中已求值的操作数。
+            while let SignExtend(_, inner) | ZeroExtend(_, inner) | Extract(_, _, inner) = operand {
+                operand = inner;
+            }
+            if !matches!(operand, Var(_)) {
+                return None;
+            }
+            #[cfg(test)]
+            PROJECT_DEFINITION_VISITS.set(PROJECT_DEFINITION_VISITS.get() + 1);
+            Some(definition)
+        })
+        .map(|truth| truth != negated)
+    }
+
+    fn project_guard<'a>(
+        &self,
+        guard: &Exp<Sym>,
+        projected: &mut HashMap<Sym, Option<Exp<Sym>>>,
+        mut definition: impl FnMut(Sym) -> Option<&'a Exp<Sym>>,
+    ) -> Option<bool> {
+        let (value, definitions) = ground::eval_candidate(
+            ground::CandidateNode::Expression(guard),
+            |sym| projected.get(&sym).filter(|value| value.is_some()),
+            |sym| -> Option<&Exp<Sym>> { definition(sym) },
+        );
+        // 未知定义仍需由符号残余路径求值。这里只复用已经确定的值。
+        projected.extend(definitions.into_iter().filter(|(_, value)| value.is_some()));
+        match value {
+            Some(Exp::Bool(truth)) => Some(truth),
+            None => None,
+            _ => panic!("活动守卫必须为布尔式"),
+        }
+    }
+
+    fn projected_guards_exclude(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        projected: &mut HashMap<Sym, Option<Exp<Sym>>>,
+        order_dependencies: Option<&ahash::AHashSet<Sym>>,
+    ) -> bool {
+        self.transaction_conditions.iter().rev().any(|guard| {
+            if stopping() {
+                return true;
+            }
+            #[cfg(test)]
+            PROJECT_GUARD_VISITS.set(PROJECT_GUARD_VISITS.get() + 1);
+            // 候选投影可读取缩写的来源，原生翻译仍使用独立常量。
+            let guard = match guard {
+                Exp::Var(sym) => prefix.guard_abbreviation(*sym).unwrap_or(guard),
+                _ => guard,
+            };
+            let truth = order_dependencies
+                .and_then(|affected| self.project_order_guard(guard, prefix, projected, Some(affected)))
+                .or_else(|| {
+                    if stopping() {
+                        return None;
                     }
-                    let Var(sym) = term else { break };
-                    operand = *sym;
+                    self.project_guard(guard, projected, |sym| {
+                        prefix.definition(sym).or_else(|| prefix.guard_abbreviation(sym))
+                    })
+                });
+            if let Some(truth) = truth {
+                return !truth;
+            }
+            if stopping() {
+                return true;
+            }
+            let mut inputs = Vec::new();
+            append_direct_inputs(guard, &mut inputs);
+            for sym in inputs {
+                self.project_finite_definition_with_dependencies(sym, prefix, projected, None);
+                if stopping() {
+                    return true;
                 }
-                let value = if matches!(projected.get(&operand), Some(Some(_))) {
-                    self.project_finite_definition_with_dependencies(*v, prefix, projected, dependencies)
-                } else {
-                    None
-                };
-                changed |= value.is_some();
-                Ok::<_, std::convert::Infallible>(value.unwrap_or(Var(*v)))
-            })
-            .unwrap();
-        changed.then(|| self.translate_exp(&substituted).structural_bool()).flatten().map(|value| value != negated)
+            }
+            let substituted = guard
+                .map_var(&mut |sym| {
+                    Ok::<_, std::convert::Infallible>(
+                        projected.get(sym).and_then(Option::as_ref).cloned().unwrap_or(Exp::Var(*sym)),
+                    )
+                })
+                .unwrap();
+            self.translate_exp(&substituted).structural_bool() == Some(false)
+        })
     }
 
     fn translate_projection_assertion(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
@@ -1384,14 +1481,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     ) else {
                         return FiniteDomain::Unknown;
                     };
-                    if self.region_queries_deferred()
-                        && self.transaction_conditions.iter().rev().any(|guard| {
-                            self.project_order_guard(guard, prefix, &mut projected, Some(definition_dependencies))
-                                == Some(false)
-                        })
-                    {
-                        pruned_by_guard = true;
-                        continue 'candidate;
+                    if stopping() {
+                        return FiniteDomain::Unknown;
+                    }
+                    if self.region_queries_deferred() {
+                        let excluded =
+                            self.projected_guards_exclude(prefix, &mut projected, Some(definition_dependencies));
+                        if stopping() {
+                            return FiniteDomain::Unknown;
+                        }
+                        if excluded {
+                            pruned_by_guard = true;
+                            continue 'candidate;
+                        }
                     }
                     // 重试的排除式可能引用遭化简的目标。先在原表达式中代入，再判是否必假。
                     let related_assertions = related_assertions.get_or_insert_with(|| {
@@ -1510,6 +1612,8 @@ thread_local! {
     static PREFIX_EVENT_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_DEFINITION_REBUILDS: Cell<usize> = const { Cell::new(0) };
+    static PROJECT_DEFINITION_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+    static PROJECT_GUARD_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_DEFINITION_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_ASSERTION_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_ASSERTION_VISITS: Cell<usize> = const { Cell::new(0) };

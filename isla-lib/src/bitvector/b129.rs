@@ -69,6 +69,43 @@ impl B129 {
         let tag = tag ^ carry_left ^ carry_right ^ (self.tag && b_low & 1 != 0) ^ (rhs.tag && a_low & 1 != 0);
         Self { tag, bits, len: self.len }
     }
+
+    pub(crate) fn unsigned_div_rem(self, rhs: Self) -> (Self, Self) {
+        let width = self.len;
+        assert_eq!(width, rhs.len);
+        assert!(width > 0);
+        if rhs.is_zero() {
+            return (Self::ones(width), self);
+        }
+        let one = Self::new(1, width);
+        if rhs.tag {
+            return if self.unsigned_cmp(rhs).is_lt() { (Self::zeros(width), self) } else { (one, self - rhs) };
+        }
+        if !self.tag {
+            return (Self::from_u128(self.bits / rhs.bits, width), Self::from_u128(self.bits % rhs.bits, width));
+        }
+
+        // 先除去最低位后的 128 位数。补回该位时，余数最多再减一次除数。
+        let half = (self >> one).bits;
+        let quotient = Self::from_u128(half / rhs.bits, width) << one;
+        let remainder = (Self::from_u128(half % rhs.bits, width) << one) | (self & one);
+        if remainder.unsigned_cmp(rhs).is_ge() {
+            (quotient | one, remainder - rhs)
+        } else {
+            (quotient, remainder)
+        }
+    }
+
+    pub(crate) fn signed_div_rem(self, rhs: Self) -> (Self, Self) {
+        let (lhs_negative, rhs_negative) = (self.leading_zeros() == 0, rhs.leading_zeros() == 0);
+        let lhs = if lhs_negative { -self } else { self };
+        let rhs = if rhs_negative { -rhs } else { rhs };
+        let (quotient, remainder) = lhs.unsigned_div_rem(rhs);
+        (
+            if lhs_negative != rhs_negative { -quotient } else { quotient },
+            if lhs_negative { -remainder } else { remainder },
+        )
+    }
 }
 
 impl fmt::LowerHex for B129 {
