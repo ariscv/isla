@@ -41,6 +41,11 @@ cur_privilege = { allowed = ["Machine"] }
 pin_mask = "0xffffffffffffffff"
 pin_value = "0x800000000034112d"
 
+[symbolic_registers.mstatus]
+# Ara 与 Spike 均硬件固定 SXL[35:34]=10、UXL[33:32]=10；FS/VS 等其余位保持符号。
+pin_mask = "0x0000000f00000000"
+pin_value = "0x0000000a00000000"
+
 [const_primops]
 sys_pmp_count = "0 : %i64"
 sys_pmp_usable_count = "0 : %i64"
