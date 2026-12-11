@@ -2955,12 +2955,12 @@ pub(super) fn verify_query_formulas(ctx: &Context, query: Z3_solver, formulas: &
 
 pub(super) fn verify_complete_query(
     ctx: &Context,
-    query: Z3_solver,
+    model: Z3_model,
     terms: &[Z3_ast],
     original_target: Option<&Ast<'_>>,
 ) -> bool {
     unsafe {
-        let model = copy_query_model(ctx, query);
+        let model = copy_model(ctx, model);
         terms
             .iter()
             .copied()

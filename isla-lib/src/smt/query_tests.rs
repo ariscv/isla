@@ -613,6 +613,31 @@ fn large_positive_disjunction_delivers_the_first_verified_slice() {
 }
 
 #[test]
+fn flat_query_verifies_a_slice_with_original_enum_values() {
+    in_default_process("flat_query_verifies_a_slice_with_original_enum_values", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let enum_id = solver.get_enum(Name::from_u32(99), 9);
+        let choice = solver.declare_const(Ty::Enum(enum_id), info);
+        let label = |member| Enum(EnumMember { enum_id, member });
+        let target = (1..=8)
+            .map(|member| entry_eq(Var(choice), label(member)))
+            .reduce(|left, right| Or(Box::new(left), Box::new(right)))
+            .unwrap();
+        let target = solver.translate_exp(&target);
+        let before = z3_timeout::test_query_count();
+        let result = solver
+            .flat_query(&[target.z3_ast], 0, &[], Some(&target), info, query::FlatQueryMode::AllowSlices)
+            .unwrap();
+        assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(Model::new(&solver).get_var(choice).unwrap().unwrap_exp(), label(1));
+    });
+}
+
+#[test]
 fn flat_query_respects_global_unsat_core_enabled_after_context_creation() {
     in_default_process("flat_query_respects_global_unsat_core_enabled_after_context_creation", || {
         let ctx = Context::new(Config::new());
@@ -3454,11 +3479,11 @@ fn entry_sat_lowering_restores_both_polarities_and_enum_model() {
 }
 
 #[test]
-fn entry_sat_lowering_eliminates_enum_term_ite() {
-    in_default_process("entry_sat_lowering_eliminates_enum_term_ite", || {
+fn entry_sat_lowering_encodes_enum_term_ite() {
+    in_default_process("entry_sat_lowering_encodes_enum_term_ite", || {
         let mut config = Config::new();
         config.set_param_value("timeout", "10000");
-        // 保留枚举项 ITE，直接覆盖 SAT 流水线的消除阶段。
+        // 保留枚举值 ITE，直接覆盖 SAT 降低中的编码。
         let ctx = Context::new(config);
         let mut solver = Solver::<B64>::new(&ctx);
         let info = SourceLoc::unknown();
@@ -3512,6 +3537,72 @@ fn entry_sat_lowering_expands_multi_operand_distinct() {
                 }
             }
         }
+    });
+}
+
+#[test]
+fn entry_sat_lowering_preserves_finite_enum_cardinalities() {
+    in_default_process("entry_sat_lowering_preserves_finite_enum_cardinalities", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for size in [1, 2, 3, 5] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let enum_id = solver.get_enum(Name::from_u32(100 + size as u32), size);
+            let label = |member| Enum(EnumMember { enum_id, member });
+            let tag = solver.declare_const(Ty::Enum(enum_id), info);
+            let xor = entry_xor(&mut solver, info);
+            let wide = entry_eq(xor, smtlib::bits64(129, 8));
+            let distinct = |count| Distinct(std::iter::once(Var(tag)).chain((0..count).map(label)).collect());
+            let possible = if size == 1 { wide.clone() } else { entry_and(wide.clone(), distinct(size - 1)) };
+            let possible = if size == 1 { entry_and(possible, entry_eq(Var(tag), label(0))) } else { possible };
+            assert_eq!(entry_check(&mut solver, &possible, info), Sat);
+            let mut model = solver.take_stashed_model().unwrap();
+            assert_eq!(model.get_var(tag).unwrap().unwrap_exp(), label(size - 1));
+            assert_eq!(model.get_exp(&possible).unwrap().unwrap_exp(), Bool(true));
+            drop(model);
+            assert_eq!(entry_check(&mut solver, &entry_and(wide, distinct(size)), info), Unsat);
+        }
+    });
+}
+
+#[test]
+fn entry_sat_lowering_restores_enum_array_indices_and_values() {
+    in_default_process("entry_sat_lowering_restores_enum_array_indices_and_values", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let index_id = solver.get_enum(Name::from_u32(104), 3);
+        let value_id = solver.get_enum(Name::from_u32(105), 5);
+        let label = |enum_id, member| Enum(EnumMember { enum_id, member });
+        let tag = solver.declare_const(Ty::Enum(index_id), info);
+        let other = solver.declare_const(Ty::Enum(index_id), info);
+        let mapping = solver.declare_const(Ty::Array(Box::new(Ty::Enum(index_id)), Box::new(Ty::Enum(value_id))), info);
+        let memory = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        let read = |array, index| Select(Box::new(Var(array)), Box::new(index));
+        let byte = |value| smtlib::bits64(value, 8);
+        let lookup = read(mapping, Var(tag));
+        let alias = read(mapping, Var(other));
+        let index = Ite(Box::new(entry_eq(lookup.clone(), label(value_id, 4))), Box::new(byte(19)), Box::new(byte(29)));
+        let cell = read(memory, index.clone());
+        solver.assert(entry_eq(Var(tag), label(index_id, 2)));
+        solver.assert(entry_eq(Var(tag), Var(other)));
+        solver.assert(entry_eq(lookup.clone(), label(value_id, 4)));
+        let wide = entry_eq(entry_xor(&mut solver, info), byte(129));
+        let target = entry_and(wide.clone(), entry_eq(cell.clone(), byte(7)));
+        assert_eq!(entry_check(&mut solver, &target, info), Sat);
+        let mut model = solver.take_stashed_model().unwrap();
+        for (term, expected) in [
+            (Var(tag), label(index_id, 2)),
+            (lookup, label(value_id, 4)),
+            (alias.clone(), label(value_id, 4)),
+            (index, byte(19)),
+            (cell, byte(7)),
+            (target, Bool(true)),
+        ] {
+            assert_eq!(model.get_exp(&term).unwrap().unwrap_exp(), expected);
+        }
+        drop(model);
+        assert_eq!(entry_check(&mut solver, &entry_and(wide, entry_eq(alias, label(value_id, 1))), info), Unsat);
     });
 }
 

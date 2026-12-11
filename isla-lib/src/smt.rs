@@ -5420,38 +5420,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 缓存失效——缓存模型满足的是当前断言集（自缓存以来没有新增
     /// `Def::Assert`），与这次探测的假设和结果无关。
     fn record_check_result(&mut self, result: &SmtResult, queried_solver: Z3_solver) {
-        self.record_check_result_with(result, queried_solver, |_| Ok(())).unwrap();
+        self.record_check_result_with(result, queried_solver, |_| Ok(true)).unwrap();
     }
 
     fn record_check_result_with(
         &mut self,
         result: &SmtResult,
         queried_solver: Z3_solver,
-        prepare_model: impl FnOnce(Z3_model) -> Result<(), SmtError>,
-    ) -> Result<(), SmtError> {
-        self.last_check_sat = false;
-        self.asserts_since_check = 0;
+        prepare_model: impl FnOnce(Z3_model) -> Result<bool, SmtError>,
+    ) -> Result<bool, SmtError> {
+        let mut recorded = false;
         if matches!(result, Sat) {
             unsafe {
                 let model = Z3_solver_get_model(self.ctx.z3_ctx, queried_solver);
                 if !model.is_null() {
                     Z3_model_inc_ref(self.ctx.z3_ctx, model);
-                    if let Err(error) = prepare_model(model) {
-                        Z3_model_dec_ref(self.ctx.z3_ctx, model);
-                        return Err(error);
+                    match prepare_model(model) {
+                        Ok(true) => (),
+                        rejected => {
+                            Z3_model_dec_ref(self.ctx.z3_ctx, model);
+                            return rejected;
+                        }
                     }
                     self.clear_stashed_model();
                     self.stashed_model = Some(model);
+                    recorded = true;
                     // 事务回滚撤销模型的有效标记，随后仍可在完整前提上重新验真。
                     if self.transaction_depth() == 0 || self.allows_witness_search() || witness_shadow::enabled() {
                         self.shadow_witnesses.remember(model);
                     }
                 }
             }
-            self.last_check_sat = true;
             self.knowledge.sat = true;
         }
-        Ok(())
+        self.last_check_sat = matches!(result, Sat);
+        self.asserts_since_check = 0;
+        Ok(recorded)
     }
 
     fn clear_stashed_model(&mut self) {
