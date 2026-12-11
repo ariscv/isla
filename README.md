@@ -483,7 +483,7 @@ pin_value = "0x0000000a00000000"
 也不固定通用寄存器的 `--prestate`。指令的寄存器索引、立即数等字段由原生接口建立符号变量；
 `setup_pre_state` 已将 x1–x31 的初值全量符号化，无需额外声明某个通用寄存器。
 `solve-state`（含 DAG 导出）和 `isla-execute-function` 缺省尝试自适应区域合并，并启用循环区域分析。用 `[execution_limits.path_merge] enabled = false` 或 `--no-path-merging` 显式关闭。通用探索省略分支、路径、回跳、比例及局部额度即不限。加载 workaround 时，其中显式设置的额度仍可生效。显式有限预算触发的截断或具体化会缩小探索范围。
-慢 SMT 查询可用 `--slow-query-dump-dir queries --slow-query-threshold 20s --slow-query-dump-limit 5` 导出完整公式与统计，默认关闭；用法和边界见 [CLI规范](specs/isarch-cli.md#慢-smt-查询导出)。
+设置 `--smt-timeout 20s` 后，单次 SMT 操作到限会先导出完整公式与统计，再终止进程。用法见 [SMT 超时导出](specs/isarch-cli.md#smt-超时导出)。
 当符号下标引起算子重试拆分时，沿用求解器原生无偏的模型候选顺序，严禁强加任何确定性重试偏好；跨进程由判定阶段的标准语义识别。完整语法及边界见 [CLI 规范](specs/isarch-cli.md)。
 
 ### 值域 signposting：`[[value_hints]]`（P1）
@@ -770,9 +770,9 @@ isarch 在执行前检查正常／压缩编码映射。只有当前配置、初�
 
 ### 探索期间的求解器超时
 
-线程中断构建下，isarch 和 `make solve-*` 缺省不设单次 Z3 调用限时。需要时显式传 `--smt-timeout`，Make 对应 `SMT_TIMEOUT`。
+isarch 和 `make solve-*` 缺省不设单次 Z3 调用限时。`--smt-timeout` 需要线程中断构建，Make 对应 `SMT_TIMEOUT`。到限时默认先把公式及统计写入 `output/smt-timeout`，再 panic。`--smt-timeout-action silent` 记录超时并把超时结果交给调用方。受影响的探索路径作废，其余路径继续。
 
-探索路径遇到 Z3 未判定、超时或资源耗尽时缺省立即 panic，isarch 返回非零。诊断列出 IR 函数、PC、Sail 位置、查询用途、耗时、限额和路径深度。可以用 `[execution_limits.solver] on_unknown = "dead"` 或 `--solver-on-unknown=dead` 显式丢弃受影响的路径并继续。`error` 已删除，原配置请改用 `panic`。
+探索路径策略处理 Z3 未判定、原生超时和资源耗尽，缺省立即 panic。诊断列出 IR 函数、PC、Sail 位置、查询用途、耗时、限额和路径深度。可以用 `[execution_limits.solver] on_unknown = "dead"` 或 `--solver-on-unknown=dead` 显式丢弃受影响的路径并继续。`error` 已删除，原配置请改用 `panic`。
 
 逐路径 `--timeout` 缺省也在最终路径到限时 panic。需要保留旧的到限记录并继续探索时，设置 `[execution_limits] on_path_timeout = "dead"` 或 `--on-path-timeout=dead`。区域尝试到限或整体查询无法判定时，执行器撤销推演，让普通分叉重新判定。区域拒绝分别记录有限域推导不足、模式限制、路径超时，以及 `SpeculativeRejectReason::UnknownZ3`、`SpeculativeRejectReason::Z3Timeout`、`SpeculativeRejectReason::Z3ResourceExhausted` 三类 Z3 查询结果。可恢复的嵌套区域拒绝会保留外层的两个片段。[处置规则](specs/isarch-cli.md#探索路径的限时与求解失败)
 

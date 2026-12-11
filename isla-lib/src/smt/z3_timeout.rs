@@ -34,6 +34,11 @@ thread_local! {
         const { Cell::new(None) };
 }
 
+#[cfg(all(test, feature = "smt-thread-interrupt"))]
+thread_local! {
+    pub(super) static TEST_WAIT_FOR_WATCHDOG: Cell<bool> = const { Cell::new(false) };
+}
+
 #[cfg(test)]
 pub(super) fn test_query_count() -> usize {
     TEST_QUERY_COUNT.with(std::cell::Cell::get)
@@ -453,6 +458,14 @@ fn thread_interrupt_call_with_timeout<T>(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (),
             }
         });
+        #[cfg(test)]
+        if TEST_WAIT_FOR_WATCHDOG.replace(false) {
+            // 先完成原生调用，再让看门线程到限，固定完成状态与超时状态的先后顺序。
+            let result = call();
+            armed_rx.recv().expect("thread-interrupt watchdog exited before it was armed");
+            watchdog.join().expect("thread-interrupt watchdog panicked");
+            return result;
+        }
         armed_rx.recv().expect("thread-interrupt watchdog exited before it was armed");
         let result = call();
         match call_state.compare_exchange(
@@ -521,6 +534,48 @@ fn formula_size(context: Z3_context, solver: Z3_solver, assumptions: usize) -> (
     }
 }
 
+fn checked_solver_call(
+    operation: SmtOperation,
+    source: SourceLoc,
+    context: Z3_context,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+) -> Result<Z3_lbool, Z3TimeoutError> {
+    let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
+    #[cfg(feature = "smt-thread-interrupt")]
+    let started = Instant::now();
+    let result = interruptible_z3_call!(
+        operation,
+        source,
+        context,
+        || { Some(formula_size(context, solver, assumptions.len())) },
+        solver_check(context, solver, assumptions, count)
+    );
+    #[cfg(feature = "smt-thread-interrupt")]
+    if let Err(Z3TimeoutError::Interrupted(limit)) = result {
+        report_check_timeout(operation, source, context, solver, assumptions, limit, started.elapsed());
+    }
+    result
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+fn report_check_timeout(
+    operation: SmtOperation,
+    source: SourceLoc,
+    context: Z3_context,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+    limit: Duration,
+    elapsed: Duration,
+) {
+    super::timeout_report::report_timeout(operation, source, limit, elapsed, || unsafe {
+        let text = super::dump::native_solver_smt2(context, solver, assumptions);
+        let mut stats = super::dump::native_solver_stats(context, solver);
+        stats["assumptions"] = serde_json::json!(assumptions.len());
+        (text, stats)
+    });
+}
+
 #[allow(non_snake_case)]
 pub(super) fn timeout_Z3_solver_check(
     context: Z3_context,
@@ -537,19 +592,10 @@ pub(super) fn timeout_Z3_solver_check(
     if let Some(result) = super::test_queries::next() {
         return Ok(result);
     }
-    let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
-    interruptible_z3_call!(
-        SmtOperation::CheckSat,
-        source_loc,
-        context,
-        || { Some(formula_size(context, solver, assumptions.len())) },
-        solver_check(context, solver, assumptions, count)
-    )
+    checked_solver_call(SmtOperation::CheckSat, source_loc, context, solver, assumptions)
 }
 
-/// 带独立 deadline 的 `Z3_solver_check`：与全局 `--smt-timeout` 相互独立，
-/// 供需要单独预算的查询（如 solve-state 的路径返回值具体化）使用。未启用
-/// `smt-thread-interrupt` 时无法中断，deadline 不生效。
+/// 使用调用方给出的时限，例如终态重解的预算。
 #[allow(non_snake_case)]
 pub(super) fn timeout_Z3_solver_check_deadline(
     context: Z3_context,
@@ -596,6 +642,10 @@ pub(super) fn timeout_Z3_solver_check_deadline(
     record_path_smt_call(SmtOperation::CheckSat, source_loc, elapsed, result.is_err());
     #[cfg(feature = "smtperf")]
     record_solve_result(SmtOperation::CheckSat, started.elapsed(), &result);
+    #[cfg(feature = "smt-thread-interrupt")]
+    if let Err(Z3TimeoutError::Interrupted(limit)) = result {
+        report_check_timeout(SmtOperation::CheckSat, source_loc, context, solver, assumptions, limit, elapsed);
+    }
     result
 }
 
@@ -619,14 +669,7 @@ pub(super) fn timeout_Z3_solver_check_assumptions(
     if let Some(result) = super::test_queries::next() {
         return Ok(result);
     }
-    let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
-    interruptible_z3_call!(
-        SmtOperation::CheckSatAssuming,
-        source_loc,
-        context,
-        || { Some(formula_size(context, solver, assumptions.len())) },
-        solver_check(context, solver, assumptions, count)
-    )
+    checked_solver_call(SmtOperation::CheckSatAssuming, source_loc, context, solver, assumptions)
 }
 
 #[allow(non_snake_case)]

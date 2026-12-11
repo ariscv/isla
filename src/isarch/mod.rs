@@ -13,7 +13,6 @@ mod representation;
 pub mod samples;
 mod solve_summary;
 pub mod target;
-mod timeout_report;
 pub mod value_hints;
 
 #[cfg(test)]

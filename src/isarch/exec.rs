@@ -2,8 +2,6 @@ use super::clause::normalize_clause_name;
 use super::encoding::encoding_paths;
 use super::solve_summary::SolveSummary;
 use super::target::{validate_fixed_prestate_value, InstructionCodec, Target};
-use super::timeout_report::TimeoutReporter;
-pub use super::timeout_report::{TimeoutReportConfig, TimeoutSmtOutput};
 use super::{get_all_clause_names, list_instructions, try_encode_instruction, try_get_assembly_name};
 use isla_lib::bitvector::BV;
 use isla_lib::config::{ExecutionLimitsConfig, MergeEnumerationMode};
@@ -896,8 +894,6 @@ impl SolveCollectorState {
 
 struct ErrorRecorder<'a> {
     collected: &'a Mutex<SolveCollectorState>,
-    reporter: &'a TimeoutReporter,
-    clause: &'a str,
     on_unknown: Option<isla_lib::config::PathFailureAction>,
 }
 
@@ -956,7 +952,8 @@ impl ErrorRecorder<'_> {
                 serde_json::json!({"kind":"no_smt_terminated_path", "reason":error.rejection_reason(), "purpose":reason,"source":source_loc,"signature":frame.path_signature(),"certification":"uncertified"})
             );
         }
-        self.collected.lock().expect("solve collector mutex poisoned").diagnostics.push(serde_json::json!({
+        let mut collected = self.collected.lock().expect("solve collector mutex poisoned");
+        collected.diagnostics.push(serde_json::json!({
             "status": "incomplete",
             "reason": error.rejection_reason().map_or_else(|| "path-error".to_owned(), |reason| reason.to_string()),
             "cause": error.query_failure().map(SmtError::diagnostic),
@@ -964,24 +961,14 @@ impl ErrorRecorder<'_> {
             "path-signature": frame.path_signature(),
             "error": error.to_string(),
         }));
-        self.record_configured_error_diagnostic(error)
-    }
-
-    fn record_configured_error_diagnostic(
-        &self,
-        error: &ExecError,
-    ) -> Vec<(isla_lib::timeout::TimeoutDiagnostic, bool)> {
-        self.collected.lock().expect("solve collector mutex poisoned").record_error(error);
-        let diagnostics = match error {
+        collected.record_error(error);
+        match error {
             ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) => {
                 let diagnostic = isla_lib::timeout::TimeoutDiagnostic::Smt(timeout.clone());
-                drop(diagnostic.dump().materialize());
-                vec![(diagnostic, self.reporter.trace_enabled())]
+                vec![(diagnostic, false)]
             }
             _ => Vec::new(),
-        };
-        self.reporter.report_error(self.clause, error);
-        diagnostics
+        }
     }
 }
 
@@ -1294,7 +1281,6 @@ pub fn solve_state_main<'ir, B: BV>(
     num_threads: usize,
     timeout: Option<u64>,
     execution_limits_config: Option<&ExecutionLimitsConfig>,
-    timeout_report_config: TimeoutReportConfig,
     fixed_inputs: &FixedSolveInputs<B>,
     value_hints: &[isla_lib::config::ValueHintConfig],
     memory_regions: Option<&[isla_lib::config::MemoryRegionConfig]>,
@@ -1398,7 +1384,6 @@ pub fn solve_state_main<'ir, B: BV>(
     let mut execution_limits = solve_execution_limits(&shared_state.symtab, execution_limits_config);
     // 样本入口已经决定 CLI 与 TOML 的优先级，执行器及终态过滤使用同一份有效配置。
     execution_limits.filter_model_exceptions = samples.filter_model_exceptions.clone().into();
-    let timeout_reporter = TimeoutReporter::new(timeout_report_config);
 
     for clause in clause_set {
         #[cfg(feature = "tracetool")]
@@ -1549,7 +1534,6 @@ pub fn solve_state_main<'ir, B: BV>(
                 batch_timeout,
                 model_timeout,
                 &execution_limits,
-                &timeout_reporter,
                 case_quota.clone(),
                 &batch_inputs,
                 batch_label,
@@ -1705,7 +1689,6 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     timeout: Option<u64>,
     model_timeout: Option<Duration>,
     execution_limits: &ExecutionLimits,
-    timeout_reporter: &TimeoutReporter,
     case_quota: Option<CaseQuota>,
     fixed_inputs: &FixedSolveInputs<B>,
     hint_label: Option<&str>,
@@ -2306,12 +2289,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                         std::mem::take(diagnostics),
                     );
                 };
-            let error_recorder = ErrorRecorder {
-                collected,
-                reporter: timeout_reporter,
-                clause: instruction_name,
-                on_unknown: solver.exploration_on_unknown(),
-            };
+            let error_recorder = ErrorRecorder { collected, on_unknown: solver.exploration_on_unknown() };
             if let Err((error, _)) = &exec_result {
                 error.assert_normal_execution();
             }
@@ -3462,7 +3440,6 @@ mod tests {
     }
 
     fn cache_fuzz_restore_fixture(sail_exception: bool, store: bool) {
-        use crate::isarch::timeout_report::{TimeoutReportConfig, TimeoutSmtOutput};
         use crate::isarch::{
             fuzz, path_cache,
             resident::ResidentPath,
@@ -3686,10 +3663,6 @@ mod tests {
             ..Default::default()
         };
         let samples = SampleSession::new(&options, Some(&limits.merge_enumeration)).unwrap();
-        let reporter = TimeoutReporter::new(TimeoutReportConfig {
-            output: TimeoutSmtOutput::new(false, true, false),
-            directory: root.clone(),
-        });
         // SharedState 没有 execute 函数；若误入探索，此处必然失败。
         let result = run_symbolic_execute_with_target(
             &mut target,
@@ -3702,7 +3675,6 @@ mod tests {
             None,
             None,
             &limits,
-            &reporter,
             None,
             &FixedSolveInputs::default(),
             None,
@@ -3741,7 +3713,6 @@ mod tests {
             None,
             None,
             &normal_limits,
-            &reporter,
             None,
             &FixedSolveInputs::default(),
             None,
@@ -4004,12 +3975,8 @@ mod tests {
         });
         let error = ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout.clone())));
         let collected = Mutex::new(SolveCollectorState::new());
-        let reporter = TimeoutReporter::new(TimeoutReportConfig {
-            output: TimeoutSmtOutput::new(false, false, true),
-            directory: PathBuf::new(),
-        });
 
-        let recorder = ErrorRecorder { collected: &collected, reporter: &reporter, clause: "zTEST", on_unknown: None };
+        let recorder = ErrorRecorder { collected: &collected, on_unknown: None };
         let diagnostics = recorder.record_error_diagnostic(&error, &frame, &shared_state);
 
         let state = collected.into_inner().unwrap();
@@ -4070,17 +4037,8 @@ mod tests {
             assert!(error.to_string().starts_with(&format!("{error_name}:")));
             let is_timeout = matches!(error, SmtError::Z3Timeout(_));
             let collected = Mutex::new(SolveCollectorState::new());
-            let reporter = TimeoutReporter::new(TimeoutReportConfig {
-                output: TimeoutSmtOutput::new(false, true, false),
-                directory: PathBuf::new(),
-            });
             use isla_lib::config::PathFailureAction;
-            let recorder = ErrorRecorder {
-                collected: &collected,
-                reporter: &reporter,
-                clause: "zTEST",
-                on_unknown: Some(PathFailureAction::Panic),
-            };
+            let recorder = ErrorRecorder { collected: &collected, on_unknown: Some(PathFailureAction::Panic) };
             let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 recorder.terminal_path_is_sat(isla_lib::smt::SmtResult::Error(error.clone()), &frame, &shared_state);
             }))
@@ -4119,16 +4077,8 @@ mod tests {
         let shared_state: SharedState<B64> = SharedState::empty(symtab);
         let frame = LocalFrame::new(function_name, &[], &Ty::Unit, None, &[]);
         let collected = Mutex::new(SolveCollectorState::new());
-        let reporter = TimeoutReporter::new(TimeoutReportConfig {
-            output: TimeoutSmtOutput::new(false, true, false),
-            directory: PathBuf::new(),
-        });
-        let recorder = ErrorRecorder {
-            collected: &collected,
-            reporter: &reporter,
-            clause: "zTEST",
-            on_unknown: Some(isla_lib::config::PathFailureAction::Panic),
-        };
+        let recorder =
+            ErrorRecorder { collected: &collected, on_unknown: Some(isla_lib::config::PathFailureAction::Panic) };
         assert!(!recorder.terminal_path_is_sat(result, &frame, &shared_state));
         let state = collected.into_inner().unwrap();
         assert_eq!(state.cases.len(), 0);
@@ -4187,11 +4137,7 @@ mod tests {
         let instrs: Vec<Instr<Name, B64>> = Vec::new();
         let frame = LocalFrame::new(function_name, &[], &Ty::Unit, None, &instrs);
         let collected = Mutex::new(SolveCollectorState::new());
-        let reporter = TimeoutReporter::new(TimeoutReportConfig {
-            output: TimeoutSmtOutput::new(false, true, false),
-            directory: PathBuf::new(),
-        });
-        let recorder = ErrorRecorder { collected: &collected, reporter: &reporter, clause: "zTEST", on_unknown: None };
+        let recorder = ErrorRecorder { collected: &collected, on_unknown: None };
         assert!(recorder.terminal_path_is_sat(isla_lib::smt::SmtResult::Sat, &frame, &shared_state));
         assert!(!recorder.terminal_path_is_sat(isla_lib::smt::SmtResult::Unsat, &frame, &shared_state));
         let state = collected.into_inner().unwrap();
@@ -4900,10 +4846,6 @@ mod tests {
                 .then(|| Mutex::new(ProgramControl::install())),
             terminal_query_start,
         };
-        let reporter = TimeoutReporter::new(TimeoutReportConfig {
-            output: TimeoutSmtOutput::new(false, false, true),
-            directory: PathBuf::new(),
-        });
         let mut limits = ExecutionLimits::default();
         if matches!(mode, EncodingFixture::MergeExecuteAs) {
             limits.path_merging = true;
@@ -4965,7 +4907,6 @@ mod tests {
             None,
             None,
             &limits,
-            &reporter,
             None,
             &FixedSolveInputs { instruction: fixed, ..FixedSolveInputs::default() },
             None,
@@ -5450,10 +5391,6 @@ mod tests {
                 vec![],
                 vec![],
             );
-            let reporter = TimeoutReporter::new(TimeoutReportConfig {
-                output: TimeoutSmtOutput::new(false, false, true),
-                directory: PathBuf::new(),
-            });
             let mut regs = RegisterBindings::new();
             regs.insert(vector_reg, false, UVal::Uninit(&Ty::AnyBits));
             let mut lets = Bindings::default();
@@ -5470,7 +5407,6 @@ mod tests {
                 None,
                 None,
                 &ExecutionLimits::default(),
-                &reporter,
                 None,
                 &FixedSolveInputs::default(),
                 None,
@@ -5596,10 +5532,6 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let reporter = TimeoutReporter::new(TimeoutReportConfig {
-            output: TimeoutSmtOutput::new(false, false, true),
-            directory: PathBuf::new(),
-        });
         let mut regs = RegisterBindings::new();
         regs.insert(mstatus, false, UVal::Init(Val::Bits(B64::zeros(64))));
         let cases = (0..4_u64)
@@ -5618,7 +5550,6 @@ mod tests {
                 None,
                 None,
                 &ExecutionLimits::default(),
-                &reporter,
                 None,
                 &FixedSolveInputs::default(),
                 None,
@@ -5740,10 +5671,6 @@ mod tests {
                 shared_state.trace.write_branch_sites(&shared_state);
             }
             let mut target = super::super::target::RV64::<B64>::default();
-            let reporter = TimeoutReporter::new(TimeoutReportConfig {
-                output: TimeoutSmtOutput::new(false, false, true),
-                directory: PathBuf::new(),
-            });
             let mut limits = ExecutionLimits::default();
             limits.max_forks_per_branch = (mode == "sampled").then_some(0);
             limits.on_limit_reached = Some(LimitBehavior::Concretize);
@@ -5758,7 +5685,6 @@ mod tests {
                 None,
                 None,
                 &limits,
-                &reporter,
                 suppress.then(|| CaseQuota { per_class: BTreeMap::from([(result_name.to_string(), 0)]) }),
                 &FixedSolveInputs::default(),
                 None,

@@ -346,10 +346,17 @@ pub(crate) use arm_error_replay::ArmErrorReplay;
 mod loop_observations;
 pub mod no_smt;
 mod query;
+mod timeout_report;
 pub(crate) use query::ArmErrorQueries;
+#[cfg(feature = "smt-thread-interrupt")]
+pub use timeout_report::configure_smt_timeout_dump;
+#[cfg(all(feature = "tracetool", feature = "smt-thread-interrupt"))]
+pub(crate) use timeout_report::set_smt_timeout_trace_path;
+#[cfg(feature = "smt-thread-interrupt")]
+pub(crate) use timeout_report::silent_smt_timeout_enabled;
+pub use timeout_report::{SmtTimeoutAction, SmtTimeoutDumpConfig, SMT_TIMEOUT_PANIC_PREFIX};
 mod z3_timeout;
 mod z3_version;
-pub use dump::configure_slow_query_dump;
 use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};
 use smtlib::*;
 use z3_timeout::{
@@ -2794,17 +2801,6 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         self.complete_model = b;
     }
 
-    fn model_eval_timeout_error(&self, timeout: &ModelEvalTimeoutContext, limit: std::time::Duration) -> ExecError {
-        let dump = timeout_dump_from_checkpoint(self.solver.checkpoint_snapshot(), timeout.dump_request.clone());
-        ExecError::Smt(z3_timeout_error(
-            SmtOperation::ModelEval,
-            SourceLoc::unknown(),
-            timeout.started.elapsed(),
-            limit,
-            dump,
-        ))
-    }
-
     fn eval_with_timeout(
         &self,
         ast: Z3_ast,
@@ -2818,7 +2814,33 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         .ok_or(ExecError::ProgramStopped)?;
         match evaluated {
             Ok(evaluated) => Ok(evaluated),
-            Err(Z3TimeoutError::Interrupted(limit)) => Err(self.model_eval_timeout_error(timeout_context, limit)),
+            Err(Z3TimeoutError::Interrupted(limit)) => {
+                let wall = timeout_context.started.elapsed();
+                let checkpoint = self.solver.checkpoint_snapshot();
+                let source = SourceLoc::unknown();
+                #[cfg(feature = "smt-thread-interrupt")]
+                timeout_report::report_timeout(SmtOperation::ModelEval, source, limit, wall, || {
+                    use std::fmt::Write as _;
+
+                    let z3_ctx = self.ctx.z3_ctx;
+                    let mut text = format!("; model_completion={model_completion}\n; model_eval_ast:\n");
+                    let ast = unsafe { CStr::from_ptr(Z3_ast_to_string(z3_ctx, ast)) };
+                    for line in ast.to_string_lossy().lines() {
+                        writeln!(text, "; {line}").unwrap();
+                    }
+                    text.push_str("; model:\n");
+                    let model = unsafe { CStr::from_ptr(Z3_model_to_string(z3_ctx, self.z3_model)) };
+                    for line in model.to_string_lossy().lines() {
+                        writeln!(text, "; {line}").unwrap();
+                    }
+                    let dump = timeout_dump_from_checkpoint(checkpoint.clone(), timeout_context.dump_request.clone());
+                    text.push_str(&dump.materialize().expect("生成模型求值的 SMT-LIB2 文本失败"));
+                    let stats = self.solver.diagnostic_solver_stats(self.solver.z3_solver);
+                    (text, stats)
+                });
+                let dump = timeout_dump_from_checkpoint(checkpoint, timeout_context.dump_request.clone());
+                Err(ExecError::Smt(z3_timeout_error(SmtOperation::ModelEval, source, wall, limit, dump)))
+            }
         }
     }
 
@@ -5131,7 +5153,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             None
         };
         let diagnostic_started = diagnostic_dump.as_ref().map(|_| Instant::now());
-        let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSatAssuming);
         let selection = group_target
@@ -5199,7 +5220,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             query.deactivate_selectors(&selection.selectors);
         }
-        self.slow_query_finish(slow_query, query.z3_solver, Some(exp), info, z3_result);
         if let Some(profile) = budget_profile {
             profile.finish(z3_result);
         }
@@ -5366,7 +5386,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         };
         let shadow = if lowered { None } else { self.shadow_probe(&assumptions) };
-        let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
@@ -5407,7 +5426,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             Error(query.failure(info, check_started.elapsed(), resource_budget))
         };
-        self.slow_query_finish(slow_query, query.z3_solver, None, info, z3_result);
         if let Err(error) = query.record_result(self, &result) {
             return Error(error);
         }
@@ -5515,12 +5533,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         })
     }
 
-    /// 带独立时间盒的 `check_sat`：deadline 到期后软中断 Z3 并返回超时错误。
+    /// 使用调用方的独立时限，例如具体化路径终值时的预算。
     ///
-    /// 与 `--smt-timeout` 的全局单次 operation 上限相互独立，供"路径终值
-    /// 物化"这类需要单独预算的查询使用。未启用 `smt-thread-interrupt`
-    /// feature 时无法中断 Z3，退化为普通 `check_sat`（deadline 不生效，
-    /// 与 `--smt-timeout` 在该构建下的既有行为一致）。
+    /// 启用 `smt-thread-interrupt` 时到限会软中断 Z3，并应用已配置的超时处置策略。
+    /// 未启用该特性时沿用普通求解。
     pub fn check_sat_deadline(&mut self, info: SourceLoc, deadline: Duration) -> SmtResult {
         if self.no_smt() {
             return Error(self.no_smt_cannot_continue("model_query_deadline", info));

@@ -139,20 +139,25 @@ trim_interval_secs = 60
 
 `--z3-memory-budget` 接受单位为 MiB 的整数，或带二进制单位 `K/M/G/T` 后缀的整数。后缀不区分大小写，KiB 向上取整到 MiB。`32G` 等于 `32768M`。低于正水位时，常驻线程保留远端臂回放缓存。达到水位时，空闲线程可丢弃缓存，热缓存按臂数轮换，等待中的父线程可丢弃可重建的求解缓存。`cache_idle_ms=0` 表示立即回收空闲缓存，`cache_jobs=0` 表示达到回收条件时每臂轮换。水位为零时，按空闲时长和臂数回收远端臂缓存，进程堆回收门槛为 8 GiB。Linux glibc 上进程堆回收共用同一节流间隔，`trim_interval_secs=0` 表示不限制间隔。
 
-## 慢 SMT 查询导出
+## SMT 超时导出
 
-默认关闭；用显式 CLI 选项导出已返回的慢查询，不改变查询结果，也不依赖区域合并开关：
+单次 SMT 操作缺省不限时。`--smt-timeout` 接受正整数秒或 `s/m/h` 后缀。构建时须启用 `smt-thread-interrupt`，否则传入该选项会报错并退出，状态码为 1。
 
 ```sh
-isarch -A <ir> -C <config> --slow-query-dump-dir queries \
-  --slow-query-threshold 20s --slow-query-dump-limit 5 solve-state --clause <name>
+isarch -A <ir> -C <config> --smt-timeout 20s \
+  --smt-timeout-action silent --smt-timeout-dump-limit 5 solve-state --clause <name>
 ```
 
-`--slow-query-dump-dir` 开启导出；阈值默认 `20s`，支持正整数秒及 `s/m/h` 后缀；份数上限默认 `5`，必须为正整数。单独传阈值或上限、零值、非法值均报错。每次进程最多配置一次，目录中生成 `query-NNN.smt2` 和同名 JSON；请为不同进程使用各自的输出目录。
+| 参数 | 行为 |
+| --- | --- |
+| `--smt-timeout-action <panic\|silent>` | 默认 `panic`，先导出第一份单次操作超时产物，再 panic 并报告导出位置及摘要。`silent` 记录超时并向调用方返回结构化超时结果。 |
+| `--smt-timeout-dump-dir <path>` | 文件导出目录，默认 `output/smt-timeout`。 |
+| `--smt-timeout-dump-output <destinations>` | 逗号分隔的 `file,stdout,itrace`，默认 `file`。选择 `itrace` 时须同时配置 `--itrace`。 |
+| `--smt-timeout-dump-limit <n>` | `silent` 模式每进程最多导出 `n` 次，默认 5。一次超时向所选的全部目标导出，合计为一次。0 表示仅记录超时。 |
 
-SMT2 包含已发布／事务缓冲断言、活动臂条件及临时查询条件，可以离线重放。JSON 记录源位置、结果、solver／Context／线程身份、是否主 solver、检查前后 statistics、断言来源与依赖、展开定义后的共享 DAG／树节点数及导出耗时。树节点数饱和会明确标记，不代表实际分配大小。只记录真正提交给 Z3 且正常返回的检查；缓存命中和中断错误不导出，中断错误仍走已有 timeout SMT 输出。
+SMT2 保留实际交给 Z3 的断言及临时假设，可离线重放。文件注释包含查询用途、源位置、限时、耗时与 Z3 统计。Make 对应的变量为 `SMT_TIMEOUT`、`SMT_TIMEOUT_ACTION`、`SMT_TIMEOUT_DUMP_DIR`、`SMT_TIMEOUT_DUMP_OUTPUT` 和 `SMT_TIMEOUT_DUMP_LIMIT`。通过 Make 输出到 `itrace` 时设置 `ITRACE=1`。
 
-JSON 的 `resources` 记录查询线程的 CPU 时间。在 Linux 上还记录用户态／内核态 CPU、上下文切换和缺页计数差，以及查询前后的进程 RSS。RSS 会受同进程其他线程影响。资源采集随慢查询导出开启。
+终值重解使用路径剩余时间、终值专用限时与单次操作限时中的最小值。终值重解被线程中断时也应用上述导出和处置策略。
 
 ## 子命令
 
@@ -422,7 +427,7 @@ progress = true
 
 ### 探索路径的限时与求解失败
 
-`[execution_limits.solver] on_unknown = "panic"` 是缺省。探索路径遇到 Z3 未判定、超时或资源耗尽时，isarch 立即 panic 并以非零状态退出。`--solver-on-unknown=panic|dead` 覆盖 TOML，旧值 `error` 报配置错误，请迁移到 `panic`。显式选择 `dead` 时继续探索，并记录受影响的路径。收尾返回 66，路径缓存标作废。
+`[execution_limits.solver] on_unknown = "panic"` 是缺省。探索路径遇到 Z3 未判定、原生超时或资源耗尽时，isarch 立即 panic 并以非零状态退出。`--solver-on-unknown=panic|dead` 覆盖 TOML，旧值 `error` 报配置错误，请迁移到 `panic`。显式选择 `dead` 时继续探索，并记录受影响的路径。单次 SMT 操作使用 `--smt-timeout-action silent` 时，超时路径也按 `dead` 记录。若运行丢弃了求解失败的路径，收尾返回 66，路径缓存标作废。
 
 `[execution_limits] on_path_timeout = "panic"` 是逐路径 `--timeout` 的缺省处置。`--on-path-timeout=panic|dead` 覆盖 TOML。显式选择 `dead` 时使用原来的逐路径到限记录并继续探索。两类 panic 都报告 IR 函数、PC、Sail 位置、用途、耗时、限额和路径深度。scheduler 将这类退出记为 `error`，诊断行保存在结果 JSON 的 `errors` 中。
 
