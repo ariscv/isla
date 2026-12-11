@@ -644,7 +644,9 @@ fn flat_query_rejects_a_slice_that_does_not_satisfy_the_original_target() {
         // 模拟不等价的化简，确认满足试片的模型不能绕过对原始目标的核验。
         let original_target = target.mk_not();
         let before = z3_timeout::test_query_count();
-        let result = solver.flat_query(&[target.z3_ast], 0, &[], Some(&original_target), info).unwrap();
+        let result = solver
+            .flat_query(&[target.z3_ast], 0, &[], Some(&original_target), info, query::FlatQueryMode::AllowSlices)
+            .unwrap();
         assert!(matches!(result, Some(query::FlatQuery::Complete(_))));
         assert_eq!(z3_timeout::test_query_count() - before, 4);
         assert!(!solver.has_stashed_model());
@@ -797,6 +799,70 @@ fn small_boolean_proof_reuses_incremental_solver_with_large_prefix() {
 }
 
 #[test]
+fn small_region_boolean_proof_checks_a_large_disjunction_once() {
+    in_default_process("small_region_boolean_proof_checks_a_large_disjunction_once", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (last_value, expected) in [(42, Sat), (41, Unsat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            flat_query_prefix(&mut solver, info);
+            let (short, long) = flat_query_choices(&mut solver, info);
+            let flag = solver.declare_const(Ty::Bool, info);
+            let guard = large_active_guard(&mut solver, info, Var(flag));
+            let tx = solver.start_transaction();
+            solver.assert(guard);
+            // 关闭会被优先检查的四个试片，仅保留最后一个长析取项的两种结果。
+            for symbol in short {
+                solver.assert(Not(Box::new(Var(symbol))));
+            }
+            for &symbol in &long[..3] {
+                solver.assert_eq(Var(symbol), smtlib::bits64(41, 8));
+            }
+            solver.assert_eq(Var(long[3]), smtlib::bits64(last_value, 8));
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_bool(&Var(flag), info), expected);
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+            assert_eq!(z3_timeout::last_solver_query().1, 0);
+            assert!(solver.region_query.is_none());
+            solver.rollback_transaction(tx);
+        }
+    });
+}
+
+#[test]
+fn small_region_boolean_proof_lowers_a_large_native_guard() {
+    in_default_process("small_region_boolean_proof_lowers_a_large_native_guard", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        let impossible = Not(Box::new(Var(flag)));
+        let guard = large_active_guard(&mut solver, info, Var(flag));
+        let tx = solver.start_transaction_with_guard(Some(guard));
+        assert!(solver.transaction_assertions().is_empty());
+        assert_eq!(unsafe { Z3_solver_get_num_scopes(ctx.z3_ctx, solver.z3_solver) }, 1);
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_bool(&impossible, info), Unsat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(z3_timeout::last_solver_query().1, 0);
+        assert!(solver.region_query.is_none());
+        solver.rollback_transaction(tx);
+        assert_eq!(unsafe { Z3_solver_get_num_scopes(ctx.z3_ctx, solver.z3_solver) }, 0);
+        assert_eq!(solver.check_sat_with_for_bool(&impossible, info), Sat);
+    });
+}
+
+fn large_active_guard(solver: &mut Solver<B64>, info: SourceLoc, mut guard: Exp<Sym>) -> Exp<Sym> {
+    for _ in 0..128 {
+        let left = solver.declare_const(Ty::Bool, info);
+        let right = solver.declare_const(Ty::Bool, info);
+        guard = And(Box::new(Or(Box::new(Var(left)), Box::new(Var(right)))), Box::new(guard));
+    }
+    guard
+}
+
+#[test]
 fn small_region_boolean_proof_lowers_a_large_active_guard() {
     in_default_process("small_region_boolean_proof_lowers_a_large_active_guard", || {
         let ctx = Context::new(Config::new());
@@ -807,12 +873,8 @@ fn small_region_boolean_proof_lowers_a_large_active_guard() {
         let field = solver.declare_bitvector(8, info);
         let buffered = solver.declare_const(Ty::Bool, info);
         let equals = |value| Eq(Box::new(Var(field)), Box::new(smtlib::bits64(value, 8)));
-        let mut guard = Ite(Box::new(Var(choose)), Box::new(equals(17)), Box::new(equals(19)));
-        for _ in 0..128 {
-            let left = solver.declare_const(Ty::Bool, info);
-            let right = solver.declare_const(Ty::Bool, info);
-            guard = And(Box::new(Or(Box::new(Var(left)), Box::new(Var(right)))), Box::new(guard));
-        }
+        let guard = Ite(Box::new(Var(choose)), Box::new(equals(17)), Box::new(equals(19)));
+        let guard = large_active_guard(&mut solver, info, guard);
         let tx = solver.start_transaction();
         solver.assert(guard);
         solver.assert(Var(buffered));
