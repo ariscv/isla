@@ -40,15 +40,23 @@ impl QueryAdmission {
     }
 
     pub(super) fn acquire(&self) -> Result<QueryPermit<'_>, SmtError> {
+        self.acquire_until(None).map(|permit| permit.expect("无限时的准入等待必须取得许可"))
+    }
+
+    pub(super) fn acquire_until(&self, deadline: Option<Instant>) -> Result<Option<QueryPermit<'_>>, SmtError> {
         let mut listener = None;
         let mut active = self.state.active.lock().unwrap();
         loop {
             if stopping() {
                 return Err(SmtError::ProgramStopped);
             }
+            let remaining = deadline.map(|until| until.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                return Ok(None);
+            }
             if *active < self.capacity {
                 *active += 1;
-                return Ok(QueryPermit(self));
+                return Ok(Some(QueryPermit(self)));
             }
             if listener.is_none() && program_control::checks_enabled() && program_control::active() {
                 // 登记时也可能同步收到已发布的停止事件，因此先让出准入锁。
@@ -65,7 +73,10 @@ impl QueryAdmission {
             if let Some(waiting) = TEST_ADMISSION_WAITING.take() {
                 let _ = waiting.send(());
             }
-            active = self.state.changed.wait(active).unwrap();
+            active = match remaining {
+                Some(remaining) => self.state.changed.wait_timeout(active, remaining).unwrap().0,
+                None => self.state.changed.wait(active).unwrap(),
+            };
         }
     }
 
@@ -218,8 +229,7 @@ unsafe fn completed_model_ast(z3: Z3_context, model: Z3_model, ast: Z3_ast) -> R
         return Err(SmtError::ProgramStopped);
     }
     let mut evaluated = ptr::null_mut();
-    let success = z3_timeout::program_call(z3, || Z3_model_eval(z3, model, ast, true, &mut evaluated))
-        .ok_or(SmtError::ProgramStopped)?;
+    let success = z3_timeout::verify_model_eval(z3, model, ast, true, &mut evaluated)?;
     assert!(success && !evaluated.is_null(), "补全求解模型必须得到具体值");
     Ok(evaluated)
 }
@@ -879,6 +889,15 @@ impl<'ctx> QuerySolver<'ctx> {
         }
     }
 
+    pub(super) fn check_probe(
+        &self,
+        operation: SmtOperation,
+        info: SourceLoc,
+        assumptions: &[Z3_ast],
+    ) -> Result<Z3_lbool, SmtError> {
+        z3_timeout::check_probe(operation, info, self.ctx.z3_ctx, self.z3_solver, assumptions)
+    }
+
     pub(super) fn resource_budget(&self) -> Option<ResourceBudget> {
         let limit = self.ctx.config.rlimit?;
         let before = unsafe { proof_profile::resource_count(self.ctx, self.z3_solver).unwrap_or(0) };
@@ -970,6 +989,7 @@ impl<'ctx> QuerySolver<'ctx> {
         let started = Instant::now();
         let z3_result = match timeout_Z3_solver_check_assumptions(ctx.z3_ctx, native, &[selector.z3_ast], info) {
             Ok(result) => result,
+            Err(Z3TimeoutError::ProgramStopped) => return Error(SmtError::ProgramStopped),
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 let dump = timeout_dump_from_checkpoint(
                     verifier.checkpoint_snapshot(),
@@ -1120,11 +1140,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             (lowering, sat_model)
         };
 
-        // 显式查询预算优先，仍可对完整公式使用无作用域检查。
+        // Context 自带的预算优先。试片和完整检查使用同一个查询截止时间。
         if matches!(mode, FlatQueryMode::AllowSlices)
             && self.ctx.config.rlimit.is_none()
             && self.ctx.config.native_timeout.is_none()
-            && configured_smt_operation_timeout().is_none()
         {
             let slice = {
                 let _setup = WorkTimer::start(WorkKind::QuerySetup);
@@ -1183,17 +1202,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         unsafe { self.build_sat_lowering_query(&fragment, &lowering, &conjuncts, Some(arm))? }
                     };
                     query.set_timeout_ms(remaining.min(u128::from(global_timeout_ms.min(SLICE_TIMEOUT_MS))) as u32);
-                    let result = timeout_Z3_solver_check(ctx, query.z3_solver, &[], info);
+                    let result = query.check_probe(SmtOperation::CheckSat, info, &[]);
                     if stopping() {
                         return Err(SmtError::ProgramStopped);
                     }
-                    if result.ok() == Some(Z3_L_TRUE) {
+                    if result? == Z3_L_TRUE {
                         let verified = self.record_check_result_with(&Sat, query.z3_solver, |model| unsafe {
                             sat_model.prepare(query.ctx, model)?;
                             let verified =
                                 witness_shadow::verify_complete_query(query.ctx, model, &complete, original_target);
                             if stopping() {
                                 return Err(SmtError::ProgramStopped);
+                            }
+                            if let Some(error) = z3_timeout::verification_error() {
+                                return Err(error);
                             }
                             Ok(verified)
                         })?;

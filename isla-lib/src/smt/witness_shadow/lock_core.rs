@@ -70,7 +70,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return run_base();
         }
         let Ok(free) = leaves(self.ctx, targets) else {
-            return Ok(Z3_L_UNDEF);
+            return Err(Z3TimeoutError::ProgramStopped);
         };
         locks.retain(|(input, _)| !free.contains(&input.z3_ast));
         if locks.is_empty() {
@@ -90,7 +90,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut all = Vec::with_capacity(base_assumptions.len() + lock_eqs.len());
         loop {
             if program_control::stopping() {
-                return Ok(Z3_L_UNDEF);
+                return Err(Z3TimeoutError::ProgramStopped);
             }
             all.clear();
             all.extend_from_slice(base_assumptions);

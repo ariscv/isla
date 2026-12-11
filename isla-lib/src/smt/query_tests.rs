@@ -951,6 +951,139 @@ fn z3_timeout_honors_explicit_positive_limit() {
     });
 }
 
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_keeps_witness_prefix_refutation_and_flat_slices() {
+    in_default_process("z3_timeout_keeps_witness_prefix_refutation_and_flat_slices", || {
+        configure_z3_timeout(Some(Duration::from_secs(60)));
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let word = solver.declare_bitvector(8, info);
+        let premise = Bvult(Box::new(Var(word)), Box::new(smtlib::bits64(10, 8)));
+        solver.assert(premise);
+        solver.remember_witness_inputs(&[(word, ConstantValue::Bv64(8, 0))]);
+        let goal = Eq(Box::new(Var(word)), Box::new(smtlib::bits64(7, 8)));
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
+        assert_eq!(test_query_count() - before, 0);
+        assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+
+        let word = solver.translate_exp(&Var(word));
+        let small = word.mk_bvule(&Ast::mk_bv_u64(&ctx, 8, 7));
+        let larger = word.mk_bvule(&Ast::mk_bv_u64(&ctx, 8, 15)).mk_and(&word.mk_bvuge(&Ast::mk_bv_u64(&ctx, 8, 0)));
+        assert_eq!(solver.refute_prefix_arithmetic(&small.mk_and(&larger.mk_not()), &[], info), Some(Unsat));
+        assert_eq!(test_query_count() - before, 1);
+
+        flat_query_prefix(&mut solver, info);
+        flat_query_choices(&mut solver, info);
+        let result = solver.flat_query(&[], 0, &[], None, info, query::FlatQueryMode::AllowSlices).unwrap();
+        assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+        assert_eq!(test_query_count() - before, 2);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_in_flat_slice_returns_the_interrupted_formula() {
+    in_default_process("z3_timeout_in_flat_slice_returns_the_interrupted_formula", || {
+        let limit = Duration::from_millis(150);
+        configure_z3_timeout(Some(limit));
+        let directory = std::env::temp_dir().join(format!("isla-flat-slice-timeout-{}", std::process::id()));
+        configure_smt_timeout_dump(SmtTimeoutDumpConfig {
+            directory: directory.clone(),
+            action: SmtTimeoutAction::Silent,
+            limit: 0,
+            ..Default::default()
+        });
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let (short, _) = flat_query_choices(&mut solver, info);
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        let Err(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) =
+            solver.flat_query(&[], 0, &[], None, info, query::FlatQueryMode::AllowSlices)
+        else {
+            panic!("析取试片必须交付结构化的单次 SMT 超时");
+        };
+        assert_eq!(timeout.limit, limit);
+        assert_eq!(timeout.operation, SmtOperation::CheckSat);
+        assert_eq!(test_query_count(), 1);
+        assert!(!solver.has_stashed_model());
+        assert!(!directory.exists());
+        assert!(!timeout.dump.is_materialized());
+        assert_eq!(dump::TEST_NATIVE_DUMP_PRINTS.get(), 0);
+        let mut names = crate::timeout::SmtDumpNames::default();
+        names.insert_ir_name(0, "first_arm".to_owned());
+        names.bind_symbol_to_ir_name(short[0].id, 0);
+        let name = names.symbol_name(short[0].id);
+        timeout.dump.configure_names(names);
+        let text = timeout.dump.materialize().unwrap();
+        assert_eq!(timeout.dump.materialize().unwrap(), text);
+        assert_eq!(dump::TEST_NATIVE_DUMP_PRINTS.get(), 1);
+        assert!(text.contains(&format!("(declare-fun {name} () Bool)")));
+        let replay = Context::new(Config::new());
+        let solver = parse_timeout_dump(&replay, &text);
+        assert_eq!(unsafe { Z3_solver_check(replay.z3_ctx, solver.z3_solver) }, Z3_L_TRUE);
+        let negated = format!("{text}\n(assert (not {name}))\n");
+        let solver = parse_timeout_dump(&replay, &negated);
+        assert_eq!(unsafe { Z3_solver_check(replay.z3_ctx, solver.z3_solver) }, Z3_L_FALSE);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_exhausted_prefix_budget_skips_the_full_native_check() {
+    in_default_process("z3_timeout_exhausted_prefix_budget_skips_the_full_native_check", || {
+        let limit = Duration::from_millis(350);
+        configure_z3_timeout(Some(limit));
+        enable_native_check_count();
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let word = solver.declare_bitvector(8, info);
+        let word = solver.translate_exp(&Var(word));
+        let small = word.mk_bvule(&Ast::mk_bv_u64(&ctx, 8, 7));
+        let large = word.mk_bvule(&Ast::mk_bv_u64(&ctx, 8, 15)).mk_and(&word.mk_bvuge(&Ast::mk_bv_u64(&ctx, 8, 0)));
+        let deadline = z3_timeout::QueryDeadline::new(Instant::now(), limit, info);
+        z3_timeout::with_query_deadline(deadline, || {
+            assert_eq!(solver.refute_prefix_arithmetic(&small.mk_and(&large.mk_not()), &[], info), Some(Unsat));
+            assert_eq!(native_check_count(), 1);
+            std::thread::sleep(deadline.until.saturating_duration_since(Instant::now()));
+            let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) = solver.check_sat(info) else {
+                panic!("完整检查必须拒绝已耗尽的查询预算");
+            };
+            assert_eq!(timeout.limit, limit);
+            assert_eq!(timeout.operation, SmtOperation::CheckSat);
+            assert_eq!(native_check_count(), 1);
+        });
+        assert_eq!(solver.check_sat(info), Sat);
+        assert_eq!(native_check_count(), 2);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_reinterrupts_a_native_check_after_early_cancellation() {
+    in_default_process("z3_timeout_reinterrupts_a_native_check_after_early_cancellation", || {
+        let limit = Duration::from_millis(100);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let target = entry_hard_target(&mut solver, info);
+        solver.assert(target);
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        z3_timeout::TEST_EXPECT_CHECK_CANCELED.set(true);
+        let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) = solver.check_sat_deadline(info, limit) else {
+            panic!("原生检查应在早到取消之后再次被中断");
+        };
+        assert_eq!(timeout.limit, limit);
+        assert_eq!(timeout.operation, SmtOperation::CheckSat);
+        assert!(!z3_timeout::TEST_EXPECT_CHECK_CANCELED.get());
+    });
+}
+
 fn floating_prefix(solver: &mut Solver<B64>) {
     let value = solver.declare_bitvector(32, SourceLoc::unknown());
     let float = FPUnary(smtlib::FPUnary::FromIEEE(8, 24), Box::new(Var(value)));
@@ -4232,13 +4365,14 @@ fn smt_timeout_model_eval_exports_fragment_completion_and_assumption_model() {
         let fragment = word_ast.extract(63, 0);
         let fragment =
             unsafe { CStr::from_ptr(Z3_ast_to_string(ctx.z3_ctx, fragment.z3_ast)) }.to_str().unwrap().to_owned();
-        let limit = Duration::from_millis(1);
+        let limit = Duration::from_millis(50);
         configure_z3_timeout(Some(limit));
         let timeout_context = ModelEvalTimeoutContext {
             started: Instant::now(),
             dump_request: SmtDumpRequest::GetValues { expressions: vec![Var(word)] },
         };
         z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        z3_timeout::TEST_EXPECT_MODEL_CANCELED.set(true);
         let Err(ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout)))) =
             model.get_large_bv_with_timeout(word_ast, 128, &timeout_context)
         else {
@@ -4246,6 +4380,7 @@ fn smt_timeout_model_eval_exports_fragment_completion_and_assumption_model() {
         };
         assert_eq!(timeout.operation, SmtOperation::ModelEval);
         assert_eq!(timeout.limit, limit);
+        assert!(!z3_timeout::TEST_EXPECT_MODEL_CANCELED.get());
 
         let files: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| entry.unwrap().path()).collect();
         assert_eq!(files.len(), 1);
@@ -4260,6 +4395,56 @@ fn smt_timeout_model_eval_exports_fragment_completion_and_assumption_model() {
         let replay = unsafe { CStr::from_ptr(Z3_eval_smtlib2_string(replay_context.z3_ctx, input.as_ptr())) };
         assert!(replay.to_str().unwrap().starts_with("sat\n"), "{replay:?}");
         std::fs::remove_dir_all(directory).unwrap();
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_prefers_program_stop_when_both_interrupts_arrive() {
+    in_default_process("z3_timeout_prefers_program_stop_when_both_interrupts_arrive", || {
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+
+        let directory = std::env::temp_dir().join(format!("isla-overlapping-timeout-{}", std::process::id()));
+        configure_smt_timeout_dump(SmtTimeoutDumpConfig { directory: directory.clone(), ..Default::default() });
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        z3_timeout::TEST_AFTER_WATCHDOG.set(Some(Box::new(|| {
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            assert_eq!(program_control::reason(), Some("SIGTERM"));
+        })));
+        assert_eq!(solver.check_sat_deadline(info, Duration::from_millis(50)), Error(SmtError::ProgramStopped));
+        assert!(!directory.exists());
+        drop(checks);
+        drop(control);
+        assert_eq!(solver.check_sat(info), Sat);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_flat_slice_model_verification_uses_the_query_deadline() {
+    in_default_process("z3_timeout_flat_slice_model_verification_uses_the_query_deadline", || {
+        let limit = Duration::from_millis(300);
+        configure_z3_timeout(Some(limit));
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        flat_query_choices(&mut solver, info);
+        z3_timeout::TEST_EXPECT_MODEL_CANCELED.set(true);
+        z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.set(true);
+        let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) = solver.check_sat(info) else {
+            panic!("完整公式的模型核验应传播共享预算的超时");
+        };
+        assert_eq!(timeout.operation, SmtOperation::ModelEval);
+        assert_eq!(timeout.limit, limit);
+        assert_eq!(test_query_count(), 1);
+        assert!(!z3_timeout::TEST_EXPECT_MODEL_CANCELED.get());
+        assert!(!solver.has_stashed_model());
     });
 }
 

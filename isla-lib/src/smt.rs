@@ -361,7 +361,7 @@ use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};
 use smtlib::*;
 use z3_timeout::{
     timeout_Z3_model_eval, timeout_Z3_solver_check, timeout_Z3_solver_check_assumptions,
-    timeout_Z3_solver_check_deadline, timeout_error as z3_timeout_error, Z3TimeoutError,
+    timeout_error as z3_timeout_error, Z3TimeoutError,
 };
 use z3_version::MIN_Z3_VERSION;
 
@@ -1505,10 +1505,12 @@ fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {
     version >= MIN_Z3_VERSION
 }
 
-// Z3 的缺省处理器会 exit(1)。仅整场停止引起的 canceled 交回调用点处理。
+// 预期的取消交回原生调用边界，由它注销登记并清理 Context。
 unsafe extern "C" fn z3_error_handler(ctx: Z3_context, code: ErrorCode) {
     let message = CStr::from_ptr(Z3_get_error_msg(ctx, code));
-    if crate::executor::program_control::stopping() && code == ErrorCode::Exception && message.to_bytes() == b"canceled"
+    if code == ErrorCode::Exception
+        && message.to_bytes() == b"canceled"
+        && (crate::executor::program_control::stopping() || z3_timeout::watchdog_canceled(ctx))
     {
         return;
     }
@@ -2808,12 +2810,11 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         result: &mut Z3_ast,
         timeout_context: &ModelEvalTimeoutContext,
     ) -> Result<bool, ExecError> {
-        let evaluated = z3_timeout::program_call(self.ctx.z3_ctx, || {
-            timeout_Z3_model_eval(self.ctx.z3_ctx, self.z3_model, ast, model_completion, result, SourceLoc::unknown())
-        })
-        .ok_or(ExecError::ProgramStopped)?;
+        let evaluated =
+            timeout_Z3_model_eval(self.ctx.z3_ctx, self.z3_model, ast, model_completion, result, SourceLoc::unknown());
         match evaluated {
             Ok(evaluated) => Ok(evaluated),
+            Err(Z3TimeoutError::ProgramStopped) => Err(ExecError::ProgramStopped),
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 let wall = timeout_context.started.elapsed();
                 let checkpoint = self.solver.checkpoint_snapshot();
@@ -4816,6 +4817,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         purpose: query::QueryPurpose<'_>,
         target: Option<Ast<'ctx>>,
     ) -> SmtResult {
+        self.run_logical_query(
+            info,
+            SmtOperation::CheckSatAssuming,
+            || SmtDumpRequest::CheckSatWith(exp.clone()),
+            None,
+            |solver, started| solver.check_sat_with_target_inner(exp, info, purpose, target, started),
+        )
+    }
+
+    fn check_sat_with_target_inner(
+        &mut self,
+        exp: &Exp<Sym>,
+        info: SourceLoc,
+        purpose: query::QueryPurpose<'_>,
+        target: Option<Ast<'ctx>>,
+        started: Instant,
+    ) -> SmtResult {
         let label = match purpose {
             query::QueryPurpose::General
             | query::QueryPurpose::EntryBranchFeasibility(_)
@@ -4859,7 +4877,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return Error(z3_query_error(info, Duration::ZERO, None, reason.into(), false));
         }
 
-        let started = Instant::now();
         self.performance_info.start();
 
         // 先做无上下文的等价化简，恒假目标不必反复求解整个路径。
@@ -5111,8 +5128,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         let flat = flat_query.is_some();
         let prefix_search = if fresh_prefix_solver {
-            match query::HEAVY_QUERIES.acquire() {
-                Ok(search) => Some(search),
+            let deadline = z3_timeout::query_deadline();
+            match query::HEAVY_QUERIES.acquire_until(deadline.map(|deadline| deadline.until)) {
+                Ok(Some(search)) => Some(search),
+                Ok(None) => {
+                    return self.logical_timeout(
+                        info,
+                        SmtOperation::CheckSatAssuming,
+                        deadline.expect("有截止时间的准入等待才会超时"),
+                        SmtDumpRequest::CheckSatWith(exp.clone()),
+                    );
+                }
                 Err(error) => return Error(error),
             }
         } else {
@@ -5194,6 +5220,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let z3_result = match native {
             Ok(result) => result,
+            Err(Z3TimeoutError::ProgramStopped) => return Error(SmtError::ProgramStopped),
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 if let Some(profile) = budget_profile {
                     profile.finish(Z3_L_UNDEF);
@@ -5298,6 +5325,87 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         control: Option<Sym>,
         original_target: Option<&Ast<'ctx>>,
     ) -> SmtResult {
+        self.run_logical_query(
+            info,
+            SmtOperation::CheckSat,
+            || SmtDumpRequest::CheckSat,
+            None,
+            |solver, started| {
+                solver.check_sat_for_exit_inner(info, partitioned_errors, control, original_target, started)
+            },
+        )
+    }
+
+    fn run_logical_query(
+        &mut self,
+        info: SourceLoc,
+        operation: SmtOperation,
+        request: impl FnOnce() -> SmtDumpRequest,
+        explicit_limit: Option<Duration>,
+        check: impl FnOnce(&mut Self, Instant) -> SmtResult,
+    ) -> SmtResult {
+        let started = Instant::now();
+        let deadline = z3_timeout::query_deadline().or_else(|| {
+            explicit_limit
+                .or_else(configured_smt_operation_timeout)
+                .map(|limit| z3_timeout::QueryDeadline::new(started, limit, info))
+        });
+        let Some(deadline) = deadline else { return check(self, started) };
+        z3_timeout::with_query_deadline(deadline, || {
+            if crate::executor::program_control::stopping() {
+                return Error(SmtError::ProgramStopped);
+            }
+            if started < deadline.until {
+                let result = check(self, deadline.started);
+                if result == Error(SmtError::ProgramStopped) || crate::executor::program_control::stopping() {
+                    return Error(SmtError::ProgramStopped);
+                }
+                if let Some(error) = z3_timeout::verification_error() {
+                    self.last_check_sat = false;
+                    self.asserts_since_check = 0;
+                    return Error(error);
+                }
+                if Instant::now() < deadline.until || matches!(result, Error(SmtError::Z3Timeout(_))) {
+                    return result;
+                }
+            }
+            self.logical_timeout(info, operation, deadline, request())
+        })
+    }
+
+    fn logical_timeout(
+        &mut self,
+        info: SourceLoc,
+        operation: SmtOperation,
+        deadline: z3_timeout::QueryDeadline,
+        request: SmtDumpRequest,
+    ) -> SmtResult {
+        if crate::executor::program_control::stopping() {
+            return Error(SmtError::ProgramStopped);
+        }
+        self.last_check_sat = false;
+        self.asserts_since_check = 0;
+        let wall = deadline.started.elapsed();
+        let checkpoint = self.checkpoint_snapshot();
+        #[cfg(feature = "smt-thread-interrupt")]
+        timeout_report::report_timeout(operation, info, deadline.limit, wall, || {
+            let text = timeout_dump_from_checkpoint(checkpoint.clone(), request.clone())
+                .materialize()
+                .expect("生成超时查询的 SMT-LIB2 文本失败");
+            (text.to_string(), self.diagnostic_solver_stats(self.z3_solver))
+        });
+        let dump = timeout_dump_from_checkpoint(checkpoint, request);
+        Error(z3_timeout_error(operation, info, wall, deadline.limit, dump))
+    }
+
+    fn check_sat_for_exit_inner(
+        &mut self,
+        info: SourceLoc,
+        partitioned_errors: bool,
+        control: Option<Sym>,
+        original_target: Option<&Ast<'ctx>>,
+        started: Instant,
+    ) -> SmtResult {
         if self.no_smt() {
             return Error(self.no_smt_cannot_continue("model_or_general_query", info));
         }
@@ -5312,7 +5420,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.asserts_since_check = 0;
             return Sat;
         }
-        let started = Instant::now();
         let pending = self.transaction_assertions();
         if crate::executor::program_control::stopping() {
             return Error(SmtError::ProgramStopped);
@@ -5405,6 +5512,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let z3_result = match native {
             Ok(result) => result,
+            Err(Z3TimeoutError::ProgramStopped) => return Error(SmtError::ProgramStopped),
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 if let Some(shadow) = shadow {
                     shadow.finish(Z3_L_UNDEF);
@@ -5538,6 +5646,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 启用 `smt-thread-interrupt` 时到限会软中断 Z3，并应用已配置的超时处置策略。
     /// 未启用该特性时沿用普通求解。
     pub fn check_sat_deadline(&mut self, info: SourceLoc, deadline: Duration) -> SmtResult {
+        let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback("terminal_model");
+        self.run_logical_query(
+            info,
+            SmtOperation::CheckSat,
+            || SmtDumpRequest::CheckSat,
+            cfg!(feature = "smt-thread-interrupt").then_some(deadline),
+            |solver, started| solver.check_sat_deadline_inner(info, started),
+        )
+    }
+
+    fn check_sat_deadline_inner(&mut self, info: SourceLoc, started: Instant) -> SmtResult {
         if self.no_smt() {
             return Error(self.no_smt_cannot_continue("model_query_deadline", info));
         }
@@ -5545,13 +5664,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.note_deferred_mandatory_query("model_or_general", info, true);
             return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "model_or_general" });
         }
-        let started = Instant::now();
         let pending = self.transaction_assertions();
         if crate::executor::program_control::stopping() {
             return Error(SmtError::ProgramStopped);
         }
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
-        let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback("terminal_model");
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
         }
@@ -5563,18 +5680,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let resource_budget = query.resource_budget();
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
-        let native = timeout_Z3_solver_check_deadline(
-            self.ctx.z3_ctx,
-            query.z3_solver,
-            query.assumptions(&assumptions),
-            info,
-            deadline,
-        );
+        let native = timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, query.assumptions(&assumptions), info);
         if let Some(depth0) = depth0 {
             depth0.finish(native.unwrap_or(Z3_L_UNDEF));
         }
         let z3_result = match native {
             Ok(result) => result,
+            Err(Z3TimeoutError::ProgramStopped) => return Error(SmtError::ProgramStopped),
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 if let Some(shadow) = shadow {
                     shadow.finish(Z3_L_UNDEF);

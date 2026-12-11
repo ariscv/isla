@@ -170,13 +170,24 @@ mod tests {
         solver.assert(equals.clone());
         let assumption = solver.translate_exp(&Not(Box::new(equals)));
         let text = unsafe { native_solver_smt2(ctx.z3_ctx, solver.z3_solver, &[assumption.z3_ast]) };
-        let parsed = CString::new(text).unwrap();
-        let replay = Solver::<B64>::new(&ctx);
-        unsafe {
-            Z3_set_error_handler(ctx.z3_ctx, None);
-            Z3_solver_from_string(ctx.z3_ctx, replay.z3_solver, parsed.as_ptr());
-            assert_eq!(Z3_get_error_code(ctx.z3_ctx), ErrorCode::OK, "{parsed:?}");
-            assert_eq!(Z3_solver_check(ctx.z3_ctx, replay.z3_solver), Z3_L_FALSE);
+        let mut names = SmtDumpNames::default();
+        names.insert_ir_name(2097, "colour".to_owned());
+        names.insert_ir_name(42, "local_colour".to_owned());
+        names.insert_enum_members(2097, vec!["red".to_owned()]);
+        names.bind_symbol_to_ir_name(symbol.id, 42);
+        let named = NativeProbeDump::from_text(text.clone()).materialize_with_names(&names).unwrap();
+        for name in ["isla_colour__n2097", "isla_red__e2097_m0", &names.symbol_name(symbol.id)] {
+            assert!(named.contains(name), "回放文本缺少 {name}\n{named}");
+        }
+        for text in [text, named] {
+            let parsed = CString::new(text).unwrap();
+            let replay = Solver::<B64>::new(&ctx);
+            unsafe {
+                Z3_set_error_handler(ctx.z3_ctx, None);
+                Z3_solver_from_string(ctx.z3_ctx, replay.z3_solver, parsed.as_ptr());
+                assert_eq!(Z3_get_error_code(ctx.z3_ctx), ErrorCode::OK, "{parsed:?}");
+                assert_eq!(Z3_solver_check(ctx.z3_ctx, replay.z3_solver), Z3_L_FALSE);
+            }
         }
     }
 
@@ -378,7 +389,13 @@ pub(super) unsafe fn native_solver_smt2(context: Z3_context, solver: Z3_solver, 
         (0..Z3_ast_vector_size(context, vector)).map(|i| Z3_ast_vector_get(context, vector, i)).collect();
     let text = benchmark_to_smt2(context, &assertions, assumptions);
     Z3_ast_vector_dec_ref(context, vector);
+    repair_native_smt2(text)
+}
 
+#[cfg(feature = "smt-thread-interrupt")]
+fn repair_native_smt2(text: String) -> String {
+    #[cfg(test)]
+    TEST_NATIVE_DUMP_PRINTS.set(TEST_NATIVE_DUMP_PRINTS.get() + 1);
     // Z3 的 benchmark 打印器将整数命名的枚举类型引用写为 k!<id>0，
     // 声明中却保留 k!<id>。只修正本仓库使用的零参数枚举类型声明。
     static ENUM_DECLARATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -387,6 +404,139 @@ pub(super) unsafe fn native_solver_smt2(context: Z3_context, solver: Z3_solver, 
     match declaration.replace_all(&text, "${1}0 0))") {
         std::borrow::Cow::Owned(repaired) => repaired,
         std::borrow::Cow::Borrowed(_) => text,
+    }
+}
+
+#[cfg(all(test, feature = "smt-thread-interrupt"))]
+thread_local! {
+    pub(super) static TEST_NATIVE_DUMP_PRINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+struct ProbeFormula {
+    context: Z3_context,
+    root: Z3_ast,
+}
+
+// 这个独立上下文只含诊断公式，由 Mutex 串行访问，不被工作线程继续使用。
+#[cfg(feature = "smt-thread-interrupt")]
+unsafe impl Send for ProbeFormula {}
+
+#[cfg(feature = "smt-thread-interrupt")]
+impl Drop for ProbeFormula {
+    fn drop(&mut self) {
+        unsafe { Z3_del_context(self.context) }
+    }
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+pub(super) struct NativeProbeDump {
+    formula: std::sync::Mutex<Option<ProbeFormula>>,
+    text: std::sync::OnceLock<String>,
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+impl NativeProbeDump {
+    pub(super) fn from_text(text: String) -> Self {
+        Self { formula: std::sync::Mutex::new(None), text: std::sync::OnceLock::from(text) }
+    }
+
+    unsafe fn snapshot(source: Z3_context, root: Z3_ast) -> Self {
+        let config = Z3_mk_config();
+        let context = Z3_mk_context(config);
+        Z3_del_config(config);
+        Z3_set_ast_print_mode(context, AstPrintMode::SmtLib2Compliant);
+        let root = Z3_translate(source, root, context);
+        assert!(!root.is_null(), "复制 SMT 探针公式失败");
+        Self { formula: std::sync::Mutex::new(Some(ProbeFormula { context, root })), text: Default::default() }
+    }
+
+    pub(super) unsafe fn from_solver(source: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast]) -> Self {
+        let vector = Z3_solver_get_assertions(source, solver);
+        Z3_ast_vector_inc_ref(source, vector);
+        let terms: Vec<_> = (0..Z3_ast_vector_size(source, vector))
+            .map(|index| Z3_ast_vector_get(source, vector, index))
+            .chain(assumptions.iter().copied())
+            .collect();
+        let root = match terms.as_slice() {
+            [] => Z3_mk_true(source),
+            [root] => *root,
+            _ => Z3_mk_and(source, terms.len().try_into().unwrap(), terms.as_ptr()),
+        };
+        let snapshot = Self::snapshot(source, root);
+        Z3_ast_vector_dec_ref(source, vector);
+        snapshot
+    }
+
+    pub(super) unsafe fn from_model_eval(source: Z3_context, ast: Z3_ast) -> Self {
+        Self::snapshot(source, Z3_mk_eq(source, ast, ast))
+    }
+
+    pub(super) fn text(&self) -> &str {
+        self.text.get_or_init(|| {
+            let formula = self.formula.lock().unwrap().take().unwrap();
+            repair_native_smt2(unsafe { benchmark_to_smt2(formula.context, &[formula.root], &[]) })
+        })
+    }
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+impl SmtDumpSource for NativeProbeDump {
+    fn materialize(&self) -> Result<String, String> {
+        self.materialize_with_names(&SmtDumpNames::default())
+    }
+
+    fn materialize_with_names(&self, names: &SmtDumpNames) -> Result<String, String> {
+        // 打印器为整数命名的声明添加尾缀 0。保留引号、注释和其他标识符。
+        static FUNCTION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static ENUM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static CONSTRUCTOR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static TOKEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let function = FUNCTION.get_or_init(|| regex::Regex::new(r"(?m)^\(declare-fun (k!([0-9]+)0) ").unwrap());
+        let enumeration = ENUM
+            .get_or_init(|| regex::Regex::new(r"(?m)^\(declare-datatypes \(\((k!([0-9]+)0) 0\)\) ([^\n]+)").unwrap());
+        let constructor = CONSTRUCTOR.get_or_init(|| regex::Regex::new(r"\((k!([0-9]+)0)\)").unwrap());
+        let token = TOKEN.get_or_init(|| regex::Regex::new(r#";[^\n]*|\|[^|]*\||"(?:[^"]|"")*"|[^\s();"|]+"#).unwrap());
+        let text = self.text();
+        let mut renames: std::collections::HashMap<_, _> = function
+            .captures_iter(text)
+            .map(|capture| {
+                let symbol = capture.get(1).unwrap().as_str();
+                let id = capture[2].parse().unwrap();
+                (symbol, names.symbol_name(id))
+            })
+            .collect();
+        for capture in enumeration.captures_iter(text) {
+            let symbol = capture.get(1).unwrap().as_str();
+            let id = capture[2].parse().unwrap();
+            renames.insert(symbol, names.enum_sort_name(id));
+            for (index, member) in constructor.captures_iter(capture.get(3).unwrap().as_str()).enumerate() {
+                let symbol = member.get(1).unwrap().as_str();
+                renames.insert(symbol, names.enum_member_name(id, index, member[2].parse().unwrap()));
+            }
+        }
+        if renames.is_empty() {
+            return Ok(text.to_owned());
+        }
+        let context = Context::new_smtlib2_dump(Config::new());
+        // 让 Z3 决定 SMT-LIB2 标识符的引用形式。
+        let renames: std::collections::HashMap<_, _> = renames
+            .into_iter()
+            .map(|(symbol, name)| unsafe {
+                let name = CString::new(name).unwrap();
+                let z3 = context.z3_ctx;
+                let boolean = Z3_mk_bool_sort(z3);
+                let ast = Z3_mk_const(z3, Z3_mk_string_symbol(z3, name.as_ptr()), boolean);
+                let printed = CStr::from_ptr(Z3_ast_to_string(z3, ast)).to_str().unwrap().to_owned();
+                (symbol, printed)
+            })
+            .collect();
+        Ok(token
+            .replace_all(text, |capture: &regex::Captures<'_>| {
+                let original = capture.get(0).unwrap().as_str();
+                renames.get(original).map_or(original, String::as_str).to_owned()
+            })
+            .into_owned())
     }
 }
 
