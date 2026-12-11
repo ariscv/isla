@@ -2801,20 +2801,6 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         self.complete_model = b;
     }
 
-    fn model_eval_timeout_error(&self, timeout: &ModelEvalTimeoutContext, limit: std::time::Duration) -> ExecError {
-        let wall = timeout.started.elapsed();
-        let checkpoint = self.solver.checkpoint_snapshot();
-        #[cfg(feature = "smt-thread-interrupt")]
-        timeout_report::report_timeout(SmtOperation::ModelEval, SourceLoc::unknown(), limit, wall, || {
-            let dump = timeout_dump_from_checkpoint(checkpoint.clone(), timeout.dump_request.clone());
-            let text = dump.materialize().expect("生成模型求值的 SMT-LIB2 文本失败");
-            let stats = self.solver.diagnostic_solver_stats(self.solver.z3_solver);
-            (text.to_string(), stats)
-        });
-        let dump = timeout_dump_from_checkpoint(checkpoint, timeout.dump_request.clone());
-        ExecError::Smt(z3_timeout_error(SmtOperation::ModelEval, SourceLoc::unknown(), wall, limit, dump))
-    }
-
     fn eval_with_timeout(
         &self,
         ast: Z3_ast,
@@ -2828,7 +2814,33 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         .ok_or(ExecError::ProgramStopped)?;
         match evaluated {
             Ok(evaluated) => Ok(evaluated),
-            Err(Z3TimeoutError::Interrupted(limit)) => Err(self.model_eval_timeout_error(timeout_context, limit)),
+            Err(Z3TimeoutError::Interrupted(limit)) => {
+                let wall = timeout_context.started.elapsed();
+                let checkpoint = self.solver.checkpoint_snapshot();
+                let source = SourceLoc::unknown();
+                #[cfg(feature = "smt-thread-interrupt")]
+                timeout_report::report_timeout(SmtOperation::ModelEval, source, limit, wall, || {
+                    use std::fmt::Write as _;
+
+                    let z3_ctx = self.ctx.z3_ctx;
+                    let mut text = format!("; model_completion={model_completion}\n; model_eval_ast:\n");
+                    let ast = unsafe { CStr::from_ptr(Z3_ast_to_string(z3_ctx, ast)) };
+                    for line in ast.to_string_lossy().lines() {
+                        writeln!(text, "; {line}").unwrap();
+                    }
+                    text.push_str("; model:\n");
+                    let model = unsafe { CStr::from_ptr(Z3_model_to_string(z3_ctx, self.z3_model)) };
+                    for line in model.to_string_lossy().lines() {
+                        writeln!(text, "; {line}").unwrap();
+                    }
+                    let dump = timeout_dump_from_checkpoint(checkpoint.clone(), timeout_context.dump_request.clone());
+                    text.push_str(&dump.materialize().expect("生成模型求值的 SMT-LIB2 文本失败"));
+                    let stats = self.solver.diagnostic_solver_stats(self.solver.z3_solver);
+                    (text, stats)
+                });
+                let dump = timeout_dump_from_checkpoint(checkpoint, timeout_context.dump_request.clone());
+                Err(ExecError::Smt(z3_timeout_error(SmtOperation::ModelEval, source, wall, limit, dump)))
+            }
         }
     }
 

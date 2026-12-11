@@ -138,10 +138,16 @@ mod output {
                 reporter.started,
                 state.exported
             ));
+            let temporary = path.with_extension("pending");
             let result = fs::create_dir_all(directory).and_then(|()| {
-                let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
+                let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+                let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+                drop(file);
+                written.and_then(|()| fs::rename(&temporary, &path)).inspect_err(|_| {
+                    if let Err(error) = fs::remove_file(&temporary) {
+                        eprintln!("清理 SMT 超时临时文件 {} 失败。{error}", temporary.display());
+                    }
+                })
             });
             require_write(result, &path.display().to_string());
             targets.push(path.display().to_string());

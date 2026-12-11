@@ -4115,11 +4115,7 @@ fn check_timeout_dump(action: Option<SmtTimeoutAction>, explicit_deadline: bool)
         assert!(dump.contains(text), "超时导出缺少 {text}");
     }
     let replay_context = Context::new(Config::new());
-    let replay = Solver::<B64>::new(&replay_context);
-    unsafe {
-        Z3_solver_from_string(replay_context.z3_ctx, replay.z3_solver, CString::new(dump.as_bytes()).unwrap().as_ptr());
-        assert_eq!(Z3_get_error_code(replay_context.z3_ctx), z3_sys::ErrorCode::OK);
-    }
+    parse_timeout_dump(&replay_context, &dump);
     if action.is_some() {
         use crate::config::PathFailureAction;
         use crate::error::ExecError;
@@ -4173,6 +4169,161 @@ fn smt_timeout_dumps_an_independent_deadline_before_panicking() {
 fn smt_timeout_silent_returns_timeout_and_caps_exports() {
     in_default_process("smt_timeout_silent_returns_timeout_and_caps_exports", || {
         check_timeout_dump(Some(SmtTimeoutAction::Silent), false);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+fn parse_timeout_dump<'ctx>(context: &'ctx Context, dump: &str) -> Solver<'ctx, B64> {
+    let replay = Solver::new(context);
+    let input = CString::new(dump).unwrap();
+    unsafe {
+        Z3_solver_from_string(context.z3_ctx, replay.z3_solver, input.as_ptr());
+        assert_eq!(Z3_get_error_code(context.z3_ctx), ErrorCode::OK);
+    }
+    replay
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn smt_timeout_concurrent_exports_cap_and_replay_assumptions() {
+    in_default_process("smt_timeout_concurrent_exports_cap_and_replay_assumptions", || {
+        let directory = std::env::temp_dir().join(format!("isla-concurrent-smt-timeout-{}", std::process::id()));
+        configure_smt_timeout_dump(SmtTimeoutDumpConfig {
+            directory: directory.clone(),
+            action: SmtTimeoutAction::Silent,
+            limit: 2,
+            ..Default::default()
+        });
+        let limit = Duration::from_millis(1);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let ctx = Context::new(Config::new());
+                    let mut solver = Solver::<B64>::new(&ctx);
+                    let info = SourceLoc::unknown();
+                    let symbol = solver.declare_const(Ty::Bool, info);
+                    solver.assert(Not(Box::new(Var(symbol))));
+
+                    let transaction = solver.start_transaction();
+                    solver.assert(Var(symbol));
+                    start.wait();
+                    z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+                    let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) =
+                        solver.check_sat_deadline(info, limit)
+                    else {
+                        panic!("每个线程都应收到结构化超时");
+                    };
+                    assert_eq!(timeout.operation, SmtOperation::CheckSat);
+                    assert_eq!(timeout.limit, limit);
+                    assert_eq!(z3_timeout::last_solver_query().1, 1);
+                    solver.rollback_transaction(transaction);
+                    assert_eq!(solver.check_sat(info), Sat);
+                });
+            }
+        });
+
+        let files: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(files.len(), 2);
+        let ctx = Context::new(Config::new());
+        for path in files {
+            assert_eq!(path.extension().unwrap(), "smt2");
+            let dump = std::fs::read_to_string(path).unwrap();
+            assert!(dump.contains("(check-sat)"));
+            let replay = parse_timeout_dump(&ctx, &dump);
+            assert_eq!(unsafe { Z3_solver_check(ctx.z3_ctx, replay.z3_solver) }, Z3_L_FALSE, "{dump}");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn smt_timeout_model_eval_exports_fragment_completion_and_assumption_model() {
+    in_default_process("smt_timeout_model_eval_exports_fragment_completion_and_assumption_model", || {
+        let directory = std::env::temp_dir().join(format!("isla-model-eval-timeout-{}", std::process::id()));
+        configure_smt_timeout_dump(SmtTimeoutDumpConfig {
+            directory: directory.clone(),
+            action: SmtTimeoutAction::Silent,
+            ..Default::default()
+        });
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let witness = solver.declare_const(Ty::Bool, info);
+        let word = solver.declare_bitvector(128, info);
+        solver.assert(Eq(Box::new(Var(word)), Box::new(Bits(vec![true; 128]))));
+        let assumption = Var(witness);
+        assert_eq!(solver.check_sat_with(&assumption, info), Sat);
+        let mut model = Model::new(&solver);
+        assert_eq!(model.get_var(witness).unwrap().unwrap_exp(), Bool(true));
+        let summary = format!("{model:?}");
+        assert!(summary.contains("true"));
+
+        let word_ast = solver.translate_exp(&Var(word));
+        let fragment = word_ast.extract(63, 0);
+        let fragment =
+            unsafe { CStr::from_ptr(Z3_ast_to_string(ctx.z3_ctx, fragment.z3_ast)) }.to_str().unwrap().to_owned();
+        let limit = Duration::from_millis(1);
+        configure_z3_timeout(Some(limit));
+        let timeout_context = ModelEvalTimeoutContext {
+            started: Instant::now(),
+            dump_request: SmtDumpRequest::GetValues { expressions: vec![Var(word)] },
+        };
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        let Err(ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout)))) =
+            model.get_large_bv_with_timeout(word_ast, 128, &timeout_context)
+        else {
+            panic!("位向量分片求值应返回结构化超时");
+        };
+        assert_eq!(timeout.operation, SmtOperation::ModelEval);
+        assert_eq!(timeout.limit, limit);
+
+        let files: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].extension().unwrap(), "smt2");
+        let dump = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(dump.contains(&format!("; model_eval_ast:\n; {fragment}\n")), "{dump}");
+        assert!(dump.contains("; model_completion=true\n"), "{dump}");
+        let expected_model = summary.lines().map(|line| format!("; {line}\n")).collect::<String>();
+        assert!(dump.contains(&format!("; model:\n{expected_model}")), "{dump}");
+        let replay_context = Context::new(Config::new());
+        let input = CString::new(dump).unwrap();
+        let replay = unsafe { CStr::from_ptr(Z3_eval_smtlib2_string(replay_context.z3_ctx, input.as_ptr())) };
+        assert!(replay.to_str().unwrap().starts_with("sat\n"), "{replay:?}");
+        std::fs::remove_dir_all(directory).unwrap();
+    });
+}
+
+#[cfg(all(feature = "smt-thread-interrupt", target_os = "linux"))]
+#[test]
+fn smt_timeout_partial_write_reports_error_without_publishing_file() {
+    in_default_process("smt_timeout_partial_write_reports_error_without_publishing_file", || {
+        let directory = std::env::temp_dir().join(format!("isla-smt-timeout-write-error-{}", std::process::id()));
+        configure_smt_timeout_dump(SmtTimeoutDumpConfig {
+            directory: directory.clone(),
+            action: SmtTimeoutAction::Silent,
+            ..Default::default()
+        });
+        let mut original = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut original), 0);
+            let limited = libc::rlimit { rlim_cur: 128, ..original };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limited), 0);
+            assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+        }
+        let limit = Duration::from_millis(1);
+        let result = std::panic::catch_unwind(|| {
+            timeout_report::report_timeout(SmtOperation::CheckSat, SourceLoc::unknown(), limit, limit, || {
+                ("(check-sat)\n".repeat(128), serde_json::Value::Null)
+            });
+        });
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &original) }, 0);
+        let message = result.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.starts_with(SMT_TIMEOUT_PANIC_PREFIX), "{message}");
+        assert!(message.contains(&std::io::Error::from_raw_os_error(libc::EFBIG).to_string()), "{message}");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        std::fs::remove_dir(directory).unwrap();
     });
 }
 

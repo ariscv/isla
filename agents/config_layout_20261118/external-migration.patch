@@ -22,7 +22,10 @@
  
 --- a/scheduler/MAKE_INTEGRATION_PLAN.md
 +++ b/scheduler/MAKE_INTEGRATION_PLAN.md
-@@ -80,4 +80,4 @@
+@@ -77,7 +77,7 @@
+ | `output/<arch>_<clause>.json` | 实际生成结果，见 [exec.rs](../isla/src/isarch/exec.rs) 的 `solve_state_main` | 留在节点；回传路径、大小、完成状态 |
+ | `output/timeout-smt/` 或显式 `--timeout-smt-dir` | 可选 SMT dump | 留在节点，摘要列明位置 |
+ | `outputs/` | recipe 会创建；不代表全部结果都写这里 | 同样登记实际产物，不能只收这个目录 |
 -| TOML 内声明的样本输出路径 | 取决于 `[execution_limits.merge_enumeration]` 等配置 | 作为输出处理，不能误当输入上传 |
 +| TOML 内声明的样本输出路径 | 取决于 `[execution_limits.path_merge.enumeration]` 等配置 | 作为输出处理，不能误当输入上传 |
  

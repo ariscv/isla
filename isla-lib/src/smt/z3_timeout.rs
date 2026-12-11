@@ -34,6 +34,11 @@ thread_local! {
         const { Cell::new(None) };
 }
 
+#[cfg(all(test, feature = "smt-thread-interrupt"))]
+thread_local! {
+    pub(super) static TEST_WAIT_FOR_WATCHDOG: Cell<bool> = const { Cell::new(false) };
+}
+
 #[cfg(test)]
 pub(super) fn test_query_count() -> usize {
     TEST_QUERY_COUNT.with(std::cell::Cell::get)
@@ -453,6 +458,14 @@ fn thread_interrupt_call_with_timeout<T>(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (),
             }
         });
+        #[cfg(test)]
+        if TEST_WAIT_FOR_WATCHDOG.replace(false) {
+            // 先完成原生调用，再让看门线程到限，固定完成状态与超时状态的先后顺序。
+            let result = call();
+            armed_rx.recv().expect("thread-interrupt watchdog exited before it was armed");
+            watchdog.join().expect("thread-interrupt watchdog panicked");
+            return result;
+        }
         armed_rx.recv().expect("thread-interrupt watchdog exited before it was armed");
         let result = call();
         match call_state.compare_exchange(

@@ -44,6 +44,6 @@
 | filter_model_exceptions | filter_model_exceptions（不动） | 输出过滤 |
 | judge_resident_batch_size | judge_resident_batch_size（不动） | judge恢复上限 |
 
-草案微调：regions使用显式kind区分四种现有语义，避免把范围筛选误当合并策略。求解组本基线只有bool_proof_rlimit；no_smt、skip_branch_checks、skip_bool_proofs、no_smt_keep_bool_proofs不存在，不新增。当时的慢 SMT 查询导出为独立 CLI 接口，基线无 TOML 字段。当前接口见 [SMT 超时导出](../../specs/isarch-cli.md#smt-超时导出)。
+草案微调：regions使用显式kind区分四种现有语义，避免把范围筛选误当合并策略。求解组本基线只有bool_proof_rlimit；no_smt、skip_branch_checks、skip_bool_proofs、no_smt_keep_bool_proofs不存在，不新增。CLI诊断slow-query-*是现有独立全局SMT接口，基线无TOML字段，本轮保留。
 
 运行时ExecutionLimits的path_merging、region_step_budget等名称不改；配置DTO删除对应旧字段。进程冻结只安装功能/诊断/证明参数，保持原冻结粒度。
