@@ -1,5 +1,5 @@
 //! 在安全指令边界固化已经认证的区域前缀。
-use super::{reject, reject_query, ArmErrorSink, RegionResult};
+use super::{reject, reject_query, reject_with_detail, ArmErrorSink, RegionResult};
 use crate::executor::*;
 use crate::smt::SolverTransaction;
 
@@ -78,7 +78,11 @@ impl<'ir, 'task, B: BV> Instruction<'ir, 'task, B> {
             // 保存点不允许改写更早的事件。沿用区域入口回放。
             solver.rollback_transaction(self.transaction);
             *frame = self.frame;
-            return Err(reject(frame, SpeculativeRejectReason::IncompatibleState));
+            return Err(reject_with_detail(
+                frame,
+                SpeculativeRejectReason::IncompatibleState,
+                RejectionDetail::IncompatibleState("prefix_transaction_invalid"),
+            ));
         }
         solver.commit_transaction();
         self.errors.forward(sink);

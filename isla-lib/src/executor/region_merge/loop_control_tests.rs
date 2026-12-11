@@ -607,13 +607,15 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
             self.paths.lock().unwrap().push((task.frame, task.checkpoint, task.fork_cond));
         }
     }
-    for (threads, width, abort) in [
-        (1, 4, None),
-        (2, 4, None),
-        (4, 4, None),
-        (2, 2, None),
-        (4, 4, Some(ExecError::ProgramStopped)),
-        (4, 4, Some(ExecError::Timeout)),
+    for (threads, width, promote, overlap, abort) in [
+        (1, 4, false, false, None),
+        (2, 4, false, false, None),
+        (4, 4, false, false, None),
+        (2, 2, false, false, None),
+        (4, 4, true, false, None),
+        (4, 4, true, true, None),
+        (4, 4, false, false, Some(ExecError::ProgramStopped)),
+        (4, 4, false, false, Some(ExecError::Timeout)),
     ] {
         let loc = SourceLoc::unknown();
         let mut shared = SharedState::empty(crate::ir::Symtab::new());
@@ -622,6 +624,10 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         let n = shared.symtab.intern("zslice_count");
         let reg = shared.symtab.intern("zslice_result_register");
         shared.registers.insert(reg, Ty::I64);
+        let input_reg = shared.symtab.intern("zslice_input_register");
+        let input_slot = shared.symtab.intern("zslice_input_value");
+        let input_ty = Ty::Bits(8);
+        shared.registers.insert(input_reg, input_ty.clone());
         let flag = shared.symtab.intern("zslice_wrote");
         let store = |byte| {
             Instr::PrimopVariadic(
@@ -637,16 +643,25 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
                 loc,
             )
         };
+        let different_count = |count| Exp::Call(crate::ir::Op::Neq, vec![Exp::Id(n), Exp::I64(count)]);
+        let skip_read = if overlap {
+            Exp::Call(crate::ir::Op::And, vec![different_count(1), different_count(4)])
+        } else {
+            different_count(1)
+        };
         let body = [
+            Instr::Jump(skip_read, 3, loc),
+            Instr::Decl(input_slot, input_ty.clone(), loc),
+            Instr::Copy(Loc::Id(input_slot), Exp::Id(input_reg), loc),
             Instr::Decl(flag, Ty::Bool, loc),
             Instr::Copy(Loc::Id(reg), Exp::Id(n), loc),
-            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(4)]), 5, loc),
+            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(4)]), 8, loc),
             store(0x11),
-            Instr::Goto(6),
+            Instr::Goto(9),
             store(0x44),
-            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(8)]), 9, loc),
+            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(8)]), 12, loc),
             Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), loc),
-            Instr::Goto(10),
+            Instr::Goto(13),
             Instr::PrimopUnary(Loc::Id(RETURN), primop::not_bool::<B64>, Exp::I128(1), loc),
             Instr::End,
         ];
@@ -661,9 +676,14 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         let mut state = TaskState::new().with_execution_limits(limits);
         let gate = (Mutex::new(std::collections::HashSet::<String>::new()), std::sync::Condvar::new());
         let imports = Arc::new(Mutex::new(Vec::new()));
+        let claims = Arc::new(Mutex::new(Vec::new()));
         let seen = imports.clone();
+        let claimed_slices = claims.clone();
         let injected = abort.clone();
         state.arm_test_hook = Some(Arc::new(move |point| {
+            if let Some(index) = point.strip_prefix("slice/claim/") {
+                claimed_slices.lock().unwrap().push(index.parse::<usize>().unwrap());
+            }
             if threads == 4 {
                 if let Some(index) = point.strip_prefix("slice/delivered/") {
                     gate.0.lock().unwrap().insert(format!("done/{index}"));
@@ -719,6 +739,11 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         let arg = Val::Symbolic(solver.define_const(value, loc));
         let mut frame = LocalFrame::new(caller, &[(n, &Ty::I64)], &Ty::I64, Some(std::slice::from_ref(&arg)), &code);
         frame.regs_mut().insert(reg, false, UVal::Init(Val::I64(0)));
+        frame.regs_mut().insert(
+            input_reg,
+            false,
+            if promote { UVal::Uninit(&input_ty) } else { UVal::Init(Val::Bits(B64::new(0, 8))) },
+        );
         frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::new());
         crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
         let initial_ram = frame.memory().ram_version();
@@ -820,6 +845,7 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
                 let mut model = crate::smt::Model::new(&mut verify);
                 model.set_complete_model(true);
                 let mut writes = Vec::new();
+                let mut reads = Vec::new();
                 for (event, guard) in solver.trace().events_with_guards_rev() {
                     if guard.is_some_and(|g| model.get_exp(g).unwrap().unwrap_exp() == Bool(false)) {
                         continue;
@@ -827,21 +853,38 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
                     if let Event::WriteMem { address, data, bytes, .. } = event {
                         writes.push((model.get_val(address).unwrap(), model.get_val(data).unwrap(), *bytes));
                     }
+                    if let Event::ReadReg(name, _, value) = event {
+                        if *name == input_reg {
+                            reads.push(value);
+                        }
+                    }
                 }
                 assert_eq!(writes, [(Val::Bits(B64::new(0x1000, 64)), Val::Bits(B64::new(expected, 8)), 1)]);
+                assert_eq!(reads.len(), usize::from(count == 1 || (overlap && count == 4)));
+                if promote {
+                    assert!(matches!(frame.regs().get_last_if_initialized(input_reg), Some(Val::Symbolic(_))));
+                    for value in reads {
+                        assert_eq!(Some(value), frame.regs().get_last_if_initialized(input_reg));
+                    }
+                }
             }
         }
         assert_eq!(covered, vec![1; width]);
         assert_eq!(
             *imports.lock().unwrap(),
-            match threads {
-                1 => vec![],
-                2 => vec![1],
-                4 => vec![1, 2, 3],
+            match (threads, overlap) {
+                (1, false) => vec![],
+                (2, false) => vec![1],
+                (4, false) => vec![1, 2, 3],
+                (4, true) => vec![1, 3],
                 _ => unreachable!(),
             },
-            "T{threads} 实际导入"
+            "T{threads} 实际导入，入口初值提升={promote}，重叠读取={overlap}"
         );
+        if promote {
+            claims.lock().unwrap().sort_unstable();
+            assert_eq!(*claims.lock().unwrap(), [1, 2, 3], "每片只派发一次");
+        }
     }
 }
 
