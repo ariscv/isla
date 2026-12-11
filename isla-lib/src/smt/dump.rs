@@ -390,6 +390,16 @@ pub(super) unsafe fn native_solver_smt2(context: Z3_context, solver: Z3_solver, 
     }
 }
 
+#[cfg(feature = "smt-thread-interrupt")]
+pub(super) struct NativeProbeDump(pub(super) String);
+
+#[cfg(feature = "smt-thread-interrupt")]
+impl SmtDumpSource for NativeProbeDump {
+    fn materialize(&self) -> Result<String, String> {
+        Ok(self.0.clone())
+    }
+}
+
 impl<'ctx, B: BV> Solver<'ctx, B> {
     fn benchmark_to_smt2(&mut self, assumptions: &[Ast<'ctx>]) -> String {
         self.sync_arm_entry_z3();

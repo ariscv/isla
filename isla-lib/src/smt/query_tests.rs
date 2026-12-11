@@ -951,6 +951,66 @@ fn z3_timeout_honors_explicit_positive_limit() {
     });
 }
 
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_keeps_witness_prefix_refutation_and_flat_slices() {
+    in_default_process("z3_timeout_keeps_witness_prefix_refutation_and_flat_slices", || {
+        configure_z3_timeout(Some(Duration::from_secs(60)));
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let word = solver.declare_bitvector(8, info);
+        let premise = Bvult(Box::new(Var(word)), Box::new(smtlib::bits64(10, 8)));
+        solver.assert(premise);
+        solver.remember_witness_inputs(&[(word, ConstantValue::Bv64(8, 0))]);
+        let goal = Eq(Box::new(Var(word)), Box::new(smtlib::bits64(7, 8)));
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
+        assert_eq!(test_query_count() - before, 0);
+        assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+
+        let word = solver.translate_exp(&Var(word));
+        let small = word.mk_bvule(&Ast::mk_bv_u64(&ctx, 8, 7));
+        let larger = word.mk_bvule(&Ast::mk_bv_u64(&ctx, 8, 15)).mk_and(&word.mk_bvuge(&Ast::mk_bv_u64(&ctx, 8, 0)));
+        assert_eq!(solver.refute_prefix_arithmetic(&small.mk_and(&larger.mk_not()), &[], info), Some(Unsat));
+        assert_eq!(test_query_count() - before, 1);
+
+        flat_query_prefix(&mut solver, info);
+        flat_query_choices(&mut solver, info);
+        let result = solver.flat_query(&[], 0, &[], None, info, query::FlatQueryMode::AllowSlices).unwrap();
+        assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+        assert_eq!(test_query_count() - before, 2);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn z3_timeout_in_flat_slice_returns_the_interrupted_formula() {
+    in_default_process("z3_timeout_in_flat_slice_returns_the_interrupted_formula", || {
+        let limit = Duration::from_millis(10);
+        configure_z3_timeout(Some(limit));
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        flat_query_choices(&mut solver, info);
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        let Err(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) =
+            solver.flat_query(&[], 0, &[], None, info, query::FlatQueryMode::AllowSlices)
+        else {
+            panic!("析取试片必须交付结构化的单次 SMT 超时");
+        };
+        assert_eq!(timeout.limit, limit);
+        assert_eq!(timeout.operation, SmtOperation::CheckSat);
+        assert_eq!(test_query_count(), 1);
+        assert!(!solver.has_stashed_model());
+        let text = timeout.dump.materialize().unwrap();
+        let replay = Context::new(Config::new());
+        let replay = parse_timeout_dump(&replay, &text);
+        assert_eq!(unsafe { Z3_solver_check(replay.ctx.z3_ctx, replay.z3_solver) }, Z3_L_TRUE);
+    });
+}
+
 fn floating_prefix(solver: &mut Solver<B64>) {
     let value = solver.declare_bitvector(32, SourceLoc::unknown());
     let float = FPUnary(smtlib::FPUnary::FromIEEE(8, 24), Box::new(Var(value)));

@@ -37,6 +37,7 @@ thread_local! {
 #[cfg(all(test, feature = "smt-thread-interrupt"))]
 thread_local! {
     pub(super) static TEST_WAIT_FOR_WATCHDOG: Cell<bool> = const { Cell::new(false) };
+    static TEST_WATCHDOG_STARTS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -422,72 +423,9 @@ fn thread_interrupt_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Re
 }
 
 #[cfg(feature = "smt-thread-interrupt")]
-fn thread_interrupt_call_with_timeout<T>(
-    context: Z3_context,
-    duration: Duration,
-    call: impl FnOnce() -> T,
-) -> Result<T, Z3TimeoutError> {
-    assert!(!duration.is_zero(), "thread-interrupt timeout must be non-zero");
-    let interrupt = Z3InterruptHandle::from_context(context);
-    const ACTIVE: u8 = 0;
-    const COMPLETED: u8 = 1;
-    const INTERRUPTING: u8 = 2;
-    let call_state = Arc::new(std::sync::atomic::AtomicU8::new(ACTIVE));
-    let result = std::thread::scope(|scope| {
-        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel::<()>(0);
-        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
-        let watchdog_state = Arc::clone(&call_state);
-        let watchdog = scope.spawn(move || {
-            let deadline = Instant::now().checked_add(duration).expect("thread-interrupt deadline overflow");
-            armed_tx.send(()).expect("thread-interrupt caller disappeared before watchdog was armed");
-            match completed_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(()) => (),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if watchdog_state
-                        .compare_exchange(
-                            ACTIVE,
-                            INTERRUPTING,
-                            std::sync::atomic::Ordering::AcqRel,
-                            std::sync::atomic::Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        interrupt.interrupt();
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (),
-            }
-        });
-        #[cfg(test)]
-        if TEST_WAIT_FOR_WATCHDOG.replace(false) {
-            // 先完成原生调用，再让看门线程到限，固定完成状态与超时状态的先后顺序。
-            let result = call();
-            armed_rx.recv().expect("thread-interrupt watchdog exited before it was armed");
-            watchdog.join().expect("thread-interrupt watchdog panicked");
-            return result;
-        }
-        armed_rx.recv().expect("thread-interrupt watchdog exited before it was armed");
-        let result = call();
-        match call_state.compare_exchange(
-            ACTIVE,
-            COMPLETED,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        ) {
-            Ok(_) | Err(INTERRUPTING) => (),
-            Err(COMPLETED) => panic!("thread-interrupt Z3 FFI completion was recorded twice"),
-            Err(state) => panic!("thread-interrupt Z3 FFI entered an invalid state {}", state),
-        }
-        let _ = completed_tx.send(());
-        watchdog.join().expect("thread-interrupt watchdog panicked");
-        result
-    });
-    if call_state.load(std::sync::atomic::Ordering::Acquire) == INTERRUPTING {
-        Err(Z3TimeoutError::Interrupted(duration))
-    } else {
-        Ok(result)
-    }
-}
+mod watchdog;
+#[cfg(feature = "smt-thread-interrupt")]
+use watchdog::thread_interrupt_call_with_timeout;
 
 macro_rules! interruptible_z3_call {
     ($operation:expr, $source_loc:expr, $context:expr, $formula_size:expr, $call:expr) => {{
@@ -744,6 +682,37 @@ mod direct_tests {
 mod tests {
     use super::*;
     use crate::smt::{Config, Context};
+
+    #[test]
+    fn watchdog_reuses_one_thread_across_contexts_and_clears_late_interrupts() {
+        let slow = Context::new(Config::new());
+        let fast = Context::new(Config::new());
+        let limit = Duration::from_millis(1);
+        let before = TEST_WATCHDOG_STARTS.get();
+        let long = Duration::from_secs(60);
+
+        assert_eq!(thread_interrupt_call_with_timeout(fast.z3_ctx, long, || 4), Ok(4));
+        TEST_WAIT_FOR_WATCHDOG.set(true);
+        assert_eq!(
+            thread_interrupt_call_with_timeout(slow.z3_ctx, limit, || 7),
+            Err(Z3TimeoutError::Interrupted(limit))
+        );
+        for ctx in [&slow, &fast] {
+            unsafe {
+                z3_sys::Z3_set_error_handler(ctx.z3_ctx, None);
+                let solver = z3_sys::Z3_mk_solver(ctx.z3_ctx);
+                z3_sys::Z3_solver_inc_ref(ctx.z3_ctx, solver);
+                z3_sys::Z3_solver_push(ctx.z3_ctx, solver);
+                assert_eq!(z3_sys::Z3_solver_get_num_scopes(ctx.z3_ctx, solver), 1);
+                assert_eq!(
+                    thread_interrupt_call_with_timeout(ctx.z3_ctx, long, || { Z3_solver_check(ctx.z3_ctx, solver) }),
+                    Ok(z3_sys::Z3_L_TRUE)
+                );
+                z3_sys::Z3_solver_dec_ref(ctx.z3_ctx, solver);
+            }
+        }
+        assert_eq!(TEST_WATCHDOG_STARTS.get() - before, 1);
+    }
 
     #[test]
     fn thread_timeout_waits_for_the_wrapped_call_to_return() {

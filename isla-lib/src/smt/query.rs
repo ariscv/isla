@@ -2,6 +2,8 @@
 use super::*;
 use crate::executor::program_control::{self, stopping, StopListener};
 use crate::smt::finite_domain::singleton::DivisorDomains;
+#[cfg(feature = "smt-thread-interrupt")]
+use crate::timeout::TimeoutSmtDump;
 use std::sync::{Arc, Condvar, LazyLock};
 
 #[cfg(test)]
@@ -879,6 +881,36 @@ impl<'ctx> QuerySolver<'ctx> {
         }
     }
 
+    pub(super) fn check_probe(
+        &self,
+        operation: SmtOperation,
+        info: SourceLoc,
+        assumptions: &[Z3_ast],
+    ) -> Result<Z3_lbool, SmtError> {
+        let context = self.ctx.z3_ctx;
+        #[cfg(feature = "smt-thread-interrupt")]
+        let started = Instant::now();
+        let result = match operation {
+            SmtOperation::CheckSat => timeout_Z3_solver_check(context, self.z3_solver, assumptions, info),
+            SmtOperation::CheckSatAssuming => {
+                timeout_Z3_solver_check_assumptions(context, self.z3_solver, assumptions, info)
+            }
+            SmtOperation::ModelEval => panic!("独立求解探针只执行可满足性检查"),
+        };
+        match result {
+            Ok(native) => Ok(native),
+            #[cfg(feature = "smt-thread-interrupt")]
+            Err(Z3TimeoutError::Interrupted(limit)) => {
+                let elapsed = started.elapsed();
+                let text = unsafe { dump::native_solver_smt2(context, self.z3_solver, assumptions) };
+                let dump = Arc::new(TimeoutSmtDump::new(Arc::new(dump::NativeProbeDump(text))));
+                Err(z3_timeout_error(operation, info, elapsed, limit, dump))
+            }
+            #[cfg(not(feature = "smt-thread-interrupt"))]
+            Err(Z3TimeoutError::Interrupted(_)) => panic!("直接调用的独立求解探针返回了线程中断"),
+        }
+    }
+
     pub(super) fn resource_budget(&self) -> Option<ResourceBudget> {
         let limit = self.ctx.config.rlimit?;
         let before = unsafe { proof_profile::resource_count(self.ctx, self.z3_solver).unwrap_or(0) };
@@ -1120,11 +1152,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             (lowering, sat_model)
         };
 
-        // 显式查询预算优先，仍可对完整公式使用无作用域检查。
+        // Context 自带的预算优先。单次操作限时由每个原生检查的调用边界执行。
         if matches!(mode, FlatQueryMode::AllowSlices)
             && self.ctx.config.rlimit.is_none()
             && self.ctx.config.native_timeout.is_none()
-            && configured_smt_operation_timeout().is_none()
         {
             let slice = {
                 let _setup = WorkTimer::start(WorkKind::QuerySetup);
@@ -1183,11 +1214,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         unsafe { self.build_sat_lowering_query(&fragment, &lowering, &conjuncts, Some(arm))? }
                     };
                     query.set_timeout_ms(remaining.min(u128::from(global_timeout_ms.min(SLICE_TIMEOUT_MS))) as u32);
-                    let result = timeout_Z3_solver_check(ctx, query.z3_solver, &[], info);
+                    let result = query.check_probe(SmtOperation::CheckSat, info, &[]);
                     if stopping() {
                         return Err(SmtError::ProgramStopped);
                     }
-                    if result.ok() == Some(Z3_L_TRUE) {
+                    if result? == Z3_L_TRUE {
                         let verified = self.record_check_result_with(&Sat, query.z3_solver, |model| unsafe {
                             sat_model.prepare(query.ctx, model)?;
                             let verified =

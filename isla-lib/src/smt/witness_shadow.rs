@@ -3270,7 +3270,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub(super) fn allows_witness_search(&self) -> bool {
         !self.incremental_checks
-            && z3_timeout::configured_operation_timeout().is_none()
             && self.ctx.has_unbounded_rewriting()
             && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
     }
@@ -3548,16 +3547,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         query.set_timeout_ms(remaining.try_into().expect("见证预算超出 Z3 毫秒参数范围"));
         let _scope = crate::executor::stats::region_progress::QueryScope::enter(purpose);
-        let result = timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info);
+        let result = query.check_probe(SmtOperation::CheckSatAssuming, info, &[]);
         if program_control::stopping() {
             return Hit(Error(SmtError::ProgramStopped));
         }
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => return Hit(Error(error)),
+        };
         if witness_time_left(deadline).is_zero() {
             return Expired;
         }
         match result {
-            Ok(Z3_L_TRUE) => Hit(Sat),
-            Ok(Z3_L_UNDEF) if z3_reason_unknown(self.ctx, query.z3_solver) == "timeout" => Expired,
+            Z3_L_TRUE => Hit(Sat),
+            Z3_L_UNDEF if z3_reason_unknown(self.ctx, query.z3_solver) == "timeout" => Expired,
             _ => Missed,
         }
     }
@@ -3663,12 +3666,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         query.set_timeout_ms(timeout_ms);
         let result = {
             let _scope = crate::executor::stats::region_progress::QueryScope::enter(purpose);
-            timeout_Z3_solver_check_assumptions(z3, query.z3_solver, &[], info)
+            query.check_probe(SmtOperation::CheckSatAssuming, info, &[])
         };
         if program_control::stopping() {
             return Err(SmtError::ProgramStopped);
         }
-        if !matches!(result, Ok(Z3_L_TRUE)) {
+        if result? != Z3_L_TRUE {
             return Ok(None);
         }
         let mut inputs = Vec::new();

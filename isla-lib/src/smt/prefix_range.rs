@@ -87,7 +87,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         transaction: &[Z3_ast],
         info: SourceLoc,
     ) -> Option<SmtResult> {
-        if !self.ctx.has_unbounded_rewriting() || z3_timeout::configured_operation_timeout().is_some() {
+        if !self.ctx.has_unbounded_rewriting() {
             return None;
         }
 
@@ -222,10 +222,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         query.set_timeout_ms(300);
         let _scope = crate::executor::stats::region_progress::QueryScope::enter(name);
-        let result = timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &assumptions, info);
+        let result = query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions);
         if stopping() {
             return Some(Error(SmtError::ProgramStopped));
         }
-        matches!(result, Ok(Z3_L_FALSE)).then_some(Unsat)
+        match result {
+            Ok(Z3_L_FALSE) => Some(Unsat),
+            Ok(_) => None,
+            Err(error) => Some(Error(error)),
+        }
     }
 }
