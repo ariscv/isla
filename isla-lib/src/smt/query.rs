@@ -657,17 +657,6 @@ unsafe fn new_sat_lowering_solver(ctx: Z3_context, fragment: &SatLoweringFragmen
             Z3_params_dec_ref(ctx, params);
             Z3_tactic_dec_ref(ctx, step);
             step = configured;
-        } else if name == c"sat" {
-            let params = Z3_mk_params(ctx);
-            Z3_params_inc_ref(ctx, params);
-            Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, c"probing".as_ptr()), false);
-            Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, c"subsumption".as_ptr()), false);
-            Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, c"scc.tr".as_ptr()), false);
-            let configured = Z3_tactic_using_params(ctx, step, params);
-            Z3_tactic_inc_ref(ctx, configured);
-            Z3_params_dec_ref(ctx, params);
-            Z3_tactic_dec_ref(ctx, step);
-            step = configured;
         }
         let combined = Z3_tactic_and_then(ctx, pipeline, step);
         Z3_tactic_inc_ref(ctx, combined);
