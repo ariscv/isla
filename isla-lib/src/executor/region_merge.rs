@@ -1813,12 +1813,12 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
     consumer: bool,
-    prepared: loop_control::SliceCells<'_, 'ir, B>,
+    prepared: Option<(loop_control::SliceCells<'_, 'ir, B>, parallel_arms::EntryState<'_, 'ir, B>)>,
     tx: crate::smt::SolverTransaction,
     info: SourceLoc,
 ) -> Result<bool, ExecError> {
-    if !prepared.is_empty() {
-        match parallel_arms::receive_slice(prepared, arm, state, solver, sink, tid, stop, shared) {
+    if let Some((cells, entry)) = prepared {
+        match parallel_arms::receive_slice(cells, Some(entry), arm, state, solver, sink, tid, stop, shared) {
             Ok(parallel_arms::Received::Dead) => {
                 solver.commit_dead_transaction();
                 return Ok(false);
@@ -1849,7 +1849,7 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         solver.commit_transaction();
         return Ok(true);
     }
-    let jobs = if consumer && prepared.is_empty() {
+    let jobs = if consumer && prepared.is_none() {
         loop_control::slice_jobs(arm, None, sink, state, solver, task_id, fraction, timeout, info)
     } else {
         Vec::new()
@@ -1857,7 +1857,7 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let failure = (!jobs.is_empty()).then(|| reject(arm, SpeculativeRejectReason::IncompatibleState));
     let scheduler = sink.arm_scheduler();
     parallel_arms::with_slice_workers(jobs, scheduler, state, stop, shared, failure, solver, |cold, solver| {
-        let cells = if prepared.is_empty() { cold } else { prepared };
+        let (cells, entry) = prepared.map_or((cold, None), |(cells, entry)| (cells, Some(entry)));
         // 本臂已经分成互斥片段；分别关闭，不把任何一个临时条件留在主求解器上。
         let execution = arm.region_execution.as_ref().unwrap();
         let order = (!consumer
@@ -1930,7 +1930,17 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 let guard = fragment.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
                 if !cells.is_empty() {
                     let received = solver.with_logical_arm(owner, |solver| {
-                        parallel_arms::receive_slice(cells, &mut fragment, state, solver, sink, tid, stop, shared)
+                        parallel_arms::receive_slice(
+                            cells,
+                            entry,
+                            &mut fragment,
+                            state,
+                            solver,
+                            sink,
+                            tid,
+                            stop,
+                            shared,
+                        )
                     });
                     match received {
                         Ok(parallel_arms::Received::Dead) => continue,
@@ -2239,8 +2249,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 if let Some(cell) = cell {
                     match parallel_arms::receive(
                         cell,
-                        initial_state.as_ref().unwrap(),
-                        &arms[0],
+                        parallel_arms::EntryState { initial: initial_state.as_ref().unwrap(), siblings: &arms[0] },
                         &mut base,
                         state,
                         solver,
@@ -2300,16 +2309,11 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 let bound = if side == 0 { &values[..1] } else { &values[1..] };
                 solver.set_operand_bound(*sym, info, bound.to_vec());
             }
-            let prepared = if side == 1 && hot_initial.as_ref().is_some_and(|old| Arc::ptr_eq(old, &base.local_state)) {
-                hot
-            } else {
-                if side == 1 {
-                    for (_, cell) in hot {
-                        cell.cancel(failure.as_ref().unwrap().clone());
-                    }
-                }
-                &[]
-            };
+            // 逐片校验入口初值。先行臂的写时复制可以只提升本片未读取的初值。
+            let prepared = hot_initial
+                .as_ref()
+                .filter(|_| side == 1 && !hot.is_empty())
+                .map(|initial| (hot, parallel_arms::EntryState { initial, siblings: &arms[0] }));
             let live = solver.with_logical_arm(owner, |solver| {
                 advance_region_arm(
                     tid,
@@ -3005,19 +3009,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         let tx = solver.start_transaction_with_guard(Some(guard));
         if solver.with_logical_arm(owner, |solver| {
             advance_region_arm(
-                tid,
-                task_id,
-                fraction,
-                timeout,
-                stop,
-                sink,
-                &mut arm,
-                state,
-                shared,
-                solver,
-                false,
-                &[],
-                tx,
+                tid, task_id, fraction, timeout, stop, sink, &mut arm, state, shared, solver, false, None, tx,
                 work.info,
             )
         })? {

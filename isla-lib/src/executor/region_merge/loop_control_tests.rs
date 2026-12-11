@@ -582,6 +582,29 @@ fn equal_iteration_group_preserves_every_guard_at_logarithmic_depth() {
 
 #[test]
 fn loop_slices_use_available_workers_and_preserve_all_four_results() {
+    check_loop_slice_results([
+        (1, 4, false, false, None),
+        (2, 4, false, false, None),
+        (4, 4, false, false, None),
+        (2, 2, false, false, None),
+        (4, 4, true, false, None),
+        (4, 4, true, true, None),
+        (4, 4, false, false, Some(ExecError::ProgramStopped)),
+        (4, 4, false, false, Some(ExecError::Timeout)),
+    ]);
+}
+
+#[test]
+fn loop_slice_initial_overlap_propagates_timeout() {
+    check_loop_slice_results([(4, 4, true, true, Some(ExecError::Timeout))]);
+}
+
+#[test]
+fn loop_slice_initial_overlap_propagates_program_stop() {
+    check_loop_slice_results([(4, 4, true, true, Some(ExecError::ProgramStopped))]);
+}
+
+fn check_loop_slice_results(cases: impl IntoIterator<Item = (usize, usize, bool, bool, Option<ExecError>)>) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     struct Workers<'ir> {
         queue: region_arm::ArmQueue<'ir, B64>,
@@ -607,14 +630,7 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
             self.paths.lock().unwrap().push((task.frame, task.checkpoint, task.fork_cond));
         }
     }
-    for (threads, width, abort) in [
-        (1, 4, None),
-        (2, 4, None),
-        (4, 4, None),
-        (2, 2, None),
-        (4, 4, Some(ExecError::ProgramStopped)),
-        (4, 4, Some(ExecError::Timeout)),
-    ] {
+    for (threads, width, promote, overlap, abort) in cases {
         let loc = SourceLoc::unknown();
         let mut shared = SharedState::empty(crate::ir::Symtab::new());
         let caller = shared.symtab.intern("zslice_caller");
@@ -622,6 +638,12 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         let n = shared.symtab.intern("zslice_count");
         let reg = shared.symtab.intern("zslice_result_register");
         shared.registers.insert(reg, Ty::I64);
+        let input_reg = shared.symtab.intern("zslice_input_register");
+        let input_slot = shared.symtab.intern("zslice_input_value");
+        let input_ty = Ty::Bits(8);
+        shared.registers.insert(input_reg, input_ty.clone());
+        let reserved_reg = shared.symtab.intern("zslice_reserved_register");
+        shared.registers.insert(reserved_reg, input_ty.clone());
         let flag = shared.symtab.intern("zslice_wrote");
         let store = |byte| {
             Instr::PrimopVariadic(
@@ -637,16 +659,25 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
                 loc,
             )
         };
+        let different_count = |count| Exp::Call(crate::ir::Op::Neq, vec![Exp::Id(n), Exp::I64(count)]);
+        let skip_read = if overlap {
+            Exp::Call(crate::ir::Op::And, vec![different_count(1), different_count(4)])
+        } else {
+            different_count(1)
+        };
         let body = [
+            Instr::Jump(skip_read, 3, loc),
+            Instr::Decl(input_slot, input_ty.clone(), loc),
+            Instr::Copy(Loc::Id(input_slot), Exp::Id(input_reg), loc),
             Instr::Decl(flag, Ty::Bool, loc),
             Instr::Copy(Loc::Id(reg), Exp::Id(n), loc),
-            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(4)]), 5, loc),
+            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(4)]), 8, loc),
             store(0x11),
-            Instr::Goto(6),
+            Instr::Goto(9),
             store(0x44),
-            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(8)]), 9, loc),
+            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(8)]), 12, loc),
             Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), loc),
-            Instr::Goto(10),
+            Instr::Goto(13),
             Instr::PrimopUnary(Loc::Id(RETURN), primop::not_bool::<B64>, Exp::I128(1), loc),
             Instr::End,
         ];
@@ -661,11 +692,19 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         let mut state = TaskState::new().with_execution_limits(limits);
         let gate = (Mutex::new(std::collections::HashSet::<String>::new()), std::sync::Condvar::new());
         let imports = Arc::new(Mutex::new(Vec::new()));
+        let claims = Arc::new(Mutex::new(Vec::new()));
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
         let seen = imports.clone();
+        let claimed_slices = claims.clone();
+        let delivered_slices = deliveries.clone();
         let injected = abort.clone();
         state.arm_test_hook = Some(Arc::new(move |point| {
+            if let Some(index) = point.strip_prefix("slice/claim/") {
+                claimed_slices.lock().unwrap().push(index.parse::<usize>().unwrap());
+            }
             if threads == 4 {
                 if let Some(index) = point.strip_prefix("slice/delivered/") {
+                    delivered_slices.lock().unwrap().push(index.parse::<usize>().unwrap());
                     gate.0.lock().unwrap().insert(format!("done/{index}"));
                     gate.1.notify_all();
                 }
@@ -719,6 +758,14 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         let arg = Val::Symbolic(solver.define_const(value, loc));
         let mut frame = LocalFrame::new(caller, &[(n, &Ty::I64)], &Ty::I64, Some(std::slice::from_ref(&arg)), &code);
         frame.regs_mut().insert(reg, false, UVal::Init(Val::I64(0)));
+        frame.regs_mut().insert(
+            input_reg,
+            false,
+            if promote { UVal::Uninit(&input_ty) } else { UVal::Init(Val::Bits(B64::new(0, 8))) },
+        );
+        let reserved_initial = Val::Symbolic(solver.declare_bitvector(8, loc));
+        frame.regs_mut().insert(reserved_reg, false, UVal::Uninit(&input_ty));
+        frame.regs_mut().reserve_initial(reserved_reg, reserved_initial.clone());
         frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::new());
         crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
         let initial_ram = frame.memory().ram_version();
@@ -756,16 +803,37 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         );
         assert_eq!(workers.free.load(Ordering::Acquire), threads - 1);
         assert_eq!(solver.transaction_depth(), 0);
+        if threads == 4 {
+            assert_eq!(*deliveries.lock().unwrap(), [3, 2, 1]);
+        }
         if let Some(error) = abort {
-            assert_eq!(std::mem::discriminant(&result.unwrap_err()), std::mem::discriminant(&error));
+            match (error, result) {
+                (ExecError::Timeout, Err(ExecError::Timeout))
+                | (ExecError::ProgramStopped, Err(ExecError::ProgramStopped)) => (),
+                (expected, actual) => panic!("远端片应直接传播 {expected:?}，实际结果为 {actual:?}"),
+            }
             assert!(workers.paths.lock().unwrap().is_empty(), "中断后不得发布已导入的帧或错误叶");
             assert_eq!(frame.memory().ram_version(), initial_ram);
-            assert_eq!(frame.regs().get_last_if_initialized(reg), Some(&Val::I64(0)));
+            for (name, value, initialized) in [
+                (reg, Some(Val::I64(0)), true),
+                (reserved_reg, Some(reserved_initial), false),
+                (input_reg, (!promote).then_some(Val::Bits(B64::new(0, 8))), !promote),
+            ] {
+                let (_, register) = frame.regs().into_iter().find(|(id, _)| **id == name).unwrap();
+                assert_eq!(register.read_last_if_initialized(), value.as_ref());
+                assert_eq!(register.initialization(), Val::Bool(initialized));
+            }
             assert!(solver.trace().to_vec().iter().all(|e| !e.is_memory_write()));
             assert_eq!(*imports.lock().unwrap(), [1]);
+            claims.lock().unwrap().sort_unstable();
+            assert_eq!(*claims.lock().unwrap(), [1, 2, 3]);
             continue;
         }
-        assert!(result.unwrap().is_some(), "已认证的片应全部到达");
+        assert_eq!(result.unwrap(), Some(true), "已认证的片应全部到达");
+        let promoted_initial = frame.regs().get_last_if_initialized(input_reg).unwrap().clone();
+        if promote {
+            assert!(matches!(promoted_initial, Val::Symbolic(_)));
+        }
         let mut paths = workers.paths.lock().unwrap();
         paths.push((freeze_frame(&frame), checkpoint(&mut solver), None));
         let mut covered = vec![0; width];
@@ -777,13 +845,10 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
                 solver.add(def);
             }
             let error = frame.arm_error.as_ref().map(|(error, _)| error);
-            let result = if error.is_none() {
-                let Some(UVal::Init(result)) = frame.vars().get(&RETURN) else { panic!("出口缺少返回值") };
-                Some(guarded_integer_expr(result, loc).unwrap())
-            } else {
-                None
-            };
+            let ret = frame.vars().get(&RETURN);
             let register = guarded_integer_expr(frame.regs().get_last_if_initialized(reg).unwrap(), loc).unwrap();
+            let (_, input_register) = frame.regs().into_iter().find(|(name, _)| **name == input_reg).unwrap();
+            let initialization = smt_value(&input_register.initialization(), loc).unwrap();
             let byte = frame
                 .memory()
                 .read(Val::Unit, Val::Bits(B64::new(0x1000, 64)), Val::I128(1), &mut solver, false, Default::default())
@@ -797,20 +862,33 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
                     continue;
                 }
                 covered[slot] += 1;
-                assert_eq!(matches!(error, Some(ExecError::Type(..))), count == 8);
-                if let Some(result) = &result {
-                    assert_eq!(
-                        verify.check_sat_with(
-                            &smtlib::Exp::Neq(Box::new(result.clone()), Box::new(crate::primop_util::smt_i64(count))),
-                            loc
-                        ),
-                        SmtResult::Unsat
-                    );
+                match (count, error, ret) {
+                    (1 | 2 | 4, None, Some(UVal::Init(value))) => {
+                        assert_eq!((frame.function_name, frame.pc), (caller, 1));
+                        assert_eq!(
+                            verify.check_sat_with(
+                                &smtlib::Exp::Neq(
+                                    Box::new(guarded_integer_expr(value, loc).unwrap()),
+                                    Box::new(crate::primop_util::smt_i64(count)),
+                                ),
+                                loc,
+                            ),
+                            SmtResult::Unsat
+                        );
+                    }
+                    (8, Some(ExecError::Type(operation, location)), Some(UVal::Uninit(Ty::I64))) => {
+                        assert_eq!((frame.function_name, frame.pc), (callee, 12));
+                        assert_eq!((operation.as_str(), *location), ("not", loc));
+                    }
+                    _ => panic!("输入 {count} 的端态不符，错误为 {error:?}，返回槽为 {ret:?}"),
                 }
                 let expected = if count == 4 { 0x44 } else { 0x11 };
-                for (actual, value) in
-                    [(&register, crate::primop_util::smt_i64(count)), (&byte, smtlib::bits64(expected, 8))]
-                {
+                let read_initial = count == 1 || (overlap && count == 4);
+                for (actual, value) in [
+                    (&register, crate::primop_util::smt_i64(count)),
+                    (&byte, smtlib::bits64(expected, 8)),
+                    (&initialization, Bool(!promote || read_initial)),
+                ] {
                     assert_eq!(
                         verify.check_sat_with(&smtlib::Exp::Neq(Box::new(actual.clone()), Box::new(value)), loc),
                         SmtResult::Unsat
@@ -820,6 +898,7 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
                 let mut model = crate::smt::Model::new(&mut verify);
                 model.set_complete_model(true);
                 let mut writes = Vec::new();
+                let mut reads = Vec::new();
                 for (event, guard) in solver.trace().events_with_guards_rev() {
                     if guard.is_some_and(|g| model.get_exp(g).unwrap().unwrap_exp() == Bool(false)) {
                         continue;
@@ -827,21 +906,36 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
                     if let Event::WriteMem { address, data, bytes, .. } = event {
                         writes.push((model.get_val(address).unwrap(), model.get_val(data).unwrap(), *bytes));
                     }
+                    if let Event::ReadReg(name, _, value) = event {
+                        if *name == input_reg {
+                            reads.push(value);
+                        }
+                    }
                 }
                 assert_eq!(writes, [(Val::Bits(B64::new(0x1000, 64)), Val::Bits(B64::new(expected, 8)), 1)]);
+                assert_eq!(reads.len(), usize::from(read_initial));
+                assert_eq!(input_register.read_last_if_initialized(), Some(&promoted_initial));
+                for value in reads {
+                    assert_eq!(value, &promoted_initial);
+                }
             }
         }
         assert_eq!(covered, vec![1; width]);
         assert_eq!(
             *imports.lock().unwrap(),
-            match threads {
-                1 => vec![],
-                2 => vec![1],
-                4 => vec![1, 2, 3],
+            match (threads, overlap) {
+                (1, false) => vec![],
+                (2, false) => vec![1],
+                (4, false) => vec![1, 2, 3],
+                (4, true) => vec![1, 3],
                 _ => unreachable!(),
             },
-            "T{threads} 实际导入"
+            "T{threads} 实际导入，入口初值提升={promote}，重叠读取={overlap}"
         );
+        if promote {
+            claims.lock().unwrap().sort_unstable();
+            assert_eq!(*claims.lock().unwrap(), [1, 2, 3], "每片只派发一次");
+        }
     }
 }
 

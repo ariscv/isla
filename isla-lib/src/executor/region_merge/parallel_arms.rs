@@ -113,7 +113,7 @@ fn run_b<'ir, B: BV>(
                 shared,
                 solver,
                 slice.is_some(),
-                &[],
+                None,
                 tx,
                 info,
             )
@@ -497,8 +497,15 @@ pub(super) enum Received<'ir, B> {
     Arrived(Vec<LocalFrame<'ir, B>>),
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EntryState<'a, 'ir, B: BV> {
+    pub initial: &'a Arc<LocalState<'ir, B>>,
+    pub siblings: &'a [LocalFrame<'ir, B>],
+}
+
 pub(super) fn receive_slice<'ir, 'task, B: BV>(
     cells: loop_control::SliceCells<'_, 'ir, B>,
+    entry_state: Option<EntryState<'_, 'ir, B>>,
     frame: &mut LocalFrame<'ir, B>,
     state: &'task TaskState<B>,
     solver: &mut Solver<B>,
@@ -516,8 +523,9 @@ pub(super) fn receive_slice<'ir, 'task, B: BV>(
     if diagnostics::detail_enabled() {
         loop_control::observe_slice("join", entry.singleton_index(), tid, state)?;
     }
+    let entry_state = entry_state.unwrap_or(EntryState { initial: &initial, siblings: &[] });
     let result =
-        receive(cell, &initial, &[], frame, state, solver, sink, tid, stop, shared, Some(entry.singleton_index()))?;
+        receive(cell, entry_state, frame, state, solver, sink, tid, stop, shared, Some(entry.singleton_index()))?;
     if !matches!(result, Received::Retry) {
         loop_control::observe_slice("import", entry.singleton_index(), tid, state).expect("成功导入后的观察点不可失败");
     }
@@ -526,8 +534,7 @@ pub(super) fn receive_slice<'ir, 'task, B: BV>(
 
 pub(super) fn receive<'ir, 'task, B: BV>(
     cell: &JoinCell<Delivery<'ir, B>>,
-    initial_state: &Arc<LocalState<'ir, B>>,
-    a: &[LocalFrame<'ir, B>],
+    entry: EntryState<'_, 'ir, B>,
     base: &mut LocalFrame<'ir, B>,
     state: &'task TaskState<B>,
     solver: &mut Solver<B>,
@@ -547,9 +554,10 @@ pub(super) fn receive<'ir, 'task, B: BV>(
 
     let mut promoted = HashMap::new();
     let mut incompatible = false;
+    let EntryState { initial: initial_state, siblings } = entry;
     if !Arc::ptr_eq(initial_state, &base.local_state) {
         let base_access = base.local_state.speculative_access.as_ref().unwrap();
-        for arm in a {
+        for arm in siblings {
             let access = arm.local_state.speculative_access.as_ref().unwrap();
             let locals = access.initial_variables.scope(base_access.call_scope, base.function_name);
             // 局部槽可在 B 内重新声明。只有寄存器初值拥有跨交付的统一槽身份。
@@ -576,6 +584,10 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     };
     if incompatible || overlaps() {
         cell.cancel(reject(base, SpeculativeRejectReason::IncompatibleState));
+        // 撤销与交付共用同一把锁。若工作线程已交付，传播错误或立即释放成功包。
+        if !cell.cancelled.load(Ordering::Acquire) {
+            drop(cell.take()?);
+        }
         region_arm::observe(state, "serial_retry")?;
         return Ok(Received::Retry);
     }

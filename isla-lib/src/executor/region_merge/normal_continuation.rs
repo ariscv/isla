@@ -178,20 +178,7 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         let tx = solver.start_transaction_with_guard(Some(guard));
         let live = solver.with_logical_arm(owner, |solver| {
             advance_region_arm(
-                tid,
-                task_id,
-                fraction,
-                timeout,
-                stop,
-                sink,
-                &mut frame,
-                state,
-                shared,
-                solver,
-                false,
-                &[],
-                tx,
-                info,
+                tid, task_id, fraction, timeout, stop, sink, &mut frame, state, shared, solver, false, None, tx, info,
             )
         })?;
         if live {
