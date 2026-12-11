@@ -754,33 +754,33 @@ fn flat_query_lowers_large_free_bv_array_select_queries() {
 }
 
 #[test]
-fn flat_query_skips_lowering_above_ackermann_pair_limit() {
-    in_default_process("flat_query_skips_lowering_above_ackermann_pair_limit", || {
+fn flat_query_lowers_48_and_92_array_reads_and_restores_the_model() {
+    in_default_process("flat_query_lowers_48_and_92_array_reads_and_restores_the_model", || {
         let ctx = Context::new(Config::new());
         let info = SourceLoc::unknown();
-        // 48 次符号读（1128 对 <= 4096）应走 sat_lowering 并返回 Sat。
-        let mut solver = Solver::<B64>::new(&ctx);
-        flat_query_prefix(&mut solver, info);
-        let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
-        for i in 0..48u64 {
-            let idx = solver.declare_const(Ty::BitVec(8), info);
-            solver.assert_eq(Select(Box::new(Var(mem)), Box::new(Var(idx))), Bits64(B64::new(i, 8)));
+        for read_count in [48, 92] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            flat_query_prefix(&mut solver, info);
+            let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+            let mut reads = Vec::new();
+            for i in 0..read_count {
+                let idx = solver.declare_bitvector(8, info);
+                let read = Select(Box::new(Var(mem)), Box::new(Var(idx)));
+                let expected = smtlib::bits64(i, 8);
+                solver.assert_eq(read.clone(), expected.clone());
+                reads.push((read, expected));
+            }
+            let target = solver.declare_const(Ty::Bool, info);
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with(&Var(target), info), Sat, "{read_count} 次读");
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+            assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize, "{read_count} 次读");
+            assert_eq!(z3_timeout::last_solver_query().1, 0);
+            let mut model = Model::new(&solver);
+            for (read, expected) in reads {
+                assert_eq!(model.get_exp(&read).unwrap().unwrap_exp(), expected, "{read_count} 次读");
+            }
         }
-        let target = solver.declare_const(Ty::Bool, info);
-        assert_eq!(solver.check_sat_with(&Var(target), info), Sat);
-        assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
-
-        // 92 次符号读（4186 对 > 4096）应跳过 sat_lowering，走原生求解返回 Sat。
-        let mut solver = Solver::<B64>::new(&ctx);
-        flat_query_prefix(&mut solver, info);
-        let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
-        for i in 0..92u64 {
-            let idx = solver.declare_const(Ty::BitVec(8), info);
-            solver.assert_eq(Select(Box::new(Var(mem)), Box::new(Var(idx))), Bits64(B64::new(i, 8)));
-        }
-        let target = solver.declare_const(Ty::Bool, info);
-        assert_eq!(solver.check_sat_with(&Var(target), info), Sat);
-        assert_eq!(z3_timeout::last_solver_query().0, solver.z3_solver as usize);
     });
 }
 
