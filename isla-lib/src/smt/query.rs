@@ -222,6 +222,7 @@ unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Z3_ast]) -
 
 struct SatLoweringFragment {
     nodes: usize,
+    contains_datatype: bool,
     enum_ite: bool,
     ackermann_pairs: u64,
     array_indices: Vec<Z3_ast>,
@@ -244,6 +245,7 @@ unsafe fn sat_lowering_fragment(
     let mut array_reads = HashMap::<Z3_ast, u64>::new();
     let mut ackermann_pairs = 0;
     let mut array_indices = Vec::new();
+    let mut contains_datatype = false;
     let mut enum_ite = false;
     while let Some(node) = pending.pop() {
         if stopping() {
@@ -259,6 +261,7 @@ unsafe fn sat_lowering_fragment(
         match rewrite::sort_kind_raw(ctx, sort) {
             kind if kind == SortKind::Bool as u32 || kind == SortKind::BV as u32 => (),
             sort_kind if sort_kind == SortKind::Datatype as u32 => {
+                contains_datatype = true;
                 if enums.insert(sort) {
                     for i in 0..Z3_get_datatype_sort_num_constructors(ctx, sort) {
                         if stopping() {
@@ -312,7 +315,28 @@ unsafe fn sat_lowering_fragment(
     if stopping() {
         return Err(SmtError::ProgramStopped);
     }
-    Ok(Some(SatLoweringFragment { nodes: visited.len(), enum_ite, ackermann_pairs, array_indices }))
+    Ok(Some(SatLoweringFragment { nodes: visited.len(), contains_datatype, enum_ite, ackermann_pairs, array_indices }))
+}
+
+fn sat_lowering_tactic_names(fragment: &SatLoweringFragment) -> impl Iterator<Item = &'static CStr> + '_ {
+    [
+        c"propagate-values",
+        c"solve-eqs",
+        c"elim-term-ite",
+        c"dt2bv",
+        c"bvarray2uf",
+        c"ackermannize_bv",
+        c"simplify",
+        c"solve-eqs",
+        c"bit-blast",
+        // SAT 策略直接把位爆破后的布尔公式转换为 CNF。
+        c"sat",
+    ]
+    .into_iter()
+    // 全量消除会同时改写位向量 ITE，并显著增加 SAT 搜索开销。
+    .filter(move |&name| {
+        (fragment.enum_ite || name != c"elim-term-ite") && (fragment.contains_datatype || name != c"dt2bv")
+    })
 }
 
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
@@ -365,23 +389,7 @@ pub(super) unsafe fn visit_flattened_connective(
 unsafe fn new_sat_lowering_solver(ctx: Z3_context, fragment: &SatLoweringFragment) -> Z3_solver {
     let mut pipeline = Z3_mk_tactic(ctx, c"simplify".as_ptr());
     Z3_tactic_inc_ref(ctx, pipeline);
-    for name in [
-        c"propagate-values",
-        c"solve-eqs",
-        c"elim-term-ite",
-        c"dt2bv",
-        c"bvarray2uf",
-        c"ackermannize_bv",
-        c"simplify",
-        c"solve-eqs",
-        c"bit-blast",
-        // SAT 策略直接把位爆破后的布尔公式转换为 CNF。
-        c"sat",
-    ]
-    .into_iter()
-    // 全量消除会同时改写位向量 ITE，并显著增加 SAT 搜索开销。
-    .filter(|&name| fragment.enum_ite || name != c"elim-term-ite")
-    {
+    for name in sat_lowering_tactic_names(fragment) {
         let mut step = Z3_mk_tactic(ctx, name.as_ptr());
         Z3_tactic_inc_ref(ctx, step);
         if name == c"simplify" {
@@ -1150,6 +1158,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+    use crate::ir::Name;
 
     fn native_assertions(ctx: &Context, solver: Z3_solver) -> Vec<Ast<'_>> {
         let z3 = ctx.z3_ctx;
@@ -1298,6 +1307,95 @@ mod tests {
         program_control::stop_after_checks(1, || {
             let result = unsafe { sat_lowering_fragment(&ctx, &[formula.z3_ast], true) };
             assert!(matches!(result, Err(SmtError::ProgramStopped)));
+        });
+    }
+
+    unsafe fn check_sat_lowering(ctx: &Context, fragment: &SatLoweringFragment, assertion: Z3_ast) -> Z3_lbool {
+        let solver = new_sat_lowering_solver(ctx.z3_ctx, fragment);
+        assert!(rewrite::narrow::assert_all(ctx, solver, &[assertion]));
+        let result = Z3_solver_check(ctx.z3_ctx, solver);
+        Z3_solver_dec_ref(ctx.z3_ctx, solver);
+        result
+    }
+
+    #[test]
+    fn sat_lowering_skips_dt2bv_without_datatypes() {
+        let ctx = Context::new(Config::new());
+        let formula = Ast::mk_bool(&ctx, true).mk_and(&Ast::mk_bool(&ctx, false));
+        let fragment = unsafe { sat_lowering_fragment(&ctx, &[formula.z3_ast], true) }
+            .unwrap()
+            .expect("布尔公式应满足 SAT 降低的准入条件");
+        assert!(!fragment.contains_datatype);
+        assert!(!sat_lowering_tactic_names(&fragment).any(|name| name == c"dt2bv"), "不含数据类型的公式不得进入 dt2bv");
+        assert_eq!(unsafe { check_sat_lowering(&ctx, &fragment, formula.z3_ast) }, Z3_L_FALSE);
+    }
+
+    #[test]
+    fn sat_lowering_keeps_dt2bv_for_finite_datatypes() {
+        if !default_tactic_child("smt::query::tests::sat_lowering_keeps_dt2bv_for_finite_datatypes") {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let enum_id = solver.get_enum(Name::from_u32(702), 2);
+        let choice = solver.declare_const(Ty::Enum(enum_id), info);
+        let formula = solver.translate_exp(&Exp::Eq(
+            Box::new(Exp::Var(choice)),
+            Box::new(Exp::Enum(EnumMember { enum_id, member: 1 })),
+        ));
+        let fragment = unsafe { sat_lowering_fragment(&ctx, &[formula.z3_ast], true) }
+            .unwrap()
+            .expect("有限枚举公式应满足 SAT 降低的准入条件");
+        assert!(fragment.contains_datatype);
+        assert!(sat_lowering_tactic_names(&fragment).any(|name| name == c"dt2bv"));
+        assert_eq!(unsafe { check_sat_lowering(&ctx, &fragment, formula.z3_ast) }, Z3_L_TRUE);
+    }
+
+    #[test]
+    fn sat_lowering_uses_independent_contexts_concurrently() {
+        use std::sync::{Arc, Barrier};
+
+        if !default_tactic_child("smt::query::tests::sat_lowering_uses_independent_contexts_concurrently") {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let workers = 8;
+        let start = Arc::new(Barrier::new(workers + 1));
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let start = Arc::clone(&start);
+                scope.spawn(move || {
+                    start.wait();
+                    for iteration in 0..16 {
+                        let ctx = Context::new(Config::new());
+                        let info = SourceLoc::unknown();
+                        let mut solver = Solver::<B64>::new(&ctx);
+                        let formula = if worker % 2 == 0 {
+                            let value = solver.declare_bitvector(32, info);
+                            solver.translate_exp(&Exp::Eq(
+                                Box::new(Exp::Var(value)),
+                                Box::new(smtlib::bits64(iteration, 32)),
+                            ))
+                        } else {
+                            let enum_id = solver.get_enum(Name::from_u32(800 + worker as u32), 2);
+                            let choice = solver.declare_const(Ty::Enum(enum_id), info);
+                            solver.translate_exp(&Exp::Eq(
+                                Box::new(Exp::Var(choice)),
+                                Box::new(Exp::Enum(EnumMember { enum_id, member: iteration as usize % 2 })),
+                            ))
+                        };
+                        let fragment = unsafe { sat_lowering_fragment(&ctx, &[formula.z3_ast], true) }
+                            .unwrap()
+                            .expect("并发回归公式应满足 SAT 降低的准入条件");
+                        assert_eq!(fragment.contains_datatype, worker % 2 != 0);
+                        assert_eq!(sat_lowering_tactic_names(&fragment).any(|name| name == c"dt2bv"), worker % 2 != 0);
+                        assert_eq!(unsafe { check_sat_lowering(&ctx, &fragment, formula.z3_ast) }, Z3_L_TRUE);
+                    }
+                });
+            }
+            start.wait();
         });
     }
 
