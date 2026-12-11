@@ -220,16 +220,14 @@ unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Z3_ast]) -
     Ok(())
 }
 
-const MAX_ACKERMANN_PAIRS: usize = 4096;
-
 struct SatLoweringFragment {
     nodes: usize,
     enum_ite: bool,
+    ackermann_pairs: u64,
     array_indices: Vec<Z3_ast>,
 }
 
-/// 识别可降低的完整公式，统计共享节点、枚举值 ITE 及自由数组读索引。
-/// 与 `new_sat_lowering_solver` 中 `ackermannize_bv` 的 `div0_ackermann_limit` 保持同上限，避免返回 Unknown。
+/// 识别可降低的完整公式，统计共享节点、枚举值 ITE、自由数组读索引及配对数。
 unsafe fn sat_lowering_fragment(
     context: &Context,
     assertions: &[Z3_ast],
@@ -243,7 +241,8 @@ unsafe fn sat_lowering_fragment(
     let mut pending = assertions.to_vec();
     let mut visited = ahash::AHashSet::new();
     let mut enums = HashSet::new();
-    let mut array_reads: HashMap<Z3_ast, usize> = HashMap::new();
+    let mut array_reads = HashMap::<Z3_ast, u64>::new();
+    let mut ackermann_pairs = 0;
     let mut array_indices = Vec::new();
     let mut enum_ite = false;
     while let Some(node) = pending.pop() {
@@ -290,7 +289,10 @@ unsafe fn sat_lowering_fragment(
                 {
                     return Ok(None);
                 }
-                *array_reads.entry(array).or_insert(0) += 1;
+                // 每次读与同一数组中已经访问的不同读各组成一对。
+                let reads = array_reads.entry(array).or_default();
+                ackermann_pairs += *reads;
+                *reads += 1;
                 let index = Z3_get_app_arg(ctx, app, 1);
                 array_indices.push(index);
                 pending.push(index);
@@ -307,14 +309,10 @@ unsafe fn sat_lowering_fragment(
             _ => return Ok(None),
         }
     }
-    let ackermann_pairs: usize = array_reads.values().map(|&k| k.saturating_mul(k.saturating_sub(1)) / 2).sum();
     if stopping() {
         return Err(SmtError::ProgramStopped);
     }
-    if ackermann_pairs > MAX_ACKERMANN_PAIRS {
-        return Ok(None);
-    }
-    Ok(Some(SatLoweringFragment { nodes: visited.len(), enum_ite, array_indices }))
+    Ok(Some(SatLoweringFragment { nodes: visited.len(), enum_ite, ackermann_pairs, array_indices }))
 }
 
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
@@ -364,7 +362,7 @@ pub(super) unsafe fn visit_flattened_connective(
     (!stopping()).then_some(())
 }
 
-unsafe fn new_sat_lowering_solver(ctx: Z3_context, enum_ite: bool) -> Z3_solver {
+unsafe fn new_sat_lowering_solver(ctx: Z3_context, fragment: &SatLoweringFragment) -> Z3_solver {
     let mut pipeline = Z3_mk_tactic(ctx, c"simplify".as_ptr());
     Z3_tactic_inc_ref(ctx, pipeline);
     for name in [
@@ -382,7 +380,7 @@ unsafe fn new_sat_lowering_solver(ctx: Z3_context, enum_ite: bool) -> Z3_solver 
     ]
     .into_iter()
     // 全量消除会同时改写位向量 ITE，并显著增加 SAT 搜索开销。
-    .filter(|&name| enum_ite || name != c"elim-term-ite")
+    .filter(|&name| fragment.enum_ite || name != c"elim-term-ite")
     {
         let mut step = Z3_mk_tactic(ctx, name.as_ptr());
         Z3_tactic_inc_ref(ctx, step);
@@ -396,14 +394,11 @@ unsafe fn new_sat_lowering_solver(ctx: Z3_context, enum_ite: bool) -> Z3_solver 
             Z3_tactic_dec_ref(ctx, step);
             step = configured;
         } else if name == c"ackermannize_bv" {
+            // Z3 将 0 视为跳过 Ackermann 化，单次数组读也需要转换。
+            let limit = u32::try_from(fragment.ackermann_pairs.max(1)).expect("数组读配对数超出 Z3 参数的表示范围");
             let params = Z3_mk_params(ctx);
             Z3_params_inc_ref(ctx, params);
-            Z3_params_set_uint(
-                ctx,
-                params,
-                Z3_mk_string_symbol(ctx, c"div0_ackermann_limit".as_ptr()),
-                MAX_ACKERMANN_PAIRS as u32,
-            );
+            Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, c"div0_ackermann_limit".as_ptr()), limit);
             let configured = Z3_tactic_using_params(ctx, step, params);
             Z3_tactic_inc_ref(ctx, configured);
             Z3_params_dec_ref(ctx, params);
@@ -812,7 +807,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if fragment.nodes < MIN_DAG_NODES {
             return Ok(None);
         }
-        let enum_ite = fragment.enum_ite;
         {
             // Z3 的 tactic 求解器还会读取当前全局不可满足核配置。
             let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
@@ -885,7 +879,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let mut query = {
                         let _setup = WorkTimer::start(WorkKind::QuerySetup);
                         unsafe {
-                            let solver = new_sat_lowering_solver(ctx, enum_ite);
+                            let solver = new_sat_lowering_solver(ctx, &fragment);
                             set_z3_solver_seed(ctx, solver, self.seed.value().map(|seed| (config.seed_param, seed)));
                             rewrite::narrow::assert_all(self.ctx, solver, &[arm]);
                             QuerySolver::with_assertions(self.ctx, solver, &conjuncts)
@@ -921,7 +915,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let solver = {
             let _setup = WorkTimer::start(WorkKind::QuerySetup);
             unsafe {
-                let z3_solver = new_sat_lowering_solver(ctx, enum_ite);
+                let z3_solver = new_sat_lowering_solver(ctx, &fragment);
                 set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
                 let mut query = QuerySolver::with_assertions(self.ctx, z3_solver, &complete);
                 query.complete_on_sat = fragment.array_indices;
@@ -1076,7 +1070,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let Some(fragment) = sat_lowering_fragment(self.ctx, assertions, true)? else {
                 return Ok(None);
             };
-            let z3_solver = new_sat_lowering_solver(ctx, fragment.enum_ite);
+            let z3_solver = new_sat_lowering_solver(ctx, &fragment);
             set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
             let mut query = QuerySolver::with_assertions(self.ctx, z3_solver, assertions);
             query.complete_on_sat = fragment.array_indices;
