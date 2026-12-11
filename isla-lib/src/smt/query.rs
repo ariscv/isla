@@ -149,7 +149,7 @@ pub(super) fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool 
         && large_query_dag(solver.ctx.z3_ctx, &[ast.z3_ast])
 }
 
-fn large_query_dag(ctx: Z3_context, roots: &[Z3_ast]) -> bool {
+pub(super) fn large_query_dag(ctx: Z3_context, roots: &[Z3_ast]) -> bool {
     // 统计翻译后 DAG 的节点和边，沿内联定义识别大型目标。
     let mut pending = roots.to_vec();
     let mut visited = HashSet::new();

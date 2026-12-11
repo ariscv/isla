@@ -796,6 +796,47 @@ fn small_boolean_proof_reuses_incremental_solver_with_large_prefix() {
     });
 }
 
+#[test]
+fn small_region_boolean_proof_lowers_a_large_active_guard() {
+    in_default_process("small_region_boolean_proof_lowers_a_large_active_guard", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        let choose = solver.declare_const(Ty::Bool, info);
+        let field = solver.declare_bitvector(8, info);
+        let buffered = solver.declare_const(Ty::Bool, info);
+        let equals = |value| Eq(Box::new(Var(field)), Box::new(smtlib::bits64(value, 8)));
+        let mut guard = Ite(Box::new(Var(choose)), Box::new(equals(17)), Box::new(equals(19)));
+        for _ in 0..128 {
+            let left = solver.declare_const(Ty::Bool, info);
+            let right = solver.declare_const(Ty::Bool, info);
+            guard = And(Box::new(Or(Box::new(Var(left)), Box::new(Var(right)))), Box::new(guard));
+        }
+        let tx = solver.start_transaction();
+        solver.assert(guard);
+        solver.assert(Var(buffered));
+        let impossible =
+            Not(Box::new(Eq(Box::new(Extract(0, 0, Box::new(Var(field)))), Box::new(smtlib::bits64(1, 1)))));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_bool(&impossible, info), Unsat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert!(solver.region_query.is_none(), "完整公式应直接降低，不构造逐层区域求解器");
+
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_bool(&equals(19), info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        let mut model = Model::new(&solver);
+        assert_eq!(model.get_var(prefix).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+        assert_eq!(model.get_var(buffered).unwrap().unwrap_exp(), Bool(true));
+        assert_eq!(model.get_var(choose).unwrap().unwrap_exp(), Bool(false));
+        assert_eq!(model.get_var(field).unwrap().unwrap_exp(), smtlib::bits64(19, 8));
+        drop(model);
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with_for_bool(&impossible, info), Sat);
+    });
+}
+
 #[cfg(feature = "smt-thread-interrupt")]
 #[test]
 fn z3_timeout_is_unlimited_without_configuration() {

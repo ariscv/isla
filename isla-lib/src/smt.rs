@@ -5074,8 +5074,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let snapshot_requested = purpose.requests_snapshot(self, &ast);
         let flat_eligible = match purpose {
             query::QueryPurpose::General | query::QueryPurpose::BranchFeasibility => true,
-            // 小布尔目标连续复用同一前缀时，沿用现有复杂度门槛，保留增量学习。
-            query::QueryPurpose::BooleanProof => snapshot_requested,
+            // 小布尔目标也可能受大型活动守卫约束。零层的小目标继续复用增量学习。
+            query::QueryPurpose::BooleanProof => {
+                snapshot_requested
+                    || (self.transaction_depth() > 0
+                        && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
+                        && !self.incremental_checks
+                        && query::large_query_dag(self.ctx.z3_ctx, &assumptions[..pending.len()]))
+            }
             _ => false,
         };
         let flat_query = if flat_eligible {
