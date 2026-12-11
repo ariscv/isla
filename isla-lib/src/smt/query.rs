@@ -141,17 +141,45 @@ impl QueryPurpose<'_> {
             && solver.region_queries_deferred()
             && large_default_query(solver, ast)
     }
+
+    pub(super) fn flat_query_mode<B: BV>(
+        &self,
+        solver: &Solver<B>,
+        snapshot_requested: bool,
+        active_assumptions: &[Z3_ast],
+    ) -> Option<FlatQueryMode> {
+        match self {
+            Self::General | Self::BranchFeasibility => Some(FlatQueryMode::AllowSlices),
+            Self::BooleanProof if snapshot_requested => Some(FlatQueryMode::AllowSlices),
+            // 只有当前活动臂或缓冲前提达到规模门槛时，小目标才改用整式降低。
+            Self::BooleanProof
+                if solver.transaction_depth() > 0
+                    && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
+                    && !solver.incremental_checks
+                    && large_query_dag(
+                        solver.ctx.z3_ctx,
+                        active_assumptions
+                            .iter()
+                            .copied()
+                            .chain(solver.native_arm_guards().iter().map(|ast| ast.z3_ast)),
+                    ) =>
+            {
+                Some(FlatQueryMode::Complete)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool {
     SMT_CONFIG.get().unwrap().tactic == Tactic::Default
         && !solver.incremental_checks
-        && large_query_dag(solver.ctx.z3_ctx, &[ast.z3_ast])
+        && large_query_dag(solver.ctx.z3_ctx, [ast.z3_ast])
 }
 
-fn large_query_dag(ctx: Z3_context, roots: &[Z3_ast]) -> bool {
+fn large_query_dag(ctx: Z3_context, roots: impl IntoIterator<Item = Z3_ast>) -> bool {
     // 统计翻译后 DAG 的节点和边，沿内联定义识别大型目标。
-    let mut pending = roots.to_vec();
+    let mut pending: Vec<_> = roots.into_iter().collect();
     let mut visited = HashSet::new();
     let mut work = 0;
     while let Some(node) = pending.pop() {
@@ -178,12 +206,18 @@ fn large_query_dag(ctx: Z3_context, roots: &[Z3_ast]) -> bool {
     false
 }
 
-unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Z3_ast]) {
+unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Z3_ast]) -> Result<(), SmtError> {
     let z3 = ctx.z3_ctx;
     for &ast in asts {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
         let mut evaluated = ptr::null_mut();
-        let _ = Z3_model_eval(z3, model, ast, true, &mut evaluated);
+        let success = z3_timeout::program_call(z3, || Z3_model_eval(z3, model, ast, true, &mut evaluated))
+            .ok_or(SmtError::ProgramStopped)?;
+        assert!(success && !evaluated.is_null(), "补全数组索引必须得到模型值");
     }
+    Ok(())
 }
 
 const MAX_ACKERMANN_PAIRS: usize = 4096;
@@ -200,7 +234,7 @@ unsafe fn sat_lowering_fragment(
     context: &Context,
     assertions: &[Z3_ast],
     allow_array: bool,
-) -> Option<SatLoweringFragment> {
+) -> Result<Option<SatLoweringFragment>, SmtError> {
     let ctx = context.z3_ctx;
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let boolean_ops = DeclKind::TRUE as u32..=DeclKind::IMPLIES as u32;
@@ -213,37 +247,48 @@ unsafe fn sat_lowering_fragment(
     let mut array_indices = Vec::new();
     let mut enum_ite = false;
     while let Some(node) = pending.pop() {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
         if !visited.insert(node) {
             continue;
         }
-        let (app, kind) = rewrite::application(ctx, node)?;
+        let Some((app, kind)) = rewrite::application(ctx, node) else {
+            return Ok(None);
+        };
         let sort = Z3_get_sort(ctx, node);
         match rewrite::sort_kind_raw(ctx, sort) {
             kind if kind == SortKind::Bool as u32 || kind == SortKind::BV as u32 => (),
             sort_kind if sort_kind == SortKind::Datatype as u32 => {
-                if enums.insert(sort)
-                    && !(0..Z3_get_datatype_sort_num_constructors(ctx, sort))
-                        .all(|i| Z3_get_domain_size(ctx, Z3_get_datatype_sort_constructor(ctx, sort, i)) == 0)
-                {
-                    return None;
+                if enums.insert(sort) {
+                    for i in 0..Z3_get_datatype_sort_num_constructors(ctx, sort) {
+                        if stopping() {
+                            return Err(SmtError::ProgramStopped);
+                        }
+                        if Z3_get_domain_size(ctx, Z3_get_datatype_sort_constructor(ctx, sort, i)) != 0 {
+                            return Ok(None);
+                        }
+                    }
                 }
                 enum_ite |= kind == DeclKind::ITE as u32;
             }
-            _ => return None,
+            _ => return Ok(None),
         }
         let arity = Z3_get_app_num_args(ctx, app);
         match kind {
             kind if allow_array && kind == DeclKind::SELECT as u32 && arity == 2 => {
                 // bvarray2uf 可直接转换对自由位向量数组的读取。其它位置的数组类型由常规遍历排除。
                 let array = Z3_get_app_arg(ctx, app, 0);
-                let (array_app, array_kind) = rewrite::application(ctx, array)?;
+                let Some((array_app, array_kind)) = rewrite::application(ctx, array) else {
+                    return Ok(None);
+                };
                 let array_sort = Z3_get_sort(ctx, array);
                 if array_kind != free
                     || Z3_get_app_num_args(ctx, array_app) != 0
                     || rewrite::sort_kind_raw(ctx, Z3_get_array_sort_domain(ctx, array_sort)) != SortKind::BV as u32
                     || rewrite::sort_kind_raw(ctx, Z3_get_array_sort_range(ctx, array_sort)) != SortKind::BV as u32
                 {
-                    return None;
+                    return Ok(None);
                 }
                 *array_reads.entry(array).or_insert(0) += 1;
                 let index = Z3_get_app_arg(ctx, app, 1);
@@ -252,16 +297,24 @@ unsafe fn sat_lowering_fragment(
             }
             kind if kind == free && arity == 0 => (),
             kind if boolean_ops.contains(&kind) || bitvector_ops.contains(&kind) || enum_ops.contains(&kind) => {
-                pending.extend((0..arity).map(|i| Z3_get_app_arg(ctx, app, i)));
+                for i in 0..arity {
+                    if stopping() {
+                        return Err(SmtError::ProgramStopped);
+                    }
+                    pending.push(Z3_get_app_arg(ctx, app, i));
+                }
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
     let ackermann_pairs: usize = array_reads.values().map(|&k| k.saturating_mul(k.saturating_sub(1)) / 2).sum();
-    if ackermann_pairs > MAX_ACKERMANN_PAIRS {
-        return None;
+    if stopping() {
+        return Err(SmtError::ProgramStopped);
     }
-    Some(SatLoweringFragment { nodes: visited.len(), enum_ite, array_indices })
+    if ackermann_pairs > MAX_ACKERMANN_PAIRS {
+        return Ok(None);
+    }
+    Ok(Some(SatLoweringFragment { nodes: visited.len(), enum_ite, array_indices }))
 }
 
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
@@ -445,6 +498,11 @@ pub(super) enum FlatQuery<'ctx> {
     Complete(QuerySolver<'ctx>),
 }
 
+pub(super) enum FlatQueryMode {
+    Complete,
+    AllowSlices,
+}
+
 pub(super) struct ObligationGroupSelection<'ctx> {
     pub(super) assumptions: Vec<Ast<'ctx>>,
     pub(super) selectors: Vec<Ast<'ctx>>,
@@ -557,8 +615,10 @@ impl<'ctx> QuerySolver<'ctx> {
         query
     }
 
-    pub(super) unsafe fn complete_model(&self, model: Z3_model) {
-        complete_model_asts(self.ctx, model, &self.complete_on_sat);
+    pub(super) fn record_result<B: BV>(&self, solver: &mut Solver<B>, result: &SmtResult) -> Result<(), SmtError> {
+        solver.record_check_result_with(result, self.z3_solver, |model| unsafe {
+            complete_model_asts(self.ctx, model, &self.complete_on_sat)
+        })
     }
 
     pub(super) fn set_timeout_ms(&self, milliseconds: u32) {
@@ -724,6 +784,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         derived: &[Ast<'ctx>],
         original_target: Option<&Ast<'ctx>>,
         info: SourceLoc,
+        mode: FlatQueryMode,
     ) -> Result<Option<FlatQuery<'ctx>>, SmtError> {
         const MIN_DAG_NODES: usize = 2000;
         const MIN_DISJUNCTS: usize = 8;
@@ -745,7 +806,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let (mut complete, _) = self.region_query_complete(assumptions, None);
         complete.extend(derived.iter().map(|ast| ast.z3_ast));
         let ctx = self.ctx.z3_ctx;
-        let Some(fragment) = (unsafe { sat_lowering_fragment(self.ctx, &complete, true) }) else {
+        let Some(fragment) = (unsafe { sat_lowering_fragment(self.ctx, &complete, true) })? else {
             return Ok(None);
         };
         if fragment.nodes < MIN_DAG_NODES {
@@ -764,7 +825,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
 
         // 显式查询预算优先，仍可对完整公式使用无作用域检查。
-        if self.ctx.config.rlimit.is_none()
+        if matches!(mode, FlatQueryMode::AllowSlices)
+            && self.ctx.config.rlimit.is_none()
             && self.ctx.config.native_timeout.is_none()
             && configured_smt_operation_timeout().is_none()
         {
@@ -820,7 +882,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     if remaining == 0 {
                         break;
                     }
-                    let query = {
+                    let mut query = {
                         let _setup = WorkTimer::start(WorkKind::QuerySetup);
                         unsafe {
                             let solver = new_sat_lowering_solver(ctx, enum_ite);
@@ -845,10 +907,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             return Err(SmtError::ProgramStopped);
                         }
                         if verified {
-                            self.record_check_result(&Sat, query.z3_solver);
-                            if let Some(model) = self.stashed_model {
-                                unsafe { complete_model_asts(self.ctx, model, &fragment.array_indices) };
-                            }
+                            query.complete_on_sat = fragment.array_indices;
+                            query.record_result(self, &Sat)?;
                             return Ok(Some(FlatQuery::VerifiedSat));
                         }
                     }
@@ -894,7 +954,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             && self.transaction_depth() > 0
             && (snapshot_requested
                 || self.floating_point_seen.get()
-                || large_query_dag(self.ctx.z3_ctx, &assumptions[..path_len]))
+                || large_query_dag(self.ctx.z3_ctx, assumptions[..path_len].iter().copied()))
         {
             // 路径前提先进入基础层，Z3 可以在首次 push 前化简完整前缀。仅活动臂
             // 和目标随查询撤销；基础层变化时释放上次位爆破的搜索状态。
@@ -985,36 +1045,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    pub(super) fn sat_lowering_query(&self, target: Option<&Ast>, assumptions: &[Z3_ast]) -> Option<QuerySolver<'ctx>> {
+    pub(super) fn sat_lowering_query(
+        &self,
+        target: Option<&Ast>,
+        assumptions: &[Z3_ast],
+    ) -> Result<Option<QuerySolver<'ctx>>, SmtError> {
         let config = SMT_CONFIG.get().unwrap();
         let ctx = self.ctx.z3_ctx;
         if config.tactic != Tactic::Default
             || self.incremental_checks
             || self.ctx.config.proof
             || self.ctx.config.unsat_core
-            || target.is_some_and(|ast| !large_query_dag(ctx, &[ast.z3_ast]))
+            || target.is_some_and(|ast| !large_query_dag(ctx, [ast.z3_ast]))
         {
-            return None;
+            return Ok(None);
         }
         {
             // Z3 的 tactic 求解器还会读取当前全局不可满足核配置。
             let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
             if unsafe { z3_global_bool(c"unsat_core") } {
-                return None;
+                return Ok(None);
             }
         }
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
         self.with_witness_terms(assumptions, |assertions| unsafe {
             // 无额外目标的完整检查，按全部断言的共享 DAG 判断规模。
-            if target.is_none() && !large_query_dag(ctx, assertions) {
-                return None;
+            if target.is_none() && !large_query_dag(ctx, assertions.iter().copied()) {
+                return Ok(None);
             }
-            let fragment = sat_lowering_fragment(self.ctx, assertions, true)?;
+            let Some(fragment) = sat_lowering_fragment(self.ctx, assertions, true)? else {
+                return Ok(None);
+            };
             let z3_solver = new_sat_lowering_solver(ctx, fragment.enum_ite);
             set_z3_solver_seed(ctx, z3_solver, self.seed.value().map(|seed| (config.seed_param, seed)));
             let mut query = QuerySolver::with_assertions(self.ctx, z3_solver, assertions);
             query.complete_on_sat = fragment.array_indices;
-            Some(query)
+            Ok(Some(query))
         })
     }
 
@@ -1228,6 +1294,36 @@ mod tests {
                 assert!(implies.rewrite_kind(DeclKind::IMPLIES));
                 assert_eq!(inactive.z3_ast, implies.rewrite_args()[0].mk_not().z3_ast);
             }
+        }
+    }
+
+    #[test]
+    fn lowering_fragment_stops_during_the_shared_dag_scan() {
+        let ctx = Context::new(Config::new());
+        let formula = Ast::mk_bool(&ctx, true).mk_and(&Ast::mk_bool(&ctx, false));
+        program_control::stop_after_checks(1, || {
+            let result = unsafe { sat_lowering_fragment(&ctx, &[formula.z3_ast], true) };
+            assert!(matches!(result, Err(SmtError::ProgramStopped)));
+        });
+    }
+
+    #[test]
+    fn array_index_completion_stops_between_model_evaluations() {
+        let ctx = Context::new(Config::new());
+        let z3 = ctx.z3_ctx;
+        unsafe {
+            let sort = Z3_mk_bv_sort(z3, 8);
+            let first = witness_shadow::owned_ast(&ctx, Z3_mk_fresh_const(z3, c"first_index".as_ptr(), sort));
+            let second = witness_shadow::owned_ast(&ctx, Z3_mk_fresh_const(z3, c"second_index".as_ptr(), sort));
+            let model = Z3_mk_model(z3);
+            Z3_model_inc_ref(z3, model);
+            let result = program_control::stop_after_checks(3, || {
+                complete_model_asts(&ctx, model, &[first.z3_ast, second.z3_ast])
+            });
+            let count = Z3_model_get_num_consts(z3, model);
+            Z3_model_dec_ref(z3, model);
+            assert_eq!(result, Err(SmtError::ProgramStopped));
+            assert_eq!(count, 1);
         }
     }
 
@@ -1651,6 +1747,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.arm_entry_z3.installed_assertions().chain(self.native_assertions.iter().map(|ast| ast.z3_ast))
     }
 
+    pub(super) fn native_arm_guards(&self) -> &[Ast<'ctx>] {
+        let count = self.transaction_condition_scopes.iter().filter(|scope| scope.is_none()).count();
+        let first = self.native_assertions.len().checked_sub(count).expect("每个原生臂条件必须对应一个主求解器断言");
+        &self.native_assertions[first..]
+    }
+
     fn buffered_assertion_len(&self, path_len: usize) -> usize {
         let deferred_guards = self.transaction_condition_scopes.iter().flatten().count();
         path_len.checked_sub(deferred_guards).expect("区域查询不能缺可撤销臂条件")
@@ -1670,11 +1772,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let len = complete.len();
             return (complete, len);
         };
-        let guards = self.transaction_condition_scopes.iter().filter(|scope| scope.is_none()).count();
-        assert!(self.native_assertions.len() >= guards, "每个原生臂条件必须对应一个主求解器断言");
         assert!(assumptions.len() >= path_len, "区域查询不能缺缓冲断言");
         let buffered = self.buffered_assertion_len(path_len);
-        let parent = complete.len() - guards;
+        let parent = complete.len() - self.native_arm_guards().len();
         complete.splice(parent..parent, assumptions[..buffered].iter().copied());
         complete.extend_from_slice(&assumptions[buffered..]);
         (complete, parent + buffered)

@@ -1348,8 +1348,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let ctx = self.ctx.z3_ctx;
         let truth = Ast::mk_bool(self.ctx, true);
         // 已发布约束始终有效。原生臂条件会被撤销，不能覆盖稳定前缀中的断言。
-        let native_guards = self.transaction_condition_scopes.iter().filter(|scope| scope.is_none()).count();
-        let stable_len = self.native_assertions.len() - native_guards;
+        let stable_len = self.native_assertions.len() - self.native_arm_guards().len();
         let published: ahash::AHashSet<_> = self
             .arm_entry_z3
             .installed_assertions()

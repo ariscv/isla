@@ -5072,14 +5072,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
 
         let snapshot_requested = purpose.requests_snapshot(self, &ast);
-        let flat_eligible = match purpose {
-            query::QueryPurpose::General | query::QueryPurpose::BranchFeasibility => true,
-            // 小布尔目标连续复用同一前缀时，沿用现有复杂度门槛，保留增量学习。
-            query::QueryPurpose::BooleanProof => snapshot_requested,
-            _ => false,
-        };
-        let flat_query = if flat_eligible {
-            match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info) {
+        let flat_mode = purpose.flat_query_mode(self, snapshot_requested, &assumptions[..pending.len()]);
+        let flat_query = if let Some(mode) = flat_mode {
+            match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info, mode) {
                 Ok(Some(query::FlatQuery::VerifiedSat)) => {
                     self.knowledge.literal = dedup::literal(exp);
                     self.performance_info.assign_cost(exp);
@@ -5102,7 +5097,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             None
         };
         let sat_query = if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_)) {
-            self.sat_lowering_query(Some(&ast), &assumptions)
+            match self.sat_lowering_query(Some(&ast), &assumptions) {
+                Ok(query) => query,
+                Err(error) => return Error(error),
+            }
         } else {
             None
         };
@@ -5227,11 +5225,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             eprintln!("{point}");
         }
-        self.record_check_result(&result, query.z3_solver);
-        if result == Sat {
-            if let Some(model) = self.stashed_model {
-                unsafe { query.complete_model(model) };
-            }
+        if let Err(error) = query.record_result(self, &result) {
+            return Error(error);
         }
         if result == Sat
             && self.transaction_depth() > 0
@@ -5331,14 +5326,27 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         let target = original_target.map(|target| target.z3_ast);
-        let flat_query = match self.flat_query(&assumptions, pending.len(), &[], original_target, info) {
+        let flat_query = match self.flat_query(
+            &assumptions,
+            pending.len(),
+            &[],
+            original_target,
+            info,
+            query::FlatQueryMode::AllowSlices,
+        ) {
             Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,
             Ok(Some(query::FlatQuery::Complete(query))) => Some(query),
             Ok(None) => None,
             Err(error) => return Error(error),
         };
-        let sat_query =
-            if flat_query.is_none() { control.and_then(|_| self.sat_lowering_query(None, &assumptions)) } else { None };
+        let sat_query = if flat_query.is_none() && control.is_some() {
+            match self.sat_lowering_query(None, &assumptions) {
+                Ok(query) => query,
+                Err(error) => return Error(error),
+            }
+        } else {
+            None
+        };
         let lowered = flat_query.is_some() || sat_query.is_some();
         // 已有错误叶来自具体控制片时，汇合后的正常域要同时覆盖这些互斥片。
         // 完整前提一次装入，避免增量假设使位向量首查失去预处理。
@@ -5400,11 +5408,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Error(query.failure(info, check_started.elapsed(), resource_budget))
         };
         self.slow_query_finish(slow_query, query.z3_solver, None, info, z3_result);
-        self.record_check_result(&result, query.z3_solver);
-        if result == Sat {
-            if let Some(model) = self.stashed_model {
-                unsafe { query.complete_model(model) };
-            }
+        if let Err(error) = query.record_result(self, &result) {
+            return Error(error);
         }
         drop(query_scope);
         result
@@ -5415,14 +5420,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 缓存失效——缓存模型满足的是当前断言集（自缓存以来没有新增
     /// `Def::Assert`），与这次探测的假设和结果无关。
     fn record_check_result(&mut self, result: &SmtResult, queried_solver: Z3_solver) {
-        self.last_check_sat = matches!(result, Sat);
+        self.record_check_result_with(result, queried_solver, |_| Ok(())).unwrap();
+    }
+
+    fn record_check_result_with(
+        &mut self,
+        result: &SmtResult,
+        queried_solver: Z3_solver,
+        prepare_model: impl FnOnce(Z3_model) -> Result<(), SmtError>,
+    ) -> Result<(), SmtError> {
+        self.last_check_sat = false;
         self.asserts_since_check = 0;
-        if self.last_check_sat {
-            self.knowledge.sat = true;
+        if matches!(result, Sat) {
             unsafe {
                 let model = Z3_solver_get_model(self.ctx.z3_ctx, queried_solver);
                 if !model.is_null() {
                     Z3_model_inc_ref(self.ctx.z3_ctx, model);
+                    if let Err(error) = prepare_model(model) {
+                        Z3_model_dec_ref(self.ctx.z3_ctx, model);
+                        return Err(error);
+                    }
                     self.clear_stashed_model();
                     self.stashed_model = Some(model);
                     // 事务回滚撤销模型的有效标记，随后仍可在完整前提上重新验真。
@@ -5431,7 +5448,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                 }
             }
+            self.last_check_sat = true;
+            self.knowledge.sat = true;
         }
+        Ok(())
     }
 
     fn clear_stashed_model(&mut self) {
@@ -5552,11 +5572,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Error(query.failure(info, check_started.elapsed(), resource_budget))
         };
         self.record_check_result(&result, query.z3_solver);
-        if result == Sat {
-            if let Some(model) = self.stashed_model {
-                unsafe { query.complete_model(model) };
-            }
-        }
         result
     }
 
