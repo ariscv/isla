@@ -92,17 +92,15 @@ fn warm_solver_witness_locks_respect_program_stop() {
             let b_ast = solver.translate_exp(&Exp::Var(b));
             let before = test_query_count();
             let res = program_control::stop_after_checks(0, || {
-                solver
-                    .check_assumptions_with_witness_locks(
-                        solver.z3_solver,
-                        &[b_ast.z3_ast],
-                        &[b_ast.z3_ast],
-                        info,
-                        false,
-                    )
-                    .unwrap()
+                solver.check_assumptions_with_witness_locks(
+                    solver.z3_solver,
+                    &[b_ast.z3_ast],
+                    &[b_ast.z3_ast],
+                    info,
+                    false,
+                )
             });
-            assert_eq!(res, Z3_L_UNDEF);
+            assert_eq!(res, Err(Z3TimeoutError::ProgramStopped));
             assert_eq!(test_query_count() - before, 0);
         },
     );

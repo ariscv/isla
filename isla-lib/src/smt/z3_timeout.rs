@@ -37,6 +37,10 @@ thread_local! {
 #[cfg(all(test, feature = "smt-thread-interrupt"))]
 thread_local! {
     pub(super) static TEST_WAIT_FOR_WATCHDOG: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_AFTER_WATCHDOG: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    pub(super) static TEST_INTERRUPT_NEXT_MODEL_EVAL: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_EXPECT_MODEL_CANCELED: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_EXPECT_CHECK_CANCELED: Cell<bool> = const { Cell::new(false) };
     static TEST_WATCHDOG_STARTS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -52,6 +56,7 @@ pub(super) fn last_solver_query() -> (usize, usize) {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Z3TimeoutError {
+    ProgramStopped,
     #[cfg_attr(not(feature = "smt-thread-interrupt"), allow(dead_code))]
     Interrupted(Duration),
 }
@@ -126,7 +131,27 @@ fn clear_context_cancellation(context: Z3_context) {
     }
 }
 
-pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Option<T> {
+struct ClearCancellation {
+    context: Z3_context,
+    program: Cell<bool>,
+    query: Cell<bool>,
+}
+
+impl ClearCancellation {
+    fn new(context: Z3_context) -> Self {
+        Self { context, program: Cell::new(false), query: Cell::new(false) }
+    }
+}
+
+impl Drop for ClearCancellation {
+    fn drop(&mut self) {
+        if self.program.get() || self.query.get() {
+            clear_context_cancellation(self.context);
+        }
+    }
+}
+
+fn registered_program_call<T>(context: Z3_context, interrupted: &Cell<bool>, call: impl FnOnce() -> T) -> Option<T> {
     use crate::executor::program_control;
     if !program_control::checks_enabled() {
         return Some(call());
@@ -137,32 +162,39 @@ pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> 
             if program_control::stopping() {
                 return None;
             }
-            *active = Some(Z3InterruptHandle::from_context(context));
+            assert!(active.replace(Z3InterruptHandle::from_context(context)).is_none(), "整场中断槽已有调用");
         }
-        let interrupted = Cell::new(false);
-        let guard = ActiveCall(&slot.0, &interrupted);
+        let guard = ActiveCall(&slot.0, interrupted);
         let value = call();
         drop(guard);
-        if interrupted.get() {
-            clear_context_cancellation(context);
-        }
         let stopped = program_control::stopping();
         (!stopped && !interrupted.get()).then_some(value)
     })
 }
 
+pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Option<T> {
+    let clear = ClearCancellation::new(context);
+    registered_program_call(context, &clear.program, call)
+}
+
 fn solver_check(context: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast], count: u32) -> Z3_lbool {
-    program_call(context, || unsafe {
+    unsafe {
         if let Some(counter) = NATIVE_CHECK_COUNT.get() {
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        if assumptions.is_empty() {
+        let result = if assumptions.is_empty() {
             Z3_solver_check(context, solver)
         } else {
             Z3_solver_check_assumptions(context, solver, count, assumptions.as_ptr())
+        };
+        #[cfg(all(test, feature = "smt-thread-interrupt"))]
+        if TEST_EXPECT_CHECK_CANCELED.replace(false) {
+            assert_eq!(result, z3_sys::Z3_L_UNDEF, "看门线程必须在原生检查开始后再次发出取消");
+            let reason = std::ffi::CStr::from_ptr(z3_sys::Z3_solver_get_reason_unknown(context, solver));
+            assert!(matches!(reason.to_bytes(), b"canceled" | b"sat.canceled" | b"interrupted"), "{reason:?}");
         }
-    })
-    .unwrap_or(z3_sys::Z3_L_UNDEF)
+        result
+    }
 }
 
 static NATIVE_CHECK_COUNT: OnceLock<AtomicU64> = OnceLock::new();
@@ -414,52 +446,111 @@ pub(super) fn timeout_error(
     }
 }
 
-#[cfg(feature = "smt-thread-interrupt")]
-fn thread_interrupt_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Result<T, Z3TimeoutError> {
-    match configured_operation_timeout() {
-        Some(timeout) => thread_interrupt_call_with_timeout(context, timeout, call),
-        None => Ok(call()),
+#[derive(Clone, Copy)]
+pub(super) struct QueryDeadline {
+    pub(super) started: Instant,
+    pub(super) until: Instant,
+    pub(super) limit: Duration,
+    source: SourceLoc,
+}
+
+impl QueryDeadline {
+    pub(super) fn new(started: Instant, limit: Duration, source: SourceLoc) -> Self {
+        let until = started.checked_add(limit).expect("SMT 查询截止时间溢出");
+        Self { started, until, limit, source }
     }
+}
+
+thread_local! {
+    static QUERY_DEADLINE: Cell<Option<QueryDeadline>> = const { Cell::new(None) };
+    static VERIFICATION_ERROR: RefCell<Option<SmtError>> = const { RefCell::new(None) };
+}
+
+pub(super) fn query_deadline() -> Option<QueryDeadline> {
+    QUERY_DEADLINE.get()
+}
+
+pub(super) fn verification_error() -> Option<SmtError> {
+    VERIFICATION_ERROR.with_borrow(Clone::clone)
+}
+
+pub(super) fn with_query_deadline<T>(deadline: QueryDeadline, query: impl FnOnce() -> T) -> T {
+    if query_deadline().is_some() {
+        return query();
+    }
+    QUERY_DEADLINE.set(Some(deadline));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            QUERY_DEADLINE.set(None);
+            VERIFICATION_ERROR.set(None);
+        }
+    }
+    let _reset = Reset;
+    query()
 }
 
 #[cfg(feature = "smt-thread-interrupt")]
 mod watchdog;
-#[cfg(feature = "smt-thread-interrupt")]
-use watchdog::thread_interrupt_call_with_timeout;
 
-macro_rules! interruptible_z3_call {
-    ($operation:expr, $source_loc:expr, $context:expr, $formula_size:expr, $call:expr) => {{
-        let started = Instant::now();
-        let account = path_account::Scope::smt(started);
-        let result = interruptible_z3_call!($context, {
-            let timer = crate::executor::stats::region_progress::WorkTimer::start(
-                if matches!($operation, SmtOperation::ModelEval) {
+pub(super) fn watchdog_canceled(context: Z3_context) -> bool {
+    #[cfg(feature = "smt-thread-interrupt")]
+    return watchdog::canceled(context);
+    #[cfg(not(feature = "smt-thread-interrupt"))]
+    {
+        let _ = context;
+        false
+    }
+}
+
+fn timed_call<T>(
+    context: Z3_context,
+    operation: SmtOperation,
+    source: SourceLoc,
+    deadline: Option<QueryDeadline>,
+    formula_size: impl FnOnce() -> Option<(u32, usize)>,
+    call: impl FnOnce() -> T,
+) -> (Result<T, Z3TimeoutError>, Duration) {
+    let started = Instant::now();
+    let account = path_account::Scope::smt(started);
+    let clear = ClearCancellation::new(context);
+    let result = registered_program_call(context, &clear.program, || {
+        let run = || {
+            let timer =
+                crate::executor::stats::region_progress::WorkTimer::start(if operation == SmtOperation::ModelEval {
                     crate::executor::stats::region_progress::WorkKind::ModelEval
                 } else {
                     crate::executor::stats::region_progress::WorkKind::Z3Check
-                },
-            );
-            let value = $call;
+                });
+            let value = call();
             drop(timer);
             value
-        });
-        let elapsed = started.elapsed();
-        account.finish_query(started, elapsed, $operation, $source_loc, $formula_size);
-        record_path_smt_call($operation, $source_loc, elapsed, result.is_err());
-        #[cfg(feature = "smtperf")]
-        record_solve_result($operation, elapsed, &result);
-        result
-    }};
-    ($context:expr, $call:expr) => {{
+        };
         #[cfg(feature = "smt-thread-interrupt")]
+        if let Some(deadline) =
+            deadline.or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(started, limit, source)))
         {
-            thread_interrupt_call($context, || $call)
+            if started >= deadline.until {
+                return Err(Z3TimeoutError::Interrupted(deadline.limit));
+            }
+            return watchdog::call_until(context, deadline.until, deadline.limit, &clear.query, operation, run);
         }
         #[cfg(not(feature = "smt-thread-interrupt"))]
-        {
-            Ok($call)
-        }
-    }};
+        let _ = deadline;
+        Ok(run())
+    });
+    drop(clear);
+    let result = match result {
+        None => Err(Z3TimeoutError::ProgramStopped),
+        Some(Err(_)) if crate::executor::program_control::stopping() => Err(Z3TimeoutError::ProgramStopped),
+        Some(result) => result,
+    };
+    let elapsed = started.elapsed();
+    account.finish_query(started, elapsed, operation, source, formula_size);
+    record_path_smt_call(operation, source, elapsed, matches!(result, Err(Z3TimeoutError::Interrupted(_))));
+    #[cfg(feature = "smtperf")]
+    record_solve_result(operation, elapsed, &result);
+    (result, elapsed)
 }
 
 fn formula_size(context: Z3_context, solver: Z3_solver, assumptions: usize) -> (u32, usize) {
@@ -478,40 +569,115 @@ fn checked_solver_call(
     context: Z3_context,
     solver: Z3_solver,
     assumptions: &[Z3_ast],
-) -> Result<Z3_lbool, Z3TimeoutError> {
+    deadline: Option<QueryDeadline>,
+) -> (Result<Z3_lbool, Z3TimeoutError>, Duration) {
     let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
-    #[cfg(feature = "smt-thread-interrupt")]
-    let started = Instant::now();
-    let result = interruptible_z3_call!(
+    timed_call(
+        context,
         operation,
         source,
-        context,
-        || { Some(formula_size(context, solver, assumptions.len())) },
-        solver_check(context, solver, assumptions, count)
-    );
-    #[cfg(feature = "smt-thread-interrupt")]
-    if let Err(Z3TimeoutError::Interrupted(limit)) = result {
-        report_check_timeout(operation, source, context, solver, assumptions, limit, started.elapsed());
-    }
-    result
+        deadline,
+        || Some(formula_size(context, solver, assumptions.len())),
+        || solver_check(context, solver, assumptions, count),
+    )
 }
 
 #[cfg(feature = "smt-thread-interrupt")]
-fn report_check_timeout(
+fn check_stats(context: Z3_context, solver: Z3_solver, assumptions: usize) -> serde_json::Value {
+    let mut stats = unsafe { super::dump::native_solver_stats(context, solver) };
+    stats["assumptions"] = serde_json::json!(assumptions);
+    stats
+}
+
+#[cfg(test)]
+fn test_solver_result(
+    operation: SmtOperation,
+    context: Z3_context,
+    solver: Z3_solver,
+    assumptions: usize,
+) -> Option<Z3_lbool> {
+    TEST_QUERY_COUNT.with(|count| count.set(count.get() + 1));
+    LAST_SOLVER_QUERY.set(Some((solver as usize, assumptions)));
+    if operation == SmtOperation::CheckSatAssuming {
+        if let Some(before_check) = TEST_BEFORE_ASSUMPTION_CHECK.take() {
+            before_check(context, solver);
+        }
+    }
+    super::test_queries::next()
+}
+
+fn check_and_report(
     operation: SmtOperation,
     source: SourceLoc,
     context: Z3_context,
     solver: Z3_solver,
     assumptions: &[Z3_ast],
-    limit: Duration,
-    elapsed: Duration,
-) {
-    super::timeout_report::report_timeout(operation, source, limit, elapsed, || unsafe {
-        let text = super::dump::native_solver_smt2(context, solver, assumptions);
-        let mut stats = super::dump::native_solver_stats(context, solver);
-        stats["assumptions"] = serde_json::json!(assumptions.len());
-        (text, stats)
-    });
+    deadline: Option<QueryDeadline>,
+) -> Result<Z3_lbool, Z3TimeoutError> {
+    #[cfg(test)]
+    if let Some(result) = test_solver_result(operation, context, solver, assumptions.len()) {
+        return Ok(result);
+    }
+    let (result, elapsed) = checked_solver_call(operation, source, context, solver, assumptions, deadline);
+    #[cfg(feature = "smt-thread-interrupt")]
+    if let Err(Z3TimeoutError::Interrupted(limit)) = result {
+        if verification_error().is_none() {
+            let wall = deadline.map_or(elapsed, |deadline| deadline.started.elapsed());
+            super::timeout_report::report_timeout(operation, source, limit, wall, || {
+                let text = unsafe { super::dump::native_solver_smt2(context, solver, assumptions) };
+                (text, check_stats(context, solver, assumptions.len()))
+            });
+        }
+    }
+    #[cfg(not(feature = "smt-thread-interrupt"))]
+    let _ = elapsed;
+    result
+}
+
+pub(super) fn check_probe(
+    operation: SmtOperation,
+    source: SourceLoc,
+    context: Z3_context,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+) -> Result<Z3_lbool, SmtError> {
+    assert!(matches!(operation, SmtOperation::CheckSat | SmtOperation::CheckSatAssuming));
+    if let Some(error) = verification_error() {
+        return Err(error);
+    }
+    #[cfg(test)]
+    if let Some(result) = test_solver_result(operation, context, solver, assumptions.len()) {
+        return Ok(result);
+    }
+    let deadline = query_deadline();
+    let (result, elapsed) = checked_solver_call(operation, source, context, solver, assumptions, deadline);
+    match result {
+        Ok(result) => Ok(result),
+        Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
+        Err(Z3TimeoutError::Interrupted(limit)) => {
+            #[cfg(feature = "smt-thread-interrupt")]
+            {
+                let wall = deadline.map_or(elapsed, |deadline| deadline.started.elapsed());
+                let mut printed = None;
+                super::timeout_report::report_timeout(operation, source, limit, wall, || {
+                    let text = unsafe { super::dump::native_solver_smt2(context, solver, assumptions) };
+                    printed = Some(text.clone());
+                    (text, check_stats(context, solver, assumptions.len()))
+                });
+                let snapshot = match printed {
+                    Some(text) => super::dump::NativeProbeDump::from_text(text),
+                    None => unsafe { super::dump::NativeProbeDump::from_solver(context, solver, assumptions) },
+                };
+                let dump = Arc::new(TimeoutSmtDump::new(Arc::new(snapshot)));
+                Err(timeout_error(operation, source, wall, limit, dump))
+            }
+            #[cfg(not(feature = "smt-thread-interrupt"))]
+            {
+                let _ = (elapsed, limit);
+                panic!("直接调用的独立求解探针返回了线程中断");
+            }
+        }
+    }
 }
 
 #[allow(non_snake_case)]
@@ -519,72 +685,9 @@ pub(super) fn timeout_Z3_solver_check(
     context: Z3_context,
     solver: Z3_solver,
     assumptions: &[Z3_ast],
-    source_loc: SourceLoc,
+    source: SourceLoc,
 ) -> Result<Z3_lbool, Z3TimeoutError> {
-    #[cfg(test)]
-    LAST_SOLVER_QUERY.with(|last| {
-        TEST_QUERY_COUNT.with(|count| count.set(count.get() + 1));
-        last.set(Some((solver as usize, assumptions.len())));
-    });
-    #[cfg(test)]
-    if let Some(result) = super::test_queries::next() {
-        return Ok(result);
-    }
-    checked_solver_call(SmtOperation::CheckSat, source_loc, context, solver, assumptions)
-}
-
-/// 使用调用方给出的时限，例如终态重解的预算。
-#[allow(non_snake_case)]
-pub(super) fn timeout_Z3_solver_check_deadline(
-    context: Z3_context,
-    solver: Z3_solver,
-    assumptions: &[Z3_ast],
-    source_loc: SourceLoc,
-    deadline: Duration,
-) -> Result<Z3_lbool, Z3TimeoutError> {
-    #[cfg(test)]
-    LAST_SOLVER_QUERY.with(|last| {
-        TEST_QUERY_COUNT.with(|count| count.set(count.get() + 1));
-        last.set(Some((solver as usize, assumptions.len())));
-    });
-    let started = Instant::now();
-    #[cfg(test)]
-    if let Some(result) = super::test_queries::next() {
-        return Ok(result);
-    }
-    let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
-    let account = path_account::Scope::smt(started);
-    let check = || {
-        let timer = crate::executor::stats::region_progress::WorkTimer::start(
-            crate::executor::stats::region_progress::WorkKind::Z3Check,
-        );
-        let result = solver_check(context, solver, assumptions, count);
-        drop(timer);
-        result
-    };
-    let result = {
-        #[cfg(feature = "smt-thread-interrupt")]
-        {
-            thread_interrupt_call_with_timeout(context, deadline, check)
-        }
-        #[cfg(not(feature = "smt-thread-interrupt"))]
-        {
-            let _ = deadline;
-            Ok(check())
-        }
-    };
-    let elapsed = started.elapsed();
-    account.finish_query(started, elapsed, SmtOperation::CheckSat, source_loc, || {
-        Some(formula_size(context, solver, assumptions.len()))
-    });
-    record_path_smt_call(SmtOperation::CheckSat, source_loc, elapsed, result.is_err());
-    #[cfg(feature = "smtperf")]
-    record_solve_result(SmtOperation::CheckSat, started.elapsed(), &result);
-    #[cfg(feature = "smt-thread-interrupt")]
-    if let Err(Z3TimeoutError::Interrupted(limit)) = result {
-        report_check_timeout(SmtOperation::CheckSat, source_loc, context, solver, assumptions, limit, elapsed);
-    }
-    result
+    check_and_report(SmtOperation::CheckSat, source, context, solver, assumptions, query_deadline())
 }
 
 #[allow(non_snake_case)]
@@ -592,22 +695,23 @@ pub(super) fn timeout_Z3_solver_check_assumptions(
     context: Z3_context,
     solver: Z3_solver,
     assumptions: &[Z3_ast],
-    source_loc: SourceLoc,
+    source: SourceLoc,
 ) -> Result<Z3_lbool, Z3TimeoutError> {
-    #[cfg(test)]
-    LAST_SOLVER_QUERY.with(|last| {
-        TEST_QUERY_COUNT.with(|count| count.set(count.get() + 1));
-        last.set(Some((solver as usize, assumptions.len())));
-    });
-    #[cfg(test)]
-    if let Some(before_check) = TEST_BEFORE_ASSUMPTION_CHECK.take() {
-        before_check(context, solver);
+    check_and_report(SmtOperation::CheckSatAssuming, source, context, solver, assumptions, query_deadline())
+}
+
+unsafe fn model_eval(context: Z3_context, model: Z3_model, ast: Z3_ast, completion: bool, result: &mut Z3_ast) -> bool {
+    let evaluated = Z3_model_eval(context, model, ast, completion, result);
+    #[cfg(all(test, feature = "smt-thread-interrupt"))]
+    if TEST_EXPECT_MODEL_CANCELED.replace(false) {
+        assert!(!evaluated, "Z3 模型求值必须实际收到原生取消");
+        assert_eq!(z3_sys::Z3_get_error_code(context), z3_sys::ErrorCode::Exception);
+        assert_eq!(
+            std::ffi::CStr::from_ptr(z3_sys::Z3_get_error_msg(context, z3_sys::ErrorCode::Exception)).to_bytes(),
+            b"canceled"
+        );
     }
-    #[cfg(test)]
-    if let Some(result) = super::test_queries::next() {
-        return Ok(result);
-    }
-    checked_solver_call(SmtOperation::CheckSatAssuming, source_loc, context, solver, assumptions)
+    evaluated
 }
 
 #[allow(non_snake_case)]
@@ -615,13 +719,80 @@ pub(super) fn timeout_Z3_model_eval(
     context: Z3_context,
     model: Z3_model,
     ast: Z3_ast,
-    model_completion: bool,
+    completion: bool,
     result: &mut Z3_ast,
-    source_loc: SourceLoc,
+    source: SourceLoc,
 ) -> Result<bool, Z3TimeoutError> {
-    interruptible_z3_call!(SmtOperation::ModelEval, source_loc, context, || None, unsafe {
-        Z3_model_eval(context, model, ast, model_completion, result)
-    })
+    timed_call(
+        context,
+        SmtOperation::ModelEval,
+        source,
+        None,
+        || None,
+        || unsafe { model_eval(context, model, ast, completion, result) },
+    )
+    .0
+}
+
+pub(super) unsafe fn verify_model_eval(
+    context: Z3_context,
+    model: Z3_model,
+    ast: Z3_ast,
+    completion: bool,
+    result: &mut Z3_ast,
+) -> Result<bool, SmtError> {
+    let Some(deadline) = query_deadline() else {
+        return program_call(context, || model_eval(context, model, ast, completion, result))
+            .ok_or(SmtError::ProgramStopped);
+    };
+    if let Some(error) = verification_error() {
+        return Err(error);
+    }
+    let operation = SmtOperation::ModelEval;
+    let source = deadline.source;
+    match timed_call(
+        context,
+        operation,
+        source,
+        Some(deadline),
+        || None,
+        || model_eval(context, model, ast, completion, result),
+    )
+    .0
+    {
+        Ok(evaluated) => Ok(evaluated),
+        Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
+        Err(Z3TimeoutError::Interrupted(limit)) => {
+            #[cfg(feature = "smt-thread-interrupt")]
+            {
+                let wall = deadline.started.elapsed();
+                let snapshot = super::dump::NativeProbeDump::from_model_eval(context, ast);
+                super::timeout_report::report_timeout(operation, source, limit, wall, || {
+                    use std::fmt::Write as _;
+                    let mut text = format!("; model_completion={completion}\n; model_eval_ast:\n");
+                    for line in
+                        std::ffi::CStr::from_ptr(z3_sys::Z3_ast_to_string(context, ast)).to_string_lossy().lines()
+                    {
+                        writeln!(text, "; {line}").unwrap();
+                    }
+                    text.push_str("; model:\n");
+                    for line in
+                        std::ffi::CStr::from_ptr(z3_sys::Z3_model_to_string(context, model)).to_string_lossy().lines()
+                    {
+                        writeln!(text, "; {line}").unwrap();
+                    }
+                    text.push_str(snapshot.text());
+                    (text, serde_json::json!({}))
+                });
+                let dump = Arc::new(TimeoutSmtDump::new(Arc::new(snapshot)));
+                let error = timeout_error(operation, source, wall, limit, dump);
+                VERIFICATION_ERROR.set(Some(error.clone()));
+                Err(error)
+            }
+            #[cfg(not(feature = "smt-thread-interrupt"))]
+            panic!("直接调用的模型核验返回了线程中断，限时 {limit:?}");
+        }
+    }
 }
 
 #[cfg(all(test, not(feature = "smt-thread-interrupt")))]
@@ -683,11 +854,21 @@ mod tests {
     use super::*;
     use crate::smt::{Config, Context};
 
+    fn thread_interrupt_call_with_timeout<T>(
+        context: Z3_context,
+        duration: Duration,
+        call: impl FnOnce() -> T,
+    ) -> Result<T, Z3TimeoutError> {
+        let source = SourceLoc::unknown();
+        let deadline = QueryDeadline::new(Instant::now(), duration, source);
+        timed_call(context, SmtOperation::CheckSat, source, Some(deadline), || None, call).0
+    }
+
     #[test]
     fn watchdog_reuses_one_thread_across_contexts_and_clears_late_interrupts() {
         let slow = Context::new(Config::new());
         let fast = Context::new(Config::new());
-        let limit = Duration::from_millis(1);
+        let limit = Duration::from_millis(50);
         let before = TEST_WATCHDOG_STARTS.get();
         let long = Duration::from_secs(60);
 
@@ -768,8 +949,8 @@ mod smtperf_tests {
     fn smtperf_generic_wrapper_records_operation() {
         let context = Context::new(Config::new());
         assert!(!context.z3_ctx.is_null());
-        let result =
-            interruptible_z3_call!(SmtOperation::ModelEval, SourceLoc::unknown(), context.z3_ctx, || None, true);
+        let (result, _) =
+            timed_call(context.z3_ctx, SmtOperation::ModelEval, SourceLoc::unknown(), None, || None, || true);
 
         assert_eq!(result, Ok(true));
         let report = take_smtperf_report();

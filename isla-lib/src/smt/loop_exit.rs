@@ -37,6 +37,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 Z3_L_FALSE => Unsat,
                 _ => Error(query.failure(info, start.elapsed(), budget)),
             },
+            Err(Z3TimeoutError::ProgramStopped) => Error(SmtError::ProgramStopped),
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 let request = SmtDumpRequest::CheckSatWith(condition.clone());
                 let dump = timeout_dump_from_checkpoint(self.checkpoint_snapshot(), request);
@@ -58,6 +59,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(crate) fn check_loop_slice_exit(&mut self, slices: &[LoopExitSlice<'ctx>], info: SourceLoc) -> SmtResult {
+        self.run_logical_query(
+            info,
+            SmtOperation::CheckSat,
+            || SmtDumpRequest::CheckSat,
+            None,
+            |solver, _| solver.check_loop_slice_exit_inner(slices, info),
+        )
+    }
+
+    fn check_loop_slice_exit_inner(&mut self, slices: &[LoopExitSlice<'ctx>], info: SourceLoc) -> SmtResult {
         assert!(slices.len() > 1);
         if self.has_stashed_model() {
             self.last_check_sat = true;
@@ -210,6 +221,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             );
         }
         let result = self.check_feasibility_query(&query, condition, info);
+        if matches!(result, Error(SmtError::ProgramStopped | SmtError::Z3Timeout(_))) {
+            return Some(result);
+        }
         let verified = if result == Sat {
             let root = self.witness_formula(assumptions);
             match self.install_verified_query_model(query.z3_solver, &root) {

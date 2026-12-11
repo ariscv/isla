@@ -2983,7 +2983,7 @@ unsafe fn query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
 
 unsafe fn evaluate_ast(ctx: &Context, model: Z3_model, ast: Z3_ast, completion: bool) -> Option<Z3_ast> {
     let mut result = std::ptr::null_mut();
-    if !z3_timeout::program_call(ctx.z3_ctx, || Z3_model_eval(ctx.z3_ctx, model, ast, completion, &mut result))? {
+    if !z3_timeout::verify_model_eval(ctx.z3_ctx, model, ast, completion, &mut result).ok()? {
         return None;
     }
     assert!(!result.is_null(), "模型求值成功必须给出AST");
@@ -3478,6 +3478,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if program_control::stopping() {
                 return Err(SmtError::ProgramStopped);
             }
+            if let Some(error) = z3_timeout::verification_error() {
+                return Err(error);
+            }
             Ok(verified)
         }
     }
@@ -3799,11 +3802,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             let model = copy_query_model(self.ctx, query.z3_solver);
             let mut value = std::ptr::null_mut();
-            match z3_timeout::program_call(z3, || Z3_model_eval(z3, model.model, divisor.z3_ast, true, &mut value)) {
-                None => return Hit(Error(SmtError::ProgramStopped)),
-                Some(_) if witness_time_left(deadline).is_zero() => return Expired,
-                Some(true) if Z3_is_numeral_ast(z3, value) => owned_ast(self.ctx, value),
-                Some(_) => return Missed,
+            match z3_timeout::verify_model_eval(z3, model.model, divisor.z3_ast, true, &mut value) {
+                Err(error) => return Hit(Error(error)),
+                Ok(_) if witness_time_left(deadline).is_zero() => return Expired,
+                Ok(true) if Z3_is_numeral_ast(z3, value) => owned_ast(self.ctx, value),
+                Ok(_) => return Missed,
             }
         };
         drop(query);

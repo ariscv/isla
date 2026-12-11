@@ -2,8 +2,6 @@
 use super::*;
 use crate::executor::program_control::{self, stopping, StopListener};
 use crate::smt::finite_domain::singleton::DivisorDomains;
-#[cfg(feature = "smt-thread-interrupt")]
-use crate::timeout::TimeoutSmtDump;
 use std::sync::{Arc, Condvar, LazyLock};
 
 #[cfg(test)]
@@ -42,15 +40,23 @@ impl QueryAdmission {
     }
 
     pub(super) fn acquire(&self) -> Result<QueryPermit<'_>, SmtError> {
+        self.acquire_until(None).map(|permit| permit.expect("无限时的准入等待必须取得许可"))
+    }
+
+    pub(super) fn acquire_until(&self, deadline: Option<Instant>) -> Result<Option<QueryPermit<'_>>, SmtError> {
         let mut listener = None;
         let mut active = self.state.active.lock().unwrap();
         loop {
             if stopping() {
                 return Err(SmtError::ProgramStopped);
             }
+            let remaining = deadline.map(|until| until.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                return Ok(None);
+            }
             if *active < self.capacity {
                 *active += 1;
-                return Ok(QueryPermit(self));
+                return Ok(Some(QueryPermit(self)));
             }
             if listener.is_none() && program_control::checks_enabled() && program_control::active() {
                 // 登记时也可能同步收到已发布的停止事件，因此先让出准入锁。
@@ -67,7 +73,10 @@ impl QueryAdmission {
             if let Some(waiting) = TEST_ADMISSION_WAITING.take() {
                 let _ = waiting.send(());
             }
-            active = self.state.changed.wait(active).unwrap();
+            active = match remaining {
+                Some(remaining) => self.state.changed.wait_timeout(active, remaining).unwrap().0,
+                None => self.state.changed.wait(active).unwrap(),
+            };
         }
     }
 
@@ -220,8 +229,7 @@ unsafe fn completed_model_ast(z3: Z3_context, model: Z3_model, ast: Z3_ast) -> R
         return Err(SmtError::ProgramStopped);
     }
     let mut evaluated = ptr::null_mut();
-    let success = z3_timeout::program_call(z3, || Z3_model_eval(z3, model, ast, true, &mut evaluated))
-        .ok_or(SmtError::ProgramStopped)?;
+    let success = z3_timeout::verify_model_eval(z3, model, ast, true, &mut evaluated)?;
     assert!(success && !evaluated.is_null(), "补全求解模型必须得到具体值");
     Ok(evaluated)
 }
@@ -887,28 +895,7 @@ impl<'ctx> QuerySolver<'ctx> {
         info: SourceLoc,
         assumptions: &[Z3_ast],
     ) -> Result<Z3_lbool, SmtError> {
-        let context = self.ctx.z3_ctx;
-        #[cfg(feature = "smt-thread-interrupt")]
-        let started = Instant::now();
-        let result = match operation {
-            SmtOperation::CheckSat => timeout_Z3_solver_check(context, self.z3_solver, assumptions, info),
-            SmtOperation::CheckSatAssuming => {
-                timeout_Z3_solver_check_assumptions(context, self.z3_solver, assumptions, info)
-            }
-            SmtOperation::ModelEval => panic!("独立求解探针只执行可满足性检查"),
-        };
-        match result {
-            Ok(native) => Ok(native),
-            #[cfg(feature = "smt-thread-interrupt")]
-            Err(Z3TimeoutError::Interrupted(limit)) => {
-                let elapsed = started.elapsed();
-                let text = unsafe { dump::native_solver_smt2(context, self.z3_solver, assumptions) };
-                let dump = Arc::new(TimeoutSmtDump::new(Arc::new(dump::NativeProbeDump(text))));
-                Err(z3_timeout_error(operation, info, elapsed, limit, dump))
-            }
-            #[cfg(not(feature = "smt-thread-interrupt"))]
-            Err(Z3TimeoutError::Interrupted(_)) => panic!("直接调用的独立求解探针返回了线程中断"),
-        }
+        z3_timeout::check_probe(operation, info, self.ctx.z3_ctx, self.z3_solver, assumptions)
     }
 
     pub(super) fn resource_budget(&self) -> Option<ResourceBudget> {
@@ -1002,6 +989,7 @@ impl<'ctx> QuerySolver<'ctx> {
         let started = Instant::now();
         let z3_result = match timeout_Z3_solver_check_assumptions(ctx.z3_ctx, native, &[selector.z3_ast], info) {
             Ok(result) => result,
+            Err(Z3TimeoutError::ProgramStopped) => return Error(SmtError::ProgramStopped),
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 let dump = timeout_dump_from_checkpoint(
                     verifier.checkpoint_snapshot(),
@@ -1152,7 +1140,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             (lowering, sat_model)
         };
 
-        // Context 自带的预算优先。单次操作限时由每个原生检查的调用边界执行。
+        // Context 自带的预算优先。试片和完整检查使用同一个查询截止时间。
         if matches!(mode, FlatQueryMode::AllowSlices)
             && self.ctx.config.rlimit.is_none()
             && self.ctx.config.native_timeout.is_none()
@@ -1225,6 +1213,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 witness_shadow::verify_complete_query(query.ctx, model, &complete, original_target);
                             if stopping() {
                                 return Err(SmtError::ProgramStopped);
+                            }
+                            if let Some(error) = z3_timeout::verification_error() {
+                                return Err(error);
                             }
                             Ok(verified)
                         })?;
