@@ -206,9 +206,9 @@ fn large_query_dag(ctx: Z3_context, roots: impl IntoIterator<Item = Z3_ast>) -> 
     false
 }
 
-unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Z3_ast]) -> Result<(), SmtError> {
-    for &ast in asts {
-        completed_model_ast(ctx.z3_ctx, model, ast)?;
+unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Ast<'_>]) -> Result<(), SmtError> {
+    for ast in asts {
+        completed_model_ast(ctx.z3_ctx, model, ast.z3_ast)?;
     }
     Ok(())
 }
@@ -224,19 +224,20 @@ unsafe fn completed_model_ast(z3: Z3_context, model: Z3_model, ast: Z3_ast) -> R
     Ok(evaluated)
 }
 
-struct SatLoweringFragment {
+struct SatLoweringFragment<'ctx> {
     nodes: usize,
     enums: HashSet<Z3_sort>,
     ackermann_pairs: u64,
-    array_indices: Vec<Z3_ast>,
+    array_indices: Vec<Ast<'ctx>>,
+    string_constants: ahash::AHashSet<Z3_ast>,
 }
 
 /// 识别可降低的完整公式，记录有限枚举排序、自由数组读索引及配对数。
-unsafe fn sat_lowering_fragment(
-    context: &Context,
+unsafe fn sat_lowering_fragment<'ctx>(
+    context: &'ctx Context,
     assertions: &[Z3_ast],
     allow_array: bool,
-) -> Result<Option<SatLoweringFragment>, SmtError> {
+) -> Result<Option<SatLoweringFragment<'ctx>>, SmtError> {
     let ctx = context.z3_ctx;
     let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let boolean_ops = DeclKind::TRUE as u32..=DeclKind::IMPLIES as u32;
@@ -248,6 +249,9 @@ unsafe fn sat_lowering_fragment(
     let mut array_reads = HashMap::<Z3_ast, u64>::new();
     let mut ackermann_pairs = 0;
     let mut array_indices = Vec::new();
+    let mut string_constants = ahash::AHashSet::new();
+    let has_string_name =
+        |app| Z3_get_symbol_kind(ctx, Z3_get_decl_name(ctx, Z3_get_app_decl(ctx, app))) == SymbolKind::String;
     while let Some(node) = pending.pop() {
         if stopping() {
             return Err(SmtError::ProgramStopped);
@@ -295,13 +299,20 @@ unsafe fn sat_lowering_fragment(
                 }
                 // 每次读与同一数组中已经访问的不同读各组成一对。
                 let reads = array_reads.entry(array).or_default();
+                if *reads == 0 && has_string_name(array_app) {
+                    string_constants.insert(array);
+                }
                 ackermann_pairs += *reads;
                 *reads += 1;
                 let index = Z3_get_app_arg(ctx, app, 1);
-                array_indices.push(index);
+                array_indices.push(witness_shadow::owned_ast(context, index));
                 pending.push(index);
             }
-            kind if kind == free && arity == 0 => (),
+            kind if kind == free && arity == 0 => {
+                if has_string_name(app) {
+                    string_constants.insert(node);
+                }
+            }
             kind if boolean_ops.contains(&kind) || bitvector_ops.contains(&kind) || enum_ops.contains(&kind) => {
                 for i in 0..arity {
                     if stopping() {
@@ -316,7 +327,7 @@ unsafe fn sat_lowering_fragment(
     if stopping() {
         return Err(SmtError::ProgramStopped);
     }
-    Ok(Some(SatLoweringFragment { nodes: visited.len(), enums, ackermann_pairs, array_indices }))
+    Ok(Some(SatLoweringFragment { nodes: visited.len(), enums, ackermann_pairs, array_indices, string_constants }))
 }
 
 fn sat_lowering_tactic_names() -> [&'static CStr; 8] {
@@ -340,8 +351,13 @@ struct EnumEncoding<'ctx> {
 
 #[derive(Default)]
 struct LoweredEnumModel<'ctx> {
-    constants: Vec<(Z3_func_decl, Z3_sort, Ast<'ctx>)>,
-    arrays: ahash::AHashMap<Z3_ast, Vec<(Ast<'ctx>, Ast<'ctx>)>>,
+    constants: Vec<(Ast<'ctx>, Ast<'ctx>)>,
+    arrays: ahash::AHashMap<Z3_ast, LoweredArrayReads<'ctx>>,
+}
+
+struct LoweredArrayReads<'ctx> {
+    original: Ast<'ctx>,
+    reads: Vec<(Ast<'ctx>, Ast<'ctx>)>,
 }
 
 #[derive(Default)]
@@ -357,13 +373,27 @@ impl<'ctx> EnumLowering<'ctx> {
     }
 
     /// 对共享 DAG 按子节点优先改写。原排序发生变化的运算需要重新构造声明。
-    unsafe fn new(ctx: &'ctx Context, assertions: &[Z3_ast], fragment: &SatLoweringFragment) -> Result<Self, SmtError> {
+    unsafe fn new(
+        ctx: &'ctx Context,
+        assertions: &[Z3_ast],
+        fragment: &SatLoweringFragment<'_>,
+    ) -> Result<Self, SmtError> {
         let mut lowered = Self::default();
         if fragment.enums.is_empty() {
             return Ok(lowered);
         }
         lowered.terms.reserve(fragment.nodes);
         let z3 = ctx.z3_ctx;
+        let fresh_const = |sort| loop {
+            let constant = Z3_mk_fresh_const(z3, ptr::null(), sort);
+            // Z3 可复用同名同排序的字符串常量。AST 相同即表示声明冲突。
+            if !fragment.string_constants.contains(&constant) {
+                break Ok(constant);
+            }
+            if stopping() {
+                break Err(SmtError::ProgramStopped);
+            }
+        };
         let mut encodings = ahash::AHashMap::new();
         let mut members = ahash::AHashMap::new();
         for &sort in &fragment.enums {
@@ -382,7 +412,6 @@ impl<'ctx> EnumLowering<'ctx> {
                     return Err(SmtError::ProgramStopped);
                 }
                 members.insert(Z3_get_datatype_sort_constructor(z3, sort, member), member);
-                members.insert(Z3_get_datatype_sort_recognizer(z3, sort, member), member);
             }
         }
         let encode_sort = |sort| encodings.get(&sort).map_or(sort, |encoding| encoding.bitvector_sort.z3_sort);
@@ -436,7 +465,7 @@ impl<'ctx> EnumLowering<'ctx> {
                         Z3_mk_unsigned_int64(z3, u64::from(member), encoding.unwrap().bitvector_sort.z3_sort)
                     }
                     kind if kind == uninterpreted && encoding.is_some() => {
-                        Z3_mk_fresh_const(z3, ptr::null(), encoding.unwrap().bitvector_sort.z3_sort)
+                        fresh_const(encoding.unwrap().bitvector_sort.z3_sort)?
                     }
                     kind if kind == uninterpreted && rewrite::sort_kind_raw(z3, sort) == SortKind::Array as u32 => {
                         let domain = Z3_get_array_sort_domain(z3, sort);
@@ -446,15 +475,12 @@ impl<'ctx> EnumLowering<'ctx> {
                             node
                         } else {
                             let bv_array = Z3_mk_array_sort(z3, bv_domain, bv_range);
-                            Z3_mk_fresh_const(z3, ptr::null(), bv_array)
+                            fresh_const(bv_array)?
                         }
                     }
                     kind if kind == DeclKind::DT_IS as u32 || kind == DeclKind::DT_RECOGNISER as u32 => {
-                        let constructor = if kind == DeclKind::DT_IS as u32 {
-                            Z3_get_decl_func_decl_parameter(z3, decl, 0)
-                        } else {
-                            decl
-                        };
+                        // 旧式辨别器与索引式辨别器的首个声明参数均为原构造子。
+                        let constructor = Z3_get_decl_func_decl_parameter(z3, decl, 0);
                         let code = Z3_mk_unsigned_int64(z3, u64::from(members[&constructor]), Z3_get_sort(z3, args[0]));
                         Z3_mk_eq(z3, args[0], code)
                     }
@@ -473,12 +499,16 @@ impl<'ctx> EnumLowering<'ctx> {
                 }
                 if let Some(encoded) = &replacement {
                     if kind == uninterpreted && encoding.is_some() {
-                        lowered.model.constants.push((decl, sort, encoded.clone()));
+                        lowered.model.constants.push((witness_shadow::owned_ast(ctx, node), encoded.clone()));
                     } else if kind == DeclKind::SELECT as u32 {
                         let array = Z3_get_app_arg(z3, app, 0);
                         if args[0] != array {
                             let index = witness_shadow::owned_ast(ctx, args[1]);
-                            lowered.model.arrays.entry(array).or_default().push((index, encoded.clone()));
+                            let reads = lowered.model.arrays.entry(array).or_insert_with(|| LoweredArrayReads {
+                                original: witness_shadow::owned_ast(ctx, array),
+                                reads: Vec::new(),
+                            });
+                            reads.reads.push((index, encoded.clone()));
                         }
                     }
                 }
@@ -504,17 +534,19 @@ unsafe fn restore_enum_value(ctx: &Context, sort: Z3_sort, code: Z3_ast) -> Ast<
 impl LoweredEnumModel<'_> {
     unsafe fn restore(&self, ctx: &Context, model: Z3_model) -> Result<(), SmtError> {
         let z3 = ctx.z3_ctx;
-        for &(decl, sort, ref encoded) in &self.constants {
+        for (original, encoded) in &self.constants {
             let code = completed_model_ast(z3, model, encoded.z3_ast)?;
+            let sort = Z3_get_sort(z3, original.z3_ast);
             let value = restore_enum_value(ctx, sort, code);
+            let decl = Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, original.z3_ast));
             Z3_add_const_interp(z3, model, decl, value.z3_ast);
         }
         // Ackermann 化保持读的别名关系。以合法默认值和各已读单元构造原排序的数组解释。
-        for (&array, reads) in &self.arrays {
+        for LoweredArrayReads { original, reads } in self.arrays.values() {
             if stopping() {
                 return Err(SmtError::ProgramStopped);
             }
-            let sort = Z3_get_sort(z3, array);
+            let sort = Z3_get_sort(z3, original.z3_ast);
             let domain = Z3_get_array_sort_domain(z3, sort);
             let range = Z3_get_array_sort_range(z3, sort);
             let default = if rewrite::sort_kind_raw(z3, range) == SortKind::BV as u32 {
@@ -531,7 +563,7 @@ impl LoweredEnumModel<'_> {
                 let element = restore_enum_value(ctx, range, code);
                 value = value.mk_store(&index, &element);
             }
-            let decl = Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, array));
+            let decl = Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, original.z3_ast));
             Z3_add_const_interp(z3, model, decl, value.z3_ast);
         }
         Ok(())
@@ -540,7 +572,7 @@ impl LoweredEnumModel<'_> {
 
 struct SatLoweringModel<'ctx> {
     enums: LoweredEnumModel<'ctx>,
-    array_indices: Vec<Z3_ast>,
+    array_indices: Vec<Ast<'ctx>>,
 }
 
 impl SatLoweringModel<'_> {
@@ -598,7 +630,7 @@ pub(super) unsafe fn visit_flattened_connective(
     (!stopping()).then_some(())
 }
 
-unsafe fn new_sat_lowering_solver(ctx: Z3_context, fragment: &SatLoweringFragment) -> Z3_solver {
+unsafe fn new_sat_lowering_solver(ctx: Z3_context, fragment: &SatLoweringFragment<'_>) -> Z3_solver {
     let mut pipeline = Z3_mk_tactic(ctx, c"simplify".as_ptr());
     Z3_tactic_inc_ref(ctx, pipeline);
     for name in sat_lowering_tactic_names() {
@@ -1009,7 +1041,7 @@ impl Drop for QuerySolver<'_> {
 impl<'ctx, B: BV> Solver<'ctx, B> {
     unsafe fn build_sat_lowering_query(
         &self,
-        fragment: &SatLoweringFragment,
+        fragment: &SatLoweringFragment<'_>,
         lowering: &EnumLowering<'ctx>,
         assertions: &[Z3_ast],
         arm: Option<Z3_ast>,
@@ -1597,6 +1629,175 @@ mod tests {
         }
     }
 
+    unsafe fn parse_assertion<'ctx>(ctx: &'ctx Context, input: &CStr) -> Ast<'ctx> {
+        let z3 = ctx.z3_ctx;
+        // z3-sys 0.5 将 Z3_ast_vector 的返回类型声明成了 Z3_ast。
+        let terms =
+            Z3_parse_smtlib2_string(z3, input.as_ptr(), 0, ptr::null(), ptr::null(), 0, ptr::null(), ptr::null())
+                .cast();
+        Z3_ast_vector_inc_ref(z3, terms);
+        assert_eq!(Z3_ast_vector_size(z3, terms), 1);
+        let assertion = witness_shadow::owned_ast(ctx, Z3_ast_vector_get(z3, terms, 0));
+        Z3_ast_vector_dec_ref(z3, terms);
+        assertion
+    }
+
+    unsafe fn lower_assertion<'ctx>(solver: &Solver<'ctx, B64>, assertion: &Ast<'ctx>) -> QuerySolver<'ctx> {
+        let assertions = [assertion.z3_ast];
+        let fragment = sat_lowering_fragment(solver.ctx, &assertions, true).unwrap().unwrap();
+        let lowering = EnumLowering::new(solver.ctx, &assertions, &fragment).unwrap();
+        let mut query = solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
+        query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });
+        query
+    }
+
+    #[test]
+    fn sat_lowering_encodes_both_smtlib_recognizer_forms() {
+        if !default_tactic_child("smt::query::tests::sat_lowering_encodes_both_smtlib_recognizer_forms") {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        let z3 = ctx.z3_ctx;
+        let mut solver = Solver::<B64>::new(&ctx);
+        for (input, expected_kind) in [
+            (c"(declare-datatype E ((A) (B))) (declare-const x E) (assert (is-B x))", DeclKind::DT_RECOGNISER),
+            (c"(declare-datatype E ((A) (B))) (declare-const x E) (assert ((_ is B) x))", DeclKind::DT_IS),
+        ] {
+            unsafe {
+                let formula = parse_assertion(&ctx, input);
+                let (app, kind) = rewrite::application(z3, formula.z3_ast).unwrap();
+                assert_eq!(kind, expected_kind as u32);
+                let choice = Z3_get_app_arg(z3, app, 0);
+                let query = lower_assertion(&solver, &formula);
+                assert_eq!(Z3_solver_check(z3, query.z3_solver), Z3_L_TRUE);
+                query.record_result(&mut solver, &Sat).unwrap();
+                let actual = completed_model_ast(z3, solver.stashed_model.unwrap(), choice).unwrap();
+                assert_eq!(CStr::from_ptr(Z3_ast_to_string(z3, actual)), c"B");
+            }
+        }
+    }
+
+    #[test]
+    fn sat_lowering_avoids_fresh_names_already_in_the_formula() {
+        if !default_tactic_child("smt::query::tests::sat_lowering_avoids_fresh_names_already_in_the_formula") {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        // 准入扫描首次查询运算种类时消耗 !0，首个编码常量会尝试 !1。
+        for input in [
+            c"(declare-datatype E ((A) (B))) (declare-const x E) (declare-const !0 (_ BitVec 1))
+              (declare-const !1 (_ BitVec 1)) (assert (and (= x B) (= !0 #b0) (= !1 #b0)))",
+            c"(declare-datatype E ((A) (B))) (declare-const a (Array E (_ BitVec 1)))
+              (declare-const !0 (Array (_ BitVec 1) (_ BitVec 1))) (declare-const !1 (Array (_ BitVec 1) (_ BitVec 1)))
+              (assert (and (= (select a B) #b1) (= (select !0 #b1) #b0) (= (select !1 #b1) #b0)))",
+        ] {
+            let ctx = Context::new(Config::new());
+            let z3 = ctx.z3_ctx;
+            let mut solver = Solver::<B64>::new(&ctx);
+            unsafe {
+                let formula = parse_assertion(&ctx, input);
+                let query = lower_assertion(&solver, &formula);
+                let original = solver.query_from_assertions(&[formula.z3_ast]);
+                assert_eq!(Z3_solver_check(z3, original.z3_solver), Z3_L_TRUE);
+                assert_eq!(Z3_solver_check(z3, query.z3_solver), Z3_L_TRUE, "{input:?}");
+                query.record_result(&mut solver, &Sat).unwrap();
+                assert!(witness_shadow::verify_complete_query(
+                    &ctx,
+                    solver.stashed_model.unwrap(),
+                    &[formula.z3_ast],
+                    None,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn sat_lowering_restores_the_model_after_original_assertions_are_dropped() {
+        if !default_tactic_child(
+            "smt::query::tests::sat_lowering_restores_the_model_after_original_assertions_are_dropped",
+        ) {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        let z3 = ctx.z3_ctx;
+        let mut solver = Solver::<B64>::new(&ctx);
+        unsafe {
+            let (query, choice_id, array_id) = {
+                let formula = parse_assertion(
+                    &ctx,
+                    c"(declare-datatype E ((A) (B))) (declare-const x E) (declare-const a (Array E (_ BitVec 1)))
+                      (assert (and (= x B) (= (select a (ite (= x B) B A)) #b1)))",
+                );
+                let conjuncts = formula.rewrite_args();
+                let choice = &conjuncts[0].rewrite_args()[0];
+                let array = &conjuncts[1].rewrite_args()[0].rewrite_args()[0];
+                let decl_id = |ast: &Ast<'_>| {
+                    Z3_get_func_decl_id(z3, Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, ast.z3_ast)))
+                };
+                (lower_assertion(&solver, &formula), decl_id(choice), decl_id(array))
+            };
+            assert_eq!(Z3_solver_check(z3, query.z3_solver), Z3_L_TRUE);
+            query.record_result(&mut solver, &Sat).unwrap();
+            let model = solver.stashed_model.unwrap();
+            let interpretation = |id| {
+                let decl = (0..Z3_model_get_num_consts(z3, model))
+                    .map(|i| Z3_model_get_const_decl(z3, model, i))
+                    .find(|&decl| Z3_get_func_decl_id(z3, decl) == id)
+                    .unwrap();
+                witness_shadow::owned_ast(&ctx, Z3_model_get_const_interp(z3, model, decl))
+            };
+            let choice = interpretation(choice_id);
+            assert_eq!(CStr::from_ptr(Z3_ast_to_string(z3, choice.z3_ast)), c"B");
+            let read = interpretation(array_id).mk_select(&choice);
+            let actual = completed_model_ast(z3, model, read.z3_ast).unwrap();
+            assert_eq!(CStr::from_ptr(Z3_ast_to_string(z3, actual)), c"#b1");
+        }
+    }
+
+    #[test]
+    fn sat_lowering_records_interrupted_model_preparation_as_a_failed_check() {
+        if !default_tactic_child(
+            "smt::query::tests::sat_lowering_records_interrupted_model_preparation_as_a_failed_check",
+        ) {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        let z3 = ctx.z3_ctx;
+        let mut solver = Solver::<B64>::new(&ctx);
+        unsafe {
+            let formula = parse_assertion(&ctx, c"(declare-datatype E ((A) (B))) (declare-const x E) (assert (= x B))");
+            let query = lower_assertion(&solver, &formula);
+            assert_eq!(Z3_solver_check(z3, query.z3_solver), Z3_L_TRUE);
+            let info = SourceLoc::unknown();
+            assert_eq!(solver.check_sat(info), Sat);
+            let previous = solver.stashed_model.unwrap();
+            assert_eq!(solver.record_check_result_with(&Sat, query.z3_solver, |_| Ok(false)), Ok(false));
+            assert!(solver.last_check_was_sat());
+            assert_eq!(solver.stashed_model, Some(previous));
+
+            let interrupt = |solver: &mut Solver<B64>| {
+                program_control::stop_after_checks(0, || {
+                    assert_eq!(query.record_result(solver, &Sat), Err(SmtError::ProgramStopped));
+                });
+                assert!(!solver.last_check_was_sat());
+                assert_eq!(solver.asserts_since_check(), 0);
+            };
+            interrupt(&mut solver);
+            assert_eq!(solver.stashed_model, Some(previous));
+
+            assert_eq!(solver.check_sat(info), Sat);
+            solver.assert(Exp::Bool(true));
+            assert!(solver.last_check_was_sat());
+            assert_eq!(solver.asserts_since_check(), 1);
+            assert!(!solver.has_stashed_model());
+            interrupt(&mut solver);
+            assert!(!solver.has_stashed_model());
+        }
+    }
+
     #[test]
     fn sat_lowering_encodes_recognizers_and_checks_for_stop() {
         if !default_tactic_child("smt::query::tests::sat_lowering_encodes_recognizers_and_checks_for_stop") {
@@ -1695,9 +1896,7 @@ mod tests {
             let second = witness_shadow::owned_ast(&ctx, Z3_mk_fresh_const(z3, c"second_index".as_ptr(), sort));
             let model = Z3_mk_model(z3);
             Z3_model_inc_ref(z3, model);
-            let result = program_control::stop_after_checks(3, || {
-                complete_model_asts(&ctx, model, &[first.z3_ast, second.z3_ast])
-            });
+            let result = program_control::stop_after_checks(3, || complete_model_asts(&ctx, model, &[first, second]));
             let count = Z3_model_get_num_consts(z3, model);
             Z3_model_dec_ref(z3, model);
             assert_eq!(result, Err(SmtError::ProgramStopped));

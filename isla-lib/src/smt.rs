@@ -5439,6 +5439,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         Ok(true) => (),
                         rejected => {
                             Z3_model_dec_ref(self.ctx.z3_ctx, model);
+                            // 核验失败的试片不记录检查结果。中断会作为本次检查的错误交付。
+                            if rejected.is_err() {
+                                self.last_check_sat = false;
+                                self.asserts_since_check = 0;
+                            }
                             return rejected;
                         }
                     }
