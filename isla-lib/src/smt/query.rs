@@ -329,7 +329,8 @@ fn sat_lowering_tactic_names(fragment: &SatLoweringFragment) -> impl Iterator<It
         c"simplify",
         c"solve-eqs",
         c"bit-blast",
-        // SAT 策略直接把位爆破后的布尔公式转换为 CNF。
+        // 在转换为 CNF 前化简布尔门，减少冗余逻辑进入 SAT 搜索。
+        c"aig",
         c"sat",
     ]
     .into_iter()
@@ -1170,6 +1171,37 @@ mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::ir::Name;
+
+    #[test]
+    fn sat_lowering_removes_complementary_guards_before_cnf() {
+        let ctx = Context::new(Config::new());
+        let z3 = ctx.z3_ctx;
+        let info = SourceLoc::unknown();
+        unsafe {
+            let sort = Z3_mk_bool_sort(z3);
+            let assertions: Vec<_> = (0..24)
+                .map(|_| {
+                    let guard = witness_shadow::owned_ast(&ctx, Z3_mk_fresh_const(z3, c"guard".as_ptr(), sort));
+                    let value = witness_shadow::owned_ast(&ctx, Z3_mk_fresh_const(z3, c"value".as_ptr(), sort));
+                    guard.mk_and(&value).mk_or(&guard.mk_not().mk_and(&value))
+                })
+                .collect();
+            let roots: Vec<_> = assertions.iter().map(|term| term.z3_ast).collect();
+            let fragment = sat_lowering_fragment(&ctx, &roots, true).unwrap().unwrap();
+            let query = QuerySolver::with_assertions(&ctx, new_sat_lowering_solver(z3, &fragment), &roots);
+            assert!(matches!(timeout_Z3_solver_check(z3, query.z3_solver, &[], info), Ok(Z3_L_TRUE)));
+            assert!(witness_shadow::verify_query_formulas(&ctx, query.z3_solver, &assertions).into_iter().all(|v| v));
+
+            let stats = Z3_solver_get_statistics(z3, query.z3_solver);
+            Z3_stats_inc_ref(z3, stats);
+            let variables = (0..Z3_stats_size(z3, stats))
+                .find(|&index| CStr::from_ptr(Z3_stats_get_key(z3, stats, index)) == c"sat mk var")
+                .map(|index| Z3_stats_get_uint_value(z3, stats, index));
+            Z3_stats_dec_ref(z3, stats);
+            let variables = variables.expect("Z3 缺少 SAT 变量统计") as usize;
+            assert!(variables <= roots.len() + 1, "互补守卫不应占用 SAT 变量：{variables}");
+        }
+    }
 
     fn native_assertions(ctx: &Context, solver: Z3_solver) -> Vec<Ast<'_>> {
         let z3 = ctx.z3_ctx;
