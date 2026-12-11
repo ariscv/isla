@@ -377,7 +377,7 @@ unsafe fn new_sat_lowering_solver(ctx: Z3_context, enum_ite: bool) -> Z3_solver 
         c"simplify",
         c"solve-eqs",
         c"bit-blast",
-        c"aig",
+        // SAT 策略直接把位爆破后的布尔公式转换为 CNF。
         c"sat",
     ]
     .into_iter()

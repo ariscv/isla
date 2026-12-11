@@ -3552,6 +3552,41 @@ fn entry_sat_lowering_preserves_array_aliases_and_restores_reads() {
 }
 
 #[test]
+fn entry_sat_lowering_preserves_guarded_disjunction_and_array_model() {
+    in_default_process("entry_sat_lowering_preserves_guarded_disjunction_and_array_model", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (active, expected) in [(false, Unsat), (true, Sat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+            let left = solver.declare_bitvector(8, info);
+            let right = solver.declare_bitvector(8, info);
+            let choose = solver.declare_const(Ty::Bool, info);
+            let left_read = Select(Box::new(Var(array)), Box::new(Var(left)));
+            let right_read = Select(Box::new(Var(array)), Box::new(Var(right)));
+            let byte = |value| smtlib::bits64(value, 8);
+            solver.assert(entry_eq(Var(left), Var(right)));
+            let guard = if active { Var(choose) } else { Not(Box::new(Var(choose))) };
+            let tx = solver.start_transaction_with_guard(Some(guard));
+            solver.assert(entry_eq(left_read.clone(), byte(7)));
+            let xor = entry_xor(&mut solver, info);
+            let selected = entry_and(Var(choose), entry_eq(right_read.clone(), byte(7)));
+            let rejected = entry_and(Not(Box::new(Var(choose))), entry_eq(right_read.clone(), byte(9)));
+            let target = entry_and(entry_eq(xor, byte(129)), Or(Box::new(selected), Box::new(rejected)));
+            assert_eq!(entry_check(&mut solver, &target, info), expected);
+            if expected == Sat {
+                let mut model = Model::new(&solver);
+                assert_eq!(model.get_exp(&target).unwrap().unwrap_exp(), Bool(true));
+                assert_eq!(model.get_var(choose).unwrap().unwrap_exp(), Bool(true));
+                assert_eq!(model.get_exp(&right_read).unwrap().unwrap_exp(), byte(7));
+                assert_eq!(model.get_exp(&left_read).unwrap().unwrap_exp(), byte(7));
+            }
+            solver.rollback_transaction(tx);
+        }
+    });
+}
+
+#[test]
 fn entry_sat_lowering_keeps_independent_contradictions() {
     in_default_process("entry_sat_lowering_keeps_independent_contradictions", || {
         let ctx = Context::new(Config::new());
