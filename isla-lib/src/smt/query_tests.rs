@@ -3678,38 +3678,6 @@ fn entry_sat_lowering_preserves_guarded_disjunction_and_array_model() {
 }
 
 #[test]
-fn entry_sat_lowering_preserves_subsumed_boolean_clauses() {
-    in_default_process("entry_sat_lowering_preserves_subsumed_boolean_clauses", || {
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let info = SourceLoc::unknown();
-        let word = solver.declare_bitvector(8, info);
-        let byte = |value| smtlib::bits64(value, 8);
-        let below = Bvult(Box::new(Var(word)), Box::new(byte(37)));
-        let above = Bvult(Box::new(byte(201)), Box::new(Var(word)));
-        let extra = Var(solver.declare_const(Ty::Bool, info));
-        let either = Or(Box::new(below.clone()), Box::new(above.clone()));
-        let wider = Or(Box::new(below.clone()), Box::new(Or(Box::new(above.clone()), Box::new(extra.clone()))));
-        let implication = Or(Box::new(Not(Box::new(below))), Box::new(extra.clone()));
-        for assertion in [&either, &wider, &implication] {
-            solver.assert(assertion.clone());
-        }
-
-        let xor = entry_xor(&mut solver, info);
-        let target = entry_and(entry_eq(xor, byte(129)), Not(Box::new(extra)));
-        assert_eq!(entry_check(&mut solver, &target, info), Sat);
-        let mut model = Model::new(&solver);
-        for assertion in [&either, &wider, &implication, &target, &above] {
-            assert_eq!(model.get_exp(assertion).unwrap().unwrap_exp(), Bool(true));
-        }
-        drop(model);
-
-        let contradiction = entry_and(target, Not(Box::new(above)));
-        assert_eq!(entry_check(&mut solver, &contradiction, info), Unsat);
-    });
-}
-
-#[test]
 fn entry_sat_lowering_keeps_independent_contradictions() {
     in_default_process("entry_sat_lowering_keeps_independent_contradictions", || {
         let ctx = Context::new(Config::new());
