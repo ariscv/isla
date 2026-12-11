@@ -130,9 +130,11 @@ endif
 # --timeout，是**单条路径**的活跃墙上时钟预算（executor::PathTimeout），不是全局上限。
 OUTER_TIMEOUT ?= 60m
 SOLVE_TIMEOUT ?= 55m
-# timeout SMT 输出目的地与目录；目的地示例：file,itrace 或 file,stdout,itrace。
-TIMEOUT_SMT_OUTPUT ?=
-TIMEOUT_SMT_DIR ?=
+# SMT 超时策略及导出配置，缺省由 isarch 决定。
+SMT_TIMEOUT_ACTION ?=
+SMT_TIMEOUT_DUMP_OUTPUT ?=
+SMT_TIMEOUT_DUMP_DIR ?=
+SMT_TIMEOUT_DUMP_LIMIT ?=
 TOTAL_ACTIVE_ALL=$(words $(ACTIVE_ALL))
 TOTAL_FD_FLOAT=$(words $(FD_FLOAT))
 TOTAL_FD_NONMEM_RV64=$(words $(FD_NONMEM_RV64))
@@ -150,7 +152,7 @@ solve-%: build-isarch
 	@n=$$(flock $(COUNTER) sh -c 'v=$$(cat $(COUNTER) 2>/dev/null || echo 0); v=$$((v+1)); echo $$v > $(COUNTER); echo $$v'); \
 	echo "[$$n/$(SOLVE_TOTAL)] solve-$*"; \
 	RUST_BACKTRACE=1 exec /usr/bin/python3 scripts/solve_process.py run --clause "$*" -- timeout --signal=TERM --kill-after=10s $(OUTER_TIMEOUT) ./target/release/isarch \
-		-A $(IR_FILE) -C $(if $(SOLVE_CONFIG),$(SOLVE_CONFIG),$(ISA_CONFIG)) $(if $(EXECUTION_LIMITS_CONFIG),--execution-limits-config $(EXECUTION_LIMITS_CONFIG),) --verbose --debug=fmlgcsra --probe-all --trace-all $(if $(filter 1 yes true on,$(ITRACE)),--itrace=output/trace/itrace_$*.txt,) $(if $(filter 1 yes true on,$(FTRACE)),--ftrace,) $(if $(filter 1 yes true on,$(BTRACE)),--btrace,) $(if $(filter 1 yes true on,$(FTRACE) $(BTRACE)),--trace-output=output/trace/itrace_$*.txt,) -T $(THREADS) $(if $(SOLVE_TIMEOUT),--timeout $(SOLVE_TIMEOUT),) $(if $(SMT_TIMEOUT),--smt-timeout $(SMT_TIMEOUT),) $(if $(TASTIC),--tastic $(TASTIC),) $(if $(TIMEOUT_SMT_OUTPUT),--timeout-smt-output $(TIMEOUT_SMT_OUTPUT),) $(if $(TIMEOUT_SMT_DIR),--timeout-smt-dir $(TIMEOUT_SMT_DIR),) solve-state --clause=$* \
+		-A $(IR_FILE) -C $(if $(SOLVE_CONFIG),$(SOLVE_CONFIG),$(ISA_CONFIG)) $(if $(EXECUTION_LIMITS_CONFIG),--execution-limits-config $(EXECUTION_LIMITS_CONFIG),) --verbose --debug=fmlgcsra --probe-all --trace-all $(if $(filter 1 yes true on,$(ITRACE)),--itrace=output/trace/itrace_$*.txt,) $(if $(filter 1 yes true on,$(FTRACE)),--ftrace,) $(if $(filter 1 yes true on,$(BTRACE)),--btrace,) $(if $(filter 1 yes true on,$(FTRACE) $(BTRACE)),--trace-output=output/trace/itrace_$*.txt,) -T $(THREADS) $(if $(SOLVE_TIMEOUT),--timeout $(SOLVE_TIMEOUT),) $(if $(SMT_TIMEOUT),--smt-timeout $(SMT_TIMEOUT),) $(if $(TASTIC),--tastic $(TASTIC),) $(if $(SMT_TIMEOUT_ACTION),--smt-timeout-action $(SMT_TIMEOUT_ACTION),) $(if $(SMT_TIMEOUT_DUMP_OUTPUT),--smt-timeout-dump-output "$(SMT_TIMEOUT_DUMP_OUTPUT)",) $(if $(SMT_TIMEOUT_DUMP_DIR),--smt-timeout-dump-dir "$(SMT_TIMEOUT_DUMP_DIR)",) $(if $(SMT_TIMEOUT_DUMP_LIMIT),--smt-timeout-dump-limit $(SMT_TIMEOUT_DUMP_LIMIT),) solve-state --clause=$* \
 		> output/log/$*.log 2>&1
 
 SOLVE_TARGETS=$(addprefix solve-,$(ACTIVE_ALL))

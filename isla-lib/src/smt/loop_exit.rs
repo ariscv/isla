@@ -30,17 +30,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         info: SourceLoc,
     ) -> SmtResult {
         let budget = query.resource_budget();
-        let slow = self.slow_query_begin(query.z3_solver);
         let start = Instant::now();
         match timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info) {
-            Ok(result) => {
-                self.slow_query_finish(slow, query.z3_solver, Some(condition), info, result);
-                match result {
-                    Z3_L_TRUE => Sat,
-                    Z3_L_FALSE => Unsat,
-                    _ => Error(query.failure(info, start.elapsed(), budget)),
-                }
-            }
+            Ok(result) => match result {
+                Z3_L_TRUE => Sat,
+                Z3_L_FALSE => Unsat,
+                _ => Error(query.failure(info, start.elapsed(), budget)),
+            },
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 let request = SmtDumpRequest::CheckSatWith(condition.clone());
                 let dump = timeout_dump_from_checkpoint(self.checkpoint_snapshot(), request);

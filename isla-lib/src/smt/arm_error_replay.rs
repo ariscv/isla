@@ -31,10 +31,7 @@ impl<'ctx, B: BV> ArmErrorReplay<'ctx, B> {
 
     pub(crate) fn sliced_contradiction(&mut self, point: &Checkpoint<B>, guard: Sym, info: SourceLoc) -> bool {
         let verifier = self.restore(point);
-        if !verifier.validates_candidates()
-            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
-            || dump::dumps_slow_queries()
-        {
+        if !verifier.validates_candidates() || SMT_CONFIG.get().unwrap().tactic != Tactic::Default {
             return false;
         }
         let target = Exp::Var(guard);

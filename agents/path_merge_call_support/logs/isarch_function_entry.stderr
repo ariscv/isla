@@ -68,10 +68,7 @@ Options:
                         超时时间，默认秒；支持 s/m/h 后缀
         --smt-timeout <n[s|m|h]>
                         单次 Z3 operation 的 soft interrupt 超时时间
-        --timeout-smt-output <destinations>
-                        timeout SMT2 输出目标，逗号分隔：file,stdout,itrace
-        --timeout-smt-dir <path>
-                        timeout SMT2 文件输出目录
+        [归档说明：此处省略已退役的 SMT 导出参数。]
         --execution-limits-config <path>
                         加载独立的执行限制 TOML 配置
         --clause <name> 指定要符号执行的clause名

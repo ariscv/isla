@@ -26,6 +26,8 @@ mod writer;
 pub use common::TraceHandler;
 #[cfg(feature = "tracetool")]
 pub(crate) use common::{TraceCompletedPath, TracePerPath};
+#[cfg(all(feature = "tracetool", feature = "smt-thread-interrupt"))]
+pub(crate) use writer::append_timeout_dump;
 
 #[cfg(all(test, feature = "tracetool"))]
 mod hierarchy_regression {

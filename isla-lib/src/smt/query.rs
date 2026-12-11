@@ -777,12 +777,9 @@ pub(crate) struct ArmErrorQueries<'ctx, B> {
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
-    /// 只对可增量回放的叶启动私有 Context。慢查询文件编号继续由单线程按序分配。
+    /// 只对可增量回放的叶启动私有 Context。
     pub(crate) fn arm_error_worker_config(&self) -> Option<impl Fn() -> Config + 'static> {
-        if !self.validates_candidates()
-            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
-            || dump::dumps_slow_queries()
-        {
+        if !self.validates_candidates() || SMT_CONFIG.get().unwrap().tactic != Tactic::Default {
             return None;
         }
         Some(self.ctx.query_config())
@@ -804,11 +801,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         replay: &mut ArmErrorReplay<'ctx, B>,
         leaves: &[(Sym, &Checkpoint<B>, SourceLoc)],
     ) -> Option<Vec<Option<SmtResult>>> {
-        if leaves.len() < 2
-            || !self.validates_candidates()
-            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
-            || dump::dumps_slow_queries()
-        {
+        if leaves.len() < 2 || !self.validates_candidates() || SMT_CONFIG.get().unwrap().tactic != Tactic::Default {
             return None;
         }
         let ctx = self.ctx;
@@ -984,7 +977,6 @@ impl<'ctx> QuerySolver<'ctx> {
         let ctx = self.ctx;
         let _scope = crate::executor::stats::region_progress::QueryScope::fallback("arm_error");
         let (selector, _formula) = self.assert_arm_error(verifier, target);
-        let slow = verifier.slow_query_begin(native);
         let resource_budget = self.resource_budget();
         let started = Instant::now();
         let z3_result = match timeout_Z3_solver_check_assumptions(ctx.z3_ctx, native, &[selector.z3_ast], info) {
@@ -1007,7 +999,6 @@ impl<'ctx> QuerySolver<'ctx> {
         if result != Sat && result != Error(SmtError::ProgramStopped) {
             self.deactivate_selectors(std::slice::from_ref(&selector));
         }
-        verifier.slow_query_finish(slow, native, Some(target), info, z3_result);
         result
     }
 }

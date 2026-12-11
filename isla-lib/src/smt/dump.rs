@@ -8,7 +8,7 @@ use libc::c_int;
 use z3_sys::*;
 
 use super::smtlib::Exp;
-use super::{Checkpoint, Config, Context, Solver, Sym, Trace, WitnessPool};
+use super::{Ast, Checkpoint, Config, Context, Solver, Sym, Trace, WitnessPool};
 use crate::bitvector::BV;
 use crate::ir::{Name, SharedState};
 use crate::timeout::{SmtDumpNames, SmtDumpSource, TimeoutSmtDump};
@@ -143,84 +143,6 @@ mod tests {
     use crate::source_loc::SourceLoc;
 
     #[test]
-    fn slow_query_dump_records_thread_resources() {
-        let args = ["slow_query_dump_records_thread_resources", "--nocapture", "--test-threads=1"];
-        if !std::env::args().skip(1).eq(args.map(str::to_owned)) {
-            let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            return;
-        }
-        let directory = std::env::temp_dir().join(format!("isla-slow-query-resources-{}", std::process::id()));
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        configure_slow_query_dump(directory.clone(), std::time::Duration::from_nanos(1), 1);
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let x = solver.declare_const(Ty::Bool, SourceLoc::unknown());
-        solver.assert(Var(x));
-        assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(directory.join("query-000.json")).unwrap()).unwrap();
-        std::fs::remove_dir_all(&directory).unwrap();
-        assert!(metadata["resources"]["thread_cpu_seconds"].as_f64().unwrap() >= 0.0);
-        #[cfg(target_os = "linux")]
-        {
-            assert!(metadata["resources"]["rss_after_bytes"].as_u64().unwrap() > 0);
-            assert!(metadata["resources"]["voluntary_context_switches"].is_number());
-        }
-    }
-
-    #[test]
-    fn slow_query_dump_assertion_indices_match_unconditional_check() {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let x = solver.declare_const(Ty::Bool, SourceLoc::unknown());
-        solver.assert(Var(x));
-        for target in [None, Some(Bool(true))] {
-            let (text, metadata) = slow_query_artifact(solver.checkpoint_snapshot(), target.as_ref());
-            assert_eq!(text.matches("(assert").count(), metadata["assertions"].as_array().unwrap().len());
-        }
-    }
-
-    #[test]
-    fn slow_query_dump_threshold_limit_and_complete_formula() {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let x = solver.declare_const(Ty::Bool, SourceLoc::unknown());
-        solver.assert(Var(x));
-        let state = SlowQueryDump::new(std::path::PathBuf::new(), std::time::Duration::from_secs(2), 2);
-        assert_eq!(state.reserve(std::time::Duration::from_secs(1)), None);
-        assert_eq!(state.reserve(std::time::Duration::from_secs(2)), Some(0));
-        assert_eq!(state.reserve(std::time::Duration::from_secs(3)), Some(1));
-        assert_eq!(state.reserve(std::time::Duration::from_secs(3)), None);
-        let (text, metadata) = slow_query_artifact(solver.checkpoint_snapshot(), Some(&Not(Box::new(Var(x)))));
-        assert_eq!(metadata["assertions"].as_array().unwrap().len(), 2);
-        assert_eq!(metadata["assertions"][1]["role"], "query");
-        assert!(metadata["expanded_ast_nodes"].as_u64().unwrap() >= 3);
-        assert_eq!(text.matches("(assert").count(), 2);
-        assert!(text.contains("(check-sat)"));
-        assert!(text.contains("declare-fun"));
-        let replay = Solver::<B64>::new(&ctx);
-        let parsed = CString::new(text).unwrap();
-        unsafe {
-            Z3_solver_from_string(ctx.z3_ctx, replay.z3_solver, parsed.as_ptr());
-            assert_eq!(Z3_solver_check(ctx.z3_ctx, replay.z3_solver), Z3_L_FALSE);
-        }
-        let tx = solver.start_transaction_with_guard(Some(Not(Box::new(Var(x)))));
-        solver.assert(Var(x));
-        let (text, metadata) = slow_query_artifact(solver.checkpoint_snapshot(), Some(&Bool(true)));
-        assert_eq!(metadata["assertions"].as_array().unwrap().len(), 4);
-        let replay = Solver::<B64>::new(&ctx);
-        unsafe {
-            Z3_solver_from_string(ctx.z3_ctx, replay.z3_solver, CString::new(text).unwrap().as_ptr());
-            assert_eq!(Z3_solver_check(ctx.z3_ctx, replay.z3_solver), Z3_L_FALSE);
-        }
-        solver.rollback_transaction(tx);
-        assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
-    }
-
-    #[test]
     fn checkpoint_dump_preserves_temporary_assumption_as_replayable_command() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -234,6 +156,44 @@ mod tests {
         assert!(text.contains("check-sat"), "unexpected SMT2 dump:\n{}", text);
         assert!(text.contains("declare-fun"), "unexpected SMT2 dump:\n{}", text);
         assert!(text.contains("assert"), "temporary assumption missing from SMT2 dump:\n{}", text);
+    }
+
+    #[cfg(feature = "smt-thread-interrupt")]
+    #[test]
+    fn native_dump_replays_assertions_and_assumptions_together() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let enumeration = solver.get_enum(Name::from_u32(2097), 5);
+        let symbol = solver.declare_const(Ty::Enum(enumeration), SourceLoc::unknown());
+        let equals = Eq(Box::new(Var(symbol)), Box::new(Enum(enumeration.first_member())));
+        solver.assert(equals.clone());
+        let assumption = solver.translate_exp(&Not(Box::new(equals)));
+        let text = unsafe { native_solver_smt2(ctx.z3_ctx, solver.z3_solver, &[assumption.z3_ast]) };
+        let parsed = CString::new(text).unwrap();
+        let replay = Solver::<B64>::new(&ctx);
+        unsafe {
+            Z3_set_error_handler(ctx.z3_ctx, None);
+            Z3_solver_from_string(ctx.z3_ctx, replay.z3_solver, parsed.as_ptr());
+            assert_eq!(Z3_get_error_code(ctx.z3_ctx), ErrorCode::OK, "{parsed:?}");
+            assert_eq!(Z3_solver_check(ctx.z3_ctx, replay.z3_solver), Z3_L_FALSE);
+        }
+    }
+
+    #[test]
+    fn model_query_dump_declares_unconstrained_symbols() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let var = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let request = SmtDumpRequest::GetValues { expressions: vec![Var(var)] };
+        let dump = timeout_dump_from_checkpoint(checkpoint(&mut solver), request);
+        let text = dump.materialize().unwrap();
+        let input = CString::new(text.as_bytes()).unwrap();
+        let replay = Context::new(Config::new());
+        let output = unsafe { CStr::from_ptr(Z3_eval_smtlib2_string(replay.z3_ctx, input.as_ptr())) };
+        let output = output.to_str().unwrap();
+        assert!(output.contains(&format!("(isla_s{} ", var.id)), "{text}\n{output}");
     }
 
     #[test]
@@ -389,47 +349,69 @@ pub(super) fn timeout_dump_from_checkpoint<B: BV>(
     Arc::new(TimeoutSmtDump::new(Arc::new(TypedCheckpointDumpSource { checkpoint, request })))
 }
 
-impl<'ctx, B: BV> Solver<'ctx, B> {
-    fn benchmark_to_smt2(&mut self, assumption: Option<&Exp<Sym>>) -> String {
-        self.sync_arm_entry_z3();
-        let assumption_ast = assumption.map(|assumption| self.translate_exp(assumption));
-        let assertion_asts: Vec<_> = self.native_assertion_asts().collect();
-        unsafe {
-            let assertion_count = assertion_asts.len().try_into().expect("SMT 导出的断言数超出 Z3 接口");
-            let formula = match assertion_count {
-                0 => Z3_mk_true(self.ctx.z3_ctx),
-                1 => assertion_asts[0],
-                _ => Z3_mk_and(self.ctx.z3_ctx, assertion_count, assertion_asts.as_ptr()),
-            };
+unsafe fn benchmark_to_smt2(context: Z3_context, assertions: &[Z3_ast], assumptions: &[Z3_ast]) -> String {
+    let count = assertions.len().try_into().expect("SMT 导出的断言数超出 Z3 接口");
+    let formula = match assertions {
+        [] => Z3_mk_true(context),
+        [assertion] => *assertion,
+        _ => Z3_mk_and(context, count, assertions.as_ptr()),
+    };
+    let output = Z3_benchmark_to_smtlib_string(
+        context,
+        b"isla-timeout\0".as_ptr().cast(),
+        b"\0".as_ptr().cast(),
+        b"unknown\0".as_ptr().cast(),
+        b"\0".as_ptr().cast(),
+        assumptions.len().try_into().expect("SMT 导出的假设数超出 Z3 接口"),
+        assumptions.as_ptr(),
+        formula,
+    );
+    assert!(!output.is_null(), "Z3 未生成 SMT-LIB2 文本");
+    CStr::from_ptr(output).to_string_lossy().into_owned()
+}
 
-            let name = CString::new("isla-timeout").unwrap();
-            let empty = CString::new("").unwrap();
-            let status = CString::new("unknown").unwrap();
-            let assumptions: Vec<Z3_ast> = assumption_ast.iter().map(|ast| ast.z3_ast).collect();
-            let assumption_count = assumptions.len().try_into().expect("too many SMT dump assumptions");
-            let output = Z3_benchmark_to_smtlib_string(
-                self.ctx.z3_ctx,
-                name.as_ptr(),
-                empty.as_ptr(),
-                status.as_ptr(),
-                empty.as_ptr(),
-                assumption_count,
-                assumptions.as_ptr(),
-                formula,
-            );
-            assert!(!output.is_null(), "Z3_benchmark_to_smtlib_string returned null");
-            let result = CStr::from_ptr(output).to_string_lossy().into_owned();
-            result
-        }
+#[cfg(feature = "smt-thread-interrupt")]
+pub(super) unsafe fn native_solver_smt2(context: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast]) -> String {
+    let vector = Z3_solver_get_assertions(context, solver);
+    Z3_ast_vector_inc_ref(context, vector);
+    let assertions: Vec<_> =
+        (0..Z3_ast_vector_size(context, vector)).map(|i| Z3_ast_vector_get(context, vector, i)).collect();
+    let text = benchmark_to_smt2(context, &assertions, assumptions);
+    Z3_ast_vector_dec_ref(context, vector);
+
+    // Z3 的 benchmark 打印器将整数命名的枚举类型引用写为 k!<id>0，
+    // 声明中却保留 k!<id>。只修正本仓库使用的零参数枚举类型声明。
+    static ENUM_DECLARATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let declaration =
+        ENUM_DECLARATION.get_or_init(|| regex::Regex::new(r"(?m)^(\(declare-datatypes \(\(k![0-9]+) 0\)\)").unwrap());
+    match declaration.replace_all(&text, "${1}0 0))") {
+        std::borrow::Cow::Owned(repaired) => repaired,
+        std::borrow::Cow::Borrowed(_) => text,
+    }
+}
+
+impl<'ctx, B: BV> Solver<'ctx, B> {
+    fn benchmark_to_smt2(&mut self, assumptions: &[Ast<'ctx>]) -> String {
+        self.sync_arm_entry_z3();
+        let assertion_asts: Vec<_> = self.native_assertion_asts().collect();
+        let assumptions: Vec<_> = assumptions.iter().map(|ast| ast.z3_ast).collect();
+        unsafe { benchmark_to_smt2(self.ctx.z3_ctx, &assertion_asts, &assumptions) }
     }
 
     fn smt2_for_request(&mut self, request: &SmtDumpRequest) -> String {
-        let assumption = match request {
-            SmtDumpRequest::CheckSat => None,
-            SmtDumpRequest::CheckSatWith(assumption) => Some(assumption),
-            SmtDumpRequest::GetValues { .. } => None,
+        let assumptions: Vec<_> = match request {
+            SmtDumpRequest::CheckSat => Vec::new(),
+            SmtDumpRequest::CheckSatWith(assumption) => vec![self.translate_exp(assumption)],
+            SmtDumpRequest::GetValues { expressions } => expressions
+                .iter()
+                .map(|expression| {
+                    // 让 SMT-LIB2 声明只出现在 get-value 中的符号，同时保持公式可满足性。
+                    let ast = self.translate_exp(expression);
+                    ast.mk_eq(&ast)
+                })
+                .collect(),
         };
-        let mut smt2 = self.benchmark_to_smt2(assumption);
+        let mut smt2 = self.benchmark_to_smt2(&assumptions);
         if !smt2.ends_with('\n') {
             smt2.push('\n');
         }
@@ -487,19 +469,21 @@ pub(super) fn wants_same_context_pair(point: &serde_json::Value) -> bool {
     DONE.fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
+pub(super) unsafe fn native_solver_stats(context: Z3_context, solver: Z3_solver) -> serde_json::Value {
+    let stats = Z3_solver_get_statistics(context, solver);
+    Z3_stats_inc_ref(context, stats);
+    let text = CStr::from_ptr(Z3_stats_to_string(context, stats)).to_string_lossy().into_owned();
+    Z3_stats_dec_ref(context, stats);
+    let assertions = Z3_solver_get_assertions(context, solver);
+    Z3_ast_vector_inc_ref(context, assertions);
+    let count = Z3_ast_vector_size(context, assertions);
+    Z3_ast_vector_dec_ref(context, assertions);
+    serde_json::json!({"text":text,"assertions":count,"scopes":Z3_solver_get_num_scopes(context,solver)})
+}
+
 impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn diagnostic_solver_stats(&self, solver: Z3_solver) -> serde_json::Value {
-        unsafe {
-            let stats = Z3_solver_get_statistics(self.ctx.z3_ctx, solver);
-            Z3_stats_inc_ref(self.ctx.z3_ctx, stats);
-            let text = CStr::from_ptr(Z3_stats_to_string(self.ctx.z3_ctx, stats)).to_string_lossy().into_owned();
-            Z3_stats_dec_ref(self.ctx.z3_ctx, stats);
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, solver);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            let count = Z3_ast_vector_size(self.ctx.z3_ctx, assertions);
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
-            serde_json::json!({"text":text,"assertions":count,"scopes":Z3_solver_get_num_scopes(self.ctx.z3_ctx,solver)})
-        }
+        unsafe { native_solver_stats(self.ctx.z3_ctx, solver) }
     }
 
     /// 用原查询的完整逻辑前提装配同一 Context 中的求解器。
@@ -560,298 +544,9 @@ pub(super) fn write_obligation_diagnostic<B: BV>(
         solver.add(Def::Assert(Exp::Eq(Box::new(Exp::Var(alias)), Box::new(Exp::Var(*sym)))));
         fields.push(serde_json::json!({"symbol":solver.exp_to_str(&Exp::Var(alias)),"expression":solver.exp_to_str(&Exp::Var(*sym)),"source_loc":loc}));
     }
-    let smt = solver.benchmark_to_smt2(Some(goal));
+    let smt = solver.benchmark_to_smt2(&[solver.translate_exp(goal)]);
     std::fs::create_dir_all(directory).unwrap();
     let prefix = directory.join(format!("obligation-{ordinal}"));
     std::fs::write(prefix.with_extension("smt2"), smt).unwrap();
     std::fs::write(prefix.with_extension("json"),serde_json::to_vec_pretty(&serde_json::json!({"excluded_assertions":metadata,"two_bit_values":fields,"replay_seconds":replay_seconds,"check_seconds":check_seconds})).unwrap()).unwrap();
-}
-
-/// 返回后的慢查询取样；只用显式 CLI 配置，不改变执行判断。
-struct SlowQueryDump {
-    directory: std::path::PathBuf,
-    threshold: std::time::Duration,
-    limit: usize,
-    next: std::sync::atomic::AtomicUsize,
-}
-
-impl SlowQueryDump {
-    fn new(directory: std::path::PathBuf, threshold: std::time::Duration, limit: usize) -> Self {
-        assert!(limit > 0 && !threshold.is_zero(), "慢查询导出阈值和上限必须大于零");
-        Self { directory, threshold, limit, next: std::sync::atomic::AtomicUsize::new(0) }
-    }
-
-    fn reserve(&self, elapsed: std::time::Duration) -> Option<usize> {
-        if elapsed < self.threshold {
-            return None;
-        }
-        self.next
-            .fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |next| {
-                (next < self.limit).then_some(next + 1)
-            })
-            .ok()
-    }
-}
-
-static SLOW_QUERY_DUMP: std::sync::OnceLock<SlowQueryDump> = std::sync::OnceLock::new();
-
-pub fn configure_slow_query_dump(directory: std::path::PathBuf, threshold: std::time::Duration, limit: usize) {
-    std::fs::create_dir_all(&directory).expect("创建慢查询目录失败");
-    assert!(SLOW_QUERY_DUMP.set(SlowQueryDump::new(directory, threshold, limit)).is_ok(), "慢查询诊断重复初始化");
-}
-
-/// 展开 DefineConst 后的 DAG/树大小；树节点数饱和到 u64::MAX 并明确标记。
-fn ast_size(ctx: Z3_context, roots: &[Z3_ast]) -> serde_json::Value {
-    use std::collections::HashMap;
-    let mut sizes: HashMap<Z3_ast, u64> = HashMap::new();
-    let mut saturated = false;
-    let mut stack: Vec<_> = roots.iter().map(|root| (*root, false)).collect();
-    while let Some((node, visited)) = stack.pop() {
-        if sizes.contains_key(&node) {
-            continue;
-        }
-        let children: Vec<_> = unsafe {
-            match Z3_get_ast_kind(ctx, node) {
-                AstKind::App => {
-                    let app = Z3_to_app(ctx, node);
-                    (0..Z3_get_app_num_args(ctx, app)).map(|i| Z3_get_app_arg(ctx, app, i)).collect()
-                }
-                AstKind::Quantifier => vec![Z3_get_quantifier_body(ctx, node)],
-                _ => vec![],
-            }
-        };
-        if !visited {
-            stack.push((node, true));
-            stack.extend(children.iter().rev().map(|child| (*child, false)));
-        } else {
-            let size = children.iter().fold(1u64, |n, child| {
-                let (sum, overflow) = n.overflowing_add(sizes[child]);
-                saturated |= overflow;
-                if overflow {
-                    u64::MAX
-                } else {
-                    sum
-                }
-            });
-            sizes.insert(node, size);
-        }
-    }
-    let expanded = roots.iter().fold(0u64, |n, root| {
-        let (sum, overflow) = n.overflowing_add(sizes[root]);
-        saturated |= overflow;
-        if overflow {
-            u64::MAX
-        } else {
-            sum
-        }
-    });
-    serde_json::json!({"dag_nodes":sizes.len(),"expanded_ast_nodes":expanded,"expanded_ast_saturated":saturated})
-}
-
-/// 完整快照复用已有命名和重放。逐条保留断言以支持离线分量分析及来源检查。
-fn slow_query_artifact<B: BV>(checkpoint: Checkpoint<B>, exp: Option<&Exp<Sym>>) -> (String, serde_json::Value) {
-    let ctx = Context::new_smtlib2_dump(Config::new());
-    let solver = Solver::from_checkpoint_for_smtlib2_dump(&ctx, checkpoint, SmtDumpNames::default());
-    let mut preceding = super::SourceLoc::unknown();
-    let locations: Vec<_> = solver
-        .trace
-        .to_vec()
-        .into_iter()
-        .rev()
-        .filter_map(|event| {
-            if let super::Event::Smt(def, _, location) = event {
-                let prior = preceding;
-                if !location.is_unknown() {
-                    preceding = *location;
-                }
-                if let super::Def::Assert(_) = def {
-                    return Some((*location, prior));
-                }
-            }
-            None
-        })
-        .collect();
-    let mut definitions = Vec::new();
-    let mut declarations = Vec::new();
-    let mut reads = Vec::new();
-    let mut assertion_dependencies = Vec::new();
-    for event in solver.trace.to_vec().into_iter().rev() {
-        match event {
-            super::Event::Smt(super::Def::DefineConst(sym, value), _, source) => definitions.push(
-                serde_json::json!({"symbol":sym.id,"source":source,"dependencies":value.variables().iter().map(|v|v.id).collect::<Vec<_>>()})),
-            super::Event::Smt(super::Def::DeclareConst(sym, ty), _, source) => declarations.push(
-                serde_json::json!({"symbol":sym.id,"source":source,"type":format!("{ty:?}")})),
-            super::Event::Smt(super::Def::Assert(value), _, _) => assertion_dependencies.push(
-                serde_json::json!(value.variables().iter().map(|v|v.id).collect::<Vec<_>>())),
-            super::Event::ReadReg(..) | super::Event::ReadMem { .. } => reads.push(format!("{event:?}")),
-            _ => (),
-        }
-    }
-    let target = exp.map(|exp| solver.translate_exp(exp));
-    unsafe {
-        let vector = Z3_solver_get_assertions(ctx.z3_ctx, solver.z3_solver);
-        Z3_ast_vector_inc_ref(ctx.z3_ctx, vector);
-        let count = Z3_ast_vector_size(ctx.z3_ctx, vector);
-        assert_eq!(locations.len(), count as usize, "快照断言来源数不一致");
-        let assertions: Vec<_> = (0..count).map(|i| Z3_ast_vector_get(ctx.z3_ctx, vector, i)).collect();
-        let mut roots = assertions.clone();
-        roots.extend(target.iter().map(|ast| ast.z3_ast));
-        let mut metadata = ast_size(ctx.z3_ctx, &roots);
-        metadata["definitions"] = serde_json::json!(definitions);
-        metadata["declarations"] = serde_json::json!(declarations);
-        metadata["read_events"] = serde_json::json!(reads);
-        metadata["assertion_dependencies"] = serde_json::json!(assertion_dependencies);
-        metadata["query_dependencies"] =
-            serde_json::json!(exp.map(|value| value.variables().iter().map(|v| v.id).collect::<Vec<_>>()));
-
-        let mut sources: Vec<_> = locations
-            .iter()
-            .enumerate()
-            .map(|(index, (location, preceding))| serde_json::json!({"index":index,"role":"prefix","source":location,"preceding_source":preceding}))
-            .collect();
-        if target.is_some() {
-            sources.push(serde_json::json!({"index":sources.len(),"role":"query"}));
-        }
-        metadata["assertions"] = serde_json::json!(sources);
-        let name = CString::new("isla-slow-query").unwrap();
-        let empty = CString::new("").unwrap();
-        let status = CString::new("unknown").unwrap();
-        metadata["query_kind"] = serde_json::json!(if target.is_some() { "check_sat_with" } else { "check_sat" });
-        let formula = Z3_mk_true(ctx.z3_ctx);
-        let text = CStr::from_ptr(Z3_benchmark_to_smtlib_string(
-            ctx.z3_ctx,
-            name.as_ptr(),
-            empty.as_ptr(),
-            status.as_ptr(),
-            empty.as_ptr(),
-            roots.len().try_into().expect("导出断言数超限"),
-            roots.as_ptr(),
-            formula,
-        ))
-        .to_string_lossy()
-        .into_owned();
-        Z3_ast_vector_dec_ref(ctx.z3_ctx, vector);
-        (text, metadata)
-    }
-}
-
-/// 仅显式慢查询导出启用时采样。RSS属于全进程，不能分摊给当前solver。
-struct QueryResources {
-    cpu: std::time::Duration,
-    #[cfg(target_os = "linux")]
-    usage: libc::rusage,
-    #[cfg(target_os = "linux")]
-    rss_bytes: u64,
-}
-
-impl QueryResources {
-    fn capture() -> Self {
-        let cpu = crate::timing::thread_cpu_time();
-        #[cfg(not(target_os = "linux"))]
-        return Self { cpu };
-        #[cfg(target_os = "linux")]
-        {
-            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) }, 0, "读取线程资源失败");
-            let status = std::fs::read_to_string("/proc/self/status").expect("读取进程RSS失败");
-            let rss_bytes = status
-                .lines()
-                .find_map(|line| line.strip_prefix("VmRSS:"))
-                .expect("缺少VmRSS")
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-                * 1024;
-            Self { cpu, usage: unsafe { usage.assume_init() }, rss_bytes }
-        }
-    }
-
-    fn delta(&self, before: &Self) -> serde_json::Value {
-        let cpu = (self.cpu - before.cpu).as_secs_f64();
-        #[cfg(not(target_os = "linux"))]
-        return serde_json::json!({"thread_cpu_seconds": cpu});
-        #[cfg(target_os = "linux")]
-        serde_json::json!({
-            "thread_cpu_seconds": cpu,
-            "thread_user_cpu_seconds": (self.usage.ru_utime.tv_sec - before.usage.ru_utime.tv_sec) as f64
-                + (self.usage.ru_utime.tv_usec - before.usage.ru_utime.tv_usec) as f64 / 1_000_000.0,
-            "thread_system_cpu_seconds": (self.usage.ru_stime.tv_sec - before.usage.ru_stime.tv_sec) as f64
-                + (self.usage.ru_stime.tv_usec - before.usage.ru_stime.tv_usec) as f64 / 1_000_000.0,
-            "voluntary_context_switches": self.usage.ru_nvcsw - before.usage.ru_nvcsw,
-            "involuntary_context_switches": self.usage.ru_nivcsw - before.usage.ru_nivcsw,
-            "minor_page_faults": self.usage.ru_minflt - before.usage.ru_minflt,
-            "major_page_faults": self.usage.ru_majflt - before.usage.ru_majflt,
-            "rss_before_bytes": before.rss_bytes,
-            "rss_after_bytes": self.rss_bytes,
-        })
-    }
-}
-
-pub(super) struct SlowQueryToken {
-    started: std::time::Instant,
-    before: serde_json::Value,
-    resources: QueryResources,
-}
-
-pub(super) fn dumps_slow_queries() -> bool {
-    SLOW_QUERY_DUMP.get().is_some()
-}
-
-impl<'ctx, B: BV> Solver<'ctx, B> {
-    pub(super) fn slow_query_begin(&self, solver: Z3_solver) -> Option<SlowQueryToken> {
-        let config = SLOW_QUERY_DUMP.get()?;
-        if config.next.load(std::sync::atomic::Ordering::Relaxed) >= config.limit {
-            return None;
-        }
-        let before = self.diagnostic_solver_stats(solver);
-        let resources = QueryResources::capture();
-        Some(SlowQueryToken { started: std::time::Instant::now(), before, resources })
-    }
-
-    pub(super) fn slow_query_finish(
-        &self,
-        token: Option<SlowQueryToken>,
-        solver: Z3_solver,
-        exp: Option<&Exp<Sym>>,
-        info: super::SourceLoc,
-        result: Z3_lbool,
-    ) {
-        let Some(token) = token else {
-            return;
-        };
-        let elapsed = token.started.elapsed();
-        let config = SLOW_QUERY_DUMP.get().unwrap();
-        let Some(index) = config.reserve(elapsed) else {
-            return;
-        };
-        let resources = QueryResources::capture().delta(&token.resources);
-        let after = self.diagnostic_solver_stats(solver);
-        let dump_started = std::time::Instant::now();
-        let (text, mut metadata) = slow_query_artifact(self.checkpoint_snapshot(), exp);
-        metadata["kind"] = serde_json::json!("slow_query_dump");
-        metadata["source"] = serde_json::json!(info);
-        metadata["check_seconds"] = serde_json::json!(elapsed.as_secs_f64());
-        metadata["result"] = serde_json::json!(if result == Z3_L_TRUE {
-            "sat"
-        } else if result == Z3_L_FALSE {
-            "unsat"
-        } else {
-            "unknown"
-        });
-        metadata["solver"] = serde_json::json!(format!("{:p}", solver));
-        metadata["context"] = serde_json::json!(format!("{:p}", self.ctx.z3_ctx));
-        metadata["thread"] = serde_json::json!(format!("{:?}", std::thread::current().id()));
-        metadata["resources"] = resources;
-        metadata["uses_main_solver"] = serde_json::json!(solver == self.z3_solver);
-        metadata["statistics_before"] = token.before;
-        metadata["statistics_after"] = after;
-        metadata["export_seconds"] = serde_json::json!(dump_started.elapsed().as_secs_f64());
-        let stem = config.directory.join(format!("query-{index:03}"));
-        std::fs::write(stem.with_extension("smt2"), text).expect("写出慢查询SMT失败");
-        std::fs::write(stem.with_extension("json"), serde_json::to_vec_pretty(&metadata).unwrap())
-            .expect("写出慢查询统计失败");
-        eprintln!("[SLOW_QUERY_DUMP] index={index} check_seconds={} path={}", elapsed.as_secs_f64(), stem.display());
-    }
 }

@@ -1,10 +1,9 @@
 use super::encoding_slices::{
     plan_slice_batches, validate_layout_against_ir, EncodingField, EncodingFieldKind, EncodingLayout,
 };
-use super::exec::{run_symbolic_execute_with_target, FixedSolveInputs, TimeoutReportConfig, TimeoutSmtOutput};
+use super::exec::{run_symbolic_execute_with_target, FixedSolveInputs};
 use super::samples::SampleSession;
 use super::target::{InstructionCodec, PreStateCtx, Target, ARM};
-use super::timeout_report::TimeoutReporter;
 use super::value_hints::{plan_solve_batches, ValueHintRegisters};
 use isla_lib::bitvector::{b64::B64, BV};
 use isla_lib::config::{
@@ -242,10 +241,6 @@ fn 共享规划只使用目标声明的字段和寄存器() {
             None,
             None,
             &Default::default(),
-            &TimeoutReporter::new(TimeoutReportConfig {
-                output: TimeoutSmtOutput::new(false, false, true),
-                directory: Default::default(),
-            }),
             None,
             &FixedSolveInputs { instruction: batch.instruction, prestate: batch.prestate.clone() },
             None,

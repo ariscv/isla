@@ -8,7 +8,7 @@ direct wrapper 保持 commit `2b90ece465874524e4b60c639efbf90b976add69` 的 SMT 
 
 | 构建 | feature | 行为 |
 | --- | --- | --- |
-| direct | 默认 | 直接调用 Z3。`solve-state` 若收到显式的 `execution_limits.solver.model_timeout_ms`，会报错并提示使用 `--features smt-thread-interrupt`。 |
+| direct | 默认 | 直接调用 Z3。传入 `--smt-timeout` 或为 `solve-state` 配置 `execution_limits.solver.model_timeout_ms` 时，提示使用 `--features smt-thread-interrupt` 并退出。 |
 | thread-interrupt | `smt-thread-interrupt` | 对有时限的 CheckSat、CheckSatAssuming 和 ModelEval 调用安装 watchdog。到期后调用 `Z3_interrupt` 并等待该调用自行返回。 |
 
 不再提供 `--z3-interrupt-grace`。thread-interrupt 是软中断：若 Z3 不响应 `Z3_interrupt`，调用线程仍会等待。
@@ -32,7 +32,7 @@ feature 差异集中于 `timeout_Z3_*` 调用边界。公共 `Solver`/`Model` �
 `Z3_solver_get_model`、`Z3_model_to_string`、`Z3_solver_to_string` 和
 `Z3_benchmark_to_smtlib_string` 不属于软中断调用边界，直接使用 `z3-sys` API。
 
-timeout 返回结构化的 `ExecError::Smt(SmtError::Timeout)`，其中包含 source location、operation、limit、operation wall time 和按需 SMT2 dump。普通 Z3 结果和既有 `ExecError` 语义保持不变。
+isarch 的单次操作限时到期后，默认在调用边界导出 SMT2 与 Z3 统计，再 panic。`silent` 模式保留结构化的 `ExecError::Smt(SmtError::Z3Timeout)`，其中包含源位置、操作、限时、耗时和按需生成的 SMT2 文本。库嵌入方可以调用 `configure_smt_timeout_dump` 启用同一导出策略。
 
 ## 路径级 SMT 用时统计与超时诊断
 
@@ -54,6 +54,6 @@ direct 构建的调用没有软中断限时，判定只会落在后两类。
 
 ## CLI 与验证
 
-- 非零 `--smt-timeout` 只配置 deadline，不选择调用实现；
-- `scripts/run.mk` 的 `Z3_TIMEOUT_IMPL` 仅接受 `direct` 或 `thread_interrupt`；
+- `--smt-timeout` 配置正数限时，需启用线程中断。输出选项见 [SMT 超时导出](../specs/isarch-cli.md#smt-超时导出)。
+- `scripts/run.mk` 的 `Z3_TIMEOUT_IMPL` 仅接受 `direct` 或 `thread_interrupt`。
 - 重点回归测试为 `cargo test --test smt_contract` 和 `cargo test --test smt_thread_interrupt --features smt-thread-interrupt`。

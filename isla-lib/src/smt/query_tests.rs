@@ -4076,6 +4076,106 @@ fn entry_sat_lowering_keeps_single_check_timeout_and_dump() {
     });
 }
 
+#[cfg(feature = "smt-thread-interrupt")]
+fn check_timeout_dump(action: Option<SmtTimeoutAction>, explicit_deadline: bool) {
+    let directory = std::env::temp_dir().join(format!("isla-smt-timeout-{}", std::process::id()));
+    let mut config = SmtTimeoutDumpConfig { directory: directory.clone(), ..Default::default() };
+    config.limit = usize::from(action.is_some());
+    if let Some(action) = action {
+        config.action = action;
+    }
+    #[cfg(feature = "tracetool")]
+    let trace_path = {
+        let path = directory.with_extension("trace");
+        config.trace_path = Some(path.clone());
+        path
+    };
+    configure_smt_timeout_dump(config);
+    if !explicit_deadline {
+        configure_z3_timeout(Some(Duration::from_millis(10)));
+    }
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let target = entry_hard_target(&mut solver, info);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if explicit_deadline {
+            solver.assert(target.clone());
+            solver.check_sat_deadline(info, Duration::from_nanos(1))
+        } else {
+            entry_check(&mut solver, &target, info)
+        }
+    }));
+    let files: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(files.len(), 1);
+    let path = &files[0];
+    assert_eq!(path.extension().unwrap(), "smt2");
+    let dump = std::fs::read_to_string(path).unwrap();
+    for text in ["(declare-fun", "(assert", "(check-sat)", "statistics", "operation_wall", "query_purpose"] {
+        assert!(dump.contains(text), "超时导出缺少 {text}");
+    }
+    let replay_context = Context::new(Config::new());
+    let replay = Solver::<B64>::new(&replay_context);
+    unsafe {
+        Z3_solver_from_string(replay_context.z3_ctx, replay.z3_solver, CString::new(dump.as_bytes()).unwrap().as_ptr());
+        assert_eq!(Z3_get_error_code(replay_context.z3_ctx), z3_sys::ErrorCode::OK);
+    }
+    if action.is_some() {
+        use crate::config::PathFailureAction;
+        use crate::error::ExecError;
+        use crate::executor::stats::solver_failures::handle_solver_path_failure;
+        use crate::executor::LocalFrame;
+        use crate::ir::{SharedState, Symtab, Ty};
+
+        let Error(error @ SmtError::Z3Timeout(Z3Timeout::Interrupted(_))) = result.unwrap() else {
+            panic!("silent 模式必须返回结构化超时结果");
+        };
+        let mut symbols = Symtab::new();
+        let function = symbols.intern("ztest");
+        let shared = SharedState::<B64>::empty(symbols);
+        let frame = LocalFrame::new(function, &[], &Ty::Unit, None, &[]);
+        assert!(handle_solver_path_failure(Some(PathFailureAction::Panic), &ExecError::Smt(error), &frame, &shared));
+        assert_eq!(shared.execution_stats.solver_path_drop_count(), 1);
+        assert!(matches!(entry_check(&mut solver, &target, info), Error(SmtError::Z3Timeout(_))));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    } else {
+        let panic = result.unwrap_err().downcast::<String>().unwrap();
+        assert!(panic.contains(path.to_str().unwrap()), "{panic}");
+        let operation = if explicit_deadline { "CheckSat" } else { "CheckSatAssuming" };
+        assert!(panic.contains(&format!("operation={operation},")), "{panic}");
+    }
+    #[cfg(feature = "tracetool")]
+    {
+        let trace = std::fs::read_to_string(&trace_path).unwrap();
+        assert!(trace.contains(&dump));
+        assert_eq!(trace.matches("---- timeout smt2 begin ----").count(), 1);
+        std::fs::remove_file(trace_path).unwrap();
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn smt_timeout_defaults_to_dump_then_panic() {
+    in_default_process("smt_timeout_defaults_to_dump_then_panic", || check_timeout_dump(None, false));
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn smt_timeout_dumps_an_independent_deadline_before_panicking() {
+    in_default_process("smt_timeout_dumps_an_independent_deadline_before_panicking", || {
+        check_timeout_dump(None, true);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn smt_timeout_silent_returns_timeout_and_caps_exports() {
+    in_default_process("smt_timeout_silent_returns_timeout_and_caps_exports", || {
+        check_timeout_dump(Some(SmtTimeoutAction::Silent), false);
+    });
+}
+
 #[test]
 fn general_query_uses_boolean_target_witness_repair() {
     in_default_process("general_query_uses_boolean_target_witness_repair", || {

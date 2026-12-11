@@ -108,6 +108,7 @@ fn main() {
         print_panic(panic);
         if panic.payload().downcast_ref::<String>().is_some_and(|message| {
             message.starts_with(isla_lib::executor::stats::solver_failures::PATH_LIMIT_PANIC_PREFIX)
+                || message.starts_with(isla_lib::smt::SMT_TIMEOUT_PANIC_PREFIX)
         }) {
             exit(101);
         }
@@ -363,38 +364,60 @@ fn parse_duration_arg(flag: &str, value: Option<&str>, allow_milliseconds: bool)
     Ok(Some(duration))
 }
 
-fn parse_timeout_smt_output(
-    value: Option<&str>,
-    trace_enabled: bool,
-) -> Result<isarch::exec::TimeoutSmtOutput, String> {
-    let Some(value) = value else {
-        return Ok(isarch::exec::TimeoutSmtOutput::new(true, false, trace_enabled));
-    };
-    if value.trim().is_empty() {
-        return Err("--timeout-smt-output 不能为空".to_string());
+fn add_smt_timeout_options(opts: &mut getopts::Options) {
+    opts.optopt("", "smt-timeout", "单次 SMT 操作限时，需启用 smt-thread-interrupt，默认不限", "<n[s|m|h]>");
+    opts.optopt("", "smt-timeout-action", "超时后的操作，默认 panic", "<panic|silent>");
+    opts.optopt("", "smt-timeout-dump-dir", "SMT2 文件导出目录，默认 output/smt-timeout", "<path>");
+    opts.optopt("", "smt-timeout-dump-output", "逗号分隔的输出目标 file,stdout,itrace，默认 file", "<destinations>");
+    opts.optopt("", "smt-timeout-dump-limit", "silent 模式最多导出份数，默认 5，0 表示关闭导出", "<n>");
+}
+
+fn parse_smt_timeout_options(
+    matches: &getopts::Matches,
+    itrace: Option<&std::path::Path>,
+) -> Result<(Option<Duration>, isla_lib::smt::SmtTimeoutDumpConfig), String> {
+    use isla_lib::smt::{SmtTimeoutAction, SmtTimeoutDumpConfig};
+
+    if !cfg!(feature = "smt-thread-interrupt") && matches.opt_present("smt-timeout") {
+        return Err("--smt-timeout 需要使用 --features smt-thread-interrupt 构建 isarch".into());
+    }
+    let timeout = parse_duration_arg("--smt-timeout", matches.opt_str("smt-timeout").as_deref(), false)?;
+    if timeout.is_some_and(|duration| duration.is_zero()) {
+        return Err("--smt-timeout 必须大于 0".into());
     }
 
-    let mut file = false;
-    let mut stdout = false;
-    let mut trace = false;
-    for destination in value.split(',').map(str::trim) {
-        match destination {
-            "file" => file = true,
-            "stdout" => stdout = true,
-            "itrace" => trace = true,
-            "" => return Err("--timeout-smt-output 包含空输出目标".to_string()),
-            destination => {
-                return Err(format!("--timeout-smt-output 不支持 '{}': 只能使用 file,stdout,itrace", destination))
+    let mut dump = SmtTimeoutDumpConfig::default();
+    if let Some(action) = matches.opt_str("smt-timeout-action") {
+        dump.action = match action.as_str() {
+            "panic" => SmtTimeoutAction::Panic,
+            "silent" => SmtTimeoutAction::Silent,
+            _ => return Err(format!("--smt-timeout-action 只支持 panic 或 silent，收到 {action:?}")),
+        };
+    }
+    if let Some(directory) = matches.opt_str("smt-timeout-dump-dir") {
+        dump.directory = directory.into();
+    }
+    if let Some(limit) = matches.opt_str("smt-timeout-dump-limit") {
+        dump.limit = limit.parse().map_err(|_| "--smt-timeout-dump-limit 必须为非负整数".to_string())?;
+    }
+    if let Some(output) = matches.opt_str("smt-timeout-dump-output") {
+        dump.file = false;
+        for destination in output.split(',').map(str::trim) {
+            match destination {
+                "file" => dump.file = true,
+                "stdout" => dump.stdout = true,
+                "itrace" => {
+                    let path = itrace.ok_or("--smt-timeout-dump-output 选择 itrace 时须同时配置 --itrace")?;
+                    dump.trace_path = Some(path.to_owned());
+                }
+                "" => return Err("--smt-timeout-dump-output 包含空输出目标".into()),
+                _ => {
+                    return Err(format!("--smt-timeout-dump-output 不支持 {destination:?}，只支持 file,stdout,itrace"))
+                }
             }
         }
     }
-    if trace && !trace_enabled {
-        return Err("--timeout-smt-output 请求 itrace，但没有配置 --itrace".to_string());
-    }
-    if !file && !stdout && !trace {
-        return Err("--timeout-smt-output 至少需要一个输出目标".to_string());
-    }
-    Ok(isarch::exec::TimeoutSmtOutput::new(file, stdout, trace))
+    Ok((timeout, dump))
 }
 
 fn parse_trace_options(matches: &getopts::Matches) -> Result<isla_lib::tracetool::TraceOptions, String> {
@@ -491,17 +514,7 @@ fn isla_main() -> i32 {
     opts.optflag("g", "graphviz", "输出 Graphviz 格式");
     opts.optopt("", "program-timeout", "solve-state 或 fuzz campaign 整场墙钟限时，0 表示不限", "<duration>");
     opts.optopt("", "timeout", "超时时间，默认秒；支持 s/m/h 后缀", "<n[s|m|h]>");
-    opts.optopt("", "slow-query-dump-dir", "返回慢查询的完整SMT及统计目录；默认关闭", "<path>");
-    opts.optopt("", "slow-query-threshold", "返回慢查询的耗时阈值；默认20s", "<n[s|m|h]>");
-    opts.optopt("", "slow-query-dump-limit", "慢查询最多导出份数；默认5", "<n>");
-    let smt_timeout_help = if cfg!(feature = "smt-thread-interrupt") {
-        "单次 Z3 调用的软中断限时，缺省不限。终态专用限时独立生效"
-    } else {
-        "当前构建直接调用 Z3，此选项不生效"
-    };
-    opts.optopt("", "smt-timeout", smt_timeout_help, "<n[s|m|h]>");
-    opts.optopt("", "timeout-smt-output", "timeout SMT2 输出目标，逗号分隔：file,stdout,itrace", "<destinations>");
-    opts.optopt("", "timeout-smt-dir", "timeout SMT2 文件输出目录", "<path>");
+    add_smt_timeout_options(&mut opts);
     opts.optopt(
         "",
         "execution-limits-config",
@@ -592,7 +605,6 @@ fn isla_main() -> i32 {
             return 1;
         }
     };
-    let trace_path = trace_options.output.clone();
     let arch_path = matches.opt_str("arch").map(std::path::PathBuf::from);
     let timeout_arg = matches.opt_str("timeout");
     let timeout: Option<u64> = match parse_timeout_seconds(timeout_arg.as_deref()) {
@@ -602,29 +614,14 @@ fn isla_main() -> i32 {
             return 1;
         }
     };
-    let smt_timeout = match parse_duration_arg("--smt-timeout", matches.opt_str("smt-timeout").as_deref(), false) {
-        Ok(Some(timeout)) if timeout.is_zero() => {
-            eprintln!("--smt-timeout 必须大于 0");
-            return 1;
-        }
-        Ok(timeout) => timeout,
-        Err(e) => {
-            eprintln!("{}", e);
+    let itrace = trace_options.output.as_deref().filter(|_| trace_options.instructions);
+    let (smt_timeout, timeout_dump) = match parse_smt_timeout_options(&matches, itrace) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{error}");
             return 1;
         }
     };
-    let timeout_smt_output =
-        match parse_timeout_smt_output(matches.opt_str("timeout-smt-output").as_deref(), trace_path.is_some()) {
-            Ok(output) => output,
-            Err(e) => {
-                eprintln!("{}", e);
-                return 1;
-            }
-        };
-    let timeout_smt_dir = matches
-        .opt_str("timeout-smt-dir")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("output/timeout-smt"));
 
     if matches.free.is_empty() {
         print_usage(&opts, 1);
@@ -679,30 +676,10 @@ fn isla_main() -> i32 {
     };
 
     isla_lib::smt::configure_z3_timeout(smt_timeout);
-    if let Some(directory) = matches.opt_str("slow-query-dump-dir") {
-        let threshold = match parse_duration_arg(
-            "--slow-query-threshold",
-            Some(&matches.opt_str("slow-query-threshold").unwrap_or_else(|| "20s".into())),
-            false,
-        ) {
-            Ok(Some(value)) if !value.is_zero() => value,
-            _ => {
-                eprintln!("--slow-query-threshold 必须大于0且为合法时长");
-                return 1;
-            }
-        };
-        let limit = match matches.opt_str("slow-query-dump-limit").unwrap_or_else(|| "5".into()).parse::<usize>() {
-            Ok(value) if value > 0 => value,
-            _ => {
-                eprintln!("--slow-query-dump-limit 必须为正整数");
-                return 1;
-            }
-        };
-        isla_lib::smt::configure_slow_query_dump(directory.into(), threshold, limit);
-    } else if matches.opt_present("slow-query-threshold") || matches.opt_present("slow-query-dump-limit") {
-        eprintln!("慢查询诊断参数需要 --slow-query-dump-dir");
-        return 1;
-    }
+    #[cfg(feature = "smt-thread-interrupt")]
+    isla_lib::smt::configure_smt_timeout_dump(timeout_dump);
+    #[cfg(not(feature = "smt-thread-interrupt"))]
+    drop(timeout_dump);
 
     let arch = opts::architecture::<B129>(&mut hasher, &matches);
     let CommonOpts { num_threads, mut arch, symtab, type_info, mut isa_config, merged_config, source_path } =
@@ -949,8 +926,6 @@ fn isla_main() -> i32 {
             }
 
             let value_hints = isa_config.value_hints.clone();
-            let timeout_report_config =
-                isarch::exec::TimeoutReportConfig { output: timeout_smt_output, directory: timeout_smt_dir };
             let xlen = detect_xlen(*shared_state, lets);
             let success = match xlen {
                 32 => {
@@ -979,7 +954,6 @@ fn isla_main() -> i32 {
                         num_threads,
                         timeout,
                         isa_config.execution_limits.as_ref(),
-                        timeout_report_config.clone(),
                         &fixed_inputs,
                         &value_hints,
                         isa_config.memory_regions.as_deref(),
@@ -1011,7 +985,6 @@ fn isla_main() -> i32 {
                         num_threads,
                         timeout,
                         isa_config.execution_limits.as_ref(),
-                        timeout_report_config.clone(),
                         &fixed_inputs,
                         &value_hints,
                         isa_config.memory_regions.as_deref(),
@@ -1207,28 +1180,72 @@ mod tests {
     }
 
     #[test]
-    fn parse_timeout_smt_output_accepts_combinations_and_rejects_unknown_values() {
-        let output = parse_timeout_smt_output(Some("file,stdout,itrace"), true).unwrap();
-        assert!(output.file);
-        assert!(output.stdout);
-        assert!(output.trace);
+    fn smt_timeout_output_accepts_combinations_and_rejects_unknown_values() {
+        let mut opts = getopts::Options::new();
+        add_smt_timeout_options(&mut opts);
+        let trace = std::path::Path::new("trace.txt");
+        let matches = opts.parse(Vec::<String>::new()).unwrap();
+        let (_, dump) = parse_smt_timeout_options(&matches, Some(trace)).unwrap();
+        assert!(dump.file);
+        assert!(!dump.stdout);
+        assert!(dump.trace_path.is_none());
 
-        assert!(parse_timeout_smt_output(Some("itrace"), false).is_err());
-        assert!(parse_timeout_smt_output(Some("file,network"), true).is_err());
-        assert!(parse_timeout_smt_output(Some(""), true).is_err());
+        let matches = opts.parse(["--smt-timeout-dump-output", "file,stdout,itrace"]).unwrap();
+        let (_, dump) = parse_smt_timeout_options(&matches, Some(trace)).unwrap();
+        assert!(dump.file);
+        assert!(dump.stdout);
+        assert_eq!(dump.trace_path.as_deref(), Some(trace));
+        assert!(parse_smt_timeout_options(&matches, None).is_err());
+        for invalid in ["", "file,network", "file,"] {
+            let matches = opts.parse(["--smt-timeout-dump-output", invalid]).unwrap();
+            assert!(parse_smt_timeout_options(&matches, Some(trace)).is_err());
+        }
     }
 
     #[test]
-    fn timeout_smt_output_defaults_to_file_and_enabled_itrace() {
-        let with_itrace = parse_timeout_smt_output(None, true).unwrap();
-        assert!(with_itrace.file);
-        assert!(!with_itrace.stdout);
-        assert!(with_itrace.trace);
+    fn smt_timeout_cli_parses_defaults_and_action() {
+        use isla_lib::smt::SmtTimeoutAction;
 
-        let without_itrace = parse_timeout_smt_output(None, false).unwrap();
-        assert!(without_itrace.file);
-        assert!(!without_itrace.stdout);
-        assert!(!without_itrace.trace);
+        let mut opts = getopts::Options::new();
+        add_smt_timeout_options(&mut opts);
+        let (timeout, dump) = parse_smt_timeout_options(&opts.parse(Vec::<String>::new()).unwrap(), None).unwrap();
+        assert_eq!(timeout, None);
+        assert_eq!(dump.action, SmtTimeoutAction::Panic);
+        assert_eq!(dump.directory, std::path::Path::new("output/smt-timeout"));
+        assert_eq!(dump.limit, 5);
+
+        let matches = opts.parse(["--smt-timeout-action", "silent", "--smt-timeout-dump-limit", "0"]).unwrap();
+        let (_, dump) = parse_smt_timeout_options(&matches, None).unwrap();
+        assert_eq!(dump.action, SmtTimeoutAction::Silent);
+        assert_eq!(dump.limit, 0);
+
+        let matches = opts.parse(["--smt-timeout-action", "unknown"]).unwrap();
+        assert!(parse_smt_timeout_options(&matches, None).unwrap_err().contains("--smt-timeout-action"));
+    }
+
+    #[test]
+    fn smt_timeout_cli_checks_feature_and_rejects_old_options() {
+        let mut opts = getopts::Options::new();
+        add_smt_timeout_options(&mut opts);
+        let matches = opts.parse(["--smt-timeout", "2m"]).unwrap();
+        let parsed = parse_smt_timeout_options(&matches, None);
+        if cfg!(feature = "smt-thread-interrupt") {
+            assert_eq!(parsed.unwrap().0, Some(Duration::from_secs(120)));
+            let matches = opts.parse(["--smt-timeout", "0"]).unwrap();
+            assert!(parse_smt_timeout_options(&matches, None).unwrap_err().contains("大于 0"));
+        } else {
+            assert!(parsed.unwrap_err().contains("smt-thread-interrupt"));
+        }
+
+        for old in [
+            "--slow-query-dump-dir",
+            "--slow-query-threshold",
+            "--slow-query-dump-limit",
+            "--timeout-smt-output",
+            "--timeout-smt-dir",
+        ] {
+            assert!(matches!(opts.parse([old, "5"]), Err(getopts::Fail::UnrecognizedOption(_))));
+        }
     }
 
     #[test]

@@ -58,15 +58,23 @@ pub fn is_solver_failure(error: &ExecError) -> bool {
     matches!(error, ExecError::Smt(SmtError::Z3Timeout(_) | SmtError::Z3ResourceExhausted(_) | SmtError::Z3Unknown(_)))
 }
 
-/// 仅在失败已归属到单条探索路径时调用。返回 true 表示该路径按显式 dead 策略作废。
+/// 仅在失败已归属到单条探索路径时调用。返回 true 表示该路径按 dead 或单次 SMT silent 策略作废。
 pub fn handle_solver_path_failure<B: BV>(
     policy: Option<PathFailureAction>,
     error: &ExecError,
     frame: &LocalFrame<'_, B>,
     shared: &SharedState<'_, B>,
 ) -> bool {
-    let Some(policy) = policy else { return false };
     let ExecError::Smt(cause) = error else { return false };
+    #[cfg(feature = "smt-thread-interrupt")]
+    let policy = if matches!(cause, SmtError::Z3Timeout(Z3Timeout::Interrupted(_)))
+        && crate::smt::silent_smt_timeout_enabled()
+    {
+        policy.map(|_| PathFailureAction::Dead)
+    } else {
+        policy
+    };
+    let Some(policy) = policy else { return false };
     let (source, purpose, reason_unknown, wall, limit) = match cause {
         SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout)) => (
             timeout.source_loc,
