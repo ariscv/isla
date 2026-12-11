@@ -553,7 +553,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     }
 
     let mut promoted = HashMap::new();
-    let mut incompatibility = None;
+    let mut incompatible = false;
     let EntryState { initial: initial_state, siblings } = entry;
     if !Arc::ptr_eq(initial_state, &base.local_state) {
         let base_access = base.local_state.speculative_access.as_ref().unwrap();
@@ -561,62 +561,33 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             let access = arm.local_state.speculative_access.as_ref().unwrap();
             let locals = access.initial_variables.scope(base_access.call_scope, base.function_name);
             // 局部槽可在 B 内重新声明。只有寄存器初值拥有跨交付的统一槽身份。
-            if let Some((name, value)) = locals.and_then(|slots| {
-                slots.iter().find(|(name, _)| matches!(initial_state.vars.get(name), Some(UVal::Uninit(_))))
-            }) {
-                incompatibility.get_or_insert(("remote_local_initial", *name, value));
-            }
-            if let Some((name, value)) = access
+            incompatible |= locals.is_some_and(|slots| {
+                slots.keys().any(|name| matches!(initial_state.vars.get(name), Some(UVal::Uninit(_))))
+            }) || access
                 .initial_lets
-                .iter()
-                .find(|(name, _)| matches!(initial_state.lets.get(name), Some(UVal::Uninit(_))))
-            {
-                incompatibility.get_or_insert(("remote_let_initial", *name, value));
-            }
+                .keys()
+                .any(|name| matches!(initial_state.lets.get(name), Some(UVal::Uninit(_))));
             for (&reg, value) in &access.initial_registers {
                 if initial_state.regs.get_last_if_initialized(reg).is_none() {
                     // relaxed 寄存器读写保留历史值，需要在执行前安装初值。
-                    if !base.regs().can_join_conditional_write(reg) {
-                        incompatibility.get_or_insert(("remote_relaxed_register_initial", reg, value));
-                    }
+                    incompatible |= !base.regs().can_join_conditional_write(reg);
                     promoted.entry(reg).or_insert(value);
                 }
             }
         }
     }
-    let overlapping = || {
-        if promoted.is_empty() {
-            return None;
+    let overlaps = || {
+        !promoted.is_empty() && {
+            let remote = cell.register_initials.lock().unwrap();
+            promoted.keys().any(|reg| remote.contains(reg))
         }
-        let remote = cell.register_initials.lock().unwrap();
-        promoted
-            .iter()
-            .filter(|(reg, _)| remote.contains(reg))
-            .min_by_key(|(reg, _)| reg.as_u32())
-            .map(|(&reg, &value)| ("remote_register_initial_overlap", reg, value))
     };
-    let initial_conflict = |base: &LocalFrame<B>, (detail, name, value), solver: &Solver<B>| {
-        let error = reject_with_detail(
-            base,
-            SpeculativeRejectReason::IncompatibleState,
-            RejectionDetail::IncompatibleState(detail),
-        );
-        diagnostics::emit_rejection(
-            || {
-                serde_json::json!({
-                    "stage":"remote_entry_initial", "difference":detail, "slice":slice,
-                    "slot":{"name":diagnostics::name_string(name,&shared.symtab)},
-                    "left":diagnostics::describe_value(Some(value),solver,&shared.symtab)
-                })
-            },
-            &error,
-            &shared.symtab,
-            RejectionStage::FinalDelivery,
-        );
-        error
-    };
-    if let Some(conflict) = incompatibility.or_else(overlapping) {
-        cell.cancel(initial_conflict(base, conflict, solver));
+    if incompatible || overlaps() {
+        cell.cancel(reject(base, SpeculativeRejectReason::IncompatibleState));
+        // 撤销与交付共用同一把锁。若工作线程已交付，传播错误或立即释放成功包。
+        if !cell.cancelled.load(Ordering::Acquire) {
+            drop(cell.take()?);
+        }
         region_arm::observe(state, "serial_retry")?;
         return Ok(Received::Retry);
     }
@@ -647,12 +618,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     let result = cell.take().map(|packet| {
         packet.filter(|packet| {
             // 等待期间新增的初值也可能冲突。死臂和错误叶同样参与检查。
-            let conflict = if let Some(conflict) = overlapping() {
-                initial_conflict(base, conflict, solver);
-                true
-            } else {
-                false
-            };
+            let conflict = overlaps();
             if !conflict {
                 base.path_timing.include_parallel(packet.timing);
             }

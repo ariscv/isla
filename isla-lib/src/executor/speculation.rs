@@ -117,7 +117,6 @@ pub(crate) enum RejectionDetail {
     StaticPrimitive(Arc<str>),
     StaticReset(Option<Arc<str>>),
     RetryOperand(RetryOperandKind),
-    IncompatibleState(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]

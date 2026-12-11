@@ -779,7 +779,6 @@ pub(crate) fn attach_rejection(record: &mut Value, error: &ExecError, symtab: &S
         RejectionDetail::General => json!(reason),
         RejectionDetail::HostMemory => json!("host_memory_write"),
         RejectionDetail::RetryOperand(operand) => json!(operand),
-        RejectionDetail::IncompatibleState(detail) => json!(detail),
         RejectionDetail::StaticPrimitive(primitive) => {
             record["primitive"] = json!(primitive.as_ref());
             json!("static_primitive")

@@ -595,11 +595,7 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
     }
     let Some(execution) = &mut frame.region_execution else { return Ok(false) };
     if execution.remote_cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
-        return Err(reject_with_detail(
-            frame,
-            SpeculativeRejectReason::IncompatibleState,
-            RejectionDetail::IncompatibleState("remote_arm_cancelled"),
-        ));
+        return Err(reject(frame, SpeculativeRejectReason::IncompatibleState));
     }
     let depth = frame.backtrace.len();
     if depth < execution.entry_depth {
@@ -3242,11 +3238,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         && matches!(&retry, ConsumerRetry::Choice(_) | ConsumerRetry::Operand { split: Some(_), .. })
     {
         // 具体值的后续切分依赖组织者的活动保存点。独立重放不能据此增加切分。
-        return Err(reject_with_detail(
-            frame,
-            SpeculativeRejectReason::IncompatibleState,
-            RejectionDetail::IncompatibleState("remote_consumer_split"),
-        ));
+        return Err(reject(frame, SpeculativeRejectReason::IncompatibleState));
     }
     let pc = frame.pc;
     let control = matches!(&retry, ConsumerRetry::LoopControl { .. });
