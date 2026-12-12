@@ -1759,11 +1759,23 @@ impl<'ctx> Sort<'ctx> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SORT_DROPS: Cell<(Z3_sort, usize)> = const { Cell::new((ptr::null_mut(), 0)) };
+}
+
 impl Drop for Sort<'_> {
     fn drop(&mut self) {
         unsafe {
             let ctx = self.ctx.z3_ctx;
-            Z3_dec_ref(ctx, Z3_sort_to_ast(ctx, self.z3_sort))
+            Z3_dec_ref(ctx, Z3_sort_to_ast(ctx, self.z3_sort));
+            #[cfg(test)]
+            {
+                let (sort, count) = TEST_SORT_DROPS.get();
+                if self.z3_sort == sort {
+                    TEST_SORT_DROPS.set((sort, count + 1));
+                }
+            }
         }
     }
 }
@@ -3164,16 +3176,14 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             if !evaluated {
                 return Err(self.ctx.error());
             }
-            Z3_inc_ref(z3_ctx, z3_ast);
+            let ast = witness_shadow::owned_ast(self.ctx, z3_ast);
+            let z3_sort = Z3_get_sort(z3_ctx, ast.z3_ast);
+            Z3_inc_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, z3_sort));
+            let sort = Sort { z3_sort, ctx: self.ctx };
+            let sort_kind = Z3_get_sort_kind(z3_ctx, sort.z3_sort);
 
-            let ast = Ast { z3_ast, ctx: self.ctx };
-
-            let sort = Z3_get_sort(z3_ctx, ast.z3_ast);
-            Z3_inc_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, sort));
-            let sort_kind = Z3_get_sort_kind(z3_ctx, sort);
-
-            let result = if sort_kind == SortKind::BV && Z3_is_numeral_ast(z3_ctx, z3_ast) {
-                let size = Z3_get_bv_sort_size(z3_ctx, sort);
+            if sort_kind == SortKind::BV && Z3_is_numeral_ast(z3_ctx, z3_ast) {
+                let size = Z3_get_bv_sort_size(z3_ctx, sort.z3_sort);
                 if size > 64 {
                     let v = self.get_large_bv_with_timeout(ast, size, timeout_context)?;
                     Ok(ModelVal::Exp(Exp::Bits(v)))
@@ -3189,7 +3199,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                     Ok(ModelVal::Arbitrary(Ty::Bool))
                 }
             } else if sort_kind == SortKind::BV {
-                let size = Z3_get_bv_sort_size(z3_ctx, sort);
+                let size = Z3_get_bv_sort_size(z3_ctx, sort.z3_sort);
                 // Model did not need to assign an interpretation to this variable
                 Ok(ModelVal::Arbitrary(Ty::BitVec(size)))
             } else if sort_kind == SortKind::Datatype {
@@ -3199,43 +3209,31 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                 // the value belong to the same sort object by construction.
                 // We then map the constructor index back to our enum_id via
                 // the deterministic Z3 sort symbol id.
-                let n_ctors = Z3_get_datatype_sort_num_constructors(z3_ctx, sort);
+                let n_ctors = Z3_get_datatype_sort_num_constructors(z3_ctx, sort.z3_sort);
                 let mut ctor_idx: Option<usize> = None;
 
                 for i in 0..n_ctors as usize {
-                    let recognizer = Z3_get_datatype_sort_recognizer(z3_ctx, sort, i as c_uint);
-                    let tester_app = Z3_mk_app(z3_ctx, recognizer, 1, &z3_ast);
-                    Z3_inc_ref(z3_ctx, tester_app);
+                    let recognizer = Z3_get_datatype_sort_recognizer(z3_ctx, sort.z3_sort, i as c_uint);
+                    let tester = witness_shadow::owned_ast(self.ctx, Z3_mk_app(z3_ctx, recognizer, 1, &z3_ast));
                     let mut eval_result: Z3_ast = ptr::null_mut();
-                    let evaluated = match self.eval_with_timeout(tester_app, true, &mut eval_result, timeout_context) {
-                        Ok(evaluated) => evaluated,
-                        Err(error) => {
-                            Z3_dec_ref(z3_ctx, tester_app);
-                            return Err(error);
-                        }
-                    };
-                    if !evaluated {
-                        Z3_dec_ref(z3_ctx, tester_app);
+                    if !self.eval_with_timeout(tester.z3_ast, true, &mut eval_result, timeout_context)? {
                         continue;
                     }
-                    Z3_dec_ref(z3_ctx, tester_app);
-                    Z3_inc_ref(z3_ctx, eval_result);
-                    let is_match = Z3_get_bool_value(z3_ctx, eval_result) == Z3_L_TRUE;
-                    Z3_dec_ref(z3_ctx, eval_result);
-                    if is_match {
+                    let result = witness_shadow::owned_ast(self.ctx, eval_result);
+                    if result.get_bool_value() == Some(true) {
                         ctor_idx = Some(i as usize);
                         break;
                     }
                 }
 
-                let result = match ctor_idx {
+                match ctor_idx {
                     Some(idx) => {
                         // Map constructor index back to our EnumId via the
                         // deterministic Z3 sort symbol id.
-                        let sort_name = Z3_get_sort_name(z3_ctx, sort);
+                        let sort_name = Z3_get_sort_name(z3_ctx, sort.z3_sort);
                         if Z3_get_symbol_kind(z3_ctx, sort_name) != SymbolKind::Int {
                             let sort_str =
-                                CStr::from_ptr(Z3_sort_to_string(z3_ctx, sort)).to_string_lossy().into_owned();
+                                CStr::from_ptr(Z3_sort_to_string(z3_ctx, sort.z3_sort)).to_string_lossy().into_owned();
                             Err(ExecError::Type(
                                 format!("get_ast: datatype sort has non-int symbol {}", sort_str),
                                 SourceLoc::unknown(),
@@ -3267,20 +3265,17 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                         }
                     }
                     None => {
-                        let sort_str = CStr::from_ptr(Z3_sort_to_string(z3_ctx, sort)).to_string_lossy().into_owned();
+                        let sort_str =
+                            CStr::from_ptr(Z3_sort_to_string(z3_ctx, sort.z3_sort)).to_string_lossy().into_owned();
                         Err(ExecError::Type(
                             format!("get_ast: no recognizer matched for sort={}", sort_str),
                             SourceLoc::unknown(),
                         ))
                     }
-                };
-                result
+                }
             } else {
                 Err(ExecError::Type("get_ast: unsupported sort kind".to_string(), SourceLoc::unknown()))
-            };
-
-            Z3_dec_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, sort));
-            result
+            }
         }
     }
 }
@@ -6923,6 +6918,30 @@ mod tests {
         let text = format!("{:?}", model);
 
         assert!(text.contains("true"), "unexpected model text:\n{}", text);
+    }
+
+    #[test]
+    fn model_sort_released_on_nested_eval_stop() {
+        use crate::executor::program_control::stop_after_checks;
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let id = solver.get_enum(Name::from_u32(0), 2);
+        let wide = Ast::mk_bv_u64(&ctx, 129, 42);
+        let member = Ast::mk_enum_member(&solver.enums, id, 1);
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), Sat);
+        let mut model = Model::new(&solver);
+        let drops = [wide, member].map(|ast| {
+            let sort = unsafe { Z3_get_sort(ctx.z3_ctx, ast.z3_ast) };
+            TEST_SORT_DROPS.set((sort, 0));
+            // 首次模型求值通过入口、出口两次检查，在分片或构造子识别器求值时停止。
+            let result = stop_after_checks(2, || model.get_ast(ast.clone(), SmtDumpRequest::CheckSat));
+            assert!(matches!(result, Err(ExecError::ProgramStopped)));
+            let interrupted = TEST_SORT_DROPS.get().1;
+            model.get_ast(ast, SmtDumpRequest::CheckSat).unwrap();
+            (interrupted, TEST_SORT_DROPS.replace((ptr::null_mut(), 0)).1 - interrupted)
+        });
+        assert_eq!(drops, [(1, 1), (1, 1)]);
     }
 
     #[test]
