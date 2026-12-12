@@ -485,6 +485,120 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
 }
 
 #[test]
+fn terminating_pure_callee_certifies_the_join_in_a_parent_arm() {
+    let mut shared = empty_shared_state();
+    let [select, test, value] = ["zselect", "ztest", "zvalue"].map(|n| shared.symtab.intern(n));
+    let body = vec![
+        Instr::Jump(Exp::Id(test), 3, location(47)),
+        copy_return(Exp::Bool(false)),
+        Instr::Goto(4),
+        copy_return(Exp::Id(value)),
+        Instr::End,
+    ];
+    shared
+        .functions
+        .insert(select, (vec![(test, &Ty::Bool), (value, &Ty::Bool)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+    let program = vec![
+        Instr::Jump(input(0), 3, location(46)),
+        copy_return(Exp::Bool(true)),
+        Instr::Goto(4),
+        call(select, vec![input(1), input(2)]),
+        Instr::End,
+    ];
+    let off = paths(&program, &shared, 3, ExecutionLimits::default().with_path_merging(false));
+    let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || {
+        paths(&program, &shared, 3, ExecutionLimits::default().with_path_merging(true))
+    });
+    equivalent_paths(&off, &on, 3, false);
+    assert_eq!(on.len(), 1);
+    assert_eq!(observed.queried, [location(46), location(46)]);
+}
+
+#[test]
+fn enum_leaf_certifies_the_join_before_the_caller_tests_the_tag() {
+    let mut shared = empty_shared_state();
+    let [select, test, tag, ty, left, right] =
+        ["zchoose_tag", "ztest", "ztag", "zChoice", "zLeft", "zRight"].map(|n| shared.symtab.intern(n));
+    shared.type_info.enums.insert(ty, vec![left, right]);
+    for (index, member) in [left, right].into_iter().enumerate() {
+        shared.type_info.enum_members.insert(member, (index, 2, ty));
+    }
+    let body = vec![
+        Instr::Jump(Exp::Id(test), 3, location(49)),
+        copy_return(Exp::Id(left)),
+        Instr::Goto(4),
+        copy_return(Exp::Id(right)),
+        Instr::End,
+    ];
+    shared.functions.insert(
+        select,
+        (vec![(test, &Ty::Bool)], Box::leak(Box::new(Ty::Enum(ty))), Box::leak(body.into_boxed_slice())),
+    );
+    let program = vec![
+        Instr::Jump(input(0), 3, location(48)),
+        copy_return(Exp::Bool(true)),
+        Instr::Goto(6),
+        Instr::Decl(tag, Ty::Enum(ty), info()),
+        Instr::Call(Loc::Id(tag), false, select, vec![input(1)], info()),
+        copy_return(Exp::Call(Op::Eq, vec![Exp::Id(tag), Exp::Id(right)])),
+        Instr::End,
+    ];
+    let off = paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(false));
+    let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || {
+        paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(true))
+    });
+    assert_eq!(off.len(), 3);
+    assert_eq!(on.len(), 1);
+    // 枚举声明属于路径检查点，直接在恢复的求解器中验证四组输入。
+    let context = Context::new(Config::new());
+    for outer in [false, true] {
+        for selected in [false, true] {
+            use smtlib::Exp::{Bool, Eq, Neq, Var};
+            let mut solver = Solver::from_checkpoint(&context, on[0].checkpoint.clone());
+            solver.assert(Eq(Box::new(Var(Sym::from_u32(0))), Box::new(Bool(outer))));
+            solver.assert(Eq(Box::new(Var(Sym::from_u32(1))), Box::new(Bool(selected))));
+            assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+            let result = crate::primop_util::smt_value(&on[0].value, info()).unwrap();
+            let mismatch = Neq(Box::new(result), Box::new(Bool(!outer || selected)));
+            assert_eq!(solver.check_sat_with(&mismatch, info()), SmtResult::Unsat);
+        }
+    }
+    assert_eq!(observed.queried, [location(48), location(48)]);
+}
+
+#[test]
+fn decreasing_scan_certifies_nested_branches_at_return() {
+    let mut shared = empty_shared_state();
+    let [scan, count, first, second] = ["zscan", "zcount", "zfirst", "zsecond"].map(|n| shared.symtab.intern(n));
+    let branch = location(42);
+    let bits = |n| Exp::Bits(B64::new(n, 2));
+    let body = vec![
+        Instr::Jump(Exp::Call(Op::Eq, vec![Exp::Id(count), bits(0)]), 4, location(41)),
+        Instr::Jump(Exp::Id(first), 4, branch),
+        call(scan, vec![Exp::Call(Op::Bvsub, vec![Exp::Id(count), bits(1)]), Exp::Id(second), Exp::Id(first)]),
+        Instr::Goto(5),
+        copy_return(Exp::Id(first)),
+        Instr::End,
+    ];
+    shared.functions.insert(
+        scan,
+        (
+            vec![(count, &Ty::Bits(2)), (first, &Ty::Bool), (second, &Ty::Bool)],
+            &Ty::Bool,
+            Box::leak(body.into_boxed_slice()),
+        ),
+    );
+    let program = vec![call(scan, vec![bits(2), input(0), input(1)]), Instr::End];
+    let off = paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(false));
+    let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || {
+        paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(true))
+    });
+    equivalent_paths(&off, &on, 2, false);
+    assert_eq!(on.len(), 1);
+    assert_eq!(observed.queried, [branch, branch], "只查询递归扫描入口的两侧");
+}
+
+#[test]
 fn concrete_recursion_skips_deferred_branch_feasibility() {
     let options = RegionOptions { defer_exit_check: true, ..Default::default() };
     run_in_partial_commit_process(
@@ -633,4 +747,57 @@ fn guarded_recursion_shares_table_reads() {
             }
         }
     });
+}
+
+fn dead_leaf_paths(dead: impl FnOnce(Name) -> Program) -> (Vec<Path>, Vec<Path>) {
+    let mut shared = empty_shared_state();
+    let [leaf, x, reg] = ["zdead_leaf", "zx", "zshadow"].map(|name| shared.symtab.intern(name));
+    shared.registers.insert(reg, Ty::Bool);
+    let mut body = dead(reg);
+    let live = body.len() + 2;
+    body.insert(0, Instr::Jump(Exp::Id(x), live, location(54)));
+    body.push(Instr::Goto(live + 2));
+    body.extend([Instr::Decl(reg, Ty::Bool, info()), copy_return(Exp::Bool(true)), Instr::End]);
+    shared.functions.insert(leaf, (vec![(x, &Ty::Bool)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+    let program = vec![
+        Instr::Jump(input(0), 3, location(53)),
+        copy_return(Exp::Bool(false)),
+        Instr::Goto(4),
+        call(leaf, vec![input(0)]),
+        Instr::End,
+    ];
+    let run = |merge| {
+        paths_with_state(
+            program.clone(),
+            &shared,
+            1,
+            ExecutionLimits::default().with_path_merging(merge),
+            crate::memory::Memory::new(),
+            |frame| frame.regs_mut().assign(reg, Val::Bool(false), &shared),
+        )
+    };
+    let off = run(false);
+    let on = run(true);
+    assert_eq!(equivalent_paths(&off, &on, 1, true), (2, 1));
+    (off, on)
+}
+
+#[test]
+fn dead_leaf_never_evaluates_negative_pow2() {
+    let tmp = test_name(1870);
+    dead_leaf_paths(|_| {
+        vec![
+            Instr::Decl(tmp, Ty::I128, info()),
+            Instr::PrimopUnary(Loc::Id(tmp), primop::unary_primops()["pow2"], Exp::I128(-1), info()),
+            copy_return(Exp::Bool(false)),
+        ]
+    });
+}
+
+#[test]
+fn dead_leaf_cannot_borrow_a_sibling_declaration_to_hide_a_register_read() {
+    let (off, on) = dead_leaf_paths(|reg| vec![copy_return(Exp::Id(reg))]);
+    for paths in [off, on] {
+        assert_eq!(paths.iter().flat_map(|p| &p.events).filter(|e| matches!(e, Event::ReadReg(..))).count(), 0);
+    }
 }

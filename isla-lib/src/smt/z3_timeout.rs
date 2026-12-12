@@ -664,6 +664,68 @@ pub(super) fn check_and_report(
     result
 }
 
+#[cfg(feature = "smt-thread-interrupt")]
+fn probe_timeout(
+    operation: SmtOperation,
+    source: SourceLoc,
+    context: Z3_context,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+    wall: Duration,
+    limit: Duration,
+) -> SmtError {
+    let mut printed = None;
+    super::timeout_report::report_timeout(operation, source, limit, wall, || {
+        let text = unsafe { super::dump::native_solver_smt2(context, solver, assumptions) };
+        printed = Some(text.clone());
+        (text, check_stats(context, solver, assumptions.len()))
+    });
+    let snapshot = match printed {
+        Some(text) => super::dump::NativeProbeDump::from_text(text),
+        None => unsafe { super::dump::NativeProbeDump::from_solver(context, solver, assumptions) },
+    };
+    let dump = Arc::new(TimeoutSmtDump::new(Arc::new(snapshot)));
+    timeout_error(operation, source, wall, limit, dump)
+}
+
+/// 守卫预处理与后续探针共用逻辑查询的截止时间。只在中断时装配导出用的断言。
+pub(super) fn preprocess<T>(ctx: &super::Context, terms: &[Z3_ast], apply: impl FnOnce() -> T) -> Result<T, SmtError> {
+    let context = ctx.z3_ctx;
+    let Some(deadline) = query_deadline() else {
+        return program_call(context, apply).ok_or(SmtError::ProgramStopped);
+    };
+    let operation = SmtOperation::CheckSat;
+    let source = deadline.source;
+    match timed_call(
+        context,
+        operation,
+        source,
+        Some(deadline),
+        None,
+        || Some((terms.len().try_into().unwrap(), 0)),
+        apply,
+    )
+    .0
+    {
+        Ok(result) => Ok(result),
+        Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
+        Err(Z3TimeoutError::Interrupted(limit)) => {
+            #[cfg(feature = "smt-thread-interrupt")]
+            unsafe {
+                let wall = deadline.started.elapsed();
+                let solver =
+                    super::witness_shadow::LocalSolver { ctx, solver: super::new_z3_solver(context, c"skip", None) };
+                for &term in terms {
+                    z3_sys::Z3_solver_assert(context, solver.solver, term);
+                }
+                Err(probe_timeout(operation, source, context, solver.solver, &[], wall, limit))
+            }
+            #[cfg(not(feature = "smt-thread-interrupt"))]
+            panic!("直接调用的守卫预处理返回了线程中断，限时 {limit:?}")
+        }
+    }
+}
+
 pub(super) fn check_probe(
     operation: SmtOperation,
     source: SourceLoc,
@@ -682,33 +744,83 @@ pub(super) fn check_probe(
     }
     let deadline = query_deadline();
     let (result, elapsed) = checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering);
-    match result {
-        Ok(result) => Ok(result),
-        Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
-        Err(Z3TimeoutError::Interrupted(limit)) => {
+    result.map_err(|error| probe_error(operation, source, context, solver, assumptions, elapsed, error))
+}
+
+pub(super) fn probe_error(
+    operation: SmtOperation,
+    source: SourceLoc,
+    context: Z3_context,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+    elapsed: Duration,
+    error: Z3TimeoutError,
+) -> SmtError {
+    match error {
+        Z3TimeoutError::ProgramStopped => SmtError::ProgramStopped,
+        Z3TimeoutError::Interrupted(limit) => {
             #[cfg(feature = "smt-thread-interrupt")]
             {
-                let wall = deadline.map_or(elapsed, |deadline| deadline.started.elapsed());
-                let mut printed = None;
-                super::timeout_report::report_timeout(operation, source, limit, wall, || {
-                    let text = unsafe { super::dump::native_solver_smt2(context, solver, assumptions) };
-                    printed = Some(text.clone());
-                    (text, check_stats(context, solver, assumptions.len()))
-                });
-                let snapshot = match printed {
-                    Some(text) => super::dump::NativeProbeDump::from_text(text),
-                    None => unsafe { super::dump::NativeProbeDump::from_solver(context, solver, assumptions) },
-                };
-                let dump = Arc::new(TimeoutSmtDump::new(Arc::new(snapshot)));
-                Err(timeout_error(operation, source, wall, limit, dump))
+                let wall = query_deadline().map_or(elapsed, |deadline| deadline.started.elapsed());
+                probe_timeout(operation, source, context, solver, assumptions, wall, limit)
             }
             #[cfg(not(feature = "smt-thread-interrupt"))]
             {
-                let _ = (elapsed, limit);
+                let _ = (operation, source, context, solver, assumptions, elapsed, limit);
                 panic!("直接调用的独立求解探针返回了线程中断");
             }
         }
     }
+}
+
+/// 假设由调用方保活。看门线程覆盖取核和整个遍历，取消时丢弃已读的元素。
+pub(super) fn assumption_core(
+    context: Z3_context,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+    source: SourceLoc,
+) -> Result<ahash::AHashSet<Z3_ast>, Z3TimeoutError> {
+    use crate::executor::program_control::stopping;
+    use z3_sys::*;
+    struct Core(Z3_context, Z3_ast_vector);
+    impl Drop for Core {
+        fn drop(&mut self) {
+            unsafe { Z3_ast_vector_dec_ref(self.0, self.1) };
+        }
+    }
+    let deadline = query_deadline()
+        .or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(Instant::now(), limit, source)));
+    timed_call(
+        context,
+        SmtOperation::CheckSatAssuming,
+        source,
+        deadline,
+        None,
+        || Some(formula_size(context, solver, assumptions.len())),
+        || unsafe {
+            let vector = Z3_solver_get_unsat_core(context, solver);
+            if vector.is_null() {
+                assert!(stopping() || watchdog_canceled(context), "不可满足的假设检查必须提供核");
+                return Err(Z3TimeoutError::ProgramStopped);
+            }
+            Z3_ast_vector_inc_ref(context, vector);
+            let core = Core(context, vector);
+            let mut set = ahash::AHashSet::new();
+            for i in 0..Z3_ast_vector_size(context, core.1) {
+                if stopping() {
+                    return Err(Z3TimeoutError::ProgramStopped);
+                }
+                if let Some(deadline) = deadline {
+                    if Instant::now() >= deadline.until {
+                        return Err(Z3TimeoutError::Interrupted(deadline.limit));
+                    }
+                }
+                set.insert(Z3_ast_vector_get(context, core.1, i));
+            }
+            Ok(set)
+        },
+    )
+    .0?
 }
 
 #[allow(non_snake_case)]

@@ -583,6 +583,65 @@ fn flat_query_choices(solver: &mut Solver<B64>, info: SourceLoc) -> ([Sym; 4], [
 }
 
 #[test]
+fn field_slice_only_delivers_verified_models() {
+    if !query::tests::backend_child("smt::query_tests::field_slice_only_delivers_verified_models") {
+        return;
+    }
+    for (opposite, reject) in [(false, false), (true, false), (false, true)] {
+        for mode in [query::FlatQueryMode::AllowSlices, query::FlatQueryMode::Complete] {
+            let ctx = Context::new(Config::new());
+            let info = SourceLoc::unknown();
+            let mut solver = Solver::<B64>::new(&ctx);
+            flat_query_prefix(&mut solver, info);
+            let left = solver.declare_bitvector(8, info);
+            let right = solver.declare_bitvector(8, info);
+            let next_left = solver.declare_bitvector(8, info);
+            let next_right = solver.declare_bitvector(8, info);
+            let field = |id| Extract(5, 2, Box::new(Var(id)));
+            let value = |id, n| Eq(Box::new(field(id)), Box::new(smtlib::bits64(n, 4)));
+            let pair = |l, r| Bvule(Box::new(Var(l)), Box::new(Var(r)));
+            let both = |a, b| And(Box::new(a), Box::new(b));
+            let premise = both(
+                both(value(left, 3), value(right, 4)),
+                both(value(next_left, if opposite { 5 } else { 3 }), value(next_right, 4)),
+            );
+            let goal = both(both(pair(left, right), pair(next_left, next_right)), premise);
+            let target = solver.translate_exp(&goal);
+            let original = if reject { target.mk_not() } else { target.clone() };
+            let before = z3_timeout::test_query_count();
+            let result = solver.flat_query(&[target.z3_ast], 0, &[], Some(&original), info, mode).unwrap();
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+            if opposite || reject {
+                assert!(matches!(result, Some(query::FlatQuery::Complete(_))));
+                assert!(!solver.has_stashed_model());
+            } else {
+                assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+                assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+                assert_eq!(solver.cached_bool_value(&entry_eq(Var(left), Var(next_left))).unwrap(), Some(true));
+            }
+            // 矛盾分散在两个断言中，预处理应在扫描守卫之前将别名消去。
+            let alias = solver.declare_const(Ty::Bool, info);
+            let flag = solver.translate_exp(&Var(alias));
+            let neg = flag.mk_not();
+            let contradicted = solver
+                .flat_query(
+                    &[target.z3_ast, flag.z3_ast, neg.z3_ast],
+                    0,
+                    &[],
+                    None,
+                    info,
+                    query::FlatQueryMode::Complete,
+                )
+                .unwrap();
+            assert!(matches!(contradicted, Some(query::FlatQuery::ProvenUnsat)));
+            // 见证中的相等关系不得改变后续查询的可达域。
+            let distinct = Neq(Box::new(Var(left)), Box::new(Var(next_left)));
+            assert_eq!(solver.check_sat_with(&And(Box::new(goal), Box::new(distinct)), info), Sat);
+        }
+    }
+}
+
+#[test]
 fn large_positive_disjunction_delivers_the_first_verified_slice() {
     in_default_process("large_positive_disjunction_delivers_the_first_verified_slice", || {
         let ctx = Context::new(Config::new());

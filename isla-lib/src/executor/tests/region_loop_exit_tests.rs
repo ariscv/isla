@@ -2,6 +2,150 @@ use super::loop_segment_tests::{equivalent_scalar_paths, scan_paths_with_limits}
 use super::*;
 
 #[test]
+fn scan_certifies_the_whole_exit_instead_of_each_iteration() {
+    let shared = empty_shared_state();
+    let [index, end, offset, choices, hit] = [1800, 1801, 1802, 1803, 1804].map(test_name);
+    let program = vec![
+        Instr::Init(index, Ty::I64, Exp::I64(0), info()),
+        Instr::Init(end, Ty::I64, Exp::I64(7), info()),
+        Instr::Jump(Exp::Call(Op::Gt, vec![Exp::Id(index), Exp::Id(end)]), 10, info()),
+        Instr::PrimopUnary(Loc::Id(offset), primop::unary_primops()["%i64->%i"], Exp::Id(index), info()),
+        Instr::PrimopBinary(
+            Loc::Id(hit),
+            primop::binary_primops()["vector_access"],
+            Exp::Id(choices),
+            Exp::Id(offset),
+            info(),
+        ),
+        Instr::Jump(Exp::Id(hit), 8, info()),
+        Instr::Copy(Loc::Id(index), Exp::Call(Op::Add, vec![Exp::Id(index), Exp::I64(1)]), info()),
+        Instr::Goto(2),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(offset), info()),
+        Instr::Goto(11),
+        Instr::Copy(Loc::Id(RETURN), Exp::I128(8), info()),
+        Instr::End,
+    ];
+    let run = |merge| {
+        super::loop_segment_tests::segment_paths(
+            program.clone(),
+            &shared,
+            8,
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            crate::memory::Memory::new(),
+            |frame| {
+                let values = (900..908)
+                    .map(|i| match &frame.vars()[&test_name(i)] {
+                        UVal::Init(v) => v.clone(),
+                        _ => panic!("扫描输入必须已初始化"),
+                    })
+                    .collect();
+                frame.vars_mut().insert(choices, UVal::Init(Val::Vector(values)));
+                frame.vars_mut().insert(offset, UVal::Uninit(&Ty::I128));
+                frame.vars_mut().insert(hit, UVal::Uninit(&Ty::Bool));
+            },
+        )
+    };
+    let off = run(false);
+    assert_eq!(off.len(), 9);
+    let before = crate::smt::test_query_count();
+    let on = run(true);
+    let checks = crate::smt::test_query_count() - before;
+    assert_eq!(on.len(), 1);
+    equivalent_scalar_paths(&off, &on, 8);
+    assert_eq!(checks, 2, "八轮扫描的完整执行和结果采集只需两次原生查询");
+}
+
+#[test]
+fn pure_early_return_keeps_the_loop_read_outside_its_guard() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zscan_state");
+    shared.registers.insert(reg, Ty::Bool);
+    let [index, end, value] = [1800, 1801, 1802].map(test_name);
+    let hit = SourceLoc::unknown_unique(71);
+    let outcome = SourceLoc::unknown_unique(72);
+    let program = vec![
+        Instr::Init(index, Ty::I64, Exp::I64(0), info()),
+        Instr::Init(end, Ty::I64, Exp::I64(1), info()),
+        Instr::Jump(Exp::Call(Op::Gt, vec![Exp::Id(index), Exp::Id(end)]), 12, info()),
+        Instr::Copy(Loc::Id(value), Exp::Id(reg), info()),
+        Instr::Jump(input(0), 7, hit),
+        Instr::Copy(Loc::Id(index), Exp::Call(Op::Add, vec![Exp::Id(index), Exp::I64(1)]), info()),
+        Instr::Goto(2),
+        Instr::Jump(input(1), 10, outcome),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(13),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(value), info()),
+        Instr::Goto(13),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ];
+    let run = |merge| {
+        super::loop_segment_tests::segment_paths(
+            program.clone(),
+            &shared,
+            2,
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            crate::memory::Memory::new(),
+            |frame| {
+                frame.regs_mut().assign(reg, Val::Bool(true), &shared);
+                frame.vars_mut().insert(value, UVal::Uninit(&Ty::Bool));
+            },
+        )
+    };
+    let off = run(false);
+    let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || run(true));
+    equivalent_paths(&off, &on, 2, true);
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].events.iter().filter(|e| matches!(e, Event::ReadReg(name, _, _) if *name == reg)).count(), 2);
+    assert_eq!(observed.queried.iter().filter(|&&loc| loc == outcome).count(), 0);
+}
+
+#[test]
+fn counted_scan_discards_a_read_before_a_contradictory_exit() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zdead_scan_read");
+    shared.registers.insert(reg, Ty::Bool);
+    let [index, end, unit] = [1800, 1801, 1802].map(test_name);
+    let program = vec![
+        Instr::Init(index, Ty::I64, Exp::I64(0), info()),
+        Instr::Init(end, Ty::I64, Exp::I64(2), info()),
+        Instr::Jump(Exp::Call(Op::Gt, vec![Exp::Id(index), Exp::Id(end)]), 9, info()),
+        Instr::Jump(input(0), 6, info()),
+        Instr::Copy(Loc::Id(index), Exp::Call(Op::Add, vec![Exp::Id(index), Exp::I64(1)]), info()),
+        Instr::Goto(2),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()),
+        Instr::PrimopBinary(
+            Loc::Id(unit),
+            primop::binary_primops()["optimistic_assert"],
+            input(0).bool_not(),
+            Exp::String("命中臂不可达".into()),
+            info(),
+        ),
+        Instr::Goto(10),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::End,
+    ];
+    let run = |merge| {
+        super::loop_segment_tests::segment_paths(
+            program.clone(),
+            &shared,
+            1,
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            crate::memory::Memory::new(),
+            |frame| {
+                frame.vars_mut().insert(unit, UVal::Init(Val::Unit));
+            },
+        )
+    };
+    let off = run(false);
+    let on = run(true);
+    equivalent_paths(&off, &on, 1, false);
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].events.iter().filter(|e| matches!(e, Event::ReadReg(name, _, _) if *name == reg)).count(), 0);
+    assert!(on[0].registers.get_last_if_initialized(reg).is_none());
+}
+
+#[test]
 fn region_loop_exit_keeps_register_writes_across_rounds() {
     let mut shared = empty_shared_state();
     let register = shared.symtab.intern("zloop_exit_state");

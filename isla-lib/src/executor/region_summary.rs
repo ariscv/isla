@@ -1,6 +1,6 @@
 //! 函数调用图的静态效应与终止摘要；不参与运行事务或记录输出。
 use super::*;
-use crate::ir::regions::{RegionCfg, RegionOptions};
+use crate::ir::regions::{instruction_operands, Region, RegionCfg, RegionOptions, RegionPoint};
 use crate::primop::{self as effects, Effect};
 
 #[cfg(test)]
@@ -8,6 +8,7 @@ mod tests;
 
 #[cfg(test)]
 thread_local! {
+    static LOCAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EFFECT_SUMMARY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -15,20 +16,28 @@ thread_local! {
 #[derive(Clone, Debug)]
 pub(crate) struct FunctionEffect {
     pub effect: Effect,
+    /// 只含全定义运算且正常返回。直接递归的递减性由调用点另证。
+    pub(super) normal_body: bool,
     pub non_returning: bool,
     pub(super) reads_tracked: bool,
     pub(super) rejection: Option<CachedReject>,
     pub(super) constant_return: Option<bool>,
 }
 impl FunctionEffect {
+    pub(super) fn can_defer(&self) -> bool {
+        self.normal_body && self.effect == Effect::Pure && self.rejection.is_none()
+    }
+
     fn join(&mut self, other: Self) -> bool {
         let changed = other.effect > self.effect
+            || (self.normal_body && !other.normal_body)
             || (self.rejection.is_none() && other.rejection.is_some())
             || (self.reads_tracked && !other.reads_tracked);
         if other.rejection.is_some() && (other.effect > self.effect || self.rejection.is_none()) {
             self.rejection = other.rejection;
         }
         self.effect = self.effect.max(other.effect);
+        self.normal_body &= other.normal_body;
         self.reads_tracked &= other.reads_tracked;
         changed
     }
@@ -68,6 +77,192 @@ impl<'ir, B: BV> SharedState<'ir, B> {
     pub(crate) fn effect_summaries(&self) -> &HashMap<Name, FunctionEffect> {
         self.region_effect_summaries.get_or_init(|| function_effect_summaries(self))
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum LocalSlot {
+    Uninit,
+    Init,
+    FixedBits(u32),
+}
+
+impl LocalSlot {
+    fn initialized(ty: &Ty<Name>) -> Self {
+        match ty {
+            Ty::Bits(width) => Self::FixedBits(*width),
+            _ => Self::Init,
+        }
+    }
+}
+
+/// 无副作用不足以保证死臂可以求值。只接受全定义的运算，递归检查嵌套表达式。
+fn total_expression(exp: &Exp<Name>, slots: &HashMap<Name, LocalSlot>) -> bool {
+    match exp {
+        Exp::Id(_) | Exp::Bool(_) | Exp::Bits(_) | Exp::String(_) | Exp::Unit | Exp::I64(_) | Exp::I128(_) => true,
+        Exp::Call(op, args) => {
+            let total = match op {
+                Op::Not | Op::And | Op::Or | Op::Gt | Op::Gteq | Op::Lt | Op::Lteq | Op::Add | Op::Sub => true,
+                // 限定标量比较，排除非空列表等不支持的相等测试。
+                Op::Eq | Op::Neq => {
+                    matches!(args.last(), Some(Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) | Exp::Bool(_)))
+                }
+                // 动态位宽的减法可能触发长度错误。只接受同宽、非空的固定宽度操作数。
+                Op::Bvsub => {
+                    let width = |arg: &Exp<Name>| match arg {
+                        Exp::Bits(bits) => Some(bits.len()),
+                        Exp::Id(name) => match slots.get(name) {
+                            Some(LocalSlot::FixedBits(width)) => Some(*width),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    matches!(args.as_slice(), [a, b] if width(a).is_some_and(|w| w > 0 && Some(w) == width(b)))
+                }
+                _ => false,
+            };
+            total && args.iter().all(|arg| total_expression(arg, slots))
+        }
+        _ => false,
+    }
+}
+
+/// 入口缺项表示没有局部绑定，Uninit 表示已建槽但尚未赋值。汇合仅保留所有来边
+/// 共有的事实。按指令位置先合并前向来边，避免每条来边都重新遍历整个后缀。
+/// 只有入口和回边目标需要在处理后保留状态，以便再次到达时判定是否已收敛。
+pub(super) fn local_effects<B: BV>(
+    body: &[Instr<Name, B>],
+    cfg: &RegionCfg,
+    shared: &SharedState<B>,
+    region: Option<&Region>,
+    entry: HashMap<Name, LocalSlot>,
+    bounded_access: Option<usize>,
+) -> (Effect, bool) {
+    if body.is_empty() {
+        return (Effect::Pure, false);
+    }
+    let start = region.map_or(0, |r| r.branch_pc);
+    let mut pending = std::collections::BTreeSet::from([start]);
+    let mut inputs = HashMap::from([(start, entry)]);
+    let mut effect = Effect::Pure;
+    let mut total = true;
+    while let Some(pc) = pending.pop_first() {
+        let mut slots = if pc == start || cfg.predecessors(pc).any(|pred| pred >= pc) {
+            inputs[&pc].clone()
+        } else {
+            inputs.remove(&pc).unwrap()
+        };
+        #[cfg(test)]
+        LOCAL_VISITS.set(LOCAL_VISITS.get() + 1);
+        let instr = &body[pc];
+        // 无环区域入口的条件已由当前帧求值。回边会再次执行入口。
+        if !region.is_some_and(|r| pc == start && !r.has_back_edge) {
+            let (expressions, destination, implicit) = instruction_operands(instr);
+            let mut reads = HashSet::new();
+            reads.extend(implicit);
+            for exp in expressions {
+                exp.collect_ids(&mut reads);
+                total &= total_expression(exp, &slots);
+            }
+            for name in reads {
+                match slots.get(&name) {
+                    Some(slot) => total &= *slot != LocalSlot::Uninit,
+                    None if shared.type_info.enum_members.contains_key(&name)
+                        && !shared.registers.contains_key(&name) =>
+                    {
+                        ()
+                    }
+                    None => effect = effect.max(Effect::ReadsState),
+                }
+            }
+            if let Some(loc) = destination {
+                if !slots.contains_key(&loc.id()) || matches!(loc, Loc::Addr(_)) {
+                    effect = effect.max(Effect::WritesState);
+                }
+                if let Loc::Id(name) = loc {
+                    if let Some(slot) = slots.get_mut(name) {
+                        *slot = LocalSlot::Init;
+                    }
+                } else {
+                    total = false;
+                }
+            }
+            total &= match instr {
+                Instr::Decl(name, ..) => {
+                    slots.insert(*name, LocalSlot::Uninit);
+                    true
+                }
+                Instr::Init(name, ty, ..) => {
+                    slots.insert(*name, LocalSlot::initialized(ty));
+                    true
+                }
+                Instr::Copy(..) | Instr::Jump(..) | Instr::Goto(_) | Instr::End => true,
+                Instr::PrimopUnary(_, f, ..) => {
+                    matches!(effects::unary_effect_name(*f).as_deref(), Some("not" | "%i64->%i"))
+                }
+                Instr::PrimopBinary(_, f, ..) => {
+                    bounded_access == Some(pc)
+                        || std::ptr::fn_addr_eq(*f, primop::and_bool::<B> as primop::Binary<B>)
+                        || std::ptr::fn_addr_eq(*f, primop::or_bool::<B> as primop::Binary<B>)
+                }
+                Instr::Call(_, false, callee, ..) => {
+                    if shared.functions.contains_key(callee) {
+                        // 整函数摘要由调用图传播；局部出口只借用已收敛的非递归摘要。
+                        region.is_none_or(|r| {
+                            let summary = &shared.effect_summaries()[callee];
+                            !r.has_back_edge
+                                && summary.can_defer()
+                                && !shared.functions[callee]
+                                    .2
+                                    .iter()
+                                    .any(|i| matches!(i, Instr::Call(_, _, f, ..) if f == callee))
+                        })
+                    } else {
+                        shared.type_info.union_ctors.contains(callee)
+                    }
+                }
+                _ => false,
+            };
+        }
+        let next = cfg.successors(pc).filter_map(|(point, _)| match point {
+            RegionPoint::Instruction(next) if region.is_none_or(|r| next == start || r.nodes.contains(&next)) => {
+                Some(next)
+            }
+            _ => None,
+        });
+        let mut next = next.peekable();
+        while let Some(target) = next.next() {
+            if let Some(old) = inputs.get_mut(&target) {
+                let mut changed = false;
+                old.retain(|name, slot| {
+                    let Some(incoming) = slots.get(name) else {
+                        changed = true;
+                        return false;
+                    };
+                    if slot != incoming {
+                        let common = if matches!((*slot, *incoming), (LocalSlot::Uninit, _) | (_, LocalSlot::Uninit)) {
+                            LocalSlot::Uninit
+                        } else {
+                            LocalSlot::Init
+                        };
+                        changed |= *slot != common;
+                        *slot = common;
+                    }
+                    true
+                });
+                if changed {
+                    pending.insert(target);
+                }
+            } else {
+                pending.insert(target);
+                if next.peek().is_none() {
+                    inputs.insert(target, slots);
+                    break;
+                }
+                inputs.insert(target, slots.clone());
+            }
+        }
+    }
+    (effect, total)
 }
 
 /// 从格底 Pure 开始，按调用图的 SCC 逆拓扑序处理；分量内迭代到最小不动点。
@@ -161,17 +356,17 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
     graph.clear_edges();
     let mut summaries = HashMap::new();
     for (function, (params, _, body)) in &shared.functions {
-        let locals: HashSet<_> = params
-            .iter()
-            .map(|(name, _)| *name)
-            .chain([RETURN])
-            .chain(body.iter().filter_map(|instr| match instr {
-                Instr::Decl(name, ..) | Instr::Init(name, ..) => Some(*name),
-                _ => None,
-            }))
-            .collect();
         let mut summary = FunctionEffect {
             effect: Effect::Pure,
+            normal_body: !assumed.contains(function)
+                && body.iter().enumerate().all(|(pc, instr)| match instr {
+                    Instr::Exit(..) | Instr::Arbitrary | Instr::Monomorphize(..) => false,
+                    Instr::Jump(_, target, _) | Instr::Goto(target) => *target > pc,
+                    Instr::Call(_, _, callee, ..) if callee != function => {
+                        !non_returning.contains(callee) && terminating.get(callee) != Some(&false)
+                    }
+                    _ => true,
+                }),
             non_returning: non_returning.contains(function),
             reads_tracked: true,
             rejection: None,
@@ -189,6 +384,14 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
         );
         let branches = cfg.constant_branches(body, &constant_returns);
         cfg.retain_constant_branches(&branches);
+        let entry = params
+            .iter()
+            .map(|(name, ty)| (*name, LocalSlot::initialized(ty)))
+            .chain([(RETURN, LocalSlot::Uninit)])
+            .collect();
+        let (effect, total) = local_effects(body, &cfg, shared, None, entry, None);
+        summary.effect = effect;
+        summary.normal_body &= total;
         for pc in cfg.reachable_instructions() {
             let instr = &body[pc];
             if matches!(instr, Instr::Call(_, _, callee, _, _) if non_returning.contains(callee)) {
@@ -204,45 +407,12 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
             } else {
                 instruction_effect(*function, pc, instr, shared, &HashMap::new())
             };
-            let mut reads = HashSet::new();
-            let mut destination = None;
-            match instr {
-                Instr::Copy(loc, exp, _) => {
-                    destination = Some(loc);
-                    exp.collect_ids(&mut reads);
-                }
-                Instr::Init(_, _, exp, _) | Instr::Jump(exp, _, _) => exp.collect_ids(&mut reads),
-                Instr::PrimopUnary(loc, _, exp, _) => {
-                    destination = Some(loc);
-                    exp.collect_ids(&mut reads);
-                }
-                Instr::PrimopBinary(loc, _, a, b, _) => {
-                    destination = Some(loc);
-                    a.collect_ids(&mut reads);
-                    b.collect_ids(&mut reads);
-                }
-                Instr::PrimopVariadic(loc, _, args, _) | Instr::Call(loc, _, _, args, _) => {
-                    destination = Some(loc);
-                    for arg in args {
-                        arg.collect_ids(&mut reads);
-                    }
-                }
-                Instr::PrimopReset(loc, ..) => destination = Some(loc),
-                Instr::Monomorphize(name, ..) => {
-                    reads.insert(*name);
-                }
-                _ => (),
-            }
-            if reads.iter().any(|name| !locals.contains(name) && !shared.type_info.enum_members.contains_key(name)) {
-                effect = effect.max(Effect::ReadsState);
-            }
-            if matches!(instr, Instr::Call(_, _, WRITE_REGISTER_FROM_VECTOR, _, _))
-                || destination.map_or(false, |loc| !locals.contains(&loc.id()) || matches!(loc, Loc::Addr(_)))
-            {
+            if matches!(instr, Instr::Call(_, _, WRITE_REGISTER_FROM_VECTOR, _, _)) {
                 effect = effect.max(Effect::WritesState);
             }
             summary.join(FunctionEffect {
                 effect,
+                normal_body: true,
                 non_returning: false,
                 reads_tracked,
                 rejection,

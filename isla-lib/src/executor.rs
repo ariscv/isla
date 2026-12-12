@@ -3078,7 +3078,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         // 有限额时先核对两侧确实可行，随后只登记一次普通分叉。
                         let defer_feasibility = !tracks_policy_forks
                             && (deferred_comparison
-                                || region_merge::defer_joined_ctor_branch(
+                                || region_merge::defer_region_branch(
                                     v,
                                     frame,
                                     task_state,
