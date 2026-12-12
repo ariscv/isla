@@ -2948,7 +2948,14 @@ unsafe fn copy_model(ctx: &Context, source: Z3_model) -> ModelCopy<'_> {
 }
 pub(super) fn verify_query_formulas(ctx: &Context, query: Z3_solver, formulas: &[Ast<'_>]) -> Vec<bool> {
     unsafe {
-        let model = copy_query_model(ctx, query);
+        let source = query_model(ctx, query);
+        verify_model_formulas(ctx, source.model, formulas)
+    }
+}
+
+pub(super) unsafe fn verify_model_formulas(ctx: &Context, source: Z3_model, formulas: &[Ast<'_>]) -> Vec<bool> {
+    unsafe {
+        let model = copy_model(ctx, source);
         formulas.iter().map(|formula| evaluate_bool(ctx, model.model, formula.z3_ast, true) == Some(true)).collect()
     }
 }

@@ -114,14 +114,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         );
                         return Ok(Z3_L_FALSE);
                     }
-                    let core: ahash::AHashSet<Z3_ast> = unsafe {
-                        let vector = Z3_solver_get_unsat_core(z3, z3_solver);
-                        Z3_ast_vector_inc_ref(z3, vector);
-                        let set =
-                            (0..Z3_ast_vector_size(z3, vector)).map(|i| Z3_ast_vector_get(z3, vector, i)).collect();
-                        Z3_ast_vector_dec_ref(z3, vector);
-                        set
-                    };
+                    let core = unsafe { query::assumption_core(z3, z3_solver) };
                     let before = lock_eqs.len();
                     lock_eqs.retain(|eq| !core.contains(&eq.z3_ast));
                     if lock_eqs.len() == before {

@@ -664,6 +664,68 @@ pub(super) fn check_and_report(
     result
 }
 
+#[cfg(feature = "smt-thread-interrupt")]
+fn probe_timeout(
+    operation: SmtOperation,
+    source: SourceLoc,
+    context: Z3_context,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+    wall: Duration,
+    limit: Duration,
+) -> SmtError {
+    let mut printed = None;
+    super::timeout_report::report_timeout(operation, source, limit, wall, || {
+        let text = unsafe { super::dump::native_solver_smt2(context, solver, assumptions) };
+        printed = Some(text.clone());
+        (text, check_stats(context, solver, assumptions.len()))
+    });
+    let snapshot = match printed {
+        Some(text) => super::dump::NativeProbeDump::from_text(text),
+        None => unsafe { super::dump::NativeProbeDump::from_solver(context, solver, assumptions) },
+    };
+    let dump = Arc::new(TimeoutSmtDump::new(Arc::new(snapshot)));
+    timeout_error(operation, source, wall, limit, dump)
+}
+
+/// 守卫预处理与后续探针共用逻辑查询的截止时间。只在中断时装配导出用的断言。
+pub(super) fn preprocess<T>(context: Z3_context, terms: &[Z3_ast], apply: impl FnOnce() -> T) -> Result<T, SmtError> {
+    let Some(deadline) = query_deadline() else {
+        return program_call(context, apply).ok_or(SmtError::ProgramStopped);
+    };
+    let operation = SmtOperation::CheckSat;
+    let source = deadline.source;
+    match timed_call(
+        context,
+        operation,
+        source,
+        Some(deadline),
+        None,
+        || Some((terms.len().try_into().unwrap(), 0)),
+        apply,
+    )
+    .0
+    {
+        Ok(result) => Ok(result),
+        Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
+        Err(Z3TimeoutError::Interrupted(limit)) => {
+            #[cfg(feature = "smt-thread-interrupt")]
+            unsafe {
+                let wall = deadline.started.elapsed();
+                let solver = super::new_z3_solver(context, c"skip", None);
+                for &term in terms {
+                    z3_sys::Z3_solver_assert(context, solver, term);
+                }
+                let error = probe_timeout(operation, source, context, solver, &[], wall, limit);
+                z3_sys::Z3_solver_dec_ref(context, solver);
+                Err(error)
+            }
+            #[cfg(not(feature = "smt-thread-interrupt"))]
+            panic!("直接调用的守卫预处理返回了线程中断，限时 {limit:?}")
+        }
+    }
+}
+
 pub(super) fn check_probe(
     operation: SmtOperation,
     source: SourceLoc,
@@ -689,18 +751,7 @@ pub(super) fn check_probe(
             #[cfg(feature = "smt-thread-interrupt")]
             {
                 let wall = deadline.map_or(elapsed, |deadline| deadline.started.elapsed());
-                let mut printed = None;
-                super::timeout_report::report_timeout(operation, source, limit, wall, || {
-                    let text = unsafe { super::dump::native_solver_smt2(context, solver, assumptions) };
-                    printed = Some(text.clone());
-                    (text, check_stats(context, solver, assumptions.len()))
-                });
-                let snapshot = match printed {
-                    Some(text) => super::dump::NativeProbeDump::from_text(text),
-                    None => unsafe { super::dump::NativeProbeDump::from_solver(context, solver, assumptions) },
-                };
-                let dump = Arc::new(TimeoutSmtDump::new(Arc::new(snapshot)));
-                Err(timeout_error(operation, source, wall, limit, dump))
+                Err(probe_timeout(operation, source, context, solver, assumptions, wall, limit))
             }
             #[cfg(not(feature = "smt-thread-interrupt"))]
             {

@@ -115,7 +115,7 @@ impl Drop for Goal {
     }
 }
 
-struct Applied(Z3_context, Z3_apply_result);
+pub(super) struct Applied(Z3_context, pub(super) Z3_apply_result);
 impl Drop for Applied {
     fn drop(&mut self) {
         unsafe { Z3_apply_result_dec_ref(self.0, self.1) };
@@ -123,7 +123,7 @@ impl Drop for Applied {
 }
 
 impl Applied {
-    unsafe fn apply(ctx: Z3_context, pipeline: Z3_tactic, goal: Z3_goal) -> Option<Self> {
+    pub(super) unsafe fn apply(ctx: Z3_context, pipeline: Z3_tactic, goal: Z3_goal) -> Option<Self> {
         let result = Z3_tactic_apply(ctx, pipeline, goal);
         if result.is_null() {
             return None;

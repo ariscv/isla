@@ -1,4 +1,7 @@
 //! 查询资源边界：事务内复用完整约束前缀，事务外保留既有策略及显式增量范围。
+mod field_slice;
+mod guard_cut;
+
 use super::*;
 use crate::executor::program_control::{self, stopping, StopListener};
 use crate::smt::finite_domain::singleton::DivisorDomains;
@@ -242,6 +245,21 @@ struct SatLoweringFragment<'ctx> {
     string_constants: ahash::AHashSet<Z3_ast>,
 }
 
+impl SatLoweringFragment<'_> {
+    unsafe fn fresh_const(&self, z3: Z3_context, sort: Z3_sort) -> Result<Z3_ast, SmtError> {
+        loop {
+            let constant = Z3_mk_fresh_const(z3, ptr::null(), sort);
+            // Z3 可复用同名同排序的字符串常量。AST 相同即表示声明冲突。
+            if !self.string_constants.contains(&constant) {
+                break Ok(constant);
+            }
+            if stopping() {
+                break Err(SmtError::ProgramStopped);
+            }
+        }
+    }
+}
+
 /// 识别可降低的完整公式，记录有限枚举排序、自由数组读索引及配对数。
 unsafe fn sat_lowering_fragment<'ctx>(
     context: &'ctx Context,
@@ -401,16 +419,6 @@ impl<'ctx> EnumLowering<'ctx> {
         }
         lowered.terms.reserve(fragment.nodes);
         let z3 = ctx.z3_ctx;
-        let fresh_const = |sort| loop {
-            let constant = Z3_mk_fresh_const(z3, ptr::null(), sort);
-            // Z3 可复用同名同排序的字符串常量。AST 相同即表示声明冲突。
-            if !fragment.string_constants.contains(&constant) {
-                break Ok(constant);
-            }
-            if stopping() {
-                break Err(SmtError::ProgramStopped);
-            }
-        };
         let mut encodings = ahash::AHashMap::new();
         let mut members = ahash::AHashMap::new();
         for &sort in &fragment.enums {
@@ -481,7 +489,7 @@ impl<'ctx> EnumLowering<'ctx> {
                         Z3_mk_unsigned_int64(z3, u64::from(member), encoding.unwrap().bitvector_sort.z3_sort)
                     }
                     decl_kind::UNINTERPRETED if encoding.is_some() => {
-                        fresh_const(encoding.unwrap().bitvector_sort.z3_sort)?
+                        fragment.fresh_const(z3, encoding.unwrap().bitvector_sort.z3_sort)?
                     }
                     decl_kind::UNINTERPRETED if rewrite::sort_kind_raw(z3, sort) == SortKind::Array as u32 => {
                         let domain = Z3_get_array_sort_domain(z3, sort);
@@ -491,7 +499,7 @@ impl<'ctx> EnumLowering<'ctx> {
                             node
                         } else {
                             let bv_array = Z3_mk_array_sort(z3, bv_domain, bv_range);
-                            fresh_const(bv_array)?
+                            fragment.fresh_const(z3, bv_array)?
                         }
                     }
                     decl_kind::DT_IS | decl_kind::DT_RECOGNISER => {
@@ -642,10 +650,10 @@ pub(super) unsafe fn visit_flattened_connective(
     (!stopping()).then_some(())
 }
 
-unsafe fn sat_pipeline(ctx: Z3_context, pairs: u64, backend: Z3Backend) -> Z3_tactic {
+unsafe fn sat_pipeline(ctx: Z3_context, pairs: u64, steps: impl IntoIterator<Item = &'static CStr>) -> Z3_tactic {
     let mut pipeline = Z3_mk_tactic(ctx, c"simplify".as_ptr());
     Z3_tactic_inc_ref(ctx, pipeline);
-    for name in sat_lowering_tactic_names(backend) {
+    for name in steps {
         let mut step = Z3_mk_tactic(ctx, name.as_ptr());
         Z3_tactic_inc_ref(ctx, step);
         if name == c"simplify" {
@@ -749,8 +757,18 @@ pub(super) struct QuerySolver<'ctx> {
     sat_model: Option<SatLoweringModel<'ctx>>,
 }
 
+/// 假设由调用方保活。只读取最近一次临时假设检查得到的不可满足核。
+pub(super) unsafe fn assumption_core(z3: Z3_context, solver: Z3_solver) -> ahash::AHashSet<Z3_ast> {
+    let vector = Z3_solver_get_unsat_core(z3, solver);
+    Z3_ast_vector_inc_ref(z3, vector);
+    let set = (0..Z3_ast_vector_size(z3, vector)).map(|i| Z3_ast_vector_get(z3, vector, i)).collect();
+    Z3_ast_vector_dec_ref(z3, vector);
+    set
+}
+
 pub(super) enum FlatQuery<'ctx> {
     VerifiedSat,
+    ProvenUnsat,
     Complete(QuerySolver<'ctx>),
 }
 
@@ -860,7 +878,7 @@ pub(super) struct ResourceBudget {
 impl<'ctx> QuerySolver<'ctx> {
     unsafe fn lowered(ctx: &'ctx Context, pairs: u64, backend: Z3Backend, seed: Option<u32>) -> Self {
         let z3 = ctx.z3_ctx;
-        let pipeline = sat_pipeline(z3, pairs, backend);
+        let pipeline = sat_pipeline(z3, pairs, sat_lowering_tactic_names(backend));
         let (z3_solver, lowering) = if backend == Z3Backend::Z3 {
             let solver = Z3_mk_solver_from_tactic(z3, pipeline);
             Z3_solver_inc_ref(z3, solver);
@@ -1134,7 +1152,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Ok(query)
     }
 
-    /// 为大前缀首查准备无作用域求解器。只有通过原式核验的试片可以交付 Sat。
+    /// 为大前缀首查准备无作用域求解器。加强式须核验原式见证，放宽式只交付不可满足结论。
     pub(super) fn flat_query(
         &mut self,
         assumptions: &[Z3_ast],
@@ -1191,11 +1209,58 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
 
         // Context 自带的预算优先。试片和完整检查使用同一个查询截止时间。
-        if matches!(mode, FlatQueryMode::AllowSlices)
-            && self.ctx.config.rlimit.is_none()
-            && self.ctx.config.native_timeout.is_none()
-        {
-            let slice = {
+        if self.ctx.config.rlimit.is_none() && self.ctx.config.native_timeout.is_none() {
+            let verified_slice = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
+                let result = query.check_probe(SmtOperation::CheckSat, info, &[])?;
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                if result != Z3_L_TRUE {
+                    return Ok(false);
+                }
+                solver.record_check_result_with(
+                    &Sat,
+                    || query.model(),
+                    |model| unsafe {
+                        sat_model.prepare(query.ctx, model)?;
+                        let verified =
+                            witness_shadow::verify_complete_query(query.ctx, model, &complete, original_target);
+                        if stopping() {
+                            return Err(SmtError::ProgramStopped);
+                        }
+                        if let Some(error) = z3_timeout::verification_error() {
+                            return Err(error);
+                        }
+                        Ok(verified)
+                    },
+                )
+            };
+            // 相同位域的自由输入先试取相等的值。附加等式仅存在于独立试片内。
+            let (fields, comparisons) = unsafe { field_slice::equalities(self.ctx, &complete)? };
+            if !fields.is_empty() {
+                let query = unsafe { self.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
+                for eq in fields {
+                    unsafe { Z3_solver_assert(ctx, query.z3_solver, eq.z3_ast) };
+                }
+                if verified_slice(self, &query)? {
+                    return Ok(Some(FlatQuery::VerifiedSat));
+                }
+                drop(query);
+                // 反证只读取原始前提及枚举编码的界，不能复用加强试片中的附加等式。
+                let original = unsafe {
+                    let terms: Vec<_> = complete
+                        .iter()
+                        .map(|&a| lowering.term(a))
+                        .chain(lowering.bounds.iter().map(|a| a.z3_ast))
+                        .collect();
+                    guard_cut::preprocess(self.ctx, &fragment, &terms)?
+                };
+                if unsafe { guard_cut::proves_unsat(self, &fragment, &original, comparisons, info)? } {
+                    self.record_check_result(&Unsat, self.z3_solver);
+                    return Ok(Some(FlatQuery::ProvenUnsat));
+                }
+            }
+            let slice = if matches!(mode, FlatQueryMode::AllowSlices) {
                 let _setup = WorkTimer::start(WorkKind::QuerySetup);
                 let mut conjuncts =
                     unsafe { flatten_connective(ctx, &complete, decl_kind::AND) }.ok_or(SmtError::ProgramStopped)?;
@@ -1222,6 +1287,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 } else {
                     None
                 }
+            } else {
+                None
             };
             if let Some((conjuncts, arms)) = slice {
                 let global_timeout_ms = z3_global_timeout_ms();
@@ -1239,30 +1306,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         unsafe { self.build_sat_lowering_query(&fragment, &lowering, &conjuncts, Some(arm))? }
                     };
                     query.set_timeout_ms(remaining.min(u128::from(global_timeout_ms.min(SLICE_TIMEOUT_MS))) as u32);
-                    let result = query.check_probe(SmtOperation::CheckSat, info, &[]);
-                    if stopping() {
-                        return Err(SmtError::ProgramStopped);
-                    }
-                    if result? == Z3_L_TRUE {
-                        let verified = self.record_check_result_with(
-                            &Sat,
-                            || query.model(),
-                            |model| unsafe {
-                                sat_model.prepare(query.ctx, model)?;
-                                let verified =
-                                    witness_shadow::verify_complete_query(query.ctx, model, &complete, original_target);
-                                if stopping() {
-                                    return Err(SmtError::ProgramStopped);
-                                }
-                                if let Some(error) = z3_timeout::verification_error() {
-                                    return Err(error);
-                                }
-                                Ok(verified)
-                            },
-                        )?;
-                        if verified {
-                            return Ok(Some(FlatQuery::VerifiedSat));
-                        }
+                    if verified_slice(self, &query)? {
+                        return Ok(Some(FlatQuery::VerifiedSat));
                     }
                 }
             }
@@ -1914,9 +1959,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn backends_restore_all_assertions_and_prove_unsat() {
-        let name = "smt::query::tests::backends_restore_all_assertions_and_prove_unsat";
+    fn backend_child(name: &str) -> bool {
         let Ok(backend) = std::env::var("ISLA_TEST_BACKEND") else {
             for backend in ["cadical", "kissat", "z3"] {
                 assert!(std::process::Command::new(std::env::current_exe().unwrap())
@@ -1926,9 +1969,19 @@ mod tests {
                     .unwrap()
                     .success());
             }
-            return;
+            return false;
         };
         configure_solver(Tactic::Default, backend.parse().unwrap());
+        true
+    }
+
+    #[test]
+    fn backends_restore_all_assertions_and_prove_unsat() {
+        let name = "smt::query::tests::backends_restore_all_assertions_and_prove_unsat";
+        if !backend_child(name) {
+            return;
+        }
+        let backend = SMT_CONFIG.get().unwrap().backend;
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
         for (input, variables) in [
@@ -1948,7 +2001,7 @@ mod tests {
                 let formula = parse_assertion(&ctx, input);
                 let query = lower_assertion(&solver, &formula);
                 assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()), Ok(Z3_L_TRUE));
-                if backend != "z3" {
+                if backend != Z3Backend::Z3 {
                     assert_eq!(query.lowering.as_ref().unwrap().variables.get(), variables);
                 }
                 query.record_result(&mut solver, &Sat).unwrap();
@@ -1968,7 +2021,7 @@ mod tests {
             );
             let query = lower_assertion(&solver, &formula);
             assert_eq!(query.check_lowered(SmtOperation::CheckSatAssuming, &[], SourceLoc::unknown()), Ok(Z3_L_FALSE));
-            if backend != "z3" {
+            if backend != Z3Backend::Z3 {
                 let lowering = query.lowering.as_ref().unwrap();
                 assert_eq!(lowering.variables.get(), 106);
                 assert!(lowering.model.borrow().is_none());
@@ -2034,6 +2087,177 @@ mod tests {
         let text = std::fs::read_to_string(&files[0]).unwrap();
         assert!(text.contains("bvmul") && text.contains("(check-sat)"));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(feature = "smt-thread-interrupt")]
+    #[test]
+    fn guard_cut_preprocessing_obeys_expired_deadline_and_stop() {
+        if !backend_child("smt::query::tests::guard_cut_preprocessing_obeys_expired_deadline_and_stop") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let term = Ast::mk_bool(&ctx, false);
+        let terms = [term.z3_ast];
+        unsafe {
+            let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
+            let run = || guard_cut::preprocess(&ctx, &fragment, &terms);
+            program_control::stop_after_checks(0, || assert!(matches!(run(), Err(SmtError::ProgramStopped))));
+            z3_timeout::with_query_deadline(
+                z3_timeout::QueryDeadline::new(Instant::now(), Duration::ZERO, info),
+                || {
+                    assert!(matches!(run(), Err(SmtError::Z3Timeout(_))));
+                },
+            );
+            assert_eq!(run().unwrap().get_bool_value(), Some(false));
+        }
+    }
+
+    #[test]
+    fn guard_cut_reuses_only_sort_preserving_renamings_of_complete_local_checks() {
+        if !backend_child("smt::query::tests::guard_cut_reuses_only_sort_preserving_renamings_of_complete_local_checks")
+        {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        // 两个对称局部问题只有变量名和析取顺序不同。颠倒比较方向后，第二个守卫有反例。
+        for (comparison, expected, checks) in [("(bvule u v)", true, 2), ("(bvule v u)", false, 3)] {
+            let text = CString::new(format!(
+                "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                 (declare-const u (_ BitVec 8)) (declare-const v (_ BitVec 8))
+                 (declare-const z (_ BitVec 8)) (declare-const a Bool) (declare-const b Bool)
+                 (assert (let ((g (or (bvule x y) a)) (h (or b {comparison})))
+                    (and (bvule x y) (bvule u v) (not a) (not b)
+                        (or (not g) (not h)) (or (and g h) (bvule z x)))))"
+            ))
+            .unwrap();
+            unsafe {
+                let root = parse_assertion(&ctx, &text);
+                let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                let solver = Solver::<B64>::new(&ctx);
+                let (_, comparisons) = field_slice::equalities(&ctx, &[root.z3_ast]).unwrap();
+                let original = solver.query_from_assertions(&[root.z3_ast]);
+                assert_eq!(
+                    Z3_solver_check(ctx.z3_ctx, original.z3_solver),
+                    if expected { Z3_L_FALSE } else { Z3_L_TRUE }
+                );
+                let before = z3_timeout::test_query_count();
+                assert_eq!(
+                    guard_cut::proves_unsat(&solver, &fragment, &root, comparisons, SourceLoc::unknown()).unwrap(),
+                    expected
+                );
+                assert_eq!(z3_timeout::test_query_count() - before, checks);
+            }
+        }
+    }
+
+    #[test]
+    fn guard_cut_checks_every_required_assumption_in_its_own_neighborhood() {
+        if !backend_child("smt::query::tests::guard_cut_checks_every_required_assumption_in_its_own_neighborhood") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        // 核中必须同时有 g 和 h。第三个守卫 k 的真值不受约束，不得为它要求证明。
+        for (fact, expected) in [("(bvule u v)", true), ("(bvule v u)", false)] {
+            let text = CString::new(format!(
+                "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                 (declare-const u (_ BitVec 8)) (declare-const v (_ BitVec 8))
+                 (declare-const w (_ BitVec 8)) (declare-const z (_ BitVec 8))
+                 (declare-const a Bool) (declare-const b Bool)
+                 (assert (let ((g (or (bvule x y) a)) (h (or (bvule u v) b)) (k (or (bvule w y) b)))
+                    (and (bvule x y) {fact} (bvule y w) (not a) (not b)
+                        (or (not g) (not h))
+                        (or (and g h k) (bvule z x))
+                        (or (not k) (bvule z u)))))"
+            ))
+            .unwrap();
+            unsafe {
+                let root = parse_assertion(&ctx, &text);
+                let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                let solver = Solver::<B64>::new(&ctx);
+                let (_, comparisons) = field_slice::equalities(&ctx, &[root.z3_ast]).unwrap();
+                let original = solver.query_from_assertions(&[root.z3_ast]);
+                assert_eq!(
+                    Z3_solver_check(ctx.z3_ctx, original.z3_solver),
+                    if expected { Z3_L_FALSE } else { Z3_L_TRUE }
+                );
+                assert_eq!(comparisons, if expected { 6 } else { 7 });
+                // 原始输入只有一个直接的无符号小于等于，其余比较可由预处理产生。
+                // 两种输入统计都必须允许证明同一个已展开的图。
+                for input_count in [comparisons, 1] {
+                    let before = z3_timeout::test_query_count();
+                    assert_eq!(
+                        guard_cut::proves_unsat(&solver, &fragment, &root, input_count, SourceLoc::unknown()).unwrap(),
+                        expected
+                    );
+                    if expected {
+                        assert_eq!(z3_timeout::test_query_count() - before, 3);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guard_cut_only_proves_contradictions_under_the_local_premises() {
+        if !backend_child("smt::query::tests::guard_cut_only_proves_contradictions_under_the_local_premises") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        // 同一个守卫既有肯定使用，也有否定使用。局部可满足模型只能用于猜测极性。
+        for (layered, costly, folded) in
+            [(false, false, false), (true, false, false), (true, true, false), (true, true, true)]
+        {
+            let costly_fact = if costly { "(bvule w x)" } else { "" };
+            // 投影会移除整个条件值。代价基准必须包含该值内部的比较。
+            let extra = if folded {
+                "(= (ite g (ite (bvule y x) #x01 #x00) #x01) w) (or (not g) (bvule z x))"
+            } else if layered {
+                "(= (ite g #x00 #x01) w) (or (not g) (bvule z x))"
+            } else {
+                ""
+            };
+            let skip = !layered || (costly && !folded);
+            for (premise, expected) in [
+                ("(and (= x #x01) (= y #x02))", true),
+                ("(and (= x #x02) (= y #x01))", false),
+                ("(distinct x y)", false),
+            ] {
+                let text = CString::new(format!(
+                    "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                    (declare-const a Bool) (declare-const b Bool)
+                    (declare-const z (_ BitVec 8)) (declare-const w (_ BitVec 8))
+                    (assert (let ((g (or (bvule x y) b)) (h (or (bvule x y) a)))
+                        (and {premise} {extra} {costly_fact} (not a) (not b)
+                            (or (and g a) (and (not g) (not a)))
+                            (or (and h b) (and (not h) (not b))))))"
+                ))
+                .unwrap();
+                unsafe {
+                    let root = parse_assertion(&ctx, &text);
+                    let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                    let solver = Solver::<B64>::new(&ctx);
+                    let (_, comparisons) = field_slice::equalities(&ctx, &[root.z3_ast]).unwrap();
+                    let before = z3_timeout::test_query_count();
+                    assert_eq!(
+                        guard_cut::proves_unsat(&solver, &fragment, &root, comparisons, SourceLoc::unknown()).unwrap(),
+                        expected && !skip
+                    );
+                    if skip {
+                        assert_eq!(z3_timeout::test_query_count(), before);
+                    } else if premise == "(distinct x y)" {
+                        // 一个反例同时排除两个猜测，局部检查只携带本轮的反面假设。
+                        assert_eq!(z3_timeout::last_solver_query().1, 1);
+                        assert_eq!(z3_timeout::test_query_count() - before, 2);
+                    }
+                    let original = solver.query_from_assertions(&[root.z3_ast]);
+                    assert_eq!(
+                        Z3_solver_check(ctx.z3_ctx, original.z3_solver),
+                        if expected { Z3_L_FALSE } else { Z3_L_TRUE }
+                    );
+                }
+            }
+        }
     }
 
     #[test]
