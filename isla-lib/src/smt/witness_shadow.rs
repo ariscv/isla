@@ -2899,9 +2899,9 @@ impl Drop for LocalSolver<'_> {
         }
     }
 }
-struct ModelCopy<'ctx> {
-    ctx: &'ctx Context,
-    model: Z3_model,
+pub(super) struct ModelCopy<'ctx> {
+    pub(super) ctx: &'ctx Context,
+    pub(super) model: Z3_model,
 }
 impl Drop for ModelCopy<'_> {
     fn drop(&mut self) {

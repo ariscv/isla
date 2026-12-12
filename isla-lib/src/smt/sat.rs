@@ -1,0 +1,489 @@
+//! 进程内 SAT 后端。所有原生对象只在创建它们的查询线程上使用。
+use super::*;
+use crate::executor::program_control::stopping;
+use std::ffi::{c_char, c_int, c_void};
+use witness_shadow::ModelCopy;
+
+type Handle = *mut c_void;
+type Terminate = unsafe extern "C" fn(Handle) -> c_int;
+
+extern "C" {
+    fn ccadical_init() -> Handle;
+    fn ccadical_release(s: Handle);
+    fn ccadical_add(s: Handle, lit: c_int);
+    fn ccadical_set_option(s: Handle, name: *const c_char, value: c_int);
+    fn ccadical_set_terminate(s: Handle, state: Handle, callback: Terminate);
+    fn ccadical_solve(s: Handle) -> c_int;
+    fn ccadical_val(s: Handle, lit: c_int) -> c_int;
+    fn kissat_init() -> Handle;
+    fn kissat_release(s: Handle);
+    fn kissat_add(s: Handle, lit: c_int);
+    fn kissat_set_option(s: Handle, name: *const c_char, value: c_int) -> c_int;
+    fn kissat_set_terminate(s: Handle, state: Handle, callback: Terminate);
+    fn kissat_solve(s: Handle) -> c_int;
+    fn kissat_value(s: Handle, lit: c_int) -> c_int;
+}
+
+#[cfg(all(test, feature = "smt-thread-interrupt"))]
+thread_local! {
+    pub(super) static TEST_WAIT_FOR_DEADLINE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn interrupted(until: Option<Instant>) -> bool {
+    stopping() || until.is_some_and(|end| Instant::now() >= end)
+}
+
+unsafe extern "C" fn terminate(state: Handle) -> c_int {
+    let until = *state.cast::<Option<Instant>>();
+    #[cfg(all(test, feature = "smt-thread-interrupt"))]
+    if TEST_WAIT_FOR_DEADLINE.replace(false) {
+        std::thread::sleep(until.unwrap().saturating_duration_since(Instant::now()));
+    }
+    interrupted(until).into()
+}
+
+struct Native<'a> {
+    handle: Handle,
+    add: unsafe extern "C" fn(Handle, c_int),
+    solve: unsafe extern "C" fn(Handle) -> c_int,
+    value: unsafe extern "C" fn(Handle, c_int) -> c_int,
+    release: unsafe extern "C" fn(Handle),
+    // 回调状态的生命周期覆盖求解和释放。
+    until: &'a Option<Instant>,
+}
+
+impl<'a> Native<'a> {
+    fn new(backend: Z3Backend, seed: Option<u32>, until: &'a Option<Instant>) -> Self {
+        let state = ptr::from_ref(until).cast_mut().cast();
+        let seed = (seed.unwrap_or(0) % 2_000_000_001) as i32;
+        unsafe {
+            match backend {
+                Z3Backend::Cadical => {
+                    let handle = ccadical_init();
+                    assert!(!handle.is_null());
+                    let solver = Self {
+                        handle,
+                        add: ccadical_add,
+                        solve: ccadical_solve,
+                        value: ccadical_val,
+                        release: ccadical_release,
+                        until,
+                    };
+                    ccadical_set_option(handle, c"seed".as_ptr(), seed);
+                    ccadical_set_option(handle, c"quiet".as_ptr(), 1);
+                    ccadical_set_terminate(handle, state, terminate);
+                    solver
+                }
+                Z3Backend::Kissat => {
+                    let handle = kissat_init();
+                    assert!(!handle.is_null());
+                    let solver = Self {
+                        handle,
+                        add: kissat_add,
+                        solve: kissat_solve,
+                        value: kissat_value,
+                        release: kissat_release,
+                        until,
+                    };
+                    kissat_set_option(handle, c"seed".as_ptr(), seed);
+                    kissat_set_option(handle, c"quiet".as_ptr(), 1);
+                    kissat_set_terminate(handle, state, terminate);
+                    solver
+                }
+                Z3Backend::Z3 => unreachable!("Z3 使用原生 sat 策略"),
+            }
+        }
+    }
+}
+
+impl Drop for Native<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.handle) };
+    }
+}
+
+struct Goal(Z3_context, Z3_goal);
+impl Goal {
+    unsafe fn retain(ctx: Z3_context, goal: Z3_goal) -> Self {
+        Z3_goal_inc_ref(ctx, goal);
+        Self(ctx, goal)
+    }
+}
+impl Drop for Goal {
+    fn drop(&mut self) {
+        unsafe { Z3_goal_dec_ref(self.0, self.1) };
+    }
+}
+
+struct Applied(Z3_context, Z3_apply_result);
+impl Drop for Applied {
+    fn drop(&mut self) {
+        unsafe { Z3_apply_result_dec_ref(self.0, self.1) };
+    }
+}
+
+impl Applied {
+    unsafe fn apply(ctx: Z3_context, pipeline: Z3_tactic, goal: Z3_goal) -> Option<Self> {
+        let result = Z3_tactic_apply(ctx, pipeline, goal);
+        if result.is_null() {
+            return None;
+        }
+        Z3_apply_result_inc_ref(ctx, result);
+        Some(Self(ctx, result))
+    }
+}
+
+// 官方 Z3 5.4 的 Z3_tactic_apply_ex 会拒绝本策略链的 rlimit 和 timeout 参数，
+// 且只有 solver_check 会安装 scoped_rlimit。用同一 Context 的空求解器提供资源作用域，
+// 在其最终检查回调内同步执行策略。空求解器从不接收查询断言，CNF 仍由原生后端求解。
+struct LimitedApply {
+    ctx: Z3_context,
+    pipeline: Z3_tactic,
+    goal: Z3_goal,
+    invoked: bool,
+    result: Option<Applied>,
+}
+
+impl LimitedApply {
+    unsafe fn run(mut self, limit: u32) -> Option<Applied> {
+        // z3-sys 0.5 尚未声明用户传播器接口。
+        extern "C" {
+            fn Z3_solver_propagate_init(
+                ctx: Z3_context,
+                solver: Z3_solver,
+                state: Handle,
+                push: unsafe extern "C" fn(Handle, Handle),
+                pop: unsafe extern "C" fn(Handle, Handle, u32),
+                fresh: unsafe extern "C" fn(Handle, Z3_context) -> Handle,
+            );
+            fn Z3_solver_propagate_final(
+                ctx: Z3_context,
+                solver: Z3_solver,
+                check: unsafe extern "C" fn(Handle, Handle),
+            );
+        }
+        unsafe extern "C" fn push(_: Handle, _: Handle) {}
+        unsafe extern "C" fn pop(_: Handle, _: Handle, _: u32) {}
+        unsafe extern "C" fn fresh(_: Handle, _: Z3_context) -> Handle {
+            // 空的 simple solver 不应复制到其它 Context。
+            std::process::abort()
+        }
+        unsafe extern "C" fn check(state: Handle, _: Handle) {
+            let state = &mut *state.cast::<LimitedApply>();
+            // Z3 取消时可能再次调用最终检查。
+            if !state.invoked {
+                state.invoked = true;
+                state.result = Applied::apply(state.ctx, state.pipeline, state.goal);
+            }
+        }
+        unsafe extern "C" fn limited_error(ctx: Z3_context, code: ErrorCode) {
+            if code != ErrorCode::Exception
+                || CStr::from_ptr(Z3_get_error_msg(ctx, code)) != c"max. resource limit exceeded"
+            {
+                z3_error_handler(ctx, code);
+            }
+        }
+
+        let ctx = self.ctx;
+        let solver = Z3_mk_simple_solver(ctx);
+        Z3_solver_inc_ref(ctx, solver);
+        let params = Z3_mk_params(ctx);
+        Z3_params_inc_ref(ctx, params);
+        Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, c"rlimit".as_ptr()), limit);
+        // 统一由外层看门线程按共享截止时间取消，避免第二个计时器抢先触发。
+        Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, c"timeout".as_ptr()), u32::MAX);
+        Z3_solver_set_params(ctx, solver, params);
+        Z3_params_dec_ref(ctx, params);
+        Z3_solver_propagate_init(ctx, solver, ptr::from_mut(&mut self).cast(), push, pop, fresh);
+        Z3_solver_propagate_final(ctx, solver, check);
+        Z3_set_error_handler(ctx, Some(limited_error));
+        let status = Z3_solver_check(ctx, solver);
+        Z3_set_error_handler(ctx, Some(z3_error_handler));
+        Z3_solver_dec_ref(ctx, solver);
+        match status {
+            Z3_L_TRUE => self.result,
+            Z3_L_UNDEF => None,
+            _ => panic!("空求解器不应返回不可满足"),
+        }
+    }
+}
+
+pub(super) struct Lowering<'ctx> {
+    pub(super) ctx: &'ctx Context,
+    pipeline: Z3_tactic,
+    backend: Z3Backend,
+    seed: Option<u32>,
+    pub(super) reason: Cell<&'static str>,
+    pub(super) probe_timeout: Cell<Option<Duration>>,
+    pub(super) timeout: Cell<Option<Duration>>,
+    pub(super) model: RefCell<Option<ModelCopy<'ctx>>>,
+    #[cfg(test)]
+    pub(super) variables: Cell<usize>,
+}
+
+impl Drop for Lowering<'_> {
+    fn drop(&mut self) {
+        unsafe { Z3_tactic_dec_ref(self.ctx.z3_ctx, self.pipeline) };
+    }
+}
+
+impl<'ctx> Lowering<'ctx> {
+    // 接收流水线已有的引用。
+    pub(super) unsafe fn new(ctx: &'ctx Context, pipeline: Z3_tactic, backend: Z3Backend, seed: Option<u32>) -> Self {
+        Self {
+            ctx,
+            pipeline,
+            backend,
+            seed,
+            reason: Cell::new("unknown"),
+            probe_timeout: Cell::new(None),
+            timeout: Cell::new(None),
+            model: RefCell::new(None),
+            #[cfg(test)]
+            variables: Cell::new(0),
+        }
+    }
+
+    pub(super) unsafe fn check(&self, solver: Z3_solver, assumptions: &[Z3_ast], until: Option<Instant>) -> Z3_lbool {
+        let ctx = self.ctx.z3_ctx;
+        self.model.take();
+        self.reason.set("unknown");
+        let goal = Goal::retain(ctx, Z3_mk_goal(ctx, true, false, false));
+        let assertions = Z3_solver_get_assertions(ctx, solver);
+        Z3_ast_vector_inc_ref(ctx, assertions);
+        for i in 0..Z3_ast_vector_size(ctx, assertions) {
+            if i % 256 == 0 && interrupted(until) {
+                Z3_ast_vector_dec_ref(ctx, assertions);
+                return Z3_L_UNDEF;
+            }
+            Z3_goal_assert(ctx, goal.1, Z3_ast_vector_get(ctx, assertions, i));
+        }
+        Z3_ast_vector_dec_ref(ctx, assertions);
+        for (i, &term) in assumptions.iter().enumerate() {
+            if i % 256 == 0 && interrupted(until) {
+                return Z3_L_UNDEF;
+            }
+            Z3_goal_assert(ctx, goal.1, term);
+        }
+        if interrupted(until) {
+            return Z3_L_UNDEF;
+        }
+        let applied = if let Some(limit) = self.ctx.config.rlimit {
+            let before = proof_profile::resource_count(self.ctx, solver).unwrap_or(0);
+            let scope = LimitedApply { ctx, pipeline: self.pipeline, goal: goal.1, invoked: false, result: None };
+            let applied = scope.run(limit);
+            if applied.is_none() && !interrupted(until) {
+                let after = proof_profile::resource_count(self.ctx, solver).expect("缺少 Z3 资源计数");
+                assert!(after >= before + u64::from(limit), "Z3 预处理无故中断");
+                self.reason.set("max. resource limit exceeded");
+                return Z3_L_UNDEF;
+            }
+            applied
+        } else {
+            Applied::apply(ctx, self.pipeline, goal.1)
+        };
+        let Some(applied) = applied else {
+            assert!(interrupted(until), "Z3 降低失败");
+            return Z3_L_UNDEF;
+        };
+        for i in 0..Z3_apply_result_get_num_subgoals(ctx, applied.1) {
+            if interrupted(until) {
+                return Z3_L_UNDEF;
+            }
+            let subgoal = Goal::retain(ctx, Z3_apply_result_get_subgoal(ctx, applied.1, i));
+            assert_eq!(Z3_goal_precision(ctx, subgoal.1), GoalPrec::Precise);
+            if Z3_goal_is_decided_unsat(ctx, subgoal.1) {
+                continue;
+            }
+            let model = Z3_mk_model(ctx);
+            Z3_model_inc_ref(ctx, model);
+            let partial = ModelCopy { ctx: self.ctx, model };
+            if !Z3_goal_is_decided_sat(ctx, subgoal.1) {
+                let native = Native::new(self.backend, self.seed, &until);
+                match self.solve_cnf(&native, subgoal.1, partial.model) {
+                    Z3_L_FALSE => continue,
+                    Z3_L_TRUE => (),
+                    _ => return Z3_L_UNDEF,
+                }
+            }
+            // 官方 Z3 5.4 将模型转换器挂在各自的子目标上。
+            let model = Z3_goal_convert_model(ctx, subgoal.1, partial.model);
+            if model.is_null() {
+                assert!(interrupted(until), "Z3 无法恢复求解模型");
+                return Z3_L_UNDEF;
+            }
+            Z3_model_inc_ref(ctx, model);
+            self.model.replace(Some(ModelCopy { ctx: self.ctx, model }));
+            return Z3_L_TRUE;
+        }
+        Z3_L_FALSE
+    }
+
+    unsafe fn solve_cnf(&self, native: &Native, goal: Z3_goal, model: Z3_model) -> Z3_lbool {
+        let ctx = self.ctx.z3_ctx;
+        let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
+        let mut ids = ahash::AHashMap::new();
+        let mut atoms = Vec::new();
+        let mut clause = Vec::new();
+        let mut work = 0usize;
+        'clauses: for i in 0..Z3_goal_size(ctx, goal) {
+            if i % 256 == 0 && interrupted(*native.until) {
+                return Z3_L_UNDEF;
+            }
+            let formula = Z3_goal_formula(ctx, goal, i);
+            let (app, kind) = rewrite::application(ctx, formula).expect("CNF 子句不是应用");
+            let disjunction = kind == DeclKind::OR as u32;
+            let count = if disjunction { Z3_get_app_num_args(ctx, app) } else { 1 };
+            clause.clear();
+            for j in 0..count {
+                work += 1;
+                if work % 1024 == 0 && interrupted(*native.until) {
+                    return Z3_L_UNDEF;
+                }
+                let literal = if disjunction { Z3_get_app_arg(ctx, app, j) } else { formula };
+                let (app, kind) = rewrite::application(ctx, literal).expect("CNF 文字不是应用");
+                let negative = kind == DeclKind::NOT as u32;
+                let atom = if negative { Z3_get_app_arg(ctx, app, 0) } else { literal };
+                let (app, kind) = if negative {
+                    rewrite::application(ctx, atom).expect("CNF 否定项不是应用")
+                } else {
+                    (app, kind)
+                };
+                if kind == DeclKind::TRUE as u32 || kind == DeclKind::FALSE as u32 {
+                    if (kind == DeclKind::TRUE as u32) != negative {
+                        continue 'clauses;
+                    }
+                    continue;
+                }
+                assert!(
+                    kind == free
+                        && Z3_get_app_num_args(ctx, app) == 0
+                        && rewrite::sort_kind_raw(ctx, Z3_get_sort(ctx, atom)) == SortKind::Bool as u32,
+                    "CNF 中存在非零元布尔原子或嵌套公式，声明种类为 {kind}"
+                );
+                clause.push((atom, negative));
+            }
+            for &(atom, negative) in &clause {
+                work += 1;
+                if work % 1024 == 0 && interrupted(*native.until) {
+                    return Z3_L_UNDEF;
+                }
+                let id = *ids.entry(atom).or_insert_with(|| {
+                    atoms.push(atom);
+                    i32::try_from(atoms.len()).expect("SAT 变量数溢出")
+                });
+                (native.add)(native.handle, if negative { -id } else { id });
+            }
+            (native.add)(native.handle, 0);
+        }
+        #[cfg(test)]
+        self.variables.set(atoms.len());
+        match (native.solve)(native.handle) {
+            20 => return Z3_L_FALSE,
+            10 => (),
+            0 => {
+                assert!(interrupted(*native.until), "SAT 搜索无故中断");
+                return Z3_L_UNDEF;
+            }
+            result => panic!("无效 SAT 结果 {result}"),
+        }
+        let yes = Ast::mk_bool(self.ctx, true);
+        let no = Ast::mk_bool(self.ctx, false);
+        for (i, atom) in atoms.into_iter().enumerate() {
+            if i % 256 == 0 && interrupted(*native.until) {
+                return Z3_L_UNDEF;
+            }
+            let id = i32::try_from(i + 1).unwrap();
+            let value = (native.value)(native.handle, id);
+            // Kissat 允许部分赋值，其完整见证约定将未约束位补为真。
+            assert!(value == id || value == -id || (value == 0 && self.backend == Z3Backend::Kissat));
+            let decl = Z3_get_app_decl(ctx, rewrite::ast_as_app_unchecked(ctx, atom));
+            Z3_add_const_interp(ctx, model, decl, if value >= 0 { yes.z3_ast } else { no.z3_ast });
+        }
+        Z3_L_TRUE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::program_control;
+
+    #[test]
+    fn stop_during_wide_clause_scan_and_import() {
+        let ctx = Context::new(Config::new());
+        let z3 = ctx.z3_ctx;
+        unsafe {
+            let goal = Goal::retain(z3, Z3_mk_goal(z3, true, false, false));
+            let atom = witness_shadow::owned_ast(&ctx, Z3_mk_fresh_const(z3, c"atom".as_ptr(), Z3_mk_bool_sort(z3)));
+            let args = [atom.z3_ast; 1025];
+            Z3_goal_assert(z3, goal.1, Z3_mk_or(z3, 1025, args.as_ptr()));
+            for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
+                let pipeline = Z3_mk_tactic(z3, c"skip".as_ptr());
+                Z3_tactic_inc_ref(z3, pipeline);
+                let lowering = Lowering::new(&ctx, pipeline, backend, None);
+                let model = Z3_mk_model(z3);
+                Z3_model_inc_ref(z3, model);
+                let model = ModelCopy { ctx: &ctx, model };
+                for checks in [1, 2] {
+                    let native = Native::new(backend, None, &None);
+                    let result =
+                        program_control::stop_after_checks(checks, || lowering.solve_cnf(&native, goal.1, model.model));
+                    assert_eq!(result, Z3_L_UNDEF);
+                    assert_eq!(lowering.variables.get(), 0, "中断必须早于原生搜索");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_instances_solve_and_terminate_concurrently() {
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let ready = &ready;
+                scope.spawn(move || {
+                    let backend = if i % 2 == 0 { Z3Backend::Cadical } else { Z3Backend::Kissat };
+                    ready.wait();
+                    for n in 0..16 {
+                        let sat = Native::new(backend, Some(n), &None);
+                        let sign = if (n + i) % 2 == 0 { 1 } else { -1 };
+                        unsafe {
+                            for lit in [sign, 2, 0, sign, -2, 0, -sign, 2, 0] {
+                                (sat.add)(sat.handle, lit);
+                            }
+                            assert_eq!((sat.solve)(sat.handle), 10);
+                            assert_eq!((sat.value)(sat.handle, 1), sign);
+                            assert_eq!((sat.value)(sat.handle, 2), 2);
+                        }
+                    }
+                    // 鸽巢原理保证进入实际搜索。中断必须经 C 回调返回 0。
+                    for stop in [true, false] {
+                        let until = (!stop).then(Instant::now);
+                        let solver = Native::new(backend, None, &until);
+                        let add = |lit| unsafe { (solver.add)(solver.handle, lit) };
+                        for pigeon in 0..11 {
+                            for hole in 1..=10 {
+                                add(pigeon * 10 + hole);
+                            }
+                            add(0);
+                            for earlier in 0..pigeon {
+                                for hole in 1..=10 {
+                                    add(-(pigeon * 10 + hole));
+                                    add(-(earlier * 10 + hole));
+                                    add(0);
+                                }
+                            }
+                        }
+                        let check = || unsafe { assert_eq!((solver.solve)(solver.handle), 0) };
+                        if stop {
+                            program_control::stop_after_checks(0, check);
+                        } else {
+                            check();
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
