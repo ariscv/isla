@@ -139,9 +139,23 @@ pub(super) unsafe fn add_entry(
     Z3_func_interp_dec_ref(z3, f);
 }
 
-struct Goal(Z3_context, Z3_goal);
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Releases {
+    pub(super) goals: usize,
+    pub(super) tactics: usize,
+    pub(super) results: usize,
+    pub(super) solvers: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_RELEASES: RefCell<Releases> = RefCell::default();
+}
+
+pub(super) struct Goal(Z3_context, pub(super) Z3_goal);
 impl Goal {
-    unsafe fn retain(ctx: Z3_context, goal: Z3_goal) -> Self {
+    pub(super) unsafe fn retain(ctx: Z3_context, goal: Z3_goal) -> Self {
         Z3_goal_inc_ref(ctx, goal);
         Self(ctx, goal)
     }
@@ -149,18 +163,37 @@ impl Goal {
 impl Drop for Goal {
     fn drop(&mut self) {
         unsafe { Z3_goal_dec_ref(self.0, self.1) };
+        #[cfg(test)]
+        TEST_RELEASES.with_borrow_mut(|counts| counts.goals += 1);
     }
 }
 
-struct Applied(Z3_context, Z3_apply_result);
+pub(super) struct Pipeline(Z3_context, pub(super) Z3_tactic);
+impl Pipeline {
+    pub(super) unsafe fn retain(ctx: Z3_context, tactic: Z3_tactic) -> Self {
+        Z3_tactic_inc_ref(ctx, tactic);
+        Self(ctx, tactic)
+    }
+}
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        unsafe { Z3_tactic_dec_ref(self.0, self.1) };
+        #[cfg(test)]
+        TEST_RELEASES.with_borrow_mut(|counts| counts.tactics += 1);
+    }
+}
+
+pub(super) struct Applied(Z3_context, pub(super) Z3_apply_result);
 impl Drop for Applied {
     fn drop(&mut self) {
         unsafe { Z3_apply_result_dec_ref(self.0, self.1) };
+        #[cfg(test)]
+        TEST_RELEASES.with_borrow_mut(|counts| counts.results += 1);
     }
 }
 
 impl Applied {
-    unsafe fn apply(ctx: Z3_context, pipeline: Z3_tactic, goal: Z3_goal) -> Option<Self> {
+    pub(super) unsafe fn apply(ctx: Z3_context, pipeline: Z3_tactic, goal: Z3_goal) -> Option<Self> {
         let result = Z3_tactic_apply(ctx, pipeline, goal);
         if result.is_null() {
             return None;
@@ -247,7 +280,7 @@ impl LimitedApply {
 
 pub(super) struct Lowering<'ctx> {
     pub(super) ctx: &'ctx Context,
-    pipeline: Option<Z3_tactic>,
+    pipeline: Option<Pipeline>,
     backend: Z3Backend,
     seed: Option<u32>,
     pub(super) reason: Cell<&'static str>,
@@ -258,19 +291,11 @@ pub(super) struct Lowering<'ctx> {
     pub(super) variables: Cell<usize>,
 }
 
-impl Drop for Lowering<'_> {
-    fn drop(&mut self) {
-        if let Some(pipeline) = self.pipeline {
-            unsafe { Z3_tactic_dec_ref(self.ctx.z3_ctx, pipeline) };
-        }
-    }
-}
-
 impl<'ctx> Lowering<'ctx> {
     // 接收流水线已有的引用。
     pub(super) unsafe fn new(
         ctx: &'ctx Context,
-        pipeline: Option<Z3_tactic>,
+        pipeline: Option<Pipeline>,
         backend: Z3Backend,
         seed: Option<u32>,
     ) -> Self {
@@ -296,7 +321,7 @@ impl<'ctx> Lowering<'ctx> {
         if self.backend == Z3Backend::Bitwuzla {
             return bitwuzla::check(self, solver, assumptions, until, self.seed);
         }
-        let pipeline = self.pipeline.expect("CNF 后端缺少预处理策略");
+        let pipeline = self.pipeline.as_ref().expect("CNF 后端缺少预处理策略").1;
         let goal = Goal::retain(ctx, Z3_mk_goal(ctx, true, false, false));
         let assertions = AstVector::retain(ctx, Z3_solver_get_assertions(ctx, solver));
         for i in 0..Z3_ast_vector_size(ctx, assertions.1) {
@@ -465,8 +490,7 @@ mod tests {
             let args = [atom.z3_ast; 1025];
             Z3_goal_assert(z3, goal.1, Z3_mk_or(z3, 1025, args.as_ptr()));
             for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
-                let pipeline = Z3_mk_tactic(z3, c"skip".as_ptr());
-                Z3_tactic_inc_ref(z3, pipeline);
+                let pipeline = Pipeline::retain(z3, Z3_mk_tactic(z3, c"skip".as_ptr()));
                 let lowering = Lowering::new(&ctx, Some(pipeline), backend, None);
                 let model = Z3_mk_model(z3);
                 Z3_model_inc_ref(z3, model);

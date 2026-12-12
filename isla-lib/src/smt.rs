@@ -5112,6 +5112,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let flat_mode = purpose.flat_query_mode(self, snapshot_requested, &assumptions[..pending.len()]);
         let flat_query = if let Some(mode) = flat_mode {
             match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info, mode) {
+                Ok(Some(query::FlatQuery::ProvenUnsat)) => {
+                    self.performance_info.assign_cost(exp);
+                    return Unsat;
+                }
                 Ok(Some(query::FlatQuery::VerifiedSat)) => {
                     self.knowledge.literal = dedup::literal(exp);
                     self.performance_info.assign_cost(exp);
@@ -5459,6 +5463,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             info,
             query::FlatQueryMode::AllowSlices,
         ) {
+            Ok(Some(query::FlatQuery::ProvenUnsat)) => return Unsat,
             Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,
             Ok(Some(query::FlatQuery::Complete(query))) => Some(query),
             Ok(None) => None,

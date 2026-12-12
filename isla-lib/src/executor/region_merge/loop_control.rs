@@ -861,6 +861,114 @@ pub(super) fn resumes_loop_body<B: BV>(frame: &LocalFrame<B>) -> bool {
     })
 }
 
+/// 直接递归复用既有的递减参数证明。循环入口前的分支可能整臂死亡，
+/// 必须先判定它，才能正确撤销该臂在进入循环之前产生的访问。
+pub(super) fn bounded_scan<'ir, B: BV>(
+    frame: &LocalFrame<'ir, B>,
+    region: &Region,
+    shared: &SharedState<'ir, B>,
+    solver: &Solver<B>,
+) -> bool {
+    if !region.has_back_edge {
+        let function = frame.function_name;
+        if !region
+            .nodes
+            .iter()
+            .any(|&pc| matches!(frame.instrs[pc], Instr::Call(_, false, callee, ..) if callee == function))
+            || !shared.effect_summaries().get(&function).is_some_and(FunctionEffect::can_defer)
+        {
+            return false;
+        }
+        let Some(RecursiveControl::Decreasing(index)) = recursion(function, shared) else { return false };
+        let parameter = shared.functions[&function].0[index].0;
+        return matches!(frame.vars().get(&parameter), Some(UVal::Init(value)) if concrete_recursive_control(value, solver));
+    }
+    let Some(sites) = &frame.loop_control_sites else { return false };
+    let value = |name| match frame.vars().get(&name) {
+        Some(UVal::Init(Val::I64(n))) => Some(*n),
+        _ => None,
+    };
+    sites.iter().any(|site| {
+        let Source::Entry { iterations: Some(shape), .. } = &site.source else { return false };
+        if site.head != site.comparison
+            || site.head >= region.branch_pc
+            || site.join != region.join
+            || !region.nodes.contains(&site.head)
+            || !site.latches.iter().any(|&pc| pc >= region.branch_pc)
+        {
+            return false;
+        }
+        let (Some(index), Some(end), Some(step)) =
+            (value(shape.index), value(shape.end), shape.step.map_or(Some(1), value))
+        else {
+            return false;
+        };
+        // 不能在出口才发现某轮读取了死臂寄存器。只接受对局部值的纯计算。
+        let Some(count) = shape.count(index, end, step).filter(|&n| n > 0) else { return false };
+        let first = i128::from(index);
+        let last = first + (count - 1) * i128::from(step) * i128::from(shape.increment);
+        region.nodes.iter().copied().chain([region.branch_pc]).all(|pc| match frame.instrs[pc] {
+            Instr::Jump(_, target, _) | Instr::Goto(target) if target <= pc => {
+                target == site.head && site.latches.contains(&pc)
+            }
+            _ => true,
+        }) && local_computation(frame, region, shared, Some((site.head, shape, first.min(last), first.max(last))))
+    })
+}
+
+/// 只推迟已经离开迭代路径的纯计算。下一轮的状态访问仍由原循环臂判定。
+pub(super) fn pure_exit<'ir, B: BV>(frame: &LocalFrame<'ir, B>, region: &Region, shared: &SharedState<'ir, B>) -> bool {
+    !region.has_back_edge
+        && frame.region_execution.as_ref().is_some_and(|parent| {
+            parent.region.has_back_edge
+                && parent.entry_depth == frame.backtrace.len()
+                && parent.region.join == region.join
+        })
+        && local_computation(frame, region, shared, None)
+}
+
+fn local_computation<'ir, B: BV>(
+    frame: &LocalFrame<'ir, B>,
+    region: &Region,
+    shared: &SharedState<'ir, B>,
+    scan: Option<(usize, &EntryIterations, i128, i128)>,
+) -> bool {
+    use super::super::region_summary::{local_effects, LocalSlot};
+    let entry = frame
+        .vars()
+        .iter()
+        .map(|(name, value)| {
+            let slot = match value {
+                UVal::Init(Val::Bits(bits)) => LocalSlot::FixedBits(bits.len()),
+                UVal::Init(_) => LocalSlot::Init,
+                UVal::Uninit(_) => LocalSlot::Uninit,
+            };
+            (*name, slot)
+        })
+        .collect();
+    with_function_regions(frame, shared, shared.effect_summaries(), true, |analysis| {
+        // 普通向量访问可能越界。仅当循环头的继续边直接把计数器拓宽为下标，
+        // 向量不变且整个单调区间都在界内时，该访问才对本次扫描全定义。
+        let bounded_access = scan.and_then(|(head, shape, low, high)| {
+            use crate::ir::regions::instruction_operands;
+            let [Instr::PrimopUnary(Loc::Id(offset), cast, Exp::Id(index), _),
+                Instr::PrimopBinary(_, read, Exp::Id(vector), Exp::Id(input), _)] =
+                frame.instrs.get(head + 1..region.branch_pc)? else { return None };
+            let Some(UVal::Init(Val::Vector(values))) = frame.vars().get(vector) else { return None };
+            (shape.exit_when && shape.index == *index && input == offset && low >= 0 && high < values.len() as i128
+                && primop::unary_effect_name(*cast).as_deref() == Some("%i64->%i")
+                && std::ptr::fn_addr_eq(*read, primop::vector_access::<B> as primop::Binary<B>)
+                && (head + 1..=region.branch_pc).all(|pc| analysis.cfg().predecessors(pc).eq([pc - 1]))
+                && region.nodes.iter().all(|&pc| match &frame.instrs[pc] {
+                    Instr::Decl(name, ..) | Instr::Init(name, ..) => name != vector,
+                    instr => instruction_operands(instr).1.is_none_or(|loc| loc.id() != *vector),
+                })).then_some(head + 2)
+        });
+        local_effects(frame.instrs, analysis.cfg(), shared, Some(region), entry, bounded_access)
+            == (primop::Effect::Pure, true)
+    })
+}
+
 /// 到达下一段时只交回一个继续帧。组织者照常为该帧建立保存点与活动条件。
 pub(in crate::executor) fn abbreviate_back_edge<B: BV>(frame: &mut LocalFrame<B>, solver: &mut Solver<B>) -> bool {
     let Some(execution) = &frame.region_execution else { return false };

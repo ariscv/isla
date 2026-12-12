@@ -81,3 +81,66 @@ fn constant_function_regions_exclude_dead_io_from_static_scan() {
     let region = analysis.region(3).unwrap();
     assert!(!region.nodes.contains(&6), "不可达打印不能出现在候选区域扫描中");
 }
+
+#[test]
+fn deferred_reads_require_an_initialized_local_on_every_incoming_path() {
+    let mut shared = SharedState::<B64>::empty(Symtab::new());
+    let x = shared.symtab.intern("zx");
+    let slot = shared.symtab.intern("zslot");
+    let info = SourceLoc::unknown();
+    for (index, init, expected) in [
+        (0, Instr::Decl(slot, Ty::Bool, info), false),
+        (1, Instr::Init(slot, Ty::Bool, Exp::Undefined(Ty::Bool), info), false),
+        (2, Instr::Init(slot, Ty::Bool, Exp::Bool(false), info), true),
+    ] {
+        let function = shared.symtab.intern(["zdecl", "zundefined", "zinit"][index]);
+        let body = vec![
+            Instr::Jump(Exp::Id(x), 3, info),
+            init,
+            Instr::Goto(4),
+            Instr::Init(slot, Ty::Bool, Exp::Bool(true), info),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(slot), info),
+            Instr::End,
+        ];
+        shared.functions.insert(function, (vec![(x, &Ty::Bool)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+        let summary = &function_effect_summaries(&shared)[&function];
+        assert_eq!(summary.normal_body, expected, "分支初始化用例 {index}");
+    }
+}
+
+#[test]
+fn deferred_bitvector_subtraction_requires_a_matching_fixed_width() {
+    let info = SourceLoc::unknown();
+    for (ty, expected) in [(&Ty::Bits(2), true), (&Ty::Bits(3), false), (&Ty::AnyBits, false)] {
+        let mut shared = SharedState::<B64>::empty(Symtab::new());
+        let word = shared.symtab.intern("zword");
+        let leaf = shared.symtab.intern("zsubtract");
+        let sub = Exp::Call(Op::Bvsub, vec![Exp::Id(word), Exp::Bits(B64::new(1, 2))]);
+        let body = vec![Instr::Copy(Loc::Id(RETURN), sub, info), Instr::End];
+        shared.functions.insert(leaf, (vec![(word, ty)], &Ty::Bits(2), Box::leak(body.into_boxed_slice())));
+        assert_eq!(shared.effect_summaries()[&leaf].normal_body, expected, "{ty:?}");
+    }
+}
+
+#[test]
+fn forward_diamonds_combine_incoming_bindings_before_visiting_the_suffix() {
+    let mut shared = SharedState::<B64>::empty(Symtab::new());
+    let flag = shared.symtab.intern("zflag");
+    let function = shared.symtab.intern("zdiamonds");
+    let info = SourceLoc::unknown();
+    let mut body = Vec::new();
+    for i in 0..32 {
+        let pc = body.len();
+        body.extend([
+            Instr::Jump(Exp::Id(flag), pc + 3, info),
+            Instr::Decl(Name::from_u32(2000 + 2 * i), Ty::Bool, info),
+            Instr::Goto(pc + 4),
+            Instr::Decl(Name::from_u32(2001 + 2 * i), Ty::Bool, info),
+        ]);
+    }
+    body.extend([Instr::Copy(Loc::Id(RETURN), Exp::Id(flag), info), Instr::End]);
+    shared.functions.insert(function, (vec![(flag, &Ty::Bool)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+    LOCAL_VISITS.set(0);
+    assert!(shared.effect_summaries()[&function].can_defer());
+    assert_eq!(LOCAL_VISITS.get(), 130);
+}

@@ -899,8 +899,16 @@ fn static_call_rejection<B: BV>(
     })
 }
 
-/// 汇合产生的标签分支可由新的根区域认证。仍使用原始标签守卫构造两臂。
-pub(super) fn defer_joined_ctor_branch<'ir, B: BV>(
+/// 仅在父臂内合并返回布尔值或枚举的纯叶函数。终止调用可能产生异常出口。
+fn pure_callee<B: BV>(frame: &LocalFrame<B>, shared: &SharedState<B>) -> bool {
+    frame.region_execution.as_ref().is_some_and(|parent| parent.entry_depth < frame.backtrace.len())
+        && matches!(shared.functions.get(&frame.function_name), Some((_, Ty::Bool | Ty::Enum(_), _)))
+        && shared.effect_summaries().get(&frame.function_name).is_some_and(FunctionEffect::can_defer)
+        && !frame.instrs.iter().any(|instr| matches!(instr, Instr::Call(..)))
+}
+
+/// 汇合产生的标签分支由根区域认证，纯函数内的分支由被调函数的区域认证。
+pub(super) fn defer_region_branch<'ir, B: BV>(
     condition: Sym,
     frame: &LocalFrame<'ir, B>,
     state: &TaskState<B>,
@@ -908,14 +916,18 @@ pub(super) fn defer_joined_ctor_branch<'ir, B: BV>(
     solver: &Solver<B>,
     info: SourceLoc,
 ) -> bool {
-    if frame.region_execution.is_some()
+    let eligible = if let Some(parent) = &frame.region_execution {
+        !solver.region_queries_deferred() && (parent.region.has_back_edge || pure_callee(frame, shared))
+    } else {
+        frame.speculation_mode == SpeculationMode::Off
+            && solver.defer_region_checks()
+            && solver.joined_ctor_test(condition).is_some()
+    };
+    if !eligible
         || frame.region_replay.is_some()
-        || frame.speculation_mode != SpeculationMode::Off
         || frame.execution_limit_state.has_sampled_branch()
         || super::region_engine::prefix_resume::active(frame)
         || !solver.validates_candidates()
-        || !solver.defer_region_checks()
-        || solver.joined_ctor_test(condition).is_none()
         || !can_fold_iterations(state, policy(frame, state, info))
         || state.region_negative_cache.lock().unwrap().contains_key(&(frame.function_name, frame.pc))
         || (state.zero_announce_exit && can_reach_instruction_announcement(frame, shared))
@@ -927,6 +939,9 @@ pub(super) fn defer_joined_ctor_branch<'ir, B: BV>(
     region(frame, shared, summaries, limits.region_loop_analysis).is_ok_and(|region| {
         !region.has_back_edge
             && region.kind == RegionKind::Reconvergent
+            && (frame.region_execution.is_none()
+                || pure_callee(frame, shared)
+                || loop_control::pure_exit(frame, &region, shared))
             && static_call_rejection(&mut region.nodes.iter().copied(), frame, shared, summaries).is_none()
     })
 }
@@ -1286,7 +1301,14 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                 (solver.validates_candidates() || frame.has_shared_entries()).then(|| frame.clone());
             let arm_task_entry = parallel_arms::entry(sink, frame, state, &region, condition, solver);
             let tx = solver.start_transaction();
-            let defer = solver.defer_region_checks();
+            // 有界扫描沿用各轮的完整守卫，统一在汇合处认证断言义务和正常出口。
+            // 独立重放的臂和组织者必须使用相同的认证方式。
+            let defer = solver.defer_region_checks()
+                || (arm_task_entry.is_none()
+                    && can_fold_iterations(state, mode)
+                    && (pure_callee(frame, shared)
+                        || loop_control::pure_exit(frame, &region, shared)
+                        || loop_control::bounded_scan(frame, &region, shared, solver)));
             // 开启义务作用域的这一层认证出口；借用父作用域的层把义务留给其所有者。
             let owns_obligations = defer && !solver.region_queries_deferred();
             let probe_context = (!nested && crate::smt::probe_query_timings_enabled()).then(|| {
