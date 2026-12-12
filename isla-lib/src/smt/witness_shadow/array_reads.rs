@@ -43,7 +43,7 @@ unsafe fn verify_unresolved(ctx: &Context, source: Z3_model, root: Z3_ast) -> Op
 /// 从目标一侧按需检查合取项。找到违例后立即检查它能否产生具体数组写入。
 unsafe fn find_violated_conjunct(ctx: &Context, source: Z3_model, root: Z3_ast) -> Option<Z3_ast> {
     let z3 = ctx.z3_ctx;
-    if !application(z3, root).is_some_and(|(_, kind)| kind == DeclKind::AND as u32) {
+    if !application(z3, root).is_some_and(|(_, kind)| kind == decl_kind::AND) {
         return Some(root);
     }
     let mut pending: Vec<(Z3_app, std::ops::Range<u32>)> = Vec::new();
@@ -55,7 +55,7 @@ unsafe fn find_violated_conjunct(ctx: &Context, source: Z3_model, root: Z3_ast) 
         }
         if seen.insert(term) {
             match application(z3, term) {
-                Some((app, kind)) if kind == DeclKind::AND as u32 => {
+                Some((app, kind)) if kind == decl_kind::AND => {
                     let mut args = 0..Z3_get_app_num_args(z3, app);
                     if let Some(index) = args.next_back() {
                         if args.start < args.end {
@@ -98,10 +98,9 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
     root: Z3_ast,
 ) -> Option<ModelCopy<'ctx>> {
     let z3 = ctx.z3_ctx;
-    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
     let mut assignments = HashMap::new();
     let mut cells: Vec<Cell<'ctx>> = Vec::new();
-    for part in query::flatten_connective(z3, &[root], DeclKind::AND)?.into_iter().rev() {
+    for part in query::flatten_connective(z3, &[root], decl_kind::AND)?.into_iter().rev() {
         if program_control::stopping() {
             return None;
         }
@@ -110,13 +109,13 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
         if truth == Z3_L_TRUE {
             continue;
         }
-        let reads = if let Some(reads) = read_clause(ctx, source, free, part) {
+        let reads = if let Some(reads) = read_clause(ctx, source, part) {
             reads
         } else if truth == Z3_L_UNDEF && residual.z3_ast != part {
             // 部分求值可能已选定守卫，并将缺失数组的拼接等式拆成若干读取。
             let mut reads = Vec::new();
-            for term in query::flatten_connective(z3, &[residual.z3_ast], DeclKind::AND)? {
-                reads.extend(read_clause(ctx, source, free, term)?);
+            for term in query::flatten_connective(z3, &[residual.z3_ast], decl_kind::AND)? {
+                reads.extend(read_clause(ctx, source, term)?);
             }
             reads
         } else {
@@ -192,8 +191,7 @@ pub(super) unsafe fn complete_array_reads<'ctx>(
 pub(super) unsafe fn is_missing_concrete_read(ctx: &Context, source: Z3_model, residual: Z3_ast) -> bool {
     let z3 = ctx.z3_ctx;
     let residual = owned_ast(ctx, residual);
-    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
-    read_equality(ctx, source, free, residual.z3_ast)
+    read_equality(ctx, source, residual.z3_ast)
         .is_some_and(|reads| reads.iter().all(|read| !Z3_model_has_interp(z3, source, read.decl)))
 }
 
@@ -203,8 +201,7 @@ pub(super) unsafe fn repair_array_read_premises<'ctx>(
     root: Z3_ast,
     violated: Z3_ast,
 ) -> Option<ModelCopy<'ctx>> {
-    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(ctx.z3_ctx);
-    read_clause(ctx, source, free, violated)?;
+    read_clause(ctx, source, violated)?;
     complete_array_reads(ctx, source, root)
 }
 
@@ -213,31 +210,26 @@ pub(super) unsafe fn repair_array_read_clause<'ctx>(goal: &Ast<'ctx>, source: Z3
 }
 
 /// 在析取中选取唯一可修补的数组读等式。选中的分支为整个析取提供试值。
-unsafe fn read_clause<'ctx>(
-    ctx: &'ctx Context,
-    source: Z3_model,
-    free: u32,
-    term: Z3_ast,
-) -> Option<Vec<ReadSlice<'ctx>>> {
+unsafe fn read_clause<'ctx>(ctx: &'ctx Context, source: Z3_model, term: Z3_ast) -> Option<Vec<ReadSlice<'ctx>>> {
     let z3 = ctx.z3_ctx;
     let (app, kind) = application(z3, term)?;
     let read_branch = |branch| {
-        if application(z3, branch)?.1 != DeclKind::AND as u32 {
-            return read_equality(ctx, source, free, branch);
+        if application(z3, branch)?.1 != decl_kind::AND {
+            return read_equality(ctx, source, branch);
         }
         let mut reads = Vec::new();
-        for conjunct in query::flatten_connective(z3, &[branch], DeclKind::AND)?.into_iter().rev() {
+        for conjunct in query::flatten_connective(z3, &[branch], decl_kind::AND)?.into_iter().rev() {
             if evaluate_bool(ctx, source, conjunct, false) != Some(true) {
-                reads.extend(read_equality(ctx, source, free, conjunct)?);
+                reads.extend(read_equality(ctx, source, conjunct)?);
             }
         }
         (!reads.is_empty()).then_some(reads)
     };
-    if kind == DeclKind::IMPLIES as u32 {
+    if kind == decl_kind::IMPLIES {
         return read_branch(Z3_get_app_arg(z3, app, 1));
     }
-    if kind != DeclKind::OR as u32 {
-        return read_equality(ctx, source, free, term);
+    if kind != decl_kind::OR {
+        return read_equality(ctx, source, term);
     }
     let mut reads = None;
     for i in 0..Z3_get_app_num_args(z3, app) {
@@ -250,15 +242,10 @@ unsafe fn read_clause<'ctx>(
     reads
 }
 
-unsafe fn read_equality<'ctx>(
-    ctx: &'ctx Context,
-    source: Z3_model,
-    free: u32,
-    term: Z3_ast,
-) -> Option<Vec<ReadSlice<'ctx>>> {
+unsafe fn read_equality<'ctx>(ctx: &'ctx Context, source: Z3_model, term: Z3_ast) -> Option<Vec<ReadSlice<'ctx>>> {
     let z3 = ctx.z3_ctx;
     let (eq, kind) = application(z3, term)?;
-    if kind != DeclKind::EQ as u32 {
+    if kind != decl_kind::EQ {
         return None;
     }
     let left = Z3_get_app_arg(z3, eq, 0);
@@ -268,7 +255,7 @@ unsafe fn read_equality<'ctx>(
             continue;
         }
         if let Some(value) = concretize_bv(ctx, source, expr) {
-            if let Some(reads) = read_slices(ctx, source, free, field, value) {
+            if let Some(reads) = read_slices(ctx, source, field, value) {
                 return Some(reads);
             }
         }
@@ -280,7 +267,7 @@ unsafe fn read_equality<'ctx>(
 unsafe fn has_read_slice(z3: Z3_context, mut field: Z3_ast) -> bool {
     let (app, kind) = loop {
         let Some((app, kind)) = application(z3, field) else { return false };
-        if kind != DeclKind::EXTRACT as u32 {
+        if kind != decl_kind::EXTRACT {
             break (app, kind);
         }
         if program_control::stopping() {
@@ -288,10 +275,10 @@ unsafe fn has_read_slice(z3: Z3_context, mut field: Z3_ast) -> bool {
         }
         field = Z3_get_app_arg(z3, app, 0);
     };
-    if kind == DeclKind::SELECT as u32 {
+    if kind == decl_kind::SELECT {
         return true;
     }
-    if kind != DeclKind::CONCAT as u32 {
+    if kind != decl_kind::CONCAT {
         return false;
     }
     let mut pending: Vec<_> = (0..Z3_get_app_num_args(z3, app)).map(|i| Z3_get_app_arg(z3, app, i)).collect();
@@ -304,10 +291,10 @@ unsafe fn has_read_slice(z3: Z3_context, mut field: Z3_ast) -> bool {
             continue;
         }
         let Some((app, kind)) = application(z3, field) else { continue };
-        if kind == DeclKind::SELECT as u32 {
+        if kind == decl_kind::SELECT {
             return true;
         }
-        if kind == DeclKind::CONCAT as u32 || kind == DeclKind::EXTRACT as u32 {
+        if kind == decl_kind::CONCAT || kind == decl_kind::EXTRACT {
             pending.extend((0..Z3_get_app_num_args(z3, app)).map(|i| Z3_get_app_arg(z3, app, i)));
         }
     }
@@ -318,7 +305,6 @@ unsafe fn has_read_slice(z3: Z3_context, mut field: Z3_ast) -> bool {
 unsafe fn read_slices<'ctx>(
     ctx: &'ctx Context,
     source: Z3_model,
-    free: u32,
     field: Z3_ast,
     value: Ast<'ctx>,
 ) -> Option<Vec<ReadSlice<'ctx>>> {
@@ -335,7 +321,7 @@ unsafe fn read_slices<'ctx>(
         }
         let (app, kind) = application(z3, field)?;
         let width = value.bv_width().unwrap();
-        if kind == DeclKind::CONCAT as u32 {
+        if kind == decl_kind::CONCAT {
             let mut end = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, field));
             for i in 0..Z3_get_app_num_args(z3, app) {
                 let child = Z3_get_app_arg(z3, app, i);
@@ -351,10 +337,10 @@ unsafe fn read_slices<'ctx>(
                 }
                 end = start;
             }
-        } else if kind == DeclKind::SELECT as u32 {
+        } else if kind == decl_kind::SELECT {
             let array = Z3_get_app_arg(z3, app, 0);
             let (array, kind) = application(z3, array)?;
-            if kind != free || Z3_get_app_num_args(z3, array) != 0 {
+            if kind != decl_kind::UNINTERPRETED || Z3_get_app_num_args(z3, array) != 0 {
                 return None;
             }
             let index = concretize_bv(ctx, source, Z3_get_app_arg(z3, app, 1))?;

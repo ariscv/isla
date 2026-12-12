@@ -158,7 +158,7 @@ impl<B: BV> Solver<'_, B> {
             let right = right.syntactic_sign_extension_base()?;
             let (left, left_inner) = left.split_constant_offset()?;
             let (right, right_inner) = right.split_constant_offset()?;
-            if left.z3_ast != right.z3_ast || !left.rewrite_kind(DeclKind::ITE) {
+            if left.z3_ast != right.z3_ast || !left.rewrite_kind(decl_kind::ITE) {
                 return None;
             }
 
@@ -297,7 +297,7 @@ impl<'ctx> Ast<'ctx> {
         let width = unsafe { bv_width(z3, self.z3_ast) }.filter(|&width| width <= 128)?;
         let mut offset = 0u128;
         while !crate::executor::program_control::stopping() {
-            if self.rewrite_kind(DeclKind::BADD) {
+            if self.rewrite_kind(decl_kind::BADD) {
                 let mut base = None;
                 for arg in self.rewrite_args() {
                     if let Some(value) = unsafe { bitvector_numeral_u128(z3, arg.z3_ast) } {
@@ -307,7 +307,7 @@ impl<'ctx> Ast<'ctx> {
                     }
                 }
                 self = base?;
-            } else if self.rewrite_kind(DeclKind::BSUB) {
+            } else if self.rewrite_kind(decl_kind::BSUB) {
                 let [base, subtrahend]: [_; 2] = self.rewrite_args().try_into().ok().expect("位向量减法有两个操作数");
                 offset = offset.wrapping_sub(unsafe { bitvector_numeral_u128(z3, subtrahend.z3_ast) }?);
                 self = base;
@@ -405,14 +405,14 @@ impl<'ctx> Ast<'ctx> {
                 Z3_L_FALSE => Some(false),
                 _ => None,
             };
-            if kind == DeclKind::EQ as u32 {
+            if kind == decl_kind::EQ {
                 return (arg(0) == arg(1)).then_some(true);
             }
-            if kind == DeclKind::NOT as u32 {
+            if kind == decl_kind::NOT {
                 return truth(0).map(|value| !value);
             }
-            if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
-                let absorbing = kind == DeclKind::OR as u32;
+            if kind == decl_kind::AND || kind == decl_kind::OR {
+                let absorbing = kind == decl_kind::OR;
                 return (0..Z3_get_app_num_args(z3, app)).any(|i| truth(i) == Some(absorbing)).then_some(absorbing);
             }
             None
@@ -519,7 +519,7 @@ unsafe fn bitvector_range_with(
         };
         let arg = |index| Z3_get_app_arg(z3, app, index);
         let arity = Z3_get_app_num_args(z3, app);
-        if !children_ready && kind == DeclKind::CONCAT as u32 && bitvector_numeral_u128(z3, arg(0)).is_none() {
+        if !children_ready && kind == decl_kind::CONCAT && bitvector_numeral_u128(z3, arg(0)).is_none() {
             Z3_inc_ref(z3, ast);
             let concat = Ast { ctx, z3_ast: ast };
             if let Some((base, _)) = concat.sign_extension_parts() {
@@ -529,23 +529,16 @@ unsafe fn bitvector_range_with(
                 continue;
             }
         }
-        let negated = if kind == DeclKind::BMUL as u32 && arity == 2 {
+        let negated = if kind == decl_kind::BMUL && arity == 2 {
             (0..2).find(|&index| bitvector_numeral_u128(z3, arg(1 - index)) == Some(mask))
         } else {
             None
         };
         let args = match kind {
-            k if k == DeclKind::ITE as u32 => 1..3,
-            k if [DeclKind::ZERO_EXT, DeclKind::SIGN_EXT, DeclKind::EXTRACT, DeclKind::BNEG]
-                .map(|d| d as u32)
-                .contains(&k) =>
-            {
-                0..1
-            }
-            k if [DeclKind::BAND, DeclKind::CONCAT, DeclKind::BADD, DeclKind::BSUB].map(|d| d as u32).contains(&k) => {
-                0..arity
-            }
-            k if k == DeclKind::BMUL as u32 || k == DeclKind::BSHL as u32 => 0..arity,
+            decl_kind::ITE => 1..3,
+            decl_kind::ZERO_EXT | decl_kind::SIGN_EXT | decl_kind::EXTRACT | decl_kind::BNEG => 0..1,
+            decl_kind::BAND | decl_kind::CONCAT | decl_kind::BADD | decl_kind::BSUB => 0..arity,
+            decl_kind::BMUL | decl_kind::BSHL => 0..arity,
             _ => {
                 bounds.insert(ast, Some(full));
                 continue;
@@ -559,17 +552,17 @@ unsafe fn bitvector_range_with(
 
         let operand = |index| bounds[&arg(index)];
         let range = (|| {
-            if negated.is_some() || kind == DeclKind::BNEG as u32 {
+            if negated.is_some() || kind == decl_kind::BNEG {
                 let value = operand(negated.unwrap_or(args.start))?;
                 let (min, max) = (value.max.checked_neg()?, value.min.checked_neg()?);
                 return (min >= full.min && max <= full.max).then(|| with_signed((min, max)));
             }
             match kind {
-                k if k == DeclKind::SIGN_EXT as u32 => {
+                decl_kind::SIGN_EXT => {
                     let value = operand(args.start)?;
                     Some(with_signed((value.min, value.max)))
                 }
-                k if k == DeclKind::ITE as u32 => {
+                decl_kind::ITE => {
                     let (a, b) = (operand(1)?, operand(2)?);
                     Some(from_upper(a.unsigned_upper.max(b.unsigned_upper)).intersect_signed(
                         a.min.min(b.min),
@@ -577,18 +570,18 @@ unsafe fn bitvector_range_with(
                         mask,
                     ))
                 }
-                k if k == DeclKind::ZERO_EXT as u32 => Some(from_upper(operand(0)?.unsigned_upper)),
-                k if k == DeclKind::EXTRACT as u32 => {
+                decl_kind::ZERO_EXT => Some(from_upper(operand(0)?.unsigned_upper)),
+                decl_kind::EXTRACT => {
                     let decl = Z3_get_app_decl(z3, app);
                     let low = u32::try_from(Z3_get_decl_int_parameter(z3, decl, 1)).unwrap();
                     Some(operand(0).map_or(full, |value| from_upper((value.unsigned_upper >> low).min(mask))))
                 }
-                k if k == DeclKind::BAND as u32 => {
+                decl_kind::BAND => {
                     let upper =
                         args.map(operand).try_fold(mask, |upper, value| Some(upper.min(value?.unsigned_upper)))?;
                     Some(from_upper(upper))
                 }
-                k if k == DeclKind::CONCAT as u32 => {
+                decl_kind::CONCAT => {
                     let mut upper = 0u128;
                     for index in args {
                         let width = bv_width(z3, arg(index)).unwrap();
@@ -596,7 +589,7 @@ unsafe fn bitvector_range_with(
                     }
                     Some(from_upper(upper))
                 }
-                k if k == DeclKind::BADD as u32 => {
+                decl_kind::BADD => {
                     let upper = args
                         .clone()
                         .map(operand)
@@ -614,7 +607,7 @@ unsafe fn bitvector_range_with(
                             .map_or(unsigned, |(min, max)| unsigned.intersect_signed(min, max, mask)),
                     )
                 }
-                k if k == DeclKind::BMUL as u32 => {
+                decl_kind::BMUL => {
                     let (min, max) = args.map(operand).try_fold((1i128, 1i128), |(min, max), value| {
                         let value = value?;
                         let endpoints = [
@@ -627,7 +620,7 @@ unsafe fn bitvector_range_with(
                     })?;
                     (min >= full.min && max <= full.max).then(|| with_signed((min, max)))
                 }
-                k if k == DeclKind::BSHL as u32 => {
+                decl_kind::BSHL => {
                     let shift = bitvector_numeral_u128(z3, arg(1))?;
                     if shift >= u128::from(width) {
                         return Some(with_signed((0, 0)));
@@ -637,7 +630,7 @@ unsafe fn bitvector_range_with(
                     let (min, max) = (value.min.checked_mul(factor)?, value.max.checked_mul(factor)?);
                     (min >= full.min && max <= full.max).then(|| with_signed((min, max)))
                 }
-                k if k == DeclKind::BSUB as u32 => {
+                decl_kind::BSUB => {
                     let (a, b) = (operand(0)?, operand(1)?);
                     let (min, max) = (a.min.checked_sub(b.max)?, a.max.checked_sub(b.min)?);
                     (min >= full.min && max <= full.max).then(|| with_signed((min, max)))
@@ -657,7 +650,7 @@ unsafe fn structural_comparison(ctx: &Context, ast: Z3_ast) -> Option<bool> {
     let mut negated = false;
     let (app, kind) = loop {
         let (app, kind) = rewrite::application(z3, ast)?;
-        if kind != DeclKind::NOT as u32 {
+        if kind != decl_kind::NOT {
             break (app, kind);
         }
         negated = !negated;
@@ -669,20 +662,19 @@ unsafe fn structural_comparison(ctx: &Context, ast: Z3_ast) -> Option<bool> {
     let left = Z3_get_app_arg(z3, app, 0);
     let right = Z3_get_app_arg(z3, app, 1);
     let result = match kind {
-        k if k == DeclKind::ULT as u32 || k == DeclKind::ULEQ as u32 => {
+        decl_kind::ULT | decl_kind::ULEQ => {
             let limit = bitvector_numeral_u128(z3, right)?;
             let bound = bitvector_range(ctx, left)?.unsigned_upper;
-            (bound < limit || (k == DeclKind::ULEQ as u32 && bound == limit)).then_some(true)
+            (bound < limit || (kind == decl_kind::ULEQ && bound == limit)).then_some(true)
         }
-        k if [DeclKind::SLT, DeclKind::SLEQ, DeclKind::SGT, DeclKind::SGEQ].map(|d| d as u32).contains(&k) => {
+        decl_kind::SLT | decl_kind::SLEQ | decl_kind::SGT | decl_kind::SGEQ => {
             // 常量阈值与有符号区间比较。区间跨过阈值或运算可能回绕时保留未决分支。
             if !rewrite::is_bitvector_numeral(z3, left) && !rewrite::is_bitvector_numeral(z3, right) {
                 return None;
             }
-            let (a, b) =
-                if k == DeclKind::SGT as u32 || k == DeclKind::SGEQ as u32 { (right, left) } else { (left, right) };
+            let (a, b) = if kind == decl_kind::SGT || kind == decl_kind::SGEQ { (right, left) } else { (left, right) };
             let (a, b) = (bitvector_range(ctx, a)?, bitvector_range(ctx, b)?);
-            let inclusive = k == DeclKind::SLEQ as u32 || k == DeclKind::SGEQ as u32;
+            let inclusive = kind == decl_kind::SLEQ || kind == decl_kind::SGEQ;
             if a.max < b.min || (inclusive && a.max == b.min) {
                 Some(true)
             } else if a.min > b.max || (!inclusive && a.min == b.max) {

@@ -2,9 +2,7 @@
 use super::*;
 use ahash::AHashMap;
 
-const AND_MASK: u32 = DeclKind::BAND as u32;
-const COMPLEMENT: u32 = DeclKind::BNOT as u32;
-const ADD: u32 = DeclKind::BADD as u32;
+use decl_kind::{BADD as ADD, BAND as AND_MASK, BNOT as COMPLEMENT};
 
 #[cfg(test)]
 thread_local! {
@@ -168,7 +166,7 @@ unsafe fn simplified(context: &Context, term: Z3_ast) -> Option<Ast<'_>> {
 
 unsafe fn scaled(ctx: Z3_context, term: Z3_ast) -> Option<(Z3_ast, u32)> {
     let (app, op) = application(ctx, term)?;
-    if op == DeclKind::BMUL as u32 && Z3_get_app_num_args(ctx, app) == 2 {
+    if op == decl_kind::BMUL && Z3_get_app_num_args(ctx, app) == 2 {
         let (operand, factor, _) = bitvector_constant_operand(ctx, app)?;
         Some((zero_base(ctx, operand), literal_power(ctx, factor)?))
     } else {
@@ -253,13 +251,13 @@ unsafe fn disjoint_comparisons<'ctx>(
 ) -> Option<((Z3_ast, Z3_ast), (Z3_ast, Z3_ast))> {
     let ctx = context.z3_ctx;
     let comparison = |term| {
-        use DeclKind::*;
+        use decl_kind::*;
         let (app, op) = application(ctx, term)?;
         let (le, ge) = if signed { (SLEQ, SGEQ) } else { (ULEQ, UGEQ) };
-        if op != le as u32 && op != ge as u32 {
+        if op != le && op != ge {
             return None;
         }
-        let index = u32::from(op == ge as u32);
+        let index = u32::from(op == ge);
         Some((Z3_get_app_arg(ctx, app, index), Z3_get_app_arg(ctx, app, 1 - index)))
     };
     let mut remaining = 32;

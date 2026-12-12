@@ -30,10 +30,10 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
             unsafe {
                 let Some((app, kind)) = application(z3, term) else { continue };
                 let arg = |index| Z3_get_app_arg(z3, app, index);
-                if kind == DeclKind::NOT as u32 {
+                if kind == decl_kind::NOT {
                     pending.push((arg(0), !positive));
-                } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
-                    if kind == DeclKind::AND as u32 {
+                } else if kind == decl_kind::AND || kind == decl_kind::OR {
+                    if kind == decl_kind::AND {
                         let conjunction = owned_ast(target.ctx, term);
                         if let Some((word, bound, strict)) = prefix_range::split_unsigned_bound(&conjunction) {
                             let width = word.bv_width().unwrap();
@@ -48,9 +48,9 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
                         }
                         pending.push((arg(i), positive));
                     }
-                } else if kind == DeclKind::ITE as u32 {
+                } else if kind == decl_kind::ITE {
                     pending.extend([(arg(2), positive), (arg(1), positive)]);
-                } else if kind == DeclKind::ULEQ as u32 || kind == DeclKind::ULT as u32 {
+                } else if kind == decl_kind::ULEQ || kind == decl_kind::ULT {
                     let value = arg(0);
                     // 第一次读取定义时，减去常量可能已归一化成加法，减零也可能已折叠。
                     if !rotated_operand(z3, value) {
@@ -61,7 +61,7 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
                         comparisons.push(Comparison {
                             value,
                             bound: owned_ast(target.ctx, arg(1)),
-                            strict: kind == DeclKind::ULT as u32,
+                            strict: kind == decl_kind::ULT,
                             positive,
                             width,
                         });
@@ -156,8 +156,7 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
         let copy = rejected?;
         let premises = std::cell::OnceCell::new();
         let first = repairable_premise(root, copy.model, &premises)?;
-        let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(ctx.z3_ctx);
-        boolean_definition(ctx, first, free)?;
+        boolean_definition(ctx, first)?;
         let conjuncts = premises.get().expect("旋转候选的查询前提必须已展开");
         let (repaired, _) = repair_boolean_definitions(ctx, copy.model, conjuncts.iter().copied())?;
         verify_or_complete_array_reads(root.ctx, repaired, root.z3_ast)
@@ -165,8 +164,7 @@ impl<'ast, 'ctx> RotatedTarget<'ast, 'ctx> {
 }
 
 unsafe fn rotated_operand(z3: Z3_context, value: Z3_ast) -> bool {
-    application(z3, value)
-        .is_some_and(|(_, op)| [DeclKind::BSUB, DeclKind::BADD, DeclKind::BOR].map(|kind| kind as u32).contains(&op))
+    application(z3, value).is_some_and(|(_, op)| [decl_kind::BSUB, decl_kind::BADD, decl_kind::BOR].contains(&op))
 }
 
 /// 沿一条数据依赖反演，保留当前模型中未参与该依赖的位。
@@ -221,21 +219,21 @@ unsafe fn invert_value<'ctx>(
                 if let Some((inner, lo, _)) = extract_bitfield(z3, term) {
                     let Some(old) = bits(inner) else { continue };
                     (inner, (old & !(mask << lo)) | desired << lo)
-                } else if kind == DeclKind::ITE as u32 {
+                } else if kind == decl_kind::ITE {
                     let Some(active) = evaluate_bool(ctx, source, arg(0), false) else { continue };
                     (arg(if active { 1 } else { 2 }), desired)
-                } else if kind == DeclKind::ZERO_EXT as u32 || kind == DeclKind::SIGN_EXT as u32 {
+                } else if kind == decl_kind::ZERO_EXT || kind == decl_kind::SIGN_EXT {
                     (arg(0), desired)
-                } else if kind == DeclKind::BNOT as u32 {
+                } else if kind == decl_kind::BNOT {
                     (arg(0), !desired)
-                } else if kind == DeclKind::BSHL as u32 || kind == DeclKind::BLSHR as u32 {
+                } else if kind == decl_kind::BSHL || kind == decl_kind::BLSHR {
                     let Some(shift) = bits(arg(1)).and_then(|shift| u32::try_from(shift).ok()) else { continue };
                     if shift >= width {
                         continue;
                     }
                     let child = arg(0);
                     let Some(old) = bits(child) else { continue };
-                    let inverse = if kind == DeclKind::BSHL as u32 {
+                    let inverse = if kind == decl_kind::BSHL {
                         desired >> shift | old & !(mask >> shift)
                     } else {
                         desired << shift | old & crate::bitvector::bzhi_u128(u128::MAX, shift)
@@ -243,13 +241,13 @@ unsafe fn invert_value<'ctx>(
                     (child, inverse)
                 } else {
                     let arity = Z3_get_app_num_args(z3, app);
-                    let operation = if kind == DeclKind::CONCAT as u32 {
+                    let operation = if kind == decl_kind::CONCAT {
                         Operation::Concat { end: width }
-                    } else if kind == DeclKind::BADD as u32 || kind == DeclKind::BSUB as u32 {
+                    } else if kind == decl_kind::BADD || kind == decl_kind::BSUB {
                         let Some(old) = bits(term) else { continue };
-                        Operation::Add { delta: desired.wrapping_sub(old), subtract: kind == DeclKind::BSUB as u32 }
-                    } else if arity <= 8 && (kind == DeclKind::BOR as u32 || kind == DeclKind::BAND as u32) {
-                        Operation::Bitwise { is_or: kind == DeclKind::BOR as u32 }
+                        Operation::Add { delta: desired.wrapping_sub(old), subtract: kind == decl_kind::BSUB }
+                    } else if arity <= 8 && (kind == decl_kind::BOR || kind == decl_kind::BAND) {
+                        Operation::Bitwise { is_or: kind == decl_kind::BOR }
                     } else {
                         continue;
                     };

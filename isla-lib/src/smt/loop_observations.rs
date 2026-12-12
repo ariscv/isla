@@ -72,7 +72,7 @@ impl<B: BV> Solver<'_, B> {
                     continue;
                 }
                 if let Some((app, kind)) = application(ctx, node) {
-                    if kind == DeclKind::AND as u32 {
+                    if kind == decl_kind::AND {
                         pending.extend((0..Z3_get_app_num_args(ctx, app)).rev().map(|i| Z3_get_app_arg(ctx, app, i)));
                         continue;
                     }
@@ -140,11 +140,11 @@ impl<B: BV> Solver<'_, B> {
                 }
                 facts.insert(unsigned_condition(ctx, node));
                 if let Some((app, kind)) = application(ctx, node) {
-                    if kind == DeclKind::AND as u32 {
+                    if kind == decl_kind::AND {
                         push_children(ctx, app, &mut pending);
                         continue;
                     }
-                    if kind == DeclKind::EQ as u32 {
+                    if kind == decl_kind::EQ {
                         equations.push((Z3_get_app_arg(ctx, app, 0), Z3_get_app_arg(ctx, app, 1)));
                     }
                 }
@@ -185,7 +185,7 @@ impl<B: BV> Solver<'_, B> {
             }
             unsafe {
                 if let Some((app, kind)) = application(ctx, node) {
-                    if kind == DeclKind::ITE as u32 {
+                    if kind == decl_kind::ITE {
                         let selector = Z3_get_app_arg(ctx, app, 0);
                         counts.ites += 1;
                         if detail {
@@ -214,7 +214,7 @@ impl<B: BV> Solver<'_, B> {
 
 unsafe fn unsigned_condition(ctx: Z3_context, mut node: Z3_ast) -> Z3_ast {
     while let Some((app, kind)) = application(ctx, node) {
-        if kind != DeclKind::NOT as u32 {
+        if kind != decl_kind::NOT {
             break;
         }
         node = Z3_get_app_arg(ctx, app, 0);

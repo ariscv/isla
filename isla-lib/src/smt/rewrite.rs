@@ -79,7 +79,7 @@ pub fn diagnostics() -> serde_json::Value {
 }
 
 // 现用 Z3 在新运算加入后存在 z3-sys 未覆盖的枚举值。通过整数读取避免
-// 对未解释函数等节点构造无效的 Rust enum；这里只匹配稳定的基础运算编号。
+// 对未解释函数等节点构造无效的 Rust enum；算子编号统一取自链接库对应的头文件。
 extern "C" {
     #[link_name = "Z3_get_decl_kind"]
     pub(super) fn decl_kind_raw(ctx: Z3_context, decl: Z3_func_decl) -> u32;
@@ -107,7 +107,7 @@ pub(super) unsafe fn application(ctx: Z3_context, node: Z3_ast) -> Option<(Z3_ap
 }
 
 pub(super) unsafe fn is_bitvector_numeral(ctx: Z3_context, node: Z3_ast) -> bool {
-    application(ctx, node).is_some_and(|(_, kind)| kind == DeclKind::BNUM as u32)
+    application(ctx, node).is_some_and(|(_, kind)| kind == decl_kind::BNUM)
 }
 
 pub(super) unsafe fn bitvector_numeral_u128(z3: Z3_context, ast: Z3_ast) -> Option<u128> {
@@ -130,7 +130,7 @@ pub(super) unsafe fn bitvector_numeral_u128(z3: Z3_context, ast: Z3_ast) -> Opti
 /// 返回截取的操作数、低位索引和高位索引。
 pub(super) unsafe fn extract_bitfield(ctx: Z3_context, ast: Z3_ast) -> Option<(Z3_ast, u32, u32)> {
     let (app, kind) = application(ctx, ast)?;
-    if kind != DeclKind::EXTRACT as u32 {
+    if kind != decl_kind::EXTRACT {
         return None;
     }
     let decl = Z3_get_app_decl(ctx, app);
@@ -144,8 +144,8 @@ impl<'ctx> Ast<'ctx> {
         unsafe { application(self.ctx.z3_ctx, self.z3_ast).map(|(_, kind)| kind) }
     }
 
-    pub(super) fn rewrite_kind(&self, kind: DeclKind) -> bool {
-        self.rewrite_decl_kind() == Some(kind as u32)
+    pub(super) fn rewrite_kind(&self, kind: u32) -> bool {
+        self.rewrite_decl_kind() == Some(kind)
     }
 
     /// 调用方须保证当前 AST 是应用节点。
@@ -204,7 +204,7 @@ unsafe fn leading_zeros_lower_bound_memo(
     let arg = |i| Z3_get_app_arg(z3, app, i);
     let count = || Z3_get_app_num_args(z3, app);
     let result = match kind {
-        k if k == DeclKind::BNUM as u32 => {
+        decl_kind::BNUM => {
             let bits = CStr::from_ptr(Z3_get_numeral_binary_string(z3, node)).to_bytes();
             if bits.iter().all(|&bit| bit == b'0') {
                 width
@@ -212,14 +212,14 @@ unsafe fn leading_zeros_lower_bound_memo(
                 width.saturating_sub(bits.len() as u32)
             }
         }
-        k if k == DeclKind::ZERO_EXT as u32 => {
+        decl_kind::ZERO_EXT => {
             let child = arg(0);
             match width.checked_sub(bitvector_width(z3, child)) {
                 Some(ext) => ext.saturating_add(leading_zeros_lower_bound_memo(z3, child, depth - 1, memo)).min(width),
                 None => 0,
             }
         }
-        k if k == DeclKind::CONCAT as u32 => {
+        decl_kind::CONCAT => {
             let mut zeros: u32 = 0;
             for i in 0..count() {
                 let child = arg(i);
@@ -231,7 +231,7 @@ unsafe fn leading_zeros_lower_bound_memo(
             }
             zeros.min(width)
         }
-        k if k == DeclKind::BMUL as u32 && count() == 2 => {
+        decl_kind::BMUL if count() == 2 => {
             let (lhs, rhs) = (arg(0), arg(1));
             let pair = if is_bitvector_numeral(z3, lhs) {
                 Some((lhs, rhs))
@@ -254,7 +254,7 @@ unsafe fn leading_zeros_lower_bound_memo(
                 0
             }
         }
-        k if (k == DeclKind::BSHL as u32 || k == DeclKind::BLSHR as u32) && count() == 2 => {
+        decl_kind::BSHL | decl_kind::BLSHR if count() == 2 => {
             let amount = arg(1);
             if !is_bitvector_numeral(z3, amount) {
                 0
@@ -265,7 +265,7 @@ unsafe fn leading_zeros_lower_bound_memo(
                     width
                 } else {
                     let zeros = leading_zeros_lower_bound_memo(z3, arg(0), depth - 1, memo);
-                    if k == DeclKind::BSHL as u32 {
+                    if kind == decl_kind::BSHL {
                         zeros.saturating_sub(shift as u32)
                     } else {
                         zeros.saturating_add(shift as u32).min(width)
@@ -273,21 +273,21 @@ unsafe fn leading_zeros_lower_bound_memo(
                 }
             }
         }
-        k if k == DeclKind::BAND as u32 => {
+        decl_kind::BAND => {
             let mut best = 0;
             for i in 0..count() {
                 best = best.max(leading_zeros_lower_bound_memo(z3, arg(i), depth - 1, memo));
             }
             best
         }
-        k if k == DeclKind::BOR as u32 || k == DeclKind::BXOR as u32 => {
+        decl_kind::BOR | decl_kind::BXOR => {
             let mut best = width;
             for i in 0..count() {
                 best = best.min(leading_zeros_lower_bound_memo(z3, arg(i), depth - 1, memo));
             }
             best
         }
-        k if k == DeclKind::BADD as u32 => {
+        decl_kind::BADD => {
             let arity = count();
             if arity == 2 {
                 let lhs = leading_zeros_lower_bound_memo(z3, arg(0), depth - 1, memo);
@@ -324,7 +324,7 @@ unsafe fn leading_zeros_lower_bound_memo(
                 }
             }
         }
-        k if k == DeclKind::ITE as u32 => {
+        decl_kind::ITE => {
             let lhs = leading_zeros_lower_bound_memo(z3, arg(1), depth - 1, memo);
             let rhs = leading_zeros_lower_bound_memo(z3, arg(2), depth - 1, memo);
             lhs.min(rhs)
@@ -365,7 +365,7 @@ unsafe fn sign_bit(ctx: &Context, base: Z3_ast, width: u32) -> (Ast<'_>, Ast<'_>
 
 unsafe fn concat_application(z3: Z3_context, node: Z3_ast) -> Option<Z3_app> {
     let (app, kind) = application(z3, node)?;
-    (kind == DeclKind::CONCAT as u32).then_some(app)
+    (kind == decl_kind::CONCAT).then_some(app)
 }
 
 // 把最宽的子树留到循环末尾，递归处理的子树至多为当前位宽的一半。
@@ -398,10 +398,10 @@ unsafe fn repeated_concat_bit(z3: Z3_context, mut node: Z3_ast, bit: Z3_ast, vis
 
 pub(super) unsafe fn sign_extension_base(z3: Z3_context, node: Z3_ast) -> Option<(Z3_ast, Option<Z3_ast>)> {
     let (mut app, kind) = application(z3, node)?;
-    if kind == DeclKind::SIGN_EXT as u32 {
+    if kind == decl_kind::SIGN_EXT {
         return Some((Z3_get_app_arg(z3, app, 0), None));
     }
-    if kind != DeclKind::CONCAT as u32 {
+    if kind != decl_kind::CONCAT {
         return None;
     }
 
@@ -444,15 +444,12 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
     }
     let z3 = ast.ctx.z3_ctx;
     unsafe {
-        const SLEQ: u32 = DeclKind::SLEQ as u32;
-        const SLT: u32 = DeclKind::SLT as u32;
-        const SGEQ: u32 = DeclKind::SGEQ as u32;
-        const SGT: u32 = DeclKind::SGT as u32;
+        use decl_kind::{SGEQ, SGT, SLEQ, SLT};
         let Some((app, kind)) = application(z3, ast.z3_ast) else { return ast };
         let arg = |i| Z3_get_app_arg(z3, app, i);
         match kind {
-            k if k == DeclKind::EQ as u32 && rules.0 & 1 != 0 => {
-                let is_ite = |node| application(z3, node).is_some_and(|(_, kind)| kind == DeclKind::ITE as u32);
+            decl_kind::EQ if rules.0 & 1 != 0 => {
+                let is_ite = |node| application(z3, node).is_some_and(|(_, kind)| kind == decl_kind::ITE);
                 let (left, right) = (arg(0), arg(1));
                 // 只分配有限数据相等判断，避免任意位向量 ITE 比较的交叉乘积。
                 if (is_ite(left) || is_ite(right))
@@ -464,7 +461,7 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
                     return result;
                 }
             }
-            k if k == DeclKind::BNOT as u32 && rules.0 & 2 != 0 => {
+            decl_kind::BNOT if rules.0 & 2 != 0 => {
                 if let Some((a, b)) = mask_and_operands(z3, arg(0)) {
                     let z3_ast = Z3_mk_bvand(z3, a, b);
                     Z3_inc_ref(z3, z3_ast);
@@ -472,7 +469,7 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
                     return Ast { ctx: ast.ctx, z3_ast };
                 }
             }
-            k if k == DeclKind::ULEQ as u32 && rules.0 & 4 != 0 => {
+            decl_kind::ULEQ if rules.0 & 4 != 0 => {
                 let (value, constant) = (arg(0), arg(1));
                 if let Some(sign) = sign_bound(ast.ctx, value, constant) {
                     hit(2);
@@ -503,14 +500,14 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
 
 unsafe fn mask_and_operands(z3: Z3_context, inner: Z3_ast) -> Option<(Z3_ast, Z3_ast)> {
     let (app, kind) = application(z3, inner)?;
-    if kind != DeclKind::BOR as u32 || Z3_get_app_num_args(z3, app) != 2 {
+    if kind != decl_kind::BOR || Z3_get_app_num_args(z3, app) != 2 {
         return None;
     }
     let (lhs, rhs) = (Z3_get_app_arg(z3, app, 0), Z3_get_app_arg(z3, app, 1));
     let ((lhs, lhs_kind), (rhs, rhs_kind)) = (application(z3, lhs)?, application(z3, rhs)?);
     let (not, xor) = match (lhs_kind, rhs_kind) {
-        (a, b) if a == DeclKind::BNOT as u32 && b == DeclKind::BXOR as u32 => (lhs, rhs),
-        (a, b) if a == DeclKind::BXOR as u32 && b == DeclKind::BNOT as u32 => (rhs, lhs),
+        (decl_kind::BNOT, decl_kind::BXOR) => (lhs, rhs),
+        (decl_kind::BXOR, decl_kind::BNOT) => (rhs, lhs),
         _ => return None,
     };
     if Z3_get_app_num_args(z3, xor) != 2 {
@@ -600,7 +597,7 @@ unsafe fn data_equal<'ctx>(ctx: &'ctx Context, a: Z3_ast, b: Z3_ast) -> Ast<'ctx
         Join(Key, Z3_ast, Key, Key),
     }
     let z3 = ctx.z3_ctx;
-    let ite = |node| application(z3, node).and_then(|(app, kind)| (kind == DeclKind::ITE as u32).then_some(app));
+    let ite = |node| application(z3, node).and_then(|(app, kind)| (kind == decl_kind::ITE).then_some(app));
     let root = (a, b);
     let mut memo: HashMap<Key, Ast<'ctx>> = HashMap::new();
     let mut pending = vec![Step::Visit(a, b)];
@@ -647,7 +644,7 @@ unsafe fn data_equal<'ctx>(ctx: &'ctx Context, a: Z3_ast, b: Z3_ast) -> Ast<'ctx
 // Datatype 等号的两侧若均为零元构造子，Z3 只检查构造子身份。
 unsafe fn is_enum_member_raw(z3: Z3_context, node: Z3_ast) -> bool {
     application(z3, node)
-        .is_some_and(|(app, kind)| kind == DeclKind::DT_CONSTRUCTOR as u32 && Z3_get_app_num_args(z3, app) == 0)
+        .is_some_and(|(app, kind)| kind == decl_kind::DT_CONSTRUCTOR && Z3_get_app_num_args(z3, app) == 0)
 }
 
 const SMALL_REWRITE_LIMIT: usize = 8_192;
@@ -665,19 +662,9 @@ pub(super) struct SmallSimplifications {
     insertion_order: VecDeque<SmallRewriteKey>,
     // 原生输出由 entries 持有。记录共享输出的输入数，保留复验标记直到最后一条被淘汰。
     outputs: ahash::AHashMap<SmallRewriteKey, SmallRewriteOutput>,
-    uninterpreted_kind: Option<u32>,
 }
 
 impl SmallSimplifications {
-    pub(super) fn uninterpreted_kind(&mut self, z3: Z3_context) -> u32 {
-        // z3-sys 的编号早于当前 libz3，通过未解释常量读取本库的实际值。
-        *self.uninterpreted_kind.get_or_insert_with(|| unsafe {
-            let sort = Z3_mk_bool_sort(z3);
-            let constant = Z3_mk_fresh_const(z3, ptr::null(), sort);
-            decl_kind_raw(z3, Z3_get_app_decl(z3, Z3_to_app(z3, constant)))
-        })
-    }
-
     pub(super) fn clear(&mut self, z3: Z3_context) {
         self.outputs.clear();
         self.insertion_order.clear();
@@ -714,18 +701,15 @@ impl Ast<'_> {
             let app = |term| Z3_is_app(z3, term).then(|| ast_as_app_unchecked(z3, term));
             let kind = |node| decl_kind_raw(z3, Z3_get_app_decl(z3, node));
             let Some(mut node) = app(self.z3_ast) else { return false };
-            if kind(node) == DeclKind::NOT as u32 {
+            if kind(node) == decl_kind::NOT {
                 let Some(inner) = app(Z3_get_app_arg(z3, node, 0)) else { return false };
                 node = inner;
             }
-            let is_variable = |node| {
-                Z3_get_app_num_args(z3, node) == 0
-                    && kind(node) == self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3)
-            };
+            let is_variable = |node| Z3_get_app_num_args(z3, node) == 0 && kind(node) == decl_kind::UNINTERPRETED;
             if Z3_get_app_num_args(z3, node) == 0 {
                 return Z3_get_sort_kind(z3, Z3_get_sort(z3, self.z3_ast)) == SortKind::Bool && is_variable(node);
             }
-            if kind(node) != DeclKind::EQ as u32 {
+            if kind(node) != decl_kind::EQ {
                 return false;
             }
             let lhs = Z3_get_app_arg(z3, node, 0);
@@ -740,8 +724,7 @@ impl Ast<'_> {
             // 使用这个结论；同一变量的两个切片可能重叠。
             let free_slice = |term| {
                 app(term).is_some_and(|slice| {
-                    kind(slice) == DeclKind::EXTRACT as u32
-                        && app(Z3_get_app_arg(z3, slice, 0)).is_some_and(is_variable)
+                    kind(slice) == decl_kind::EXTRACT && app(Z3_get_app_arg(z3, slice, 0)).is_some_and(is_variable)
                 })
             };
             (lhs_var && (rhs_var || literal(rhs)))
@@ -782,7 +765,7 @@ impl Ast<'_> {
     /// 两条臂都是叶子时，先复用选择条件的化简。不缓存 ITE 本身：
     /// 额外持有一个 ITE 引用可能改变后续 extract 的原生结果。
     pub(super) fn simplify_terminal_choice(&self) -> Option<Self> {
-        if !self.ctx.has_unbounded_rewriting() || !self.rewrite_kind(DeclKind::ITE) {
+        if !self.ctx.has_unbounded_rewriting() || !self.rewrite_kind(decl_kind::ITE) {
             return None;
         }
         let [mut guard, mut left, mut right]: [Self; 3] =
@@ -797,16 +780,16 @@ impl Ast<'_> {
         }
         // 仅接纳变量、字面量，以及变量切片与字面量的相等比较。这样的条件
         // 在独立调用和 ITE 子项中的化简不依赖父节点或引用数。
-        let selector = if guard.rewrite_kind(DeclKind::NOT) { guard.rewrite_args().remove(0) } else { guard.clone() };
+        let selector = if guard.rewrite_kind(decl_kind::NOT) { guard.rewrite_args().remove(0) } else { guard.clone() };
         if !leaf(&selector) {
-            if !selector.rewrite_kind(DeclKind::EQ) {
+            if !selector.rewrite_kind(decl_kind::EQ) {
                 return None;
             }
             let args = selector.rewrite_args();
             if !args.iter().any(|arg| unsafe { is_bitvector_numeral(z3, arg.z3_ast) })
                 || !args.iter().all(|arg| {
                     arg.bv_width().is_some()
-                        && (leaf(arg) || (arg.rewrite_kind(DeclKind::EXTRACT) && leaf(&arg.rewrite_args()[0])))
+                        && (leaf(arg) || (arg.rewrite_kind(decl_kind::EXTRACT) && leaf(&arg.rewrite_args()[0])))
                 })
             {
                 return None;
@@ -834,7 +817,7 @@ impl Ast<'_> {
         if let Some(truth) = guard.get_bool_value() {
             return Some(if truth { left } else { right });
         }
-        if guard.rewrite_kind(DeclKind::NOT) {
+        if guard.rewrite_kind(decl_kind::NOT) {
             guard = guard.rewrite_args().remove(0);
             std::mem::swap(&mut left, &mut right);
         }
@@ -861,8 +844,7 @@ impl Ast<'_> {
             self.z3_ast = result;
             return true;
         }
-        let uninterpreted_kind = table.uninterpreted_kind(z3);
-        if !small_rewrite_input(z3, self.z3_ast, uninterpreted_kind) {
+        if !small_rewrite_input(z3, self.z3_ast) {
             return self.simplify_native();
         }
         let original = self.clone();
@@ -870,7 +852,7 @@ impl Ast<'_> {
             return false;
         }
         let output = (self.z3_ast, default_params);
-        if small_rewrite_input(z3, self.z3_ast, uninterpreted_kind) {
+        if small_rewrite_input(z3, self.z3_ast) {
             let tracked = table.outputs.entry(output).or_default();
             tracked.verified |= key == output && tracked.cached_inputs != 0;
             tracked.cached_inputs += 1;
@@ -889,8 +871,8 @@ impl Ast<'_> {
 
 // 只允许无需依赖共享引用数即可化简的小型 BV／布尔式。排除 ITE、除法、
 // 绑定器及非原子数据项，避免重用受 Z3 引用数启发式影响的结构。
-fn small_rewrite_input(z3: Z3_context, root: Z3_ast, uninterpreted_kind: u32) -> bool {
-    use DeclKind::*;
+fn small_rewrite_input(z3: Z3_context, root: Z3_ast) -> bool {
+    use decl_kind::*;
     let mut pending = [root; 16];
     let mut count = 1;
     // 只检查少量节点。失败后沿用同一个化简调用，预算和表达式结果保持原有语义。
@@ -906,13 +888,13 @@ fn small_rewrite_input(z3: Z3_context, root: Z3_ast, uninterpreted_kind: u32) ->
             };
             let arity = Z3_get_app_num_args(z3, app) as usize;
             match kind {
-                k if k == BNUM as u32 => (),
-                k if k == DT_CONSTRUCTOR as u32 => {
+                BNUM => (),
+                DT_CONSTRUCTOR => {
                     if arity != 0 {
                         return false;
                     }
                 }
-                k if k == uninterpreted_kind => {
+                decl_kind::UNINTERPRETED => {
                     let sort = sort_kind_raw(z3, Z3_get_sort(z3, term));
                     if arity != 0
                         || ![SortKind::Bool, SortKind::BV, SortKind::Datatype].map(|kind| kind as u32).contains(&sort)
@@ -924,8 +906,7 @@ fn small_rewrite_input(z3: Z3_context, root: Z3_ast, uninterpreted_kind: u32) ->
                     TRUE, FALSE, NOT, AND, OR, EQ, BADD, BSUB, BMUL, BNOT, BAND, BOR, BXOR, CONCAT, EXTRACT, ZERO_EXT,
                     SIGN_EXT, ULEQ, ULT, SLEQ, SLT,
                 ]
-                .into_iter()
-                .any(|op| k == op as u32) =>
+                .contains(&k) =>
                 {
                     if count + arity > pending.len() {
                         return false;

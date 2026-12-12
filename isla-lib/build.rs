@@ -53,6 +53,44 @@ fn version() -> String {
     }
 }
 
+// 由 C 编译器解释 Z3_decl_kind 的显式赋值和隐式递增，避免依赖旧绑定中的枚举值。
+fn generate_z3_decl_kinds(include: Option<&Path>) {
+    use std::{env, fs, path::PathBuf};
+
+    println!("cargo:rerun-if-env-changed=CC");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let source = out.join("z3_decl_kinds.c");
+    let probe = out.join("z3_decl_kinds");
+    let mut program = String::from("#include <stdio.h>\n#include <z3.h>\nint main(void) {\n");
+    let names = "TRUE FALSE EQ DISTINCT ITE AND OR IFF XOR NOT IMPLIES STORE SELECT
+        BNUM BNEG BADD BSUB BMUL BSDIV BUDIV BSREM BUREM
+        ULEQ SLEQ UGEQ SGEQ ULT SLT UGT SGT BAND BOR BNOT BXOR BNAND BNOR BXNOR
+        CONCAT SIGN_EXT ZERO_EXT EXTRACT REPEAT BSHL BLSHR BASHR
+        BSDIV_I BUDIV_I BSREM_I BUREM_I PR_UNDEF DT_CONSTRUCTOR DT_RECOGNISER DT_IS FPA_DIV UNINTERPRETED BSMUL_NO_UDFL";
+    for name in names.split_whitespace() {
+        if name == "BSMUL_NO_UDFL" {
+            program.push_str("puts(\"#[cfg(test)]\");\n");
+        }
+        program.push_str(&format!("printf(\"pub const {name}: u32 = %u;\\n\", (unsigned)Z3_OP_{name});\n"));
+    }
+    program.push_str("return 0;\n}\n");
+    fs::write(&source, program).unwrap();
+    let mut cc = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    if let Some(include) = include {
+        for name in ["z3.h", "z3_api.h"] {
+            let header = include.join(name);
+            println!("cargo:rerun-if-changed={}", header.display());
+            assert!(header.is_file(), "找不到 Z3 头文件 {}", header.display());
+        }
+        cc.arg("-I").arg(include);
+    }
+    let status = cc.arg(&source).arg("-o").arg(&probe).status().expect("无法启动 C 编译器");
+    assert!(status.success(), "无法从 Z3 头文件读取算子编号");
+    let output = Command::new(probe).output().expect("无法执行 Z3 算子编号提取程序");
+    assert!(output.status.success(), "提取 Z3 算子编号失败");
+    fs::write(out.join("z3_decl_kinds.rs"), output.stdout).unwrap();
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn configure_z3() {
     use std::env;
@@ -60,7 +98,6 @@ fn configure_z3() {
     use std::path::PathBuf;
 
     println!("cargo:rerun-if-changed=.");
-    println!("cargo:rerun-if-env-changed=ISLA_Z3_PREFIX");
     println!("cargo:rerun-if-env-changed=HOME");
     let prefix = match env::var_os("ISLA_Z3_PREFIX") {
         Some(prefix) => PathBuf::from(prefix),
@@ -68,6 +105,7 @@ fn configure_z3() {
             .join(".local/opt/z3-official-d6c9b4fbb"),
     };
     assert!(prefix.is_absolute(), "Z3 安装前缀必须是绝对路径：{}", prefix.display());
+    generate_z3_decl_kinds(Some(&prefix.join("include")));
     let lib_dir = prefix.join("lib");
     let library = lib_dir.join("libz3.so");
     println!("cargo:rerun-if-changed={}", library.display());
@@ -131,20 +169,23 @@ fn main() {
     let runtime = if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" { "c++" } else { "stdc++" };
     println!("cargo:rustc-link-lib=dylib={runtime}");
 
+    println!("cargo:rerun-if-env-changed=ISLA_Z3_PREFIX");
     match (std::env::var("HOST").unwrap().as_str(), std::env::var("TARGET").unwrap().as_str()) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
         ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu") => configure_z3(),
-        _ => println!("cargo:rustc-link-search=.."),
-    }
-    lalrpop::process_root().unwrap();
-
-    // On macos, libz3 might be installed via homebrew
-    if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
-        let homebrew_lib_dir = Path::new("/opt/homebrew/lib");
-        if homebrew_lib_dir.exists() {
-            println!("cargo:rustc-link-search=/opt/homebrew/lib")
+        _ => {
+            let prefix = std::env::var_os("ISLA_Z3_PREFIX").map(std::path::PathBuf::from).or_else(|| {
+                (cfg!(all(target_os = "macos", target_arch = "aarch64")) && Path::new("/opt/homebrew/lib").exists())
+                    .then(|| "/opt/homebrew".into())
+            });
+            if let Some(prefix) = &prefix {
+                println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
+            }
+            println!("cargo:rustc-link-search=..");
+            generate_z3_decl_kinds(prefix.as_ref().map(|path| path.join("include")).as_deref());
         }
     }
+    lalrpop::process_root().unwrap();
 
     println!("cargo:rustc-env=ISLA_VERSION={}", version());
 }

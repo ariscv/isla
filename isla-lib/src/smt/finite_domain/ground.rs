@@ -292,7 +292,7 @@ impl Op {
         macro_rules! operations {
             ($( $decl:ident => $op:expr ),+ $(,)?) => {
                 match kind {
-                    $(kind if kind == DeclKind::$decl as u32 => Some($op),)+
+                    $(decl_kind::$decl => Some($op),)+
                     _ => None,
                 }
             };
@@ -302,7 +302,7 @@ impl Op {
             BNOT => Op::Bvnot, BNEG => Op::Bvneg, BAND => Op::Bvand, BOR => Op::Bvor,
             BXOR => Op::Bvxor, BNAND => Op::Bvnand, BNOR => Op::Bvnor, BXNOR => Op::Bvxnor,
             BADD => Op::Bvadd, BSUB => Op::Bvsub, BMUL => Op::Bvmul,
-            BUDIV => Op::Bvudiv, BUDIV_I => Op::Bvudiv,
+            BUDIV => Op::Bvudiv, BUDIV_I => Op::Bvudiv, BSDIV => Op::Bvsdiv, BSDIV_I => Op::Bvsdiv,
             BUREM => Op::Bvurem, BUREM_I => Op::Bvurem, BSREM => Op::Bvsrem, BSREM_I => Op::Bvsrem,
             BSHL => Op::Bvshl, BLSHR => Op::Bvlshr, BASHR => Op::Bvashr,
             ULT => Op::Bvult, ULEQ => Op::Bvule, UGT => Op::Bvugt, UGEQ => Op::Bvuge,
@@ -476,8 +476,8 @@ pub(in crate::smt) fn fold_shallow<'ctx>(input: &Ast<'ctx>) -> Option<Ast<'ctx>>
     let value = unsafe {
         let (app, kind) = rewrite::application(z3, input.z3_ast)?;
         match kind {
-            k if k == DeclKind::TRUE as u32 || k == DeclKind::FALSE as u32 => return Some(input.clone()),
-            k if k == DeclKind::BNUM as u32 => {
+            decl_kind::TRUE | decl_kind::FALSE => return Some(input.clone()),
+            decl_kind::BNUM => {
                 let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, input.z3_ast));
                 return (width <= B129::MAX_WIDTH).then(|| input.clone());
             }
@@ -490,10 +490,10 @@ pub(in crate::smt) fn fold_shallow<'ctx>(input: &Ast<'ctx>) -> Option<Ast<'ctx>>
         }
         let evaluator = AstEvaluator::new(input.ctx);
         let arg = |i| Z3_get_app_arg(z3, app, i);
-        if kind == DeclKind::EQ as u32 && arg(0) == arg(1) {
+        if kind == decl_kind::EQ && arg(0) == arg(1) {
             return Some(Ast::mk_bool(input.ctx, true));
         }
-        if kind == DeclKind::ITE as u32 {
+        if kind == decl_kind::ITE {
             let chosen = if arg(1) == arg(2) {
                 arg(1)
             } else {
@@ -616,9 +616,9 @@ impl<'a> AstEvaluator<'a> {
     unsafe fn constant_with_kind(&self, node: Z3_ast, kind: u32) -> Option<Value> {
         let z3 = self.ctx.z3_ctx;
         match kind {
-            k if k == DeclKind::TRUE as u32 => Some(Value::Bool(true)),
-            k if k == DeclKind::FALSE as u32 => Some(Value::Bool(false)),
-            k if k == DeclKind::BNUM as u32 => {
+            decl_kind::TRUE => Some(Value::Bool(true)),
+            decl_kind::FALSE => Some(Value::Bool(false)),
+            decl_kind::BNUM => {
                 let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, node));
                 let bits = match width {
                     1..=64 => {
@@ -656,7 +656,7 @@ impl<'a> AstEvaluator<'a> {
     unsafe fn term(&self, node: Z3_ast, max_arity: u32) -> Option<Term<Z3_ast>> {
         let z3 = self.ctx.z3_ctx;
         let (app, kind) = rewrite::application(z3, node)?;
-        if kind == DeclKind::BNUM as u32 || kind == DeclKind::TRUE as u32 || kind == DeclKind::FALSE as u32 {
+        if kind == decl_kind::BNUM || kind == decl_kind::TRUE || kind == decl_kind::FALSE {
             return self.constant_with_kind(node, kind).map(Term::Constant);
         }
         let op = Op::from_application(z3, app, kind)?;
@@ -718,8 +718,7 @@ impl AstEvaluator<'_> {
                 }
                 let app = super::projection::ast_as_app_unchecked(z3, root);
                 if Z3_get_app_num_args(z3, app) != 0
-                    || rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app))
-                        != self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3)
+                    || rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app)) != decl_kind::UNINTERPRETED
                 {
                     return None;
                 }
@@ -766,5 +765,25 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn has_concrete_value_arms(&self, sym: Sym) -> bool {
         let ast = self.constant_binding(sym).unwrap().current_ast();
         AstEvaluator::new(self.ctx).has_concrete_value_arms(ast.z3_ast)
+    }
+}
+
+#[test]
+fn z3_decl_kind_ground_div_rem() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let x = solver.translate_exp(&Exp::Var(symbol));
+    let terms = division_tests::simplified_div_rem(&x, &x);
+    let evaluator = AstEvaluator::new(&ctx);
+    // 8 位补码中 -10 / 3 = -3，-10 % 3 = -1。
+    for (original, (input, expected)) in terms.into_iter().zip([(10, 3), (0xf6, 0xfd), (0xf6, 0xff), (10, 1)]) {
+        let term = original.substitute(&x, &Ast::mk_bv_u64(&ctx, 8, input)).unwrap();
+        assert_eq!(term.rewrite_decl_kind(), original.rewrite_decl_kind());
+        let folded = fold_shallow(&term).map(|value| value.get_numeral_u64().unwrap());
+        let projected = evaluator.project_value(term.z3_ast, None, &mut 64);
+        assert_eq!(folded, Some(expected));
+        assert_eq!(projected, Some(Value::Bits(B129::new(expected, 8))));
     }
 }

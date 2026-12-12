@@ -321,7 +321,6 @@ impl<'ctx> Lowering<'ctx> {
 
     unsafe fn solve_cnf(&self, native: &Native, goal: Z3_goal, model: Z3_model) -> Z3_lbool {
         let ctx = self.ctx.z3_ctx;
-        let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
         let mut ids = ahash::AHashMap::new();
         let mut atoms = Vec::new();
         let mut clause = Vec::new();
@@ -332,7 +331,7 @@ impl<'ctx> Lowering<'ctx> {
             }
             let formula = Z3_goal_formula(ctx, goal, i);
             let (app, kind) = rewrite::application(ctx, formula).expect("CNF 子句不是应用");
-            let disjunction = kind == DeclKind::OR as u32;
+            let disjunction = kind == decl_kind::OR;
             let count = if disjunction { Z3_get_app_num_args(ctx, app) } else { 1 };
             clause.clear();
             for j in 0..count {
@@ -342,21 +341,21 @@ impl<'ctx> Lowering<'ctx> {
                 }
                 let literal = if disjunction { Z3_get_app_arg(ctx, app, j) } else { formula };
                 let (app, kind) = rewrite::application(ctx, literal).expect("CNF 文字不是应用");
-                let negative = kind == DeclKind::NOT as u32;
+                let negative = kind == decl_kind::NOT;
                 let atom = if negative { Z3_get_app_arg(ctx, app, 0) } else { literal };
                 let (app, kind) = if negative {
                     rewrite::application(ctx, atom).expect("CNF 否定项不是应用")
                 } else {
                     (app, kind)
                 };
-                if kind == DeclKind::TRUE as u32 || kind == DeclKind::FALSE as u32 {
-                    if (kind == DeclKind::TRUE as u32) != negative {
+                if kind == decl_kind::TRUE || kind == decl_kind::FALSE {
+                    if (kind == decl_kind::TRUE) != negative {
                         continue 'clauses;
                     }
                     continue;
                 }
                 assert!(
-                    kind == free
+                    kind == decl_kind::UNINTERPRETED
                         && Z3_get_app_num_args(ctx, app) == 0
                         && rewrite::sort_kind_raw(ctx, Z3_get_sort(ctx, atom)) == SortKind::Bool as u32,
                     "CNF 中存在非零元布尔原子或嵌套公式，声明种类为 {kind}"

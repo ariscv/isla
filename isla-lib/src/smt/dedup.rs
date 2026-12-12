@@ -37,11 +37,10 @@ impl<B: BV> Solver<'_, B> {
         let z3 = self.ctx.z3_ctx;
         unsafe {
             let Some((app, kind)) = rewrite::application(z3, target.z3_ast) else { return false };
-            let positive = kind != DeclKind::NOT as u32;
+            let positive = kind != decl_kind::NOT;
             let symbol = if positive { target.z3_ast } else { Z3_get_app_arg(z3, app, 0) };
-            let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
             if !rewrite::application(z3, symbol)
-                .is_some_and(|(app, kind)| kind == free && Z3_get_app_num_args(z3, app) == 0)
+                .is_some_and(|(app, kind)| kind == decl_kind::UNINTERPRETED && Z3_get_app_num_args(z3, app) == 0)
             {
                 return false;
             }
@@ -55,7 +54,7 @@ impl<B: BV> Solver<'_, B> {
                 matching.mk_eq(&symbol).mk_not(),
             ];
             let (prefix, _) = self.region_query_complete(pending, None);
-            query::flatten_connective(z3, &prefix, DeclKind::AND).is_some_and(|terms| {
+            query::flatten_connective(z3, &prefix, decl_kind::AND).is_some_and(|terms| {
                 terms.into_iter().any(|term| refutations.iter().any(|opposite| opposite.z3_ast == term))
             })
         }
@@ -65,22 +64,22 @@ impl<B: BV> Solver<'_, B> {
     pub(super) fn branch_prefix_refutes(&self, targets: &[Z3_ast], pending: &[Z3_ast]) -> bool {
         let z3 = self.ctx.z3_ctx;
         unsafe {
-            let Some(conjuncts) = query::flatten_connective(z3, targets, DeclKind::AND) else { return false };
+            let Some(conjuncts) = query::flatten_connective(z3, targets, decl_kind::AND) else { return false };
             let opposites: Vec<_> = conjuncts
                 .into_iter()
                 .filter_map(|part| {
                     let (app, kind) = rewrite::application(z3, part)?;
-                    let inner = if kind == DeclKind::NOT as u32 { Z3_get_app_arg(z3, app, 0) } else { part };
+                    let inner = if kind == decl_kind::NOT { Z3_get_app_arg(z3, app, 0) } else { part };
                     let (inner_app, inner_kind) = rewrite::application(z3, inner)?;
-                    let compound = [DeclKind::AND, DeclKind::OR, DeclKind::ITE].map(|kind| kind as u32);
+                    let compound = [decl_kind::AND, decl_kind::OR, decl_kind::ITE];
                     // 续接分支可用已发布的位向量不等式反证对应的等式。
-                    let bitvector_equality = inner_kind == DeclKind::EQ as u32
+                    let bitvector_equality = inner_kind == decl_kind::EQ
                         && Z3_get_sort_kind(z3, Z3_get_sort(z3, Z3_get_app_arg(z3, inner_app, 0))) == SortKind::BV;
                     if !compound.contains(&inner_kind) && !bitvector_equality {
                         return None;
                     }
                     let inner = witness_shadow::owned_ast(self.ctx, inner);
-                    Some(if kind == DeclKind::NOT as u32 { inner } else { inner.mk_not() })
+                    Some(if kind == decl_kind::NOT { inner } else { inner.mk_not() })
                 })
                 .collect();
             if opposites.is_empty() {
@@ -90,7 +89,7 @@ impl<B: BV> Solver<'_, B> {
             if opposites.iter().any(|opposite| prefix.contains(&opposite.z3_ast)) {
                 return true;
             }
-            query::flatten_connective(z3, &prefix, DeclKind::AND)
+            query::flatten_connective(z3, &prefix, decl_kind::AND)
                 .is_some_and(|premises| opposites.iter().any(|opposite| premises.contains(&opposite.z3_ast)))
         }
     }

@@ -322,9 +322,9 @@ impl AnchorProjection {
             }
             unsafe {
                 let Some((app, kind)) = rewrite::application(z3, node) else { continue };
-                if kind == DeclKind::NOT as u32 {
+                if kind == decl_kind::NOT {
                     pending.push_back((Z3_get_app_arg(z3, app, 0), !desired));
-                } else if kind == (if desired { DeclKind::OR } else { DeclKind::AND }) as u32 {
+                } else if (desired && kind == decl_kind::OR) || (!desired && kind == decl_kind::AND) {
                     pending.extend((0..Z3_get_app_num_args(z3, app)).map(|i| (Z3_get_app_arg(z3, app, i), desired)));
                 } else if !self.affected.contains(&node) && ground::AstEvaluator::new(ctx).has_witness(node, desired) {
                     return true;
@@ -433,7 +433,7 @@ impl AnchorProjection {
 pub(super) fn is_literal_shape(ast: &Ast) -> bool {
     unsafe {
         let z3 = ast.ctx.z3_ctx;
-        let atom = if ast.rewrite_kind(DeclKind::NOT) {
+        let atom = if ast.rewrite_kind(decl_kind::NOT) {
             Z3_get_app_arg(z3, ast_as_app_unchecked(z3, ast.z3_ast), 0)
         } else {
             ast.z3_ast
@@ -469,11 +469,11 @@ impl FoldOp {
         #[cfg(test)]
         FOLD_OP_CLASSIFICATIONS.set(FOLD_OP_CLASSIFICATIONS.get() + 1);
         match rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app)) {
-            kind if kind == DeclKind::NOT as u32 => Self::Not,
-            kind if kind == DeclKind::AND as u32 => Self::And,
-            kind if kind == DeclKind::OR as u32 => Self::Or,
-            kind if kind == DeclKind::ITE as u32 => Self::Ite,
-            kind if kind == DeclKind::EQ as u32 => Self::Eq,
+            decl_kind::NOT => Self::Not,
+            decl_kind::AND => Self::And,
+            decl_kind::OR => Self::Or,
+            decl_kind::ITE => Self::Ite,
+            decl_kind::EQ => Self::Eq,
             _ => Self::Other,
         }
     }

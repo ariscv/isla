@@ -1369,7 +1369,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 化简可能改变外层形状。只分解仍为二元析取的断言。
             let Some((negative, body)) = (unsafe {
                 rewrite::application(ctx, ast)
-                    .filter(|(app, kind)| *kind == DeclKind::OR as u32 && Z3_get_app_num_args(ctx, *app) == 2)
+                    .filter(|(app, kind)| *kind == decl_kind::OR && Z3_get_app_num_args(ctx, *app) == 2)
                     .map(|(app, _)| (Z3_get_app_arg(ctx, app, 0), Z3_get_app_arg(ctx, app, 1)))
             }) else {
                 continue;

@@ -17,20 +17,20 @@ impl Ast<'_> {
                 }
                 let Some((app, kind)) = rewrite::application(ctx, node) else { return false };
                 match kind {
-                    k if k == DeclKind::BNUM as u32 => {
+                    decl_kind::BNUM => {
                         let bits = CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(ctx, node)).to_bytes();
                         if bits[1..].contains(&b'1') {
                             return false;
                         }
                     }
-                    k if [DeclKind::BSHL as u32, DeclKind::ZERO_EXT as u32, DeclKind::EXTRACT as u32].contains(&k) => {
+                    decl_kind::BSHL | decl_kind::ZERO_EXT | decl_kind::EXTRACT => {
                         pending.push(Z3_get_app_arg(ctx, app, 0));
                     }
-                    k if k == DeclKind::ITE as u32 => {
+                    decl_kind::ITE => {
                         pending.push(Z3_get_app_arg(ctx, app, 1));
                         pending.push(Z3_get_app_arg(ctx, app, 2));
                     }
-                    k if k == DeclKind::CONCAT as u32 => {
+                    decl_kind::CONCAT => {
                         let mut nonzero = None;
                         for i in 0..Z3_get_app_num_args(ctx, app) {
                             let child = Z3_get_app_arg(ctx, app, i);
@@ -73,24 +73,15 @@ pub(super) unsafe fn zero_remainder_operands(ctx: Z3_context, equality: Z3_app) 
     let (rem, constant, _) = bitvector_constant_operand(ctx, equality)?;
     let (mut app, mut kind) = rewrite::application(ctx, rem)?;
     // 符号扩展和零扩展都保留与零相等的条件。
-    while kind == DeclKind::SIGN_EXT as u32 || kind == DeclKind::ZERO_EXT as u32 {
+    while kind == decl_kind::SIGN_EXT || kind == decl_kind::ZERO_EXT {
         if crate::executor::program_control::stopping() {
             return None;
         }
         (app, kind) = rewrite::application(ctx, Z3_get_app_arg(ctx, app, 0))?;
     }
     let signed = match kind {
-        k if k == DeclKind::BSREM as u32 => true,
-        k if k == DeclKind::BUREM as u32 => false,
-        // 内部余数的编号随 Z3 版本变化。只在内建位向量声明范围内按名称识别。
-        k if (DeclKind::BNUM as u32..DeclKind::PR_UNDEF as u32).contains(&k) => {
-            let name = Z3_get_decl_name(ctx, Z3_get_app_decl(ctx, app));
-            match CStr::from_ptr(Z3_get_symbol_string(ctx, name)).to_bytes() {
-                b"bvsrem_i" => true,
-                b"bvurem_i" => false,
-                _ => return None,
-            }
-        }
+        decl_kind::BSREM | decl_kind::BSREM_I => true,
+        decl_kind::BUREM | decl_kind::BUREM_I => false,
         _ => return None,
     };
     let mut value = 0;
@@ -112,7 +103,7 @@ impl<'ctx> Ast<'ctx> {
         let ctx = self.ctx.z3_ctx;
         unsafe {
             let (app, kind) = rewrite::application(ctx, self.z3_ast)?;
-            if kind != DeclKind::EQ as u32 {
+            if kind != decl_kind::EQ {
                 return None;
             }
             let (_, value, divisor) = zero_remainder_operands(ctx, app)?;
@@ -170,7 +161,7 @@ impl<'ctx> Ast<'ctx> {
             }
             return None;
         }
-        if !self.rewrite_kind(DeclKind::BNUM) {
+        if !self.rewrite_kind(decl_kind::BNUM) {
             return None;
         }
         let bits =
@@ -186,7 +177,7 @@ impl<'ctx> Ast<'ctx> {
             let child = unsafe { witness_shadow::owned_ast(self.ctx, child) };
             return self.matches_extension(&child, width - source, false).then_some(source);
         }
-        if !self.rewrite_kind(DeclKind::BNUM) {
+        if !self.rewrite_kind(decl_kind::BNUM) {
             return None;
         }
         let bits =
@@ -218,10 +209,10 @@ impl<'ctx> Ast<'ctx> {
         if !signed {
             // 零扩展常见形态为 ZERO_EXT 或 CONCAT(0, child)，纯 AST 匹配可避开受限化简步数错误。
             if let Some((app, kind)) = unsafe { rewrite::application(ctx, self.z3_ast) } {
-                if kind == DeclKind::ZERO_EXT as u32 && unsafe { Z3_get_app_arg(ctx, app, 0) } == child.z3_ast {
+                if kind == decl_kind::ZERO_EXT && unsafe { Z3_get_app_arg(ctx, app, 0) } == child.z3_ast {
                     return true;
                 }
-                if kind == DeclKind::CONCAT as u32 && unsafe { Z3_get_app_num_args(ctx, app) } == 2 {
+                if kind == decl_kind::CONCAT && unsafe { Z3_get_app_num_args(ctx, app) } == 2 {
                     let prefix = unsafe { Z3_get_app_arg(ctx, app, 0) };
                     let suffix = unsafe { Z3_get_app_arg(ctx, app, 1) };
                     if suffix == child.z3_ast && unsafe { rewrite::is_bitvector_numeral(ctx, prefix) } {
@@ -249,7 +240,7 @@ impl<'ctx> Ast<'ctx> {
 
     fn multiply_power_of_two_choice(&self, factor: &Self, width: u32, branches: &mut u8) -> Option<Self> {
         match factor.rewrite_decl_kind()? {
-            kind if kind == DeclKind::ITE as u32 => {
+            decl_kind::ITE => {
                 *branches = branches.checked_sub(1)?;
                 let [guard, left, right]: [Self; 3] =
                     factor.rewrite_args().try_into().ok().expect("ITE 应有三个操作数");
@@ -257,7 +248,7 @@ impl<'ctx> Ast<'ctx> {
                 let right = self.multiply_power_of_two_choice(&right, width, branches)?;
                 Some(guard.ite(&left, &right))
             }
-            kind if kind == DeclKind::BNUM as u32 => {
+            decl_kind::BNUM => {
                 let bits = unsafe {
                     CStr::from_ptr(rewrite::Z3_get_numeral_binary_string(self.ctx.z3_ctx, factor.z3_ast)).to_bytes()
                 };
@@ -280,7 +271,7 @@ impl<'ctx> Ast<'ctx> {
         assert_eq!(width, rhs_width, "乘法操作数位宽必须一致");
         // 二叉 ITE 树最多含八个叶子，即最多七个分支节点。位向量乘二的幂等价于同位宽左移。
         for (value, factor) in [(self, rhs), (rhs, self)] {
-            if factor.rewrite_kind(DeclKind::ITE) {
+            if factor.rewrite_kind(decl_kind::ITE) {
                 let mut branches = 7;
                 if let Some(product) = value.multiply_power_of_two_choice(factor, width, &mut branches) {
                     return product;
@@ -324,7 +315,7 @@ impl<'ctx> Ast<'ctx> {
 
     // 有符号负 2 的幂在二进制补码中是连续的高位 1，后接若干个 0。
     fn power_of_two_literal(&self, width: u32, signed: bool) -> Option<(u64, bool)> {
-        if !self.rewrite_kind(DeclKind::BNUM) {
+        if !self.rewrite_kind(decl_kind::BNUM) {
             return None;
         }
         let ctx = self.ctx.z3_ctx;
@@ -338,7 +329,7 @@ impl<'ctx> Ast<'ctx> {
     }
 
     fn power_of_two_shift(&self, width: u32) -> Option<Self> {
-        if !self.rewrite_kind(DeclKind::BSHL) {
+        if !self.rewrite_kind(decl_kind::BSHL) {
             return None;
         }
         let [base, shift]: [Self; 2] = self.rewrite_args().try_into().ok().expect("左移应有两个操作数");
@@ -347,7 +338,7 @@ impl<'ctx> Ast<'ctx> {
 
     // 只有所有值臂都能消去除法时才保留原守卫重建 ITE。每个共享节点只改写一次，并限制不同节点数。
     fn rewrite_power_of_two_division(&self, rewrite_leaf: impl Fn(&Self) -> Option<Self>) -> Option<Self> {
-        if !self.rewrite_kind(DeclKind::ITE) {
+        if !self.rewrite_kind(decl_kind::ITE) {
             return rewrite_leaf(self);
         }
         const MAX_ITE_NODES: usize = 32;
@@ -357,7 +348,7 @@ impl<'ctx> Ast<'ctx> {
             if quotients.len() + pending.len() > MAX_ITE_NODES {
                 return None;
             }
-            let quotient = if divisor.rewrite_kind(DeclKind::ITE) {
+            let quotient = if divisor.rewrite_kind(decl_kind::ITE) {
                 let [guard, yes, no]: [Self; 3] =
                     divisor.rewrite_args().try_into().ok().expect("ITE 应有守卫和两个值臂");
                 let Some(yes_quotient) = quotients.get(&yes.z3_ast) else {

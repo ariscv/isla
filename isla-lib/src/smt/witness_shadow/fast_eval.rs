@@ -53,7 +53,7 @@ unsafe fn parse_constant_z3(z3: Z3_context, node: Z3_ast) -> EvalVal {
         return EvalVal::Unknown;
     }
     if let Some((app, kind)) = application(z3, node) {
-        if kind == DeclKind::DT_CONSTRUCTOR as u32 && Z3_get_app_num_args(z3, app) == 0 {
+        if kind == decl_kind::DT_CONSTRUCTOR && Z3_get_app_num_args(z3, app) == 0 {
             return EvalVal::Enum(Z3_get_app_decl(z3, app));
         }
     }
@@ -63,7 +63,6 @@ unsafe fn parse_constant_z3(z3: Z3_context, node: Z3_ast) -> EvalVal {
 struct FastEvaluator<'m> {
     z3: Z3_context,
     model: Z3_model,
-    free_kind: u32,
     memo: &'m mut AHashMap<Z3_ast, EvalVal>,
     aborted: bool,
 }
@@ -71,9 +70,8 @@ struct FastEvaluator<'m> {
 impl<'m> FastEvaluator<'m> {
     unsafe fn new(ctx: &Context, model: Z3_model, memo: &'m mut AHashMap<Z3_ast, EvalVal>) -> Self {
         let z3 = ctx.z3_ctx;
-        let free_kind = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
         memo.clear();
-        Self { z3, model, free_kind, memo, aborted: false }
+        Self { z3, model, memo, aborted: false }
     }
 
     /// 递归惰性求值（按 `stacker::maybe_grow` 防止深层 DAG 栈溢出），`ITE`/`AND`/`OR`/`IMPLIES` 仅求值活动分支。
@@ -102,9 +100,9 @@ impl<'m> FastEvaluator<'m> {
         let arg = |i: u32| Z3_get_app_arg(z3, app, i);
 
         match kind {
-            k if k == DeclKind::TRUE as u32 => EvalVal::Bool(true),
-            k if k == DeclKind::FALSE as u32 => EvalVal::Bool(false),
-            k if k == DeclKind::BNUM as u32 => match bitvector_numeral_u128(z3, node) {
+            decl_kind::TRUE => EvalVal::Bool(true),
+            decl_kind::FALSE => EvalVal::Bool(false),
+            decl_kind::BNUM => match bitvector_numeral_u128(z3, node) {
                 Some(val) => {
                     let width = rewrite::bitvector_width(z3, node);
                     if (1..=128).contains(&width) {
@@ -115,8 +113,8 @@ impl<'m> FastEvaluator<'m> {
                 }
                 None => EvalVal::Unknown,
             },
-            k if k == DeclKind::DT_CONSTRUCTOR as u32 && arity == 0 => EvalVal::Enum(Z3_get_app_decl(z3, app)),
-            k if k == self.free_kind && arity == 0 => {
+            decl_kind::DT_CONSTRUCTOR if arity == 0 => EvalVal::Enum(Z3_get_app_decl(z3, app)),
+            decl_kind::UNINTERPRETED if arity == 0 => {
                 let decl = Z3_get_app_decl(z3, app);
                 let interp = Z3_model_get_const_interp(z3, self.model, decl);
                 if interp.is_null() {
@@ -125,11 +123,11 @@ impl<'m> FastEvaluator<'m> {
                     parse_constant_z3(z3, interp)
                 }
             }
-            k if k == DeclKind::NOT as u32 && arity == 1 => match self.eval(arg(0)) {
+            decl_kind::NOT if arity == 1 => match self.eval(arg(0)) {
                 EvalVal::Bool(b) => EvalVal::Bool(!b),
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::AND as u32 => {
+            decl_kind::AND => {
                 let mut unknown = false;
                 for i in 0..arity {
                     match self.eval(arg(i)) {
@@ -144,7 +142,7 @@ impl<'m> FastEvaluator<'m> {
                     EvalVal::Bool(true)
                 }
             }
-            k if k == DeclKind::OR as u32 => {
+            decl_kind::OR => {
                 let mut unknown = false;
                 for i in 0..arity {
                     match self.eval(arg(i)) {
@@ -159,7 +157,7 @@ impl<'m> FastEvaluator<'m> {
                     EvalVal::Bool(false)
                 }
             }
-            k if k == DeclKind::IMPLIES as u32 && arity == 2 => match self.eval(arg(0)) {
+            decl_kind::IMPLIES if arity == 2 => match self.eval(arg(0)) {
                 EvalVal::Bool(false) => EvalVal::Bool(true),
                 EvalVal::Bool(true) => self.eval(arg(1)),
                 _ => match self.eval(arg(1)) {
@@ -167,7 +165,7 @@ impl<'m> FastEvaluator<'m> {
                     _ => EvalVal::Unknown,
                 },
             },
-            k if k == DeclKind::XOR as u32 => {
+            decl_kind::XOR => {
                 let mut acc = false;
                 for i in 0..arity {
                     match self.eval(arg(i)) {
@@ -177,7 +175,7 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bool(acc)
             }
-            k if k == DeclKind::ITE as u32 && arity == 3 => match self.eval(arg(0)) {
+            decl_kind::ITE if arity == 3 => match self.eval(arg(0)) {
                 EvalVal::Bool(true) => self.eval(arg(1)),
                 EvalVal::Bool(false) => self.eval(arg(2)),
                 _ => {
@@ -189,7 +187,7 @@ impl<'m> FastEvaluator<'m> {
                     }
                 }
             },
-            k if (k == DeclKind::EQ as u32 || k == DeclKind::IFF as u32) && arity == 2 => {
+            decl_kind::EQ | decl_kind::IFF if arity == 2 => {
                 let a = self.eval(arg(0));
                 let b = self.eval(arg(1));
                 match (a, b) {
@@ -201,7 +199,7 @@ impl<'m> FastEvaluator<'m> {
                     _ => EvalVal::Unknown,
                 }
             }
-            k if k == DeclKind::DISTINCT as u32 => {
+            decl_kind::DISTINCT => {
                 let mut vals = Vec::with_capacity(arity as usize);
                 for i in 0..arity {
                     let v = self.eval(arg(i));
@@ -215,7 +213,7 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bool(true)
             }
-            k if k == DeclKind::DT_IS as u32 && arity == 1 => {
+            decl_kind::DT_IS if arity == 1 => {
                 let EvalVal::Enum(actual) = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -227,7 +225,7 @@ impl<'m> FastEvaluator<'m> {
                     EvalVal::Unknown
                 }
             }
-            k if k == DeclKind::CONCAT as u32 => {
+            decl_kind::CONCAT => {
                 let mut total_w = 0u32;
                 let mut acc = 0u128;
                 for i in 0..arity {
@@ -246,7 +244,7 @@ impl<'m> FastEvaluator<'m> {
                     EvalVal::Unknown
                 }
             }
-            k if k == DeclKind::EXTRACT as u32 && arity == 1 => {
+            decl_kind::EXTRACT if arity == 1 => {
                 let EvalVal::Bv { val, .. } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -259,7 +257,7 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bv { width: out_w, val: (val >> lo) & mask(out_w) }
             }
-            k if k == DeclKind::ZERO_EXT as u32 && arity == 1 => {
+            decl_kind::ZERO_EXT if arity == 1 => {
                 let EvalVal::Bv { width, val } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -270,7 +268,7 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bv { width: out_w, val }
             }
-            k if k == DeclKind::SIGN_EXT as u32 && arity == 1 => {
+            decl_kind::SIGN_EXT if arity == 1 => {
                 let EvalVal::Bv { width, val } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -282,7 +280,7 @@ impl<'m> FastEvaluator<'m> {
                 let signed = to_signed(val, width) as u128;
                 EvalVal::Bv { width: out_w, val: signed & mask(out_w) }
             }
-            k if k == DeclKind::REPEAT as u32 && arity == 1 => {
+            decl_kind::REPEAT if arity == 1 => {
                 let EvalVal::Bv { width, val } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -299,15 +297,15 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bv { width: out_w, val: acc & mask(out_w) }
             }
-            k if k == DeclKind::BNOT as u32 && arity == 1 => match self.eval(arg(0)) {
+            decl_kind::BNOT if arity == 1 => match self.eval(arg(0)) {
                 EvalVal::Bv { width, val } => EvalVal::Bv { width, val: (!val) & mask(width) },
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::BNEG as u32 && arity == 1 => match self.eval(arg(0)) {
+            decl_kind::BNEG if arity == 1 => match self.eval(arg(0)) {
                 EvalVal::Bv { width, val } => EvalVal::Bv { width, val: val.wrapping_neg() & mask(width) },
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::BADD as u32 && arity >= 1 => {
+            decl_kind::BADD if arity >= 1 => {
                 let EvalVal::Bv { width, mut val } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -322,13 +320,13 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bv { width, val: val & mask(width) }
             }
-            k if k == DeclKind::BSUB as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::BSUB if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
                     EvalVal::Bv { width, val: a.wrapping_sub(b) & mask(width) }
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::BMUL as u32 && arity >= 1 => {
+            decl_kind::BMUL if arity >= 1 => {
                 let EvalVal::Bv { width, mut val } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -343,7 +341,7 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bv { width, val: val & mask(width) }
             }
-            k if k == DeclKind::BAND as u32 && arity >= 1 => {
+            decl_kind::BAND if arity >= 1 => {
                 let EvalVal::Bv { width, mut val } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -358,7 +356,7 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bv { width, val: val & mask(width) }
             }
-            k if k == DeclKind::BOR as u32 && arity >= 1 => {
+            decl_kind::BOR if arity >= 1 => {
                 let EvalVal::Bv { width, mut val } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -373,7 +371,7 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bv { width, val: val & mask(width) }
             }
-            k if k == DeclKind::BXOR as u32 && arity >= 1 => {
+            decl_kind::BXOR if arity >= 1 => {
                 let EvalVal::Bv { width, mut val } = self.eval(arg(0)) else {
                     return EvalVal::Unknown;
                 };
@@ -388,21 +386,21 @@ impl<'m> FastEvaluator<'m> {
                 }
                 EvalVal::Bv { width, val: val & mask(width) }
             }
-            k if k == DeclKind::BSHL as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::BSHL if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
                     let out = if b >= u128::from(width) { 0 } else { (a << (b as u32)) & mask(width) };
                     EvalVal::Bv { width, val: out }
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::BLSHR as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::BLSHR if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
                     let out = if b >= u128::from(width) { 0 } else { (a >> (b as u32)) & mask(width) };
                     EvalVal::Bv { width, val: out }
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::BASHR as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::BASHR if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
                     let out = if b >= u128::from(width) {
                         if sign_bit(a, width) {
@@ -417,97 +415,89 @@ impl<'m> FastEvaluator<'m> {
                 }
                 _ => EvalVal::Unknown,
             },
-            k if (k == DeclKind::BUDIV as u32 || k == DeclKind::BUDIV_I as u32) && arity == 2 => {
-                match (self.eval(arg(0)), self.eval(arg(1))) {
-                    (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
-                        let out = if b == 0 { mask(width) } else { a / b };
-                        EvalVal::Bv { width, val: out & mask(width) }
-                    }
-                    _ => EvalVal::Unknown,
+            decl_kind::BUDIV | decl_kind::BUDIV_I if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+                (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
+                    let out = if b == 0 { mask(width) } else { a / b };
+                    EvalVal::Bv { width, val: out & mask(width) }
                 }
-            }
-            k if (k == DeclKind::BUREM as u32 || k == DeclKind::BUREM_I as u32) && arity == 2 => {
-                match (self.eval(arg(0)), self.eval(arg(1))) {
-                    (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
-                        let out = if b == 0 { a } else { a % b };
-                        EvalVal::Bv { width, val: out & mask(width) }
-                    }
-                    _ => EvalVal::Unknown,
+                _ => EvalVal::Unknown,
+            },
+            decl_kind::BUREM | decl_kind::BUREM_I if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+                (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
+                    let out = if b == 0 { a } else { a % b };
+                    EvalVal::Bv { width, val: out & mask(width) }
                 }
-            }
-            k if (k == DeclKind::BSDIV as u32 || k == DeclKind::BSDIV_I as u32) && arity == 2 => {
-                match (self.eval(arg(0)), self.eval(arg(1))) {
-                    (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
-                        let sa = to_signed(a, width);
-                        let sb = to_signed(b, width);
-                        let out = if sb == 0 {
-                            if sa >= 0 {
-                                mask(width)
-                            } else {
-                                1
-                            }
+                _ => EvalVal::Unknown,
+            },
+            decl_kind::BSDIV | decl_kind::BSDIV_I if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+                (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
+                    let sa = to_signed(a, width);
+                    let sb = to_signed(b, width);
+                    let out = if sb == 0 {
+                        if sa >= 0 {
+                            mask(width)
                         } else {
-                            (sa.wrapping_div(sb) as u128) & mask(width)
-                        };
-                        EvalVal::Bv { width, val: out }
-                    }
-                    _ => EvalVal::Unknown,
+                            1
+                        }
+                    } else {
+                        (sa.wrapping_div(sb) as u128) & mask(width)
+                    };
+                    EvalVal::Bv { width, val: out }
                 }
-            }
-            k if (k == DeclKind::BSREM as u32 || k == DeclKind::BSREM_I as u32) && arity == 2 => {
-                match (self.eval(arg(0)), self.eval(arg(1))) {
-                    (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
-                        let sa = to_signed(a, width);
-                        let sb = to_signed(b, width);
-                        let out = if sb == 0 { a } else { (sa.wrapping_rem(sb) as u128) & mask(width) };
-                        EvalVal::Bv { width, val: out }
-                    }
-                    _ => EvalVal::Unknown,
+                _ => EvalVal::Unknown,
+            },
+            decl_kind::BSREM | decl_kind::BSREM_I if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+                (EvalVal::Bv { width, val: a }, EvalVal::Bv { width: w2, val: b }) if width == w2 => {
+                    let sa = to_signed(a, width);
+                    let sb = to_signed(b, width);
+                    let out = if sb == 0 { a } else { (sa.wrapping_rem(sb) as u128) & mask(width) };
+                    EvalVal::Bv { width, val: out }
                 }
-            }
-            k if k == DeclKind::ULEQ as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+                _ => EvalVal::Unknown,
+            },
+            decl_kind::ULEQ if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width: w1, val: a }, EvalVal::Bv { width: w2, val: b }) if w1 == w2 => {
                     EvalVal::Bool(a <= b)
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::ULT as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::ULT if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width: w1, val: a }, EvalVal::Bv { width: w2, val: b }) if w1 == w2 => {
                     EvalVal::Bool(a < b)
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::UGEQ as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::UGEQ if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width: w1, val: a }, EvalVal::Bv { width: w2, val: b }) if w1 == w2 => {
                     EvalVal::Bool(a >= b)
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::UGT as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::UGT if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width: w1, val: a }, EvalVal::Bv { width: w2, val: b }) if w1 == w2 => {
                     EvalVal::Bool(a > b)
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::SLEQ as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::SLEQ if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width: w1, val: a }, EvalVal::Bv { width: w2, val: b }) if w1 == w2 => {
                     EvalVal::Bool(to_signed(a, w1) <= to_signed(b, w2))
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::SLT as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::SLT if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width: w1, val: a }, EvalVal::Bv { width: w2, val: b }) if w1 == w2 => {
                     EvalVal::Bool(to_signed(a, w1) < to_signed(b, w2))
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::SGEQ as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::SGEQ if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width: w1, val: a }, EvalVal::Bv { width: w2, val: b }) if w1 == w2 => {
                     EvalVal::Bool(to_signed(a, w1) >= to_signed(b, w2))
                 }
                 _ => EvalVal::Unknown,
             },
-            k if k == DeclKind::SGT as u32 && arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
+            decl_kind::SGT if arity == 2 => match (self.eval(arg(0)), self.eval(arg(1))) {
                 (EvalVal::Bv { width: w1, val: a }, EvalVal::Bv { width: w2, val: b }) if w1 == w2 => {
                     EvalVal::Bool(to_signed(a, w1) > to_signed(b, w2))
                 }
@@ -550,6 +540,52 @@ pub(super) unsafe fn eval_bv_fast<'ctx>(ctx: &'ctx Context, model: Z3_model, ast
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    #[test]
+    fn z3_decl_kind_fast_div_rem() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let positive = solver.declare_bitvector(8, SourceLoc::unknown());
+        let negative = solver.declare_bitvector(8, SourceLoc::unknown());
+        let x = solver.translate_exp(&Exp::Var(positive));
+        let y = solver.translate_exp(&Exp::Var(negative));
+        solver.remember_witness_inputs(&[
+            (positive, ConstantValue::Bv64(8, 10)),
+            (negative, ConstantValue::Bv64(8, 0xf6)),
+        ]);
+        let model = *solver.shadow_witnesses.models.last().unwrap();
+        let terms = division_tests::simplified_div_rem(&x, &y);
+        let comparisons = [1, 3].map(|v| {
+            let eq = terms[0].mk_eq(&Ast::mk_bv_u64(&ctx, 8, v));
+            unsafe { eval_bool_fast(&ctx, model, eq.z3_ast) }
+        });
+        assert_eq!(comparisons, [Some(false), Some(true)]);
+        let values = terms.map(|term| unsafe {
+            let value = eval_bv_fast(&ctx, model, term.z3_ast).unwrap();
+            assert_eq!(value.bv_width(), Some(8));
+            value.get_numeral_u64().unwrap()
+        });
+        assert_eq!(values, [3, 0xfd, 0xff, 1]);
+    }
+
+    #[test]
+    fn z3_decl_kind_mul_no_underflow_is_not_a_bitvector() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+        let x = solver.translate_exp(&Exp::Var(symbol));
+        solver.remember_witness_inputs(&[(symbol, ConstantValue::Bv64(8, 10))]);
+        let model = *solver.shadow_witnesses.models.last().unwrap();
+        let three = Ast::mk_bv_u64(&ctx, 8, 3);
+        unsafe {
+            let predicate = owned_ast(&ctx, Z3_mk_bvmul_no_underflow(ctx.z3_ctx, x.z3_ast, three.z3_ast));
+            assert!(predicate.rewrite_kind(decl_kind::BSMUL_NO_UDFL));
+            assert!(eval_bv_fast(&ctx, model, predicate.z3_ast).is_none());
+            assert_eq!(eval_bool_fast(&ctx, model, predicate.z3_ast), None);
+        }
+    }
 
     #[test]
     fn fast_eval_matches_z3_model_eval_across_bv_bool_enum_and_lazy_ite() {

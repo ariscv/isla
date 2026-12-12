@@ -249,10 +249,16 @@ unsafe fn sat_lowering_fragment<'ctx>(
     allow_array: bool,
 ) -> Result<Option<SatLoweringFragment<'ctx>>, SmtError> {
     let ctx = context.z3_ctx;
-    let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
-    let boolean_ops = DeclKind::TRUE as u32..=DeclKind::IMPLIES as u32;
-    let bitvector_ops = DeclKind::BNUM as u32..DeclKind::PR_UNDEF as u32;
-    let enum_ops = DeclKind::DT_CONSTRUCTOR as u32..=DeclKind::DT_IS as u32;
+    // 首次 SAT 降低仍按原顺序创建新鲜声明，避免改变 Z3 位爆破时的 AST 分配顺序。
+    // 这里只核对动态库和头文件，分派始终使用构建期常量。
+    context.sat_decl_kind_check.get_or_init(|| {
+        let constant = Z3_mk_fresh_const(ctx, ptr::null(), Z3_mk_bool_sort(ctx));
+        let (_, kind) = rewrite::application(ctx, constant).unwrap();
+        assert_eq!(kind, decl_kind::UNINTERPRETED, "Z3 动态库与构建头文件的未解释声明编号不一致");
+    });
+    let boolean_ops = decl_kind::TRUE..=decl_kind::IMPLIES;
+    let bitvector_ops = decl_kind::BNUM..decl_kind::PR_UNDEF;
+    let enum_ops = decl_kind::DT_CONSTRUCTOR..=decl_kind::DT_IS;
     let mut pending = assertions.to_vec();
     let mut visited = ahash::AHashSet::new();
     let mut enums = HashSet::new();
@@ -292,7 +298,7 @@ unsafe fn sat_lowering_fragment<'ctx>(
         }
         let arity = Z3_get_app_num_args(ctx, app);
         match kind {
-            kind if allow_array && kind == DeclKind::SELECT as u32 && arity == 2 => {
+            decl_kind::SELECT if allow_array && arity == 2 => {
                 // 自由数组的索引和元素经枚举编码后都必须是位向量。数组仅能用于读取。
                 let array = Z3_get_app_arg(ctx, app, 0);
                 let Some((array_app, array_kind)) = rewrite::application(ctx, array) else {
@@ -300,7 +306,7 @@ unsafe fn sat_lowering_fragment<'ctx>(
                 };
                 let array_sort = Z3_get_sort(ctx, array);
                 let domain = rewrite::sort_kind_raw(ctx, Z3_get_array_sort_domain(ctx, array_sort));
-                if array_kind != free
+                if array_kind != decl_kind::UNINTERPRETED
                     || Z3_get_app_num_args(ctx, array_app) != 0
                     || (domain != SortKind::BV as u32 && domain != SortKind::Datatype as u32)
                     || (sort_kind != SortKind::BV as u32 && sort_kind != SortKind::Datatype as u32)
@@ -318,7 +324,7 @@ unsafe fn sat_lowering_fragment<'ctx>(
                 array_indices.push(witness_shadow::owned_ast(context, index));
                 pending.push(index);
             }
-            kind if kind == free && arity == 0 => {
+            decl_kind::UNINTERPRETED if arity == 0 => {
                 if has_string_name(app) {
                     string_constants.insert(node);
                 }
@@ -426,7 +432,6 @@ impl<'ctx> EnumLowering<'ctx> {
             }
         }
         let encode_sort = |sort| encodings.get(&sort).map_or(sort, |encoding| encoding.bitvector_sort.z3_sort);
-        let uninterpreted = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
         let mut pending = Vec::new();
         let mut args = Vec::new();
         for &root in assertions {
@@ -471,14 +476,14 @@ impl<'ctx> EnumLowering<'ctx> {
                 let sort = Z3_get_sort(z3, node);
                 let encoding = encodings.get(&sort);
                 let rewritten = match kind {
-                    kind if kind == DeclKind::DT_CONSTRUCTOR as u32 => {
+                    decl_kind::DT_CONSTRUCTOR => {
                         let member = members[&decl];
                         Z3_mk_unsigned_int64(z3, u64::from(member), encoding.unwrap().bitvector_sort.z3_sort)
                     }
-                    kind if kind == uninterpreted && encoding.is_some() => {
+                    decl_kind::UNINTERPRETED if encoding.is_some() => {
                         fresh_const(encoding.unwrap().bitvector_sort.z3_sort)?
                     }
-                    kind if kind == uninterpreted && rewrite::sort_kind_raw(z3, sort) == SortKind::Array as u32 => {
+                    decl_kind::UNINTERPRETED if rewrite::sort_kind_raw(z3, sort) == SortKind::Array as u32 => {
                         let domain = Z3_get_array_sort_domain(z3, sort);
                         let range = Z3_get_array_sort_range(z3, sort);
                         let (bv_domain, bv_range) = (encode_sort(domain), encode_sort(range));
@@ -489,29 +494,29 @@ impl<'ctx> EnumLowering<'ctx> {
                             fresh_const(bv_array)?
                         }
                     }
-                    kind if kind == DeclKind::DT_IS as u32 || kind == DeclKind::DT_RECOGNISER as u32 => {
+                    decl_kind::DT_IS | decl_kind::DT_RECOGNISER => {
                         // 旧式辨别器与索引式辨别器的首个声明参数均为原构造子。
                         let constructor = Z3_get_decl_func_decl_parameter(z3, decl, 0);
                         let code = Z3_mk_unsigned_int64(z3, u64::from(members[&constructor]), Z3_get_sort(z3, args[0]));
                         Z3_mk_eq(z3, args[0], code)
                     }
                     _ if !changed => node,
-                    kind if kind == DeclKind::EQ as u32 => Z3_mk_eq(z3, args[0], args[1]),
-                    kind if kind == DeclKind::DISTINCT as u32 => Z3_mk_distinct(z3, arity, args.as_ptr()),
-                    kind if kind == DeclKind::ITE as u32 => Z3_mk_ite(z3, args[0], args[1], args[2]),
-                    kind if kind == DeclKind::SELECT as u32 => Z3_mk_select(z3, args[0], args[1]),
+                    decl_kind::EQ => Z3_mk_eq(z3, args[0], args[1]),
+                    decl_kind::DISTINCT => Z3_mk_distinct(z3, arity, args.as_ptr()),
+                    decl_kind::ITE => Z3_mk_ite(z3, args[0], args[1], args[2]),
+                    decl_kind::SELECT => Z3_mk_select(z3, args[0], args[1]),
                     _ => Z3_update_term(z3, node, arity, args.as_ptr()),
                 };
                 let replacement = (rewritten != node).then(|| witness_shadow::owned_ast(ctx, rewritten));
-                if kind == uninterpreted || kind == DeclKind::SELECT as u32 {
+                if kind == decl_kind::UNINTERPRETED || kind == decl_kind::SELECT {
                     if let Some(bound) = encoding.and_then(|encoding| encoding.bound.as_ref()) {
                         lowered.bounds.push(replacement.as_ref().unwrap().mk_bvult(bound));
                     }
                 }
                 if let Some(encoded) = &replacement {
-                    if kind == uninterpreted && encoding.is_some() {
+                    if kind == decl_kind::UNINTERPRETED && encoding.is_some() {
                         lowered.model.constants.push((witness_shadow::owned_ast(ctx, node), encoded.clone()));
-                    } else if kind == DeclKind::SELECT as u32 {
+                    } else if kind == decl_kind::SELECT {
                         let array = Z3_get_app_arg(z3, app, 0);
                         if args[0] != array {
                             let index = witness_shadow::owned_ast(ctx, args[1]);
@@ -595,11 +600,7 @@ impl SatLoweringModel<'_> {
 }
 
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
-pub(super) unsafe fn flatten_connective(
-    ctx: Z3_context,
-    roots: &[Z3_ast],
-    connective: DeclKind,
-) -> Option<Vec<Z3_ast>> {
+pub(super) unsafe fn flatten_connective(ctx: Z3_context, roots: &[Z3_ast], connective: u32) -> Option<Vec<Z3_ast>> {
     let mut terms = Vec::new();
     visit_flattened_connective(ctx, roots.iter().copied(), connective, &mut ahash::AHashSet::new(), |term| {
         terms.push(term);
@@ -611,7 +612,7 @@ pub(super) unsafe fn flatten_connective(
 pub(super) unsafe fn visit_flattened_connective(
     ctx: Z3_context,
     roots: impl IntoIterator<Item = Z3_ast>,
-    connective: DeclKind,
+    connective: u32,
     visited: &mut ahash::AHashSet<Z3_ast>,
     mut visit: impl FnMut(Z3_ast) -> Option<()>,
 ) -> Option<()> {
@@ -626,7 +627,7 @@ pub(super) unsafe fn visit_flattened_connective(
                 continue;
             }
             match rewrite::application(ctx, term) {
-                Some((app, kind)) if kind == connective as u32 => {
+                Some((app, kind)) if kind == connective => {
                     for i in (0..Z3_get_app_num_args(ctx, app)).rev() {
                         if stopping() {
                             return None;
@@ -1013,7 +1014,7 @@ impl<'ctx> QuerySolver<'ctx> {
 
     /// 每项通过独立的选择子单向启用。组内公共前提与选择子的析取共同作为假设。
     pub(super) fn select_obligation_group(&self, target: &Ast<'ctx>) -> ObligationGroupSelection<'ctx> {
-        let (prefix, alternatives) = if target.rewrite_kind(DeclKind::AND) {
+        let (prefix, alternatives) = if target.rewrite_kind(decl_kind::AND) {
             let [prefix, alternatives]: [Ast; 2] = target.rewrite_args().try_into().ok().unwrap();
             (Some(prefix), alternatives)
         } else {
@@ -1197,15 +1198,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let slice = {
                 let _setup = WorkTimer::start(WorkKind::QuerySetup);
                 let mut conjuncts =
-                    unsafe { flatten_connective(ctx, &complete, DeclKind::AND) }.ok_or(SmtError::ProgramStopped)?;
+                    unsafe { flatten_connective(ctx, &complete, decl_kind::AND) }.ok_or(SmtError::ProgramStopped)?;
                 let mut largest = Vec::new();
                 let mut selected = 0;
                 for (index, &term) in conjuncts.iter().enumerate() {
                     if stopping() {
                         return Err(SmtError::ProgramStopped);
                     }
-                    if unsafe { rewrite::application(ctx, term) }.is_some_and(|(_, kind)| kind == DeclKind::OR as u32) {
-                        let disjuncts = unsafe { flatten_connective(ctx, &[term], DeclKind::OR) }
+                    if unsafe { rewrite::application(ctx, term) }.is_some_and(|(_, kind)| kind == decl_kind::OR) {
+                        let disjuncts = unsafe { flatten_connective(ctx, &[term], decl_kind::OR) }
                             .ok_or(SmtError::ProgramStopped)?;
                         if disjuncts.len() > largest.len() {
                             selected = index;
@@ -1571,7 +1572,7 @@ mod tests {
             let inactive: Vec<_> = assertions[1..3]
                 .iter()
                 .map(|implies| {
-                    assert!(implies.rewrite_kind(DeclKind::IMPLIES));
+                    assert!(implies.rewrite_kind(decl_kind::IMPLIES));
                     implies.rewrite_args()[0].mk_not()
                 })
                 .collect();
@@ -1617,7 +1618,7 @@ mod tests {
         assert_eq!(z3_timeout::last_solver_query(), (native as usize, 1));
         let assertions = native_assertions(&ctx, native);
         assert_eq!(assertions.len(), 2);
-        assert!(assertions[0].rewrite_kind(DeclKind::IMPLIES));
+        assert!(assertions[0].rewrite_kind(decl_kind::IMPLIES));
         let inactive = assertions[0].rewrite_args()[0].mk_not();
         assert_eq!(assertions[1].z3_ast, inactive.z3_ast);
 
@@ -1664,7 +1665,7 @@ mod tests {
             assert_eq!(assertions.len(), 2 * selectors);
             let (implications, inactive) = assertions.split_at(selectors);
             for (implies, inactive) in implications.iter().zip(inactive) {
-                assert!(implies.rewrite_kind(DeclKind::IMPLIES));
+                assert!(implies.rewrite_kind(decl_kind::IMPLIES));
                 assert_eq!(inactive.z3_ast, implies.rewrite_args()[0].mk_not().z3_ast);
             }
         }
@@ -1735,8 +1736,6 @@ mod tests {
             Z3_ast_vector_inc_ref(z3, terms);
             let roots: Vec<_> = (0..Z3_ast_vector_size(z3, terms)).map(|i| Z3_ast_vector_get(z3, terms, i)).collect();
             // 与独立回放器一致，输入上下文在应用策略前不引入新鲜声明。
-            let probe = Context::new(Config::new());
-            let free = probe.small_simplifications.borrow_mut().uninterpreted_kind(probe.z3_ctx);
             let mut pending = roots.clone();
             let mut seen = ahash::AHashSet::new();
             let mut counts = ahash::AHashMap::<Z3_ast, u64>::new();
@@ -1747,9 +1746,9 @@ mod tests {
                 }
                 let (app, kind) = rewrite::application(z3, term).unwrap();
                 let arity = Z3_get_app_num_args(z3, app);
-                let key = if kind == DeclKind::SELECT as u32 {
+                let key = if kind == decl_kind::SELECT {
                     Some(Z3_get_app_arg(z3, app, 0))
-                } else if kind == free && arity > 0 {
+                } else if kind == decl_kind::UNINTERPRETED && arity > 0 {
                     Some(Z3_func_decl_to_ast(z3, Z3_get_app_decl(z3, app)))
                 } else {
                     None
@@ -2047,13 +2046,13 @@ mod tests {
         let z3 = ctx.z3_ctx;
         let mut solver = Solver::<B64>::new(&ctx);
         for (input, expected_kind) in [
-            (c"(declare-datatype E ((A) (B))) (declare-const x E) (assert (is-B x))", DeclKind::DT_RECOGNISER),
-            (c"(declare-datatype E ((A) (B))) (declare-const x E) (assert ((_ is B) x))", DeclKind::DT_IS),
+            (c"(declare-datatype E ((A) (B))) (declare-const x E) (assert (is-B x))", decl_kind::DT_RECOGNISER),
+            (c"(declare-datatype E ((A) (B))) (declare-const x E) (assert ((_ is B) x))", decl_kind::DT_IS),
         ] {
             unsafe {
                 let formula = parse_assertion(&ctx, input);
                 let (app, kind) = rewrite::application(z3, formula.z3_ast).unwrap();
-                assert_eq!(kind, expected_kind as u32);
+                assert_eq!(kind, expected_kind);
                 let choice = Z3_get_app_arg(z3, app, 0);
                 let query = lower_assertion(&solver, &formula);
                 assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()).unwrap(), Z3_L_TRUE);
@@ -2218,7 +2217,7 @@ mod tests {
             let lowering = EnumLowering::new(&ctx, &assertions, &fragment).unwrap();
             assert_eq!(lowering.bounds.len(), 1);
             let (app, kind) = rewrite::application(z3, lowering.term(formula.z3_ast)).unwrap();
-            assert_eq!(kind, DeclKind::EQ as u32);
+            assert_eq!(kind, decl_kind::EQ);
             assert_eq!(Z3_get_bv_sort_size(z3, Z3_get_sort(z3, Z3_get_app_arg(z3, app, 0))), 2);
             let mut query = solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
             query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });

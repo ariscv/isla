@@ -52,6 +52,10 @@ use petgraph::{
 
 use z3_sys::*;
 
+mod decl_kind {
+    include!(concat!(env!("OUT_DIR"), "/z3_decl_kinds.rs"));
+}
+
 use std::time::{Duration, Instant};
 
 use std::cell::{Cell, RefCell};
@@ -1509,6 +1513,7 @@ pub struct Context {
     arm_entry_generation: Cell<usize>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
+    sat_decl_kind_check: std::cell::OnceCell<()>,
     lowered_terms: RefCell<rewrite::narrow::LoweredTerms>,
 }
 
@@ -1562,6 +1567,7 @@ impl Context {
                 arm_entry_generation: Cell::new(0),
                 structural_bools: RefCell::default(),
                 small_simplifications: RefCell::default(),
+                sat_decl_kind_check: std::cell::OnceCell::new(),
                 lowered_terms: RefCell::default(),
             }
         }
@@ -2053,7 +2059,7 @@ impl<'ctx> Ast<'ctx> {
     }
 
     fn mk_not(&self) -> Self {
-        if self.rewrite_kind(DeclKind::NOT) {
+        if self.rewrite_kind(decl_kind::NOT) {
             return self.rewrite_args().pop().unwrap();
         }
         z3_unary_op!(Z3_mk_not, self)
@@ -2293,47 +2299,19 @@ impl<'ctx> Ast<'ctx> {
 
     fn mk_fpa_is_nan(&self) -> Self {
         unsafe {
-            let ctx = self.ctx.z3_ctx;
-            if Z3_get_ast_kind(ctx, self.z3_ast) == AstKind::App {
-                let app = Z3_to_app(ctx, self.z3_ast);
-                let declaration = Z3_get_app_decl(ctx, app);
-                let name = Z3_get_decl_name(ctx, declaration);
-                if Z3_get_symbol_kind(ctx, name) == SymbolKind::String
-                    && CStr::from_ptr(Z3_get_symbol_string(ctx, name)).to_bytes() == b"fp.div"
-                    && Z3_get_app_num_args(ctx, app) == 3
-                {
-                    let args = [Z3_get_app_arg(ctx, app, 0), Z3_get_app_arg(ctx, app, 1), Z3_get_app_arg(ctx, app, 2)];
-                    if Z3_get_sort_kind(ctx, Z3_get_sort(ctx, args[0])) == SortKind::RoundingMode
-                        && Z3_get_sort_kind(ctx, Z3_get_sort(ctx, args[1])) == SortKind::FloatingPoint
-                        && Z3_is_eq_sort(ctx, Z3_get_sort(ctx, args[1]), Z3_get_sort(ctx, args[2]))
-                    {
-                        let [rounding, left, right] = args.map(|z3_ast| {
-                            Z3_inc_ref(ctx, z3_ast);
-                            Ast { z3_ast, ctx: self.ctx }
-                        });
-                        let builtin = rounding.mk_fpa_div(&left, &right);
-                        // 用实际内建声明核对，不能把同名未解释函数当作浮点除法。
-                        // z3-sys 0.5 的 DeclKind 数值与现用 Z3 不兼容，不能读取该 Rust 枚举。
-                        if Z3_get_ast_kind(ctx, builtin.z3_ast) == AstKind::App
-                            && Z3_is_eq_func_decl(
-                                ctx,
-                                declaration,
-                                Z3_get_app_decl(ctx, Z3_to_app(ctx, builtin.z3_ast)),
-                            )
-                        {
-                            // 对所有精度和舍入模式，NaN仅来自NaN输入、0/0或无穷/无穷。
-                            // 数值结果仍使用原除法；分类查询无需构造其数值除法器。
-                            let left_nan = left.mk_fpa_is_nan_raw();
-                            let right_nan = right.mk_fpa_is_nan_raw();
-                            let both_zero = left.mk_fpa_is_zero().mk_and(&right.mk_fpa_is_zero());
-                            let both_infinite = left.mk_fpa_is_infinite().mk_and(&right.mk_fpa_is_infinite());
-                            return left_nan.mk_or(&right_nan).mk_or(&both_zero).mk_or(&both_infinite);
-                        }
-                    }
-                }
-            }
+            // 只匹配内建浮点除法，同名未解释函数不参与改写。
+            let Some((app, decl_kind::FPA_DIV)) = rewrite::application(self.ctx.z3_ctx, self.z3_ast) else {
+                return self.mk_fpa_is_nan_raw();
+            };
+            let left = self.rewrite_child(app, 1);
+            let right = self.rewrite_child(app, 2);
+            // 对所有精度和舍入模式，NaN 仅来自 NaN 输入、0/0 或无穷/无穷。
+            let left_nan = left.mk_fpa_is_nan_raw();
+            let right_nan = right.mk_fpa_is_nan_raw();
+            let both_zero = left.mk_fpa_is_zero().mk_and(&right.mk_fpa_is_zero());
+            let both_infinite = left.mk_fpa_is_infinite().mk_and(&right.mk_fpa_is_infinite());
+            left_nan.mk_or(&right_nan).mk_or(&both_zero).mk_or(&both_infinite)
         }
-        self.mk_fpa_is_nan_raw()
     }
 
     fn mk_fpa_is_negative(&self) -> Self {
@@ -4000,7 +3978,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let data = |exp: &Exp<Sym>| {
                     if let Exp::Var(sym) = exp {
                         let current = self.constant_binding(*sym).unwrap().current_ast();
-                        if current.rewrite_kind(DeclKind::ITE) {
+                        if current.rewrite_kind(decl_kind::ITE) {
                             return current;
                         }
                     }
@@ -5029,12 +5007,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let entry_branch = matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_));
         let compound_entry = entry_branch && {
-            let guard = if original_target.rewrite_kind(DeclKind::NOT) {
+            let guard = if original_target.rewrite_kind(decl_kind::NOT) {
                 original_target.rewrite_args().pop().unwrap()
             } else {
                 original_target.clone()
             };
-            [DeclKind::AND, DeclKind::OR, DeclKind::ITE].into_iter().any(|kind| guard.rewrite_kind(kind))
+            [decl_kind::AND, decl_kind::OR, decl_kind::ITE].into_iter().any(|kind| guard.rewrite_kind(kind))
         };
         if compound_entry
             || matches!(
@@ -5296,7 +5274,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             && self.transaction_depth() > 0
             && matches!(purpose, query::QueryPurpose::BranchFeasibility)
             && !self.allows_witness_search()
-            && [DeclKind::AND, DeclKind::OR, DeclKind::NOT, DeclKind::ITE]
+            && [decl_kind::AND, decl_kind::OR, decl_kind::NOT, decl_kind::ITE]
                 .into_iter()
                 .any(|kind| ast.rewrite_kind(kind))
         {

@@ -15,14 +15,14 @@ pub(super) fn split_unsigned_bound<'ctx>(goal: &Ast<'ctx>) -> Option<(Ast<'ctx>,
     let z3 = ctx.z3_ctx;
     unsafe {
         let (and, op) = application(z3, goal.z3_ast)?;
-        if op != DeclKind::AND as u32 || Z3_get_app_num_args(z3, and) != 2 {
+        if op != decl_kind::AND || Z3_get_app_num_args(z3, and) != 2 {
             return None;
         }
         let left = Z3_get_app_arg(z3, and, 0);
         let right = Z3_get_app_arg(z3, and, 1);
         for (high, low) in [(left, right), (right, left)] {
             let Some((eq, op)) = application(z3, high) else { continue };
-            if op != DeclKind::EQ as u32 {
+            if op != decl_kind::EQ {
                 continue;
             }
             let Some((field, prefix, _)) = bitvector_constant_operand(z3, eq) else { continue };
@@ -34,8 +34,8 @@ pub(super) fn split_unsigned_bound<'ctx>(goal: &Ast<'ctx>) -> Option<(Ast<'ctx>,
                 continue;
             }
             let Some((cmp, kind)) = application(z3, low) else { continue };
-            let strict = kind == DeclKind::ULT as u32;
-            if !strict && kind != DeclKind::ULEQ as u32 {
+            let strict = kind == decl_kind::ULT;
+            if !strict && kind != decl_kind::ULEQ {
                 continue;
             }
             let lower_slice = Z3_get_app_arg(z3, cmp, 0);
@@ -59,20 +59,20 @@ pub(super) fn split_unsigned_bound<'ctx>(goal: &Ast<'ctx>) -> Option<(Ast<'ctx>,
 /// 两项均为查询必真前提才构成反证。
 pub(super) unsafe fn negated_split_bound(ctx: Z3_context, target: Z3_ast) -> Option<[Z3_ast; 2]> {
     let (not, op) = application(ctx, target)?;
-    if op != DeclKind::NOT as u32 {
+    if op != decl_kind::NOT {
         return None;
     }
     let (and, op) = application(ctx, Z3_get_app_arg(ctx, not, 0))?;
-    if op != DeclKind::AND as u32 || Z3_get_app_num_args(ctx, and) != 2 {
+    if op != decl_kind::AND || Z3_get_app_num_args(ctx, and) != 2 {
         return None;
     }
     let left = Z3_get_app_arg(ctx, and, 0);
     let right = Z3_get_app_arg(ctx, and, 1);
     for (high, low) in [(left, right), (right, left)] {
         let (eq, op) = application(ctx, high)?;
-        if op == DeclKind::EQ as u32
+        if op == decl_kind::EQ
             && bitvector_constant_operand(ctx, eq).is_some_and(|(field, _, _)| extract_bitfield(ctx, field).is_some())
-            && application(ctx, low).is_some_and(|(_, op)| op == DeclKind::ULEQ as u32 || op == DeclKind::ULT as u32)
+            && application(ctx, low).is_some_and(|(_, op)| op == decl_kind::ULEQ || op == decl_kind::ULT)
         {
             return Some([high, low]);
         }
@@ -107,12 +107,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 continue;
             }
             let Some((app, kind)) = (unsafe { application(ctx, term.z3_ast) }) else { continue };
-            if kind == DeclKind::NOT as u32 {
+            if kind == decl_kind::NOT {
                 pending.push((unsafe { term.rewrite_child(app, 0) }, !required));
                 continue;
             }
-            let conjunction = kind == DeclKind::AND as u32;
-            if (conjunction && required) || (kind == DeclKind::OR as u32 && !required) {
+            let conjunction = kind == decl_kind::AND;
+            if (conjunction && required) || (kind == decl_kind::OR && !required) {
                 for i in 0..unsafe { Z3_get_app_num_args(ctx, app) } {
                     if stopping() {
                         return Some(Error(SmtError::ProgramStopped));
@@ -160,18 +160,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             let excluded = conjunction && !required;
             let bound = [
-                DeclKind::SLEQ,
-                DeclKind::SLT,
-                DeclKind::SGEQ,
-                DeclKind::SGT,
-                DeclKind::ULEQ,
-                DeclKind::ULT,
-                DeclKind::UGEQ,
-                DeclKind::UGT,
+                decl_kind::SLEQ,
+                decl_kind::SLT,
+                decl_kind::SGEQ,
+                decl_kind::SGT,
+                decl_kind::ULEQ,
+                decl_kind::ULT,
+                decl_kind::UGEQ,
+                decl_kind::UGT,
             ]
-            .iter()
-            .any(|&comparison| kind == comparison as u32)
-                || kind == DeclKind::EQ as u32
+            .contains(&kind)
+                || kind == decl_kind::EQ
                     && unsafe {
                         bitvector_constant_operand(ctx, app).is_some_and(|(operand, constant, _)| {
                             let Some((source, _, hi)) = extract_bitfield(ctx, operand) else { return false };
