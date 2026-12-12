@@ -1909,7 +1909,7 @@ mod tests {
         let mut nested = x.clone();
         for _ in 0..4 {
             nested = guard.ite(&nested, &zero);
-            assert!(nested.rewrite_kind(DeclKind::ITE));
+            assert!(nested.rewrite_kind(decl_kind::ITE));
         }
         let goal = nested.mk_eq(&one);
         let source = fixed_model(&ctx, &[(&x, &zero)]);
@@ -1999,7 +1999,7 @@ mod tests {
         let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
         let mut sum = bv(8, 1).mk_bvadd(&a).mk_bvadd(&b);
         assert!(sum.simplify());
-        assert!(sum.rewrite_kind(DeclKind::BADD));
+        assert!(sum.rewrite_kind(decl_kind::BADD));
         assert_eq!(sum.rewrite_args().len(), 3);
         let goal = sum.extract(7, 4).mk_eq(&bv(4, 0xa));
         let source = fixed_model(&ctx, &[(&a, &bv(8, 2)), (&b, &bv(8, 3))]);
@@ -2773,7 +2773,7 @@ mod tests {
         let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
         let mut sum = a.mk_bvadd(&b).mk_bvadd(&bv(3));
         assert!(sum.simplify());
-        assert!(sum.rewrite_kind(DeclKind::BADD));
+        assert!(sum.rewrite_kind(decl_kind::BADD));
         assert_eq!(sum.rewrite_args().len(), 3);
         let difference = a.mk_bvsub(&b);
         let bound = bv(16);
@@ -3013,7 +3013,6 @@ unsafe fn concretize_bv(ctx: &Context, model: Z3_model, ast: Z3_ast) -> Option<A
 }
 
 unsafe fn missing_scalars(ctx: &Context, model: Z3_model, root: Z3_ast) -> Option<Vec<Z3_func_decl>> {
-    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(ctx.z3_ctx);
     let mut pending = vec![root];
     let mut seen = HashSet::new();
     let mut decls = Vec::new();
@@ -3037,7 +3036,7 @@ unsafe fn missing_scalars(ctx: &Context, model: Z3_model, root: Z3_ast) -> Optio
         }
         let decl = Z3_get_app_decl(ctx.z3_ctx, app);
         let name = Z3_get_decl_name(ctx.z3_ctx, decl);
-        if rewrite::decl_kind_raw(ctx.z3_ctx, decl) != free
+        if rewrite::decl_kind_raw(ctx.z3_ctx, decl) != decl_kind::UNINTERPRETED
             || Z3_get_symbol_kind(ctx.z3_ctx, name) != SymbolKind::Int
             || Z3_model_has_interp(ctx.z3_ctx, model, decl)
         {
@@ -3204,8 +3203,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let z3 = self.ctx.z3_ctx;
         unsafe {
             let (app, kind) = application(z3, binding.current_ast().z3_ast)?;
-            let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
-            if kind != free || Z3_get_app_num_args(z3, app) != 0 {
+            if kind != decl_kind::UNINTERPRETED || Z3_get_app_num_args(z3, app) != 0 {
                 return None;
             }
             let decl = Z3_get_app_decl(z3, app);
@@ -3569,7 +3567,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn small_witness_premises(&self, reduced: &Ast<'ctx>) -> Result<Vec<Z3_ast>, SmtError> {
-        if !reduced.rewrite_kind(DeclKind::AND) {
+        if !reduced.rewrite_kind(decl_kind::AND) {
             return Ok(Vec::new());
         }
         let mut pending = reduced.rewrite_args();
@@ -3579,7 +3577,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if crate::executor::program_control::stopping() {
                 return Err(SmtError::ProgramStopped);
             }
-            if term.rewrite_kind(DeclKind::AND) {
+            if term.rewrite_kind(decl_kind::AND) {
                 pending.extend(term.rewrite_args());
             } else if unsafe { self.bounded_ast_nodes(vec![term.z3_ast], 17).1 } {
                 omitted = true;
@@ -3683,7 +3681,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if Z3_model_get_num_funcs(z3, model.model) > 0 {
                 return Ok(None);
             }
-            let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(source);
             let mut seen = HashSet::new();
             while let Some(node) = small.pop() {
                 if program_control::stopping() {
@@ -3694,7 +3691,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 let Some((app, kind)) = application(source, node) else { continue };
                 let args = Z3_get_app_num_args(source, app);
-                if args != 0 || kind != free {
+                if args != 0 || kind != decl_kind::UNINTERPRETED {
                     small.extend((0..args).map(|i| Z3_get_app_arg(source, app, i)));
                     continue;
                 }
@@ -4027,9 +4024,9 @@ fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast
         if !seen.insert((term.z3_ast, positive)) {
             continue;
         }
-        if term.rewrite_kind(DeclKind::NOT) {
+        if term.rewrite_kind(decl_kind::NOT) {
             pending.push((term.rewrite_args().pop().unwrap(), !positive));
-        } else if term.rewrite_kind(if positive { DeclKind::OR } else { DeclKind::AND }) {
+        } else if term.rewrite_kind(if positive { decl_kind::OR } else { decl_kind::AND }) {
             pending.extend(term.rewrite_args().into_iter().rev().map(|operand| (operand, positive)));
         } else {
             targets.push(if positive { term } else { term.mk_not() });
@@ -4056,14 +4053,14 @@ impl<'ctx> BitfieldValue<'ctx> {
         let ctx = target.ctx;
         let z3 = ctx.z3_ctx;
         let (app, kind) = application(z3, target.z3_ast)?;
-        if kind == DeclKind::EQ as u32 {
+        if kind == decl_kind::EQ {
             return Self::from_equality(ctx, app);
         }
-        if kind != DeclKind::NOT as u32 {
+        if kind != decl_kind::NOT {
             return None;
         }
         let (app, kind) = application(z3, Z3_get_app_arg(z3, app, 0))?;
-        if kind != DeclKind::EQ as u32 {
+        if kind != decl_kind::EQ {
             return None;
         }
         let mut field = Self::from_equality(ctx, app)?;
@@ -4113,18 +4110,18 @@ impl<'ctx> BitfieldValue<'ctx> {
                     let arg = |index| Z3_get_app_arg(z3, app, index);
                     pending.push(Cache(term, positive));
                     match kind {
-                        k if k == DeclKind::NOT as u32 => pending.push(Visit(arg(0), !positive)),
-                        k if k == DeclKind::AND as u32 || k == DeclKind::OR as u32 => {
-                            let require_all = positive == (k == DeclKind::AND as u32);
+                        decl_kind::NOT => pending.push(Visit(arg(0), !positive)),
+                        decl_kind::AND | decl_kind::OR => {
+                            let require_all = positive == (kind == decl_kind::AND);
                             conflict = !require_all;
                             pending.push(Arguments { app, index: 0, positive, require_all });
                         }
-                        k if k == DeclKind::ITE as u32 => {
+                        decl_kind::ITE => {
                             pending.push(OtherArm { guard: arg(0), no: arg(2), positive });
                             pending.push(Arm { value: arg(1), positive });
                             pending.push(Visit(arg(0), true));
                         }
-                        k if k == DeclKind::EQ as u32 => {
+                        decl_kind::EQ => {
                             conflict = Self::from_equality(ctx, app).is_some_and(|other| {
                                 let Some((lo, hi)) = self.overlap(&other) else { return false };
                                 if !positive && (lo != other.lo || hi != other.hi) {
@@ -4170,7 +4167,7 @@ unsafe fn first_violated_premise(
     premises: &std::cell::OnceCell<Vec<Z3_ast>>,
 ) -> Option<Z3_ast> {
     if premises.get().is_none() {
-        let terms = query::flatten_connective(root.ctx.z3_ctx, &[root.z3_ast], DeclKind::AND)?;
+        let terms = query::flatten_connective(root.ctx.z3_ctx, &[root.z3_ast], decl_kind::AND)?;
         premises.set(terms).expect("查询前提只能展开一次");
     }
     let premises = premises.get().unwrap();
@@ -4197,13 +4194,12 @@ unsafe fn repairable_premise(
     // 由后续重扫处理依赖这些常量的定义。
     let ctx = root.ctx;
     let z3 = ctx.z3_ctx;
-    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
     for &premise in premises.get()?.iter().rev() {
         if program_control::stopping() {
             return None;
         }
         let Some((app, kind)) = application(z3, premise) else { continue };
-        if kind != DeclKind::EQ as u32 {
+        if kind != decl_kind::EQ {
             continue;
         }
         let a = Z3_get_app_arg(z3, app, 0);
@@ -4213,7 +4209,7 @@ unsafe fn repairable_premise(
         }
         for (symbol, expr) in [(a, b), (b, a)] {
             if let Some((constant, kind)) = application(z3, symbol) {
-                if kind == free
+                if kind == decl_kind::UNINTERPRETED
                     && Z3_get_app_num_args(z3, constant) == 0
                     && !Z3_model_has_interp(z3, model, Z3_get_app_decl(z3, constant))
                     && evaluate_bool(ctx, model, expr, false).is_some()
@@ -4227,10 +4223,10 @@ unsafe fn repairable_premise(
 }
 
 /// 找到左侧可重算的自由布尔定义。两个自由常量之间的等式没有固定的定义方向。
-unsafe fn boolean_definition(ctx: &Context, term: Z3_ast, free: u32) -> Option<(Z3_func_decl, Z3_ast)> {
+unsafe fn boolean_definition(ctx: &Context, term: Z3_ast) -> Option<(Z3_func_decl, Z3_ast)> {
     let z3 = ctx.z3_ctx;
     let (app, kind) = application(z3, term)?;
-    if kind != DeclKind::EQ as u32 {
+    if kind != decl_kind::EQ {
         return None;
     }
     let left = Z3_get_app_arg(z3, app, 0);
@@ -4240,7 +4236,7 @@ unsafe fn boolean_definition(ctx: &Context, term: Z3_ast, free: u32) -> Option<(
     let right = Z3_get_app_arg(z3, app, 1);
     let free_decl = |term| {
         let (app, kind) = application(z3, term)?;
-        (kind == free && Z3_get_app_num_args(z3, app) == 0).then(|| Z3_get_app_decl(z3, app))
+        (kind == decl_kind::UNINTERPRETED && Z3_get_app_num_args(z3, app) == 0).then(|| Z3_get_app_decl(z3, app))
     };
     match (free_decl(left), free_decl(right)) {
         (Some(decl), None) => Some((decl, right)),
@@ -4256,13 +4252,12 @@ unsafe fn repair_boolean_definitions<'ctx>(
     premises: impl IntoIterator<Item = Z3_ast>,
 ) -> Option<(ModelCopy<'ctx>, Vec<Z3_ast>)> {
     let z3 = ctx.z3_ctx;
-    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
     let mut definitions = Vec::new();
     for term in premises {
         if program_control::stopping() {
             return None;
         }
-        if let Some((decl, expr)) = boolean_definition(ctx, term, free) {
+        if let Some((decl, expr)) = boolean_definition(ctx, term) {
             definitions.push((term, decl, expr));
         }
     }
@@ -4332,17 +4327,17 @@ unsafe fn try_joint_bitfield<'ctx>(
             pending.push((arg(index), side));
             Some(())
         };
-        if kind == DeclKind::NOT as u32 {
+        if kind == decl_kind::NOT {
             push_arg(0, !positive)?;
-        } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
+        } else if kind == decl_kind::AND || kind == decl_kind::OR {
             for index in (0..Z3_get_app_num_args(z3, app)).rev() {
                 push_arg(index, positive)?;
             }
-        } else if kind == DeclKind::ITE as u32 {
+        } else if kind == decl_kind::ITE {
             if let Some(side) = evaluate_bool(ctx, model, arg(0), false) {
                 push_arg(if side { 1 } else { 2 }, positive)?;
             }
-        } else if !positive && kind == DeclKind::EQ as u32 {
+        } else if !positive && kind == decl_kind::EQ {
             let Some(forbidden) = BitfieldValue::from_equality(ctx, app) else { continue };
             let Some((lo, hi)) = locked.overlap(&forbidden) else { continue };
             let extra = (lo - forbidden.lo) + (forbidden.hi - hi);
@@ -4455,7 +4450,6 @@ unsafe fn repair_compound<'ctx>(
     let mut budget = PREMISE_BUDGET;
     let single_bit = locked.as_ref().is_some_and(|field| field.lo == field.hi);
     let mut repaired_premises: Vec<_> = jointly_repaired.into_iter().collect();
-    let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(ctx.z3_ctx);
     let mut repaired_definition = false;
     let mut recomputed_definitions = false;
     while budget > 0 && !program_control::stopping() {
@@ -4481,7 +4475,7 @@ unsafe fn repair_compound<'ctx>(
                     !program_control::stopping() && evaluate_bool(ctx, model, repaired, false) == Some(true)
                 })
         };
-        let definition = boolean_definition(ctx, premise, free).is_some();
+        let definition = boolean_definition(ctx, premise).is_some();
         // 第二个违例定义出现时成批重算，避免其他前提抢先耗尽定义链的试值预算。
         if definition && repaired_definition && !recomputed_definitions {
             recomputed_definitions = true;
@@ -4520,10 +4514,10 @@ unsafe fn repair_compound<'ctx>(
             preserves_premises(trial.model).then_some(trial)
         };
         let mut premise_ast = owned_ast(ctx, premise);
-        if single_bit && premise_ast.rewrite_kind(DeclKind::EQ) {
+        if single_bit && premise_ast.rewrite_kind(decl_kind::EQ) {
             let app = Z3_to_app(ctx.z3_ctx, premise);
             if arithmetic::bitvector_constant_operand(ctx.z3_ctx, app).is_some_and(|(term, _, _)| {
-                application(ctx.z3_ctx, term).is_some_and(|(_, kind)| kind == DeclKind::ITE as u32)
+                application(ctx.z3_ctx, term).is_some_and(|(_, kind)| kind == decl_kind::ITE)
             }) && !premise_ast.simplify_native()
             {
                 return None;
@@ -4574,8 +4568,8 @@ unsafe fn search<'ctx>(
         let z3 = ctx.z3_ctx;
         let (app, kind) = application(z3, term)?;
         let arg = |index| Z3_get_app_arg(z3, app, index);
-        let connective = kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32;
-        if (connective || kind == DeclKind::ITE as u32) && evaluate_bool(ctx, model, term, false) == Some(positive) {
+        let connective = kind == decl_kind::AND || kind == decl_kind::OR;
+        if (connective || kind == decl_kind::ITE) && evaluate_bool(ctx, model, term, false) == Some(positive) {
             // 为验真失败后展开守卫保留四分之一余量，给宽守卫后的子项留下多数步数。
             let reserve = budget.div_ceil(4);
             let mut remaining = *budget - reserve;
@@ -4588,12 +4582,12 @@ unsafe fn search<'ctx>(
                 return None;
             }
         }
-        if kind == DeclKind::NOT as u32 {
+        if kind == decl_kind::NOT {
             pending.push((arg(0), !positive));
         } else if connective {
             let count = Z3_get_app_num_args(z3, app);
             let children = (0..count).map(|index| (arg(index), positive));
-            let require_all = positive == (kind == DeclKind::AND as u32);
+            let require_all = positive == (kind == decl_kind::AND);
             if require_all {
                 if count as usize > *budget {
                     // 已满足的分量留给完整前提验真，保留试值预算处理当前未满足的项。
@@ -4625,7 +4619,7 @@ unsafe fn search<'ctx>(
                 }
                 return None;
             }
-        } else if kind == DeclKind::ITE as u32 {
+        } else if kind == decl_kind::ITE {
             let current = evaluate_bool(ctx, model, arg(0), false).unwrap_or(true);
             return [current, !current].into_iter().find_map(|side| {
                 let branch = arg(if side { 1 } else { 2 });
@@ -4700,14 +4694,14 @@ unsafe fn repair_zero_remainder<'ctx>(
     }
     let ctx = goal.ctx;
     let z3 = ctx.z3_ctx;
-    let (equality, positive) = if goal.rewrite_kind(DeclKind::NOT) {
+    let (equality, positive) = if goal.rewrite_kind(decl_kind::NOT) {
         let not = Z3_to_app(z3, goal.z3_ast);
         (Z3_get_app_arg(z3, not, 0), false)
     } else {
         (goal.z3_ast, true)
     };
     let (app, kind) = application(z3, equality)?;
-    if kind != DeclKind::EQ as u32 {
+    if kind != decl_kind::EQ {
         return None;
     }
     let (signed, mut dividend, divisor) = arithmetic::zero_remainder_operands(z3, app)?;
@@ -4723,7 +4717,7 @@ unsafe fn repair_zero_remainder<'ctx>(
         if program_control::stopping() {
             return None;
         }
-        if kind != DeclKind::ZERO_EXT as u32 && kind != DeclKind::SIGN_EXT as u32 {
+        if kind != decl_kind::ZERO_EXT && kind != decl_kind::SIGN_EXT {
             break;
         }
         dividend = Z3_get_app_arg(z3, app, 0);
@@ -4747,13 +4741,7 @@ struct ScaledBvDecl {
 }
 
 /// 沿活跃分支查找自由位段，以及它在比较操作数中的位置。
-unsafe fn scaled_bv_decl(
-    ctx: &Context,
-    source: Z3_model,
-    mut node: Z3_ast,
-    free: u32,
-    max_width: u32,
-) -> Option<ScaledBvDecl> {
+unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, max_width: u32) -> Option<ScaledBvDecl> {
     let z3 = ctx.z3_ctx;
     let width = |term| Z3_get_bv_sort_size(z3, Z3_get_sort(z3, term));
     let mut input_lo = 0;
@@ -4767,31 +4755,31 @@ unsafe fn scaled_bv_decl(
         }
         let (app, kind) = application(z3, node)?;
         let arg = |index| Z3_get_app_arg(z3, app, index);
-        if kind == free && Z3_get_app_num_args(z3, app) == 0 {
+        if kind == decl_kind::UNINTERPRETED && Z3_get_app_num_args(z3, app) == 0 {
             return Some(ScaledBvDecl { decl: Z3_get_app_decl(z3, app), input_lo, output_lo, field_width });
         }
-        if kind == DeclKind::EXTRACT as u32 {
+        if kind == decl_kind::EXTRACT {
             let (inner, lo, _) = extract_bitfield(z3, node).unwrap();
             input_lo += lo;
             node = inner;
             continue;
         }
         let (inner, offset) = match kind {
-            k if k == DeclKind::ZERO_EXT as u32 || k == DeclKind::SIGN_EXT as u32 => (arg(0), 0),
-            k if k == DeclKind::ITE as u32 => {
+            decl_kind::ZERO_EXT | decl_kind::SIGN_EXT => (arg(0), 0),
+            decl_kind::ITE => {
                 // 模型补全可能添加解释，只在副本上完成。
                 let model = evaluation_model.get_or_insert_with(|| copy_model(ctx, source));
                 let active = evaluate_bool(ctx, model.model, arg(0), true)?;
                 (arg(if active { 1 } else { 2 }), 0)
             }
-            k if k == DeclKind::BSHL as u32 => {
+            decl_kind::BSHL => {
                 let mut distance = 0;
                 if !Z3_is_numeral_ast(z3, arg(1)) || !Z3_get_numeral_uint64(z3, arg(1), &mut distance) {
                     return None;
                 }
                 (arg(0), u32::try_from(distance).ok()?)
             }
-            k if k == DeclKind::BMUL as u32 && Z3_get_app_num_args(z3, app) == 2 => {
+            decl_kind::BMUL if Z3_get_app_num_args(z3, app) == 2 => {
                 let (operand, factor, _) = arithmetic::bitvector_constant_operand(z3, app)?;
                 let text = CStr::from_ptr(Z3_get_numeral_string(z3, factor));
                 let factor = num_bigint::BigUint::parse_bytes(text.to_bytes(), 10).expect("位向量乘数应为十进制整数");
@@ -4801,7 +4789,7 @@ unsafe fn scaled_bv_decl(
                 }
                 (operand, u32::try_from(distance).ok()?)
             }
-            k if k == DeclKind::CONCAT as u32 => {
+            decl_kind::CONCAT => {
                 let mut operand = None;
                 let mut offset = node_width;
                 for index in 0..Z3_get_app_num_args(z3, app) {
@@ -4846,22 +4834,21 @@ unsafe fn repair_bv_inequality<'ctx>(
     let (mut app, mut kind) = application(z3, goal.z3_ast)?;
     let mut positive = true;
     for _ in 0..4 {
-        if kind != DeclKind::NOT as u32 {
+        if kind != decl_kind::NOT {
             break;
         }
         positive = !positive;
         (app, kind) = application(z3, Z3_get_app_arg(z3, app, 0))?;
     }
-    let signed = if [DeclKind::SLEQ, DeclKind::SLT, DeclKind::SGEQ, DeclKind::SGT].map(|op| op as u32).contains(&kind) {
+    let signed = if [decl_kind::SLEQ, decl_kind::SLT, decl_kind::SGEQ, decl_kind::SGT].contains(&kind) {
         true
-    } else if [DeclKind::ULEQ, DeclKind::ULT, DeclKind::UGEQ, DeclKind::UGT].map(|op| op as u32).contains(&kind) {
+    } else if [decl_kind::ULEQ, decl_kind::ULT, decl_kind::UGEQ, decl_kind::UGT].contains(&kind) {
         false
     } else {
         return None;
     };
     let lhs = Z3_get_app_arg(z3, app, 0);
     let rhs = Z3_get_app_arg(z3, app, 1);
-    let uninterpreted = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
     // 广度优先遍历两侧，先访问直接作为操作数的常量。
     let mut pending = VecDeque::from([lhs, rhs]);
     let mut seen = HashSet::new();
@@ -4880,7 +4867,7 @@ unsafe fn repair_bv_inequality<'ctx>(
             continue;
         };
         let arity = Z3_get_app_num_args(z3, app);
-        if kind == uninterpreted && arity == 0 {
+        if kind == decl_kind::UNINTERPRETED && arity == 0 {
             let decl = Z3_get_app_decl(z3, app);
             if sort_kind_raw(z3, Z3_get_range(z3, decl)) == SortKind::BV as u32 && !declarations.contains(&decl) {
                 declarations.push(decl);
@@ -4888,7 +4875,7 @@ unsafe fn repair_bv_inequality<'ctx>(
                     break;
                 }
             }
-        } else if kind == DeclKind::ITE as u32 {
+        } else if kind == decl_kind::ITE {
             if let Some(side) = evaluate_bool(ctx, source, Z3_get_app_arg(z3, app, 0), false) {
                 pending.push_back(Z3_get_app_arg(z3, app, if side { 1 } else { 2 }));
             }
@@ -4944,8 +4931,7 @@ unsafe fn repair_bv_inequality<'ctx>(
     }
 
     let sides = [(lhs, rhs), (rhs, lhs)];
-    let mut scaled =
-        sides.map(|(operand, other)| (scaled_bv_decl(ctx, source, operand, uninterpreted, u32::MAX), other));
+    let mut scaled = sides.map(|(operand, other)| (scaled_bv_decl(ctx, source, operand, u32::MAX), other));
     if let Some(locked) = locked {
         scaled.sort_by_key(|(operand, _)| operand.is_some_and(|operand| operand.decl == locked.decl));
     }
@@ -5024,8 +5010,8 @@ unsafe fn repair_bv_inequality<'ctx>(
     };
     let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, lhs));
     if width <= 128 {
-        let strict = [DeclKind::ULT, DeclKind::SLT, DeclKind::UGT, DeclKind::SGT].map(|op| op as u32).contains(&kind);
-        let less = [DeclKind::ULT, DeclKind::SLT, DeclKind::ULEQ, DeclKind::SLEQ].map(|op| op as u32).contains(&kind);
+        let strict = [decl_kind::ULT, decl_kind::SLT, decl_kind::UGT, decl_kind::SGT].contains(&kind);
+        let less = [decl_kind::ULT, decl_kind::SLT, decl_kind::ULEQ, decl_kind::SLEQ].contains(&kind);
         let strict = strict == positive;
         let less = less == positive;
         let sign = if signed { 1u128 << (width - 1) } else { 0 };
@@ -5035,8 +5021,8 @@ unsafe fn repair_bv_inequality<'ctx>(
                 return None;
             }
             let Some((app, kind)) = application(z3, operand) else { continue };
-            let subtract = kind == DeclKind::BSUB as u32;
-            if !subtract && kind != DeclKind::BADD as u32 {
+            let subtract = kind == decl_kind::BSUB;
+            if !subtract && kind != decl_kind::BADD {
                 continue;
             }
             let arity = Z3_get_app_num_args(z3, app);
@@ -5047,7 +5033,7 @@ unsafe fn repair_bv_inequality<'ctx>(
                     return None;
                 }
                 *budget -= 1;
-                let Some(field) = scaled_bv_decl(ctx, source, arg(index), uninterpreted, 128) else { continue };
+                let Some(field) = scaled_bv_decl(ctx, source, arg(index), 128) else { continue };
                 if *budget == 0 || program_control::stopping() {
                     return None;
                 }
@@ -5166,7 +5152,7 @@ unsafe fn repair_equality<'ctx>(
     let mut goal = target.z3_ast;
     let mut positive = true;
     let (mut app, mut kind) = application(z3, goal)?;
-    while kind == DeclKind::NOT as u32 {
+    while kind == decl_kind::NOT {
         if program_control::stopping() {
             return None;
         }
@@ -5174,10 +5160,8 @@ unsafe fn repair_equality<'ctx>(
         (app, kind) = application(z3, goal)?;
         positive = !positive;
     }
-    let equality = kind == DeclKind::EQ as u32;
-    let boolean_constant = !equality
-        && Z3_get_app_num_args(z3, app) == 0
-        && kind == ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+    let equality = kind == decl_kind::EQ;
+    let boolean_constant = !equality && Z3_get_app_num_args(z3, app) == 0 && kind == decl_kind::UNINTERPRETED;
     if (!equality && !boolean_constant) || evaluate_bool(ctx, source, target.z3_ast, false) == Some(true) {
         return None;
     }
@@ -5191,13 +5175,12 @@ unsafe fn repair_equality<'ctx>(
     let a = Z3_get_app_arg(z3, app, 0);
     let b = Z3_get_app_arg(z3, app, 1);
     if Z3_get_sort_kind(z3, Z3_get_sort(z3, a)) == SortKind::Bool {
-        let free = ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
         for (symbol, expr) in [(a, b), (b, a)] {
             if *budget == 0 || program_control::stopping() {
                 return None;
             }
             let Some((app, kind)) = application(z3, symbol) else { continue };
-            if kind != free || Z3_get_app_num_args(z3, app) != 0 {
+            if kind != decl_kind::UNINTERPRETED || Z3_get_app_num_args(z3, app) != 0 {
                 continue;
             }
             let Some(value) = evaluate_bool(ctx, source, expr, false) else { continue };
@@ -5221,7 +5204,7 @@ unsafe fn repair_equality<'ctx>(
     };
     for (field, other) in [(a, b), (b, a)] {
         let Some((ite, kind)) = application(z3, field) else { continue };
-        if kind != DeclKind::ITE as u32 {
+        if kind != decl_kind::ITE {
             continue;
         }
         let condition = Z3_get_app_arg(z3, ite, 0);
@@ -5251,15 +5234,14 @@ unsafe fn repair_equality<'ctx>(
     let (field, literal, _) = arithmetic::bitvector_constant_operand(z3, app)?;
     let literal = owned_ast(ctx, literal);
     if let Some((app, kind)) = application(z3, field) {
-        if kind == DeclKind::SIGN_EXT as u32 || kind == DeclKind::ZERO_EXT as u32 {
+        if kind == decl_kind::SIGN_EXT || kind == decl_kind::ZERO_EXT {
             *budget = budget.checked_sub(1)?;
             // 扩展是单射。只有字面量的高位能由低位重新扩展时，窄等式才等价。
             let input = owned_ast(ctx, Z3_get_app_arg(z3, app, 0));
             let width = input.bv_width().unwrap();
             let low = literal.extract(width - 1, 0);
             let extra = literal.bv_width().unwrap() - width;
-            let extended =
-                if kind == DeclKind::SIGN_EXT as u32 { low.sign_extend(extra) } else { low.zero_extend(extra) };
+            let extended = if kind == decl_kind::SIGN_EXT { low.sign_extend(extra) } else { low.zero_extend(extra) };
             if evaluate_bool(ctx, source, extended.mk_eq(&literal).z3_ast, false) != Some(true) {
                 return None;
             }
@@ -5271,7 +5253,7 @@ unsafe fn repair_equality<'ctx>(
             let narrowed = if positive { narrowed } else { narrowed.mk_not() };
             return repair_equality(&narrowed, source, locked, budget, accept);
         }
-        if kind == DeclKind::CONCAT as u32 {
+        if kind == decl_kind::CONCAT {
             let mut end = literal.bv_width().expect("拼接等式的字面量必须是位向量");
             let mut parts = Vec::new();
             for index in 0..Z3_get_app_num_args(z3, app) {
@@ -5394,8 +5376,8 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
     let z3 = ctx.z3_ctx;
     let (outer, lo) = extract_bitfield(z3, field).map_or((field, 0), |(outer, lo, _)| (outer, lo));
     let (app, kind) = application(z3, outer)?;
-    let subtract = kind == DeclKind::BSUB as u32;
-    if !subtract && kind != DeclKind::BADD as u32 {
+    let subtract = kind == decl_kind::BSUB;
+    if !subtract && kind != decl_kind::BADD {
         return None;
     }
     if *budget == 0 || program_control::stopping() {
@@ -5533,12 +5515,12 @@ unsafe fn affine_input_fields(
         }
         let Some((app, kind)) = application(z3, node) else { continue };
         let arg = |index| Z3_get_app_arg(z3, app, index);
-        if kind == DeclKind::BOR as u32 {
+        if kind == decl_kind::BOR {
             // 两侧分别提供试值，另一侧的重叠位由原目标求值检验。
             pending.extend((0..Z3_get_app_num_args(z3, app)).rev().map(|i| (arg(i), lo, len, output_lo)));
             continue;
         }
-        if kind == DeclKind::ITE as u32 {
+        if kind == decl_kind::ITE {
             // 沿源模型中的活跃支路找试值，候选仍须通过包含 ITE 的原目标。
             if let Some(active) = evaluate_bool(ctx, model, arg(0), false) {
                 pending.push((arg(if active { 1 } else { 2 }), lo, len, output_lo));
@@ -5556,7 +5538,7 @@ unsafe fn affine_input_fields(
                 pending.push((part, start - offset, end - start, output_lo + (start - lo)));
             }
         };
-        if kind == DeclKind::CONCAT as u32 {
+        if kind == decl_kind::CONCAT {
             let mut offset = bv_width(node);
             for i in 0..Z3_get_app_num_args(z3, app) {
                 if program_control::stopping() {
@@ -5567,9 +5549,9 @@ unsafe fn affine_input_fields(
                 offset -= width;
                 project(part, offset, width);
             }
-        } else if kind == DeclKind::ZERO_EXT as u32 {
+        } else if kind == decl_kind::ZERO_EXT {
             project(arg(0), 0, bv_width(arg(0)));
-        } else if kind == DeclKind::BSHL as u32 && rewrite::is_bitvector_numeral(z3, arg(1)) {
+        } else if kind == decl_kind::BSHL && rewrite::is_bitvector_numeral(z3, arg(1)) {
             let mut shift = 0;
             let width = bv_width(node);
             if Z3_get_numeral_uint64(z3, arg(1), &mut shift) && shift < u64::from(width) {

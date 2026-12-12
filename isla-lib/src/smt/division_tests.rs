@@ -26,7 +26,7 @@ fn assert_division_free(ast: &Ast) {
     let mut visited = HashSet::new();
     while let Some(node) = pending.pop() {
         if visited.insert(node.z3_ast) && node.rewrite_decl_kind().is_some() {
-            assert!(!node.rewrite_kind(DeclKind::BSDIV));
+            assert!(!node.rewrite_kind(decl_kind::BSDIV));
             unsafe {
                 let z3 = node.ctx.z3_ctx;
                 let decl = Z3_get_app_decl(z3, Z3_to_app(z3, node.z3_ast));
@@ -238,8 +238,8 @@ fn mk_bvsdiv_rewrites_ite_power_of_two_and_negative_power_of_two() {
     for divisor in [guard.ite(&bv(2), &bv(8)), guard.ite(&bv(0), &bv(248)), shared, bv(248), bv(128), bv(255)] {
         let rewritten = x.mk_bvsdiv(&divisor);
         assert_division_free(&rewritten);
-        if divisor.rewrite_kind(DeclKind::ITE) {
-            assert!(rewritten.rewrite_kind(DeclKind::ITE));
+        if divisor.rewrite_kind(decl_kind::ITE) {
+            assert!(rewritten.rewrite_kind(decl_kind::ITE));
             assert_eq!(rewritten.rewrite_args()[0].z3_ast, guard.z3_ast);
         }
         prove(&context, &[], &z3_binary_op!(Z3_mk_bvsdiv, x, divisor), &rewritten);
@@ -412,4 +412,25 @@ fn default_signed_extension_of_mux_is_recognized_structurally() {
     let rewritten = left.mk_bvsdiv(&right);
     assert!(!unsafe { Z3_is_eq_ast(context.z3_ctx, original.z3_ast, rewritten.z3_ast) });
     prove(&context, &[], &original, &rewritten);
+}
+
+/// 直接构造原生算子，确认化简确实产生内部节点。
+pub(super) fn simplified_div_rem<'ctx>(x: &Ast<'ctx>, y: &Ast<'ctx>) -> [Ast<'ctx>; 4] {
+    let three = Ast::mk_bv_u64(x.ctx, 8, 3);
+    [
+        (z3_binary_op!(Z3_mk_bvudiv, x, three), "bvudiv_i"),
+        (z3_binary_op!(Z3_mk_bvsdiv, y, three), "bvsdiv_i"),
+        (z3_binary_op!(Z3_mk_bvsrem, y, three), "bvsrem_i"),
+        (z3_binary_op!(Z3_mk_bvurem, x, three), "bvurem_i"),
+    ]
+    .map(|(mut term, expected)| {
+        assert!(term.simplify_native());
+        unsafe {
+            let z3 = term.ctx.z3_ctx;
+            let decl = Z3_get_app_decl(z3, Z3_to_app(z3, term.z3_ast));
+            let name = Z3_get_decl_name(z3, decl);
+            assert_eq!(CStr::from_ptr(Z3_get_symbol_string(z3, name)).to_bytes(), expected.as_bytes());
+        }
+        term
+    })
 }

@@ -150,9 +150,9 @@ struct Proof<'ctx> {
 /// 保留的每一项都是失败点的原始断言。这个较弱公式只有不可满足时才能证明原叶不可达。
 pub(super) fn relevant_assertions(goal: &Ast, assertions: &[Ast]) -> Option<Vec<Z3_ast>> {
     let z3 = goal.ctx.z3_ctx;
-    let free_kind = goal.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
     let free = |node| unsafe {
-        rewrite::application(z3, node).is_some_and(|(app, kind)| kind == free_kind && Z3_get_app_num_args(z3, app) == 0)
+        rewrite::application(z3, node)
+            .is_some_and(|(app, kind)| kind == decl_kind::UNINTERPRETED && Z3_get_app_num_args(z3, app) == 0)
     };
     let inputs = |root| {
         let mut seen = ahash::AHashSet::new();
@@ -170,7 +170,7 @@ pub(super) fn relevant_assertions(goal: &Ast, assertions: &[Ast]) -> Option<Vec<
                     continue;
                 };
                 let n = Z3_get_app_num_args(z3, app);
-                if n == 0 && kind == free_kind {
+                if n == 0 && kind == decl_kind::UNINTERPRETED {
                     symbols.push(node);
                 } else {
                     pending.extend((0..n).map(|i| Z3_get_app_arg(z3, app, i)));
@@ -185,11 +185,9 @@ pub(super) fn relevant_assertions(goal: &Ast, assertions: &[Ast]) -> Option<Vec<
     for term in assertions {
         let variables = inputs(term.z3_ast)?;
         let binding = unsafe {
-            rewrite::application(z3, term.z3_ast).filter(|(_, kind)| *kind == DeclKind::EQ as u32).and_then(
-                |(app, _)| {
-                    [Z3_get_app_arg(z3, app, 0), Z3_get_app_arg(z3, app, 1)].into_iter().find(|node| free(*node))
-                },
-            )
+            rewrite::application(z3, term.z3_ast).filter(|(_, kind)| *kind == decl_kind::EQ).and_then(|(app, _)| {
+                [Z3_get_app_arg(z3, app, 0), Z3_get_app_arg(z3, app, 1)].into_iter().find(|node| free(*node))
+            })
         };
         if let Some(binding) = binding {
             definitions.entry(binding).or_default().extend(variables);
@@ -409,7 +407,6 @@ impl<'ctx> Proof<'ctx> {
     // 合取项，按该快照的原生符号身份追溯，保留等式原有的作用域。
     fn collect_aliases(&mut self, assertions: &[Ast<'_>]) {
         let ctx = self.ctx.z3_ctx;
-        let uninterpreted = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
         let mut pending: Vec<_> = assertions.iter().rev().map(|term| term.z3_ast).collect();
         let mut seen = HashSet::new();
         while let Some(node) = pending.pop() {
@@ -421,22 +418,23 @@ impl<'ctx> Proof<'ctx> {
             }
             unsafe {
                 let Some((app, kind)) = rewrite::application(ctx, node) else { continue };
-                if kind == DeclKind::AND as u32 {
+                if kind == decl_kind::AND {
                     for index in (0..Z3_get_app_num_args(ctx, app)).rev() {
                         if stopping() {
                             return;
                         }
                         pending.push(Z3_get_app_arg(ctx, app, index));
                     }
-                } else if kind == DeclKind::EQ as u32 {
+                } else if kind == decl_kind::EQ {
                     let lhs = Z3_get_app_arg(ctx, app, 0);
                     let rhs = Z3_get_app_arg(ctx, app, 1);
                     if lhs == rhs || self.bv_width(lhs).is_none() {
                         continue;
                     }
                     let free = |term| {
-                        rewrite::application(ctx, term)
-                            .is_some_and(|(app, kind)| kind == uninterpreted && Z3_get_app_num_args(ctx, app) == 0)
+                        rewrite::application(ctx, term).is_some_and(|(app, kind)| {
+                            kind == decl_kind::UNINTERPRETED && Z3_get_app_num_args(ctx, app) == 0
+                        })
                     };
                     if free(lhs) {
                         self.aliases.entry(lhs).or_insert(rhs);
@@ -572,21 +570,17 @@ impl<'ctx> Proof<'ctx> {
             let boolean = |index| Key::Bool(arg(index));
             let arity = Z3_get_app_num_args(ctx, app);
             match kind {
-                k if k == DeclKind::TRUE as u32 => Rule::Constant(TRUE),
-                k if k == DeclKind::FALSE as u32 => Rule::Constant(FALSE),
-                k if k == DeclKind::NOT as u32 => Rule::Input(boolean(0), false),
-                k if k == DeclKind::AND as u32 || k == DeclKind::OR as u32 || k == DeclKind::IMPLIES as u32 => {
-                    let and = k == DeclKind::AND as u32;
-                    let implies = k == DeclKind::IMPLIES as u32;
+                decl_kind::TRUE => Rule::Constant(TRUE),
+                decl_kind::FALSE => Rule::Constant(FALSE),
+                decl_kind::NOT => Rule::Input(boolean(0), false),
+                decl_kind::AND | decl_kind::OR | decl_kind::IMPLIES => {
+                    let and = kind == decl_kind::AND;
+                    let implies = kind == decl_kind::IMPLIES;
                     Rule::All((0..arity).map(|i| (boolean(i), and || (implies && i == 0))).collect(), and)
                 }
-                k if k == DeclKind::ITE as u32 => {
-                    Rule::Choose { guard: boolean(0), yes: boolean(1), no: boolean(2), split: false }
-                }
-                k if arity == 2
-                    && [DeclKind::EQ, DeclKind::IFF, DeclKind::DISTINCT].map(|op| op as u32).contains(&k) =>
-                {
-                    Rule::Input(Key::equal(arg(0), arg(1)), k != DeclKind::DISTINCT as u32)
+                decl_kind::ITE => Rule::Choose { guard: boolean(0), yes: boolean(1), no: boolean(2), split: false },
+                decl_kind::EQ | decl_kind::IFF | decl_kind::DISTINCT if arity == 2 => {
+                    Rule::Input(Key::equal(arg(0), arg(1)), kind != decl_kind::DISTINCT)
                 }
                 _ => Rule::Atom,
             }
@@ -596,9 +590,8 @@ impl<'ctx> Proof<'ctx> {
     fn comparison_literal(ctx: Z3_context, node: Z3_ast) -> bool {
         unsafe {
             Z3_is_numeral_ast(ctx, node)
-                || rewrite::application(ctx, node).is_some_and(|(app, kind)| {
-                    kind == DeclKind::DT_CONSTRUCTOR as u32 && Z3_get_app_num_args(ctx, app) == 0
-                })
+                || rewrite::application(ctx, node)
+                    .is_some_and(|(app, kind)| kind == decl_kind::DT_CONSTRUCTOR && Z3_get_app_num_args(ctx, app) == 0)
         }
     }
 
@@ -623,7 +616,7 @@ impl<'ctx> Proof<'ctx> {
                 let literal = |node| Self::comparison_literal(ctx, node);
                 let (value, constant) = if literal(b) { (a, b) } else { (b, a) };
                 match rewrite::application(ctx, value) {
-                    Some((app, kind)) if kind == DeclKind::ITE as u32 && literal(constant) => {
+                    Some((app, kind)) if kind == decl_kind::ITE && literal(constant) => {
                         let arg = |i| Z3_get_app_arg(ctx, app, i);
                         Rule::Choose {
                             guard: Key::Bool(arg(0)),
@@ -684,18 +677,18 @@ impl<'ctx> Proof<'ctx> {
             let Some((app, kind)) = rewrite::application(ctx, node) else { return Rule::Atom };
             let arg = |i| Z3_get_app_arg(ctx, app, i);
             match kind {
-                k if k == DeclKind::ITE as u32 => Rule::Choose {
+                decl_kind::ITE => Rule::Choose {
                     guard: Key::Bool(arg(0)),
                     yes: Key::Bit(arg(1), bit),
                     no: Key::Bit(arg(2), bit),
                     split: true,
                 },
-                k if k == DeclKind::EXTRACT as u32 => {
+                decl_kind::EXTRACT => {
                     let decl = Z3_get_app_decl(ctx, app);
                     let lo = u32::try_from(Z3_get_decl_int_parameter(ctx, decl, 1)).unwrap();
                     Rule::Input(Key::Bit(arg(0), lo + bit), true)
                 }
-                k if k == DeclKind::CONCAT as u32 => {
+                decl_kind::CONCAT => {
                     let mut offset = bit;
                     for i in (0..Z3_get_app_num_args(ctx, app)).rev() {
                         let width = self.bv_width(arg(i)).unwrap();
@@ -706,20 +699,20 @@ impl<'ctx> Proof<'ctx> {
                     }
                     panic!("拼接的位投影超出位宽")
                 }
-                k if k == DeclKind::ZERO_EXT as u32 || k == DeclKind::SIGN_EXT as u32 => {
+                decl_kind::ZERO_EXT | decl_kind::SIGN_EXT => {
                     let width = self.bv_width(arg(0)).unwrap();
-                    if k == DeclKind::ZERO_EXT as u32 && bit >= width {
+                    if kind == decl_kind::ZERO_EXT && bit >= width {
                         Rule::Constant(FALSE)
                     } else {
                         Rule::Input(Key::Bit(arg(0), bit.min(width - 1)), true)
                     }
                 }
-                k if k == DeclKind::BLSHR as u32 || k == DeclKind::BSHL as u32 => {
+                decl_kind::BLSHR | decl_kind::BSHL => {
                     let Some(amount) = finite_domain::ground::ground_shift_amount(self.ctx, arg(1)) else {
                         return Rule::Atom;
                     };
                     let width = self.bv_width(node).unwrap();
-                    let source = if k == DeclKind::BLSHR as u32 {
+                    let source = if kind == decl_kind::BLSHR {
                         bit.checked_add(amount).filter(|&source| source < width)
                     } else {
                         bit.checked_sub(amount)
@@ -729,12 +722,12 @@ impl<'ctx> Proof<'ctx> {
                         None => Rule::Constant(FALSE),
                     }
                 }
-                k if k == DeclKind::BNOT as u32 => Rule::Input(Key::Bit(arg(0), bit), false),
-                k if k == DeclKind::BXOR as u32 => {
+                decl_kind::BNOT => Rule::Input(Key::Bit(arg(0), bit), false),
+                decl_kind::BXOR => {
                     Rule::Xor((0..Z3_get_app_num_args(ctx, app)).map(|i| Key::Bit(arg(i), bit)).collect())
                 }
-                k if k == DeclKind::BAND as u32 || k == DeclKind::BOR as u32 => {
-                    let and = k == DeclKind::BAND as u32;
+                decl_kind::BAND | decl_kind::BOR => {
+                    let and = kind == decl_kind::BAND;
                     Rule::All((0..Z3_get_app_num_args(ctx, app)).map(|i| (Key::Bit(arg(i), bit), and)).collect(), and)
                 }
                 _ => Rule::Atom,

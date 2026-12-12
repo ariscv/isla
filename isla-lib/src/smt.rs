@@ -52,6 +52,10 @@ use petgraph::{
 
 use z3_sys::*;
 
+mod decl_kind {
+    include!(concat!(env!("OUT_DIR"), "/z3_decl_kinds.rs"));
+}
+
 use std::time::{Duration, Instant};
 
 use std::cell::{Cell, RefCell};
@@ -1509,6 +1513,7 @@ pub struct Context {
     arm_entry_generation: Cell<usize>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
+    sat_decl_kind_check: std::cell::OnceCell<()>,
     lowered_terms: RefCell<rewrite::narrow::LoweredTerms>,
 }
 
@@ -1562,6 +1567,7 @@ impl Context {
                 arm_entry_generation: Cell::new(0),
                 structural_bools: RefCell::default(),
                 small_simplifications: RefCell::default(),
+                sat_decl_kind_check: std::cell::OnceCell::new(),
                 lowered_terms: RefCell::default(),
             }
         }
@@ -1759,11 +1765,23 @@ impl<'ctx> Sort<'ctx> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SORT_DROPS: Cell<(Z3_sort, usize)> = const { Cell::new((ptr::null_mut(), 0)) };
+}
+
 impl Drop for Sort<'_> {
     fn drop(&mut self) {
         unsafe {
             let ctx = self.ctx.z3_ctx;
-            Z3_dec_ref(ctx, Z3_sort_to_ast(ctx, self.z3_sort))
+            Z3_dec_ref(ctx, Z3_sort_to_ast(ctx, self.z3_sort));
+            #[cfg(test)]
+            {
+                let (sort, count) = TEST_SORT_DROPS.get();
+                if self.z3_sort == sort {
+                    TEST_SORT_DROPS.set((sort, count + 1));
+                }
+            }
         }
     }
 }
@@ -2041,7 +2059,7 @@ impl<'ctx> Ast<'ctx> {
     }
 
     fn mk_not(&self) -> Self {
-        if self.rewrite_kind(DeclKind::NOT) {
+        if self.rewrite_kind(decl_kind::NOT) {
             return self.rewrite_args().pop().unwrap();
         }
         z3_unary_op!(Z3_mk_not, self)
@@ -2281,47 +2299,19 @@ impl<'ctx> Ast<'ctx> {
 
     fn mk_fpa_is_nan(&self) -> Self {
         unsafe {
-            let ctx = self.ctx.z3_ctx;
-            if Z3_get_ast_kind(ctx, self.z3_ast) == AstKind::App {
-                let app = Z3_to_app(ctx, self.z3_ast);
-                let declaration = Z3_get_app_decl(ctx, app);
-                let name = Z3_get_decl_name(ctx, declaration);
-                if Z3_get_symbol_kind(ctx, name) == SymbolKind::String
-                    && CStr::from_ptr(Z3_get_symbol_string(ctx, name)).to_bytes() == b"fp.div"
-                    && Z3_get_app_num_args(ctx, app) == 3
-                {
-                    let args = [Z3_get_app_arg(ctx, app, 0), Z3_get_app_arg(ctx, app, 1), Z3_get_app_arg(ctx, app, 2)];
-                    if Z3_get_sort_kind(ctx, Z3_get_sort(ctx, args[0])) == SortKind::RoundingMode
-                        && Z3_get_sort_kind(ctx, Z3_get_sort(ctx, args[1])) == SortKind::FloatingPoint
-                        && Z3_is_eq_sort(ctx, Z3_get_sort(ctx, args[1]), Z3_get_sort(ctx, args[2]))
-                    {
-                        let [rounding, left, right] = args.map(|z3_ast| {
-                            Z3_inc_ref(ctx, z3_ast);
-                            Ast { z3_ast, ctx: self.ctx }
-                        });
-                        let builtin = rounding.mk_fpa_div(&left, &right);
-                        // 用实际内建声明核对，不能把同名未解释函数当作浮点除法。
-                        // z3-sys 0.5 的 DeclKind 数值与现用 Z3 不兼容，不能读取该 Rust 枚举。
-                        if Z3_get_ast_kind(ctx, builtin.z3_ast) == AstKind::App
-                            && Z3_is_eq_func_decl(
-                                ctx,
-                                declaration,
-                                Z3_get_app_decl(ctx, Z3_to_app(ctx, builtin.z3_ast)),
-                            )
-                        {
-                            // 对所有精度和舍入模式，NaN仅来自NaN输入、0/0或无穷/无穷。
-                            // 数值结果仍使用原除法；分类查询无需构造其数值除法器。
-                            let left_nan = left.mk_fpa_is_nan_raw();
-                            let right_nan = right.mk_fpa_is_nan_raw();
-                            let both_zero = left.mk_fpa_is_zero().mk_and(&right.mk_fpa_is_zero());
-                            let both_infinite = left.mk_fpa_is_infinite().mk_and(&right.mk_fpa_is_infinite());
-                            return left_nan.mk_or(&right_nan).mk_or(&both_zero).mk_or(&both_infinite);
-                        }
-                    }
-                }
-            }
+            // 只匹配内建浮点除法，同名未解释函数不参与改写。
+            let Some((app, decl_kind::FPA_DIV)) = rewrite::application(self.ctx.z3_ctx, self.z3_ast) else {
+                return self.mk_fpa_is_nan_raw();
+            };
+            let left = self.rewrite_child(app, 1);
+            let right = self.rewrite_child(app, 2);
+            // 对所有精度和舍入模式，NaN 仅来自 NaN 输入、0/0 或无穷/无穷。
+            let left_nan = left.mk_fpa_is_nan_raw();
+            let right_nan = right.mk_fpa_is_nan_raw();
+            let both_zero = left.mk_fpa_is_zero().mk_and(&right.mk_fpa_is_zero());
+            let both_infinite = left.mk_fpa_is_infinite().mk_and(&right.mk_fpa_is_infinite());
+            left_nan.mk_or(&right_nan).mk_or(&both_zero).mk_or(&both_infinite)
         }
-        self.mk_fpa_is_nan_raw()
     }
 
     fn mk_fpa_is_negative(&self) -> Self {
@@ -3164,16 +3154,14 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             if !evaluated {
                 return Err(self.ctx.error());
             }
-            Z3_inc_ref(z3_ctx, z3_ast);
+            let ast = witness_shadow::owned_ast(self.ctx, z3_ast);
+            let z3_sort = Z3_get_sort(z3_ctx, ast.z3_ast);
+            Z3_inc_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, z3_sort));
+            let sort = Sort { z3_sort, ctx: self.ctx };
+            let sort_kind = Z3_get_sort_kind(z3_ctx, sort.z3_sort);
 
-            let ast = Ast { z3_ast, ctx: self.ctx };
-
-            let sort = Z3_get_sort(z3_ctx, ast.z3_ast);
-            Z3_inc_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, sort));
-            let sort_kind = Z3_get_sort_kind(z3_ctx, sort);
-
-            let result = if sort_kind == SortKind::BV && Z3_is_numeral_ast(z3_ctx, z3_ast) {
-                let size = Z3_get_bv_sort_size(z3_ctx, sort);
+            if sort_kind == SortKind::BV && Z3_is_numeral_ast(z3_ctx, z3_ast) {
+                let size = Z3_get_bv_sort_size(z3_ctx, sort.z3_sort);
                 if size > 64 {
                     let v = self.get_large_bv_with_timeout(ast, size, timeout_context)?;
                     Ok(ModelVal::Exp(Exp::Bits(v)))
@@ -3189,7 +3177,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                     Ok(ModelVal::Arbitrary(Ty::Bool))
                 }
             } else if sort_kind == SortKind::BV {
-                let size = Z3_get_bv_sort_size(z3_ctx, sort);
+                let size = Z3_get_bv_sort_size(z3_ctx, sort.z3_sort);
                 // Model did not need to assign an interpretation to this variable
                 Ok(ModelVal::Arbitrary(Ty::BitVec(size)))
             } else if sort_kind == SortKind::Datatype {
@@ -3199,43 +3187,31 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                 // the value belong to the same sort object by construction.
                 // We then map the constructor index back to our enum_id via
                 // the deterministic Z3 sort symbol id.
-                let n_ctors = Z3_get_datatype_sort_num_constructors(z3_ctx, sort);
+                let n_ctors = Z3_get_datatype_sort_num_constructors(z3_ctx, sort.z3_sort);
                 let mut ctor_idx: Option<usize> = None;
 
                 for i in 0..n_ctors as usize {
-                    let recognizer = Z3_get_datatype_sort_recognizer(z3_ctx, sort, i as c_uint);
-                    let tester_app = Z3_mk_app(z3_ctx, recognizer, 1, &z3_ast);
-                    Z3_inc_ref(z3_ctx, tester_app);
+                    let recognizer = Z3_get_datatype_sort_recognizer(z3_ctx, sort.z3_sort, i as c_uint);
+                    let tester = witness_shadow::owned_ast(self.ctx, Z3_mk_app(z3_ctx, recognizer, 1, &z3_ast));
                     let mut eval_result: Z3_ast = ptr::null_mut();
-                    let evaluated = match self.eval_with_timeout(tester_app, true, &mut eval_result, timeout_context) {
-                        Ok(evaluated) => evaluated,
-                        Err(error) => {
-                            Z3_dec_ref(z3_ctx, tester_app);
-                            return Err(error);
-                        }
-                    };
-                    if !evaluated {
-                        Z3_dec_ref(z3_ctx, tester_app);
+                    if !self.eval_with_timeout(tester.z3_ast, true, &mut eval_result, timeout_context)? {
                         continue;
                     }
-                    Z3_dec_ref(z3_ctx, tester_app);
-                    Z3_inc_ref(z3_ctx, eval_result);
-                    let is_match = Z3_get_bool_value(z3_ctx, eval_result) == Z3_L_TRUE;
-                    Z3_dec_ref(z3_ctx, eval_result);
-                    if is_match {
+                    let result = witness_shadow::owned_ast(self.ctx, eval_result);
+                    if result.get_bool_value() == Some(true) {
                         ctor_idx = Some(i as usize);
                         break;
                     }
                 }
 
-                let result = match ctor_idx {
+                match ctor_idx {
                     Some(idx) => {
                         // Map constructor index back to our EnumId via the
                         // deterministic Z3 sort symbol id.
-                        let sort_name = Z3_get_sort_name(z3_ctx, sort);
+                        let sort_name = Z3_get_sort_name(z3_ctx, sort.z3_sort);
                         if Z3_get_symbol_kind(z3_ctx, sort_name) != SymbolKind::Int {
                             let sort_str =
-                                CStr::from_ptr(Z3_sort_to_string(z3_ctx, sort)).to_string_lossy().into_owned();
+                                CStr::from_ptr(Z3_sort_to_string(z3_ctx, sort.z3_sort)).to_string_lossy().into_owned();
                             Err(ExecError::Type(
                                 format!("get_ast: datatype sort has non-int symbol {}", sort_str),
                                 SourceLoc::unknown(),
@@ -3267,20 +3243,17 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                         }
                     }
                     None => {
-                        let sort_str = CStr::from_ptr(Z3_sort_to_string(z3_ctx, sort)).to_string_lossy().into_owned();
+                        let sort_str =
+                            CStr::from_ptr(Z3_sort_to_string(z3_ctx, sort.z3_sort)).to_string_lossy().into_owned();
                         Err(ExecError::Type(
                             format!("get_ast: no recognizer matched for sort={}", sort_str),
                             SourceLoc::unknown(),
                         ))
                     }
-                };
-                result
+                }
             } else {
                 Err(ExecError::Type("get_ast: unsupported sort kind".to_string(), SourceLoc::unknown()))
-            };
-
-            Z3_dec_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, sort));
-            result
+            }
         }
     }
 }
@@ -4005,7 +3978,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let data = |exp: &Exp<Sym>| {
                     if let Exp::Var(sym) = exp {
                         let current = self.constant_binding(*sym).unwrap().current_ast();
-                        if current.rewrite_kind(DeclKind::ITE) {
+                        if current.rewrite_kind(decl_kind::ITE) {
                             return current;
                         }
                     }
@@ -5034,12 +5007,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let entry_branch = matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_));
         let compound_entry = entry_branch && {
-            let guard = if original_target.rewrite_kind(DeclKind::NOT) {
+            let guard = if original_target.rewrite_kind(decl_kind::NOT) {
                 original_target.rewrite_args().pop().unwrap()
             } else {
                 original_target.clone()
             };
-            [DeclKind::AND, DeclKind::OR, DeclKind::ITE].into_iter().any(|kind| guard.rewrite_kind(kind))
+            [decl_kind::AND, decl_kind::OR, decl_kind::ITE].into_iter().any(|kind| guard.rewrite_kind(kind))
         };
         if compound_entry
             || matches!(
@@ -5301,7 +5274,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             && self.transaction_depth() > 0
             && matches!(purpose, query::QueryPurpose::BranchFeasibility)
             && !self.allows_witness_search()
-            && [DeclKind::AND, DeclKind::OR, DeclKind::NOT, DeclKind::ITE]
+            && [decl_kind::AND, decl_kind::OR, decl_kind::NOT, decl_kind::ITE]
                 .into_iter()
                 .any(|kind| ast.rewrite_kind(kind))
         {
@@ -6923,6 +6896,30 @@ mod tests {
         let text = format!("{:?}", model);
 
         assert!(text.contains("true"), "unexpected model text:\n{}", text);
+    }
+
+    #[test]
+    fn model_sort_released_on_nested_eval_stop() {
+        use crate::executor::program_control::stop_after_checks;
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let id = solver.get_enum(Name::from_u32(0), 2);
+        let wide = Ast::mk_bv_u64(&ctx, 129, 42);
+        let member = Ast::mk_enum_member(&solver.enums, id, 1);
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), Sat);
+        let mut model = Model::new(&solver);
+        let drops = [wide, member].map(|ast| {
+            let sort = unsafe { Z3_get_sort(ctx.z3_ctx, ast.z3_ast) };
+            TEST_SORT_DROPS.set((sort, 0));
+            // 首次模型求值通过入口、出口两次检查，在分片或构造子识别器求值时停止。
+            let result = stop_after_checks(2, || model.get_ast(ast.clone(), SmtDumpRequest::CheckSat));
+            assert!(matches!(result, Err(ExecError::ProgramStopped)));
+            let interrupted = TEST_SORT_DROPS.get().1;
+            model.get_ast(ast, SmtDumpRequest::CheckSat).unwrap();
+            (interrupted, TEST_SORT_DROPS.replace((ptr::null_mut(), 0)).1 - interrupted)
+        });
+        assert_eq!(drops, [(1, 1), (1, 1)]);
     }
 
     #[test]

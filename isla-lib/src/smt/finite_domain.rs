@@ -1176,8 +1176,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         // 自由常量已证为非具体值。其他符号残余仍可能受原生引用数影响。
                         let free = || unsafe {
                             rewrite::application(z3, ast.z3_ast).is_some_and(|(app, kind)| {
-                                Z3_get_app_num_args(z3, app) == 0
-                                    && kind == self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3)
+                                Z3_get_app_num_args(z3, app) == 0 && kind == decl_kind::UNINTERPRETED
                             })
                         };
                         if cacheable && (value.is_some() || free()) {

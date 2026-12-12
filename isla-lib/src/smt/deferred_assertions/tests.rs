@@ -998,10 +998,10 @@ fn exit_obligation_group_retains_each_suffix_under_the_shared_prefix() {
     let common = first.mk_and(second);
     let roots = [common.mk_and(reach_a), common.mk_and(left).mk_and(reach_b), common.mk_and(right).mk_and(reach_c)];
     let target = obligation_target(&ctx, &roots, &[0, 1, 2]);
-    assert!(target.rewrite_kind(DeclKind::AND));
+    assert!(target.rewrite_kind(decl_kind::AND));
     let [prefix, choices]: [Ast; 2] = target.rewrite_args().try_into().ok().unwrap();
     assert_eq!(prefix.z3_ast, common.z3_ast);
-    assert!(choices.rewrite_kind(DeclKind::OR));
+    assert!(choices.rewrite_kind(decl_kind::OR));
     let actual: Vec<_> = choices.rewrite_args().iter().map(|term| term.z3_ast).collect();
     assert_eq!(actual, [reach_a.z3_ast, reach_b.mk_and(left).z3_ast, reach_c.mk_and(right).z3_ast]);
 }

@@ -283,7 +283,7 @@ mod tests {
         ctx.structural_bools.borrow_mut().clear(ctx.z3_ctx);
         assert_eq!(new_truth, None);
         assert!(!projection::is_literal_shape(&new_residual));
-        assert!(new_residual.rewrite_kind(DeclKind::AND));
+        assert!(new_residual.rewrite_kind(decl_kind::AND));
         let expected = flag.mk_and(&other);
         assert_eq!(new_residual.z3_ast, expected.z3_ast);
         super::super::super::rewrite_tests::equivalent(&ctx, &expected, &new_residual);

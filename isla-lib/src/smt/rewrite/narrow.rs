@@ -1,8 +1,8 @@
 //! 在有符号整数区间内证明位向量算术的结果位宽，再用模运算重建低位。
 use super::{
-    application, bitvector_width, extract_bitfield, sign_extension_base, sort_kind_raw, stopping, Ast, Context,
-    DeclKind, Sort, SortKind, Z3_app, Z3_ast, Z3_context, Z3_dec_ref, Z3_get_app_arg, Z3_get_app_num_args,
-    Z3_get_numeral_string, Z3_get_numeral_uint64, Z3_get_sort, Z3_inc_ref, Z3_is_app,
+    application, bitvector_width, extract_bitfield, sign_extension_base, sort_kind_raw, stopping, Ast, Context, Sort,
+    SortKind, Z3_app, Z3_ast, Z3_context, Z3_dec_ref, Z3_get_app_arg, Z3_get_app_num_args, Z3_get_numeral_string,
+    Z3_get_numeral_uint64, Z3_get_sort, Z3_inc_ref, Z3_is_app,
 };
 use crate::smt::finite_domain::singleton::{self, DivisorDomains};
 use crate::smt::witness_shadow::owned_ast;
@@ -10,20 +10,10 @@ use ahash::AHashMap;
 use num_bigint::{BigInt, Sign};
 use std::ffi::{CStr, CString};
 
-const ADD: u32 = DeclKind::BADD as u32;
-const SUB: u32 = DeclKind::BSUB as u32;
-const MUL: u32 = DeclKind::BMUL as u32;
-const NEG: u32 = DeclKind::BNEG as u32;
-const ITE: u32 = DeclKind::ITE as u32;
-const EQ: u32 = DeclKind::EQ as u32;
-const SLE: u32 = DeclKind::SLEQ as u32;
-const SLT: u32 = DeclKind::SLT as u32;
-const SGE: u32 = DeclKind::SGEQ as u32;
-const SGT: u32 = DeclKind::SGT as u32;
-const ULE: u32 = DeclKind::ULEQ as u32;
-const ULT: u32 = DeclKind::ULT as u32;
-const UGE: u32 = DeclKind::UGEQ as u32;
-const UGT: u32 = DeclKind::UGT as u32;
+use crate::smt::decl_kind::{
+    self, BADD as ADD, BMUL as MUL, BNEG as NEG, BSUB as SUB, EQ, ITE, SGEQ as SGE, SGT, SLEQ as SLE, SLT, UGEQ as UGE,
+    UGT, ULEQ as ULE, ULT,
+};
 
 // 键和值都持有原生引用，以免 Z3 回收并复用地址。相同的键和值共用一个引用。
 #[derive(Default)]
@@ -56,10 +46,10 @@ impl Shape {
         let Some((app, kind)) = application(z3, node) else { return Self::Opaque };
         let arg = |i| Z3_get_app_arg(z3, app, i);
         match kind {
-            k if k == DeclKind::BNUM as u32 => Self::Literal,
-            k if k == DeclKind::ZERO_EXT as u32 => Self::Extend { base: arg(0), signed: false },
-            k if k == DeclKind::SIGN_EXT as u32 => Self::Extend { base: arg(0), signed: true },
-            k if k == DeclKind::CONCAT as u32 => {
+            decl_kind::BNUM => Self::Literal,
+            decl_kind::ZERO_EXT => Self::Extend { base: arg(0), signed: false },
+            decl_kind::SIGN_EXT => Self::Extend { base: arg(0), signed: true },
+            decl_kind::CONCAT => {
                 let prefix = arg(0);
                 let arity = Z3_get_app_num_args(z3, app);
                 let mut value = 0;

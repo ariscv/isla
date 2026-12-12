@@ -155,7 +155,7 @@ const OBLIGATION_PROOF_MAX_REPLAY_EVENTS: usize = 128 * 1024;
 const NATIVE_GROUP_WIDTH: usize = 16;
 
 fn obligation_and_pair<'ctx>(term: &Ast<'ctx>) -> Option<[Ast<'ctx>; 2]> {
-    term.rewrite_kind(DeclKind::AND).then(|| term.rewrite_args())?.try_into().ok()
+    term.rewrite_kind(decl_kind::AND).then(|| term.rewrite_args())?.try_into().ok()
 }
 
 // 前提从锚点向左折叠。仅提取组内每项共同引用的合取子链，
@@ -464,7 +464,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return true;
         }
         let equal = tag.mk_eq(&label);
-        let choice = tag.rewrite_kind(DeclKind::ITE).then(|| tag.rewrite_args());
+        let choice = tag.rewrite_kind(decl_kind::ITE).then(|| tag.rewrite_args());
         self.transaction_conditions.iter().zip(&self.transaction_condition_scopes).rev().any(|(guard, frozen)| {
             let Some(frozen) = frozen else { return false };
             let Some((sym, positive)) = dedup::literal(guard) else { return false };
@@ -700,7 +700,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let parts = obligation_and_pair(&roots[index]).and_then(|[prior, reach]| {
                     let [guard, violation] = obligation_and_pair(&reach)?;
                     violation
-                        .rewrite_kind(DeclKind::NOT)
+                        .rewrite_kind(decl_kind::NOT)
                         .then(|| (prior, guard, violation.rewrite_args().pop().unwrap()))
                 });
                 // 只沿 AND 展开。前提或守卫本身要求 wanted，才可删除 not(wanted)。
@@ -714,7 +714,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         if crate::executor::program_control::stopping() {
                             return Error(SmtError::ProgramStopped);
                         }
-                        if seen.insert(term.z3_ast) && term.rewrite_kind(DeclKind::AND) {
+                        if seen.insert(term.z3_ast) && term.rewrite_kind(decl_kind::AND) {
                             pending.extend(term.rewrite_args());
                         }
                     }

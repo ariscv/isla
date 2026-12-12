@@ -9,10 +9,7 @@ use num_bigint::BigUint;
 mod exclusion;
 pub(in crate::smt) use exclusion::GuardedLeaves;
 
-const NOT: u32 = DeclKind::NOT as u32;
-const OR: u32 = DeclKind::OR as u32;
-const EQ: u32 = DeclKind::EQ as u32;
-const ITE: u32 = DeclKind::ITE as u32;
+use decl_kind::{EQ, ITE, NOT, OR};
 
 #[cfg(test)]
 thread_local! {
@@ -29,16 +26,16 @@ struct Comparison {
 
 impl Comparison {
     unsafe fn strict(ctx: Z3_context, app: Z3_app, op: u32, negated: bool) -> Option<Self> {
-        use DeclKind::*;
+        use decl_kind::*;
         let (signed, reverse) = match (op, negated) {
-            (op, false) if op == ULT as u32 => (false, false),
-            (op, false) if op == UGT as u32 => (false, true),
-            (op, true) if op == ULEQ as u32 => (false, true),
-            (op, true) if op == UGEQ as u32 => (false, false),
-            (op, false) if op == SLT as u32 => (true, false),
-            (op, false) if op == SGT as u32 => (true, true),
-            (op, true) if op == SLEQ as u32 => (true, true),
-            (op, true) if op == SGEQ as u32 => (true, false),
+            (ULT, false) => (false, false),
+            (UGT, false) => (false, true),
+            (ULEQ, true) => (false, true),
+            (UGEQ, true) => (false, false),
+            (SLT, false) => (true, false),
+            (SGT, false) => (true, true),
+            (SLEQ, true) => (true, true),
+            (SGEQ, true) => (true, false),
             _ => return None,
         };
         let index = u32::from(reverse);
@@ -57,7 +54,7 @@ impl Comparison {
             return None;
         };
         let (sum, op) = application(ctx, end)?;
-        if op != DeclKind::BADD as u32 || Z3_get_app_num_args(ctx, sum) != 2 {
+        if op != decl_kind::BADD || Z3_get_app_num_args(ctx, sum) != 2 {
             return None;
         }
         let left = Z3_get_app_arg(ctx, sum, 0);
@@ -107,7 +104,7 @@ impl<'ctx> OverlapTarget<'ctx> {
         let context = self.goal.ctx;
         let ctx = context.z3_ctx;
         let width = bitvector_width(ctx, start);
-        if signed || width > u128::BITS || !application(ctx, end).is_some_and(|(_, op)| op == DeclKind::BADD as u32) {
+        if signed || width > u128::BITS || !application(ctx, end).is_some_and(|(_, op)| op == decl_kind::BADD) {
             return false;
         }
         let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
@@ -116,7 +113,7 @@ impl<'ctx> OverlapTarget<'ctx> {
             if stopping() {
                 return false;
             }
-            if op == DeclKind::ULEQ as u32 && Z3_get_app_arg(ctx, app, 0) == start {
+            if op == decl_kind::ULEQ && Z3_get_app_arg(ctx, app, 0) == start {
                 if let Some(value) = bitvector_numeral_u128(ctx, Z3_get_app_arg(ctx, app, 1)) {
                     upper = upper.min(value);
                 }
@@ -145,10 +142,10 @@ impl<'ctx> OverlapTarget<'ctx> {
             return true;
         }
         // 两个条件值分别与共同偏移消去，取两边均满足的上界。
-        let choice = if delta.rewrite_kind(DeclKind::ITE) {
+        let choice = if delta.rewrite_kind(decl_kind::ITE) {
             Some(delta.clone())
-        } else if delta.rewrite_kind(DeclKind::BADD) {
-            delta.rewrite_args().into_iter().find(|term| term.rewrite_kind(DeclKind::ITE))
+        } else if delta.rewrite_kind(decl_kind::BADD) {
+            delta.rewrite_args().into_iter().find(|term| term.rewrite_kind(decl_kind::ITE))
         } else {
             None
         };
@@ -212,9 +209,9 @@ unsafe fn zero_base(ctx: Z3_context, mut node: Z3_ast) -> Z3_ast {
         if stopping() {
             break;
         }
-        if op == DeclKind::ZERO_EXT as u32 {
+        if op == decl_kind::ZERO_EXT {
             node = Z3_get_app_arg(ctx, app, 0);
-        } else if op == DeclKind::CONCAT as u32 {
+        } else if op == decl_kind::CONCAT {
             let last = Z3_get_app_num_args(ctx, app) - 1;
             if !(0..last).all(|i| !stopping() && is_zero(ctx, Z3_get_app_arg(ctx, app, i))) {
                 break;
@@ -238,9 +235,9 @@ unsafe fn low_base(ctx: Z3_context, mut node: Z3_ast, bits: u32) -> Z3_ast {
         if stopping() {
             break;
         }
-        let inner = if op == DeclKind::ZERO_EXT as u32 || op == DeclKind::SIGN_EXT as u32 {
+        let inner = if op == decl_kind::ZERO_EXT || op == decl_kind::SIGN_EXT {
             Z3_get_app_arg(ctx, app, 0)
-        } else if op == DeclKind::CONCAT as u32 {
+        } else if op == decl_kind::CONCAT {
             Z3_get_app_arg(ctx, app, Z3_get_app_num_args(ctx, app) - 1)
         } else if let Some((inner, 0, _)) = extract_bitfield(ctx, node) {
             inner
@@ -326,7 +323,7 @@ impl Overlap {
                     if stopping() {
                         return None;
                     }
-                    if ast.rewrite_kind(DeclKind::EQ) && aligned(Z3_to_app(ctx, ast.z3_ast)) {
+                    if ast.rewrite_kind(decl_kind::EQ) && aligned(Z3_to_app(ctx, ast.z3_ast)) {
                         start_aligned = true;
                         break;
                     }
@@ -407,7 +404,7 @@ impl Overlap {
 
 /// 从保留低位的运算向下传播零后缀要求。位移量只需保留能索引结果的低位。
 unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool {
-    use DeclKind::*;
+    use decl_kind::*;
     let z3 = ctx.z3_ctx;
     let mut pending = vec![(term, bits)];
     let mut seen = AHashSet::new();
@@ -424,7 +421,7 @@ unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool
         let arg = |i| Z3_get_app_arg(z3, app, i);
         let count = || Z3_get_app_num_args(z3, app);
         match op {
-            op if op == BNUM as u32 => {
+            BNUM => {
                 if stopping() {
                     return false;
                 }
@@ -437,8 +434,8 @@ unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool
                     return false;
                 }
             }
-            op if op == ITE as u32 => pending.extend([(arg(1), bits), (arg(2), bits)]),
-            op if op == CONCAT as u32 => {
+            ITE => pending.extend([(arg(1), bits), (arg(2), bits)]),
+            CONCAT => {
                 let mut remaining = bits;
                 for i in (0..count()).rev() {
                     if stopping() {
@@ -453,8 +450,8 @@ unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool
                     }
                 }
             }
-            op if op == ZERO_EXT as u32 || op == SIGN_EXT as u32 => pending.push((arg(0), bits)),
-            op if [BADD, BSUB, BOR, BXOR].iter().any(|&kind| op == kind as u32) => {
+            ZERO_EXT | SIGN_EXT => pending.push((arg(0), bits)),
+            BADD | BSUB | BOR | BXOR => {
                 for i in 0..count() {
                     if stopping() {
                         return false;
@@ -462,7 +459,7 @@ unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool
                     pending.push((arg(i), bits));
                 }
             }
-            op if op == BMUL as u32 && count() == 2 => {
+            BMUL if count() == 2 => {
                 let Some((value, factor, _)) = bitvector_constant_operand(z3, app) else { return false };
                 if is_zero(z3, factor) {
                     continue;
@@ -470,7 +467,7 @@ unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool
                 let Some(zeros) = literal_power(z3, factor) else { return false };
                 pending.push((value, bits.saturating_sub(zeros)));
             }
-            op if op == BSHL as u32 => {
+            BSHL => {
                 let width = bitvector_width(z3, term);
                 let count_bits = (u32::BITS - (width - 1).leading_zeros()).max(1);
                 let mut count = owned_ast(ctx, arg(1)).extract(count_bits - 1, 0);

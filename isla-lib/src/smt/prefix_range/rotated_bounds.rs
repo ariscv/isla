@@ -9,17 +9,17 @@ struct Bound<'ctx> {
 
 impl<'ctx> Bound<'ctx> {
     fn new(term: &Ast<'ctx>) -> Option<Self> {
-        let positive = !term.rewrite_kind(DeclKind::NOT);
+        let positive = !term.rewrite_kind(decl_kind::NOT);
         let term = if positive { term.clone() } else { term.rewrite_args().pop().unwrap() };
-        let (word, bound, strict) = if term.rewrite_kind(DeclKind::AND) {
+        let (word, bound, strict) = if term.rewrite_kind(decl_kind::AND) {
             let (word, mut bound, strict) = split_unsigned_bound(&term)?;
             if !bound.simplify_native() {
                 return None;
             }
             (word, bound, strict)
         } else {
-            let strict = term.rewrite_kind(DeclKind::ULT);
-            if !strict && !term.rewrite_kind(DeclKind::ULEQ) {
+            let strict = term.rewrite_kind(decl_kind::ULT);
+            if !strict && !term.rewrite_kind(decl_kind::ULEQ) {
                 return None;
             }
             let [word, bound] = <[_; 2]>::try_from(term.rewrite_args()).ok().unwrap();
@@ -64,12 +64,12 @@ pub(in crate::smt) struct RotatedBounds<'ctx> {
 impl<'ctx> RotatedBounds<'ctx> {
     pub(in crate::smt) fn new(target: &Ast<'ctx>) -> Option<Self> {
         let inner =
-            if target.rewrite_kind(DeclKind::NOT) { target.rewrite_args().pop().unwrap() } else { target.clone() };
-        if !target.ctx.has_unbounded_rewriting() || !inner.rewrite_kind(DeclKind::AND) {
+            if target.rewrite_kind(decl_kind::NOT) { target.rewrite_args().pop().unwrap() } else { target.clone() };
+        if !target.ctx.has_unbounded_rewriting() || !inner.rewrite_kind(decl_kind::AND) {
             return None;
         }
         let bound = Bound::new(target)?;
-        if !bound.word.rewrite_kind(DeclKind::BADD) && !bound.word.rewrite_kind(DeclKind::BSUB) {
+        if !bound.word.rewrite_kind(decl_kind::BADD) && !bound.word.rewrite_kind(decl_kind::BSUB) {
             return None;
         }
         Some(Self { target: target.z3_ast, bound, premises: Vec::new() })
@@ -81,10 +81,9 @@ impl<'ctx> RotatedBounds<'ctx> {
         }
         let ctx = self.bound.word.ctx;
         let width = self.bound.word.bv_width().unwrap();
-        let premise = if kind == DeclKind::EQ as u32 {
+        let premise = if kind == decl_kind::EQ {
             Bound::from_high_slice(ctx, term, width)
-        } else if [DeclKind::ULEQ, DeclKind::ULT, DeclKind::NOT, DeclKind::AND].map(|kind| kind as u32).contains(&kind)
-        {
+        } else if [decl_kind::ULEQ, decl_kind::ULT, decl_kind::NOT, decl_kind::AND].contains(&kind) {
             Bound::new(&witness_shadow::owned_ast(ctx, term)).filter(|bound| bound.word.bv_width() == Some(width))
         } else {
             None

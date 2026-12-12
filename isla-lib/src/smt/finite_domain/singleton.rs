@@ -12,18 +12,7 @@ use ahash::{AHashMap, AHashSet};
 use num_bigint::BigUint;
 use std::cmp::Ordering;
 
-const EQ: u32 = DeclKind::EQ as u32;
-const NOT: u32 = DeclKind::NOT as u32;
-const AND: u32 = DeclKind::AND as u32;
-const OR: u32 = DeclKind::OR as u32;
-const SLT: u32 = DeclKind::SLT as u32;
-const SLEQ: u32 = DeclKind::SLEQ as u32;
-const SGT: u32 = DeclKind::SGT as u32;
-const SGEQ: u32 = DeclKind::SGEQ as u32;
-const ULT: u32 = DeclKind::ULT as u32;
-const ULEQ: u32 = DeclKind::ULEQ as u32;
-const UGT: u32 = DeclKind::UGT as u32;
-const UGEQ: u32 = DeclKind::UGEQ as u32;
+use decl_kind::{AND, EQ, NOT, OR, SGEQ, SGT, SLEQ, SLT, UGEQ, UGT, ULEQ, ULT};
 
 #[derive(Clone)]
 struct Candidate {
@@ -75,7 +64,7 @@ unsafe fn numeral_value(ctx: Z3_context, numeral: Z3_ast) -> BigUint {
 }
 
 /// 只有每个析取分支都限制同一个自由符号时，才得到完整的候选上界。
-unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(Z3_ast, Domain)> {
+unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32) -> Option<(Z3_ast, Domain)> {
     let mut pending = vec![(app, kind)];
     let mut seen = AHashSet::new();
     let mut symbol = None;
@@ -102,7 +91,7 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
             let (mut term, numeral, _) = bitvector_constant_operand(ctx, app)?;
             if let Some((extended, 0, hi)) = extract_bitfield(ctx, term) {
                 if let Some((extension, op)) = application(ctx, extended) {
-                    if op == DeclKind::SIGN_EXT as u32 || op == DeclKind::ZERO_EXT as u32 {
+                    if op == decl_kind::SIGN_EXT || op == decl_kind::ZERO_EXT {
                         let source = Z3_get_app_arg(ctx, extension, 0);
                         // 截回原宽度时，比较覆盖了源值的全部位。
                         if hi + 1 == bitvector_width(ctx, source) {
@@ -112,7 +101,10 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
                 }
             }
             let (term_app, term_kind) = application(ctx, term)?;
-            if term_kind != free || Z3_get_app_num_args(ctx, term_app) != 0 || symbol.is_some_and(|sym| sym != term) {
+            if term_kind != decl_kind::UNINTERPRETED
+                || Z3_get_app_num_args(ctx, term_app) != 0
+                || symbol.is_some_and(|sym| sym != term)
+            {
                 return None;
             }
             symbol = Some(term);
@@ -135,9 +127,9 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, free: u32) -> Option<(
 
 unsafe fn extended_symbol(ctx: Z3_context, term: Z3_ast, domains: &AHashMap<Z3_ast, Domain>) -> (Z3_ast, bool) {
     match application(ctx, term) {
-        Some((app, kind)) if kind == DeclKind::SIGN_EXT as u32 => (Z3_get_app_arg(ctx, app, 0), true),
-        Some((app, kind)) if kind == DeclKind::ZERO_EXT as u32 => (Z3_get_app_arg(ctx, app, 0), false),
-        Some((app, kind)) if kind == DeclKind::CONCAT as u32 => {
+        Some((app, kind)) if kind == decl_kind::SIGN_EXT => (Z3_get_app_arg(ctx, app, 0), true),
+        Some((app, kind)) if kind == decl_kind::ZERO_EXT => (Z3_get_app_arg(ctx, app, 0), false),
+        Some((app, kind)) if kind == decl_kind::CONCAT => {
             let arity = Z3_get_app_num_args(ctx, app);
             let base = Z3_get_app_arg(ctx, app, arity - 1);
             if !domains.contains_key(&base) {
@@ -208,7 +200,7 @@ unsafe fn remainder_power<'ctx>(
     let ctx = context.z3_ctx;
     let mut divisor = owned_ast(context, divisor);
     // 缩窄余数的低位截取可化简为自由符号或更窄的扩展。
-    if divisor.rewrite_kind(DeclKind::EXTRACT) && !divisor.simplify_small() {
+    if divisor.rewrite_kind(decl_kind::EXTRACT) && !divisor.simplify_small() {
         return None;
     }
     let (symbol, sign_extend) = extended_symbol(ctx, divisor.z3_ast, domains);
@@ -231,7 +223,7 @@ unsafe fn remainder_power<'ctx>(
     }
     assert!(!domain.candidates.is_empty(), "用于改写的除数域必须非空");
     let mut dividend = owned_ast(context, dividend);
-    if dividend.rewrite_kind(DeclKind::EXTRACT) && !dividend.simplify_small() {
+    if dividend.rewrite_kind(decl_kind::EXTRACT) && !dividend.simplify_small() {
         return None;
     }
     Some(RemainderPower { dividend, divisor, low_width, singleton: domain.candidates.len() == 1 })
@@ -298,10 +290,9 @@ pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item 
         // 首次遇到零余数测试才读前缀。随后只读上次扫描结束后新增的断言。
         let mut scanned = state.scanned;
         let facts = prefix_from(scanned).into_iter().chain(roots.iter().copied()).inspect(|_| scanned += 1);
-        let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
-        let scanned_all = query::visit_flattened_connective(ctx, facts, DeclKind::AND, &mut state.visited, |term| {
+        let scanned_all = query::visit_flattened_connective(ctx, facts, decl_kind::AND, &mut state.visited, |term| {
             if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
-                let bound = domain(ctx, app, kind, free);
+                let bound = domain(ctx, app, kind);
                 if stopping() {
                     return None;
                 }
@@ -460,7 +451,6 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
     if stopping() {
         return SingletonOutcome::Stopped;
     }
-    let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
     let mut visited_conjunctions = AHashSet::new();
     let mut visited_disjunctions = AHashSet::new();
     let mut leaves = Vec::new();
@@ -499,12 +489,12 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
             }
             if let Some(overlap) = overlap {
                 overlap.collect(app, kind, &mut visited_disjunctions, &mut pairs);
-                if kind == DeclKind::ITE as u32 && seen_guarded.insert(app) {
+                if kind == decl_kind::ITE && seen_guarded.insert(app) {
                     guarded_leaves.push(app);
                 }
             }
             if matches!(kind, EQ | OR) {
-                let bound = domain(ctx, app, kind, free);
+                let bound = domain(ctx, app, kind);
                 if stopping() {
                     return SingletonOutcome::Stopped;
                 }
@@ -517,7 +507,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                 }
             }
             if matches!(kind, EQ | NOT | SLT | SLEQ | SGT | SGEQ | ULT | ULEQ | UGT | UGEQ)
-                || overlap.is_some() && kind == DeclKind::ITE as u32
+                || overlap.is_some() && kind == decl_kind::ITE
             {
                 leaves.push((app, kind));
             }

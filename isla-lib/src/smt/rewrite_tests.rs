@@ -42,11 +42,11 @@ fn effective_width_add_and_sub_keep_carry_and_borrow() {
     let max = u128::from(u64::MAX);
     let wide = |value: u128| Ast::mk_bv(&ctx, 128, &(0..128).map(|bit| value >> bit & 1 == 1).collect::<Vec<_>>());
     for (original, extension, width, left, right, expected) in [
-        (zero_extended[0].mk_bvadd(&zero_extended[1]), DeclKind::ZERO_EXT, 65, max, max, max * 2),
-        (zero_extended[0].mk_bvsub(&zero_extended[1]), DeclKind::SIGN_EXT, 65, 0, max, 0u128.wrapping_sub(max)),
-        (sign_extended[0].mk_bvadd(&sign_extended[1]), DeclKind::SIGN_EXT, 65, top, top, 0u128.wrapping_sub(top * 2)),
-        (sign_extended[0].mk_bvsub(&sign_extended[1]), DeclKind::SIGN_EXT, 65, top - 1, top, max),
-        (zero_extended[0].mk_bvadd(&sign_extended[1]), DeclKind::SIGN_EXT, 66, max, top - 1, max + top - 1),
+        (zero_extended[0].mk_bvadd(&zero_extended[1]), decl_kind::ZERO_EXT, 65, max, max, max * 2),
+        (zero_extended[0].mk_bvsub(&zero_extended[1]), decl_kind::SIGN_EXT, 65, 0, max, 0u128.wrapping_sub(max)),
+        (sign_extended[0].mk_bvadd(&sign_extended[1]), decl_kind::SIGN_EXT, 65, top, top, 0u128.wrapping_sub(top * 2)),
+        (sign_extended[0].mk_bvsub(&sign_extended[1]), decl_kind::SIGN_EXT, 65, top - 1, top, max),
+        (zero_extended[0].mk_bvadd(&sign_extended[1]), decl_kind::SIGN_EXT, 66, max, top - 1, max + top - 1),
     ] {
         let result = narrow(original.clone());
         assert!(result.rewrite_kind(extension));
@@ -134,7 +134,7 @@ fn effective_width_rejects_negation_overflow_at_signed_minimum() {
     equivalent(&ctx, &result, &selected);
     let extended = negated.sign_extend(120).mk_bvslt(&zero.zero_extend(120));
     let result = narrow(extended.clone());
-    assert!(result.rewrite_kind(DeclKind::SLT));
+    assert!(result.rewrite_kind(decl_kind::SLT));
     assert!(result.rewrite_args().iter().all(|arg| arg.bv_width() == Some(8)));
     equivalent(&ctx, &extended, &result);
     equivalent(&ctx, &result, &selected);
@@ -152,9 +152,9 @@ fn effective_width_translates_normalized_extensions_and_wide_nary_sum() {
     let eb = solver.define_const(Exp::SignExtend(65, Box::new(Exp::Var(b))), info);
     let left = solver.translate_exp(&Exp::Var(ea));
     let right = solver.translate_exp(&Exp::Var(eb));
-    assert!(left.rewrite_kind(DeclKind::CONCAT) && right.rewrite_kind(DeclKind::CONCAT));
+    assert!(left.rewrite_kind(decl_kind::CONCAT) && right.rewrite_kind(decl_kind::CONCAT));
     let sum = narrow(solver.translate_exp(&Exp::Bvadd(Box::new(Exp::Var(ea)), Box::new(Exp::Var(eb)))));
-    assert!(sum.rewrite_kind(DeclKind::SIGN_EXT));
+    assert!(sum.rewrite_kind(decl_kind::SIGN_EXT));
     assert_eq!(sum.rewrite_args()[0].bv_width(), Some(66));
     equivalent(&ctx, &left.mk_bvadd(&right), &sum);
 
@@ -164,7 +164,7 @@ fn effective_width_translates_normalized_extensions_and_wide_nary_sum() {
     assert_eq!(nary.rewrite_args().len(), 3);
     let comparison = nary.mk_bvsle(&Ast::mk_bv_u64(&ctx, 129, 100));
     let result = narrow(comparison.clone());
-    assert!(result.rewrite_kind(DeclKind::ULEQ));
+    assert!(result.rewrite_kind(decl_kind::ULEQ));
     assert!(result.rewrite_args().iter().all(|arg| arg.bv_width() == Some(65)));
     equivalent(&ctx, &comparison, &result);
 }
@@ -181,7 +181,7 @@ fn effective_width_handles_constant_multiples_in_normalized_arithmetic() {
     let scaled = raw_product(&bv(128, 4), &x.zero_extend(120));
     let original = scaled.mk_bvadd(&negative);
     let result = narrow(original.clone());
-    assert!(result.rewrite_kind(DeclKind::SIGN_EXT));
+    assert!(result.rewrite_kind(decl_kind::SIGN_EXT));
     assert_eq!(result.rewrite_args()[0].bv_width(), Some(11));
     equivalent(&ctx, &original, &result);
     for (a, b, expected) in [(0, 255, -255i128), (255, 0, 1020)] {
@@ -279,7 +279,7 @@ fn native_effective_width_preserves_prefix_shape_and_submits_narrow_comparisons(
     );
     let comparison = Exp::Bvsle(Box::new(add), Box::new(crate::primop_util::smt_i128(42)));
     let original = solver.translate_exp(&comparison);
-    assert!(original.rewrite_kind(DeclKind::SLEQ));
+    assert!(original.rewrite_kind(decl_kind::SLEQ));
     assert_eq!(original.rewrite_args()[0].bv_width(), Some(128));
     solver.assert(comparison);
     let logical_prefix = unsafe { witness_shadow::owned_ast(&ctx, solver.native_assertion_asts().next().unwrap()) };
@@ -289,7 +289,7 @@ fn native_effective_width_preserves_prefix_shape_and_submits_narrow_comparisons(
         let z3 = ctx.z3_ctx;
         let assertions = Z3_solver_get_assertions(z3, solver.z3_solver);
         let submitted = witness_shadow::owned_ast(&ctx, Z3_ast_vector_get(z3, assertions, 0));
-        assert!(submitted.rewrite_kind(DeclKind::ULEQ));
+        assert!(submitted.rewrite_kind(decl_kind::ULEQ));
         assert!(submitted.rewrite_args().iter().all(|arg| arg.bv_width() == Some(65)));
         equivalent(&ctx, &original, &submitted);
     }
@@ -305,15 +305,15 @@ fn application_and_rewrite_args_cast_matches_z3_to_app() {
     let sum = a.mk_bvadd(&b);
     let eq = a.mk_eq(&b);
     let not = eq.mk_not();
-    let cases: [(&Ast, DeclKind, &[Z3_ast]); 4] = [
-        (&a, DeclKind::BNUM, &[]),
-        (&sum, DeclKind::BADD, &[a.z3_ast, b.z3_ast]),
-        (&eq, DeclKind::EQ, &[a.z3_ast, b.z3_ast]),
-        (&not, DeclKind::NOT, &[eq.z3_ast]),
+    let cases: [(&Ast, u32, &[Z3_ast]); 4] = [
+        (&a, decl_kind::BNUM, &[]),
+        (&sum, decl_kind::BADD, &[a.z3_ast, b.z3_ast]),
+        (&eq, decl_kind::EQ, &[a.z3_ast, b.z3_ast]),
+        (&not, decl_kind::NOT, &[eq.z3_ast]),
     ];
     for (term, kind, expected_args) in cases {
         unsafe {
-            assert_eq!(rewrite::application(z3, term.z3_ast), Some((Z3_to_app(z3, term.z3_ast), kind as u32)));
+            assert_eq!(rewrite::application(z3, term.z3_ast), Some((Z3_to_app(z3, term.z3_ast), kind)));
         }
         let args = term.rewrite_args().into_iter().map(|arg| arg.z3_ast).collect::<Vec<_>>();
         assert_eq!(args, expected_args);
@@ -433,7 +433,7 @@ fn leading_zeros_lower_bound_handles_nary_bvadd_and_folds_sign_bound() {
         let prefix = bv(width - 64, 0);
         let mut sum = bv(width, 1).mk_bvadd(&prefix.mk_concat(&a)).mk_bvadd(&prefix.mk_concat(&b));
         sum.simplify();
-        assert!(sum.rewrite_kind(DeclKind::BADD));
+        assert!(sum.rewrite_kind(decl_kind::BADD));
         assert_eq!(sum.rewrite_args().len(), 3);
         assert_eq!(unsafe { rewrite::leading_zeros_lower_bound(ctx.z3_ctx, sum.z3_ast, 8) }, expected);
         equivalent(&ctx, &sum.extract(width - 1, width - expected), &bv(expected, 0));
@@ -464,7 +464,7 @@ fn extract_in_leading_zero_region_of_concat_folds_to_zero() {
     let a = solver.declare_bitvector(64, info);
     let wide = solver.define_const(Exp::ZeroExtend(64, Box::new(Exp::Var(a))), info);
     let concat = solver.translate_exp(&Exp::Var(wide));
-    assert!(concat.rewrite_kind(DeclKind::CONCAT));
+    assert!(concat.rewrite_kind(decl_kind::CONCAT));
 
     let calls = AST_SIMPLIFY_CALLS.get();
     let high = solver.define_const(Exp::Extract(127, 64, Box::new(Exp::Var(wide))), info);
@@ -580,8 +580,8 @@ fn data_ite_equality_survives_dropping_input() {
         let rules = BvRewrite::parse("data-ite-eq").unwrap();
         [apply(choice.mk_eq(&second), rules), apply(third.mk_eq(&choice), rules)]
     };
-    assert!(matches.rewrite_kind(DeclKind::ITE));
-    assert!(differs.rewrite_kind(DeclKind::ITE));
+    assert!(matches.rewrite_kind(decl_kind::ITE));
+    assert!(differs.rewrite_kind(decl_kind::ITE));
     assert!(matches.simplify());
     assert!(differs.simplify());
     assert_eq!(matches.get_bool_value(), Some(true));
@@ -734,7 +734,7 @@ fn definitions_published_buffered_guards_goals_and_no_smt_share_rewrite() {
         let goal = Exp::Bvule(Box::new(Exp::Var(extended)), Box::new(smtlib::bits64(0x10000000, 64)));
         let value = solver.define_const(goal.clone(), info);
         let ast = solver.translate_exp(&Exp::Var(value));
-        assert!(ast.rewrite_kind(DeclKind::EQ));
+        assert!(ast.rewrite_kind(decl_kind::EQ));
         solver.assert(goal.clone());
         let transaction = solver.start_transaction_with_guard(Some(goal.clone()));
         let other = solver.declare_bitvector(12, info);
@@ -742,9 +742,9 @@ fn definitions_published_buffered_guards_goals_and_no_smt_share_rewrite() {
         solver.assert(Exp::Bvule(Box::new(Exp::Var(other)), Box::new(smtlib::bits64(0x10000000, 64))));
         let buffered = solver.transaction_assertions();
         assert_eq!(buffered.len(), 1, "事务缓冲的重写断言数");
-        assert!(buffered.iter().all(|a| a.rewrite_kind(DeclKind::EQ)));
+        assert!(buffered.iter().all(|a| a.rewrite_kind(decl_kind::EQ)));
         let queried = solver.with_transaction_condition(&goal, |s| s.translate_exp(&goal));
-        assert!(queried.rewrite_kind(DeclKind::EQ));
+        assert!(queried.rewrite_kind(decl_kind::EQ));
         let tautology = Exp::Or(Box::new(goal.clone()), Box::new(Exp::Not(Box::new(goal))));
         assert_eq!(solver.structural_bool(&tautology), Some(true));
         solver.rollback_transaction(transaction);
@@ -765,7 +765,7 @@ fn data_ite_equality_is_also_rewritten_inside_neq_translation() {
     let source = Exp::Ite(Box::new(Exp::Var(condition)), Box::new(first.clone()), Box::new(second));
     let defined = solver.define_const(source, info);
     let eq = solver.translate_exp(&Exp::Eq(Box::new(first.clone()), Box::new(Exp::Var(defined))));
-    assert!(eq.rewrite_kind(DeclKind::ITE));
+    assert!(eq.rewrite_kind(decl_kind::ITE));
     let neq = solver.translate_exp(&Exp::Neq(Box::new(first), Box::new(Exp::Var(defined))));
     assert_eq!(neq.z3_ast, eq.mk_not().z3_ast, "neq 必须复用展开后的相等判断");
 }
@@ -855,8 +855,8 @@ fn multiplication_preserves_implicit_mixed_extensions_when_product_can_narrow() 
     let mut right = y.zero_extend(24);
     assert!(left.simplify_native());
     assert!(right.simplify_native());
-    assert!(left.rewrite_kind(DeclKind::CONCAT));
-    assert!(right.rewrite_kind(DeclKind::CONCAT));
+    assert!(left.rewrite_kind(decl_kind::CONCAT));
+    assert!(right.rewrite_kind(decl_kind::CONCAT));
 
     let product = left.mk_bvmul(&right);
     let expected = raw_product(&left.extract(15, 0), &right.extract(15, 0)).sign_extend(16);

@@ -306,7 +306,7 @@ fn mk_bvurem_and_mk_bvudiv_power_of_two_and_narrowing() {
     let bit = variable(&mut solver, 1).zero_extend(7);
     let other_bit = variable(&mut solver, 1).zero_extend(7);
     let quotient = bit.mk_bvudiv(&other_bit);
-    assert!(quotient.rewrite_kind(DeclKind::ITE));
+    assert!(quotient.rewrite_kind(decl_kind::ITE));
     prove_equal(&solver, &z3_binary_op!(Z3_mk_bvudiv, bit, other_bit), &quotient);
 
     let extended_zero = Ast::mk_bv_u64(&context, 4, 0).zero_extend(4);

@@ -316,7 +316,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let selector = if join {
             match exp {
                 Exp::Ite(condition, left, right) => {
-                    assert!(ast.rewrite_kind(DeclKind::ITE));
+                    assert!(ast.rewrite_kind(decl_kind::ITE));
                     let [native, _, _] = ast.rewrite_args().try_into().ok().unwrap();
                     let relation = self.choice_guard(condition).unwrap_or_else(|| native.clone());
                     let choice = JoinChoice::new(self, condition, [left, right], None);
@@ -794,7 +794,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if selectors.contains_key(&term.z3_ast) {
                 first.get_or_insert_with(|| term.clone());
             }
-            if term.rewrite_kind(DeclKind::ITE) {
+            if term.rewrite_kind(decl_kind::ITE) {
                 let [guard, yes, no] = term.rewrite_args().try_into().ok().unwrap();
                 let (key, _) = without_not(guard.clone(), true);
                 if selectors.contains_key(&key.z3_ast) {
@@ -803,7 +803,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 pending.extend([no, yes]);
                 continue;
             }
-            if [DeclKind::NOT, DeclKind::AND, DeclKind::OR, DeclKind::EQ]
+            if [decl_kind::NOT, decl_kind::AND, decl_kind::OR, decl_kind::EQ]
                 .into_iter()
                 .any(|kind| term.rewrite_kind(kind))
             {
@@ -840,7 +840,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
         let array = self.constant_binding(version).unwrap().current_ast();
-        if !array.rewrite_kind(DeclKind::STORE) {
+        if !array.rewrite_kind(decl_kind::STORE) {
             return None;
         }
         let address = fold_shallow(&self.translate_exp(address))?;
@@ -853,7 +853,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             };
             let mut array = array.clone();
             loop {
-                if !array.rewrite_kind(DeclKind::STORE) {
+                if !array.rewrite_kind(decl_kind::STORE) {
                     return None;
                 }
                 let [previous, written_index, data] = array.rewrite_args().try_into().ok().unwrap();
@@ -935,14 +935,14 @@ impl<'ctx> BranchSelection<'ctx> {
                 self.known.insert(test.z3_ast, (test.clone(), truth));
             }
             match test.rewrite_decl_kind() {
-                Some(kind) if (truth && kind == DeclKind::AND as u32) || (!truth && kind == DeclKind::OR as u32) => {
+                Some(kind) if (truth && kind == decl_kind::AND) || (!truth && kind == decl_kind::OR) => {
                     pending.extend(test.rewrite_args().into_iter().map(|operand| (operand, truth)));
                 }
-                Some(kind) if kind == DeclKind::EQ as u32 => {
+                Some(kind) if kind == decl_kind::EQ => {
                     let [left, right] = test.rewrite_args().try_into().ok().unwrap();
-                    if right.rewrite_kind(DeclKind::BNUM) && left.bv_width() == right.bv_width() {
+                    if right.rewrite_kind(decl_kind::BNUM) && left.bv_width() == right.bv_width() {
                         compare_choice(left, &right, truth, &mut pending, &mut comparisons);
-                    } else if left.rewrite_kind(DeclKind::BNUM) && right.bv_width() == left.bv_width() {
+                    } else if left.rewrite_kind(decl_kind::BNUM) && right.bv_width() == left.bv_width() {
                         compare_choice(right, &left, truth, &mut pending, &mut comparisons);
                     }
                 }
@@ -965,7 +965,7 @@ impl<B: BV> Solver<'_, B> {
 }
 
 fn without_not(mut ast: Ast<'_>, mut truth: bool) -> (Ast<'_>, bool) {
-    while ast.rewrite_kind(DeclKind::NOT) {
+    while ast.rewrite_kind(decl_kind::NOT) {
         ast = ast.rewrite_args().pop().unwrap();
         truth = !truth;
     }
@@ -980,9 +980,9 @@ fn rejects(node: &Ast<'_>, tag: &Ast<'_>, equal: bool, memo: &mut Comparisons) -
     if let Some(&rejects) = memo.get(&key) {
         return rejects;
     }
-    let result = if node.rewrite_kind(DeclKind::BNUM) {
+    let result = if node.rewrite_kind(decl_kind::BNUM) {
         (node.z3_ast == tag.z3_ast) != equal
-    } else if node.rewrite_kind(DeclKind::ITE) {
+    } else if node.rewrite_kind(decl_kind::ITE) {
         let [_, left, right] = node.rewrite_args().try_into().ok().unwrap();
         rejects(&left, tag, equal, memo) && rejects(&right, tag, equal, memo)
     } else {
@@ -999,7 +999,7 @@ fn compare_choice<'ctx>(
     pending: &mut Vec<(Ast<'ctx>, bool)>,
     memo: &mut Comparisons,
 ) {
-    while choice.rewrite_kind(DeclKind::ITE) {
+    while choice.rewrite_kind(decl_kind::ITE) {
         let [selector, left, right] = choice.rewrite_args().try_into().ok().unwrap();
         match (rejects(&left, tag, equal, memo), rejects(&right, tag, equal, memo)) {
             (false, true) => {
