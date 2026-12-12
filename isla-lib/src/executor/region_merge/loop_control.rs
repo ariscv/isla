@@ -956,8 +956,14 @@ fn local_computation<'ir, B: BV>(
                 UVal::Init(Val::I128(n)) => i64::try_from(*n).map_or(LocalSlot::Scalar, LocalSlot::Int),
                 UVal::Init(Val::Bool(_) | Val::Enum(_) | Val::Unit) => LocalSlot::Scalar,
                 UVal::Init(Val::Ctor(tag, _)) => LocalSlot::Constructor(*tag),
+                UVal::Init(Val::Poison) => LocalSlot::Uninit,
                 UVal::Init(Val::Vector(values)) => {
-                    u32::try_from(values.len()).map_or(LocalSlot::Init, LocalSlot::Vector)
+                    let len = u32::try_from(values.len()).expect("向量长度必须可由 IR 表示");
+                    if values.iter().any(region_engine::contains_poison) {
+                        LocalSlot::VectorLen(len)
+                    } else {
+                        LocalSlot::InitializedVector(len)
+                    }
                 }
                 UVal::Init(Val::Symbolic(sym)) => match solver.scalar_sort(*sym) {
                     Some(smtlib::Ty::BitVec(width)) if solver.is_sail_bitvector(*sym) => LocalSlot::FixedBits(width),

@@ -253,13 +253,14 @@ fn partial_primops_never_defer_even_when_pure() {
 }
 
 #[test]
-fn unwrap_requires_a_matching_constructor_on_every_incoming_edge() {
+fn unwrap_requires_a_known_payload_even_with_a_matching_guard() {
     let info = SourceLoc::unknown();
     for (tested, other_edge, expected) in [(1, 3, true), (2, 3, false), (1, 1, false)] {
         let mut shared = SharedState::<B64>::empty(Symtab::new());
         let arg = shared.symtab.intern("zinput");
         let leaf = shared.symtab.intern("zmatch");
-        let ty = Ty::Union(shared.symtab.intern("zchoice"));
+        let union = shared.symtab.intern("zchoice");
+        let ty = Ty::Union(union);
         let body = vec![
             Instr::Jump(Exp::Kind(Name::from_u32(tested), Box::new(Exp::Id(arg))), other_edge, info),
             Instr::Copy(Loc::Id(RETURN), Exp::Unwrap(Name::from_u32(1), Box::new(Exp::Id(arg))), info),
@@ -268,7 +269,12 @@ fn unwrap_requires_a_matching_constructor_on_every_incoming_edge() {
             Instr::End,
         ];
         shared.functions.insert(leaf, (vec![(arg, &ty)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
-        assert_eq!(shared.effect_summaries()[&leaf].can_defer(), expected);
+        assert!(!function_effect_summaries(&shared)[&leaf].can_defer());
+        let other = Name::from_u32(2);
+        shared.type_info.unions.insert(union, vec![(Name::from_u32(1), Ty::Bool), (other, Ty::Unit)]);
+        let summary = &shared.effect_summaries()[&leaf];
+        assert!(!summary.can_defer());
+        assert_eq!(summary.can_defer_with(&[LocalSlot::Constructor(other)]), expected);
     }
 }
 
@@ -328,9 +334,9 @@ fn signed_comparisons_and_integer_conversions_respect_representation_limits() {
 }
 
 #[test]
-fn nested_unwrap_needs_exhaustive_guards_and_an_unchanged_input() {
+fn nested_unwrap_requires_proof_for_each_payload() {
     let info = SourceLoc::unknown();
-    for (skip, overwrite, expected) in [(false, false, true), (true, false, false), (false, true, false)] {
+    for (skip, overwrite) in [(false, false), (true, false), (false, true)] {
         let mut shared = SharedState::<B64>::empty(Symtab::new());
         let leaf = shared.symtab.intern("zclassify");
         let input = shared.symtab.intern("zinput");
@@ -360,6 +366,105 @@ fn nested_unwrap_needs_exhaustive_guards_and_an_unchanged_input() {
         shared
             .functions
             .insert(leaf, (vec![(input, &ty), (other, &ty)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
-        assert_eq!(shared.effect_summaries()[&leaf].can_defer(), expected, "跳过检查={skip}，改写={overwrite}");
+        let summary = &shared.effect_summaries()[&leaf];
+        assert!(!summary.can_defer(), "跳过检查={skip}，改写={overwrite}");
+        assert!(summary.can_defer_with(&[LocalSlot::Constructor(a), LocalSlot::Init]));
+        assert!(!summary.can_defer_with(&[LocalSlot::Constructor(b), LocalSlot::Init]));
+    }
+}
+
+#[test]
+fn xperm_indices_must_fit_the_element_width() {
+    for (op, width, expected) in [
+        ("isla_xperm4", 64, true),
+        ("isla_xperm4", 68, false),
+        ("isla_xperm8", 2048, true),
+        ("isla_xperm8", 2056, false),
+    ] {
+        let mut shared = SharedState::<B64>::empty(Symtab::new());
+        let x = shared.symtab.intern("zx");
+        let f = shared.symtab.intern("zpermute");
+        let ty = Ty::Bits(width);
+        let body = vec![
+            Instr::PrimopBinary(
+                Loc::Id(RETURN),
+                primop::binary_primops()[op],
+                Exp::Id(x),
+                Exp::Id(x),
+                SourceLoc::unknown(),
+            ),
+            Instr::End,
+        ];
+        shared.functions.insert(f, (vec![(x, &ty)], &ty, Box::leak(body.into_boxed_slice())));
+        assert_eq!(shared.effect_summaries()[&f].can_defer(), expected, "{op} {width}");
+    }
+}
+
+#[test]
+fn list_operations_require_recursively_fixed_element_widths() {
+    let info = SourceLoc::unknown();
+    for (field_ty, expected) in [(Ty::Bits(8), true), (Ty::AnyBits, false), (Ty::Vector(Box::new(Ty::Bool)), false)] {
+        for nested in [false, true] {
+            let mut shared = SharedState::<B64>::empty(Symtab::new());
+            let [x, xs, record, field, union, tag] =
+                ["zx", "zxs", "zrecord", "zfield", "zchoice", "ztag"].map(|s| shared.symtab.intern(s));
+            shared.type_info.structs.insert(record, [(field, Ty::FixedVector(2, Box::new(field_ty.clone())))].into());
+            shared.type_info.unions.insert(union, vec![(tag, Ty::Struct(record))]);
+            let element = if nested { Ty::List(Box::new(Ty::Union(union))) } else { field_ty.clone() };
+            let list = Ty::List(Box::new(element.clone()));
+            for (name, instr, result) in [
+                ("zempty", Instr::Copy(Loc::Id(RETURN), Exp::Call(Op::IsEmpty, vec![Exp::Id(xs)]), info), &Ty::Bool),
+                (
+                    "zcons",
+                    Instr::PrimopBinary(
+                        Loc::Id(RETURN),
+                        primop::binary_primops()["cons"],
+                        Exp::Id(x),
+                        Exp::Id(xs),
+                        info,
+                    ),
+                    &list,
+                ),
+            ] {
+                let f = shared.symtab.intern(name);
+                shared.functions.insert(
+                    f,
+                    (vec![(x, &element), (xs, &list)], result, Box::leak(vec![instr, Instr::End].into_boxed_slice())),
+                );
+                assert_eq!(function_effect_summaries(&shared)[&f].can_defer(), expected, "{name} {element:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_single_declared_constructor_is_unconditionally_available() {
+    for (requested, expected) in [(1, true), (2, false)] {
+        let mut shared = SharedState::<B64>::empty(Symtab::new());
+        let [f, arg, union] = ["zunwrap", "zarg", "zchoice"].map(|s| shared.symtab.intern(s));
+        shared.type_info.unions.insert(union, vec![(Name::from_u32(1), Ty::Bool)]);
+        let ty = Ty::Union(union);
+        let unwrap = Exp::Unwrap(Name::from_u32(requested), Box::new(Exp::Id(arg)));
+        let body = vec![Instr::Copy(Loc::Id(RETURN), unwrap, SourceLoc::unknown()), Instr::End];
+        shared.functions.insert(f, (vec![(arg, &ty)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+        assert_eq!(shared.effect_summaries()[&f].can_defer(), expected);
+    }
+}
+
+#[test]
+fn a_proven_index_range_does_not_initialize_vector_elements() {
+    let mut shared = SharedState::<B64>::empty(Symtab::new());
+    let [vector, index, item] = ["zvector", "zindex", "zitem"].map(|s| shared.symtab.intern(s));
+    let info = SourceLoc::unknown();
+    let body = [
+        Instr::Decl(item, Ty::Bits(8), info),
+        Instr::PrimopBinary(Loc::Id(item), primop::vector_access, Exp::Id(vector), Exp::Id(index), info),
+        Instr::PrimopUnary(Loc::Id(RETURN), primop::length, Exp::Id(item), info),
+        Instr::End,
+    ];
+    let cfg = RegionCfg::new(&body, RegionOptions::default());
+    for (slot, expected) in [(LocalSlot::VectorLen(2), false), (LocalSlot::InitializedVector(2), true)] {
+        let entry = HashMap::from([(vector, slot), (index, LocalSlot::Scalar), (RETURN, LocalSlot::Uninit)]);
+        assert_eq!(local_effects(&body, &cfg, &shared, None, entry, Some(1)), (Effect::Pure, expected));
     }
 }

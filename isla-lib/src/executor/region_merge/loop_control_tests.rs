@@ -1128,3 +1128,90 @@ fn pure_exit_requires_the_actual_symbolic_bit_width() {
         assert_eq!(local_computation(&frame, &region, &shared, &solver, None), expected);
     }
 }
+
+#[test]
+fn pure_exit_requires_initialized_vector_elements() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+    let vector = Name::from_u32(1901);
+    let item = Name::from_u32(1902);
+    let code = [
+        Instr::Jump(Exp::Id(Name::from_u32(1903)), 4, info),
+        Instr::Decl(item, Ty::Bits(8), info),
+        Instr::PrimopBinary(Loc::Id(item), primop::vector_access, Exp::Id(vector), Exp::I128(0), info),
+        Instr::PrimopUnary(Loc::Id(RETURN), primop::length, Exp::Id(item), info),
+        Instr::End,
+    ];
+    let ty = Ty::FixedVector(1, Box::new(Ty::Bits(8)));
+    let mut frame = LocalFrame::new(Name::from_u32(100), &[(vector, &ty)], &Ty::I128, None, &code);
+    let region = Region {
+        branch_pc: 0,
+        has_back_edge: false,
+        join: RegionPoint::Instruction(4),
+        nodes: [1, 2, 3].into_iter().collect(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    };
+    let condition = solver.declare_const(smtlib::Ty::Bool, info);
+    frame.vars_mut().insert(Name::from_u32(1903), UVal::Init(Val::Symbolic(condition)));
+    let bits = Val::Bits(B64::zeros(8));
+    let guarded = Val::Guarded(condition, Box::new((bits.clone(), Val::Poison)));
+    for (value, expected) in [(bits, true), (Val::Poison, false), (guarded, false)] {
+        frame.vars_mut().insert(vector, UVal::Init(Val::Vector(vec![value])));
+        assert_eq!(local_computation(&frame, &region, &shared, &solver, None), expected);
+    }
+}
+
+#[test]
+fn pure_exit_specializes_only_proven_constructor_arguments() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    for overwrite in [false, true] {
+        let mut shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+        let [leaf, arg, other, ty, a, b, c, flag] =
+            ["zleaf", "zarg", "zother", "ztype", "za", "zb", "zc", "zflag"].map(|s| shared.symtab.intern(s));
+        shared.type_info.unions.insert(ty, vec![(a, Ty::Unit), (b, Ty::Unit), (c, Ty::Bool)]);
+        let union = Ty::Union(ty);
+        let body = vec![
+            Instr::Jump(Exp::Kind(c, Box::new(Exp::Id(arg))), 4, info),
+            if overwrite { Instr::Copy(Loc::Id(arg), Exp::Id(other), info) } else { Instr::Goto(2) },
+            Instr::Copy(Loc::Id(RETURN), Exp::Unwrap(c, Box::new(Exp::Id(arg))), info),
+            Instr::Goto(5),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info),
+            Instr::End,
+        ];
+        shared
+            .functions
+            .insert(leaf, (vec![(arg, &union), (other, &union)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+        assert!(!shared.effect_summaries()[&leaf].can_defer());
+        let code = [
+            Instr::Jump(Exp::Id(flag), 2, info),
+            Instr::Call(Loc::Id(RETURN), false, leaf, vec![Exp::Id(arg), Exp::Id(other)], info),
+            Instr::End,
+        ];
+        let mut frame = LocalFrame::new(Name::from_u32(100), &[], &Ty::Bool, None, &code);
+        let region = Region {
+            branch_pc: 0,
+            has_back_edge: false,
+            join: RegionPoint::Instruction(2),
+            nodes: [1].into_iter().collect(),
+            kind: RegionKind::Reconvergent,
+            local_variables: Default::default(),
+        };
+        let condition = solver.declare_const(smtlib::Ty::Bool, info);
+        let left = Val::Ctor(a, Box::new(Val::Unit));
+        let right = Val::Ctor(b, Box::new(Val::Unit));
+        let merged = crate::primop_util::build_ite(condition, &left, &right, &mut solver, info).unwrap();
+        frame.vars_mut().insert(other, UVal::Init(merged.clone()));
+        for (value, expected) in [(left, true), (Val::Ctor(c, Box::new(Val::Bool(true))), !overwrite), (merged, false)]
+        {
+            frame.vars_mut().insert(arg, UVal::Init(value));
+            assert_eq!(local_computation(&frame, &region, &shared, &solver, None), expected, "改写={overwrite}");
+        }
+    }
+}

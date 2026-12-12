@@ -346,3 +346,84 @@ fn region_merge_poison_slots_ptwalk_nested_ppn() {
         assert_eq!((errors, rejections), (1, 1), "{strategy:?}");
     }
 }
+
+#[test]
+fn dead_leaf_must_not_take_length_of_a_poison_element() {
+    let mut shared = empty_shared_state();
+    let [leaf, flag, vector, item, len] =
+        ["zleaf", "zflag", "zvector", "zitem", "zlen"].map(|s| shared.symtab.intern(s));
+    let ty = Box::leak(Box::new(Ty::FixedVector(1, Box::new(Ty::Bits(8)))));
+    let body = vec![
+        Instr::Jump(Exp::Id(flag), 7, info()),
+        Instr::Decl(item, Ty::Bits(8), info()),
+        Instr::PrimopBinary(Loc::Id(item), primop::vector_access, Exp::Id(vector), Exp::I128(0), info()),
+        Instr::Decl(len, Ty::I128, info()),
+        Instr::PrimopUnary(Loc::Id(len), primop::length, Exp::Id(item), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(8),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ];
+    shared
+        .functions
+        .insert(leaf, (vec![(flag, &Ty::Bool), (vector, ty)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+    let program = vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(4),
+        Instr::Call(Loc::Id(RETURN), false, leaf, vec![input(0), Exp::Id(vector)], info()),
+        Instr::End,
+    ];
+    let merged = paths_with_state(
+        program,
+        &shared,
+        1,
+        ExecutionLimits::default().with_path_merging(true),
+        crate::memory::Memory::new(),
+        |frame| {
+            frame.vars_mut().insert(vector, UVal::Init(Val::Vector(vec![Val::Poison])));
+        },
+    );
+    assert_eq!(merged.len(), 1);
+    assert!(!shared.effect_summaries()[&leaf].can_defer());
+}
+
+#[test]
+fn dead_leaf_cannot_unwrap_a_missing_merged_payload() {
+    let mut shared = empty_shared_state();
+    let [leaf, input_union, union, a, b, c] =
+        ["zleaf", "zinput_union", "zunion", "za", "zb", "zc"].map(|s| shared.symtab.intern(s));
+    shared.type_info.unions.insert(union, vec![(a, Ty::Unit), (b, Ty::Unit), (c, Ty::Bool)]);
+    let body = vec![
+        Instr::Jump(Exp::Kind(c, Box::new(Exp::Id(input_union))), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Unwrap(c, Box::new(Exp::Id(input_union))), info()),
+        Instr::Goto(4),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ];
+    let ty = Box::leak(Box::new(Ty::Union(union)));
+    shared.functions.insert(leaf, (vec![(input_union, ty)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+    let program = vec![
+        Instr::Jump(input(1), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(4),
+        Instr::Call(Loc::Id(RETURN), false, leaf, vec![Exp::Id(input_union)], info()),
+        Instr::End,
+    ];
+    let (merged, errors, _) = paths_with_solver_state(
+        program,
+        &shared,
+        2,
+        ExecutionLimits::default().with_path_merging(true),
+        crate::memory::Memory::new(),
+        |frame, solver| {
+            let ctor = |tag| Val::Ctor(tag, Box::new(Val::Unit));
+            let value = crate::primop_util::build_ite(Sym::from_u32(0), &ctor(a), &ctor(b), solver, info()).unwrap();
+            assert!(matches!(&value, Val::SymbolicCtor(_, fields) if fields.len() == 2 && fields.get(&c).is_none()));
+            frame.vars_mut().insert(input_union, UVal::Init(value));
+        },
+        true,
+    );
+    assert_eq!((merged.len(), errors), (1, 0));
+    assert!(!shared.effect_summaries()[&leaf].can_defer());
+}

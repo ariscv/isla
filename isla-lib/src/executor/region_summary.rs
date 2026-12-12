@@ -1,6 +1,6 @@
 //! 函数调用图的静态效应与终止摘要；不参与运行事务或记录输出。
 use super::*;
-use crate::ir::regions::{instruction_operands, Region, RegionCfg, RegionOptions, RegionPoint};
+use crate::ir::regions::{instruction_operands, EdgeKind, Region, RegionCfg, RegionOptions, RegionPoint};
 use crate::primop::{self as effects, Effect};
 
 #[cfg(test)]
@@ -18,6 +18,8 @@ pub(crate) struct FunctionEffect {
     pub effect: Effect,
     /// 只含全定义运算且正常返回。直接递归的递减性由调用点另证。
     pub(super) normal_body: bool,
+    /// 仅当指定位置的实参为该具体构造子时，函数体才已证明全定义。
+    defer_for_ctor: Vec<(usize, Name)>,
     pub non_returning: bool,
     pub(super) reads_tracked: bool,
     pub(super) rejection: Option<CachedReject>,
@@ -28,7 +30,18 @@ impl FunctionEffect {
         self.normal_body && self.effect == Effect::Pure && self.rejection.is_none()
     }
 
+    fn can_defer_with(&self, args: &[LocalSlot]) -> bool {
+        self.can_defer()
+            || (self.effect == Effect::Pure
+                && self.rejection.is_none()
+                && self.defer_for_ctor.iter().any(|&(i, tag)| args.get(i) == Some(&LocalSlot::Constructor(tag))))
+    }
+
     fn join(&mut self, other: Self) -> bool {
+        // 调用图不传播实参事实。任一被调函数不全定义时，具体标签也不能放行调用者。
+        if !other.normal_body {
+            self.defer_for_ctor.clear();
+        }
         let changed = other.effect > self.effect
             || (self.normal_body && !other.normal_body)
             || (self.rejection.is_none() && other.rejection.is_some())
@@ -133,21 +146,19 @@ pub(super) fn local_effects<B: BV>(
             let result = if total {
                 expressions
                     .iter()
-                    .map(|exp| {
-                        total::total_expression(exp, &slots, &shared.type_info, &|value, tag, other| {
-                            total::excludes_tag(body, cfg, start, pc, value, tag, other)
-                        })
-                    })
+                    .map(|exp| total::total_expression(exp, &slots, &shared.type_info))
                     .collect::<Option<Vec<_>>>()
                     .and_then(|args| match instr {
                         Instr::Init(_, ty, ..) => Some(match args[0] {
-                            LocalSlot::Init => LocalSlot::initialized(ty),
+                            LocalSlot::Init => LocalSlot::initialized(ty, &shared.type_info),
                             value => value,
                         }),
                         Instr::Copy(..) => Some(args[0]),
                         Instr::Decl(..) | Instr::Jump(..) | Instr::Goto(_) | Instr::End => Some(LocalSlot::Init),
                         Instr::PrimopUnary(_, f, ..) => total::unary(&effects::unary_effect_name(*f)?, args[0]),
-                        Instr::PrimopBinary(..) if bounded_access == Some(pc) => Some(LocalSlot::Init),
+                        Instr::PrimopBinary(..) if bounded_access == Some(pc) => {
+                            matches!(args[0], LocalSlot::InitializedVector(_)).then_some(LocalSlot::Init)
+                        }
                         Instr::PrimopBinary(_, f, ..) => {
                             total::binary(&effects::binary_effect_name(*f)?, args[0], args[1])
                         }
@@ -160,12 +171,12 @@ pub(super) fn local_effects<B: BV>(
                                 region
                                     .is_none_or(|r| {
                                         !r.has_back_edge
-                                            && shared.effect_summaries()[callee].can_defer()
+                                            && shared.effect_summaries()[callee].can_defer_with(&args)
                                             && !callee_body
                                                 .iter()
                                                 .any(|i| matches!(i, Instr::Call(_, _, f, ..) if f == callee))
                                     })
-                                    .then(|| LocalSlot::initialized(ty))
+                                    .then(|| LocalSlot::initialized(ty, &shared.type_info))
                             } else {
                                 shared.type_info.union_ctors.contains(callee).then_some(LocalSlot::Constructor(*callee))
                             }
@@ -201,7 +212,19 @@ pub(super) fn local_effects<B: BV>(
                 }
             }
         }
-        let next = cfg.successors(pc).filter_map(|(point, _)| match point {
+        // 具体构造子的 Kind 直接返回布尔值，不会推演另一臂。符号标签仍须检查两臂。
+        let known_jump = match instr {
+            Instr::Jump(Exp::Kind(tag, base), ..) => match base.as_ref() {
+                Exp::Id(name) => match slots.get(name) {
+                    Some(LocalSlot::Constructor(actual)) => Some(actual != tag),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let next = cfg.successors(pc).filter_map(|(point, edge)| match point {
+            _ if matches!(edge, EdgeKind::Jump(taken) if known_jump == Some(!taken)) => None,
             RegionPoint::Instruction(next) if region.is_none_or(|r| next == start || r.nodes.contains(&next)) => {
                 Some(next)
             }
@@ -379,6 +402,7 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
                     }
                     _ => true,
                 }),
+            defer_for_ctor: Vec::new(),
             non_returning: non_returning.contains(function),
             reads_tracked: true,
             rejection: None,
@@ -396,14 +420,15 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
         );
         let branches = cfg.constant_branches(body, &constant_returns);
         cfg.retain_constant_branches(&branches);
-        let entry = params
-            .iter()
-            .map(|(name, ty)| (*name, LocalSlot::initialized(ty)))
-            .chain([(RETURN, LocalSlot::Uninit)])
-            .collect();
-        let (effect, total) = local_effects(body, &cfg, shared, None, entry, None);
+        let entry = || {
+            params
+                .iter()
+                .map(|(name, ty)| (*name, LocalSlot::initialized(ty, &shared.type_info)))
+                .chain([(RETURN, LocalSlot::Uninit)])
+                .collect()
+        };
+        let (effect, total) = local_effects(body, &cfg, shared, None, entry(), None);
         summary.effect = effect;
-        summary.normal_body &= total;
         for pc in cfg.reachable_instructions() {
             let instr = &body[pc];
             if matches!(instr, Instr::Call(_, _, callee, _, _) if non_returning.contains(callee)) {
@@ -424,6 +449,7 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
             }
             summary.join(FunctionEffect {
                 effect,
+                defer_for_ctor: Vec::new(),
                 normal_body: true,
                 non_returning: false,
                 reads_tracked,
@@ -436,14 +462,30 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
                 }
             }
         }
-        if summary.can_defer()
-            && body
+        if summary.can_defer() {
+            let cyclic = body
                 .iter()
                 .enumerate()
-                .any(|(pc, instr)| matches!(instr, Instr::Jump(_, target, _) | Instr::Goto(target) if *target <= pc))
-        {
-            summary.normal_body = counted_loop(body);
+                .any(|(pc, instr)| matches!(instr, Instr::Jump(_, target, _) | Instr::Goto(target) if *target <= pc));
+            if cyclic {
+                summary.normal_body = total && counted_loop(body);
+            } else if !total {
+                // 每次只固定一个联合形参，其余形参仍取通用事实。复用同一数据流，
+                // 赋值会覆盖标签，汇合会丢弃不一致的标签，不能凭守卫推断载荷存在。
+                for (index, (name, ty)) in params.iter().enumerate() {
+                    let Ty::Union(union) = ty else { continue };
+                    let Some(variants) = shared.type_info.unions.get(union) else { continue };
+                    for (tag, _) in variants {
+                        let mut specialized = entry();
+                        specialized.insert(*name, LocalSlot::Constructor(*tag));
+                        if local_effects(body, &cfg, shared, None, specialized, None) == (Effect::Pure, true) {
+                            summary.defer_for_ctor.push((index, *tag));
+                        }
+                    }
+                }
+            }
         }
+        summary.normal_body &= total;
         summaries.insert(*function, summary);
     }
     // kosaraju_scc 返回汇点优先的逆拓扑序，因此分量外的被调函数已收敛。

@@ -10,18 +10,42 @@ pub(in crate::executor) enum LocalSlot {
     I64(i64),
     Int(i64),
     FixedBits(u32),
-    Vector(u32),
+    // 仅知道容器长度时，元素仍可能是 Poison。
+    VectorLen(u32),
+    InitializedVector(u32),
+    FixedList,
     Struct(Name),
     Union(Name),
     Constructor(Name),
 }
 
 impl LocalSlot {
-    pub(super) fn initialized(ty: &Ty<Name>) -> Self {
+    pub(super) fn initialized(ty: &Ty<Name>, types: &crate::ir::IRTypeInfo) -> Self {
+        fn fixed(ty: &Ty<Name>, types: &crate::ir::IRTypeInfo, seen: &mut HashSet<Name>) -> bool {
+            match ty {
+                // SymBits 和 VectorPrefix 都会在列表原语边界要求具体化长度。
+                Ty::AnyBits | Ty::Vector(_) => false,
+                Ty::FixedVector(_, t) | Ty::List(t) | Ty::Ref(t) => fixed(t, types, seen),
+                Ty::Struct(name) => {
+                    !seen.insert(*name)
+                        || types.structs.get(name).is_some_and(|fields| fields.values().all(|t| fixed(t, types, seen)))
+                }
+                Ty::Union(name) => {
+                    !seen.insert(*name)
+                        || types
+                            .unions
+                            .get(name)
+                            .is_some_and(|variants| variants.iter().all(|(_, t)| fixed(t, types, seen)))
+                }
+                _ => true,
+            }
+        }
+
         match ty {
             Ty::Bit => FixedBits(1),
             Ty::Bits(width) => FixedBits(*width),
-            Ty::FixedVector(len, _) => Vector(*len),
+            Ty::FixedVector(len, _) => VectorLen(*len),
+            Ty::List(element) if fixed(element, types, &mut HashSet::new()) => FixedList,
             Ty::Struct(name) => Struct(*name),
             Ty::Union(name) => Union(*name),
             Ty::Bool | Ty::I64 | Ty::I128 | Ty::Unit | Ty::Enum(_) => Scalar,
@@ -32,6 +56,7 @@ impl LocalSlot {
     pub(super) fn common(self, other: Self) -> Self {
         match (self, other) {
             (a, b) if a == b => a,
+            (InitializedVector(n), VectorLen(m)) | (VectorLen(n), InitializedVector(m)) if n == m => VectorLen(n),
             (Uninit, _) | (_, Uninit) => Uninit,
             (Scalar | I64(_) | Int(_), Scalar | I64(_) | Int(_)) => Scalar,
             _ => Init,
@@ -58,7 +83,7 @@ impl LocalSlot {
 
     fn access(self, index: Self) -> Option<Self> {
         match self {
-            Vector(n) if index.nat()? < n => Some(Init),
+            InitializedVector(n) if index.nat()? < n => Some(Init),
             _ => self.slice(index.nat()?, 1),
         }
     }
@@ -71,68 +96,12 @@ impl LocalSlot {
     }
 }
 
-/// 反查某个错误标签能否到达解包点。遇到赋值或区域入口就失去此前的证明。
-/// 外层解包已经递归验证，因此内层可同时利用外层标签及本层的排除条件。
-pub(super) fn excludes_tag<B: BV>(
-    body: &[Instr<Name, B>],
-    cfg: &RegionCfg,
-    start: usize,
-    pc: usize,
-    value: &Exp<Name>,
-    wanted: Name,
-    other: Option<Name>,
-) -> bool {
-    fn projection(mut value: &Exp<Name>) -> Option<(Name, Vec<Name>)> {
-        let mut path = vec![];
-        while let Exp::Unwrap(tag, inner) = value {
-            path.push(*tag);
-            value = inner;
-        }
-        let Exp::Id(name) = value else { return None };
-        path.reverse();
-        Some((*name, path))
-    }
-    let Some((root, path)) = projection(value) else { return false };
-    let mut pending = vec![pc];
-    let mut visited = HashSet::new();
-    while let Some(at) = pending.pop() {
-        if at == start {
-            return false;
-        }
-        if !visited.insert(at) {
-            continue;
-        }
-        for pred in cfg.predecessors(at) {
-            match &body[pred] {
-                Instr::Jump(Exp::Kind(tag, base), target, _) if *target != pred + 1 => {
-                    // Kind 为真表示不匹配。没有联合类型信息时只能使用显式的同标签守卫。
-                    if let Some((name, prefix)) = projection(base) {
-                        if name == root && path.starts_with(&prefix) {
-                            let expected = path.get(prefix.len()).copied().or(other);
-                            let mismatch = *target == at;
-                            if expected.map_or(!mismatch && *tag == wanted, |t| (t != *tag) != mismatch) {
-                                continue;
-                            }
-                        }
-                    }
-                }
-                Instr::Decl(name, ..) | Instr::Init(name, ..) if *name == root => return false,
-                instr if instruction_operands(instr).1.is_some_and(|loc| loc.id() == root) => return false,
-                _ => (),
-            }
-            pending.push(pred);
-        }
-    }
-    true
-}
-
 pub(super) fn total_expression(
     exp: &Exp<Name>,
     slots: &HashMap<Name, LocalSlot>,
     types: &crate::ir::IRTypeInfo,
-    excludes: &impl Fn(&Exp<Name>, Name, Option<Name>) -> bool,
 ) -> Option<LocalSlot> {
-    let eval = |arg| total_expression(arg, slots, types, excludes);
+    let eval = |arg| total_expression(arg, slots, types);
     match exp {
         // 局部绑定和寄存器读另由 local_effects 按当前程序点检查。
         Exp::Id(name) => slots.get(name).copied().or_else(|| types.enum_members.contains_key(name).then_some(Scalar)),
@@ -145,26 +114,23 @@ pub(super) fn total_expression(
         Exp::Struct(name, fields) => fields.iter().all(|(_, value)| eval(value).is_some()).then_some(Struct(*name)),
         Exp::Field(base, field) => {
             let Struct(name) = eval(base)? else { return None };
-            Some(LocalSlot::initialized(types.structs.get(&name)?.get(field)?))
+            Some(LocalSlot::initialized(types.structs.get(&name)?.get(field)?, types))
         }
         Exp::Kind(_, value) => eval(value).map(|_| Scalar),
-        Exp::Unwrap(tag, value) => {
-            let source = eval(value)?;
-            if let Union(name) = source {
-                if let Some(variants) = types.unions.get(&name) {
-                    let (_, payload) = variants.iter().find(|(ctor, _)| ctor == tag)?;
-                    return variants
-                        .iter()
-                        .all(|(ctor, _)| ctor == tag || excludes(value, *tag, Some(*ctor)))
-                        .then(|| LocalSlot::initialized(payload));
-                }
+        // 守卫只约束可达性，不能补齐 SymbolicCtor 没有的载荷。
+        Exp::Unwrap(tag, value) => match eval(value)? {
+            Constructor(actual) if actual == *tag => Some(Init),
+            Union(name) => {
+                let [(actual, payload)] = types.unions.get(&name)?.as_slice() else { return None };
+                (actual == tag).then(|| LocalSlot::initialized(payload, types))
             }
-            (source == Constructor(*tag) || excludes(value, *tag, None)).then_some(Init)
-        }
+            _ => None,
+        },
         Exp::Call(op, args) => {
             let args = args.iter().map(eval).collect::<Option<Vec<_>>>()?;
             match (op, args.as_slice()) {
-                (Op::Not | Op::IsEmpty, [_])
+                (Op::IsEmpty, [FixedList])
+                | (Op::Not, [_])
                 | (Op::And | Op::Or | Op::Gt | Op::Gteq | Op::Lt | Op::Lteq | Op::Add | Op::Sub, [_, _]) => {
                     Some(Scalar)
                 }
@@ -209,7 +175,7 @@ pub(super) fn unary(name: &str, a: LocalSlot) -> Option<LocalSlot> {
         "sail_signed" if a.width()? <= 128 => Some(Scalar),
         "count_leading_zeros" | "count_trailing_zeros" | "isla_count_ones" => a.width().map(|_| Scalar),
         "length" => match a {
-            FixedBits(n) | Vector(n) => Some(Int(n.into())),
+            FixedBits(n) | VectorLen(n) | InitializedVector(n) => Some(Int(n.into())),
             _ => Some(Scalar),
         },
         "zeros" | "ones" => a.nat().map(FixedBits),
@@ -273,9 +239,10 @@ pub(super) fn binary(name: &str, a: LocalSlot, b: LocalSlot) -> Option<LocalSlot
         "zero_extend" | "sign_extend" if b.nat()? >= a.width()? => Some(FixedBits(b.nat()?)),
         "sail_truncate" | "sail_truncateLSB" => a.slice(0, b.nat()?),
         "vector_access" => a.access(b),
-        "cons" | "concat_str" => Some(Init),
+        "cons" if b == FixedList => Some(FixedList),
+        "concat_str" => Some(Init),
         "eq_string" => Some(Scalar),
-        "prefix_popcount" if b.nat()? > 0 => a.width().map(Vector),
+        "prefix_popcount" if b.nat()? > 0 => a.width().map(InitializedVector),
         "align_bits" if a.width()? < 128 && b.nat()? > 0 => Some(a),
         "carryless_mul" | "isla_carryless_mul" if a == b => a.width()?.checked_mul(2).map(FixedBits),
         "isla_clmul" | "isla_clmulh" | "isla_clmulr" | "isla_carryless_mulr"
@@ -283,8 +250,9 @@ pub(super) fn binary(name: &str, a: LocalSlot, b: LocalSlot) -> Option<LocalSlot
         {
             Some(a)
         }
-        "isla_xperm4" if a == b && a.width()? % 4 == 0 => Some(a),
-        "isla_xperm8" if a == b && a.width()? % 8 == 0 => Some(a),
+        // 符号查表将每个元素下标编码为与元素等宽的位向量。
+        "isla_xperm4" if a == b && a.width()? <= 64 && a.width()? % 4 == 0 => Some(a),
+        "isla_xperm8" if a == b && a.width()? <= 2048 && a.width()? % 8 == 0 => Some(a),
         "fp_sqrt"
         | "fp_round_to_integral"
         | "fp16_convert"
@@ -317,7 +285,7 @@ pub(super) fn variadic(name: &str, args: &[LocalSlot]) -> Option<LocalSlot> {
         ("vector_subrange", [a, hi, lo]) if hi.nat()? < a.width()? => {
             Some(FixedBits(hi.nat()?.checked_sub(lo.nat()?)? + 1))
         }
-        ("vector_update", [a @ Vector(n), index, _]) if index.nat()? < *n => Some(*a),
+        ("vector_update", [a @ (InitializedVector(n) | VectorLen(n)), index, _]) if index.nat()? < *n => Some(*a),
         ("vector_update", [a, index, FixedBits(1)]) => a.slice(index.nat()?, 1).map(|_| *a),
         ("bitvector_update", [a, I64(index), FixedBits(1)]) => a.slice(u32::try_from(*index).ok()?, 1).map(|_| *a),
         ("vector_update_subrange", [a, hi, lo, update])
