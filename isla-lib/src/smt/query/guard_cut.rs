@@ -220,10 +220,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         })
         .map(|(_, n)| owned(n.term))
         .collect();
-    // 用不同的非常量比较数估计工作量。若局部前提的首查和逐项反证已经
-    // 不比原式少，就直接交给原来的完整查询。分母取预处理前的比较数，
-    // 因为消去别名和切断位向量依赖都可能移除整片比较。
-    if candidates.is_empty() || local_cost.saturating_mul(candidates.len() + 1) >= original_comparisons {
+    if candidates.is_empty() {
         return Ok(false);
     }
 
@@ -238,6 +235,74 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         let result = q.check_probe(SmtOperation::CheckSat, info, &[])?;
         Ok((q, result))
     };
+    // 用不同的非常量比较数估计工作量。分母取预处理前的比较数，
+    // 因为消去别名和切断位向量依赖都可能移除整片比较。
+    if local_cost.saturating_mul(candidates.len() + 1) >= original_comparisons {
+        // 反复检查整个局部前提代价过高时，只证明放宽式的不可满足核实际用到的守卫。
+        // 至少要有两条带比较的局部前提，才有按守卫区分相关前提的余地。
+        if local.iter().filter(|&&i| nodes[i].comparison).nth(1).is_none() {
+            return Ok(false);
+        }
+        let mut bindings = Vec::new();
+        let mut assumptions = Vec::new();
+        let mut guards = Vec::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if node.guard && visible[i] {
+                let atom = owned(fragment.fresh_const(z3, Z3_get_sort(z3, node.term))?);
+                assumptions.push(atom.z3_ast);
+                bindings.push((owned(node.term), atom));
+                guards.push(i);
+            }
+        }
+        // 守卫和非常量比较均被放宽。原式的每个模型都能用对应子式的值填充新变量。
+        for &i in &comparisons {
+            if stopping() {
+                return Err(SmtError::ProgramStopped);
+            }
+            let term = nodes[i].term;
+            bindings.push((owned(term), owned(fragment.fresh_const(z3, Z3_get_sort(z3, term))?)));
+        }
+        let relaxed = formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
+        if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
+            return Ok(false);
+        }
+        let core = assumption_core(z3, probe.z3_solver);
+        let required: Vec<_> =
+            guards.into_iter().zip(assumptions).filter_map(|(i, atom)| core.contains(&atom).then_some(i)).collect();
+        assert_eq!(required.len(), core.len(), "不可满足核只能包含本次的守卫假设");
+        drop(probe);
+        // 全部守卫共享的输入不能区分局部前提。逐个守卫保留只依赖公共输入的前提、
+        // 不含比较的前提，以及与其共享其他输入的前提。丢掉合取项只会削弱前提。
+        let mut common = vec![true; nodes.len()];
+        for &i in &required {
+            let used = reachable(&nodes, std::iter::once(i))?;
+            for (same, used) in common.iter_mut().zip(used) {
+                *same &= used;
+            }
+        }
+        let general = supported(&nodes, (0..nodes.len()).map(|i| common[i] || !related[i]).collect(), free)?;
+        let mut cost = 0usize;
+        for i in required {
+            let used = reachable(&nodes, std::iter::once(i))?;
+            let separate = supported(&nodes, (0..nodes.len()).map(|j| general[j] || !used[j]).collect(), free)?;
+            let facts: Vec<_> =
+                local.iter().copied().filter(|&j| !nodes[j].comparison || general[j] || !separate[j]).collect();
+            let active = reachable(&nodes, facts.iter().copied().chain(std::iter::once(i)))?;
+            cost = cost.saturating_add(comparisons.iter().filter(|&&j| active[j]).count());
+            if cost >= original_comparisons {
+                return Ok(false);
+            }
+            let mut terms: Vec<_> = facts.iter().map(|&j| nodes[j].term).collect();
+            let opposite = owned(nodes[i].term).mk_not();
+            terms.push(opposite.z3_ast);
+            let premise = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
+            if query(premise.z3_ast)?.1 != Z3_L_FALSE {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     let terms: Vec<_> = local.iter().map(|&i| nodes[i].term).collect();
     let premise = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
     let (base, res) = query(premise.z3_ast)?;

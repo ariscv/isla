@@ -768,6 +768,15 @@ pub(super) struct QuerySolver<'ctx> {
     sat_model: Option<SatLoweringModel<'ctx>>,
 }
 
+/// 假设由调用方保活。只读取最近一次临时假设检查得到的不可满足核。
+pub(super) unsafe fn assumption_core(z3: Z3_context, solver: Z3_solver) -> ahash::AHashSet<Z3_ast> {
+    let vector = Z3_solver_get_unsat_core(z3, solver);
+    Z3_ast_vector_inc_ref(z3, vector);
+    let set = (0..Z3_ast_vector_size(z3, vector)).map(|i| Z3_ast_vector_get(z3, vector, i)).collect();
+    Z3_ast_vector_dec_ref(z3, vector);
+    set
+}
+
 pub(super) enum FlatQuery<'ctx> {
     VerifiedSat,
     ProvenUnsat,
@@ -1727,6 +1736,51 @@ mod tests {
         let mut query = solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
         query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });
         query
+    }
+
+    #[test]
+    fn guard_cut_checks_every_required_assumption_in_its_own_neighborhood() {
+        if !default_tactic_child(
+            "smt::query::tests::guard_cut_checks_every_required_assumption_in_its_own_neighborhood",
+        ) {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        // 核中必须同时有 g 和 h。第三个守卫 k 的真值不受约束，不得为它要求证明。
+        for (fact, expected) in [("(bvule u v)", true), ("(bvule v u)", false)] {
+            let text = CString::new(format!(
+                "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                 (declare-const u (_ BitVec 8)) (declare-const v (_ BitVec 8))
+                 (declare-const w (_ BitVec 8)) (declare-const z (_ BitVec 8))
+                 (declare-const a Bool) (declare-const b Bool)
+                 (assert (let ((g (or (bvule x y) a)) (h (or (bvule u v) b)) (k (or (bvule w y) b)))
+                    (and (bvule x y) {fact} (bvule y w) (not a) (not b)
+                        (or (not g) (not h))
+                        (or (and g h k) (bvule z x))
+                        (or (not k) (bvule z u)))))"
+            ))
+            .unwrap();
+            unsafe {
+                let root = parse_assertion(&ctx, &text);
+                let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                let solver = Solver::<B64>::new(&ctx);
+                let (_, comparisons) = field_slice::equalities(&ctx, &[root.z3_ast]).unwrap();
+                let original = solver.query_from_assertions(&[root.z3_ast]);
+                assert_eq!(
+                    Z3_solver_check(ctx.z3_ctx, original.z3_solver),
+                    if expected { Z3_L_FALSE } else { Z3_L_TRUE }
+                );
+                let before = z3_timeout::test_query_count();
+                assert_eq!(
+                    guard_cut::proves_unsat(&solver, &fragment, &root, comparisons, SourceLoc::unknown()).unwrap(),
+                    expected
+                );
+                if expected {
+                    assert_eq!(z3_timeout::test_query_count() - before, 3);
+                }
+            }
+        }
     }
 
     #[test]
