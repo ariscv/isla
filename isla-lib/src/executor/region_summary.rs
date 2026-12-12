@@ -79,52 +79,8 @@ impl<'ir, B: BV> SharedState<'ir, B> {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(super) enum LocalSlot {
-    Uninit,
-    Init,
-    FixedBits(u32),
-}
-
-impl LocalSlot {
-    fn initialized(ty: &Ty<Name>) -> Self {
-        match ty {
-            Ty::Bits(width) => Self::FixedBits(*width),
-            _ => Self::Init,
-        }
-    }
-}
-
-/// 无副作用不足以保证死臂可以求值。只接受全定义的运算，递归检查嵌套表达式。
-fn total_expression(exp: &Exp<Name>, slots: &HashMap<Name, LocalSlot>) -> bool {
-    match exp {
-        Exp::Id(_) | Exp::Bool(_) | Exp::Bits(_) | Exp::String(_) | Exp::Unit | Exp::I64(_) | Exp::I128(_) => true,
-        Exp::Call(op, args) => {
-            let total = match op {
-                Op::Not | Op::And | Op::Or | Op::Gt | Op::Gteq | Op::Lt | Op::Lteq | Op::Add | Op::Sub => true,
-                // 限定标量比较，排除非空列表等不支持的相等测试。
-                Op::Eq | Op::Neq => {
-                    matches!(args.last(), Some(Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) | Exp::Bool(_)))
-                }
-                // 动态位宽的减法可能触发长度错误。只接受同宽、非空的固定宽度操作数。
-                Op::Bvsub => {
-                    let width = |arg: &Exp<Name>| match arg {
-                        Exp::Bits(bits) => Some(bits.len()),
-                        Exp::Id(name) => match slots.get(name) {
-                            Some(LocalSlot::FixedBits(width)) => Some(*width),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    matches!(args.as_slice(), [a, b] if width(a).is_some_and(|w| w > 0 && Some(w) == width(b)))
-                }
-                _ => false,
-            };
-            total && args.iter().all(|arg| total_expression(arg, slots))
-        }
-        _ => false,
-    }
-}
+mod total;
+pub(super) use total::LocalSlot;
 
 /// 入口缺项表示没有局部绑定，Uninit 表示已建槽但尚未赋值。汇合仅保留所有来边
 /// 共有的事实。按指令位置先合并前向来边，避免每条来边都重新遍历整个后缀。
@@ -159,9 +115,8 @@ pub(super) fn local_effects<B: BV>(
             let (expressions, destination, implicit) = instruction_operands(instr);
             let mut reads = HashSet::new();
             reads.extend(implicit);
-            for exp in expressions {
+            for exp in &expressions {
                 exp.collect_ids(&mut reads);
-                total &= total_expression(exp, &slots);
             }
             for name in reads {
                 match slots.get(&name) {
@@ -174,54 +129,77 @@ pub(super) fn local_effects<B: BV>(
                     None => effect = effect.max(Effect::ReadsState),
                 }
             }
+            // 先按写入前的槽求值，原地更新也不能提前覆盖操作数的位宽。
+            let result = if total {
+                expressions
+                    .iter()
+                    .map(|exp| {
+                        total::total_expression(exp, &slots, &shared.type_info, &|value, tag, other| {
+                            total::excludes_tag(body, cfg, start, pc, value, tag, other)
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|args| match instr {
+                        Instr::Init(_, ty, ..) => Some(match args[0] {
+                            LocalSlot::Init => LocalSlot::initialized(ty),
+                            value => value,
+                        }),
+                        Instr::Copy(..) => Some(args[0]),
+                        Instr::Decl(..) | Instr::Jump(..) | Instr::Goto(_) | Instr::End => Some(LocalSlot::Init),
+                        Instr::PrimopUnary(_, f, ..) => total::unary(&effects::unary_effect_name(*f)?, args[0]),
+                        Instr::PrimopBinary(..) if bounded_access == Some(pc) => Some(LocalSlot::Init),
+                        Instr::PrimopBinary(_, f, ..) => {
+                            total::binary(&effects::binary_effect_name(*f)?, args[0], args[1])
+                        }
+                        Instr::PrimopVariadic(_, f, ..) if direct_effect(instr, shared) == Effect::Pure => {
+                            total::variadic(&effects::variadic_effect_name(*f)?, &args)
+                        }
+                        Instr::Call(_, false, callee, ..) => {
+                            if let Some((_, ty, callee_body)) = shared.functions.get(callee) {
+                                // 整函数摘要由调用图传播；局部出口只借用已收敛的非递归摘要。
+                                region
+                                    .is_none_or(|r| {
+                                        !r.has_back_edge
+                                            && shared.effect_summaries()[callee].can_defer()
+                                            && !callee_body
+                                                .iter()
+                                                .any(|i| matches!(i, Instr::Call(_, _, f, ..) if f == callee))
+                                    })
+                                    .then(|| LocalSlot::initialized(ty))
+                            } else {
+                                shared.type_info.union_ctors.contains(callee).then_some(LocalSlot::Constructor(*callee))
+                            }
+                        }
+                        // Reset 可执行任意闭包，纯度分类不提供全定义保证。
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            total &= result.is_some();
+            // 即使已经拒绝延后，也必须继续收集每条路径上的状态访问。
+            let written = result.unwrap_or(LocalSlot::Init);
+            match instr {
+                Instr::Decl(name, ..) => {
+                    slots.insert(*name, LocalSlot::Uninit);
+                }
+                Instr::Init(name, ..) => {
+                    slots.insert(*name, written);
+                }
+                _ => (),
+            }
             if let Some(loc) = destination {
                 if !slots.contains_key(&loc.id()) || matches!(loc, Loc::Addr(_)) {
                     effect = effect.max(Effect::WritesState);
                 }
                 if let Loc::Id(name) = loc {
                     if let Some(slot) = slots.get_mut(name) {
-                        *slot = LocalSlot::Init;
+                        *slot = written;
                     }
                 } else {
                     total = false;
                 }
             }
-            total &= match instr {
-                Instr::Decl(name, ..) => {
-                    slots.insert(*name, LocalSlot::Uninit);
-                    true
-                }
-                Instr::Init(name, ty, ..) => {
-                    slots.insert(*name, LocalSlot::initialized(ty));
-                    true
-                }
-                Instr::Copy(..) | Instr::Jump(..) | Instr::Goto(_) | Instr::End => true,
-                Instr::PrimopUnary(_, f, ..) => {
-                    matches!(effects::unary_effect_name(*f).as_deref(), Some("not" | "%i64->%i"))
-                }
-                Instr::PrimopBinary(_, f, ..) => {
-                    bounded_access == Some(pc)
-                        || std::ptr::fn_addr_eq(*f, primop::and_bool::<B> as primop::Binary<B>)
-                        || std::ptr::fn_addr_eq(*f, primop::or_bool::<B> as primop::Binary<B>)
-                }
-                Instr::Call(_, false, callee, ..) => {
-                    if shared.functions.contains_key(callee) {
-                        // 整函数摘要由调用图传播；局部出口只借用已收敛的非递归摘要。
-                        region.is_none_or(|r| {
-                            let summary = &shared.effect_summaries()[callee];
-                            !r.has_back_edge
-                                && summary.can_defer()
-                                && !shared.functions[callee]
-                                    .2
-                                    .iter()
-                                    .any(|i| matches!(i, Instr::Call(_, _, f, ..) if f == callee))
-                        })
-                    } else {
-                        shared.type_info.union_ctors.contains(callee)
-                    }
-                }
-                _ => false,
-            };
         }
         let next = cfg.successors(pc).filter_map(|(point, _)| match point {
             RegionPoint::Instruction(next) if region.is_none_or(|r| next == start || r.nodes.contains(&next)) => {
@@ -239,11 +217,7 @@ pub(super) fn local_effects<B: BV>(
                         return false;
                     };
                     if slot != incoming {
-                        let common = if matches!((*slot, *incoming), (LocalSlot::Uninit, _) | (_, LocalSlot::Uninit)) {
-                            LocalSlot::Uninit
-                        } else {
-                            LocalSlot::Init
-                        };
+                        let common = slot.common(*incoming);
                         changed |= *slot != common;
                         *slot = common;
                     }
@@ -263,6 +237,44 @@ pub(super) fn local_effects<B: BV>(
         }
     }
     (effect, total)
+}
+
+/// 仅当所有回边都属于同一个已证明单调且不回绕的计数循环，才允许整函数延后。
+/// 动态入口仍交给 bounded_scan 在实际帧上证明。
+fn counted_loop<B: BV>(body: &[Instr<Name, B>]) -> bool {
+    use crate::ir::regions::{loop_control::Source, FunctionRegions};
+    let analysis = FunctionRegions::with_options(body, RegionOptions::default());
+    analysis.loop_controls(None).iter().any(|site| {
+        let Source::Entry { iterations: Some(shape), .. } = &site.source else { return false };
+        if !site.entry_pure
+            || site.head != site.comparison
+            || !body.iter().enumerate().all(|(pc, instr)| match instr {
+                Instr::Jump(_, target, _) | Instr::Goto(target) if *target <= pc => {
+                    *target == site.head && site.latches.contains(&pc)
+                }
+                Instr::Call(..) => false,
+                _ => true,
+            })
+        {
+            return false;
+        }
+        let initial = |name| {
+            let def = body[..site.head].iter().rev().find(|instr| match instr {
+                Instr::Decl(dest, ..) | Instr::Init(dest, ..) => *dest == name,
+                _ => instruction_operands(instr).1.is_some_and(|loc| loc.id() == name),
+            })?;
+            match def {
+                Instr::Init(_, _, Exp::I64(n), _) | Instr::Copy(_, Exp::I64(n), _) => Some(*n),
+                _ => None,
+            }
+        };
+        let (Some(start), Some(end), Some(step)) =
+            (initial(shape.index), initial(shape.end), shape.step.map_or(Some(1), initial))
+        else {
+            return false;
+        };
+        shape.count(start, end, step).is_some()
+    })
 }
 
 /// 从格底 Pure 开始，按调用图的 SCC 逆拓扑序处理；分量内迭代到最小不动点。
@@ -359,9 +371,9 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
         let mut summary = FunctionEffect {
             effect: Effect::Pure,
             normal_body: !assumed.contains(function)
-                && body.iter().enumerate().all(|(pc, instr)| match instr {
+                && body.iter().all(|instr| match instr {
                     Instr::Exit(..) | Instr::Arbitrary | Instr::Monomorphize(..) => false,
-                    Instr::Jump(_, target, _) | Instr::Goto(target) => *target > pc,
+
                     Instr::Call(_, _, callee, ..) if callee != function => {
                         !non_returning.contains(callee) && terminating.get(callee) != Some(&false)
                     }
@@ -423,6 +435,14 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
                     graph.update_edge(nodes[function], *callee, ());
                 }
             }
+        }
+        if summary.can_defer()
+            && body
+                .iter()
+                .enumerate()
+                .any(|(pc, instr)| matches!(instr, Instr::Jump(_, target, _) | Instr::Goto(target) if *target <= pc))
+        {
+            summary.normal_body = counted_loop(body);
         }
         summaries.insert(*function, summary);
     }
