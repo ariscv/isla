@@ -155,6 +155,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     }
     let mut formula = root.clone();
     let mut nodes = graph(z3, formula.z3_ast)?;
+    // 消去等式可能引入比较，也可能消去整片比较。分别在原式与预处理后的
+    // 整式上计数，取较大者作为工作量基准。投影与守卫标记都会改变后续计数。
+    let comparison_budget = original_comparisons.max(nodes.iter().filter(|node| node.comparison).count());
     let mut comparisons = Vec::new();
     // 先在守卫影响位向量值处引入同宽自由值，再寻找外层判定中的共享守卫。
     for project in [true, false] {
@@ -235,9 +238,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         let result = q.check_probe(SmtOperation::CheckSat, info, &[])?;
         Ok((q, result))
     };
-    // 用不同的非常量比较数估计工作量。分母取预处理前的比较数，
-    // 因为消去别名和切断位向量依赖都可能移除整片比较。
-    if local_cost.saturating_mul(candidates.len() + 1) >= original_comparisons {
+    if local_cost.saturating_mul(candidates.len() + 1) >= comparison_budget {
         // 反复检查整个局部前提代价过高时，只证明放宽式的不可满足核实际用到的守卫。
         // 至少要有两条带比较的局部前提，才有按守卫区分相关前提的余地。
         if local.iter().filter(|&&i| nodes[i].comparison).nth(1).is_none() {
@@ -290,7 +291,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 local.iter().copied().filter(|&j| !nodes[j].comparison || general[j] || !separate[j]).collect();
             let active = reachable(&nodes, facts.iter().copied().chain(std::iter::once(i)))?;
             cost = cost.saturating_add(comparisons.iter().filter(|&&j| active[j]).count());
-            if cost >= original_comparisons {
+            if cost >= comparison_budget {
                 return Ok(false);
             }
             let mut terms: Vec<_> = facts.iter().map(|&j| nodes[j].term).collect();

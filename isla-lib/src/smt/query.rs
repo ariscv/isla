@@ -1771,13 +1771,18 @@ mod tests {
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
                 );
-                let before = z3_timeout::test_query_count();
-                assert_eq!(
-                    guard_cut::proves_unsat(&solver, &fragment, &root, comparisons, SourceLoc::unknown()).unwrap(),
-                    expected
-                );
-                if expected {
-                    assert_eq!(z3_timeout::test_query_count() - before, 3);
+                assert_eq!(comparisons, if expected { 6 } else { 7 });
+                // 原始输入只有一个直接的无符号小于等于，其余比较可由预处理产生。
+                // 两种输入统计都必须允许证明同一个已展开的图。
+                for input_count in [comparisons, 1] {
+                    let before = z3_timeout::test_query_count();
+                    assert_eq!(
+                        guard_cut::proves_unsat(&solver, &fragment, &root, input_count, SourceLoc::unknown()).unwrap(),
+                        expected
+                    );
+                    if expected {
+                        assert_eq!(z3_timeout::test_query_count() - before, 3);
+                    }
                 }
             }
         }
