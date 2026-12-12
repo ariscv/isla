@@ -53,8 +53,8 @@ fn version() -> String {
     }
 }
 
-// 由 C 编译器解释 Z3_decl_kind 的显式赋值和隐式递增，避免依赖旧绑定中的枚举值。
-fn generate_z3_decl_kinds(include: Option<&Path>) {
+// 由宿主机 C 编译器解释 Z3_decl_kind 的显式赋值和隐式递增，避免依赖旧绑定中的枚举值。
+fn generate_z3_decl_kinds(include: &Path) {
     use std::{env, fs, path::PathBuf};
 
     println!("cargo:rerun-if-env-changed=CC");
@@ -75,15 +75,13 @@ fn generate_z3_decl_kinds(include: Option<&Path>) {
     }
     program.push_str("return 0;\n}\n");
     fs::write(&source, program).unwrap();
-    let mut cc = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    if let Some(include) = include {
-        for name in ["z3.h", "z3_api.h"] {
-            let header = include.join(name);
-            println!("cargo:rerun-if-changed={}", header.display());
-            assert!(header.is_file(), "找不到 Z3 头文件 {}", header.display());
-        }
-        cc.arg("-I").arg(include);
+    for name in ["z3.h", "z3_api.h"] {
+        let header = include.join(name);
+        println!("cargo:rerun-if-changed={}", header.display());
+        assert!(header.is_file(), "找不到 Z3 头文件 {}", header.display());
     }
+    let mut cc = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    cc.arg("-I").arg(include);
     let status = cc.arg(&source).arg("-o").arg(&probe).status().expect("无法启动 C 编译器");
     assert!(status.success(), "无法从 Z3 头文件读取算子编号");
     let output = Command::new(probe).output().expect("无法执行 Z3 算子编号提取程序");
@@ -105,7 +103,7 @@ fn configure_z3() {
             .join(".local/opt/z3-official-d6c9b4fbb"),
     };
     assert!(prefix.is_absolute(), "Z3 安装前缀必须是绝对路径：{}", prefix.display());
-    generate_z3_decl_kinds(Some(&prefix.join("include")));
+    generate_z3_decl_kinds(&prefix.join("include"));
     let lib_dir = prefix.join("lib");
     let library = lib_dir.join("libz3.so");
     println!("cargo:rerun-if-changed={}", library.display());
@@ -170,19 +168,23 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib={runtime}");
 
     println!("cargo:rerun-if-env-changed=ISLA_Z3_PREFIX");
-    match (std::env::var("HOST").unwrap().as_str(), std::env::var("TARGET").unwrap().as_str()) {
+    let host = std::env::var("HOST").unwrap();
+    let target = std::env::var("TARGET").unwrap();
+    assert_eq!(host, target, "暂不支持交叉编译（HOST={host}，TARGET={target}）");
+    match (host.as_str(), target.as_str()) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
         ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu") => configure_z3(),
         _ => {
-            let prefix = std::env::var_os("ISLA_Z3_PREFIX").map(std::path::PathBuf::from).or_else(|| {
-                (cfg!(all(target_os = "macos", target_arch = "aarch64")) && Path::new("/opt/homebrew/lib").exists())
-                    .then(|| "/opt/homebrew".into())
-            });
-            if let Some(prefix) = &prefix {
-                println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
-            }
-            println!("cargo:rustc-link-search=..");
-            generate_z3_decl_kinds(prefix.as_ref().map(|path| path.join("include")).as_deref());
+            let prefix = std::env::var_os("ISLA_Z3_PREFIX")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    (cfg!(all(target_os = "macos", target_arch = "aarch64")) && Path::new("/opt/homebrew/lib").exists())
+                        .then(|| "/opt/homebrew".into())
+                })
+                .expect("请设置 ISLA_Z3_PREFIX 指向与链接库一致的 Z3 安装前缀");
+            assert!(prefix.is_absolute(), "Z3 安装前缀必须是绝对路径：{}", prefix.display());
+            generate_z3_decl_kinds(&prefix.join("include"));
+            println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
         }
     }
     lalrpop::process_root().unwrap();
