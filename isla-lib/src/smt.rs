@@ -347,6 +347,8 @@ pub(crate) use finite_domain::{FiniteDomain, OperandBounds, ScalarChoice, Scalar
 mod arm_error_proof;
 mod arm_error_replay;
 pub(crate) use arm_error_replay::ArmErrorReplay;
+#[cfg(has_bitwuzla)]
+mod bitwuzla;
 mod loop_observations;
 pub mod no_smt;
 mod query;
@@ -1411,13 +1413,17 @@ unsafe fn z3_global_bool(name: &CStr) -> bool {
     CStr::from_ptr(value) == c"true"
 }
 
-fn z3_global_timeout_ms() -> u32 {
+fn z3_global_uint(name: &CStr) -> u32 {
     let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
     let mut value = ptr::null();
-    let milliseconds = unsafe {
-        assert!(Z3_global_param_get(c"timeout".as_ptr(), &mut value), "Z3 缺少全局 timeout 参数");
-        CStr::from_ptr(value).to_str().unwrap().parse::<u32>().expect("Z3 全局 timeout 必须是毫秒数")
-    };
+    unsafe {
+        assert!(Z3_global_param_get(name.as_ptr(), &mut value), "Z3 缺少全局参数 {name:?}");
+        CStr::from_ptr(value).to_str().unwrap().parse().expect("Z3 全局参数必须是无符号整数")
+    }
+}
+
+fn z3_global_timeout_ms() -> u32 {
+    let milliseconds = z3_global_uint(c"timeout");
     // Z3 用 0 或 u32::MAX 表示无限时。
     if milliseconds == 0 {
         u32::MAX
@@ -1460,8 +1466,10 @@ impl Default for Config {
 impl Config {
     pub fn set_param_value(&mut self, id: &str, value: &str) {
         match id {
-            "rlimit" => self.rlimit = value.parse::<u32>().ok().filter(|limit| *limit != 0),
-            "timeout" => {
+            _ if id.eq_ignore_ascii_case("rlimit") => {
+                self.rlimit = value.parse::<u32>().ok().filter(|limit| *limit != 0)
+            }
+            _ if id.eq_ignore_ascii_case("timeout") => {
                 self.native_timeout = value
                     .parse::<u32>()
                     .ok()
@@ -3468,6 +3476,7 @@ pub fn configure_tastic(tactic: Tactic) {
 }
 
 pub fn configure_solver(tactic: Tactic, backend: Z3Backend) {
+    assert!(backend != Z3Backend::Bitwuzla || Z3Backend::BITWUZLA_AVAILABLE, "当前构建未启用 Bitwuzla");
     let config = SMT_CONFIG.get_or_init(|| {
         let version = z3_version();
         let ctx = Context::new(Config::new());

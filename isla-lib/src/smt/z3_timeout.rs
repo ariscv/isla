@@ -552,10 +552,8 @@ fn timed_call<T>(
 
 fn formula_size(context: Z3_context, solver: Z3_solver, assumptions: usize) -> (u32, usize) {
     unsafe {
-        let vector = z3_sys::Z3_solver_get_assertions(context, solver);
-        z3_sys::Z3_ast_vector_inc_ref(context, vector);
-        let assertions = z3_sys::Z3_ast_vector_size(context, vector);
-        z3_sys::Z3_ast_vector_dec_ref(context, vector);
+        let vector = super::sat::AstVector::retain(context, z3_sys::Z3_solver_get_assertions(context, solver));
+        let assertions = z3_sys::Z3_ast_vector_size(context, vector.1);
         (assertions, assumptions)
     }
 }

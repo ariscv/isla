@@ -24,18 +24,18 @@ extern "C" {
     fn kissat_value(s: Handle, lit: c_int) -> c_int;
 }
 
-#[cfg(all(test, feature = "smt-thread-interrupt"))]
+#[cfg(test)]
 thread_local! {
     pub(super) static TEST_WAIT_FOR_DEADLINE: Cell<bool> = const { Cell::new(false) };
 }
 
-fn interrupted(until: Option<Instant>) -> bool {
+pub(super) fn interrupted(until: Option<Instant>) -> bool {
     stopping() || until.is_some_and(|end| Instant::now() >= end)
 }
 
-unsafe extern "C" fn terminate(state: Handle) -> c_int {
+pub(super) unsafe extern "C" fn terminate(state: Handle) -> c_int {
     let until = *state.cast::<Option<Instant>>();
-    #[cfg(all(test, feature = "smt-thread-interrupt"))]
+    #[cfg(test)]
     if TEST_WAIT_FOR_DEADLINE.replace(false) {
         std::thread::sleep(until.unwrap().saturating_duration_since(Instant::now()));
     }
@@ -90,7 +90,7 @@ impl<'a> Native<'a> {
                     kissat_set_terminate(handle, state, terminate);
                     solver
                 }
-                Z3Backend::Z3 => unreachable!("Z3 使用原生 sat 策略"),
+                Z3Backend::Z3 | Z3Backend::Bitwuzla => unreachable!("该后端不使用 CNF 接口"),
             }
         }
     }
@@ -100,6 +100,43 @@ impl Drop for Native<'_> {
     fn drop(&mut self) {
         unsafe { (self.release)(self.handle) };
     }
+}
+
+pub(super) struct AstVector(Z3_context, pub(super) Z3_ast_vector);
+
+impl AstVector {
+    pub(super) unsafe fn retain(ctx: Z3_context, vector: Z3_ast_vector) -> Self {
+        Z3_ast_vector_inc_ref(ctx, vector);
+        Self(ctx, vector)
+    }
+}
+
+impl Drop for AstVector {
+    fn drop(&mut self) {
+        unsafe { Z3_ast_vector_dec_ref(self.0, self.1) };
+    }
+}
+
+/// 同一个函数声明只安装一个解释。未观察到的入参可取首个结果。
+pub(super) unsafe fn add_entry(
+    z3: Z3_context,
+    model: Z3_model,
+    decl: Z3_func_decl,
+    inputs: &[Ast<'_>],
+    value: &Ast<'_>,
+) {
+    let f = if Z3_model_has_interp(z3, model, decl) {
+        Z3_model_get_func_interp(z3, model, decl)
+    } else {
+        Z3_add_func_interp(z3, model, decl, value.z3_ast)
+    };
+    Z3_func_interp_inc_ref(z3, f);
+    let args = AstVector::retain(z3, Z3_mk_ast_vector(z3));
+    for input in inputs {
+        Z3_ast_vector_push(z3, args.1, input.z3_ast);
+    }
+    Z3_func_interp_add_entry(z3, f, args.1, value.z3_ast);
+    Z3_func_interp_dec_ref(z3, f);
 }
 
 #[cfg(test)]
@@ -243,7 +280,7 @@ impl LimitedApply {
 
 pub(super) struct Lowering<'ctx> {
     pub(super) ctx: &'ctx Context,
-    pipeline: Pipeline,
+    pipeline: Option<Pipeline>,
     backend: Z3Backend,
     seed: Option<u32>,
     pub(super) reason: Cell<&'static str>,
@@ -256,7 +293,12 @@ pub(super) struct Lowering<'ctx> {
 
 impl<'ctx> Lowering<'ctx> {
     // 接收流水线已有的引用。
-    pub(super) unsafe fn new(ctx: &'ctx Context, pipeline: Pipeline, backend: Z3Backend, seed: Option<u32>) -> Self {
+    pub(super) unsafe fn new(
+        ctx: &'ctx Context,
+        pipeline: Option<Pipeline>,
+        backend: Z3Backend,
+        seed: Option<u32>,
+    ) -> Self {
         Self {
             ctx,
             pipeline,
@@ -275,17 +317,20 @@ impl<'ctx> Lowering<'ctx> {
         let ctx = self.ctx.z3_ctx;
         self.model.take();
         self.reason.set("unknown");
+        #[cfg(has_bitwuzla)]
+        if self.backend == Z3Backend::Bitwuzla {
+            return bitwuzla::check(self, solver, assumptions, until, self.seed);
+        }
+        let pipeline = self.pipeline.as_ref().expect("CNF 后端缺少预处理策略").1;
         let goal = Goal::retain(ctx, Z3_mk_goal(ctx, true, false, false));
-        let assertions = Z3_solver_get_assertions(ctx, solver);
-        Z3_ast_vector_inc_ref(ctx, assertions);
-        for i in 0..Z3_ast_vector_size(ctx, assertions) {
+        let assertions = AstVector::retain(ctx, Z3_solver_get_assertions(ctx, solver));
+        for i in 0..Z3_ast_vector_size(ctx, assertions.1) {
             if i % 256 == 0 && interrupted(until) {
-                Z3_ast_vector_dec_ref(ctx, assertions);
                 return Z3_L_UNDEF;
             }
-            Z3_goal_assert(ctx, goal.1, Z3_ast_vector_get(ctx, assertions, i));
+            Z3_goal_assert(ctx, goal.1, Z3_ast_vector_get(ctx, assertions.1, i));
         }
-        Z3_ast_vector_dec_ref(ctx, assertions);
+        drop(assertions);
         for (i, &term) in assumptions.iter().enumerate() {
             if i % 256 == 0 && interrupted(until) {
                 return Z3_L_UNDEF;
@@ -297,7 +342,7 @@ impl<'ctx> Lowering<'ctx> {
         }
         let applied = if let Some(limit) = self.ctx.config.rlimit {
             let before = proof_profile::resource_count(self.ctx, solver).unwrap_or(0);
-            let scope = LimitedApply { ctx, pipeline: self.pipeline.1, goal: goal.1, invoked: false, result: None };
+            let scope = LimitedApply { ctx, pipeline, goal: goal.1, invoked: false, result: None };
             let applied = scope.run(limit);
             if applied.is_none() && !interrupted(until) {
                 let after = proof_profile::resource_count(self.ctx, solver).expect("缺少 Z3 资源计数");
@@ -307,7 +352,7 @@ impl<'ctx> Lowering<'ctx> {
             }
             applied
         } else {
-            Applied::apply(ctx, self.pipeline.1, goal.1)
+            Applied::apply(ctx, pipeline, goal.1)
         };
         let Some(applied) = applied else {
             assert!(interrupted(until), "Z3 降低失败");
@@ -446,7 +491,7 @@ mod tests {
             Z3_goal_assert(z3, goal.1, Z3_mk_or(z3, 1025, args.as_ptr()));
             for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
                 let pipeline = Pipeline::retain(z3, Z3_mk_tactic(z3, c"skip".as_ptr()));
-                let lowering = Lowering::new(&ctx, pipeline, backend, None);
+                let lowering = Lowering::new(&ctx, Some(pipeline), backend, None);
                 let model = Z3_mk_model(z3);
                 Z3_model_inc_ref(z3, model);
                 let model = ModelCopy { ctx: &ctx, model };

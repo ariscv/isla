@@ -1,0 +1,365 @@
+//! 在一次查询内按共享 DAG 直译。所有原生句柄都由当前线程的会话持有。
+mod ffi;
+use self::ffi::*;
+use super::{decl_kind, rewrite, sat, witness_shadow, Ast, Context};
+use ahash::AHashMap;
+use std::ffi::CStr;
+use std::ptr;
+use std::time::Instant;
+use z3_sys::*;
+
+struct Session {
+    tm: *mut Manager,
+    options: *mut Options,
+    solver: *mut ffi::Solver,
+    sorts: AHashMap<Z3_sort, Sort>,
+    functions: AHashMap<Z3_func_decl, Term>,
+    terms: AHashMap<Z3_ast, Term>,
+    applications: Vec<Z3_ast>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe {
+            bitwuzla_delete(self.solver);
+            bitwuzla_options_delete(self.options);
+            // 删除管理器会一并释放所有导出的项和排序。
+            bitwuzla_term_manager_delete(self.tm);
+        }
+    }
+}
+
+pub(super) unsafe fn check(
+    query: &sat::Lowering<'_>,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+    until: Option<Instant>,
+    seed: Option<u32>,
+) -> Z3_lbool {
+    let state = ptr::from_ref(&until).cast_mut().cast();
+    let tm = bitwuzla_term_manager_new();
+    let options = bitwuzla_options_new();
+    bitwuzla_set_option(options, BITWUZLA_OPT_PRODUCE_MODELS, 1);
+    if let Some(seed) = seed {
+        bitwuzla_set_option(options, BITWUZLA_OPT_SEED, u64::from(seed));
+    }
+    let mut session = Session {
+        tm,
+        options,
+        solver: bitwuzla_new(tm, options),
+        sorts: AHashMap::new(),
+        functions: AHashMap::new(),
+        terms: AHashMap::new(),
+        applications: Vec::new(),
+    };
+    // state 的栈槽活到 session 销毁，回调只在本次同步检查中读取它。
+    bitwuzla_set_termination_callback(session.solver, sat::terminate, state);
+    let z3 = query.ctx.z3_ctx;
+    let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
+    let roots = (0..Z3_ast_vector_size(z3, assertions.1))
+        .map(|i| Z3_ast_vector_get(z3, assertions.1, i))
+        .chain(assumptions.iter().copied());
+    let interrupted = || sat::interrupted(until);
+    let mut pending = Vec::new();
+    let mut args = Vec::new();
+    for root in roots {
+        pending.push((root, false));
+        while let Some((node, ready)) = pending.pop() {
+            if interrupted() {
+                return Z3_L_UNDEF;
+            }
+            if session.terms.contains_key(&node) {
+                continue;
+            }
+            let (app, kind) = rewrite::application(z3, node).expect("Bitwuzla 只接受无量词的应用项");
+            let arity = Z3_get_app_num_args(z3, app);
+            if !ready && arity > 0 {
+                pending.push((node, true));
+                for i in (0..arity).rev() {
+                    pending.push((Z3_get_app_arg(z3, app, i), false));
+                }
+                continue;
+            }
+            args.clear();
+            for i in 0..arity {
+                args.push(session.terms[&Z3_get_app_arg(z3, app, i)]);
+            }
+            let term = session.translate(z3, node, Z3_get_app_decl(z3, app), kind, &mut args);
+            session.terms.insert(node, term);
+        }
+        bitwuzla_assert(session.solver, session.terms[&root]);
+    }
+    let result = bitwuzla_check_sat(session.solver);
+    if interrupted() {
+        return Z3_L_UNDEF;
+    }
+    match result {
+        BITWUZLA_UNSAT => Z3_L_FALSE,
+        BITWUZLA_SAT => {
+            let model = Z3_mk_model(z3);
+            Z3_model_inc_ref(z3, model);
+            let owned = witness_shadow::ModelCopy { ctx: query.ctx, model };
+            for &node in &session.applications {
+                if interrupted() {
+                    return Z3_L_UNDEF;
+                }
+                let app = rewrite::ast_as_app_unchecked(z3, node);
+                let decl = Z3_get_app_decl(z3, app);
+                let value = session.value(query.ctx, node);
+                let arity = Z3_get_app_num_args(z3, app);
+                if arity == 0 {
+                    Z3_add_const_interp(z3, model, decl, value.z3_ast);
+                } else {
+                    let inputs: Vec<_> =
+                        (0..arity).map(|i| session.value(query.ctx, Z3_get_app_arg(z3, app, i))).collect();
+                    sat::add_entry(z3, model, decl, &inputs, &value);
+                }
+            }
+            query.model.replace(Some(owned));
+            Z3_L_TRUE
+        }
+        BITWUZLA_UNKNOWN => panic!("Bitwuzla 在没有停止信号或超时的情况下返回 UNKNOWN"),
+        other => panic!("Bitwuzla 返回非法状态 {other}"),
+    }
+}
+
+impl Session {
+    unsafe fn sort(&mut self, z3: Z3_context, sort: Z3_sort) -> Sort {
+        if let Some(&value) = self.sorts.get(&sort) {
+            return value;
+        }
+        let value = match Z3_get_sort_kind(z3, sort) {
+            SortKind::Bool => bitwuzla_mk_bool_sort(self.tm),
+            SortKind::BV => bitwuzla_mk_bv_sort(self.tm, Z3_get_bv_sort_size(z3, sort).into()),
+            SortKind::Array => {
+                assert_eq!(rewrite::Z3_get_array_arity(z3, sort), 1, "Bitwuzla 仅支持一维数组");
+                bitwuzla_mk_array_sort(
+                    self.tm,
+                    self.sort(z3, Z3_get_array_sort_domain(z3, sort)),
+                    self.sort(z3, Z3_get_array_sort_range(z3, sort)),
+                )
+            }
+            other => panic!("Bitwuzla 收到未降低的排序 {other:?}"),
+        };
+        self.sorts.insert(sort, value);
+        value
+    }
+
+    unsafe fn value<'ctx>(&self, ctx: &'ctx Context, node: Z3_ast) -> Ast<'ctx> {
+        let z3 = ctx.z3_ctx;
+        let sort = Z3_get_sort(z3, node);
+        let mut term = bitwuzla_get_value(self.solver, self.terms[&node]);
+        let scalar = |sort, term| match Z3_get_sort_kind(z3, sort) {
+            SortKind::Bool => Ast::mk_bool(ctx, bitwuzla_term_value_get_bool(term)),
+            SortKind::BV => {
+                witness_shadow::owned_ast(ctx, Z3_mk_numeral(z3, bitwuzla_term_value_get_str_fmt(term, 10), sort))
+            }
+            other => panic!("Bitwuzla 模型中意外的标量排序 {other:?}"),
+        };
+        if Z3_get_sort_kind(z3, sort) != SortKind::Array {
+            return scalar(sort, term);
+        }
+        // 读取完整的常量数组及写链，保留数组等式和未显式读取位置的默认值。
+        let domain = Z3_get_array_sort_domain(z3, sort);
+        let range = Z3_get_array_sort_range(z3, sort);
+        let mut stores = Vec::new();
+        let mut value = loop {
+            let mut count = 0;
+            let children = bitwuzla_term_get_children(term, &mut count);
+            match bitwuzla_term_get_kind(term) {
+                BITWUZLA_KIND_CONST_ARRAY => {
+                    assert_eq!(count, 1);
+                    let default = scalar(range, *children);
+                    break witness_shadow::owned_ast(ctx, Z3_mk_const_array(z3, domain, default.z3_ast));
+                }
+                BITWUZLA_KIND_ARRAY_STORE => {
+                    assert_eq!(count, 3);
+                    stores.push((*children.add(1), *children.add(2)));
+                    term = *children;
+                }
+                other => panic!("Bitwuzla 数组解释中意外的算子 {other}"),
+            }
+        };
+        for (index, element) in stores.into_iter().rev() {
+            value = value.mk_store(&scalar(domain, index), &scalar(range, element));
+        }
+        value
+    }
+
+    unsafe fn translate(
+        &mut self,
+        z3: Z3_context,
+        node: Z3_ast,
+        decl: Z3_func_decl,
+        kind: u32,
+        args: &mut Vec<Term>,
+    ) -> Term {
+        let tm = self.tm;
+        let op = |kind, args: &[Term], indices: &[u64]| {
+            bitwuzla_mk_term_indexed(
+                tm,
+                kind,
+                args.len().try_into().unwrap(),
+                args.as_ptr(),
+                indices.len().try_into().unwrap(),
+                indices.as_ptr(),
+            )
+        };
+        let index = |i| u64::try_from(Z3_get_decl_int_parameter(z3, decl, i)).unwrap();
+        let bit = |value| bitwuzla_mk_bv_value_uint64(tm, bitwuzla_mk_bv_sort(tm, 1), value);
+        let target = match kind {
+            decl_kind::TRUE => return bitwuzla_mk_true(tm),
+            decl_kind::FALSE => return bitwuzla_mk_false(tm),
+            decl_kind::BIT0 => return bit(0),
+            decl_kind::BIT1 => return bit(1),
+            decl_kind::BNUM => {
+                let source = Z3_get_sort(z3, node);
+                let sort = self.sort(z3, source);
+                if Z3_get_bv_sort_size(z3, source) <= 64 {
+                    let mut value = 0;
+                    assert!(Z3_get_numeral_uint64(z3, node, &mut value), "至多 64 位的位向量字面量必须能转换为 u64");
+                    return bitwuzla_mk_bv_value_uint64(tm, sort, value);
+                }
+                return bitwuzla_mk_bv_value(tm, sort, Z3_get_numeral_string(z3, node), 10);
+            }
+            decl_kind::CONST_ARRAY => {
+                return bitwuzla_mk_const_array(tm, self.sort(z3, Z3_get_sort(z3, node)), args[0])
+            }
+            decl_kind::UNINTERPRETED => {
+                self.applications.push(node);
+                let symbol = if let Some(&term) = self.functions.get(&decl) {
+                    term
+                } else {
+                    let mut sort = self.sort(z3, Z3_get_sort(z3, node));
+                    if !args.is_empty() {
+                        let domain: Vec<_> = (0..Z3_get_domain_size(z3, decl))
+                            .map(|i| self.sort(z3, Z3_get_domain(z3, decl, i)))
+                            .collect();
+                        sort = bitwuzla_mk_fun_sort(tm, domain.len() as u64, domain.as_ptr(), sort);
+                    }
+                    // 声明身份由指针区分，整数符号、同名重载和新鲜常量均不依赖打印名。
+                    let term = bitwuzla_mk_const(tm, sort, ptr::null());
+                    self.functions.insert(decl, term);
+                    term
+                };
+                if args.is_empty() {
+                    return symbol;
+                }
+                args.insert(0, symbol);
+                BITWUZLA_KIND_APPLY
+            }
+            decl_kind::AND => BITWUZLA_KIND_AND,
+            decl_kind::OR => BITWUZLA_KIND_OR,
+            decl_kind::XOR | decl_kind::XOR3 => BITWUZLA_KIND_XOR,
+            decl_kind::NOT => BITWUZLA_KIND_NOT,
+            decl_kind::IMPLIES => BITWUZLA_KIND_IMPLIES,
+            decl_kind::IFF => BITWUZLA_KIND_IFF,
+            decl_kind::EQ => BITWUZLA_KIND_EQUAL,
+            decl_kind::DISTINCT if args.len() <= 1 => return bitwuzla_mk_true(tm),
+            decl_kind::DISTINCT => BITWUZLA_KIND_DISTINCT,
+            decl_kind::ITE => BITWUZLA_KIND_ITE,
+            decl_kind::SELECT => BITWUZLA_KIND_ARRAY_SELECT,
+            decl_kind::STORE => BITWUZLA_KIND_ARRAY_STORE,
+            decl_kind::BNEG => BITWUZLA_KIND_BV_NEG,
+            decl_kind::BADD => BITWUZLA_KIND_BV_ADD,
+            decl_kind::BSUB => BITWUZLA_KIND_BV_SUB,
+            decl_kind::BMUL => BITWUZLA_KIND_BV_MUL,
+            decl_kind::BSDIV | decl_kind::BSDIV_I => BITWUZLA_KIND_BV_SDIV,
+            decl_kind::BUDIV | decl_kind::BUDIV_I => BITWUZLA_KIND_BV_UDIV,
+            decl_kind::BSREM | decl_kind::BSREM_I => BITWUZLA_KIND_BV_SREM,
+            decl_kind::BUREM | decl_kind::BUREM_I => BITWUZLA_KIND_BV_UREM,
+            decl_kind::BSMOD | decl_kind::BSMOD_I => BITWUZLA_KIND_BV_SMOD,
+            decl_kind::ULEQ => BITWUZLA_KIND_BV_ULE,
+            decl_kind::SLEQ => BITWUZLA_KIND_BV_SLE,
+            decl_kind::UGEQ => BITWUZLA_KIND_BV_UGE,
+            decl_kind::SGEQ => BITWUZLA_KIND_BV_SGE,
+            decl_kind::ULT => BITWUZLA_KIND_BV_ULT,
+            decl_kind::SLT => BITWUZLA_KIND_BV_SLT,
+            decl_kind::UGT => BITWUZLA_KIND_BV_UGT,
+            decl_kind::SGT => BITWUZLA_KIND_BV_SGT,
+            decl_kind::BAND => BITWUZLA_KIND_BV_AND,
+            decl_kind::BOR => BITWUZLA_KIND_BV_OR,
+            decl_kind::BNOT => BITWUZLA_KIND_BV_NOT,
+            decl_kind::BXOR => BITWUZLA_KIND_BV_XOR,
+            decl_kind::BNAND => BITWUZLA_KIND_BV_NAND,
+            decl_kind::BNOR => BITWUZLA_KIND_BV_NOR,
+            decl_kind::BXNOR => BITWUZLA_KIND_BV_XNOR,
+            decl_kind::CONCAT => BITWUZLA_KIND_BV_CONCAT,
+            decl_kind::BREDOR => BITWUZLA_KIND_BV_REDOR,
+            decl_kind::BREDAND => BITWUZLA_KIND_BV_REDAND,
+            decl_kind::BCOMP => BITWUZLA_KIND_BV_COMP,
+            decl_kind::BSHL => BITWUZLA_KIND_BV_SHL,
+            decl_kind::BLSHR => BITWUZLA_KIND_BV_SHR,
+            decl_kind::BASHR => BITWUZLA_KIND_BV_ASHR,
+            decl_kind::EXT_ROTATE_LEFT => BITWUZLA_KIND_BV_ROL,
+            decl_kind::EXT_ROTATE_RIGHT => BITWUZLA_KIND_BV_ROR,
+            decl_kind::EXTRACT => return op(BITWUZLA_KIND_BV_EXTRACT, args, &[index(0), index(1)]),
+            decl_kind::SIGN_EXT => return op(BITWUZLA_KIND_BV_SIGN_EXTEND, args, &[index(0)]),
+            decl_kind::ZERO_EXT => return op(BITWUZLA_KIND_BV_ZERO_EXTEND, args, &[index(0)]),
+            decl_kind::REPEAT => return op(BITWUZLA_KIND_BV_REPEAT, args, &[index(0)]),
+            decl_kind::ROTATE_LEFT => return op(BITWUZLA_KIND_BV_ROLI, args, &[index(0)]),
+            decl_kind::ROTATE_RIGHT => return op(BITWUZLA_KIND_BV_RORI, args, &[index(0)]),
+            decl_kind::BIT2BOOL => {
+                let extracted = op(BITWUZLA_KIND_BV_EXTRACT, args, &[index(0), index(0)]);
+                return op(BITWUZLA_KIND_EQUAL, &[extracted, bit(1)], &[]);
+            }
+            decl_kind::MKBV => {
+                let bits: Vec<_> =
+                    args.iter().rev().map(|&b| op(BITWUZLA_KIND_ITE, &[b, bit(1), bit(0)], &[])).collect();
+                return if bits.len() == 1 { bits[0] } else { op(BITWUZLA_KIND_BV_CONCAT, &bits, &[]) };
+            }
+            decl_kind::CARRY => {
+                let pairs = [(0, 1), (0, 2), (1, 2)].map(|(i, j)| op(BITWUZLA_KIND_AND, &[args[i], args[j]], &[]));
+                return op(BITWUZLA_KIND_OR, &pairs, &[]);
+            }
+            decl_kind::BUMUL_NO_OVFL => {
+                return op(BITWUZLA_KIND_NOT, &[op(BITWUZLA_KIND_BV_UMUL_OVERFLOW, args, &[])], &[])
+            }
+            decl_kind::BSMUL_NO_OVFL | decl_kind::BSMUL_NO_UDFL => {
+                // 有符号上溢和下溢是两个独立谓词。在双倍位宽下分别与上下界比较。
+                let width = u64::from(Z3_get_bv_sort_size(z3, Z3_get_domain(z3, decl, 0)));
+                let extend = |arg| op(BITWUZLA_KIND_BV_SIGN_EXTEND, &[arg], &[width]);
+                let product = op(BITWUZLA_KIND_BV_MUL, &[extend(args[0]), extend(args[1])], &[]);
+                let min = bitwuzla_mk_bv_min_signed(tm, bitwuzla_mk_bv_sort(tm, width));
+                return if kind == decl_kind::BSMUL_NO_OVFL {
+                    op(BITWUZLA_KIND_BV_SLE, &[product, extend(op(BITWUZLA_KIND_BV_NOT, &[min], &[]))], &[])
+                } else {
+                    op(BITWUZLA_KIND_BV_SGE, &[product, extend(min)], &[])
+                };
+            }
+            _ => panic!("Bitwuzla 不支持 Z3 算子 {kind}，声明 {:?}", CStr::from_ptr(Z3_func_decl_to_string(z3, decl))),
+        };
+        if args.len() <= 1 && matches!(kind, decl_kind::AND | decl_kind::OR | decl_kind::XOR) {
+            return args.first().copied().unwrap_or_else(|| {
+                if kind == decl_kind::AND {
+                    bitwuzla_mk_true(tm)
+                } else {
+                    bitwuzla_mk_false(tm)
+                }
+            });
+        }
+        op(target, args, &[])
+    }
+}
+
+#[test]
+fn bitwuzla_probe_ignores_shadow_headers() {
+    use std::{fs, path::Path, process::Command};
+    let out = Path::new(env!("OUT_DIR"));
+    let shadow = std::env::temp_dir().join(format!("isla-shadow-{}", std::process::id()));
+    fs::create_dir_all(shadow.join("bitwuzla/c")).unwrap();
+    for header in ["c/bitwuzla.h", "enums.h", "option.h", "result.h"] {
+        fs::write(shadow.join("bitwuzla").join(header), "#error wrong_header\n").unwrap();
+    }
+    let status = Command::new(option_env!("CC").unwrap_or("cc"))
+        .arg("-fsyntax-only")
+        .arg("-I")
+        .arg(out.join("bitwuzla-include"))
+        .arg("-I")
+        .arg(&shadow)
+        .arg(out.join("bitwuzla_constants.c"))
+        .status()
+        .unwrap();
+    fs::remove_dir_all(shadow).unwrap();
+    assert_eq!(status.code(), Some(0));
+}
