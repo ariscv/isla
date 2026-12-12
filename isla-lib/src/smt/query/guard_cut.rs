@@ -10,23 +10,19 @@ pub(super) unsafe fn preprocess<'ctx>(
 ) -> Result<Ast<'ctx>, SmtError> {
     let z3 = ctx.z3_ctx;
     let narrowed = rewrite::narrow::lower_with_prefix(ctx, terms, std::iter::empty());
-    let goal = Z3_mk_goal(z3, false, false, false);
-    Z3_goal_inc_ref(z3, goal);
+    let goal = sat::Goal::retain(z3, Z3_mk_goal(z3, false, false, false));
     for (i, &term) in terms.iter().enumerate() {
         if stopping() {
-            Z3_goal_dec_ref(z3, goal);
             return Err(SmtError::ProgramStopped);
         }
-        Z3_goal_assert(z3, goal, narrowed.as_ref().map_or(term, |v| v[i].z3_ast));
+        Z3_goal_assert(z3, goal.1, narrowed.as_ref().map_or(term, |v| v[i].z3_ast));
     }
     let steps = sat_lowering_tactic_names(SMT_CONFIG.get().unwrap().backend)
         .into_iter()
         .take_while(|&name| name != c"bvarray2uf");
     let tactic = sat_pipeline(z3, fragment.ackermann_pairs, steps);
-    let result = z3_timeout::preprocess(z3, terms, || sat::Applied::apply(z3, tactic, goal));
-    Z3_tactic_dec_ref(z3, tactic);
-    Z3_goal_dec_ref(z3, goal);
-    let result = result?.expect("等式预处理必须产生子目标");
+    let result = z3_timeout::preprocess(ctx, terms, || sat::Applied::apply(z3, tactic.1, goal.1))?
+        .expect("等式预处理必须产生子目标");
     assert_eq!(Z3_apply_result_get_num_subgoals(z3, result.1), 1);
     let normalized = Z3_apply_result_get_subgoal(z3, result.1, 0);
     assert_eq!(Z3_goal_precision(z3, normalized), GoalPrec::Precise);
@@ -270,7 +266,18 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
             return Ok(false);
         }
-        let core = assumption_core(z3, probe.z3_solver);
+        let started = Instant::now();
+        let core = z3_timeout::assumption_core(z3, probe.z3_solver, &assumptions, info).map_err(|error| {
+            z3_timeout::probe_error(
+                SmtOperation::CheckSatAssuming,
+                info,
+                z3,
+                probe.z3_solver,
+                &assumptions,
+                started.elapsed(),
+                error,
+            )
+        })?;
         let required: Vec<_> =
             guards.into_iter().zip(assumptions).filter_map(|(i, atom)| core.contains(&atom).then_some(i)).collect();
         assert_eq!(required.len(), core.len(), "不可满足核只能包含本次的守卫假设");

@@ -17,7 +17,7 @@ fn counted_scan_rechecks_entry_reads_after_a_back_edge() {
         kind: RegionKind::Reconvergent,
         local_variables: Default::default(),
     };
-    assert!(!local_computation(&frame, &region, &shared), "回边会再次求值未列入区域节点的入口守卫");
+    assert!(!local_computation(&frame, &region, &shared, None), "回边会再次求值未列入区域节点的入口守卫");
 }
 
 #[test]
@@ -1033,4 +1033,58 @@ fn indexed_iterations_share_prefix_for_each_concrete_start() {
         assert_eq!(iteration_jump(&mut arm), Some(true));
     }
     solver.rollback_transaction(tx);
+}
+
+#[test]
+fn deferred_exit_checks_the_actual_bindings_and_partial_operations() {
+    let info = SourceLoc::unknown();
+    let condition = Exp::Id(Name::from_u32(1800));
+    let slot = Name::from_u32(1801);
+    let arg = Name::from_u32(1802);
+    for (source, initialized, expected) in [
+        (Exp::Id(slot), true, false),
+        (Exp::Id(arg), false, false),
+        (Exp::Id(arg), true, true),
+        (Exp::Undefined(Ty::I128), true, false),
+    ] {
+        let mut shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+        shared.registers.insert(slot, Ty::I128);
+        let code = [
+            Instr::Jump(condition.clone(), 3, info),
+            Instr::Decl(slot, Ty::I128, info),
+            Instr::Goto(4),
+            Instr::Copy(Loc::Id(RETURN), source, info),
+            Instr::End,
+        ];
+        let mut frame = LocalFrame::new(Name::from_u32(100), &[(arg, &Ty::I128)], &Ty::I128, None, &code);
+        if initialized {
+            frame.vars_mut().insert(arg, UVal::Init(Val::I128(1)));
+        }
+        let region = Region {
+            branch_pc: 0,
+            has_back_edge: false,
+            join: RegionPoint::Instruction(4),
+            nodes: [1, 2, 3].into_iter().collect(),
+            kind: RegionKind::Reconvergent,
+            local_variables: Default::default(),
+        };
+        assert_eq!(local_computation(&frame, &region, &shared, None), expected);
+    }
+    for op in [
+        Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["pow2"], Exp::I128(-1), info),
+        Instr::PrimopBinary(Loc::Id(RETURN), primop::binary_primops()["tdiv_int"], Exp::I128(1), Exp::I128(0), info),
+    ] {
+        let shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+        let code = [Instr::Jump(condition.clone(), 2, info), op, Instr::End];
+        let frame = LocalFrame::new(Name::from_u32(100), &[], &Ty::I128, None, &code);
+        let region = Region {
+            branch_pc: 0,
+            has_back_edge: false,
+            join: RegionPoint::Instruction(2),
+            nodes: [1].into_iter().collect(),
+            kind: RegionKind::Reconvergent,
+            local_variables: Default::default(),
+        };
+        assert!(!local_computation(&frame, &region, &shared, None));
+    }
 }

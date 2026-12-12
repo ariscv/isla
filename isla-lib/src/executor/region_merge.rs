@@ -903,9 +903,7 @@ fn static_call_rejection<B: BV>(
 fn pure_callee<B: BV>(frame: &LocalFrame<B>, shared: &SharedState<B>) -> bool {
     frame.region_execution.as_ref().is_some_and(|parent| parent.entry_depth < frame.backtrace.len())
         && matches!(shared.functions.get(&frame.function_name), Some((_, Ty::Bool | Ty::Enum(_), _)))
-        && shared.effect_summaries().get(&frame.function_name).is_some_and(|summary| {
-            summary.normal_body && summary.effect == primop::Effect::Pure && summary.rejection.is_none()
-        })
+        && shared.effect_summaries().get(&frame.function_name).is_some_and(FunctionEffect::can_defer)
         && !frame.instrs.iter().any(|instr| matches!(instr, Instr::Call(..)))
 }
 

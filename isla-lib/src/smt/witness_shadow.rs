@@ -2888,21 +2888,31 @@ fn shadow_enabled() -> bool {
 fn local_shadow_enabled() -> bool {
     crate::config::RegionOptions::current().witness_local_shadow
 }
-struct LocalSolver<'ctx> {
-    ctx: &'ctx Context,
-    solver: Z3_solver,
+pub(super) struct LocalSolver<'ctx> {
+    pub(super) ctx: &'ctx Context,
+    pub(super) solver: Z3_solver,
 }
 impl Drop for LocalSolver<'_> {
     fn drop(&mut self) {
         unsafe {
             Z3_solver_dec_ref(self.ctx.z3_ctx, self.solver);
         }
+        #[cfg(test)]
+        sat::TEST_RELEASES.with_borrow_mut(|counts| counts.solvers += 1);
     }
 }
 pub(super) struct ModelCopy<'ctx> {
     pub(super) ctx: &'ctx Context,
     pub(super) model: Z3_model,
 }
+impl<'ctx> ModelCopy<'ctx> {
+    unsafe fn retain(ctx: &'ctx Context, model: Z3_model) -> Self {
+        assert!(!model.is_null(), "可满足的查询必须提供求解模型");
+        Z3_model_inc_ref(ctx.z3_ctx, model);
+        Self { ctx, model }
+    }
+}
+
 impl Drop for ModelCopy<'_> {
     fn drop(&mut self) {
         if !self.model.is_null() {
@@ -2913,6 +2923,9 @@ impl Drop for ModelCopy<'_> {
     }
 }
 unsafe fn copy_model(ctx: &Context, source: Z3_model) -> ModelCopy<'_> {
+    // Z3_mk_model 会使 Z3_solver_get_model 返回的借用句柄失效。
+    let retained = ModelCopy::retain(ctx, source);
+    let source = retained.model;
     let z3 = ctx.z3_ctx;
     let model = Z3_mk_model(z3);
     Z3_model_inc_ref(z3, model);
@@ -2983,9 +2996,7 @@ unsafe fn copy_query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
 
 unsafe fn query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
     let model = Z3_solver_get_model(ctx.z3_ctx, query);
-    assert!(!model.is_null(), "可满足的查询必须提供求解模型");
-    Z3_model_inc_ref(ctx.z3_ctx, model);
-    ModelCopy { ctx, model }
+    ModelCopy::retain(ctx, model)
 }
 
 unsafe fn evaluate_ast(ctx: &Context, model: Z3_model, ast: Z3_ast, completion: bool) -> Option<Z3_ast> {

@@ -748,3 +748,56 @@ fn guarded_recursion_shares_table_reads() {
         }
     });
 }
+
+fn dead_leaf_paths(dead: impl FnOnce(Name) -> Program) -> (Vec<Path>, Vec<Path>) {
+    let mut shared = empty_shared_state();
+    let [leaf, x, reg] = ["zdead_leaf", "zx", "zshadow"].map(|name| shared.symtab.intern(name));
+    shared.registers.insert(reg, Ty::Bool);
+    let mut body = dead(reg);
+    let live = body.len() + 2;
+    body.insert(0, Instr::Jump(Exp::Id(x), live, location(54)));
+    body.push(Instr::Goto(live + 2));
+    body.extend([Instr::Decl(reg, Ty::Bool, info()), copy_return(Exp::Bool(true)), Instr::End]);
+    shared.functions.insert(leaf, (vec![(x, &Ty::Bool)], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+    let program = vec![
+        Instr::Jump(input(0), 3, location(53)),
+        copy_return(Exp::Bool(false)),
+        Instr::Goto(4),
+        call(leaf, vec![input(0)]),
+        Instr::End,
+    ];
+    let run = |merge| {
+        paths_with_state(
+            program.clone(),
+            &shared,
+            1,
+            ExecutionLimits::default().with_path_merging(merge),
+            crate::memory::Memory::new(),
+            |frame| frame.regs_mut().assign(reg, Val::Bool(false), &shared),
+        )
+    };
+    let off = run(false);
+    let on = run(true);
+    assert_eq!(equivalent_paths(&off, &on, 1, true), (2, 1));
+    (off, on)
+}
+
+#[test]
+fn dead_leaf_never_evaluates_negative_pow2() {
+    let tmp = test_name(1870);
+    dead_leaf_paths(|_| {
+        vec![
+            Instr::Decl(tmp, Ty::I128, info()),
+            Instr::PrimopUnary(Loc::Id(tmp), primop::unary_primops()["pow2"], Exp::I128(-1), info()),
+            copy_return(Exp::Bool(false)),
+        ]
+    });
+}
+
+#[test]
+fn dead_leaf_cannot_borrow_a_sibling_declaration_to_hide_a_register_read() {
+    let (off, on) = dead_leaf_paths(|reg| vec![copy_return(Exp::Id(reg))]);
+    for paths in [off, on] {
+        assert_eq!(paths.iter().flat_map(|p| &p.events).filter(|e| matches!(e, Event::ReadReg(..))).count(), 0);
+    }
+}

@@ -650,38 +650,27 @@ pub(super) unsafe fn visit_flattened_connective(
     (!stopping()).then_some(())
 }
 
-unsafe fn sat_pipeline(ctx: Z3_context, pairs: u64, steps: impl IntoIterator<Item = &'static CStr>) -> Z3_tactic {
-    let mut pipeline = Z3_mk_tactic(ctx, c"simplify".as_ptr());
-    Z3_tactic_inc_ref(ctx, pipeline);
+unsafe fn sat_pipeline(ctx: Z3_context, pairs: u64, steps: impl IntoIterator<Item = &'static CStr>) -> sat::Pipeline {
+    use sat::Pipeline;
+    let mut pipeline = Pipeline::retain(ctx, Z3_mk_tactic(ctx, c"simplify".as_ptr()));
     for name in steps {
-        let mut step = Z3_mk_tactic(ctx, name.as_ptr());
-        Z3_tactic_inc_ref(ctx, step);
+        let mut step = Pipeline::retain(ctx, Z3_mk_tactic(ctx, name.as_ptr()));
         if name == c"simplify" {
             let params = Z3_mk_params(ctx);
             Z3_params_inc_ref(ctx, params);
             Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, c"blast_distinct".as_ptr()), true);
-            let configured = Z3_tactic_using_params(ctx, step, params);
-            Z3_tactic_inc_ref(ctx, configured);
+            step = Pipeline::retain(ctx, Z3_tactic_using_params(ctx, step.1, params));
             Z3_params_dec_ref(ctx, params);
-            Z3_tactic_dec_ref(ctx, step);
-            step = configured;
         } else if name == c"ackermannize_bv" {
             // Z3 将 0 视为跳过 Ackermann 化，单次数组读也需要转换。
             let limit = u32::try_from(pairs.max(1)).expect("数组读配对数超出 Z3 参数的表示范围");
             let params = Z3_mk_params(ctx);
             Z3_params_inc_ref(ctx, params);
             Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, c"div0_ackermann_limit".as_ptr()), limit);
-            let configured = Z3_tactic_using_params(ctx, step, params);
-            Z3_tactic_inc_ref(ctx, configured);
+            step = Pipeline::retain(ctx, Z3_tactic_using_params(ctx, step.1, params));
             Z3_params_dec_ref(ctx, params);
-            Z3_tactic_dec_ref(ctx, step);
-            step = configured;
         }
-        let combined = Z3_tactic_and_then(ctx, pipeline, step);
-        Z3_tactic_inc_ref(ctx, combined);
-        Z3_tactic_dec_ref(ctx, step);
-        Z3_tactic_dec_ref(ctx, pipeline);
-        pipeline = combined;
+        pipeline = Pipeline::retain(ctx, Z3_tactic_and_then(ctx, pipeline.1, step.1));
     }
     pipeline
 }
@@ -755,15 +744,6 @@ pub(super) struct QuerySolver<'ctx> {
     independent: bool,
     lowering: Option<sat::Lowering<'ctx>>,
     sat_model: Option<SatLoweringModel<'ctx>>,
-}
-
-/// 假设由调用方保活。只读取最近一次临时假设检查得到的不可满足核。
-pub(super) unsafe fn assumption_core(z3: Z3_context, solver: Z3_solver) -> ahash::AHashSet<Z3_ast> {
-    let vector = Z3_solver_get_unsat_core(z3, solver);
-    Z3_ast_vector_inc_ref(z3, vector);
-    let set = (0..Z3_ast_vector_size(z3, vector)).map(|i| Z3_ast_vector_get(z3, vector, i)).collect();
-    Z3_ast_vector_dec_ref(z3, vector);
-    set
 }
 
 pub(super) enum FlatQuery<'ctx> {
@@ -880,9 +860,8 @@ impl<'ctx> QuerySolver<'ctx> {
         let z3 = ctx.z3_ctx;
         let pipeline = sat_pipeline(z3, pairs, sat_lowering_tactic_names(backend));
         let (z3_solver, lowering) = if backend == Z3Backend::Z3 {
-            let solver = Z3_mk_solver_from_tactic(z3, pipeline);
+            let solver = Z3_mk_solver_from_tactic(z3, pipeline.1);
             Z3_solver_inc_ref(z3, solver);
-            Z3_tactic_dec_ref(z3, pipeline);
             set_z3_solver_seed(z3, solver, seed.map(|seed| (SMT_CONFIG.get().unwrap().seed_param, seed)));
             (solver, None)
         } else {
@@ -1546,7 +1525,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::ir::Name;
@@ -1959,7 +1938,7 @@ mod tests {
         }
     }
 
-    fn backend_child(name: &str) -> bool {
+    pub(in crate::smt) fn backend_child(name: &str) -> bool {
         let Ok(backend) = std::env::var("ISLA_TEST_BACKEND") else {
             for backend in ["cadical", "kissat", "z3"] {
                 assert!(std::process::Command::new(std::env::current_exe().unwrap())
@@ -1973,6 +1952,93 @@ mod tests {
         };
         configure_solver(Tactic::Default, backend.parse().unwrap());
         true
+    }
+
+    #[test]
+    fn guard_cut_assumption_core_is_complete_or_interrupted() {
+        if !backend_child("smt::query::tests::guard_cut_assumption_core_is_complete_or_interrupted") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let [a, b, c] = std::array::from_fn(|_| {
+            let symbol = solver.declare_const(smtlib::Ty::Bool, info);
+            solver.translate_exp(&smtlib::Exp::Var(symbol))
+        });
+        let premise = a.mk_and(&b).mk_not();
+        let query = solver.query_from_assertions(&[premise.z3_ast]);
+        let assumptions = [a.z3_ast, b.z3_ast, c.z3_ast];
+        assert_eq!(query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions), Ok(Z3_L_FALSE));
+        let core = || z3_timeout::assumption_core(ctx.z3_ctx, query.z3_solver, &assumptions, info);
+        let expected = ahash::AHashSet::from_iter([a.z3_ast, b.z3_ast]);
+        assert_eq!(core().unwrap(), expected);
+        for checks in [0, 2] {
+            program_control::stop_after_checks(checks, || assert_eq!(core(), Err(Z3TimeoutError::ProgramStopped)));
+        }
+        #[cfg(feature = "smt-thread-interrupt")]
+        for limit in [Duration::ZERO, Duration::from_millis(100)] {
+            z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(!limit.is_zero());
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), limit, info);
+            let result = z3_timeout::with_query_deadline(deadline, core);
+            assert_eq!(result, Err(Z3TimeoutError::Interrupted(limit)));
+            assert!(!z3_timeout::TEST_WAIT_FOR_WATCHDOG.get());
+        }
+        assert_eq!(query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions), Ok(Z3_L_FALSE));
+        assert_eq!(core().unwrap(), expected);
+    }
+
+    #[test]
+    fn guard_cut_keeps_the_source_model_alive_while_copying() {
+        if !backend_child("smt::query::tests::guard_cut_keeps_the_source_model_alive_while_copying") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        unsafe {
+            let solver = Solver::<B64>::new(&ctx);
+            let premise = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #x17))");
+            let query = lower_assertion(&solver, &premise);
+            assert_eq!(query.check_probe(SmtOperation::CheckSat, info, &[]), Ok(Z3_L_TRUE));
+            let formulas = [premise.clone(), premise.mk_not()];
+            assert_eq!(witness_shadow::verify_model_formulas(&ctx, query.model(), &formulas), [true, false]);
+        }
+    }
+
+    #[cfg(feature = "smt-thread-interrupt")]
+    #[test]
+    fn guard_cut_preprocess_releases_handles_on_timeout_panic() {
+        use super::super::timeout_report::*;
+        if !backend_child("smt::query::tests::guard_cut_preprocess_releases_handles_on_timeout_panic") {
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!("isla-guard-panic-{}", std::process::id()));
+        configure_smt_timeout_dump(SmtTimeoutDumpConfig { directory: directory.clone(), ..Default::default() });
+        let ctx = Context::new(Config::new());
+        let term = Ast::mk_bool(&ctx, false);
+        let terms = [term.z3_ast];
+        unsafe {
+            let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
+            let run = || guard_cut::preprocess(&ctx, &fragment, &terms);
+            sat::TEST_RELEASES.set(Default::default());
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::ZERO, SourceLoc::unknown());
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                z3_timeout::with_query_deadline(deadline, || {
+                    let _ = run();
+                });
+            }))
+            .unwrap_err();
+            assert!(panic.downcast_ref::<String>().unwrap().starts_with(SMT_TIMEOUT_PANIC_PREFIX));
+            // 初始策略和两个步骤各自构造的单步与组合策略都必须释放。
+            assert_eq!(sat::TEST_RELEASES.take(), sat::Releases { goals: 1, tactics: 5, results: 0, solvers: 1 });
+            assert_eq!(run().unwrap().get_bool_value(), Some(false));
+            assert_eq!(sat::TEST_RELEASES.take(), sat::Releases { goals: 1, tactics: 5, results: 1, solvers: 0 });
+        }
+        let files: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|f| f.unwrap().path()).collect();
+        assert_eq!(files.len(), 1);
+        let dump = CString::new(std::fs::read(&files[0]).unwrap()).unwrap();
+        assert_eq!(unsafe { parse_assertion(&ctx, &dump) }.get_bool_value(), Some(false));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
