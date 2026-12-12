@@ -15,6 +15,8 @@ thread_local! {
 #[derive(Clone, Debug)]
 pub(crate) struct FunctionEffect {
     pub effect: Effect,
+    /// 可推迟内部查询的函数只能正常返回。直接递归的递减性由调用点另证。
+    pub(super) normal_body: bool,
     pub non_returning: bool,
     pub(super) reads_tracked: bool,
     pub(super) rejection: Option<CachedReject>,
@@ -23,12 +25,14 @@ pub(crate) struct FunctionEffect {
 impl FunctionEffect {
     fn join(&mut self, other: Self) -> bool {
         let changed = other.effect > self.effect
+            || (self.normal_body && !other.normal_body)
             || (self.rejection.is_none() && other.rejection.is_some())
             || (self.reads_tracked && !other.reads_tracked);
         if other.rejection.is_some() && (other.effect > self.effect || self.rejection.is_none()) {
             self.rejection = other.rejection;
         }
         self.effect = self.effect.max(other.effect);
+        self.normal_body &= other.normal_body;
         self.reads_tracked &= other.reads_tracked;
         changed
     }
@@ -172,6 +176,15 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
             .collect();
         let mut summary = FunctionEffect {
             effect: Effect::Pure,
+            normal_body: !assumed.contains(function)
+                && body.iter().enumerate().all(|(pc, instr)| match instr {
+                    Instr::Exit(..) | Instr::Arbitrary | Instr::Monomorphize(..) => false,
+                    Instr::Jump(_, target, _) | Instr::Goto(target) => *target > pc,
+                    Instr::Call(_, _, callee, ..) if callee != function => {
+                        !non_returning.contains(callee) && terminating.get(callee) != Some(&false)
+                    }
+                    _ => true,
+                }),
             non_returning: non_returning.contains(function),
             reads_tracked: true,
             rejection: None,
@@ -243,6 +256,7 @@ fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, Fu
             }
             summary.join(FunctionEffect {
                 effect,
+                normal_body: true,
                 non_returning: false,
                 reads_tracked,
                 rejection,

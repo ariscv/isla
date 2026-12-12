@@ -861,6 +861,78 @@ pub(super) fn resumes_loop_body<B: BV>(frame: &LocalFrame<B>) -> bool {
     })
 }
 
+/// 直接递归复用既有的递减参数证明。循环入口前的分支可能整臂死亡，
+/// 必须先判定它，才能正确撤销该臂在进入循环之前产生的访问。
+pub(super) fn bounded_scan<B: BV>(
+    frame: &LocalFrame<B>,
+    region: &Region,
+    shared: &SharedState<B>,
+    solver: &Solver<B>,
+) -> bool {
+    if !region.has_back_edge {
+        let function = frame.function_name;
+        if !region
+            .nodes
+            .iter()
+            .any(|&pc| matches!(frame.instrs[pc], Instr::Call(_, false, callee, ..) if callee == function))
+            || !shared.effect_summaries().get(&function).is_some_and(|summary| {
+                summary.normal_body && summary.effect == primop::Effect::Pure && summary.rejection.is_none()
+            })
+        {
+            return false;
+        }
+        let Some(RecursiveControl::Decreasing(index)) = recursion(function, shared) else { return false };
+        let parameter = shared.functions[&function].0[index].0;
+        return matches!(frame.vars().get(&parameter), Some(UVal::Init(value)) if concrete_recursive_control(value, solver));
+    }
+    let Some(sites) = &frame.loop_control_sites else { return false };
+    let value = |name| match frame.vars().get(&name) {
+        Some(UVal::Init(Val::I64(n))) => Some(*n),
+        _ => None,
+    };
+    sites.iter().any(|site| {
+        let Source::Entry { iterations: Some(shape), .. } = &site.source else { return false };
+        if site.head != site.comparison
+            || site.head >= region.branch_pc
+            || site.join != region.join
+            || !region.nodes.contains(&site.head)
+            || !site.latches.iter().any(|&pc| pc >= region.branch_pc)
+        {
+            return false;
+        }
+        let (Some(index), Some(end), Some(step)) =
+            (value(shape.index), value(shape.end), shape.step.map_or(Some(1), value))
+        else {
+            return false;
+        };
+        // 不能在出口才发现某轮读取了死臂寄存器。只接受对局部值的纯计算。
+        let locals = frame.vars().keys().copied().chain([RETURN]).collect();
+        let local = |exp| crate::ir::regions::expression_reads_values(exp, &locals);
+        shape.count(index, end, step).is_some_and(|count| count > 0)
+            && region.nodes.iter().copied().chain([region.branch_pc]).all(|pc| {
+                let instr = &frame.instrs[pc];
+                let valid_edge = |target| target > pc || (target == site.head && site.latches.contains(&pc));
+                match instr {
+                    Instr::Jump(exp, target, _) => valid_edge(*target) && local(exp),
+                    Instr::Goto(target) => valid_edge(*target),
+                    Instr::Copy(Loc::Id(dest), exp, _) | Instr::PrimopUnary(Loc::Id(dest), _, exp, _) => {
+                        locals.contains(dest)
+                            && local(exp)
+                            && super::super::region_summary::direct_effect(instr, shared) == primop::Effect::Pure
+                    }
+                    Instr::PrimopBinary(Loc::Id(dest), _, a, b, _) => {
+                        locals.contains(dest)
+                            && local(a)
+                            && local(b)
+                            && super::super::region_summary::direct_effect(instr, shared) == primop::Effect::Pure
+                    }
+                    Instr::End => true,
+                    _ => false,
+                }
+            })
+    })
+}
+
 /// 到达下一段时只交回一个继续帧。组织者照常为该帧建立保存点与活动条件。
 pub(in crate::executor) fn abbreviate_back_edge<B: BV>(frame: &mut LocalFrame<B>, solver: &mut Solver<B>) -> bool {
     let Some(execution) = &frame.region_execution else { return false };
