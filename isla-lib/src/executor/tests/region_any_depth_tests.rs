@@ -515,6 +515,58 @@ fn terminating_pure_callee_certifies_the_join_in_a_parent_arm() {
 }
 
 #[test]
+fn enum_leaf_certifies_the_join_before_the_caller_tests_the_tag() {
+    let mut shared = empty_shared_state();
+    let [select, test, tag, ty, left, right] =
+        ["zchoose_tag", "ztest", "ztag", "zChoice", "zLeft", "zRight"].map(|n| shared.symtab.intern(n));
+    shared.type_info.enums.insert(ty, vec![left, right]);
+    for (index, member) in [left, right].into_iter().enumerate() {
+        shared.type_info.enum_members.insert(member, (index, 2, ty));
+    }
+    let body = vec![
+        Instr::Jump(Exp::Id(test), 3, location(49)),
+        copy_return(Exp::Id(left)),
+        Instr::Goto(4),
+        copy_return(Exp::Id(right)),
+        Instr::End,
+    ];
+    shared.functions.insert(
+        select,
+        (vec![(test, &Ty::Bool)], Box::leak(Box::new(Ty::Enum(ty))), Box::leak(body.into_boxed_slice())),
+    );
+    let program = vec![
+        Instr::Jump(input(0), 3, location(48)),
+        copy_return(Exp::Bool(true)),
+        Instr::Goto(6),
+        Instr::Decl(tag, Ty::Enum(ty), info()),
+        Instr::Call(Loc::Id(tag), false, select, vec![input(1)], info()),
+        copy_return(Exp::Call(Op::Eq, vec![Exp::Id(tag), Exp::Id(right)])),
+        Instr::End,
+    ];
+    let off = paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(false));
+    let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || {
+        paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(true))
+    });
+    assert_eq!(off.len(), 3);
+    assert_eq!(on.len(), 1);
+    // 枚举声明属于路径检查点，直接在恢复的求解器中验证四组输入。
+    let context = Context::new(Config::new());
+    for outer in [false, true] {
+        for selected in [false, true] {
+            use smtlib::Exp::{Bool, Eq, Neq, Var};
+            let mut solver = Solver::from_checkpoint(&context, on[0].checkpoint.clone());
+            solver.assert(Eq(Box::new(Var(Sym::from_u32(0))), Box::new(Bool(outer))));
+            solver.assert(Eq(Box::new(Var(Sym::from_u32(1))), Box::new(Bool(selected))));
+            assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+            let result = crate::primop_util::smt_value(&on[0].value, info()).unwrap();
+            let mismatch = Neq(Box::new(result), Box::new(Bool(!outer || selected)));
+            assert_eq!(solver.check_sat_with(&mismatch, info()), SmtResult::Unsat);
+        }
+    }
+    assert_eq!(observed.queried, [location(48), location(48)]);
+}
+
+#[test]
 fn decreasing_scan_certifies_nested_branches_at_return() {
     let mut shared = empty_shared_state();
     let [scan, count, first, second] = ["zscan", "zcount", "zfirst", "zsecond"].map(|n| shared.symtab.intern(n));

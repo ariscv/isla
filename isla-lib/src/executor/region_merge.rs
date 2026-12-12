@@ -899,10 +899,10 @@ fn static_call_rejection<B: BV>(
     })
 }
 
-/// 仅在父臂内合并纯布尔叶函数。终止调用可能产生异常出口，不能按普通值汇合。
+/// 仅在父臂内合并返回布尔值或枚举的纯叶函数。终止调用可能产生异常出口。
 fn pure_callee<B: BV>(frame: &LocalFrame<B>, shared: &SharedState<B>) -> bool {
     frame.region_execution.as_ref().is_some_and(|parent| parent.entry_depth < frame.backtrace.len())
-        && matches!(shared.functions.get(&frame.function_name), Some((_, Ty::Bool, _)))
+        && matches!(shared.functions.get(&frame.function_name), Some((_, Ty::Bool | Ty::Enum(_), _)))
         && shared.effect_summaries().get(&frame.function_name).is_some_and(|summary| {
             summary.normal_body && summary.effect == primop::Effect::Pure && summary.rejection.is_none()
         })
