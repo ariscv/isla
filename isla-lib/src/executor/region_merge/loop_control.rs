@@ -912,25 +912,37 @@ pub(super) fn bounded_scan<'ir, B: BV>(
                 target == site.head && site.latches.contains(&pc)
             }
             _ => true,
-        }) && local_computation(frame, region, shared, Some((site.head, shape, first.min(last), first.max(last))))
+        }) && local_computation(
+            frame,
+            region,
+            shared,
+            solver,
+            Some((site.head, shape, first.min(last), first.max(last))),
+        )
     })
 }
 
 /// 只推迟已经离开迭代路径的纯计算。下一轮的状态访问仍由原循环臂判定。
-pub(super) fn pure_exit<'ir, B: BV>(frame: &LocalFrame<'ir, B>, region: &Region, shared: &SharedState<'ir, B>) -> bool {
+pub(super) fn pure_exit<'ir, B: BV>(
+    frame: &LocalFrame<'ir, B>,
+    region: &Region,
+    shared: &SharedState<'ir, B>,
+    solver: &Solver<B>,
+) -> bool {
     !region.has_back_edge
         && frame.region_execution.as_ref().is_some_and(|parent| {
             parent.region.has_back_edge
                 && parent.entry_depth == frame.backtrace.len()
                 && parent.region.join == region.join
         })
-        && local_computation(frame, region, shared, None)
+        && local_computation(frame, region, shared, solver, None)
 }
 
 fn local_computation<'ir, B: BV>(
     frame: &LocalFrame<'ir, B>,
     region: &Region,
     shared: &SharedState<'ir, B>,
+    solver: &Solver<B>,
     scan: Option<(usize, &EntryIterations, i128, i128)>,
 ) -> bool {
     use super::super::region_summary::{local_effects, LocalSlot};
@@ -940,6 +952,30 @@ fn local_computation<'ir, B: BV>(
         .map(|(name, value)| {
             let slot = match value {
                 UVal::Init(Val::Bits(bits)) => LocalSlot::FixedBits(bits.len()),
+                UVal::Init(Val::I64(n)) => LocalSlot::I64(*n),
+                UVal::Init(Val::I128(n)) => i64::try_from(*n).map_or(LocalSlot::Scalar, LocalSlot::Int),
+                UVal::Init(Val::Bool(_) | Val::Enum(_) | Val::Unit) => LocalSlot::Scalar,
+                UVal::Init(Val::Ctor(tag, _)) => LocalSlot::Constructor(*tag),
+                UVal::Init(Val::Poison) => LocalSlot::Uninit,
+                UVal::Init(Val::Vector(values)) => {
+                    let len = u32::try_from(values.len()).expect("向量长度必须可由 IR 表示");
+                    if values.iter().any(region_engine::contains_poison) {
+                        LocalSlot::VectorLen(len)
+                    } else {
+                        LocalSlot::InitializedVector(len)
+                    }
+                }
+                UVal::Init(Val::Symbolic(sym)) => match solver.scalar_sort(*sym) {
+                    Some(smtlib::Ty::BitVec(width)) if solver.is_sail_bitvector(*sym) => LocalSlot::FixedBits(width),
+                    Some(smtlib::Ty::Bool | smtlib::Ty::Enum(_) | smtlib::Ty::BitVec(_)) => LocalSlot::Scalar,
+                    _ => LocalSlot::Init,
+                },
+                UVal::Init(value @ Val::MixedBits(_)) => {
+                    let width = crate::primop_util::merge_bit_width(value, solver, SourceLoc::unknown())
+                        .expect("混合位向量的各段必须具有已知位宽")
+                        .unwrap();
+                    LocalSlot::FixedBits(width)
+                }
                 UVal::Init(_) => LocalSlot::Init,
                 UVal::Uninit(_) => LocalSlot::Uninit,
             };

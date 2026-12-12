@@ -2,12 +2,14 @@ use super::*;
 use crate::ir::regions::SlotProjection;
 use smtlib::Exp::{And, Eq, Not, Var};
 
-fn contains_poison<B: BV>(value: &Val<B>) -> bool {
+pub(in crate::executor) fn contains_poison<B: BV>(value: &Val<B>) -> bool {
     match value {
         Val::Poison => true,
         Val::OverlayVector(vector) => {
             vector.base.iter().any(contains_poison) || vector.writes.iter().any(|write| contains_poison(&write.value))
         }
+        Val::Guarded(_, arms) => contains_poison(&arms.0) || contains_poison(&arms.1),
+        Val::VectorPrefix { slots, .. } => slots.iter().any(contains_poison),
         Val::Ctor(_, payload) => contains_poison(payload),
         Val::Struct(fields) | Val::SymbolicCtor(_, fields) => fields.values().any(contains_poison),
         Val::List(values) | Val::Vector(values) => values.iter().any(contains_poison),

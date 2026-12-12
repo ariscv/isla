@@ -16,6 +16,7 @@ mod poison_slots;
 pub(super) mod prefix_resume;
 pub(super) use dependencies::LoopDependencies;
 pub(super) use organizer::{ReadyFragments, WaveOrder};
+pub(super) use poison_slots::contains_poison;
 
 #[cfg(test)]
 thread_local! {
