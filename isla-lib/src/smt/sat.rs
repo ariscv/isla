@@ -24,7 +24,7 @@ extern "C" {
     fn kissat_value(s: Handle, lit: c_int) -> c_int;
 }
 
-#[cfg(all(test, feature = "smt-thread-interrupt"))]
+#[cfg(test)]
 thread_local! {
     pub(super) static TEST_WAIT_FOR_DEADLINE: Cell<bool> = const { Cell::new(false) };
 }
@@ -35,7 +35,7 @@ pub(super) fn interrupted(until: Option<Instant>) -> bool {
 
 pub(super) unsafe extern "C" fn terminate(state: Handle) -> c_int {
     let until = *state.cast::<Option<Instant>>();
-    #[cfg(all(test, feature = "smt-thread-interrupt"))]
+    #[cfg(test)]
     if TEST_WAIT_FOR_DEADLINE.replace(false) {
         std::thread::sleep(until.unwrap().saturating_duration_since(Instant::now()));
     }

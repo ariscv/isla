@@ -246,17 +246,6 @@ struct SatLoweringFragment<'ctx> {
     functions: ahash::AHashSet<Z3_func_decl>,
 }
 
-impl Z3Backend {
-    // 显式的 Z3 资源计数和原生时限由原生策略执行。片段识别与求解必须选择同一后端。
-    fn for_context(self, ctx: &Context) -> Self {
-        if self == Self::Bitwuzla && (ctx.config.rlimit.is_some() || ctx.config.native_timeout.is_some()) {
-            Self::Z3
-        } else {
-            self
-        }
-    }
-}
-
 impl SatLoweringFragment<'_> {
     unsafe fn fresh_const(&self, z3: Z3_context, sort: Z3_sort) -> Result<Z3_ast, SmtError> {
         loop {
@@ -297,7 +286,7 @@ unsafe fn sat_lowering_fragment<'ctx>(
     let mut array_indices = Vec::new();
     let mut string_constants = ahash::AHashSet::new();
     let mut functions = ahash::AHashSet::new();
-    let bitwuzla = SMT_CONFIG.get().is_some_and(|config| config.backend.for_context(context) == Z3Backend::Bitwuzla);
+    let bitwuzla = SMT_CONFIG.get().is_some_and(|config| config.backend == Z3Backend::Bitwuzla);
     let has_string_name =
         |app| Z3_get_symbol_kind(ctx, Z3_get_decl_name(ctx, Z3_get_app_decl(ctx, app))) == SymbolKind::String;
     while let Some(node) = pending.pop() {
@@ -314,7 +303,10 @@ unsafe fn sat_lowering_fragment<'ctx>(
         let sort_kind = rewrite::sort_kind_raw(ctx, sort);
         let arity = Z3_get_app_num_args(ctx, app);
         let array = sort_kind == SortKind::Array as u32;
-        if array && (!allow_array || !bitwuzla) {
+        if (kind == decl_kind::SELECT && arity != 2)
+            || (kind == decl_kind::STORE && arity != 3)
+            || (array && (!allow_array || !bitwuzla || rewrite::Z3_get_array_arity(ctx, sort) != 1))
+        {
             return Ok(None);
         }
         let scalars;
@@ -355,6 +347,7 @@ unsafe fn sat_lowering_fragment<'ctx>(
                     let arg = Z3_get_sort(ctx, Z3_get_app_arg(ctx, app, i));
                     if rewrite::sort_kind_raw(ctx, arg) == SortKind::Array as u32
                         && (kind == decl_kind::UNINTERPRETED
+                            || rewrite::Z3_get_array_arity(ctx, arg) != 1
                             || [Z3_get_array_sort_domain(ctx, arg), Z3_get_array_sort_range(ctx, arg)]
                                 .into_iter()
                                 .any(|s| rewrite::sort_kind_raw(ctx, s) == SortKind::Datatype as u32))
@@ -990,7 +983,12 @@ pub(super) struct ResourceBudget {
 impl<'ctx> QuerySolver<'ctx> {
     unsafe fn lowered(ctx: &'ctx Context, pairs: u64, backend: Z3Backend, seed: Option<u32>) -> Self {
         let z3 = ctx.z3_ctx;
-        let backend = backend.for_context(ctx);
+        if backend == Z3Backend::Bitwuzla {
+            assert!(
+                ctx.config.rlimit.is_none() && z3_global_uint(c"rlimit") == 0,
+                "Bitwuzla 不支持 Z3 的 rlimit 资源计数"
+            );
+        }
         let pipeline =
             (backend != Z3Backend::Bitwuzla).then(|| sat_pipeline(z3, pairs, sat_lowering_tactic_names(backend)));
         let (z3_solver, lowering) = if backend == Z3Backend::Z3 {
@@ -2069,6 +2067,98 @@ pub(super) mod tests {
             let after = z3_timeout::path_smt_stats();
             assert_eq!(after.calls, before.calls + 1);
             assert_eq!(after.timeouts, before.timeouts);
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_native_timeouts_use_the_termination_callback() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_native_timeouts_use_the_termination_callback") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let info = SourceLoc::unknown();
+        for (global, local) in [("60000", "100"), ("100", "60000"), ("100", "0")] {
+            global_set_param_value("timeout", global);
+            let mut config = Config::new();
+            config.set_param_value("timeout", local);
+            let ctx = Context::new(config);
+            let solver = Solver::<B64>::new(&ctx);
+            let formula =
+                unsafe { parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))") };
+            let query = unsafe { lower_assertion(&solver, &formula) };
+            let lowering = query.lowering.as_ref().expect("原生时限不得切换到 Z3");
+            sat::TEST_WAIT_FOR_DEADLINE.set(true);
+            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_UNDEF));
+            assert!(!sat::TEST_WAIT_FOR_DEADLINE.get());
+            assert_eq!(lowering.timeout.get(), Some(Duration::from_millis(100)));
+            assert_eq!(lowering.reason.get(), "timeout");
+            assert!(lowering.model.borrow().is_none());
+            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_rejects_native_resource_limits() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_rejects_native_resource_limits") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        for (global, local) in [("0", "17"), ("23", "0")] {
+            global_set_param_value("rlimit", global);
+            let mut config = Config::new();
+            config.set_param_value("rlimit", local);
+            let ctx = Context::new(config);
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            }))
+            .expect_err("必须拒绝 rlimit");
+            assert_eq!(failure.downcast_ref::<&str>(), Some(&"Bitwuzla 不支持 Z3 的 rlimit 资源计数"));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_rejects_multi_index_arrays() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_rejects_multi_index_arrays") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        for input in [
+            c"(declare-const a (Array Bool Bool Bool))
+              (assert (distinct (select a true true) (select a true false)))",
+            c"(declare-const a (Array Bool Bool Bool))
+              (assert (= (store a true false true) a))",
+            c"(declare-const a (Array Bool Bool Bool)) (declare-const b (Array Bool Bool Bool))
+              (assert (distinct a b))",
+        ] {
+            unsafe {
+                let formula = parse_assertion(&ctx, input);
+                assert!(sat_lowering_fragment(&ctx, &[formula.z3_ast], true).unwrap().is_none(), "{input:?}");
+            }
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_negated_singleton_distinct_is_unsat() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_negated_singleton_distinct_is_unsat") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        unsafe {
+            let formula = parse_assertion(&ctx, c"(declare-const x Bool) (assert (not (distinct x)))");
+            assert!(formula.rewrite_args()[0].rewrite_kind(decl_kind::DISTINCT));
+            let empty = witness_shadow::owned_ast(&ctx, Z3_mk_distinct(ctx.z3_ctx, 0, ptr::null()));
+            for assertion in [formula, empty.mk_not()] {
+                let query = lower_assertion(&solver, &assertion);
+                assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()), Ok(Z3_L_FALSE));
+                assert!(query.lowering.as_ref().unwrap().model.borrow().is_none());
+            }
         }
     }
 

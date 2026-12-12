@@ -200,13 +200,22 @@ fn configure_bitwuzla() {
     println!("cargo:rerun-if-changed={}", include.join("bitwuzla").display());
     println!("cargo:rerun-if-changed={}", archive.display());
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let mut source = String::from(
+    // GCC 会忽略与系统目录重复的 -I。主头用绝对路径，它以尖括号包含的枚举头
+    // 放在探针私有目录，避免 /usr/local/include 遮蔽选定前缀中的版本。
+    let header = include.join("bitwuzla/c/bitwuzla.h").canonicalize().unwrap();
+    let probe_include = out.join("bitwuzla-include");
+    fs::create_dir_all(probe_include.join("bitwuzla")).unwrap();
+    for file in ["bitwuzla/enums.h", "bitwuzla/option.h", "bitwuzla/result.h"] {
+        fs::copy(include.join(file), probe_include.join(file)).unwrap();
+    }
+    let mut source = format!(
         r#"#include <stdio.h>
 #include <string.h>
-#include <bitwuzla/c/bitwuzla.h>
-int main(void) {
+#include "{}"
+int main(void) {{
     if (strcmp(bitwuzla_version(), "0.11.1")) return 2;
 "#,
+        header.to_str().expect("Bitwuzla 头文件路径必须是 UTF-8")
     );
     for (prefix, names) in [
         ("BITWUZLA_", "SAT UNSAT UNKNOWN OPT_SEED OPT_PRODUCE_MODELS"),
@@ -230,7 +239,7 @@ int main(void) {
     assert!(
         Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
             .arg("-I")
-            .arg(include)
+            .arg(probe_include)
             .arg(probe.with_extension("c"))
             .arg(&archive)
             .args(["-lmpfr", "-lgmp", "-lstdc++", "-lm", "-pthread"])

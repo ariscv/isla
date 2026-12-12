@@ -788,7 +788,8 @@ isarch 和 `make solve-*` 缺省不设单次 Z3 调用限时。`--smt-timeout` �
 选择 `z3` 沿用原来的 Z3 `sat` 策略。其他查询的求解路线不变。对照时将该选项放在子命令之前，保持输入、种子和限时相同。
 
 选择 `bitwuzla` 时，Isla 直接把布尔、位向量、一维数组和未解释函数翻译为 Bitwuzla 项，恢复求解模型时还原有限枚举。
-显式设置 Z3 原生时限或资源计数时仍使用 Z3。`--smt-timeout` 覆盖 Bitwuzla 查询。
+Bitwuzla 查询在 `--smt-timeout`、Z3 全局和上下文 `timeout` 及局部试探时限中取最早的截止时间。
+Bitwuzla 没有与 Z3 等价的资源计数单位，设置非零 `rlimit` 时会明确拒绝该查询。
 
 在 x86-64 Linux GNU 本机构建时，可用 `ISLA_BITWUZLA_PREFIX` 指定 Bitwuzla 0.11.1 安装前缀或含 `build/src/libbitwuzla.a` 的 Meson 源码目录。
 未指定时依次探测 `~/.local/opt/bitwuzla-0.11.1`、`/usr/local` 和 `/usr`。静态构建需要包含 SAT 依赖的 Bitwuzla 归档、MPFR 和 GMP 静态库以及 GNU binutils。

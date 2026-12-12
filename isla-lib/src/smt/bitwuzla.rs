@@ -131,11 +131,14 @@ impl Session {
         let value = match Z3_get_sort_kind(z3, sort) {
             SortKind::Bool => bitwuzla_mk_bool_sort(self.tm),
             SortKind::BV => bitwuzla_mk_bv_sort(self.tm, Z3_get_bv_sort_size(z3, sort).into()),
-            SortKind::Array => bitwuzla_mk_array_sort(
-                self.tm,
-                self.sort(z3, Z3_get_array_sort_domain(z3, sort)),
-                self.sort(z3, Z3_get_array_sort_range(z3, sort)),
-            ),
+            SortKind::Array => {
+                assert_eq!(rewrite::Z3_get_array_arity(z3, sort), 1, "Bitwuzla 仅支持一维数组");
+                bitwuzla_mk_array_sort(
+                    self.tm,
+                    self.sort(z3, Z3_get_array_sort_domain(z3, sort)),
+                    self.sort(z3, Z3_get_array_sort_range(z3, sort)),
+                )
+            }
             other => panic!("Bitwuzla 收到未降低的排序 {other:?}"),
         };
         self.sorts.insert(sort, value);
@@ -252,6 +255,7 @@ impl Session {
             decl_kind::IMPLIES => BITWUZLA_KIND_IMPLIES,
             decl_kind::IFF => BITWUZLA_KIND_IFF,
             decl_kind::EQ => BITWUZLA_KIND_EQUAL,
+            decl_kind::DISTINCT if args.len() <= 1 => return bitwuzla_mk_true(tm),
             decl_kind::DISTINCT => BITWUZLA_KIND_DISTINCT,
             decl_kind::ITE => BITWUZLA_KIND_ITE,
             decl_kind::SELECT => BITWUZLA_KIND_ARRAY_SELECT,
@@ -336,4 +340,26 @@ impl Session {
         }
         op(target, args, &[])
     }
+}
+
+#[test]
+fn bitwuzla_probe_ignores_shadow_headers() {
+    use std::{fs, path::Path, process::Command};
+    let out = Path::new(env!("OUT_DIR"));
+    let shadow = std::env::temp_dir().join(format!("isla-shadow-{}", std::process::id()));
+    fs::create_dir_all(shadow.join("bitwuzla/c")).unwrap();
+    for header in ["c/bitwuzla.h", "enums.h", "option.h", "result.h"] {
+        fs::write(shadow.join("bitwuzla").join(header), "#error wrong_header\n").unwrap();
+    }
+    let status = Command::new(option_env!("CC").unwrap_or("cc"))
+        .arg("-fsyntax-only")
+        .arg("-I")
+        .arg(out.join("bitwuzla-include"))
+        .arg("-I")
+        .arg(&shadow)
+        .arg(out.join("bitwuzla_constants.c"))
+        .status()
+        .unwrap();
+    fs::remove_dir_all(shadow).unwrap();
+    assert_eq!(status.code(), Some(0));
 }

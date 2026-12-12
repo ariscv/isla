@@ -85,6 +85,7 @@ extern "C" {
     pub(super) fn decl_kind_raw(ctx: Z3_context, decl: Z3_func_decl) -> u32;
     #[link_name = "Z3_get_sort_kind"]
     pub(super) fn sort_kind_raw(ctx: Z3_context, sort: Z3_sort) -> u32;
+    pub(super) fn Z3_get_array_arity(ctx: Z3_context, sort: Z3_sort) -> u32;
     pub(super) fn Z3_get_numeral_binary_string(ctx: Z3_context, node: Z3_ast) -> *const std::ffi::c_char;
 }
 
