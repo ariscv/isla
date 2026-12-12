@@ -941,7 +941,7 @@ pub(super) fn defer_region_branch<'ir, B: BV>(
             && region.kind == RegionKind::Reconvergent
             && (frame.region_execution.is_none()
                 || pure_callee(frame, shared)
-                || loop_control::pure_exit(frame, &region, shared))
+                || loop_control::pure_exit(frame, &region, shared, solver))
             && static_call_rejection(&mut region.nodes.iter().copied(), frame, shared, summaries).is_none()
     })
 }
@@ -1307,7 +1307,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                 || (arm_task_entry.is_none()
                     && can_fold_iterations(state, mode)
                     && (pure_callee(frame, shared)
-                        || loop_control::pure_exit(frame, &region, shared)
+                        || loop_control::pure_exit(frame, &region, shared, solver)
                         || loop_control::bounded_scan(frame, &region, shared, solver)));
             // 开启义务作用域的这一层认证出口；借用父作用域的层把义务留给其所有者。
             let owns_obligations = defer && !solver.region_queries_deferred();

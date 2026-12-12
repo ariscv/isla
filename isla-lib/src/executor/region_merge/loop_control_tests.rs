@@ -4,6 +4,9 @@ use crate::smt::{Config, Context};
 
 #[test]
 fn counted_scan_rechecks_entry_reads_after_a_back_edge() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let solver = Solver::<B64>::new(&ctx);
     let mut shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
     let reg = shared.symtab.intern("zscan_guard");
     shared.registers.insert(reg, Ty::Bool);
@@ -17,7 +20,7 @@ fn counted_scan_rechecks_entry_reads_after_a_back_edge() {
         kind: RegionKind::Reconvergent,
         local_variables: Default::default(),
     };
-    assert!(!local_computation(&frame, &region, &shared, None), "回边会再次求值未列入区域节点的入口守卫");
+    assert!(!local_computation(&frame, &region, &shared, &solver, None), "回边会再次求值未列入区域节点的入口守卫");
 }
 
 #[test]
@@ -1037,6 +1040,9 @@ fn indexed_iterations_share_prefix_for_each_concrete_start() {
 
 #[test]
 fn deferred_exit_checks_the_actual_bindings_and_partial_operations() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();
     let condition = Exp::Id(Name::from_u32(1800));
     let slot = Name::from_u32(1801);
@@ -1068,7 +1074,7 @@ fn deferred_exit_checks_the_actual_bindings_and_partial_operations() {
             kind: RegionKind::Reconvergent,
             local_variables: Default::default(),
         };
-        assert_eq!(local_computation(&frame, &region, &shared, None), expected);
+        assert_eq!(local_computation(&frame, &region, &shared, &solver, None), expected);
     }
     for op in [
         Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["pow2"], Exp::I128(-1), info),
@@ -1085,6 +1091,40 @@ fn deferred_exit_checks_the_actual_bindings_and_partial_operations() {
             kind: RegionKind::Reconvergent,
             local_variables: Default::default(),
         };
-        assert!(!local_computation(&frame, &region, &shared, None));
+        assert!(!local_computation(&frame, &region, &shared, &solver, None));
+    }
+}
+
+#[test]
+fn pure_exit_requires_the_actual_symbolic_bit_width() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+    let arg = Name::from_u32(1900);
+    let code = [
+        Instr::Jump(Exp::Bool(false), 2, info),
+        Instr::PrimopBinary(
+            Loc::Id(RETURN),
+            primop::binary_primops()["eq_bits"],
+            Exp::Id(arg),
+            Exp::Bits(B64::zeros(8)),
+            info,
+        ),
+        Instr::End,
+    ];
+    let mut frame = LocalFrame::new(Name::from_u32(100), &[(arg, &Ty::AnyBits)], &Ty::Bool, None, &code);
+    let region = Region {
+        branch_pc: 0,
+        has_back_edge: false,
+        join: RegionPoint::Instruction(2),
+        nodes: [1].into_iter().collect(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    };
+    for (width, expected) in [(7, false), (8, true)] {
+        frame.vars_mut().insert(arg, UVal::Init(Val::Symbolic(solver.declare_bitvector(width, info))));
+        assert_eq!(local_computation(&frame, &region, &shared, &solver, None), expected);
     }
 }
