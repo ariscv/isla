@@ -51,4 +51,5 @@ These models provided by default on the web interface:
 `isla-lib/third_party` 只保留库源码、头文件、版本与许可。构建规则在 Cargo 的 `OUT_DIR` 中生成两个独立静态库。更新上游版本时请复核以下本地改动。
 
 - CaDiCaL 的 `citten.c` 将两个与 Kissat 同名的内部函数限定在文件内。选项构造器会重写 `Options::table`，因此将该表设为线程局部变量。
+- CaDiCaL 的 `compact.cpp` 仅改动一行，将 `ignore_clang_analyze_memory_leak_warning` 声明为 `thread_local`，避免并发压缩时写入同一指针。
 - Kissat 的 `build.h` 使用固定构建标识。4.0.4 的 `kissat_set_terminate` 仅保存回调，`terminate.h` 在已有终止检查点调用它并登记终止标记。

@@ -922,7 +922,7 @@ impl<'ctx> QuerySolver<'ctx> {
     pub(super) fn set_timeout_ms(&self, milliseconds: u32) {
         assert!(self.independent, "局部预算只能设置在独立求解器上");
         if let Some(lowering) = &self.lowering {
-            lowering.timeout.set(Some(Duration::from_millis(milliseconds.into())));
+            lowering.probe_timeout.set(Some(Duration::from_millis(milliseconds.into())));
             return;
         }
         unsafe {
@@ -965,7 +965,8 @@ impl<'ctx> QuerySolver<'ctx> {
                 proof_profile::resource_count(self.ctx, self.z3_solver)
                     .is_some_and(|after| after.saturating_sub(budget.before) >= u64::from(budget.limit))
             });
-        z3_query_error(info, elapsed, self.ctx.config.native_timeout, reason, rlimit_exhausted)
+        let timeout = self.lowering.as_ref().map_or(self.ctx.config.native_timeout, |lowering| lowering.timeout.get());
+        z3_query_error(info, elapsed, timeout, reason, rlimit_exhausted)
     }
 
     /// 公式持有重放当时的 AST，后续恢复其它叶的常量绑定不影响此项。
@@ -1222,20 +1223,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             };
             if let Some((conjuncts, arms)) = slice {
-                let global_timeout_ms = {
-                    let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
-                    let mut value = ptr::null();
-                    let milliseconds = unsafe {
-                        assert!(Z3_global_param_get(c"timeout".as_ptr(), &mut value), "Z3 缺少全局 timeout 参数");
-                        CStr::from_ptr(value).to_str().unwrap().parse::<u32>().expect("Z3 全局 timeout 必须是毫秒数")
-                    };
-                    // Z3 用 0 或 u32::MAX 表示无限时。
-                    if milliseconds == 0 {
-                        u32::MAX
-                    } else {
-                        milliseconds
-                    }
-                };
+                let global_timeout_ms = z3_global_timeout_ms();
                 let started = Instant::now();
                 for arm in arms.into_iter().take(SLICE_ATTEMPTS) {
                     if stopping() {
@@ -1538,7 +1526,7 @@ mod tests {
             assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
             assert!(witness_shadow::verify_complete_query(&ctx, query.model(), &roots, None));
             let variables = query.lowering.as_ref().unwrap().variables.get();
-            assert!(variables <= roots.len() + 1, "互补守卫不应占用 SAT 变量：{variables}");
+            assert_eq!(variables, 24, "互补守卫不应占用 SAT 变量");
         }
     }
 
@@ -1787,12 +1775,139 @@ mod tests {
     }
 
     #[test]
+    fn native_goal_loading_stops_before_preprocessing() {
+        let mut config = Config::new();
+        config.set_param_value("rlimit", "1");
+        let ctx = Context::new(config);
+        let term = Ast::mk_bool(&ctx, true);
+        for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
+            for assumptions in [true, false] {
+                unsafe {
+                    let query = QuerySolver::lowered(&ctx, 0, backend, None);
+                    let terms = [term.z3_ast; 257];
+                    if !assumptions {
+                        for &term in &terms {
+                            Z3_solver_assert(ctx.z3_ctx, query.z3_solver, term);
+                        }
+                    }
+                    let before = query.resource_budget().unwrap().before;
+                    let lowering = query.lowering.as_ref().unwrap();
+                    let result = program_control::stop_after_checks(1, || {
+                        lowering.check(query.z3_solver, if assumptions { &terms } else { &[] }, None)
+                    });
+                    assert_eq!(result, Z3_L_UNDEF);
+                    assert_eq!(query.resource_budget().unwrap().before, before, "装入中断不应启动预处理");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_preprocessing_obeys_rlimit() {
+        let info = SourceLoc::unknown();
+        for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
+            for (limit, expected) in [("1", 2), ("1000", 1001)] {
+                let mut config = Config::new();
+                config.set_param_value("rlimit", limit);
+                let ctx = Context::new(config);
+                unsafe {
+                    let query = QuerySolver::lowered(&ctx, 0, backend, None);
+                    let formula = parse_assertion(
+                        &ctx,
+                        c"(declare-const x (_ BitVec 64)) (assert (bvugt (bvmul x x) (_ bv1 64)))",
+                    );
+                    Z3_solver_assert(ctx.z3_ctx, query.z3_solver, formula.z3_ast);
+                    let budget = query.resource_budget().unwrap();
+                    assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_UNDEF));
+                    let after = proof_profile::resource_count(&ctx, query.z3_solver).unwrap();
+                    assert_eq!(after - budget.before, expected, "{backend:?}");
+                    let SmtError::Z3ResourceExhausted(failure) = query.failure(info, Duration::ZERO, Some(budget))
+                    else {
+                        panic!("预处理应耗尽资源");
+                    };
+                    assert_eq!(failure.reason, "max. resource limit exceeded");
+                    assert_eq!(query.lowering.as_ref().unwrap().variables.get(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_preprocessing_keeps_model_with_sufficient_rlimit() {
+        let mut config = Config::new();
+        config.set_param_value("rlimit", "1000000");
+        let ctx = Context::new(config);
+        for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
+            unsafe {
+                let query = QuerySolver::lowered(&ctx, 0, backend, None);
+                let formula = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))");
+                Z3_solver_assert(ctx.z3_ctx, query.z3_solver, formula.z3_ast);
+                assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()), Ok(Z3_L_TRUE));
+                assert!(witness_shadow::verify_complete_query(&ctx, query.model(), &[formula.z3_ast], None));
+            }
+        }
+    }
+
+    #[test]
+    fn native_preprocessing_obeys_global_timeout() {
+        if !default_tactic_child("smt::query::tests::native_preprocessing_obeys_global_timeout") {
+            return;
+        }
+        let info = SourceLoc::unknown();
+        for (global, local, rlimit) in
+            [("1", None, None), ("1", Some("60000"), None), ("60000", Some("1"), None), ("1", None, Some("1000000"))]
+        {
+            global_set_param_value("timeout", global);
+            for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
+                let mut config = Config::new();
+                if let Some(local) = local {
+                    config.set_param_value("timeout", local);
+                }
+                if let Some(limit) = rlimit {
+                    config.set_param_value("rlimit", limit);
+                }
+                let ctx = Context::new(config);
+                unsafe {
+                    let query = QuerySolver::lowered(&ctx, 0, backend, None);
+                    let formula = parse_assertion(
+                        &ctx,
+                        c"(declare-const x (_ BitVec 64)) (assert (bvugt (bvmul x x) (_ bv1 64)))",
+                    );
+                    Z3_solver_assert(ctx.z3_ctx, query.z3_solver, formula.z3_ast);
+                    assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_UNDEF));
+                    let SmtError::Z3Timeout(Z3Timeout::Native(failure)) = query.failure(info, Duration::ZERO, None)
+                    else {
+                        panic!("预处理应超时");
+                    };
+                    assert_eq!(failure.reason, "timeout");
+                    assert_eq!(failure.limit, Some(Duration::from_millis(1)));
+                    assert_eq!(query.lowering.as_ref().unwrap().variables.get(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_timeout_clears_cancellation_with_a_small_rlimit() {
+        let mut config = Config::new();
+        config.set_param_value("rlimit", "1");
+        let ctx = Context::new(config);
+        for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
+            let query = unsafe { QuerySolver::lowered(&ctx, 0, backend, None) };
+            query.set_timeout_ms(10);
+            z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+            assert_eq!(query.check_probe(SmtOperation::CheckSat, SourceLoc::unknown(), &[]), Ok(Z3_L_UNDEF));
+            assert_eq!(query.lowering.as_ref().unwrap().reason.get(), "timeout");
+        }
+    }
+
+    #[test]
     fn local_sat_probe_budget_does_not_count_as_a_query_timeout() {
         let ctx = Context::new(Config::new());
         for backend in [Z3Backend::Cadical, Z3Backend::Kissat] {
             let query = unsafe { QuerySolver::lowered(&ctx, 0, backend, None) };
             let before = z3_timeout::path_smt_stats();
-            query.lowering.as_ref().unwrap().timeout.set(Some(Duration::ZERO));
+            query.set_timeout_ms(0);
             assert_eq!(query.check_probe(SmtOperation::CheckSat, SourceLoc::unknown(), &[]), Ok(Z3_L_UNDEF));
             let after = z3_timeout::path_smt_stats();
             assert_eq!(after.calls, before.calls + 1);
@@ -1817,19 +1932,25 @@ mod tests {
         configure_solver(Tactic::Default, backend.parse().unwrap());
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
-        for input in [
-            c"(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+        for (input, variables) in [
+            (
+                c"(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
               (assert (and (= (bvmul x y) #x15) (bvugt x #x01) (bvult x #x06) (bvult y #x08)))",
-            c"(declare-datatype E ((A) (B) (C))) (declare-const e E) (declare-const a (Array E E))
+                105,
+            ),
+            (
+                c"(declare-datatype E ((A) (B) (C))) (declare-const e E) (declare-const a (Array E E))
               (declare-const x (_ BitVec 8))
               (assert (and (= e B) (= (select a e) C) (= (select a A) B) (= (bvmul x x) #x09) (bvugt x #x02)))",
+                97,
+            ),
         ] {
             unsafe {
                 let formula = parse_assertion(&ctx, input);
                 let query = lower_assertion(&solver, &formula);
                 assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()), Ok(Z3_L_TRUE));
                 if backend != "z3" {
-                    assert!(query.lowering.as_ref().unwrap().variables.get() > 0);
+                    assert_eq!(query.lowering.as_ref().unwrap().variables.get(), variables);
                 }
                 query.record_result(&mut solver, &Sat).unwrap();
                 drop(query);
@@ -1841,11 +1962,17 @@ mod tests {
             }
         }
         unsafe {
-            let formula = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x03))");
+            let formula = parse_assertion(
+                &ctx,
+                c"(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                (assert (and (bvugt x #x02) (bvult x #x05) (bvugt y #x02) (bvult y #x05) (= (bvmul x y) #x0b)))",
+            );
             let query = lower_assertion(&solver, &formula);
             assert_eq!(query.check_lowered(SmtOperation::CheckSatAssuming, &[], SourceLoc::unknown()), Ok(Z3_L_FALSE));
             if backend != "z3" {
-                assert!(query.lowering.as_ref().unwrap().model.borrow().is_none());
+                let lowering = query.lowering.as_ref().unwrap();
+                assert_eq!(lowering.variables.get(), 106);
+                assert!(lowering.model.borrow().is_none());
             }
             program_control::stop_after_checks(0, || {
                 assert_eq!(
@@ -2036,6 +2163,11 @@ mod tests {
             let info = SourceLoc::unknown();
             assert_eq!(solver.check_sat(info), Sat);
             let previous = solver.stashed_model.unwrap();
+            let preparation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                solver.record_check_result_with(&Sat, || query.model(), |_| panic!("模拟模型准备失败"))
+            }));
+            assert!(preparation.is_err());
+            assert_eq!(solver.stashed_model, Some(previous));
             assert_eq!(solver.record_check_result_with(&Sat, || query.model(), |_| Ok(false)), Ok(false));
             assert!(solver.last_check_was_sat());
             assert_eq!(solver.stashed_model, Some(previous));

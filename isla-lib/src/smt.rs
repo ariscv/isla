@@ -1407,6 +1407,21 @@ unsafe fn z3_global_bool(name: &CStr) -> bool {
     CStr::from_ptr(value) == c"true"
 }
 
+fn z3_global_timeout_ms() -> u32 {
+    let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
+    let mut value = ptr::null();
+    let milliseconds = unsafe {
+        assert!(Z3_global_param_get(c"timeout".as_ptr(), &mut value), "Z3 缺少全局 timeout 参数");
+        CStr::from_ptr(value).to_str().unwrap().parse::<u32>().expect("Z3 全局 timeout 必须是毫秒数")
+    };
+    // Z3 用 0 或 u32::MAX 表示无限时。
+    if milliseconds == 0 {
+        u32::MAX
+    } else {
+        milliseconds
+    }
+}
+
 impl Config {
     pub fn new() -> Self {
         let solver_options = SolverOptions::current();
@@ -5570,10 +5585,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let model = get_model();
                 if !model.is_null() {
                     Z3_model_inc_ref(self.ctx.z3_ctx, model);
+                    let mut temporary = witness_shadow::ModelCopy { ctx: self.ctx, model };
                     match prepare_model(model) {
                         Ok(true) => (),
                         rejected => {
-                            Z3_model_dec_ref(self.ctx.z3_ctx, model);
                             // 核验失败的试片不记录检查结果。中断会作为本次检查的错误交付。
                             if rejected.is_err() {
                                 self.last_check_sat = false;
@@ -5583,7 +5598,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                     }
                     self.clear_stashed_model();
-                    self.stashed_model = Some(model);
+                    self.stashed_model = Some(mem::replace(&mut temporary.model, ptr::null_mut()));
                     recorded = true;
                     // 事务回滚撤销模型的有效标记，随后仍可在完整前提上重新验真。
                     if self.transaction_depth() == 0 || self.allows_witness_search() || witness_shadow::enabled() {

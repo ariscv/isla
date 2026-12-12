@@ -574,7 +574,14 @@ fn checked_solver_call(
     let deadline =
         deadline.or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(started, limit, source)));
     let local = lowering
-        .and_then(|query| query.timeout.get())
+        .and_then(|query| {
+            let global = super::z3_global_timeout_ms();
+            let global = (global != u32::MAX).then(|| Duration::from_millis(global.into()));
+            let limit =
+                [global, query.ctx.config.native_timeout, query.probe_timeout.get()].into_iter().flatten().min();
+            query.timeout.set(limit);
+            limit
+        })
         .map(|limit| QueryDeadline::new(started, limit, source))
         .filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
     let effective = local.or(deadline);
