@@ -66,12 +66,17 @@ fn generate_z3_decl_kinds(include: &Path) {
         BNUM BNEG BADD BSUB BMUL BSDIV BUDIV BSREM BUREM
         ULEQ SLEQ UGEQ SGEQ ULT SLT UGT SGT BAND BOR BNOT BXOR BNAND BNOR BXNOR
         CONCAT SIGN_EXT ZERO_EXT EXTRACT REPEAT BSHL BLSHR BASHR
-        BSDIV_I BUDIV_I BSREM_I BUREM_I PR_UNDEF DT_CONSTRUCTOR DT_RECOGNISER DT_IS FPA_DIV UNINTERPRETED BSMUL_NO_UDFL";
-    for name in names.split_whitespace() {
-        if name == "BSMUL_NO_UDFL" {
-            program.push_str("puts(\"#[cfg(test)]\");\n");
+        BSDIV_I BUDIV_I BSREM_I BUREM_I PR_UNDEF DT_CONSTRUCTOR DT_RECOGNISER DT_IS FPA_DIV UNINTERPRETED
+        CONST_ARRAY";
+    let bitwuzla = "BIT0 BIT1 BSMOD BREDOR BREDAND BCOMP ROTATE_LEFT ROTATE_RIGHT EXT_ROTATE_LEFT EXT_ROTATE_RIGHT
+        BIT2BOOL CARRY XOR3 BSMOD_I BUMUL_NO_OVFL BSMUL_NO_OVFL MKBV";
+    for (condition, group) in [("", names), ("has_bitwuzla", bitwuzla), ("any(test, has_bitwuzla)", "BSMUL_NO_UDFL")] {
+        for name in group.split_whitespace() {
+            if !condition.is_empty() {
+                program.push_str(&format!("puts(\"#[cfg({condition})]\");\n"));
+            }
+            program.push_str(&format!("printf(\"pub const {name}: u32 = %u;\\n\", (unsigned)Z3_OP_{name});\n"));
         }
-        program.push_str(&format!("printf(\"pub const {name}: u32 = %u;\\n\", (unsigned)Z3_OP_{name});\n"));
     }
     program.push_str("return 0;\n}\n");
     fs::write(&source, program).unwrap();
@@ -161,7 +166,122 @@ fn build_sat_library(solver: &str) {
     println!("cargo:rustc-link-lib=static={solver}");
 }
 
+// Bitwuzla 的 Meson 静态归档内含它构建时使用的 SAT 库。给这些符号单独命名，
+// 防止链接顺序决定主线与 Bitwuzla 使用哪一版 CaDiCaL（两版的 C++ 布局可能不同）。
+fn configure_bitwuzla() {
+    use std::{env, fs, path::PathBuf};
+
+    let explicit = env::var_os("ISLA_BITWUZLA_PREFIX")
+        .map(|prefix| PathBuf::from(prefix).canonicalize().expect("ISLA_BITWUZLA_PREFIX 指定的目录不存在"));
+    let prefixes = match &explicit {
+        Some(path) => vec![path.clone()],
+        None => vec![
+            PathBuf::from(env::var_os("HOME").unwrap()).join(".local/opt/bitwuzla-0.11.1"),
+            "/usr/local".into(),
+            "/usr".into(),
+        ],
+    };
+    let found = prefixes.iter().find_map(|prefix| {
+        let include = prefix.join("include");
+        let header = include.join("bitwuzla/c/bitwuzla.h");
+        if !header.is_file() {
+            return None;
+        }
+        ["lib", "lib64", "lib/x86_64-linux-gnu", "build/src"]
+            .iter()
+            .map(|dir| prefix.join(dir).join("libbitwuzla.a"))
+            .find(|path| path.is_file())
+            .map(|archive| (include, archive))
+    });
+    let Some((include, archive)) = found else {
+        assert!(explicit.is_none(), "ISLA_BITWUZLA_PREFIX 下缺少 Bitwuzla 头文件或静态库");
+        return;
+    };
+    println!("cargo:rerun-if-changed={}", include.join("bitwuzla").display());
+    println!("cargo:rerun-if-changed={}", archive.display());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut source = String::from(
+        r#"#include <stdio.h>
+#include <string.h>
+#include <bitwuzla/c/bitwuzla.h>
+int main(void) {
+    if (strcmp(bitwuzla_version(), "0.11.1")) return 2;
+"#,
+    );
+    for (prefix, names) in [
+        ("BITWUZLA_", "SAT UNSAT UNKNOWN OPT_SEED OPT_PRODUCE_MODELS"),
+        (
+            "BITWUZLA_KIND_",
+            "AND OR XOR NOT IMPLIES IFF EQUAL DISTINCT ITE APPLY ARRAY_SELECT ARRAY_STORE CONST_ARRAY
+          BV_NEG BV_ADD BV_SUB BV_MUL BV_SDIV BV_UDIV BV_SREM BV_UREM BV_SMOD BV_ULE BV_SLE BV_UGE BV_SGE
+          BV_ULT BV_SLT BV_UGT BV_SGT BV_AND BV_OR BV_NOT BV_XOR BV_NAND BV_NOR BV_XNOR BV_CONCAT
+          BV_SIGN_EXTEND BV_ZERO_EXTEND BV_EXTRACT BV_REPEAT BV_REDOR BV_REDAND BV_COMP BV_SHL BV_SHR BV_ASHR
+          BV_ROLI BV_RORI BV_ROL BV_ROR BV_UMUL_OVERFLOW",
+        ),
+    ] {
+        for name in names.split_whitespace() {
+            source
+                .push_str(&format!("printf(\"pub const {prefix}{name}: u32 = %u;\\n\", (unsigned){prefix}{name});\n"));
+        }
+    }
+    source.push_str("return 0; }\n");
+    let probe = out.join("bitwuzla_constants");
+    fs::write(probe.with_extension("c"), source).unwrap();
+    assert!(
+        Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
+            .arg("-I")
+            .arg(include)
+            .arg(probe.with_extension("c"))
+            .arg(&archive)
+            .args(["-lmpfr", "-lgmp", "-lstdc++", "-lm", "-pthread"])
+            .arg("-o")
+            .arg(&probe)
+            .status()
+            .unwrap()
+            .success(),
+        "无法编译 Bitwuzla 版本和算子探针"
+    );
+    let output = Command::new(probe).output().unwrap();
+    if output.status.code() == Some(2) && explicit.is_none() {
+        return;
+    }
+    assert!(output.status.success(), "需要 Bitwuzla 0.11.1");
+    fs::write(out.join("bitwuzla_constants.rs"), output.stdout).unwrap();
+
+    let symbols = Command::new("nm").args(["-g", "--defined-only", "-j"]).arg(&archive).output().unwrap();
+    assert!(symbols.status.success(), "无法读取 Bitwuzla 符号表");
+    let symbols = String::from_utf8(symbols.stdout).unwrap();
+    let mut names = symbols
+        .lines()
+        // Kissat 还导出无前缀的 C 函数。保留 Bitwuzla C 接口及非 CaDiCaL 的 C++ 符号。
+        .filter(|name| {
+            name.contains("CaDiCaL")
+                || !(name.starts_with("bitwuzla_") || name.starts_with("_Z") || name.starts_with("DW."))
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    let mapping = out.join("bitwuzla_symbols");
+    fs::write(&mapping, names.iter().map(|name| format!("{name} isla_bw_{name}\n")).collect::<String>()).unwrap();
+    let status = Command::new("objcopy")
+        .arg("--redefine-syms")
+        .arg(mapping)
+        .arg(&archive)
+        .arg(out.join("libisla_bitwuzla.a"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "无法隔离 Bitwuzla 内置的 SAT 库");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=isla_bitwuzla");
+    println!("cargo:rustc-link-search=native=/usr/lib/x86_64-linux-gnu");
+    println!("cargo:rustc-link-lib=static=mpfr");
+    println!("cargo:rustc-link-lib=static=gmp");
+    println!("cargo:rustc-cfg=has_bitwuzla");
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(has_bitwuzla)");
+    println!("cargo:rerun-if-env-changed=ISLA_BITWUZLA_PREFIX");
     build_sat_library("cadical");
     build_sat_library("kissat");
     let runtime = if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" { "c++" } else { "stdc++" };
@@ -173,8 +293,12 @@ fn main() {
     assert_eq!(host, target, "暂不支持交叉编译（HOST={host}，TARGET={target}）");
     match (host.as_str(), target.as_str()) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-        ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu") => configure_z3(),
+        ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu") => {
+            configure_z3();
+            configure_bitwuzla();
+        }
         _ => {
+            assert!(std::env::var_os("ISLA_BITWUZLA_PREFIX").is_none(), "当前平台不支持 Bitwuzla 静态后端");
             let prefix = std::env::var_os("ISLA_Z3_PREFIX")
                 .map(std::path::PathBuf::from)
                 .or_else(|| {

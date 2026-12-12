@@ -135,7 +135,7 @@ pub fn common_opts() -> Options {
     opts.optmulti("", "reset-constraint", "property to enforce at the reset_registers builtin", "<constraint>");
     opts.optmulti("", "fun-assumption", "add an assumption about the behaviour of a Sail function", "<assumption>");
     opts.optflag("", "no-model-reg-init", "don't use register initializers from the model");
-    opts.optopt("", "z3-backend", "选择 sat_lowering 的 SAT 后端（默认 cadical）", "<cadical|kissat|z3>");
+    opts.optopt("", "z3-backend", "选择 sat_lowering 的求解后端（默认 cadical）", "<cadical|kissat|bitwuzla|z3>");
     opts.optopt("", "tastic", "指定 Z3 tactic：default、qfaufbv、qffp、smt（默认 default）", "<name>");
     opts.optflag("", "version", "print out version and stop.");
     opts
@@ -232,6 +232,10 @@ pub fn parse_matches(opts: &Options) -> Matches {
             print_usage(opts, "", 1)
         })
     });
+    if backend == Z3Backend::Bitwuzla && !Z3Backend::BITWUZLA_AVAILABLE {
+        eprintln!("当前构建未启用 Bitwuzla，请设置 ISLA_BITWUZLA_PREFIX 后重新构建");
+        print_usage(opts, "", 1)
+    }
     configure_solver(tactic, backend);
 
     let debug_opts = matches.opt_str("debug").unwrap_or_else(|| "".to_string());

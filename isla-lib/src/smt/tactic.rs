@@ -38,13 +38,18 @@ impl Tactic {
     }
 }
 
-/// 只选择 sat_lowering 的最终 SAT 求解器。
+/// 选择 sat_lowering 的求解后端。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Z3Backend {
     #[default]
     Cadical,
     Kissat,
+    Bitwuzla,
     Z3,
+}
+
+impl Z3Backend {
+    pub const BITWUZLA_AVAILABLE: bool = cfg!(has_bitwuzla);
 }
 
 impl FromStr for Z3Backend {
@@ -53,8 +58,9 @@ impl FromStr for Z3Backend {
         match name {
             "cadical" => Ok(Self::Cadical),
             "kissat" => Ok(Self::Kissat),
+            "bitwuzla" => Ok(Self::Bitwuzla),
             "z3" => Ok(Self::Z3),
-            _ => Err(format!("不支持的 SAT 后端 {name:?}，可选值为 cadical、kissat、z3")),
+            _ => Err(format!("不支持的 SAT 后端 {name:?}，可选值为 cadical、kissat、bitwuzla、z3")),
         }
     }
 }
@@ -64,6 +70,7 @@ fn sat_backend_names_and_default() {
     assert_eq!(Z3Backend::default(), Z3Backend::Cadical);
     assert_eq!("cadical".parse(), Ok(Z3Backend::Cadical));
     assert_eq!("kissat".parse(), Ok(Z3Backend::Kissat));
+    assert_eq!("bitwuzla".parse(), Ok(Z3Backend::Bitwuzla));
     assert_eq!("z3".parse(), Ok(Z3Backend::Z3));
     assert!("auto".parse::<Z3Backend>().is_err());
 }

@@ -783,9 +783,16 @@ isarch 和 `make solve-*` 缺省不设单次 Z3 调用限时。`--smt-timeout` �
 
 ### 求解策略
 
-全局选项 `--z3-backend <cadical|kissat|z3>` 选择 `default` 策略中通过 `sat_lowering` 降低的查询的 SAT 后端。
+全局选项 `--z3-backend <cadical|kissat|bitwuzla|z3>` 选择 `default` 策略中通过 `sat_lowering` 降低的查询的求解后端。
 默认使用 CaDiCaL 3.1.0。`kissat` 使用 Kissat 4.0.4。这两个后端共享 Z3 预处理、内存中的 CNF、模型恢复及单次查询限时。
 选择 `z3` 沿用原来的 Z3 `sat` 策略。其他查询的求解路线不变。对照时将该选项放在子命令之前，保持输入、种子和限时相同。
+
+选择 `bitwuzla` 时，Isla 直接把布尔、位向量、一维数组和未解释函数翻译为 Bitwuzla 项，恢复求解模型时还原有限枚举。
+显式设置 Z3 原生时限或资源计数时仍使用 Z3。`--smt-timeout` 覆盖 Bitwuzla 查询。
+
+在 x86-64 Linux GNU 本机构建时，可用 `ISLA_BITWUZLA_PREFIX` 指定 Bitwuzla 0.11.1 安装前缀或含 `build/src/libbitwuzla.a` 的 Meson 源码目录。
+未指定时依次探测 `~/.local/opt/bitwuzla-0.11.1`、`/usr/local` 和 `/usr`。静态构建需要包含 SAT 依赖的 Bitwuzla 归档、MPFR 和 GMP 静态库以及 GNU binutils。
+未安装 Bitwuzla 时仍可构建其余三个后端，显式选择未编入的后端会报错退出。
 
 直接运行 `isarch` 时，不传 `--tastic` 使用 Z3 的 `default` 策略；也可显式选择
 `--tastic qffp`、`--tastic qfaufbv` 或 `--tastic smt`。策略仍需通过当前 Z3 的随机种子参数能力检查。

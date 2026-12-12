@@ -347,6 +347,8 @@ pub(crate) use finite_domain::{FiniteDomain, OperandBounds, ScalarChoice, Scalar
 mod arm_error_proof;
 mod arm_error_replay;
 pub(crate) use arm_error_replay::ArmErrorReplay;
+#[cfg(has_bitwuzla)]
+mod bitwuzla;
 mod loop_observations;
 pub mod no_smt;
 mod query;
@@ -3468,6 +3470,7 @@ pub fn configure_tastic(tactic: Tactic) {
 }
 
 pub fn configure_solver(tactic: Tactic, backend: Z3Backend) {
+    assert!(backend != Z3Backend::Bitwuzla || Z3Backend::BITWUZLA_AVAILABLE, "当前构建未启用 Bitwuzla");
     let config = SMT_CONFIG.get_or_init(|| {
         let version = z3_version();
         let ctx = Context::new(Config::new());
