@@ -273,8 +273,8 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             guards.into_iter().zip(assumptions).filter_map(|(i, atom)| core.contains(&atom).then_some(i)).collect();
         assert_eq!(required.len(), core.len(), "不可满足核只能包含本次的守卫假设");
         drop(probe);
-        // 全部守卫共享的输入不能区分局部前提。逐个守卫保留只依赖公共输入的前提、
-        // 不含比较的前提，以及与其共享其他输入的前提。丢掉合取项只会削弱前提。
+        // 全部守卫共享的输入不能区分局部前提。先选公共比较和共用局部输入的比较，
+        // 再补充只涉及已选输入及公共符号的其他前提。丢掉合取项只会削弱前提。
         let mut common = vec![true; nodes.len()];
         for &i in &required {
             let used = reachable(&nodes, std::iter::once(i))?;
@@ -283,13 +283,62 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             }
         }
         let general = supported(&nodes, (0..nodes.len()).map(|i| common[i] || !related[i]).collect(), free)?;
+        // 仅在本次核内复用已证矛盾。完整的声明身份保留提取范围等参数，
+        // 局部自由常量按排序和首次出现次序编号，不能合并同一问题里的不同常量。
+        #[derive(Hash, PartialEq, Eq)]
+        enum Shape {
+            Local(Z3_sort, usize),
+            Fixed(Z3_ast),
+            App(Z3_func_decl, Vec<usize>),
+        }
+        let mut shapes = ahash::AHashMap::new();
+        let mut proven = ahash::AHashSet::new();
         let mut cost = 0usize;
         for i in required {
             let used = reachable(&nodes, std::iter::once(i))?;
             let separate = supported(&nodes, (0..nodes.len()).map(|j| general[j] || !used[j]).collect(), free)?;
-            let facts: Vec<_> =
-                local.iter().copied().filter(|&j| !nodes[j].comparison || general[j] || !separate[j]).collect();
+            let mut facts: Vec<_> =
+                local.iter().copied().filter(|&j| nodes[j].comparison && (general[j] || !separate[j])).collect();
             let active = reachable(&nodes, facts.iter().copied().chain(std::iter::once(i)))?;
+            let relevant = supported(&nodes, (0..nodes.len()).map(|j| general[j] || active[j]).collect(), free)?;
+            facts.extend(local.iter().copied().filter(|&j| !nodes[j].comparison && relevant[j]));
+            let included = reachable(&nodes, facts.iter().copied().chain(std::iter::once(i)))?;
+            let mut numbers = ahash::AHashMap::new();
+            let mut ids = vec![0; nodes.len()];
+            for (j, node) in nodes.iter().enumerate() {
+                if !included[j] {
+                    continue;
+                }
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                let shape = if node.kind == free && node.args.is_empty() && !general[j] {
+                    let sort = Z3_get_sort(z3, node.term);
+                    let index = numbers.entry(sort).or_insert(0);
+                    *index += 1;
+                    Shape::Local(sort, *index)
+                } else if node.args.is_empty() {
+                    Shape::Fixed(node.term)
+                } else {
+                    let decl = Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, node.term));
+                    let mut args: Vec<_> = node.args.iter().map(|&k| ids[k]).collect();
+                    if node.kind == DeclKind::AND as u32
+                        || node.kind == DeclKind::OR as u32
+                        || node.kind == DeclKind::EQ as u32
+                    {
+                        args.sort_unstable();
+                    }
+                    Shape::App(decl, args)
+                };
+                let next = shapes.len();
+                ids[j] = *shapes.entry(shape).or_insert(next);
+            }
+            let mut premises: Vec<_> = facts.iter().map(|&j| ids[j]).collect();
+            premises.sort_unstable();
+            let key = (ids[i], premises);
+            if proven.contains(&key) {
+                continue;
+            }
             cost = cost.saturating_add(comparisons.iter().filter(|&&j| active[j]).count());
             if cost >= comparison_budget {
                 return Ok(false);
@@ -301,6 +350,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             if query(premise.z3_ast)?.1 != Z3_L_FALSE {
                 return Ok(false);
             }
+            proven.insert(key);
         }
         return Ok(true);
     }

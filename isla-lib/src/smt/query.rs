@@ -1739,6 +1739,46 @@ mod tests {
     }
 
     #[test]
+    fn guard_cut_reuses_only_sort_preserving_renamings_of_complete_local_checks() {
+        if !default_tactic_child(
+            "smt::query::tests::guard_cut_reuses_only_sort_preserving_renamings_of_complete_local_checks",
+        ) {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        // 两个对称局部问题只有变量名和析取顺序不同。颠倒比较方向后，第二个守卫有反例。
+        for (comparison, expected, checks) in [("(bvule u v)", true, 2), ("(bvule v u)", false, 3)] {
+            let text = CString::new(format!(
+                "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                 (declare-const u (_ BitVec 8)) (declare-const v (_ BitVec 8))
+                 (declare-const z (_ BitVec 8)) (declare-const a Bool) (declare-const b Bool)
+                 (assert (let ((g (or (bvule x y) a)) (h (or b {comparison})))
+                    (and (bvule x y) (bvule u v) (not a) (not b)
+                        (or (not g) (not h)) (or (and g h) (bvule z x)))))"
+            ))
+            .unwrap();
+            unsafe {
+                let root = parse_assertion(&ctx, &text);
+                let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                let solver = Solver::<B64>::new(&ctx);
+                let (_, comparisons) = field_slice::equalities(&ctx, &[root.z3_ast]).unwrap();
+                let original = solver.query_from_assertions(&[root.z3_ast]);
+                assert_eq!(
+                    Z3_solver_check(ctx.z3_ctx, original.z3_solver),
+                    if expected { Z3_L_FALSE } else { Z3_L_TRUE }
+                );
+                let before = z3_timeout::test_query_count();
+                assert_eq!(
+                    guard_cut::proves_unsat(&solver, &fragment, &root, comparisons, SourceLoc::unknown()).unwrap(),
+                    expected
+                );
+                assert_eq!(z3_timeout::test_query_count() - before, checks);
+            }
+        }
+    }
+
+    #[test]
     fn guard_cut_checks_every_required_assumption_in_its_own_neighborhood() {
         if !default_tactic_child(
             "smt::query::tests::guard_cut_checks_every_required_assumption_in_its_own_neighborhood",
