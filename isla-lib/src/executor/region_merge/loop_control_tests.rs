@@ -3,6 +3,24 @@ use crate::bitvector::b64::B64;
 use crate::smt::{Config, Context};
 
 #[test]
+fn counted_scan_rechecks_entry_reads_after_a_back_edge() {
+    let mut shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+    let reg = shared.symtab.intern("zscan_guard");
+    shared.registers.insert(reg, Ty::Bool);
+    let code = [Instr::Jump(Exp::Id(reg), 2, SourceLoc::unknown()), Instr::Goto(0), Instr::End];
+    let frame = LocalFrame::new(Name::from_u32(100), &[], &Ty::Unit, None, &code);
+    let region = Region {
+        branch_pc: 0,
+        has_back_edge: true,
+        join: RegionPoint::Instruction(2),
+        nodes: [1].into_iter().collect(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    };
+    assert!(!local_computation(&frame, &region, &shared), "回边会再次求值未列入区域节点的入口守卫");
+}
+
+#[test]
 fn loop_control_domains_group_equal_values_and_filter_by_parent() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let cfg = Config::new();

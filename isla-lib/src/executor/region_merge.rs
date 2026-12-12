@@ -918,8 +918,8 @@ pub(super) fn defer_region_branch<'ir, B: BV>(
     solver: &Solver<B>,
     info: SourceLoc,
 ) -> bool {
-    let eligible = if frame.region_execution.is_some() {
-        !solver.region_queries_deferred() && pure_callee(frame, shared)
+    let eligible = if let Some(parent) = &frame.region_execution {
+        !solver.region_queries_deferred() && (parent.region.has_back_edge || pure_callee(frame, shared))
     } else {
         frame.speculation_mode == SpeculationMode::Off
             && solver.defer_region_checks()
@@ -941,6 +941,9 @@ pub(super) fn defer_region_branch<'ir, B: BV>(
     region(frame, shared, summaries, limits.region_loop_analysis).is_ok_and(|region| {
         !region.has_back_edge
             && region.kind == RegionKind::Reconvergent
+            && (frame.region_execution.is_none()
+                || pure_callee(frame, shared)
+                || loop_control::pure_exit(frame, &region, shared))
             && static_call_rejection(&mut region.nodes.iter().copied(), frame, shared, summaries).is_none()
     })
 }
@@ -1305,7 +1308,9 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             let defer = solver.defer_region_checks()
                 || (arm_task_entry.is_none()
                     && can_fold_iterations(state, mode)
-                    && (pure_callee(frame, shared) || loop_control::bounded_scan(frame, &region, shared, solver)));
+                    && (pure_callee(frame, shared)
+                        || loop_control::pure_exit(frame, &region, shared)
+                        || loop_control::bounded_scan(frame, &region, shared, solver)));
             // 开启义务作用域的这一层认证出口；借用父作用域的层把义务留给其所有者。
             let owns_obligations = defer && !solver.region_queries_deferred();
             let probe_context = (!nested && crate::smt::probe_query_timings_enabled()).then(|| {

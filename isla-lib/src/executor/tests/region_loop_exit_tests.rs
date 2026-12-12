@@ -56,6 +56,51 @@ fn scan_certifies_the_whole_exit_instead_of_each_iteration() {
 }
 
 #[test]
+fn pure_early_return_keeps_the_loop_read_outside_its_guard() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zscan_state");
+    shared.registers.insert(reg, Ty::Bool);
+    let [index, end, value] = [1800, 1801, 1802].map(test_name);
+    let hit = SourceLoc::unknown_unique(71);
+    let outcome = SourceLoc::unknown_unique(72);
+    let program = vec![
+        Instr::Init(index, Ty::I64, Exp::I64(0), info()),
+        Instr::Init(end, Ty::I64, Exp::I64(1), info()),
+        Instr::Jump(Exp::Call(Op::Gt, vec![Exp::Id(index), Exp::Id(end)]), 12, info()),
+        Instr::Copy(Loc::Id(value), Exp::Id(reg), info()),
+        Instr::Jump(input(0), 7, hit),
+        Instr::Copy(Loc::Id(index), Exp::Call(Op::Add, vec![Exp::Id(index), Exp::I64(1)]), info()),
+        Instr::Goto(2),
+        Instr::Jump(input(1), 10, outcome),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(13),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(value), info()),
+        Instr::Goto(13),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ];
+    let run = |merge| {
+        super::loop_segment_tests::segment_paths(
+            program.clone(),
+            &shared,
+            2,
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            crate::memory::Memory::new(),
+            |frame| {
+                frame.regs_mut().assign(reg, Val::Bool(true), &shared);
+                frame.vars_mut().insert(value, UVal::Uninit(&Ty::Bool));
+            },
+        )
+    };
+    let off = run(false);
+    let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || run(true));
+    equivalent_paths(&off, &on, 2, true);
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].events.iter().filter(|e| matches!(e, Event::ReadReg(name, _, _) if *name == reg)).count(), 2);
+    assert_eq!(observed.queried.iter().filter(|&&loc| loc == outcome).count(), 0);
+}
+
+#[test]
 fn counted_scan_discards_a_read_before_a_contradictory_exit() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zdead_scan_read");
