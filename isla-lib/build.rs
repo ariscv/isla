@@ -103,7 +103,34 @@ fn configure_z3() {
     println!("cargo:lib_dir={lib_dir}");
 }
 
+fn build_sat_library(solver: &str) {
+    use std::env;
+    use std::path::PathBuf;
+
+    let source = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("third_party");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(solver);
+    std::fs::create_dir_all(&out).unwrap();
+    println!("cargo:rerun-if-changed={}", source.display());
+    let status = Command::new("make")
+        .current_dir(&out)
+        .arg("-f")
+        .arg(source.join("Makefile"))
+        .env("MAKEFLAGS", env::var("CARGO_MAKEFLAGS").unwrap())
+        .arg(format!("solver={solver}"))
+        .arg(format!("lib{solver}.a"))
+        .status()
+        .expect("无法启动 make 构建 SAT 求解库");
+    assert!(status.success(), "构建 {solver} 失败");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static={solver}");
+}
+
 fn main() {
+    build_sat_library("cadical");
+    build_sat_library("kissat");
+    let runtime = if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" { "c++" } else { "stdc++" };
+    println!("cargo:rustc-link-lib=dylib={runtime}");
+
     match (std::env::var("HOST").unwrap().as_str(), std::env::var("TARGET").unwrap().as_str()) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
         ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu") => configure_z3(),

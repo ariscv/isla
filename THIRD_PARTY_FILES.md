@@ -40,3 +40,15 @@ These models provided by default on the web interface:
 | ------------ | -------------------------------------- | --------- |
 | BSD 3-Clause | web/client/dist/aarch64.cat            | ARM       |
 | CeCILL-B     | web/client/dist/riscv.cat              | herdtools |
+
+## 进程内 SAT 求解库
+
+| 库 | 许可 | 官方源码归档 SHA-256 |
+| --- | --- | --- |
+| [CaDiCaL 3.1.0](https://github.com/arminbiere/cadical/releases/tag/rel-3.1.0) | [MIT](isla-lib/third_party/cadical/LICENSE) | `187fb83106e8d7964f1d409ebf056f3853105c2a8ec32427472eff734c9ccb01` |
+| [Kissat 4.0.4](https://github.com/arminbiere/kissat/releases/tag/rel-4.0.4) | [MIT](isla-lib/third_party/kissat/LICENSE) | `bfe93eaa6323b48011e4b1fcf74b3f2e20f9de544767e728009e5b2018296193` |
+
+`isla-lib/third_party` 只保留库源码、头文件、版本与许可。构建规则在 Cargo 的 `OUT_DIR` 中生成两个独立静态库。更新上游版本时请复核以下本地改动。
+
+- CaDiCaL 的 `citten.c` 将两个与 Kissat 同名的内部函数限定在文件内。选项构造器会重写 `Options::table`，因此将该表设为线程局部变量。
+- Kissat 的 `build.h` 使用固定构建标识。4.0.4 的 `kissat_set_terminate` 仅保存回调，`terminate.h` 在已有终止检查点调用它并登记终止标记。

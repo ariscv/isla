@@ -42,6 +42,9 @@ Then build isla and friends, currently tested with (stable) Rust 1.70:
 cargo build --release
 ```
 
+构建 `isla-lib` 还需要 GNU Make、C 编译器、支持 C++17 的编译器和 `ar`。
+[CaDiCaL 与 Kissat 源码](THIRD_PARTY_FILES.md#进程内-sat-求解库)随仓库提供，构建时静态链接，无需安装求解器命令行程序。
+
 ### Z3
 
 Isla 需要 Z3 5.4.0.0 或更高版本的共享库。原生 x86-64 GNU/Linux 构建默认读取
@@ -779,6 +782,10 @@ isarch 和 `make solve-*` 缺省不设单次 Z3 调用限时。`--smt-timeout` �
 显式丢弃真实求解失败的路径时，isarch 收尾报告首个 Sail 位置和用途，返回 **66**，在运行摘要和路径缓存 manifest 写入 `valid=false`、`invalid_reasons` 及丢弃记录。judge、`--check-samples` 和 fuzz 拒绝加载该缓存。程序外限、信号、资源失败及样本验收查询沿用各自处理。
 
 ### 求解策略
+
+全局选项 `--z3-backend <cadical|kissat|z3>` 选择 `default` 策略中通过 `sat_lowering` 降低的查询的 SAT 后端。
+默认使用 CaDiCaL 3.1.0。`kissat` 使用 Kissat 4.0.4。这两个后端共享 Z3 预处理、内存中的 CNF、模型恢复及单次查询限时。
+选择 `z3` 沿用原来的 Z3 `sat` 策略。其他查询的求解路线不变。对照时将该选项放在子命令之前，保持输入、种子和限时相同。
 
 直接运行 `isarch` 时，不传 `--tastic` 使用 Z3 的 `default` 策略；也可显式选择
 `--tastic qffp`、`--tastic qfaufbv` 或 `--tastic smt`。策略仍需通过当前 Z3 的随机种子参数能力检查。

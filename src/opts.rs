@@ -47,7 +47,7 @@ use isla_lib::ir::serialize::{read_serialized_architecture, DeserializedArchitec
 use isla_lib::ir::*;
 use isla_lib::ir_parser;
 use isla_lib::log;
-use isla_lib::smt::{configure_tastic, z3_version, Tactic};
+use isla_lib::smt::{configure_solver, z3_version, Tactic, Z3Backend};
 use isla_lib::smt_parser;
 use isla_lib::value_parser;
 use isla_lib::zencode;
@@ -135,6 +135,7 @@ pub fn common_opts() -> Options {
     opts.optmulti("", "reset-constraint", "property to enforce at the reset_registers builtin", "<constraint>");
     opts.optmulti("", "fun-assumption", "add an assumption about the behaviour of a Sail function", "<assumption>");
     opts.optflag("", "no-model-reg-init", "don't use register initializers from the model");
+    opts.optopt("", "z3-backend", "选择 sat_lowering 的 SAT 后端（默认 cadical）", "<cadical|kissat|z3>");
     opts.optopt("", "tastic", "指定 Z3 tactic：default、qfaufbv、qffp、smt（默认 default）", "<name>");
     opts.optflag("", "version", "print out version and stop.");
     opts
@@ -225,7 +226,13 @@ pub fn parse_matches(opts: &Options) -> Matches {
         }),
         None => Tactic::default(),
     };
-    configure_tastic(tactic);
+    let backend = matches.opt_str("z3-backend").map_or_else(Z3Backend::default, |name| {
+        name.parse::<Z3Backend>().unwrap_or_else(|error| {
+            eprintln!("{error}");
+            print_usage(opts, "", 1)
+        })
+    });
+    configure_solver(tactic, backend);
 
     let debug_opts = matches.opt_str("debug").unwrap_or_else(|| "".to_string());
     let logging_flags =

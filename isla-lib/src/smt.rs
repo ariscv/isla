@@ -331,7 +331,7 @@ pub(crate) use witness_shadow::WitnessPool;
 mod dependencies;
 pub mod smtlib;
 mod tactic;
-pub use tactic::Tactic;
+pub use tactic::{Tactic, Z3Backend};
 mod dedup;
 mod deferred_assertions;
 pub(crate) mod memory_reclaim;
@@ -346,6 +346,7 @@ pub(crate) use arm_error_replay::ArmErrorReplay;
 mod loop_observations;
 pub mod no_smt;
 mod query;
+mod sat;
 mod timeout_report;
 pub(crate) use query::ArmErrorQueries;
 #[cfg(feature = "smt-thread-interrupt")]
@@ -3464,6 +3465,7 @@ impl SmtResult {
 }
 
 struct SmtConfig {
+    backend: Z3Backend,
     tactic: Tactic,
     seed_param: &'static CStr,
 }
@@ -3474,6 +3476,10 @@ static SMT_CONFIG: OnceLock<SmtConfig> = OnceLock::new();
 /// Z3 参数支持取决于版本及 tactic，因此按实际加载的库查询能力，不硬编码版本分界。
 /// 不支持随机种子或试图更改已确定的 tactic 时直接终止。
 pub fn configure_tastic(tactic: Tactic) {
+    configure_solver(tactic, Z3Backend::default());
+}
+
+pub fn configure_solver(tactic: Tactic, backend: Z3Backend) {
     let config = SMT_CONFIG.get_or_init(|| {
         let version = z3_version();
         let ctx = Context::new(Config::new());
@@ -3505,9 +3511,10 @@ pub fn configure_tastic(tactic: Tactic) {
             Z3_solver_dec_ref(ctx.z3_ctx, solver);
             let seed_param = seed_param
                 .unwrap_or_else(|| panic!("Z3 {version} 的 tactic {tactic:?} 不支持随机种子参数 seed / random_seed"));
-            SmtConfig { tactic, seed_param }
+            SmtConfig { tactic, backend, seed_param }
         }
     });
+    assert_eq!(config.backend, backend, "SMT 已初始化，不能更改 SAT 后端");
     assert_eq!(config.tactic, tactic, "SMT 已初始化，不能更改 tactic");
 }
 
@@ -5210,7 +5217,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         let check_started = Instant::now();
         let native = if lowered {
-            timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, native_assumptions, info)
+            query.check_lowered(SmtOperation::CheckSatAssuming, native_assumptions, info)
         } else {
             self.check_assumptions_with_witness_locks(query.z3_solver, native_assumptions, targets, info, false)
         };
@@ -5497,7 +5504,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
         let native = if lowered {
-            timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, query.assumptions(&assumptions), info)
+            query.check_lowered(SmtOperation::CheckSat, query.assumptions(&assumptions), info)
         } else {
             self.check_assumptions_with_witness_locks(
                 query.z3_solver,
@@ -5546,19 +5553,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 缓存失效——缓存模型满足的是当前断言集（自缓存以来没有新增
     /// `Def::Assert`），与这次探测的假设和结果无关。
     fn record_check_result(&mut self, result: &SmtResult, queried_solver: Z3_solver) {
-        self.record_check_result_with(result, queried_solver, |_| Ok(true)).unwrap();
+        let ctx = self.ctx.z3_ctx;
+        self.record_check_result_with(result, || unsafe { Z3_solver_get_model(ctx, queried_solver) }, |_| Ok(true))
+            .unwrap();
     }
 
     fn record_check_result_with(
         &mut self,
         result: &SmtResult,
-        queried_solver: Z3_solver,
+        get_model: impl FnOnce() -> Z3_model,
         prepare_model: impl FnOnce(Z3_model) -> Result<bool, SmtError>,
     ) -> Result<bool, SmtError> {
         let mut recorded = false;
         if matches!(result, Sat) {
             unsafe {
-                let model = Z3_solver_get_model(self.ctx.z3_ctx, queried_solver);
+                let model = get_model();
                 if !model.is_null() {
                     Z3_model_inc_ref(self.ctx.z3_ctx, model);
                     match prepare_model(model) {

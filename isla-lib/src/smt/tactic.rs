@@ -37,3 +37,33 @@ impl Tactic {
         .unwrap()
     }
 }
+
+/// 只选择 sat_lowering 的最终 SAT 求解器。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Z3Backend {
+    #[default]
+    Cadical,
+    Kissat,
+    Z3,
+}
+
+impl FromStr for Z3Backend {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "cadical" => Ok(Self::Cadical),
+            "kissat" => Ok(Self::Kissat),
+            "z3" => Ok(Self::Z3),
+            _ => Err(format!("不支持的 SAT 后端 {name:?}，可选值为 cadical、kissat、z3")),
+        }
+    }
+}
+
+#[test]
+fn sat_backend_names_and_default() {
+    assert_eq!(Z3Backend::default(), Z3Backend::Cadical);
+    assert_eq!("cadical".parse(), Ok(Z3Backend::Cadical));
+    assert_eq!("kissat".parse(), Ok(Z3Backend::Kissat));
+    assert_eq!("z3".parse(), Ok(Z3Backend::Z3));
+    assert!("auto".parse::<Z3Backend>().is_err());
+}
