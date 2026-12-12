@@ -203,14 +203,20 @@ impl Session {
             )
         };
         let index = |i| u64::try_from(Z3_get_decl_int_parameter(z3, decl, i)).unwrap();
-        let bv = |width, digits: &CStr| bitwuzla_mk_bv_value(tm, bitwuzla_mk_bv_sort(tm, width), digits.as_ptr(), 10);
+        let bit = |value| bitwuzla_mk_bv_value_uint64(tm, bitwuzla_mk_bv_sort(tm, 1), value);
         let target = match kind {
             decl_kind::TRUE => return bitwuzla_mk_true(tm),
             decl_kind::FALSE => return bitwuzla_mk_false(tm),
-            decl_kind::BIT0 => return bv(1, c"0"),
-            decl_kind::BIT1 => return bv(1, c"1"),
+            decl_kind::BIT0 => return bit(0),
+            decl_kind::BIT1 => return bit(1),
             decl_kind::BNUM => {
-                let sort = self.sort(z3, Z3_get_sort(z3, node));
+                let source = Z3_get_sort(z3, node);
+                let sort = self.sort(z3, source);
+                if Z3_get_bv_sort_size(z3, source) <= 64 {
+                    let mut value = 0;
+                    assert!(Z3_get_numeral_uint64(z3, node, &mut value), "至多 64 位的位向量字面量必须能转换为 u64");
+                    return bitwuzla_mk_bv_value_uint64(tm, sort, value);
+                }
                 return bitwuzla_mk_bv_value(tm, sort, Z3_get_numeral_string(z3, node), 10);
             }
             decl_kind::CONST_ARRAY => {
@@ -290,12 +296,12 @@ impl Session {
             decl_kind::ROTATE_LEFT => return op(BITWUZLA_KIND_BV_ROLI, args, &[index(0)]),
             decl_kind::ROTATE_RIGHT => return op(BITWUZLA_KIND_BV_RORI, args, &[index(0)]),
             decl_kind::BIT2BOOL => {
-                let bit = op(BITWUZLA_KIND_BV_EXTRACT, args, &[index(0), index(0)]);
-                return op(BITWUZLA_KIND_EQUAL, &[bit, bv(1, c"1")], &[]);
+                let extracted = op(BITWUZLA_KIND_BV_EXTRACT, args, &[index(0), index(0)]);
+                return op(BITWUZLA_KIND_EQUAL, &[extracted, bit(1)], &[]);
             }
             decl_kind::MKBV => {
                 let bits: Vec<_> =
-                    args.iter().rev().map(|&b| op(BITWUZLA_KIND_ITE, &[b, bv(1, c"1"), bv(1, c"0")], &[])).collect();
+                    args.iter().rev().map(|&b| op(BITWUZLA_KIND_ITE, &[b, bit(1), bit(0)], &[])).collect();
                 return if bits.len() == 1 { bits[0] } else { op(BITWUZLA_KIND_BV_CONCAT, &bits, &[]) };
             }
             decl_kind::CARRY => {

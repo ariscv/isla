@@ -31,6 +31,7 @@ extern "C" {
     pub fn bitwuzla_mk_true(tm: *mut Manager) -> Term;
     pub fn bitwuzla_mk_false(tm: *mut Manager) -> Term;
     pub fn bitwuzla_mk_bv_min_signed(tm: *mut Manager, sort: Sort) -> Term;
+    pub fn bitwuzla_mk_bv_value_uint64(tm: *mut Manager, sort: Sort, value: u64) -> Term;
     pub fn bitwuzla_mk_bv_value(tm: *mut Manager, sort: Sort, digits: *const c_char, base: u8) -> Term;
     pub fn bitwuzla_mk_const(tm: *mut Manager, sort: Sort, symbol: *const c_char) -> Term;
     pub fn bitwuzla_mk_const_array(tm: *mut Manager, sort: Sort, value: Term) -> Term;

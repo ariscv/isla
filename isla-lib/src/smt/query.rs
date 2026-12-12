@@ -2160,6 +2160,55 @@ mod tests {
         }
     }
 
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_roundtrips_exact_numerals_on_eight_threads() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_roundtrips_exact_numerals_on_eight_threads") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| unsafe {
+                    let ctx = Context::new(Config::new());
+                    let z3 = ctx.z3_ctx;
+                    let solver = Solver::<B64>::new(&ctx);
+                    start.wait();
+                    for (width, digits) in [
+                        (1, ["0", "1", "1"]),
+                        (64, ["0", "18446744073709551615", "9223372036854775808"]),
+                        (65, ["0", "36893488147419103231", "18446744073709551616"]),
+                        (
+                            129,
+                            ["0", "680564733841876926926749214863536422911", "340282366920938463463374607431768211456"],
+                        ),
+                    ] {
+                        for expected in digits {
+                            let input = std::ffi::CString::new(format!(
+                                "(declare-const x (_ BitVec {width})) (assert (= x (_ bv{expected} {width})))"
+                            ))
+                            .unwrap();
+                            let formula = parse_assertion(&ctx, &input);
+                            let variable = Z3_get_app_arg(z3, rewrite::ast_as_app_unchecked(z3, formula.z3_ast), 0);
+                            let query = lower_assertion(&solver, &formula);
+                            assert_eq!(
+                                query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()),
+                                Ok(Z3_L_TRUE)
+                            );
+                            let actual = completed_model_ast(z3, query.model(), variable).unwrap();
+                            assert_eq!(Z3_get_bv_sort_size(z3, Z3_get_sort(z3, actual)), width);
+                            assert_eq!(
+                                CStr::from_ptr(Z3_get_numeral_string(z3, actual)).to_bytes(),
+                                expected.as_bytes()
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     const BACKENDS: &[&str] = &[
         "cadical",
         "kissat",
