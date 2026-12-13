@@ -1,0 +1,77 @@
+shape pure-decreasing-recursion-defer
+observe out_value
+
+mode off {
+    fork choose-n-b00 at="scan:27" {
+        arm "(= path_n #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_n #b00)"
+                return "true"
+                reg out_value "#b000"
+            }
+        }
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-step-and-vec at="scan:28" {
+                arm "(= path_n #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_n #b10)"
+                        return "true"
+                        reg out_value "#b011"
+                    }
+                }
+                arm "(or (= path_n #b01) (= path_n #b11))" {
+                    fork choose-n-b00 at="scan:27" {
+                        arm "(= path_n #b01)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_n #b01)"
+                                return "true"
+                                reg out_value "#b001"
+                            }
+                        }
+                        arm "(= path_n #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_n #b11)"
+                                return "true"
+                                reg out_value "#b100"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-n-b00 at="scan:27" {
+        arm "(= path_n #b00)"
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-step-and-vec at="scan:28" {
+                arm "(= path_n #b10)"
+                arm "(or (= path_n #b01) (= path_n #b11))"
+            }
+            join resume-add-bits-step at="scan:29"
+            fork choose-add-bits-step at="scan:29" {
+                arm "(= path_n #b11)" {
+                    fork choose-add-bits-step at="scan:29" {
+                        arm "false"
+                        arm "true"
+                    }
+                }
+                arm "(or (= path_n #b01) (= path_n #b10))" {
+                    fork choose-add-bits-step at="scan:29" {
+                        arm "(= path_n #b01)"
+                        arm "(= path_n #b10)"
+                    }
+                }
+            }
+            join resume-add-bits-step-2 at="scan:29"
+        }
+    }
+    join scan-join-end at="scan:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_n #b00) #b000 (ite (= path_n #b01) #b001 (ite (= path_n #b10) #b011 #b100)))"
+    }
+}

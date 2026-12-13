@@ -1,0 +1,61 @@
+shape pure-enum-leaf-defer
+observe out_value
+
+mode off {
+    fork choose-tag-x at="prop:31" {
+        arm "(or (= path_x #b00) (= path_x #b01))" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(or (= path_x #b00) (= path_x #b01))"
+                return "true"
+                reg out_value "#b00"
+            }
+        }
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            fork choose-and-vec-x at="classify:27" {
+                arm "(= path_x #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b10)"
+                        return "true"
+                        reg out_value "#b01"
+                    }
+                }
+                arm "(= path_x #b11)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b11)"
+                        return "true"
+                        reg out_value "#b10"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-tag-x at="prop:31" {
+        arm "(or (= path_x #b00) (= path_x #b01))"
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            fork choose-and-vec-x at="classify:27" {
+                arm "(= path_x #b10)"
+                arm "(= path_x #b11)"
+            }
+            join classify-join-end at="classify:end"
+        }
+    }
+    join resume-code-tag at="prop:32"
+    fork choose-code-tag at="prop:32" {
+        arm "(or (= path_x #b00) (= path_x #b01))"
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            fork choose-code-tag-2 at="prop:32" {
+                arm "(= path_x #b10)"
+                arm "(= path_x #b11)"
+            }
+        }
+    }
+    join resume-code-tag-2 at="prop:32"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_x #b00) (= path_x #b01)) #b00 (ite (= path_x #b10) #b01 #b10))"
+    }
+}

@@ -1,0 +1,85 @@
+shape pure-loop-early-return-defer
+observe out_value
+
+mode off {
+    fork choose-and-vec-x at="search:31" {
+        arm "(or (= path_x #b00) (= path_x #b01))" {
+            fork choose-and-vec-x at="search:31" {
+                arm "(= path_x #b00)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b00)"
+                        return "true"
+                        reg out_value "#x14"
+                    }
+                }
+                arm "(= path_x #b01)" {
+                    ret search-ret-1 at="search:#1" {
+                        leaf done at="prop:end" kind="normal" {
+                            guard "(= path_x #b01)"
+                            return "true"
+                            reg out_value "#x13"
+                        }
+                    }
+                }
+            }
+        }
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            fork choose-x-x01 at="search:32" {
+                arm "(= path_x #b10)" {
+                    ret search-ret-2 at="search:#2" {
+                        leaf done at="prop:end" kind="normal" {
+                            guard "(= path_x #b10)"
+                            return "true"
+                            reg out_value "#x11"
+                        }
+                    }
+                }
+                arm "(= path_x #b11)" {
+                    ret search-ret-1 at="search:#1" {
+                        leaf done at="prop:end" kind="normal" {
+                            guard "(= path_x #b11)"
+                            return "true"
+                            reg out_value "#x12"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-and-vec-x at="search:31" {
+        arm "(or (= path_x #b00) (= path_x #b01))" {
+            fork choose-and-vec-x at="search:31" {
+                arm "(= path_x #b00)"
+                arm "(= path_x #b01)" {
+                    fork choose-x-x01 at="search:32" {
+                        arm "false" {
+                            ret search-ret-2 at="search:#2"
+                        }
+                        arm "true" {
+                            ret search-ret-1 at="search:#1"
+                        }
+                    }
+                }
+            }
+        }
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            fork choose-x-x01 at="search:32" {
+                arm "(= path_x #b10)" {
+                    ret search-ret-2 at="search:#2"
+                }
+                arm "(= path_x #b11)" {
+                    ret search-ret-1 at="search:#1"
+                }
+            }
+        }
+    }
+    join search-join-end at="search:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b00) #x14 (ite (= path_x #b01) #x13 (ite (= path_x #b10) #x11 #x12)))"
+    }
+}
