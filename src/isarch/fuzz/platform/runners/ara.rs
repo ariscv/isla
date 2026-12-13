@@ -1,13 +1,9 @@
-//! Ara 的向量配置、MMIO 退出和硬件反馈。
-use super::{
-    htif::{Backend, SpikePair},
-    riscv, BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner,
-};
+//! Ara 的硬件参数和仿真器配置。
+use super::{spike::*, RegisteredRunner};
 use crate::isarch::fuzz::platform::{CliOverrides, PlatformConfig};
-use crate::isarch::isa::{riscv::EntryMode, CaseGenerationError, ExpectedOutcome, GeneratedCase, Privilege};
-use isla_lib::executor::samples::Sample;
+use crate::isarch::isa::{CaseGenerationError, GeneratedCase};
 use serde::Deserialize;
-use std::{path::Path, process::Command, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 #[derive(Deserialize)]
 struct Harness {
@@ -20,12 +16,12 @@ struct Harness {
     timeout_seconds: u64,
 }
 
-pub struct AraRunner {
-    pair: SpikePair,
-    exit_address: u64,
-    vlen_bits: u32,
-    max_cycles: u64,
+pub struct Ara {
+    pub(super) max_cycles: u64,
+    pub(super) exit_address: u64,
+    pub(super) vlen_bits: u32,
 }
+pub type AraRunner = SpikeRunner<Ara>;
 
 impl AraRunner {
     pub fn new(config: Arc<PlatformConfig>, overrides: &CliOverrides) -> Result<Self, String> {
@@ -63,81 +59,44 @@ impl AraRunner {
             return Err("Ara 的装载窗口、退出地址或运行限额无效".into());
         }
         Ok(Self {
-            pair: SpikePair {
-                config,
-                load_window,
-                ram_size: harness.ram_size,
-                spike_isa: format!("rv64gcv_zfh_zvfh_zvl{}b", harness.vlen_bits),
-                timeout: Duration::from_secs(timeout),
-            },
-            exit_address: harness.exit_address,
-            vlen_bits: harness.vlen_bits,
-            max_cycles,
+            config,
+            load_window,
+            ram_size: harness.ram_size,
+            dut: Ara { exit_address: harness.exit_address, vlen_bits: harness.vlen_bits, max_cycles },
+            spike_isa: format!("rv64gcv_zfh_zvfh_zvl{}b", harness.vlen_bits),
+            timeout: Duration::from_secs(timeout),
         })
     }
 }
-
+impl Dut for Ara {
+    const PUTC: u64 = 0xc000_0000;
+    fn backend(&self) -> Backend {
+        Backend::Ara
+    }
+    fn vlen(&self) -> Option<u32> {
+        Some(self.vlen_bits)
+    }
+    fn check_case(&self, case: &GeneratedCase, _: [u64; 2], _: u64) -> Result<(), CaseGenerationError> {
+        check_bare_privileges(case, "Ara", false)
+    }
+    fn exit(&self) -> String {
+        format!("    li t0, {:#x}\n    sd a0, 0(t0)\n1:  j 1b\n", self.exit_address)
+    }
+    fn prepare(
+        &self,
+        command: &mut std::process::Command,
+        _: &std::path::Path,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        command.arg("-c").arg(self.max_cycles.to_string()).arg("-l").arg("ram,program.elf,elf");
+        Ok(())
+    }
+}
 impl RegisteredRunner for AraRunner {
     const KEY: &'static str = "ara";
 
     fn from_config(config: Arc<PlatformConfig>, overrides: &CliOverrides) -> Result<Self, String> {
         Self::new(config, overrides)
-    }
-}
-
-impl PlatformRunner for AraRunner {
-    fn supported_feedback(&self) -> Vec<&'static str> {
-        let mut channels = vec!["dut_native_perf"];
-        if self.pair.config.dut.verilator_coverage {
-            channels.push("verilator_cov");
-        }
-        channels
-    }
-
-    fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
-        let sys = case.riscv();
-        if sys.privilege != Privilege::Machine
-            || sys.satp != 0
-            || sys.status & (1 << 17) != 0
-            || !sys.pmp_entries.is_empty()
-            || matches!(
-                case.expected,
-                ExpectedOutcome::Retired { post_privilege: Privilege::Supervisor | Privilege::User, .. }
-            )
-        {
-            return Err(CaseGenerationError::UnobservableState("Ara 仅支持机器态、Bare 与无 PMP".into()));
-        }
-        let harness = riscv::prepare(case, EntryMode::Mprv, Some(self.vlen_bits), false)?;
-        let exit = format!("    li t0, {:#x}\n    sd a0, 0(t0)\n1:  j 1b", self.exit_address);
-        Ok(self.pair.prepare(case, harness, "ara.ld", 0xc0000000, &exit))
-    }
-
-    fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
-        self.pair.verify_elf(artifact, case).map(|_| ())
-    }
-
-    fn execute(
-        &self,
-        sample: &Sample,
-        case: &GeneratedCase,
-        artifact: &BuiltArtifact,
-        directory: &Path,
-        request: ExecutionRequest<'_>,
-    ) -> ExecutionResult {
-        let feedback = request.feedback;
-        self.pair.execute(sample, case, artifact, directory, request, Backend::Ara, |ara_dir| {
-            let mut coverage_file = None;
-            let mut ara = Command::new(&self.pair.config.dut.executable);
-            ara.arg("-c").arg(self.max_cycles.to_string()).arg("-l").arg("ram,program.elf,elf");
-            if self.pair.config.dut.verilator_coverage && feedback.enabled("verilator_cov") {
-                let path = ara_dir.join("coverage.dat");
-                ara.env("ARA_COVERAGE_FILE", &path);
-                coverage_file = Some(path);
-            } else {
-                ara.env_remove("ARA_COVERAGE_FILE");
-            }
-            (ara, coverage_file)
-        })
     }
 }
 

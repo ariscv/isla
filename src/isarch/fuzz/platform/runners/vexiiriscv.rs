@@ -1,27 +1,33 @@
 //! VexiiRiscv 的单核 RV64GC TestBench 与官方 Spike。
 use super::{
-    htif::{self, Backend, Failure, Outcome, SpikePair},
-    riscv, BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner,
+    riscv,
+    spike::{outcome_code, Backend, Dut, Failure, Outcome, SpikeRunner},
+    BuiltArtifact, RegisteredRunner,
 };
 use crate::isarch::fuzz::{
     options::EmuHost,
     platform::{CliOverrides, PlatformConfig},
 };
-use crate::isarch::isa::{
-    riscv::{EntryMode, Riscv64Isa},
-    CaseGenerationError, GeneratedCase,
-};
-use isla_lib::executor::samples::Sample;
+use crate::isarch::isa::{riscv::Riscv64Isa, CaseGenerationError, GeneratedCase};
 use serde::Deserialize;
-use std::{path::Path, process::Command, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{atomic::AtomicBool, Arc},
+    time::Duration,
+};
 
 const PUTC: u64 = 0x1000_0000;
 const EXIT: u64 = 0x1000_0008;
 
-pub struct VexiiRiscvRunner {
-    pair: SpikePair,
+pub struct VexiiRiscv {
+    executable: PathBuf,
+    ram_base: u64,
+    ram_size: u64,
     max_cycles: u64,
 }
+pub type VexiiRiscvRunner = SpikeRunner<VexiiRiscv>;
 
 impl RegisteredRunner for VexiiRiscvRunner {
     const KEY: &'static str = "vexiiriscv";
@@ -69,39 +75,46 @@ impl RegisteredRunner for VexiiRiscvRunner {
         {
             return Err("VexiiRiscv 的装载窗口、MMIO 地址或扩展与 RV64GC TestBench 不符".into());
         }
+        let executable = config.dut.executable.clone();
         Ok(Self {
-            pair: SpikePair {
-                config,
-                load_window: [base, end],
-                ram_size: ram.size,
-                spike_isa: "rv64gc".into(),
-                timeout: Duration::from_secs(timeout),
-            },
-            max_cycles,
+            config,
+            load_window: [base, end],
+            ram_size: ram.size,
+            dut: VexiiRiscv { executable, ram_base: base, ram_size: ram.size, max_cycles },
+            spike_isa: "rv64gc".into(),
+            timeout: Duration::from_secs(timeout),
         })
     }
 }
 
-impl VexiiRiscvRunner {
+impl VexiiRiscv {
     fn command(&self, elf: &Path) -> Command {
-        let mut command = Command::new(&self.pair.config.dut.executable);
+        let mut command = Command::new(&self.executable);
         command
             .arg("--elf")
             .arg(elf)
             .arg("--max-cycles")
             .arg(self.max_cycles.to_string())
             .arg("--ram-base")
-            .arg(format!("{:#010x}", self.pair.load_window[0]))
+            .arg(format!("{:#010x}", self.ram_base))
             .arg("--ram-size")
-            .arg(format!("{:#010x}", self.pair.ram_size))
+            .arg(format!("{:#010x}", self.ram_size))
             .arg("--exit-addr")
             .arg(format!("{EXIT:#010x}"));
         command
     }
 }
 
-impl PlatformRunner for VexiiRiscvRunner {
-    fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
+impl Dut for VexiiRiscv {
+    const ATOMICS: bool = true;
+    const LINKER_NAME: &'static str = "vexiiriscv.ld";
+    const PUTC: u64 = PUTC;
+
+    fn backend(&self) -> Backend {
+        Backend::VexiiRiscv { max_cycles: self.max_cycles }
+    }
+
+    fn check_case(&self, case: &GeneratedCase, _: [u64; 2], _: u64) -> Result<(), CaseGenerationError> {
         // 默认 32 位物理地址、零位 ASID 的 Sv39 实现仅保留 MODE[3] 和 20 位 PPN。
         if case.riscv().satp & !0x8000_0000_000f_ffff != 0 {
             return Err(CaseGenerationError::UnobservableState("VexiiRiscv 的 satp".into()));
@@ -110,20 +123,14 @@ impl PlatformRunner for VexiiRiscvRunner {
         if riscv::instruction_csr(&case.instruction_bytes) == Some((0x301, true)) {
             return Err(CaseGenerationError::UnobservableState("misa".into()));
         }
-        let harness = riscv::prepare(case, EntryMode::Mprv, None, true)?;
-        // 非缓存的 EXIT 接收完整的 64 位结果。DUT 写入即停机，保留结束符号以核验出口。
-        let exit = format!(
-            r"    li t0, {PUTC:#x}
-    sd a0, 8(t0)
-.globl isla_done
-isla_done:
-    j isla_done"
-        );
-        Ok(self.pair.prepare(case, harness, "vexiiriscv.ld", PUTC, &exit))
+        Ok(())
     }
 
-    fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
-        let words = self.pair.verify_elf(artifact, case)?;
+    fn exit(&self) -> String {
+        format!("    li t0, {PUTC:#x}\n    sd a0, 8(t0)\n.globl isla_done\nisla_done:\n    j isla_done\n")
+    }
+
+    fn verify_elf(&self, artifact: &BuiltArtifact, words: &BTreeMap<u64, (u32, usize)>) -> Result<(), String> {
         let done = *artifact.symbols.get("isla_done").ok_or("VexiiRiscv ELF 缺少符号 isla_done")?;
         // .option norvc 下依次是 lui t0, 0x10000、sd a0, 8(t0) 和原地跳转。
         if done < 8
@@ -138,23 +145,9 @@ isla_done:
         Ok(())
     }
 
-    fn execute(
-        &self,
-        sample: &Sample,
-        case: &GeneratedCase,
-        artifact: &BuiltArtifact,
-        directory: &Path,
-        request: ExecutionRequest<'_>,
-    ) -> ExecutionResult {
-        self.pair.execute(
-            sample,
-            case,
-            artifact,
-            directory,
-            request,
-            Backend::VexiiRiscv { max_cycles: self.max_cycles },
-            |dir| (self.command(&dir.join("program.elf")), None),
-        )
+    fn prepare(&self, command: &mut Command, directory: &Path, _: &AtomicBool) -> Result<(), String> {
+        *command = self.command(&directory.join("program.elf"));
+        Ok(())
     }
 }
 
@@ -187,7 +180,7 @@ pub(super) fn decode_mmio(stdout: &str, stderr: &str, status: i64, max_cycles: u
         return invalid;
     }
     let Ok(code) = u64::from_str_radix(hex, 16) else { return invalid };
-    htif::decode_code(code)
+    outcome_code(code)
 }
 
 #[cfg(test)]
@@ -196,12 +189,13 @@ mod tests {
     use crate::isarch::fuzz::{
         platform::{
             observation::{compare, ComparisonScope, ObservedSideOutcome, RunStatus, SideStatus},
-            runners::{build_elf, command_line, htif::decode_exit},
+            runners::{build_elf, command_line, spike::decode_exit, PlatformRunner},
             DifftestObservation, Platform,
         },
         testcase::tests::{case, config},
     };
     use crate::isarch::isa::{riscv::RiscvPte, ExpectedOutcome, Privilege};
+    use isla_lib::executor::samples::Sample;
     use serde_json::json;
     use std::fs;
 
@@ -226,9 +220,9 @@ mod tests {
         assert_eq!(platform.config().runner, "vexiiriscv");
         let options = CliOverrides { max_cycles: Some(456), timeout: Some(7), ..Default::default() };
         let runner = VexiiRiscvRunner::from_config(Arc::new(config("vexiiriscv")), &options).unwrap();
-        assert_eq!(runner.pair.timeout, Duration::from_secs(7));
+        assert_eq!(runner.timeout, Duration::from_secs(7));
         assert_eq!(
-            command_line(&runner.command(Path::new("/case/program.elf")))[1..],
+            command_line(&runner.dut.command(Path::new("/case/program.elf")))[1..],
             [
                 "--elf",
                 "/case/program.elf",
@@ -254,9 +248,9 @@ mod tests {
     fn elf_checks_payload_terminal_and_htif() {
         let platform = Platform::from_config(config("vexiiriscv"), &Default::default()).unwrap();
         let runner = VexiiRiscvRunner::from_config(Arc::new(config("vexiiriscv")), &Default::default()).unwrap();
-        assert_eq!(runner.max_cycles, 1_000_000);
-        assert_eq!(runner.pair.spike_isa, "rv64gc");
-        assert_eq!(runner.pair.ram_size, 0x08000000);
+        assert_eq!(runner.dut.max_cycles, 1_000_000);
+        assert_eq!(runner.spike_isa, "rv64gc");
+        assert_eq!(runner.ram_size, 0x08000000);
         let mut case = case("vexiiriscv", &[0x93, 0x80, 0x10, 0]);
         let prepared = runner.emit_case(&case).unwrap();
         assert!(prepared.assembly.contains("    sd a0, 8(t0)"));
@@ -319,19 +313,19 @@ mod tests {
 
         // U 态 ecall 的原因码正确，但 MPP 核验失败，退出码为 (77 << 8) | (128 + 8)。
         let expected = ExpectedOutcome::SyncTrap { cause: 8, tval: Some(0), partial_checks: Default::default() };
-        let bad = decode_exit("[VEXIIRISCV] exit=0x4d88 cycles=30", "", 0, DUT).observation(
+        let bad = decode_exit("[VEXIIRISCV] exit=0x4d88 cycles=30", "", 0, DUT, None).observation(
             "VexiiRiscv",
             &expected,
+            Privilege::User,
             json!({}),
             None,
-            Privilege::User,
         );
-        let good = decode_exit("*** FAILED *** (tohost = 136)", "", 136, Backend::Spike).observation(
+        let good = decode_exit("*** FAILED *** (tohost = 136)", "", 136, Backend::Spike, None).observation(
             "Spike",
             &expected,
+            Privilege::User,
             json!({}),
             None,
-            Privilege::User,
         );
         assert_eq!(bad.failed_check.as_deref(), Some("privilege"));
         assert_eq!(
@@ -462,19 +456,19 @@ mod tests {
         assert!(trap.contains("    li t2, 3\n    bne t1, t2, fail_privilege\n"));
         assert!(trap.contains("    li t1, 0x100000000\n    xor t1, t1, s1\n"));
         assert!(trap.contains("    bnez t1, fail_tval\n"));
-        let wrong = decode_exit("[VEXIIRISCV] exit=0x4985 cycles=75", "", 0, DUT).observation(
+        let wrong = decode_exit("[VEXIIRISCV] exit=0x4985 cycles=75", "", 0, DUT, None).observation(
             "VexiiRiscv",
             &bare.expected,
+            Privilege::Machine,
             json!({}),
             None,
-            Privilege::Machine,
         );
-        let good = decode_exit("*** FAILED *** (tohost = 133)", "", 133, Backend::Spike).observation(
+        let good = decode_exit("*** FAILED *** (tohost = 133)", "", 133, Backend::Spike, None).observation(
             "Spike",
             &bare.expected,
+            Privilege::Machine,
             json!({}),
             None,
-            Privilege::Machine,
         );
         assert_eq!(wrong.failed_check.as_deref(), Some("tval"));
         assert_eq!(compare(&bare.expected, &wrong, &good), (ComparisonScope::ThreeWay, SideStatus::Ref, false));
@@ -483,19 +477,19 @@ mod tests {
     #[test]
     fn native_mmio_requires_a_unique_complete_record_and_matching_status() {
         let native = |log, status| match status {
-            0 => decode_exit(log, "", status, DUT),
-            _ => decode_exit("", log, status, DUT),
+            0 => decode_exit(log, "", status, DUT, None),
+            _ => decode_exit("", log, status, DUT, None),
         };
         assert_eq!(
-            decode_exit("", "[VEXIIRISCV] exit=0x40 cycles=9", 0, DUT),
+            decode_exit("", "[VEXIIRISCV] exit=0x40 cycles=9", 0, DUT, None),
             Outcome::Unobserved(Failure::InvalidExit)
         );
         assert_eq!(
-            decode_exit("[VEXIIRISCV] timeout cycles=1000000", "", 124, DUT),
+            decode_exit("[VEXIIRISCV] timeout cycles=1000000", "", 124, DUT, None),
             Outcome::Unobserved(Failure::InvalidExit)
         );
         assert_eq!(
-            decode_exit("[VEXIIRISCV] exit=0x40 cycles=9", "[VEXIIRISCV] timeout cycles=1000000", 0, DUT),
+            decode_exit("[VEXIIRISCV] exit=0x40 cycles=9", "[VEXIIRISCV] timeout cycles=1000000", 0, DUT, None),
             Outcome::Unobserved(Failure::InvalidExit)
         );
         assert_eq!(native("[VEXIIRISCV] failed to open ELF: program.elf", 1), Outcome::Unobserved(Failure::Load));
@@ -531,15 +525,15 @@ mod tests {
             checks: Default::default(),
         };
         let dut = |log| {
-            decode_exit(log, "", 0, DUT).observation("VexiiRiscv", &expected, json!({}), None, Privilege::Machine)
+            decode_exit(log, "", 0, DUT, None).observation("VexiiRiscv", &expected, Privilege::Machine, json!({}), None)
         };
         let spike = |log| {
-            decode_exit(log, "", 64, Backend::Spike).observation(
+            decode_exit(log, "", 64, Backend::Spike, None).observation(
                 "Spike",
                 &expected,
+                Privilege::Machine,
                 json!({}),
                 None,
-                Privilege::Machine,
             )
         };
         let good = dut("[VEXIIRISCV] exit=0x40 cycles=962\n");
@@ -556,14 +550,17 @@ mod tests {
 
     #[test]
     fn process_failures_do_not_count_as_retirement() {
-        assert_eq!(decode_exit("%Error: Assertion failed", "", -6, DUT), Outcome::Unobserved(Failure::Assertion));
-        assert_eq!(decode_exit("[VEXIIRISCV] exit=0x40 cycles=9", "", -9, DUT), Outcome::Unobserved(Failure::Signal));
+        assert_eq!(decode_exit("%Error: Assertion failed", "", -6, DUT, None), Outcome::Unobserved(Failure::Assertion));
         assert_eq!(
-            decode_exit("*** FAILED *** (tohost = 64)", "", 0, Backend::Spike),
+            decode_exit("[VEXIIRISCV] exit=0x40 cycles=9", "", -9, DUT, None),
+            Outcome::Unobserved(Failure::Signal)
+        );
+        assert_eq!(
+            decode_exit("*** FAILED *** (tohost = 64)", "", 0, Backend::Spike, None),
             Outcome::Unobserved(Failure::InvalidExit)
         );
         assert_eq!(
-            decode_exit("[VEXIIRISCV] exit=0x40 cycles=9", "", 64, Backend::Spike),
+            decode_exit("[VEXIIRISCV] exit=0x40 cycles=9", "", 64, Backend::Spike, None),
             Outcome::Unobserved(Failure::InvalidExit)
         );
     }

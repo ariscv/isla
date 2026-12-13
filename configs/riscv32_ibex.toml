@@ -1,0 +1,57 @@
+# Ibex small 的 Simple System，1 MiB RAM，复位入口在基址加 0x80。
+includes = ["riscv32_imc.toml"]
+
+[threads]
+base = "0x00110000"
+top = "0x00120000"
+stride = "0x1000"
+
+[symbolic_addrs]
+base = "0x00120000"
+top = "0x00200000"
+stride = "0x10"
+
+[registers.defaults]
+PC = "0x00101000"
+pc_reset_address = "0x00100080"
+
+[symbolic_registers]
+cur_privilege = { allowed = ["Machine", "User"] }
+
+[symbolic_registers.misa]
+pin_mask = "0xffffffff"
+pin_value = "0x40101104"
+
+[const_primops]
+plat_enable_misaligned_access = true
+
+[[memory_regions]]
+name = "ibex_sample_ram"
+base = "0x00110000"
+size = "0x000f0000"
+region_type = "symbolic"
+
+[[pma_regions]]
+name = "ibex_ram"
+base = "0x00100000"
+size = "0x00100000"
+attr = "ram"
+atomic = false
+atomic_support = "none"
+reservability = "none"
+misaligned = "no_fault"
+
+[platform]
+isa = "riscv32"
+runner = "ibex"
+
+[platform.dut]
+name = "Ibex"
+executable = "ibex/build/lowrisc_ibex_ibex_simple_system_0/sim-verilator/Vibex_simple_system"
+
+[platform.harness]
+reserved = [0x00100000, 0x00110000]
+payload_addr = "0x00101000"
+
+[platform.harness.csr_init]
+misa = "0x40101104"

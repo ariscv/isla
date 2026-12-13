@@ -8,7 +8,22 @@ use std::sync::Arc;
 #[test]
 fn virtual_instruction_maps_to_exception_22() {
     let result = serde_json::json!({"ctor":"Virtual_Instruction","value":{"unit":true}});
-    assert_eq!(decode_trap(&result).unwrap(), Some((22, None)));
+    assert_eq!(decode_trap(&result, 64).unwrap(), Some((22, None)));
+}
+
+#[cfg(test)]
+#[test]
+fn rv32_trap_and_address_wrap() {
+    use serde_json::json;
+    let result = json!({"ctor":"Memory_Exception", "value":{"struct":{
+        "tuple#%bv32_%union zExceptionType0":{"bits":"11111111111111111111111111111100"},
+        "tuple#%bv32_%union zExceptionType1":{"ctor":"E_Load_Access_Fault","value":{"unit":true}}
+    }}});
+    assert_eq!(decode_trap(&result, 32).unwrap(), Some((5, Some(0xffff_fffc))));
+    assert!(decode_trap(&result, 64).is_err());
+    let pre = BTreeMap::from([("x1".into(), json!({"bits":"11111111111111111111111111111100"}))]);
+    let access = scalar_access(&[0x03, 0xa1, 0x40, 0], &pre, 32).unwrap().unwrap();
+    assert_eq!((access.va, access.width, access.store), (0, 4, false));
 }
 
 #[cfg(test)]
@@ -23,6 +38,7 @@ fn leaf_translation_keeps_superpage_and_napot_offsets() {
 
 #[derive(Clone, Debug)]
 pub struct RiscvReplayConfig {
+    pub xlen: usize,
     pub regions: Vec<Region>,
     pub harness: Harness,
     pub pmp: Option<Pmp>,
@@ -368,7 +384,11 @@ pub(crate) fn instruction_encoding(sample: &Sample) -> Result<Vec<u8>, String> {
     Ok(word.to_le_bytes()[..width / 8].to_vec())
 }
 
-pub(crate) fn scalar_access(bytes: &[u8], pre: &BTreeMap<String, Value>) -> Result<Option<ScalarAccess>, String> {
+pub(crate) fn scalar_access(
+    bytes: &[u8],
+    pre: &BTreeMap<String, Value>,
+    xlen: usize,
+) -> Result<Option<ScalarAccess>, String> {
     let (base, offset, width, store) = match bytes {
         [lo, hi] => {
             let word = u32::from(u16::from_le_bytes([*lo, *hi]));
@@ -410,8 +430,8 @@ pub(crate) fn scalar_access(bytes: &[u8], pre: &BTreeMap<String, Value>) -> Resu
         _ => unreachable!("机器码宽度已经验证"),
     };
     let value =
-        if base == 0 { 0 } else { bits(pre.get(&format!("x{base}")).ok_or("缺少访存基址寄存器")?, 64)? };
-    Ok(Some(ScalarAccess { va: value.wrapping_add_signed(offset), width, store }))
+        if base == 0 { 0 } else { bits(pre.get(&format!("x{base}")).ok_or("缺少访存基址寄存器")?, xlen)? };
+    Ok(Some(ScalarAccess { va: value.wrapping_add_signed(offset) & (u64::MAX >> (64 - xlen)), width, store }))
 }
 
 pub(crate) fn is_canonical(va: u64, va_bits: usize) -> bool {
@@ -492,7 +512,7 @@ fn exception_code(value: &Value) -> Result<u64, String> {
     })
 }
 
-pub(super) fn decode_trap(result: &Value) -> Result<Option<(u64, Option<u64>)>, String> {
+pub(super) fn decode_trap(result: &Value, xlen: usize) -> Result<Option<(u64, Option<u64>)>, String> {
     let value = &result["value"];
     Ok(Some(match result["ctor"].as_str() {
         Some("Illegal_Instruction") if value == &serde_json::json!({"unit":true}) => (2, None),
@@ -500,24 +520,24 @@ pub(super) fn decode_trap(result: &Value) -> Result<Option<(u64, Option<u64>)>, 
         Some("Memory_Exception") => {
             let fields = &value["struct"];
             (
-                exception_code(&fields["tuple#%bv64_%union zExceptionType1"])?,
-                Some(bits(&fields["tuple#%bv64_%union zExceptionType0"], 64)?),
+                exception_code(&fields[format!("tuple#%bv{xlen}_%union zExceptionType1")])?,
+                Some(bits(&fields[format!("tuple#%bv{xlen}_%union zExceptionType0")], xlen)?),
             )
         }
         Some("Trap") => {
             let fields = &value["struct"];
-            let prefix = "tuple#%enum zPrivilege_%union zctl_result_%bv64";
+            let prefix = format!("tuple#%enum zPrivilege_%union zctl_result_%bv{xlen}");
             privilege(&fields[format!("{prefix}0")])?;
             let ctl = &fields[format!("{prefix}1")];
             if ctl["ctor"] != "CTL_TRAP" {
-                return Err("冻结 RV64D 的 Trap 回放要求 CTL_TRAP".into());
+                return Err("Trap 回放要求 CTL_TRAP".into());
             }
-            bits(&fields[format!("{prefix}2")], 64)?;
+            bits(&fields[format!("{prefix}2")], xlen)?;
             let trap = &ctl["value"]["struct"];
             let cause = exception_code(&trap["trap"])?;
             let info = &trap["excinfo"];
             let tval = match info["ctor"].as_str() {
-                Some("Some<bits>") => Some(bits(&info["value"], 64)?),
+                Some("Some<bits>") => Some(bits(&info["value"], xlen)?),
                 Some("None<bits>") if info["value"] == serde_json::json!({"unit":true}) => Some(0),
                 _ => return Err("Sail CTL_TRAP 的 excinfo 无效".into()),
             };
@@ -527,7 +547,7 @@ pub(super) fn decode_trap(result: &Value) -> Result<Option<(u64, Option<u64>)>, 
     }))
 }
 
-pub(super) fn expected_outcome(sample: &Sample) -> Result<ExpectedOutcome, CaseGenerationError> {
+pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedOutcome, CaseGenerationError> {
     match &sample.terminal {
         Terminal::SailException { throw_location } => {
             return Ok(ExpectedOutcome::UnmodeledSailException { location: throw_location.clone() });
@@ -535,7 +555,7 @@ pub(super) fn expected_outcome(sample: &Sample) -> Result<ExpectedOutcome, CaseG
         Terminal::Normal => (),
         Terminal::ExecutionError { .. } => return Err("执行错误的路径不可回放".into()),
     }
-    if let Some((cause, tval)) = decode_trap(&sample.result)? {
+    if let Some((cause, tval)) = decode_trap(&sample.result, xlen)? {
         let mut partial_checks = sample.checks.clone();
         // execute 返回的是陷入请求。陷入后的状态栈及入口寄存器由硬件更新。
         for name in ["mstatus", "mepc", "mcause", "mtval", "sepc", "scause", "stval", "cur_privilege", "nextPC"] {
@@ -548,7 +568,7 @@ pub(super) fn expected_outcome(sample: &Sample) -> Result<ExpectedOutcome, CaseG
     match ctor {
         "Retire_Success" if sample.result["value"] == serde_json::json!({"unit":true}) => {
             Ok(ExpectedOutcome::Retired {
-                next_pc: bits(&sample.post_registers["nextPC"], 64)?,
+                next_pc: bits(&sample.post_registers["nextPC"], xlen)?,
                 post_privilege: privilege(&sample.post_registers["cur_privilege"])?,
                 checks: sample.checks.clone(),
             })
@@ -608,9 +628,10 @@ pub(super) fn generate_case(
     }
     let pre = &sample.pre_registers;
     let instruction_bytes = instruction_encoding(sample)?;
-    let pc = bits(&pre["PC"], 64)?;
+    let xlen = platform.xlen;
+    let pc = bits(&pre["PC"], xlen)?;
     if platform.harness.payload_addr.is_some_and(|address| pc != address)
-        || bits(&pre["nextPC"], 64)? != pc.wrapping_add(instruction_bytes.len() as u64)
+        || bits(&pre["nextPC"], xlen)? != pc.wrapping_add(instruction_bytes.len() as u64)
     {
         return Err("样本的 PC/nextPC 与载荷地址或宽度不一致".into());
     }
@@ -623,9 +644,9 @@ pub(super) fn generate_case(
     {
         return Err("测试桩窗口必须位于可执行 RAM 中并按 4 字节对齐".into());
     }
-    let expected = expected_outcome(sample)?;
+    let expected = expected_outcome(sample, xlen)?;
     let privilege = privilege(&pre["cur_privilege"])?;
-    let satp = pre.get("satp").map(|v| bits(v, 64)).transpose()?.unwrap_or(0);
+    let satp = pre.get("satp").map(|v| bits(v, xlen)).transpose()?.unwrap_or(0);
     let status = csr_value(&pre["mstatus"])?;
     let menvcfg = pre.get("menvcfg").map(csr_value).transpose()?.unwrap_or(0);
     let pmp_entries = pmp_entries(pre, platform.pmp.as_ref())?;
@@ -650,7 +671,7 @@ pub(super) fn generate_case(
             floating.insert(f, bits(value, 64)?);
         }
         if index != 0 {
-            registers.insert(x.clone(), pre.get(&x).map(|value| bits(value, 64)).transpose()?.unwrap_or(0));
+            registers.insert(x.clone(), pre.get(&x).map(|value| bits(value, xlen)).transpose()?.unwrap_or(0));
         }
     }
     if let Some(value) = pre.get("fcsr") {
@@ -668,7 +689,7 @@ pub(super) fn generate_case(
         return Err("预期正常退休的向量样本要求 mstatus.VS 非 Off".into());
     }
     let vector = if uses_vector { Some(vector::prestate(pre)?) } else { None };
-    let scalar_access = scalar_access(&instruction_bytes, pre)?;
+    let scalar_access = scalar_access(&instruction_bytes, pre, xlen)?;
     let mut post = memory(&sample.post_memory)?;
     let mut before = memory(&sample.pre_memory)?;
     if before.keys().ne(post.keys()) || post.values().any(Option::is_none) {
@@ -690,7 +711,14 @@ pub(super) fn generate_case(
             *byte = Some(post[address].unwrap() ^ 0xff);
         }
     }
-    let pages = coverage::walked_ptes(sample, Some(platform), scalar_access)?;
+    let pages = if xlen == 32 {
+        if satp != 0 {
+            return Err(CaseGenerationError::UnobservableState("RV32 分页".into()));
+        }
+        Vec::new()
+    } else {
+        coverage::walked_ptes(sample, Some(platform), scalar_access)?
+    };
     // 即使模型翻译后发生访问异常，另一侧也会因 N 位提前发生页异常。
     if let Some(paging) =
         platform.paging.as_ref().filter(|paging| paging.svnapot.as_ref().is_some_and(|ext| ext.model != ext.platform))

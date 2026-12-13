@@ -1,11 +1,16 @@
-use super::super::htif::{decode_exit, parse_hardware_evidence, Failure, Outcome, EVIDENCE_PREFIX};
+use super::super::{BuiltArtifact, ExecutionRequest, PlatformRunner};
 use super::*;
 use crate::isarch::fuzz::platform::{observation::ObservedSideOutcome, SideObservation};
 use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform, FeedbackSelection};
 use crate::isarch::isa::riscv::RiscvVectorState;
+use crate::isarch::isa::{CaseGenerationError, ExpectedOutcome, Privilege};
+use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
-use std::{fmt::Write, fs, path::PathBuf};
+use std::{collections::BTreeMap, fmt::Write, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn config() -> PlatformConfig {
     PlatformConfig::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_ara.toml").as_path(), None)
@@ -124,7 +129,7 @@ fn rejects_load_windows_outside_the_reserved_ram() {
     let mut settings = config();
     settings.harness["reserved"] = toml::Value::Array(vec![0x8000_0000i64.into(), 0x8100_0000i64.into()]);
     assert_eq!(
-        AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().pair.load_window,
+        AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().load_window,
         [0x8000_0000, 0x8100_0000]
     );
 }
@@ -133,9 +138,9 @@ fn rejects_load_windows_outside_the_reserved_ram() {
 fn rejects_cycle_limits_larger_than_the_simulator_accepts() {
     let mut settings = config();
     settings.harness["max_cycles"] = toml::Value::Integer(2_147_483_647);
-    assert_eq!(AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().max_cycles, 2_147_483_647);
+    assert_eq!(AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().dut.max_cycles, 2_147_483_647);
     let largest = CliOverrides { max_cycles: Some(2_147_483_647), ..CliOverrides::default() };
-    assert_eq!(AraRunner::new(Arc::new(config()), &largest).unwrap().max_cycles, 2_147_483_647);
+    assert_eq!(AraRunner::new(Arc::new(config()), &largest).unwrap().dut.max_cycles, 2_147_483_647);
 
     let mut settings = config();
     settings.harness["max_cycles"] = toml::Value::Integer(2_147_483_648);
@@ -172,9 +177,9 @@ fn emits_and_verifies_the_shared_elf_layout() {
     let linked = build_elf(&bypass, &platform.tools, &directory, None).unwrap();
     assert_eq!(runner.verify_elf(&linked, &case).unwrap_err(), "跳转绕过出口检查");
     let mut built = artifact(&directory);
-    runner.pair.elf_image(&built).unwrap();
+    runner.elf_image(&built).unwrap();
     built.symbols.remove("tohost");
-    assert_eq!(runner.pair.elf_image(&built).unwrap_err(), "Ara ELF 缺少符号 tohost");
+    assert_eq!(runner.elf_image(&built).unwrap_err(), "Ara ELF 缺少符号 tohost");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -481,7 +486,7 @@ fn rejects_overlapping_loads_and_aliased_exit_selector() {
         let mut image = original.clone();
         image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         fs::write(&built.elf, image).unwrap();
-        assert_eq!(runner.pair.elf_image(&built).unwrap_err(), expected);
+        assert_eq!(runner.elf_image(&built).unwrap_err(), expected);
     }
     fs::remove_dir_all(directory).unwrap();
 }
@@ -699,28 +704,28 @@ fn recognizes_assertion_diagnostics_without_matching_paths() {
         "[980] %Error: ara_tb_verilator.sv:47: Assertion failed in TOP.ara_tb_verilator",
         "Assertion failed: invalid state",
     ] {
-        assert_eq!(decode_exit(diagnostic, "", -6, Backend::Ara).failure(), Some(Failure::Assertion));
+        assert_eq!(decode_exit(diagnostic, "", -6, Backend::Ara, None).failure(), Some(Failure::Assertion));
     }
     let log = "Loading fixtures/%Error: records/Assertion failed/program.elf\n\
                %Error-cases/Assertion failed/program.elf\n\
                Assertion failed/program.elf\n\
                Core Test *** FAILED *** (tohost = 64)";
-    assert_eq!(decode_exit(log, "", 64, Backend::Ara), Outcome::Observed { code: 64, failed_check: None });
+    assert_eq!(decode_exit(log, "", 64, Backend::Ara, None), Outcome::Observed { code: 64, failed_check: None });
 }
 
 #[test]
 fn rejects_exit_codes_without_a_unique_matching_marker() {
     let retired = "Core Test *** FAILED *** (tohost = 64)";
     assert_eq!(
-        decode_exit(&format!("{retired}\n{retired}"), "", 64, Backend::Ara).failure(),
+        decode_exit(&format!("{retired}\n{retired}"), "", 64, Backend::Ara, None).failure(),
         Some(Failure::InvalidExit)
     );
     assert_eq!(
-        decode_exit("Core Test *** FAILED *** (tohost = 320)", "", 64, Backend::Ara).failure(),
+        decode_exit("Core Test *** FAILED *** (tohost = 320)", "", 64, Backend::Ara, None).failure(),
         Some(Failure::InvalidExit)
     );
-    assert_eq!(decode_exit("", "", 64, Backend::Spike).failure(), Some(Failure::InvalidExit));
-    assert_eq!(decode_exit(retired, "", -6, Backend::Ara).failure(), Some(Failure::Signal));
+    assert_eq!(decode_exit("", "", 64, Backend::Spike, None).failure(), Some(Failure::InvalidExit));
+    assert_eq!(decode_exit(retired, "", -6, Backend::Ara, None).failure(), Some(Failure::Signal));
 }
 
 #[test]
@@ -735,9 +740,9 @@ fn hardware_only_exit_requires_matching_actual_trace_words() {
         Outcome::Observed { code, failed_check: None }.observation(
             name,
             &expected,
+            Privilege::Machine,
             json!({"hardware_evidence":parse_hardware_evidence(&encoded)}),
             Some(2),
-            Privilege::Machine,
         )
     };
     for (left, right, code, agree) in [
