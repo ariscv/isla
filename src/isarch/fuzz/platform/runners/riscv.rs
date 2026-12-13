@@ -455,7 +455,8 @@ pub(in crate::isarch::fuzz) fn prepare(
 
     let (writes, landing) = prepare_memory(case, mode)?;
     let supervisor = sys.privilege != Privilege::Machine || post_privilege != Privilege::Machine;
-    let exit_ecall_cause = 8 + trap_source(if mprv_proxy { Privilege::Machine } else { post_privilege });
+    let exit_privilege = if mprv_proxy { Privilege::Machine } else { post_privilege };
+    let exit_ecall_cause = 8 + trap_source(exit_privilege);
     let trap_mask = if matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. }) {
         u64::MAX
     } else {
@@ -509,6 +510,8 @@ pub(in crate::isarch::fuzz) fn prepare(
     if xret || checked_csr(0x341) || checked_csr(0x141) {
         misa_mask |= misa_extension(b'C');
     }
+    let writable_misa = sys.replay.writable_misa_mask;
+    let mut misa_switch = None;
     if let Some(&sample_misa) = sys.csrs.get("misa") {
         let capability = sys.replay.csr_init.get("misa").ok_or_else(|| unobservable("misa"))?;
         let mask = if checked_csr(0x301) || writes_register("misa") { u64::MAX } else { misa_mask };
@@ -519,8 +522,12 @@ pub(in crate::isarch::fuzz) fn prepare(
         };
         for value in values {
             let actual = integer(value.ok_or_else(|| unobservable("misa"))?)?;
-            if (actual ^ sample_misa) & mask != 0 {
+            let difference = actual ^ sample_misa;
+            if difference & mask & !writable_misa != 0 {
                 return Err(unobservable("misa"));
+            }
+            if difference & writable_misa != 0 {
+                misa_switch = Some(sample_misa & writable_misa);
             }
         }
     }
@@ -681,6 +688,24 @@ pub(in crate::isarch::fuzz) fn prepare(
     } else {
         sys.status
     };
+    if let Some(extensions) = misa_switch {
+        // fld 和向量装载用复位扩展。两个后端各自保存复位值，保留 X 等固定位。
+        writeln!(
+            init,
+            "    csrr t1, misa
+    la t2, reset_misa
+    {store} t1, 0(t2)
+    li t0, {:#x}
+    and t0, t1, t0
+    li t1, {extensions:#x}
+    or t0, t0, t1
+    csrw misa, t0
+    csrr t1, misa
+    bne t1, t0, fail_init",
+            mask & !writable_misa
+        )
+        .unwrap();
+    }
     init.push_str(&csr_setup);
     let status = status & !((1 << 42) | (1 << 24)); // 冻结模型没有 Smdbltrp/Ssdbltrp。
     init.push_str("    la t0, snapshot\n    csrw mscratch, t0\n    la t0, trap_handler\n    csrw mtvec, t0\n");
@@ -707,6 +732,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     init.push_str(if uses_mret { "    mret\n" } else { "    j payload_ins\n" });
 
     let uses_ecall = uses_mret || status & MPRV != 0 || post_privilege != Privilege::Machine;
+    let exit_traps = uses_ecall || landing.is_some();
     let fallthrough = if uses_ecall { "s_return:\n    ecall\n".into() } else { "    j capture_retired\n".into() };
     let mut capture = String::from("capture_retired:\n");
     capture.push_str(&snapshot_gprs);
@@ -729,12 +755,11 @@ pub(in crate::isarch::fuzz) fn prepare(
     let check_mpp = |code: u64| {
         format!("    {load} t1, {status_offset}(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege\n")
     };
-    if uses_ecall || landing.is_some() {
-        let actual_priv = if mprv_proxy { Privilege::Machine } else { post_privilege };
-        let code = trap_source(actual_priv);
+    if exit_traps {
+        let code = trap_source(exit_privilege);
         let cause = match landing {
             Some(Landing::FetchFault(cause)) => cause,
-            _ => 8 + code,
+            _ => exit_ecall_cause,
         };
         writeln!(capture, "    li a0, {RETIRED}\n    li t1, {cause}\n    bne s0, t1, fail_observation\n    mv a1, a0\n{}    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", check_mpp(code)).unwrap();
     }
@@ -766,10 +791,28 @@ pub(in crate::isarch::fuzz) fn prepare(
     writeln!(capture,"witnessed:\n    li t1, 0x367\n    {store} t1, {witness_offset}(t0)\n    la t1, init_trap\n    csrw mtvec, t1\n    j check_result").unwrap();
 
     let mut checks = String::from("check_result:\n");
+    if misa_switch.is_some() {
+        // 正常退休与载荷陷入都经过这里。先恢复扩展，再访问向量 CSR 和浮点寄存器。
+        writeln!(checks, "    la t1, reset_misa\n    {load} t2, 0(t1)").unwrap();
+        if writes_register("misa") {
+            // 在恢复时取出真实后态，供下方 CSR 检查使用。
+            checks.push_str("    csrrw t3, misa, t2\n");
+        } else {
+            checks.push_str("    csrw misa, t2\n");
+        }
+        checks.push_str("    csrr t1, misa\n    bne t1, t2, fail_csr\n");
+    }
     if matches!(case.expected, ExpectedOutcome::SyncTrap { .. }) {
         writeln!(checks, "    li t1, {RETIRED}\n    beq a0, t1, fail_cause").unwrap();
     }
     if let Some(expected) = case.expected.checks() {
+        if sys.vector.is_some() {
+            // 先读取所有控制 CSR，再改 vl/vtype/vstart 以按字节导出寄存器。
+            checks.push_str("    li t1, 0x600\n    csrs mstatus, t1\n");
+            for (index, name) in ["vtype", "vl", "vstart", "vcsr"].iter().enumerate() {
+                writeln!(checks, "    csrr t1, {name}\n    sd t1, {}(t0)", 272 + index * 8).unwrap();
+            }
+        }
         let mut float_checks = String::new();
         let mut vector_checks = String::new();
         let mut vector_dump = false;
@@ -867,15 +910,27 @@ pub(in crate::isarch::fuzz) fn prepare(
                 // 未被指令写入的 CSR 及 Sail 内部合成状态（如 __isla_*、tlb、pma_regions）不作为硬件后态取证门槛。
                 continue;
             } else if let Some((_, number)) = CSR_REGISTERS.iter().find(|(reg, _)| *reg == name) {
-                if (uses_ecall || landing.is_some())
-                    && matches!(name.as_str(), "mstatus" | "sstatus" | "mepc" | "mcause" | "mtval")
-                    || name == "mtvec"
-                {
+                if name == "mtvec" || exit_traps && matches!(name.as_str(), "sstatus" | "mepc" | "mcause" | "mtval") {
                     return Err(unobservable(name));
                 }
-                let value = csr_value(value)? & mask;
+                let mut value = csr_value(value)? & mask;
                 if name == "mstatus" {
+                    if exit_traps {
+                        if !matches!(case.expected, ExpectedOutcome::Retired { .. })
+                            || exit_privilege == Privilege::Machine
+                            || matches!(landing, Some(Landing::FetchFault(_)))
+                        {
+                            return Err(unobservable(name));
+                        }
+                        // U/S 态退休后，取证 ecall 将原 MIE 压入 MPIE，清 MIE，并记录来源特权级。
+                        let mie = value & (1 << 3);
+                        value = (value & !((3 << 11) | (1 << 7) | (1 << 3)))
+                            | (trap_source(exit_privilege) << 11)
+                            | (mie << 4);
+                    }
                     writeln!(checks, "    {load} t1, {status_offset}(t0)").unwrap();
+                } else if name == "misa" && misa_switch.is_some() {
+                    checks.push_str("    mv t1, t3\n");
                 } else {
                     writeln!(checks, "    csrr t1, {number:#x}").unwrap();
                 }
@@ -883,14 +938,6 @@ pub(in crate::isarch::fuzz) fn prepare(
             } else {
                 return Err(unobservable(name));
             }
-        }
-        if sys.vector.is_some() {
-            // 先读取所有控制 CSR，再改 vl/vtype/vstart 以按字节导出寄存器。
-            let mut save = String::from("    li t1, 0x600\n    csrs mstatus, t1\n");
-            for (index, name) in ["vtype", "vl", "vstart", "vcsr"].iter().enumerate() {
-                writeln!(save, "    csrr t1, {name}\n    sd t1, {}(t0)", 272 + index * 8).unwrap();
-            }
-            checks.insert_str("check_result:\n".len(), &save);
         }
         if !float_checks.is_empty() {
             checks.push_str("    li t1, 0x6000\n    csrs mstatus, t1\n");
@@ -931,7 +978,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         .unwrap();
     }
     writeln!(checks, "    la t0, snapshot\n    {load} t1, {witness_offset}(t0)\n    li t2, 0x367\n    bne t1, t2, fail_witness\n    bnez a2, fail_cause\nverified_exit_jump:\n    j checked_exit").unwrap();
-    let snapshot = if rv32 {
+    let mut snapshot = if rv32 {
         format!("snapshot: .zero {}\n", RV32_SNAPSHOT_BYTES)
     } else {
         format!(
@@ -939,6 +986,9 @@ pub(in crate::isarch::fuzz) fn prepare(
             sys.vector.as_ref().map_or(0, |v| v.vlen_bits / 8)
         )
     };
+    if misa_switch.is_some() {
+        writeln!(snapshot, ".balign {slot}\nreset_misa: .zero {slot}").unwrap();
+    }
     Ok(Harness { init, payload: payload(case), fallthrough, capture, checks, data, snapshot })
 }
 
