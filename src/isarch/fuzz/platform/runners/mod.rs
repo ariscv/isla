@@ -1,6 +1,7 @@
 //! 平台执行器的公共接口与外部工具。
 pub mod ara;
 pub mod chipyard;
+pub mod cva6;
 mod elf;
 pub mod ibex;
 pub(in crate::isarch::fuzz) mod process;

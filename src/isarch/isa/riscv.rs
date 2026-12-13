@@ -13,6 +13,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
 mod coverage;
+mod cva6;
+pub(crate) use cva6::Cva6Profile;
 pub mod pma;
 mod pte;
 pub(crate) mod sample;

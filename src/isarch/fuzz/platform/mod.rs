@@ -68,6 +68,7 @@ impl RunnerRegistry {
         registry.register::<runners::xiangshan::XiangShanRunner>();
         registry.register::<runners::ara::AraRunner>();
         registry.register::<runners::chipyard::ChipyardRunner>();
+        registry.register::<runners::cva6::Cva6Runner>();
         registry.register::<runners::ibex::IbexRunner>();
         registry.register::<runners::vexriscv::VexRiscvRunner>();
         registry

@@ -210,6 +210,9 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>) -> Result<Vec<P
                     }
                     continue;
                 }
+                if pmp.grain != 0 && cfg & 0x18 == 0x10 {
+                    return Err(format!("PMP 条目 {index} 在当前粒度下不支持 NA4"));
+                }
                 if pmp.strict && address >> pmp.address_bits != 0 {
                     return Err(format!("pmpaddr{index} 超出 {} 位", pmp.address_bits));
                 }

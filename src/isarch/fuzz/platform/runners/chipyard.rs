@@ -91,7 +91,7 @@ impl PlatformRunner for ChipyardRunner {
         if !artifact.symbols.contains_key("tohost") || !artifact.symbols.contains_key("fromhost") {
             return Err("HTIF ELF 缺少 tohost/fromhost".into());
         }
-        spike::verify_exits(artifact, case, self.entry_mode, 0x8000_0000, "HTIF")
+        spike::verify_exits(artifact, case, self.entry_mode, 0x8000_0000, "HTIF").map(|_| ())
     }
 
     fn execute(
@@ -108,6 +108,7 @@ impl PlatformRunner for ChipyardRunner {
             sample,
             case,
             request,
+            self.entry_mode,
             self.timeout,
             Backend::Tsi { hardware_only },
             Backend::TsiSpike { hardware_only },

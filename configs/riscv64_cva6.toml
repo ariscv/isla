@@ -1,0 +1,160 @@
+# CVA6 cv64a6_imafdc_sv39。测试桩入口由 Boot ROM 和链接布局确定。
+pc = "PC"
+model_primops = ["riscv_vector"]
+zero_announce_exit = true
+default_sizeof = 4
+in_program_order = ["sail_barrier"]
+clint_enabled = false
+
+[[toolchain]]
+name = "default"
+assembler = "riscv64-unknown-elf-as -march=rv64gc -mabi=lp64d"
+linker = "riscv64-unknown-elf-ld"
+nm = "riscv64-unknown-elf-nm"
+objdump = "riscv64-unknown-elf-objdump"
+
+[mmu]
+page_table_base = "0x300000"
+page_size = "4096"
+s2_page_table_base = "0x300000"
+s2_page_size = "4096"
+
+[threads]
+base = "0x80100000"
+top = "0x80300000"
+stride = "0x10000"
+
+[symbolic_addrs]
+base = "0x80310000"
+top = "0x80ff0000"
+stride = "0x10"
+
+[registers.defaults]
+PC = "0x0000000080001000"
+pc_reset_address = "0x0000000000010000"
+
+[symbolic_registers]
+cur_privilege = { allowed = ["Machine", "Supervisor", "User"] }
+satp = "symbolic"
+menvcfg = { pin_mask = "0xfffffffffffffffe", pin_value = "0x0000000000000000" }
+senvcfg = { pin_mask = "0xfffffffffffffffe", pin_value = "0x0000000000000000" }
+
+[symbolic_registers.misa]
+# 原版和 Spike 均实现 B，misa 在 CVA6 上写忽略。
+pin_mask = "0xffffffffffffffff"
+pin_value = "0x800000000014112f"
+
+[symbolic_registers.mstatus]
+# SXL/UXL 固定为 RV64。XS、VS、MPV、GVA 和 WPRI 位恒零，SD 只取决于 FS。
+pin_mask = "0x7fffffcfff818615"
+pin_value = "0x0000000a00000000"
+derive_bit = { bit = 63, groups = [[14, 13]] }
+
+[constraints]
+initial = [
+    "or (= ((_ extract 63 60) satp) #x0) (= ((_ extract 63 60) satp) #x8)",
+    "not (= ((_ extract 12 11) mstatus.bits) #b10)",
+    # 原版共用 fiom_q，SBE、UBE 跟随 MBE。共享 Spike 和测试桩只重放小端。
+    "= senvcfg.bits menvcfg.bits",
+    "= ((_ extract 36 36) mstatus.bits) ((_ extract 37 37) mstatus.bits)",
+    "= ((_ extract 6 6) mstatus.bits) ((_ extract 37 37) mstatus.bits)",
+]
+
+[const_primops]
+# CSR 地址空间覆盖 64 项，其中仅 0..7 实现，G=1 对应 8 字节粒度。
+sys_pmp_count = "64 : %i64"
+sys_pmp_usable_count = "8 : %i64"
+sys_pmp_grain = "1 : %i64"
+sys_enable_writable_misa = false
+sys_enable_writable_fiom = true
+sys_enable_experimental_extensions = false
+plat_enable_dirty_update = false
+plat_enable_misaligned_access = false
+plat_clint_base = "0x0000000002000000"
+plat_clint_size = "0x00000000000c0000"
+
+[[memory_regions]]
+name = "cva6_sample_ram"
+base = "0x80100000"
+size = "0x0ff00000"
+region_type = "symbolic"
+
+[[pma_regions]]
+name = "cva6_bootrom"
+base = "0x00010000"
+size = "0x00010000"
+attr = "rom"
+executable = true
+atomic_support = "none"
+
+[[pma_regions]]
+name = "cva6_clint"
+base = "0x02000000"
+size = "0x000c0000"
+attr = "mmio"
+atomic_support = "none"
+
+[[pma_regions]]
+name = "cva6_plic"
+base = "0x0c000000"
+size = "0x03ffffff"
+attr = "mmio"
+atomic_support = "none"
+
+[[pma_regions]]
+name = "cva6_uart"
+base = "0x10000000"
+size = "0x1000"
+attr = "mmio"
+atomic_support = "none"
+
+[[pma_regions]]
+name = "cva6_timer"
+base = "0x18000000"
+size = "0x1000"
+attr = "mmio"
+atomic_support = "none"
+
+# ariane_testharness 实例化 2^25 个 64 位字。仅暴露没有地址别名的 RAM。
+[[pma_regions]]
+name = "cva6_ram"
+base = "0x80000000"
+size = "0x10000000"
+attr = "ram"
+atomic_support = "arithmetic"
+supports_cbo_zero = false
+misaligned = "alignment_fault"
+
+[platform]
+isa = "riscv64"
+runner = "cva6"
+
+[platform.dut]
+name = "CVA6"
+executable = "cva6/work-ver/Variane_testharness"
+
+[platform.reference]
+name = "Spike"
+executable = "spike/bin/spike"
+
+[platform.harness]
+profile = "cv64a6_imafdc_sv39"
+reserved = [0x80000000, 0x80100000]
+payload_addr = "0x80001000"
+leaf_ppn_bits = 44
+pmp_address_bits = 54
+strict_pmp = true
+# 上游 rvfi_tracer.sv 的默认周期限额，另设外层进程超时。
+max_cycles = 2000000
+timeout_seconds = 120
+
+[platform.harness.csr_init]
+misa = { dut = "0x800000000014112f", reference = "0x800000000014112f" }
+medeleg = 0
+
+[platform.harness.paging]
+standard_paging = true
+svrsw60t59b = false
+nonleaf_reserved = true
+svnapot = { platform = true, model = true }
+svpbmt = { platform = false, model = false }

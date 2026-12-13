@@ -59,7 +59,7 @@ pub(super) fn branch_target(case: &GeneratedCase) -> Option<u64> {
     (next_pc != case.riscv().pc.wrapping_add(case.instruction_bytes.len() as u64)).then_some(next_pc)
 }
 
-fn instruction_csr(bytes: &[u8]) -> Option<(u16, bool)> {
+pub(super) fn instruction_csr(bytes: &[u8]) -> Option<(u16, bool)> {
     let [a, b, c, d] = *bytes else { return None };
     let word = u32::from_le_bytes([a, b, c, d]);
     let op = (word >> 12) & 7;
@@ -156,7 +156,7 @@ enum Landing {
     FetchFault(u64),
 }
 
-fn uses_mret_entry(case: &GeneratedCase, mode: EntryMode) -> bool {
+pub(super) fn uses_mret_entry(case: &GeneratedCase, mode: EntryMode) -> bool {
     let sys = case.riscv();
     if sys.privilege == Privilege::Machine {
         return false;
