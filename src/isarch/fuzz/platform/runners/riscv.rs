@@ -587,10 +587,10 @@ pub(in crate::isarch::fuzz) fn prepare(
     };
     let interrupt_enabled = (sys.status | post_status) & (1 << 3) != 0 || supervisor || xret;
     let mut csr_setup = String::new();
-    let mut loaded_csrs = std::collections::BTreeSet::from(["mstatus", "misa", "mie"]);
+    let mut loaded_csrs = std::collections::BTreeSet::from(["mstatus", "misa"]);
     let has_s = !rv32 || sys.csrs.get("misa").is_some_and(|value| value & misa_extension(b'S') != 0);
     if has_s {
-        loaded_csrs.extend(["satp", "medeleg", "mideleg", "sie", "sstatus"]);
+        loaded_csrs.extend(["satp", "sstatus"]);
     }
     let preserved = |name: &str| {
         case.expected.checks().is_some_and(|checks| {
@@ -611,14 +611,12 @@ pub(in crate::isarch::fuzz) fn prepare(
         if name == "mie" && interrupt_enabled && (value | post.unwrap_or(0)) != 0 {
             return Err(unobservable("mie"));
         }
-        if !checked_csr(number)
-            && !reads_alias
-            && !writes_register(name)
-            && !(preserved(name) && name != "misa" && loaded_csrs.contains(name) && expected_value.is_some())
-        {
+        let load_preserved = preserved(name)
+            && expected_value.is_some()
+            && (name == "mie" || has_s && matches!(name, "medeleg" | "mideleg"));
+        if !checked_csr(number) && !reads_alias && !writes_register(name) && !load_preserved {
             continue;
         }
-        loaded_csrs.insert(name);
         let value = expected_value.ok_or_else(|| unobservable(name))?;
         if value & !mask != 0 || (writes && post.is_none()) {
             return Err(unobservable(name));
@@ -632,6 +630,11 @@ pub(in crate::isarch::fuzz) fn prepare(
             writeln!(csr_setup, "    li t0, {value:#x}\n    csrw {number:#x}, t0").unwrap();
         }
         writeln!(csr_setup, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
+        loaded_csrs.insert(name);
+    }
+    // 入口清零不算装载样本前态。sie 只反映 mie 中由 mideleg 委托的位。
+    if has_s && loaded_csrs.contains("mie") && loaded_csrs.contains("mideleg") {
+        loaded_csrs.insert("sie");
     }
     let mut init = String::from("\n    la t0, init_trap\n    csrw mtvec, t0\n    csrw mie, zero\n");
     if has_s {
@@ -710,7 +713,7 @@ pub(in crate::isarch::fuzz) fn prepare(
             } else {
                 loaded_csrs.insert(name);
                 writeln!(init, "    li t0, {value:#x}\n    csrw {number:#x}, t0").unwrap();
-                if rv32 && name == "mepc" {
+                if preserved(name) || rv32 && name == "mepc" {
                     writeln!(init, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
                 }
             }
@@ -947,6 +950,10 @@ pub(in crate::isarch::fuzz) fn prepare(
                 }
                 let mut value = if written {
                     csr_value(sys.post_values.get(name).ok_or_else(|| unobservable(name))?)?
+                } else if name == "sie" {
+                    sys.csrs["mie"] & sys.csrs["mideleg"]
+                } else if name == "sstatus" {
+                    sys.csrs[name] & !sys.replay.mstatus_clear_mask
                 } else {
                     sys.csrs[name]
                 } & mask;

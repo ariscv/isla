@@ -229,7 +229,7 @@ pub(crate) fn poststate_elements(
             let flag = 1 << (slot % 8);
             let old = original()?[byte] & flag;
             expected[byte] = (expected[byte] & !flag) | old;
-            if flexible && (old == 0 || tail && (i < vlmax || mask_logic || mask_prefix)) {
+            if flexible && old == 0 {
                 agnostic[byte] |= flag;
             }
         } else {
@@ -358,11 +358,16 @@ fn packed_masks_fractional_groups_and_whole_loads() {
     let result = check(0x602081d7, &state, None);
     assert!(result.packed_mask);
     assert_eq!(result.bytes[0], 0x55);
-    assert_eq!(result.agnostic[0], 0xf8);
+    // 第 3 位和尾部原为 0 的第 5、7 位允许置 1，第 4、6 位原为 1，必须核对。
+    assert_eq!(result.agnostic[0], 0xa8);
     assert_eq!(result.agnostic[1], 0xaa);
-    // vmsbf.m 可按 VLEN 位计算尾部，范围越过当前 VLMAX。
+    // vmsbf.m 和 vmand.mm 越过 VLMAX 的尾部也只放宽原为 0 的位。
     state.vstart = 0;
-    assert_eq!(check(0x5220a1d7, &state, None).agnostic[1], 0xff);
+    for word in [0x5220a1d7, 0x6620a1d7] {
+        let result = check(word, &state, None);
+        assert_eq!(result.bytes[1], 0x55);
+        assert_eq!(result.agnostic[1], 0xaa);
+    }
     state.vstart = 4;
     let none = check(0x0a2081d7, &state, None);
     assert_eq!(none.bytes, [0x55; 16]);
