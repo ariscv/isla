@@ -1485,6 +1485,40 @@ fn default_snapshot_interrupt_keeps_dump_and_restores_queries() {
 }
 
 #[test]
+fn range_proof_lowers_large_active_guards_without_witness_locks() {
+    if !query::tests::backend_child("smt::query_tests::range_proof_lowers_large_active_guards_without_witness_locks") {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for native in [true, false] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        let value = solver.declare_bitvector(8, info);
+        let buffered = solver.declare_const(Ty::Bool, info);
+        let bound = |n| Bvule(Box::new(Var(value)), Box::new(smtlib::bits64(n, 8)));
+        let guard = large_active_guard(&mut solver, info, bound(31));
+        let tx = if native {
+            solver.start_transaction_with_guard(Some(guard))
+        } else {
+            let tx = solver.start_transaction();
+            solver.assert(guard);
+            tx
+        };
+        solver.assert(Var(buffered));
+        let overflow = Not(Box::new(bound(31)));
+        assert_eq!(solver.check_sat_with_for_range(&overflow, info), Unsat);
+        assert!(solver.region_query.is_none(), "大活动臂上的范围证明应直接降低整式");
+        assert_eq!(solver.check_sat_with_for_range(&bound(7), info), Sat);
+        assert_eq!(solver.cached_bool_value(&bound(7)).unwrap(), Some(true));
+        assert_eq!(solver.cached_bool_value(&Var(buffered)).unwrap(), Some(true));
+        assert_eq!(Model::new(&solver).get_var(prefix).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with_for_range(&overflow, info), Sat);
+    }
+}
+
+#[test]
 fn default_integer_range_proof_uses_fresh_complete_snapshot() {
     in_default_process("default_integer_range_proof_uses_fresh_complete_snapshot", || {
         let context = Context::new(Config::new());

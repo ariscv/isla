@@ -167,8 +167,9 @@ impl QueryPurpose<'_> {
         match self {
             Self::General | Self::BranchFeasibility => Some(FlatQueryMode::AllowSlices),
             Self::BooleanProof if snapshot_requested => Some(FlatQueryMode::AllowSlices),
-            // 只有当前活动臂或缓冲前提达到规模门槛时，小目标才改用整式降低。
-            Self::BooleanProof
+            // 活动臂或缓冲前提达到规模门槛时，范围证明和小型布尔目标都直接降低整式，
+            // 避免在大型增量前缀上逐轮释放旧见证的赋值锁。
+            Self::BooleanProof | Self::RangeProof
                 if solver.transaction_depth() > 0
                     && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
                     && !solver.incremental_checks
