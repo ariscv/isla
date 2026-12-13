@@ -1,8 +1,8 @@
-//! 香山与 Ara 共用的寄存器装载、现场保存和载荷取证。
+//! RISC-V 平台 共用的寄存器装载、现场保存和载荷取证。
 use crate::isarch::isa::{
     riscv::{
         sample::{
-            csr_value, integer, is_canonical, leaf_physical_address, pmp_allows_m_harness_fetch,
+            bits, csr_value, integer, is_canonical, leaf_physical_address, pmp_allows_m_harness_fetch,
             pmp_allows_m_instruction_fetch, pmp_allows_s_access, pmp_allows_s_instruction_fetch, pte_address, pte_ppn,
             CSR_REGISTERS,
         },
@@ -31,17 +31,9 @@ pub(super) const FAILURES: &[(&str, u64)] = &[
     ("witness", 76),
     ("privilege", 77),
 ];
+// x0..x31、mstatus 与检查标记各占一个 XLEN 槽。
+pub(super) const RV32_SNAPSHOT_BYTES: u64 = 34 * 4;
 const MPRV: u64 = 1 << 17;
-const SNAPSHOT_GPRS: &str = r"
-    csrrw t0, mscratch, t0
-    .irp reg,1,2,3,4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-    sd x\reg, (8 * \reg)(t0)
-    .endr
-    csrr t1, mscratch
-    sd t1, 40(t0)
-    csrr t1, mstatus
-    sd t1, 256(t0)
-";
 
 pub(in crate::isarch::fuzz) struct Harness {
     pub init: String,
@@ -175,7 +167,8 @@ fn uses_mret_entry(case: &GeneratedCase, mode: EntryMode) -> bool {
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
         _ => sys.privilege,
     };
-    let mprv_proxy = mode == EntryMode::Mprv
+    let mprv_proxy = sys.replay.xlen == 64
+        && mode == EntryMode::Mprv
         && sys.scalar_access.is_some()
         && !atomic
         && csr.is_none()
@@ -304,7 +297,37 @@ pub(in crate::isarch::fuzz) fn prepare(
 ) -> Result<Harness, CaseGenerationError> {
     let sys = case.riscv();
     let unobservable = |name: &str| CaseGenerationError::UnobservableState(name.into());
+    let xlen = sys.replay.xlen;
+    let rv32 = xlen == 32;
+    let (load, store, directive, slot) = match xlen {
+        32 => ("lw", "sw", ".word", 4u32),
+        64 => ("ld", "sd", ".dword", 8),
+        _ => unreachable!("非法 XLEN"),
+    };
+    let status_offset = 32 * slot;
+    let witness_offset = 33 * slot;
+    let mask = u64::MAX >> (64 - xlen);
+    let snapshot_gprs = format!(
+        r"
+    csrrw t0, mscratch, t0
+    .irp reg,1,2,3,4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    {store} x\reg, ({slot} * \reg)(t0)
+    .endr
+    csrr t1, mscratch
+    {store} t1, {}(t0)
+    csrr t1, mstatus
+    {store} t1, {status_offset}(t0)
+",
+        5 * slot
+    );
     let csr = instruction_csr(&case.instruction_bytes);
+    if rv32
+        && (sys.vector.is_some()
+            || uses_float(&case.instruction_bytes, csr)
+            || csr.is_some_and(|(number, _)| !matches!(number, 0x300 | 0x301 | 0x304 | 0x341..=0x343)))
+    {
+        return Err(unobservable("RV32IMC 测试桩无法装载该扩展或 CSR"));
+    }
     if let Some((address, write)) = csr {
         let resource = match address {
             0x340 => Some("mscratch"),
@@ -420,8 +443,20 @@ pub(in crate::isarch::fuzz) fn prepare(
     let writes_csr = |number| csr == Some((number, true));
     let writes_register =
         |name: &str| case.expected.checks().is_some_and(|checks| checks.written_registers.contains(name));
-    let xret = matches!(case.instruction_bytes.as_slice(), [0x73, 0, 0x20, 0x30 | 0x10]);
-    let mut misa_mask = (3 << 62) | misa_extension(b'I') | misa_extension(b'E');
+    let mret = case.instruction_bytes == [0x73, 0, 0x20, 0x30];
+    let xret = mret || case.instruction_bytes == [0x73, 0, 0x20, 0x10];
+    if rv32 && mret {
+        // 用 mret 进入 U 态会覆盖载荷自身依赖的 mepc。
+        let mepc = *sys.csrs.get("mepc").ok_or_else(|| unobservable("mepc"))?;
+        if uses_mret
+            || mepc > mask
+            || mepc & 1 != 0
+            || matches!(case.expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc != mepc)
+        {
+            return Err(unobservable("MRET 的 mepc 前态"));
+        }
+    }
+    let mut misa_mask = (3 << (xlen - 2)) | misa_extension(b'I') | misa_extension(b'E');
     if supervisor || xret || sys.status & MPRV != 0 {
         misa_mask |= misa_extension(b'S') | misa_extension(b'U');
     }
@@ -500,30 +535,29 @@ pub(in crate::isarch::fuzz) fn prepare(
         }
         writeln!(csr_setup, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
     }
-    let mut init = String::from(
-        r"
-    la t0, init_trap
-    csrw mtvec, t0
-    csrw mie, zero
-    csrw satp, zero
-    csrw medeleg, zero
-    csrw mideleg, zero
-    li t0, 0x20008
+    let mut init = String::from("\n    la t0, init_trap\n    csrw mtvec, t0\n    csrw mie, zero\n");
+    if !rv32 {
+        init.push_str("    csrw satp, zero\n    csrw medeleg, zero\n    csrw mideleg, zero\n");
+    }
+    writeln!(
+        init,
+        "    li t0, 0x20008
     csrc mstatus, t0
     la t0, initial_memory
     la t3, initial_memory_end
 1:  beq t0, t3, 2f
-    ld t1, 0(t0)
-    ld t2, 8(t0)
-    sd t2, 0(t1)
-    addi t0, t0, 16
+    {load} t1, 0(t0)
+    {load} t2, {slot}(t0)
+    {store} t2, 0(t1)
+    addi t0, t0, {}
     j 1b
-2:
-",
-    );
+2:",
+        2 * slot
+    )
+    .unwrap();
     if matches!(landing, Some(Landing::Ecall(_))) {
         // 半字对齐的落点用两次写入。地址及指令来自链接后可核验的同一描述。
-        init.push_str("install_landing:\n    lla t0, landing_ecall\n    ld t1, 0(t0)\n    lhu t2, 8(t0)\n    sh t2, 0(t1)\n    lhu t2, 10(t0)\n    sh t2, 2(t1)\n");
+        writeln!(init, "install_landing:\n    lla t0, landing_ecall\n    {load} t1, 0(t0)\n    lhu t2, {slot}(t0)\n    sh t2, 0(t1)\n    lhu t2, {}(t0)\n    sh t2, 2(t1)",slot+2).unwrap();
     }
     init.push_str("    fence rw, rw\n    fence.i\n");
 
@@ -549,25 +583,43 @@ pub(in crate::isarch::fuzz) fn prepare(
             "satp" | "mtvec" | "mstatus" | "sstatus" | "misa" | "mie" | "sie" | "medeleg" | "mideleg" => continue,
             _ => (),
         }
+        if rv32 && !checked_csr(number) && !(mret && name == "mepc") {
+            continue;
+        }
         if let Some(value) = sys.csrs.get(name) {
             // Ara 没有实现 menvcfg 的可写位。零值由复位状态提供。
             if name != "menvcfg" || *value != 0 {
                 writeln!(init, "    li t0, {value:#x}\n    csrw {number:#x}, t0").unwrap();
+                if rv32 && name == "mepc" {
+                    writeln!(init, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
+                }
             }
         }
     }
-    writeln!(init, "    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0", sys.satp).unwrap();
+    if !rv32 {
+        writeln!(init, "    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0", sys.satp).unwrap();
+    }
+    // 样本按 8 字节保存内存，在 RV32 上拆成两个小端字逐一装载、校验。
+    let write_memory = |data: &mut String, address: u64, value: u64| {
+        for offset in (0..8).step_by(slot as usize) {
+            writeln!(data, "    {directive} {:#x}, {:#x}", address + offset, (value >> (offset * 8)) & mask).unwrap();
+        }
+    };
     let mut data = String::from("initial_memory:\n");
     for word in &writes {
-        writeln!(data, "    .dword {:#x}, {:#x}", word.address, word.value).unwrap();
+        write_memory(&mut data, word.address, word.value);
     }
     let float = uses_float(&case.instruction_bytes, csr)
         || case.expected.checks().is_some_and(|checks| {
             checks.written_registers.iter().any(|name| name == "fcsr" || register_index(name, 'f').is_some())
         });
-    data.push_str("initial_memory_end:\n.balign 8\n");
+    if rv32 && float {
+        return Err(unobservable("浮点后态"));
+    }
+    writeln!(data, "initial_memory_end:\n.balign {slot}").unwrap();
     if let Some(Landing::Ecall(target)) = landing {
-        writeln!(data, "landing_ecall:\n    .dword {target:#x}\n    .4byte 0x00000073\n    .balign 8").unwrap();
+        writeln!(data, "landing_ecall:\n    {directive} {target:#x}\n    .4byte 0x00000073\n    .balign {slot}")
+            .unwrap();
     }
     if float {
         init.push_str("    li t0, 0x6000\n    csrs mstatus, t0\n");
@@ -607,29 +659,37 @@ pub(in crate::isarch::fuzz) fn prepare(
     if uses_mret {
         init.push_str("    la t0, payload_ins\n    csrw mepc, t0\n");
     }
-    writeln!(init, "    li t0, {status:#x}\n    csrw sscratch, t0\n    la t0, initial_registers").unwrap();
-    data.push_str(".balign 8\ninitial_registers:\n");
+    if rv32 {
+        // RV32IMC 不依赖 S 态 sscratch。MPRV 已由入口条件排除。
+        writeln!(init, "    li t0, {:#x}\n    csrw mstatus, t0\n    csrr t1, mstatus\n    bne t1, t0, fail_init\n    la t0, initial_registers", status & mask).unwrap();
+    } else {
+        writeln!(init, "    li t0, {status:#x}\n    csrw sscratch, t0\n    la t0, initial_registers").unwrap();
+    }
+    writeln!(data, ".balign {slot}\ninitial_registers:").unwrap();
     for index in 1..32 {
-        writeln!(data, "    .dword {:#x}", sys.registers.get(&format!("x{index}")).copied().unwrap_or(0)).unwrap();
+        writeln!(data, "    {directive} {:#x}", sys.registers.get(&format!("x{index}")).copied().unwrap_or(0)).unwrap();
         if index != 5 {
-            writeln!(init, "    ld x{index}, {}(t0)", (index - 1) * 8).unwrap();
+            writeln!(init, "    {load} x{index}, {}(t0)", (index - 1) * slot).unwrap();
         }
     }
-    init.push_str("    ld t0, 32(t0)\n    csrrw t0, sscratch, t0\n    csrw mstatus, t0\n    csrrw t0, sscratch, t0\n");
+    writeln!(init, "    {load} t0, {}(t0)", 4 * slot).unwrap();
+    if !rv32 {
+        init.push_str("    csrrw t0, sscratch, t0\n    csrw mstatus, t0\n    csrrw t0, sscratch, t0\n");
+    }
     init.push_str(if uses_mret { "    mret\n" } else { "    j payload_ins\n" });
 
     let uses_ecall = uses_mret || status & MPRV != 0 || post_privilege != Privilege::Machine;
     let fallthrough = if uses_ecall { "s_return:\n    ecall\n".into() } else { "    j capture_retired\n".into() };
     let mut capture = String::from("capture_retired:\n");
-    capture.push_str(SNAPSHOT_GPRS);
+    capture.push_str(&snapshot_gprs);
     writeln!(capture, "    li a0, {RETIRED}\n    mv a1, a0\n    li a2, 0").unwrap();
     capture.push_str(if landing.is_some() {
         "    j fail_next_pc\n"
     } else {
         "retired_witness_jump:\n    j witnessed\n"
     });
-    capture.push_str(".balign 4\ntrap_handler:\n");
-    capture.push_str(SNAPSHOT_GPRS);
+    capture.push_str(if rv32 { ".balign 256\ntrap_handler:\n" } else { ".balign 4\ntrap_handler:\n" });
+    capture.push_str(&snapshot_gprs);
     capture.push_str("    csrr s0, mcause\n    csrr s1, mtval\n    csrr s2, mepc\n    li t1, 0x20000\n    csrc mstatus, t1\n    la t1, init_trap\n    csrw mtvec, t1\n    la t1, payload_ins\n    beq s2, t1, payload_trap\n");
     if let Some(target) = branch_target(case) {
         writeln!(capture, "    li t1, {target:#x}\n    bne s2, t1, fail_observation").unwrap();
@@ -638,6 +698,9 @@ pub(in crate::isarch::fuzz) fn prepare(
     } else {
         capture.push_str("    j fail_observation\n");
     }
+    let check_mpp = |code: u64| {
+        format!("    {load} t1, {status_offset}(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege\n")
+    };
     if uses_ecall || landing.is_some() {
         let actual_priv = if mprv_proxy { Privilege::Machine } else { post_privilege };
         let code = trap_source(actual_priv);
@@ -645,10 +708,12 @@ pub(in crate::isarch::fuzz) fn prepare(
             Some(Landing::FetchFault(cause)) => cause,
             _ => 8 + code,
         };
-        writeln!(capture, "    li a0, {RETIRED}\n    li t1, {}\n    bne s0, t1, fail_observation\n    mv a1, a0\n    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege\n    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", cause).unwrap();
+        writeln!(capture, "    li a0, {RETIRED}\n    li t1, {}\n    bne s0, t1, fail_observation\n    mv a1, a0\n{}    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", cause, check_mpp(code)).unwrap();
     }
     capture.push_str("payload_trap:\n    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n");
     writeln!(capture, "    addi a0, s0, {TRAP_BASE}\n    mv a1, a0\n    li a2, 0").unwrap();
+    // MPRV 只改变数据访问权限，载荷仍在 M 态执行。
+    capture.push_str(&check_mpp(trap_source(if mprv_proxy { Privilege::Machine } else { sys.privilege })));
     if let ExpectedOutcome::SyncTrap { cause, tval, .. } = &case.expected {
         // 将原因差异留到后态检查之后，避免规则掩盖同时发生的写回失败。
         writeln!(capture, "    li t1, {cause}\n    xor a2, s0, t1").unwrap();
@@ -670,7 +735,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         "fail_cause"
     };
     writeln!(capture, "payload_interrupt:\n    slli t1, s0, 1\n    srli t1, t1, 1\n    li t2, 64\n    bgeu t1, t2, fail_unknown\n    addi a0, t1, {INTERRUPT_BASE}\n    mv a1, a0\n    li a2, 0\ninterrupt_exit_jump:\n    j {interrupt_exit}").unwrap();
-    capture.push_str("witnessed:\n    li t1, 0x367\n    sd t1, 264(t0)\n    la t1, init_trap\n    csrw mtvec, t1\n    j check_result\n");
+    writeln!(capture,"witnessed:\n    li t1, 0x367\n    {store} t1, {witness_offset}(t0)\n    la t1, init_trap\n    csrw mtvec, t1\n    j check_result").unwrap();
 
     let mut checks = String::from("check_result:\n");
     if matches!(case.expected, ExpectedOutcome::SyncTrap { .. }) {
@@ -691,8 +756,8 @@ pub(in crate::isarch::fuzz) fn prepare(
                 None => return Err(unobservable(name)),
             };
             if let Some(index) = register_index(name, 'x') {
-                let value = csr_value(value)?;
-                writeln!(checks, "    ld t1, {}(t0)\n    li t2, {value:#x}\n    bne t1, t2, fail_rd", index * 8)
+                let value = if rv32 { bits(value, xlen)? } else { csr_value(value)? };
+                writeln!(checks, "    {load} t1, {}(t0)\n    li t2, {value:#x}\n    bne t1, t2, fail_rd", index * slot)
                     .unwrap();
             } else if let Some(index) = register_index(name, 'f') {
                 if !written && !float {
@@ -780,9 +845,9 @@ pub(in crate::isarch::fuzz) fn prepare(
                 {
                     return Err(unobservable(name));
                 }
-                let value = csr_value(value)?;
+                let value = csr_value(value)? & mask;
                 if name == "mstatus" {
-                    checks.push_str("    ld t1, 256(t0)\n");
+                    writeln!(checks, "    {load} t1, {status_offset}(t0)").unwrap();
                 } else {
                     writeln!(checks, "    csrr t1, {number:#x}").unwrap();
                 }
@@ -815,31 +880,37 @@ pub(in crate::isarch::fuzz) fn prepare(
         for group in 0..sys.pmp_entries.len().div_ceil(8) {
             writeln!(checks, "    csrw pmpcfg{}, zero", group * 2).unwrap();
         }
-        data.push_str(".balign 8\nexpected_memory:\n");
+        writeln!(data, ".balign {slot}\nexpected_memory:").unwrap();
         for word in &case.memory_writes {
-            writeln!(data, "    .dword {:#x}, {:#x}", word.address, word.expected_value).unwrap();
+            write_memory(&mut data, word.address, word.expected_value);
         }
         data.push_str("expected_memory_end:\n");
-        checks.push_str(
+        writeln!(
+            checks,
             r"
     la t1, expected_memory
     la t2, expected_memory_end
 1:  beq t1, t2, 2f
-    ld t3, 0(t1)
-    ld t4, 8(t1)
-    ld t3, 0(t3)
+    {load} t3, 0(t1)
+    {load} t4, {slot}(t1)
+    {load} t3, 0(t3)
     bne t3, t4, fail_memory
-    addi t1, t1, 16
+    addi t1, t1, {}
     j 1b
-2:
-",
-        );
+2:",
+            2 * slot
+        )
+        .unwrap();
     }
-    checks.push_str("    la t0, snapshot\n    ld t1, 264(t0)\n    li t2, 0x367\n    bne t1, t2, fail_witness\n    bnez a2, fail_cause\nverified_exit_jump:\n    j checked_exit\n");
-    let snapshot = format!(
-        "snapshot: .zero 304\n.balign 16\nvector_snapshot: .zero {}\n",
-        sys.vector.as_ref().map_or(0, |v| v.vlen_bits / 8)
-    );
+    writeln!(checks, "    la t0, snapshot\n    {load} t1, {witness_offset}(t0)\n    li t2, 0x367\n    bne t1, t2, fail_witness\n    bnez a2, fail_cause\nverified_exit_jump:\n    j checked_exit").unwrap();
+    let snapshot = if rv32 {
+        format!("snapshot: .zero {}\n", RV32_SNAPSHOT_BYTES)
+    } else {
+        format!(
+            "snapshot: .zero 304\n.balign 16\nvector_snapshot: .zero {}\n",
+            sys.vector.as_ref().map_or(0, |v| v.vlen_bits / 8)
+        )
+    };
     Ok(Harness { init, payload: payload(case), fallthrough, capture, checks, data, snapshot })
 }
 

@@ -9,7 +9,10 @@ pub use runners::{PlatformRunner, RegisteredRunner};
 
 use self::runners::{build_elf, BuildTools, ExecutionRequest, ExecutionResult};
 use super::{difftest::cancelled_requested, io, testcase::Generated, FeedbackSelection};
-use crate::isarch::isa::{riscv::Riscv64Isa, CaseGenerationError, Isa};
+use crate::isarch::isa::{
+    riscv::{Riscv32Isa, Riscv64Isa},
+    CaseGenerationError, Isa,
+};
 use isla_lib::executor::samples::Sample;
 use observation::RunStatus;
 use serde_json::{json, Value};
@@ -34,6 +37,10 @@ impl IsaRegistry {
 
     fn with_builtins() -> Self {
         let mut registry = Self::default();
+        registry.register_fn("riscv32", |config, _| {
+            let replay = Riscv32Isa::replay_config(&config.architecture, &config.harness)?;
+            Ok(Arc::new(Riscv32Isa::with_replay(replay)))
+        });
         registry.register_fn("riscv64", |config, _| {
             let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness)?;
             Ok(Arc::new(Riscv64Isa::with_replay(replay)))
@@ -60,6 +67,8 @@ impl RunnerRegistry {
         let mut registry = Self::default();
         registry.register::<runners::xiangshan::XiangShanRunner>();
         registry.register::<runners::ara::AraRunner>();
+        registry.register::<runners::ibex::IbexRunner>();
+        registry.register::<runners::vexriscv::VexRiscvRunner>();
         registry
     }
 }
