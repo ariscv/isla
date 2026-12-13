@@ -60,3 +60,59 @@ fn samples_guarded_overlapping_writes_feed_reads_and_preserve_initial_bytes() {
         assert!(path.judge(&mut solver, &shared, &sample, &[], 1, |_, _| Ok(())).unwrap().is_some());
     }
 }
+
+#[test]
+fn samples_同值条件写入仍须证明写足迹唯一() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let loc = SourceLoc::unknown();
+    let guard = solver.declare_const(crate::smt::smtlib::Ty::Bool, loc);
+    let free = solver.declare_bitvector(8, loc);
+    let address = Val::Bits(B64::new(0x1000, 64));
+    let byte = Val::Bits(B64::new(0x2a, 8));
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::new(),
+        post: BTreeMap::from([("a".into(), Val::Symbolic(free))]),
+        result: Val::Unit,
+        memory: vec![
+            Event::ReadMem {
+                value: byte.clone(),
+                read_kind: Val::Unit,
+                address: address.clone(),
+                bytes: 1,
+                tag_value: None,
+                opts: Default::default(),
+                region: "ram",
+            },
+            Event::WriteMem {
+                value: guard,
+                write_kind: Val::Unit,
+                address,
+                data: byte,
+                bytes: 1,
+                tag_value: None,
+                opts: Default::default(),
+                region: "ram",
+            },
+        ],
+        memory_guards: BTreeMap::from([(1, Exp::Var(guard))]),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(sat(&mut solver).unwrap());
+    let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+    assert_eq!(sample.pre_memory[0].value, Some(0x2a));
+    assert_eq!(sample.post_memory[0].value, Some(0x2a));
+    assert!(matches!(
+        path.judge(&mut solver, &shared, &sample, &[], 1, |_, _| Ok(())),
+        Err(ExecError::Type(reason, _)) if reason == "后态不唯一：同一前态存在不同结果或后态"
+    ));
+    sample.checks.nondeterministic_registers.insert("a".into());
+    solver.assert(Exp::Var(guard));
+    for (written, valid) in [(vec![0x1000], true), (vec![], false), (vec![0x1000, 0x1001], false)] {
+        sample.checks.written_memory = written.into_iter().collect();
+        assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(valid));
+    }
+}

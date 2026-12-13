@@ -2,8 +2,8 @@
 use crate::isarch::isa::{
     riscv::{
         sample::{
-            bits, csr_value, effective_data_privilege, integer, is_canonical, leaf_physical_address,
-            pmp_allows_m_harness_fetch, pmp_allows_m_instruction_fetch, pmp_allows_s_access,
+            bits, check_harness_controls, csr_value, effective_data_privilege, integer, is_canonical,
+            leaf_physical_address, pmp_allows_m_harness_fetch, pmp_allows_m_instruction_fetch, pmp_allows_s_access,
             pmp_allows_s_instruction_fetch, pte_address, pte_ppn, CSR_REGISTERS,
         },
         vector::{poststate_elements, uses_vector, vector_bytes},
@@ -320,6 +320,9 @@ pub(in crate::isarch::fuzz) fn prepare(
 ) -> Result<Harness, CaseGenerationError> {
     let sys = case.riscv();
     let unobservable = |name: &str| CaseGenerationError::UnobservableState(name.into());
+    if let Some(checks) = case.expected.checks() {
+        check_harness_controls(&checks.nondeterministic_registers)?;
+    }
     let xlen = sys.replay.xlen;
     let rv32 = xlen == 32;
     let (load, store, directive, slot) = match xlen {
@@ -614,6 +617,21 @@ pub(in crate::isarch::fuzz) fn prepare(
         if rv32 && !checked_csr(number) && !(mret && name == "mepc") {
             continue;
         }
+        if let Some((address, _)) = csr {
+            // 合并路径的前态包含其他 CSR 分支读到的寄存器。写入无关的可选 CSR
+            // 可能在载荷前陷入。保留直接访问、模型写入及计数器的间接依赖。
+            let user_counter = matches!(address, 0xc00..=0xc1f | 0xc80..=0xc9f);
+            let indirect = match name {
+                "scounteren" => source_priv == Privilege::User && user_counter,
+                "mcounteren" => source_priv != Privilege::Machine && (user_counter || matches!(address, 0x14d | 0x15d)), // stimecmp、stimecmph
+                "mcountinhibit" => user_counter || matches!(address, 0xb00..=0xb1f | 0xb80..=0xb9f),
+                "menvcfg" => true, // 取指翻译及下级 CSR 的访问权限
+                _ => false,
+            };
+            if !checked_csr(number) && !writes_register(name) && !indirect {
+                continue;
+            }
+        }
         if let Some(value) = sys.csrs.get(name) {
             // Ara 没有实现 menvcfg 的可写位。零值由复位状态提供。
             if name != "menvcfg" || *value != 0 {
@@ -639,7 +657,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     let float = uses_float(&case.instruction_bytes, csr)
         || case.expected.checks().is_some_and(|checks| {
-            checks.written_registers.iter().any(|name| name == "fcsr" || register_index(name, 'f').is_some())
+            checks.written_registers.iter().any(|name| name == "fcsr" || register_index(name, "f").is_some())
         });
     if rv32 && float {
         return Err(unobservable("浮点后态"));
@@ -774,7 +792,11 @@ pub(in crate::isarch::fuzz) fn prepare(
         let mut vector_checks = String::new();
         let mut vector_dump = false;
         for name in expected.written_registers.union(&expected.preserved_registers) {
-            if matches!(name.as_str(), "PC" | "nextPC" | "cur_privilege" | "x0") {
+            // 向量只有部分元素可能未定，活动元素和保持元素仍由 poststate_elements 约束。
+            let vector_index = register_index(name, "vr").or_else(|| register_index(name, "v"));
+            if (vector_index.is_none() && expected.nondeterministic_registers.contains(name))
+                || matches!(name.as_str(), "PC" | "nextPC" | "cur_privilege" | "x0")
+            {
                 continue;
             }
             let written = expected.written_registers.contains(name);
@@ -783,11 +805,11 @@ pub(in crate::isarch::fuzz) fn prepare(
                 None if !written => continue,
                 None => return Err(unobservable(name)),
             };
-            if let Some(index) = register_index(name, 'x') {
+            if let Some(index) = register_index(name, "x") {
                 let value = if rv32 { bits(value, xlen)? } else { csr_value(value)? };
                 writeln!(checks, "    {load} t1, {}(t0)\n    li t2, {value:#x}\n    bne t1, t2, fail_rd", index * slot)
                     .unwrap();
-            } else if let Some(index) = register_index(name, 'f') {
+            } else if let Some(index) = register_index(name, "f") {
                 if !written && !float {
                     continue;
                 }
@@ -807,9 +829,7 @@ pub(in crate::isarch::fuzz) fn prepare(
                     csr_value(value)? & 0xff
                 )
                 .unwrap();
-            } else if let Some(index) =
-                name.strip_prefix("vr").and_then(|index| index.parse::<u32>().ok()).filter(|index| *index < 32)
-            {
+            } else if let Some(index) = vector_index {
                 let Some(vector) = sys.vector.as_ref() else {
                     if !written {
                         continue;
@@ -942,7 +962,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     Ok(Harness { init, payload: payload(case), fallthrough, capture, checks, data, snapshot })
 }
 
-fn register_index(name: &str, prefix: char) -> Option<u32> {
+fn register_index(name: &str, prefix: &str) -> Option<u32> {
     name.strip_prefix(prefix)?.parse().ok().filter(|index| *index < 32)
 }
 

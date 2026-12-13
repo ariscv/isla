@@ -586,6 +586,11 @@ pub(super) fn decode_trap(result: &Value, xlen: usize) -> Result<Option<(u64, Op
 }
 
 pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedOutcome, CaseGenerationError> {
+    for name in ["PC", "nextPC"] {
+        if sample.checks.nondeterministic_registers.contains(name) {
+            return Err(CaseGenerationError::UnobservableState(name.into()));
+        }
+    }
     match &sample.terminal {
         Terminal::SailException { throw_location } => {
             return Ok(ExpectedOutcome::UnmodeledSailException { location: throw_location.clone() });
@@ -605,6 +610,9 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
     let ctor = sample.result["ctor"].as_str().ok_or("缺少 Sail 结局构造子")?;
     match ctor {
         "Retire_Success" if sample.result["value"] == serde_json::json!({"unit":true}) => {
+            if sample.checks.nondeterministic_registers.contains("cur_privilege") {
+                return Err(CaseGenerationError::UnobservableState("cur_privilege".into()));
+            }
             Ok(ExpectedOutcome::Retired {
                 next_pc: bits(&sample.post_registers["nextPC"], xlen)?,
                 post_privilege: privilege(&sample.post_registers["cur_privilege"])?,
@@ -657,6 +665,34 @@ pub(crate) fn csr_value(value: &Value) -> Result<u64, String> {
     bits(value, width)
 }
 
+/// 这些寄存器决定测试桩特权级、取指、陷入路由或快照访存，单个见证不足以保证安全。
+pub(crate) fn check_harness_controls(names: &BTreeSet<String>) -> Result<(), CaseGenerationError> {
+    for name in [
+        "mstatus",
+        "sstatus",
+        "misa",
+        "mie",
+        "sie",
+        "medeleg",
+        "mideleg",
+        "mtvec",
+        "stvec",
+        "mepc",
+        "sepc",
+        "mscratch",
+        "sscratch",
+        "satp",
+        "menvcfg",
+        "pmpcfg_n",
+        "pmpaddr_n",
+    ] {
+        if names.contains(name) {
+            return Err(CaseGenerationError::UnobservableState(name.into()));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn generate_case(
     sample: &Sample,
     platform: &Arc<RiscvReplayConfig>,
@@ -683,6 +719,10 @@ pub(super) fn generate_case(
         return Err("测试桩窗口必须位于可执行 RAM 中并按 4 字节对齐".into());
     }
     let expected = expected_outcome(sample, xlen)?;
+    if expected.checks().is_none() {
+        // 未建模异常等结局不会将检查集合传入测试桩。
+        check_harness_controls(&sample.checks.nondeterministic_registers)?;
+    }
     let privilege = privilege(&pre["cur_privilege"])?;
     let satp = pre.get("satp").map(|v| bits(v, xlen)).transpose()?.unwrap_or(0);
     let status = csr_value(&pre["mstatus"])?;

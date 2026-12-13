@@ -55,6 +55,150 @@ fn addi() -> Sample {
 }
 
 #[test]
+fn chipyard_跳过非确定写回并拒绝非确定落点() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = addi();
+    sample.post_registers.insert("x4".into(), json!({"bits":format!("{:064b}", 99)}));
+    sample.checks.written_registers.insert("x4".into());
+    sample.checks.nondeterministic_registers.insert("x4".into());
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(assembly.contains("    ld t1, 24(t0)\n    li t2, 0x2a\n    bne t1, t2, fail_rd"));
+    assert!(!assembly.contains("    ld t1, 32(t0)\n    li t2, 0x63"));
+    let output = std::env::temp_dir().join(format!("chipyard-pc-{}", std::process::id()));
+    for (index, name) in ["PC", "nextPC", "cur_privilege"].into_iter().enumerate() {
+        let mut invalid = sample.clone();
+        invalid.checks.nondeterministic_registers.insert(name.into());
+        assert_eq!(
+            platform.isa().generate_case(&invalid).unwrap_err(),
+            CaseGenerationError::UnobservableState(name.into())
+        );
+        let result = platform.run_case(&output, index, &invalid, &AtomicBool::new(false), &FeedbackSelection::None);
+        assert_eq!(result.observation.bucket, "unreplayable");
+    }
+    std::fs::remove_dir_all(output).unwrap();
+}
+
+#[test]
+fn chipyard_非确定寄存器不影响异常原因和地址取证() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = user_instruction(0x0000c183, "lbu x3, 0(x1)");
+    sample.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}",0x80100000u64)}));
+    sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+        "tuple#%bv64_%union zExceptionType0":{"bits":format!("{:064b}",0x80100000u64)},
+        "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Load_Access_Fault","value":{"unit":true}}
+    }}});
+    sample.post_registers.insert("x4".into(), json!({"bits":format!("{:064b}",99)}));
+    sample.checks.preserved_registers.insert("x4".into());
+    sample.checks.nondeterministic_registers.insert("x4".into());
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(!assembly.contains("    ld t1, 32(t0)\n    li t2, 0x63"));
+    assert!(assembly.contains("    li t1, 5\n    xor a2, s0, t1"));
+    assert!(assembly.contains("    li t1, 0x80100000\n    xor t1, t1, s1"));
+    assert!(assembly.contains("    bnez t1, fail_tval"));
+}
+
+fn csr_sample(word: u32, instruction: &str, privilege: &str, rd: u64) -> Sample {
+    serde_json::from_value(json!({
+        "schema_version":1,"sample_id":8,"mode":"test","path_signature":0,"class_id":null,"truncated":false,
+        "pre_registers":{
+            "$encoding":{"bits":format!("{word:032b}")},
+            "PC":{"bits":format!("{:064b}",0x80001000u64)},
+            "nextPC":{"bits":format!("{:064b}",0x80001004u64)},
+            "mstatus":{"struct":{"bits":{"bits":format!("{:064b}",0xa00006000u64)}}},
+            "cur_privilege":{"enum":privilege},
+            "scounteren":{"bits":format!("{:064b}",7)}, "mcounteren":{"bits":format!("{:064b}",7)},
+            "senvcfg":{"bits":format!("{:064b}",1)}, "mcountinhibit":{"bits":format!("{:064b}",1)},
+            "fcsr":{"bits":"00010101"}
+        },
+        "post_registers":{"x3":{"bits":format!("{rd:064b}")},"nextPC":{"bits":format!("{:064b}",0x80001004u64)},"cur_privilege":{"enum":privilege}},
+        "checks":{"written_registers":["x3"]},"isa_state":{"$instruction":instruction},
+        "pre_memory":[],"post_memory":[],"result":{"ctor":"Retire_Success","value":{"unit":true}},"ret_val":"Retire_Success(())"
+    })).unwrap()
+}
+
+#[test]
+fn csr_初始化保留直接操作数和写回检查() {
+    let platform = Platform::from_config(config("vexiiriscv"), &CliOverrides::default()).unwrap();
+    let emit = |sample: &Sample| {
+        let case = platform.isa().generate_case(sample).unwrap();
+        platform.runner.emit_case(&case).unwrap().assembly
+    };
+    let flags = emit(&csr_sample(0x001021f3, "csrr x3, fflags", "Machine", 0x15));
+    for instruction in ["csrw 0x106, t0", "csrw 0x306, t0", "csrw 0x10a, t0", "csrw 0x320, t0"] {
+        assert!(!flags.contains(instruction), "{instruction}");
+    }
+    assert!(flags.contains("li t0, 0x15\n    csrw fcsr, t0"));
+    assert!(flags.contains("li t2, 0x15\n    bne t1, t2, fail_rd"));
+    let mut write = csr_sample(0x10a091f3, "csrrw x3, senvcfg, x1", "Machine", 1);
+    write.pre_registers.insert("x1".into(), json!({"bits":"0".repeat(64)}));
+    write.post_registers.insert("senvcfg".into(), json!({"bits":"0".repeat(64)}));
+    write.checks.written_registers.insert("senvcfg".into());
+    let assembly = emit(&write);
+    assert!(assembly.contains("li t0, 0x1\n    csrw 0x10a, t0"));
+    assert!(assembly.contains("li t2, 0x1\n    bne t1, t2, fail_rd"));
+    assert!(assembly.contains("csrr t1, 0x10a\n    li t2, 0x0\n    bne t1, t2, fail_csr"));
+}
+
+#[test]
+fn csr_计数器权限按载荷特权级初始化() {
+    let platform = Platform::from_config(config("vexiiriscv"), &CliOverrides::default()).unwrap();
+    for (privilege, machine, supervisor) in
+        [("Machine", false, false), ("Supervisor", true, false), ("User", true, true)]
+    {
+        for (word, instruction) in
+            [(0xc00021f3, "csrr x3, cycle"), (0xc01021f3, "csrr x3, time"), (0xc02021f3, "csrr x3, instret")]
+        {
+            let mut sample = csr_sample(word, instruction, privilege, 0x1234);
+            sample.checks.nondeterministic_registers.insert("x3".into());
+            let case = platform.isa().generate_case(&sample).unwrap();
+            let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+            assert_eq!(assembly.contains("csrw 0x306, t0"), machine, "{privilege} {instruction}");
+            assert_eq!(assembly.contains("csrw 0x106, t0"), supervisor, "{privilege} {instruction}");
+            assert!(assembly.contains("li t0, 0x1\n    csrw 0x320, t0"));
+            assert!(!assembly.contains("li t2, 0x1234\n    bne t1, t2, fail_rd"));
+        }
+    }
+}
+
+#[test]
+fn csr_测试桩拒绝非确定控制寄存器() {
+    let platform = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
+    for (name, word, instruction, value) in [
+        ("mstatus", 0x300091f3, "csrrw x3, mstatus, x1", 0xa00006000u64),
+        ("mie", 0x304091f3, "csrrw x3, mie, x1", 0),
+        ("medeleg", 0x302091f3, "csrrw x3, medeleg, x1", 0),
+        ("mideleg", 0x303091f3, "csrrw x3, mideleg, x1", 0),
+        ("misa", 0x301091f3, "csrrw x3, misa, x1", 0x800000000014112d),
+    ] {
+        let mut sample = csr_sample(word, instruction, "Machine", value);
+        for reg in ["x1", name] {
+            sample.pre_registers.insert(reg.into(), json!({"bits":format!("{value:064b}")}));
+        }
+        sample.post_registers.insert(name.into(), json!({"bits":format!("{value:064b}")}));
+        sample.checks.written_registers.insert(name.into());
+        let case = platform.isa().generate_case(&sample).unwrap();
+        platform.runner.emit_case(&case).unwrap();
+        sample.checks.nondeterministic_registers.insert(name.into());
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert_eq!(platform.runner.emit_case(&case).err(), Some(CaseGenerationError::UnobservableState(name.into())));
+    }
+}
+
+#[test]
+fn 测试桩不能因异常结局丢失控制寄存器的非确定标记() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = addi();
+    sample.terminal = isla_lib::executor::samples::Terminal::SailException { throw_location: "fixture:7".into() };
+    sample.checks.nondeterministic_registers.insert("mie".into());
+    assert_eq!(
+        platform.isa().generate_case(&sample).unwrap_err(),
+        CaseGenerationError::UnobservableState("mie".into())
+    );
+}
+
+#[test]
 fn chipyard_user_entry_covers_dram_with_30_bit_pmpaddr() {
     let platform = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
     let mut sample = addi();
@@ -176,16 +320,25 @@ fn chipyard_rejects_unimplemented_pmp_state_and_only_writes_real_slots() {
         sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector":configs}));
         sample
     };
-    for (index, address, cfg) in
-        [(0, 0x40000000, 0), (7, 1 << 63, 0), (8, 1, 0), (15, 0, 1), (63, 0, 0x1f), (0, 0, 0x20), (0, 0, 2)]
-    {
+    for (index, address, cfg, reason) in [
+        (0, 0x40000000, 0, "pmpaddr0 超出 30 位"),
+        (7, 1 << 63, 0, "pmpaddr7 超出 30 位"),
+        (8, 1, 0, "未实现的 PMP 条目 8 必须为零"),
+        (15, 0, 1, "未实现的 PMP 条目 15 必须为零"),
+        (63, 0, 0x1f, "未实现的 PMP 条目 63 必须为零"),
+        (0, 0, 0x20, "PMP 条目 0 含保留配置 0x20"),
+        (0, 0, 2, "PMP 条目 0 含保留配置 0x2"),
+    ] {
         let sample = with_pmp(index, address, cfg);
-        assert!(platform.isa().generate_case(&sample).is_err(), "{index} {address:#x} {cfg:#x}");
+        assert_eq!(platform.isa().generate_case(&sample).unwrap_err(), CaseGenerationError::Invalid(reason.into()));
     }
     for missing in ["pmpaddr_n", "pmpcfg_n"] {
         let mut sample = with_pmp(0, 0, 0);
         sample.pre_registers.remove(missing);
-        assert!(platform.isa().generate_case(&sample).is_err());
+        assert_eq!(
+            platform.isa().generate_case(&sample).unwrap_err(),
+            CaseGenerationError::Invalid("样本必须同时提供 PMP 地址与配置".into())
+        );
     }
     let case = platform.isa().generate_case(&with_pmp(7, 0x3fffffff, 0x1f)).unwrap();
     let prepared = platform.runner.emit_case(&case).unwrap();

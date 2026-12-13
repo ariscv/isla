@@ -98,6 +98,7 @@ pub(super) fn example_sample() -> isla_lib::executor::samples::Sample {
 }
 
 #[test]
+#[should_panic(expected = "变异记录旧值不匹配")]
 fn replay_mutator_applies_record_and_rejects_wrong_old_value() {
     let parent = example_sample();
     let mut witness = parent.clone();
@@ -109,7 +110,7 @@ fn replay_mutator_applies_record_and_rejects_wrong_old_value() {
     assert_eq!(mutant.pre_memory[0].value, Some(129));
     let mut wrong = record;
     wrong["old_value"] = json!(2);
-    assert!(std::panic::catch_unwind(|| mutator.mutate(&parent, &wrong, &mut random_stream(0, "场景", 0))).is_err());
+    mutator.mutate(&parent, &wrong, &mut random_stream(0, "场景", 0));
 }
 
 #[test]
@@ -166,6 +167,121 @@ fn p1b_path_aliases_start_at_one() {
     assert_eq!(ledger[0]["parent_path_alias"], "P01");
     assert_eq!(ledger[0]["actual_path_alias"], "P01");
     assert_eq!(ledger[0]["judge_cause"], Value::Null);
+}
+
+#[test]
+fn 快档与认证档仅对齐同名非确定寄存器的见证() {
+    let mut fast = json!({"checks":{"nondeterministic_registers":["x4"]},"post_registers":{"x3":42,"x4":1}});
+    let certified = json!({"checks":{"nondeterministic_registers":["x4"]},"post_registers":{"x3":43,"x4":2}});
+    assert!(super::corpus::align_nondeterministic_registers(&mut fast, &certified));
+    assert_eq!(fast["post_registers"], json!({"x3":42,"x4":2}));
+    fast["checks"]["nondeterministic_registers"] = json!(["x3"]);
+    assert!(!super::corpus::align_nondeterministic_registers(&mut fast, &certified));
+}
+
+#[test]
+fn reconfirm_拒绝未经复核的见证和被篡改的写守卫() {
+    let mut sample = example_sample();
+    sample.post_registers.insert("a".into(), json!({"bool":false}));
+    sample.post_registers.insert("b".into(), json!({"bool":true}));
+    sample.checks.nondeterministic_registers.insert("a".into());
+    sample.checks.written_registers.insert("a".into());
+    sample.checks.preserved_registers.insert("b".into());
+    sample.checks.written_memory.insert(4096);
+    sample.post_memory.clone_from(&sample.pre_memory);
+    let output = std::env::temp_dir().join(format!("reconfirm-registers-{}", std::process::id()));
+    std::fs::create_dir_all(&output).unwrap();
+    let row = json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":sample});
+    let check = |input: &Sample| {
+        super::corpus::Directory::reconfirm("场景", std::slice::from_ref(input), &[Some(row.clone())], &output, None)
+    };
+    check(&sample).unwrap();
+    for name in ["a", "b"] {
+        let mut changed = sample.clone();
+        changed.post_registers.insert(name.into(), json!({"bool":name=="a"}));
+        assert_eq!(check(&changed).err().unwrap(), super::corpus::incompatible("样本 10 的 post_registers 改变"));
+    }
+    for field in ["written_registers", "preserved_registers", "written_memory", "nondeterministic_registers"] {
+        let mut changed = serde_json::to_value(&sample).unwrap();
+        changed["checks"][field] = json!([]);
+        assert_eq!(
+            check(&serde_json::from_value(changed).unwrap()).err().unwrap(),
+            super::corpus::incompatible("样本 10 的 checks 改变")
+        );
+    }
+    std::fs::remove_dir_all(output).unwrap();
+}
+
+#[test]
+fn 外部语料拒绝非法单值及联合不可达的见证() {
+    use crate::isarch::{resident::ResidentPath, target::RV64};
+    use isla_lib::{
+        bitvector::b64::B64,
+        error::ExecError,
+        executor::samples::{fast::FastFacts, SamplePath},
+        ir::{SharedState, Symtab, Val},
+        smt::{checkpoint, smtlib::Exp, Config, Context, Solver},
+        source_loc::SourceLoc,
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let free = solver.declare_bitvector(2, SourceLoc::unknown());
+    let high = solver.define_bitvector(Exp::Extract(1, 1, Box::new(Exp::Var(free))), SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: [("high".into(), Val::Symbolic(high))].into(),
+        post: [("a".into(), Val::Symbolic(free)), ("b".into(), Val::Symbolic(free))].into(),
+        register_write_guards: [("a".into(), Exp::Bool(true)), ("b".into(), Exp::Bool(true))].into(),
+        result: Val::Unit,
+        memory: vec![],
+        memory_guards: Default::default(),
+    };
+    let facts = [FastFacts::analyze(&path, &mut solver, &[]).unwrap()];
+    let paths = [ResidentPath {
+        clause_id: String::new(),
+        signature: 123,
+        checkpoint: checkpoint(&mut solver),
+        path,
+        records: Vec::new().into(),
+        pure_definitions: vec![],
+    }];
+    let shared = SharedState::empty(Symtab::new());
+    let mut sample = example_sample();
+    sample.pre_memory.clear();
+    sample.pre_registers.insert("high".into(), json!({"bits":"0"}));
+    sample.checks.written_registers = ["a".into(), "b".into()].into();
+    sample.checks.nondeterministic_registers = ["a".into(), "b".into()].into();
+    for (a, b, valid) in [
+        ("00", "00", true),
+        ("01", "01", true),
+        ("10", "00", false),
+        ("10", "10", false),
+        ("00", "01", false),
+        ("00", "00", true),
+    ] {
+        sample.post_registers.insert("a".into(), json!({"bits":a}));
+        sample.post_registers.insert("b".into(), json!({"bits":b}));
+        let result = super::classifier::classify_input(
+            &sample,
+            super::classifier::Classification::ExternalCorpus,
+            &paths,
+            std::slice::from_mut(&mut solver),
+            &facts,
+            &shared,
+            &RV64::default(),
+        );
+        if valid {
+            let row = result.unwrap().unwrap();
+            assert_eq!(row["sample"]["post_registers"], json!({"a":{"bits":a},"b":{"bits":b}}));
+        } else {
+            assert!(
+                matches!(result, Err(ExecError::Type(reason, _)) if reason == "非确定寄存器的联合见证不可达"),
+                "{a}, {b}"
+            );
+        }
+        assert_eq!(solver.transaction_depth(), 0);
+    }
 }
 
 #[test]

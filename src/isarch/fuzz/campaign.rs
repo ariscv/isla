@@ -763,7 +763,8 @@ pub(super) fn run<B: BV>(
                         executor.submit(vec![(sample.sample_id as usize, sample.clone(), certified)]);
                         return Ok(executor.drain().pop().unwrap().1);
                     }
-                    super::classifier::classify_input(sample, certified, paths, &mut solvers, facts, shared, target)
+                    let mode = super::classifier::Classification::for_mutant(certified);
+                    super::classifier::classify_input(sample, mode, paths, &mut solvers, facts, shared, target)
                 };
                 'produce: loop {
                     let (scheduled, cluster_id, mut reservation) = {
@@ -913,6 +914,9 @@ pub(super) fn run<B: BV>(
                             let started = Instant::now();
                             let Some(certified) = until_program_stop(classify(&sample, true), "fuzz 认证判定失败") else { break; };
                             preparation.certify_seconds += started.elapsed().as_secs_f64();
+                            if let (Some(fast), Some(proof)) = (&mut judged, &certified) {
+                                assert!(corpus::align_nondeterministic_registers(&mut fast["sample"], &proof["sample"]), "快档与认证档结果不同");
+                            }
                             assert_eq!(judged, certified, "快档与认证档结果不同");
                             certified
                         };
