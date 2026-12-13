@@ -44,6 +44,10 @@ pub struct RiscvReplayConfig {
     pub pmp: Option<Pmp>,
     pub paging: Option<PagingIsa>,
     pub csr_init: Value,
+    /// 平台允许测试桩按样本切换的 misa 位，零表示不可写。
+    pub writable_misa_mask: u64,
+    /// 陷入 M 态时由平台额外置位的 mstatus 位。
+    pub m_trap_mstatus_set_mask: u64,
     pub misaligned_access: bool,
 }
 

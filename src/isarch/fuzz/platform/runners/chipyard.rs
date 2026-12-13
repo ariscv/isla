@@ -23,6 +23,7 @@ pub struct ChipyardRunner {
     max_cycles: u64,
     ram_size: u64,
     pmp_regions: usize,
+    have_fs_dirty: bool,
 }
 
 impl RegisteredRunner for ChipyardRunner {
@@ -52,13 +53,14 @@ impl RegisteredRunner for ChipyardRunner {
             return Err("Chipyard 需要 RV64GC 和位于 0x80000000 的有效装载窗口".into());
         }
         #[derive(serde::Deserialize)]
-        struct Limits {
+        struct Settings {
             max_cycles: u64,
             timeout_seconds: u64,
+            have_fs_dirty: bool,
         }
-        let limits: Limits = config.harness.clone().try_into().map_err(|e| format!("Chipyard 运行限额：{e}"))?;
-        let max_cycles = overrides.max_cycles.unwrap_or(limits.max_cycles);
-        let timeout = overrides.timeout.unwrap_or(limits.timeout_seconds);
+        let settings: Settings = config.harness.clone().try_into().map_err(|e| format!("Chipyard 测试桩配置：{e}"))?;
+        let max_cycles = overrides.max_cycles.unwrap_or(settings.max_cycles);
+        let timeout = overrides.timeout.unwrap_or(settings.timeout_seconds);
         if max_cycles == 0 || timeout == 0 {
             return Err("Chipyard 周期上限与超时秒数必须大于零".into());
         }
@@ -74,14 +76,24 @@ impl RegisteredRunner for ChipyardRunner {
             max_cycles,
             ram_size: ram.size,
             pmp_regions,
+            have_fs_dirty: settings.have_fs_dirty,
         })
     }
 }
 
 impl PlatformRunner for ChipyardRunner {
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
-        if !matches!(case.riscv().satp >> 60, 0 | 8) {
+        let sys = case.riscv();
+        if !matches!(sys.satp >> 60, 0 | 8) {
             return Err(CaseGenerationError::UnobservableState("Chipyard 仅支持 Bare 与 Sv39".into()));
+        }
+        let fs = (sys.status >> 13) & 3;
+        if sys.status & 0x7fff_ffff_ff81_8655 != 0x0000_000a_0000_0000
+            || !self.have_fs_dirty && matches!(fs, 1 | 2)
+            || sys.status >> 63 != u64::from(fs == 3)
+            || sys.status & 0x1800 == 0x1000
+        {
+            return Err(CaseGenerationError::UnobservableState("Chipyard 无法重放该 mstatus".into()));
         }
         let harness = riscv::prepare(case, self.entry_mode, None, true)?;
         Ok(spike::prepare_case(case, harness, ExitProtocol::Tsi))

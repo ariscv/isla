@@ -8,9 +8,20 @@ sys_enable_writable_misa = true
 pin_mask = "0xffffffffffffefd2"
 pin_value = "0x8000000000940100"
 
+[constraints]
+initial_extra = [
+    # formFS 将非零 FS 写成 Dirty，只有 Off 和 Dirty 可读回。
+    "= ((_ extract 14 14) mstatus.bits) ((_ extract 13 13) mstatus.bits)",
+    # Rocket 与 Spike 均在 F=0 时清零 D。
+    "or (= ((_ extract 3 3) misa.bits) #b0) (= ((_ extract 5 5) misa.bits) #b1)",
+]
+
 [platform.dut]
 name = "Rocket"
 executable = "chipyard/sims/verilator/simulator-chipyard.harness-RocketConfig"
+
+[platform.harness]
+have_fs_dirty = false
 
 [platform.harness.csr_init]
 misa = { dut = "0x800000000094112d", reference = "0x800000000014112d" }

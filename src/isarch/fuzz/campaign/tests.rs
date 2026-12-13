@@ -9,6 +9,18 @@ use isla_lib::{
 };
 use std::{path::Path, time::Duration};
 
+#[test]
+fn budget_warning_requires_less_than_the_initial_corpus_size() {
+    let warning = budget_warning(Some(7), 12).unwrap();
+    assert_eq!(
+        warning,
+        "[FUZZ_WARNING] 警告：初始 corpus 共 12 条，当前 --fuzz-budget 7 不足以完整覆盖初始 corpus；建议常规测试的预算至少从 12 或 10,000 起步。"
+    );
+    for budget in [Some(12), Some(13), None] {
+        assert_eq!(budget_warning(budget, 12), None);
+    }
+}
+
 pub(in crate::isarch::fuzz) struct NoModel;
 impl Executor for NoModel {
     type Input = super::super::classifier::Job;

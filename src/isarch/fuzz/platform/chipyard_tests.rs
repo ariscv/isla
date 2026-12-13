@@ -384,6 +384,190 @@ fn user_instruction(encoding: u32, instruction: &str) -> Sample {
     sample
 }
 
+fn user_fadd_s() -> Sample {
+    let mut sample = user_instruction(0x002081d3, "fadd.s f3, f1, f2, rne");
+    sample.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0x8000_000a_0000_6000u64)}));
+    for reg in ["f1", "f2"] {
+        sample.pre_registers.insert(reg.into(), json!({"bits":format!("{:064b}",0xffffffff3f800000u64)}));
+    }
+    sample.post_registers.insert("f3".into(), json!({"bits":format!("{:064b}",0xffffffff40000000u64)}));
+    sample.checks.written_registers.insert("f3".into());
+    sample
+}
+
+#[test]
+fn ecall_checks_the_entire_dirty_mstatus_from_user_and_supervisor() {
+    // 香山与 BOOM 从 Initial 变为 Dirty，只有香山陷入时置 MDT。Rocket 只能从 Dirty 开始。
+    for (name, privilege, before, after, snapshot) in [
+        ("xiangshan", "User", 0x0000_000a_000c_3808u64, 0x8000_000a_000c_7808u64, 0x8000_040a_000c_6080u64),
+        ("boom", "User", 0x0000_000a_000c_3808, 0x8000_000a_000c_7808, 0x8000_000a_000c_6080),
+        ("rocket", "User", 0x8000_000a_000c_7808, 0x8000_000a_000c_7808, 0x8000_000a_000c_6080),
+        ("boom", "Supervisor", 0x0000_000a_000c_3880, 0x8000_000a_000c_7880, 0x8000_000a_000c_6800),
+    ] {
+        let platform = Platform::from_config(config(name), &CliOverrides::default()).unwrap();
+        let mut sample = user_fadd_s();
+        for (regs, status) in [(&mut sample.pre_registers, before), (&mut sample.post_registers, after)] {
+            regs.insert("cur_privilege".into(), json!({"enum":privilege}));
+            regs.insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{status:064b}")}}}));
+        }
+        sample.checks.written_registers.insert("mstatus".into());
+        let case = platform.isa().generate_case(&sample).unwrap();
+        let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+        assert!(assembly.contains("s_return:\n    ecall\n"));
+        assert!(assembly.contains("csrr t1, mstatus\n    sd t1, 256(t0)"));
+        assert!(assembly.contains(&format!("ld t1, 256(t0)\n    li t2, {snapshot:#x}\n    bne t1, t2, fail_csr")));
+        assert!(assembly.contains("fmv.x.d t1, f3"));
+    }
+}
+
+#[test]
+fn rocket_switches_only_symbolic_misa_bits_between_float_setup_and_checks() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    for (misa, extensions) in [(0x8000_0000_0094_1125u64, 0x1025), (0x8000_0000_0094_1129, 0x1029)] {
+        let mut sample = user_fadd_s();
+        sample.pre_registers.insert("misa".into(), json!({"bits":format!("{misa:064b}")}));
+        let case = platform.isa().generate_case(&sample).unwrap();
+        let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+        let (init, payload) = assembly.split_once("payload_ins:\n").unwrap();
+        let (setup, switch) = init.split_once("    csrr t1, misa\n").unwrap();
+        assert!(setup.contains("fld f31, 248(t0)"));
+        assert!(setup.contains("csrw fcsr, t0"));
+        assert!(switch.starts_with(&format!(
+            "    la t2, reset_misa\n    sd t1, 0(t2)\n    li t0, 0xffffffffffffefd2\n    and t0, t1, t0\n    li t1, {extensions:#x}\n    or t0, t0, t1\n    csrw misa, t0\n    csrr t1, misa\n    bne t1, t0, fail_init\n"
+        )));
+        assert!(switch.contains("    mret\n"));
+        assert!(assembly.contains("reset_misa: .zero 8"));
+        let (before_float, _) = payload.split_once("fmv.x.d t1, f3").unwrap();
+        assert!(before_float.contains("exit_trap_witness_jump:\n    j witnessed"));
+        assert!(before_float.contains("check_result:\n    la t1, reset_misa\n    ld t2, 0(t1)\n    csrw misa, t2\n    csrr t1, misa\n    bne t1, t2, fail_csr"));
+    }
+}
+
+#[test]
+fn rocket_restores_misa_before_checking_preserved_float_on_payload_trap() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = user_instruction(0x022081d3, "fadd.d f3, f1, f2, rne");
+    sample.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",0x8000_0000_0094_1125u64)}));
+    sample.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0x8000_000a_0000_6000u64)}));
+    for regs in [&mut sample.pre_registers, &mut sample.post_registers] {
+        regs.insert("f3".into(), json!({"bits":format!("{:064b}",0x3ff0_0000_0000_0000u64)}));
+    }
+    sample.checks.preserved_registers.insert("f3".into());
+    sample.result = json!({"ctor":"Illegal_Instruction","value":{"unit":true}});
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+    let (_, trap) = assembly.split_once("payload_trap_witness_jump:\n    j witnessed").unwrap();
+    let (checks, _) = trap.split_once("fmv.x.d t1, f3").unwrap();
+    assert!(checks.contains("csrw misa, t2"));
+}
+
+#[test]
+fn rocket_rejects_misa_d_without_f_even_for_integer_payloads() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    for (misa, legal) in [
+        (0x8000_0000_0094_1105u64, true),
+        (0x8000_0000_0094_110d, false),
+        (0x8000_0000_0094_1125, true),
+        (0x8000_0000_0094_112d, true),
+    ] {
+        let mut sample = addi();
+        sample.pre_registers.insert("misa".into(), json!({"bits":format!("{misa:064b}")}));
+        let case = platform.isa().generate_case(&sample).unwrap();
+        let expected = (!legal).then(|| CaseGenerationError::UnobservableState("misa".into()));
+        assert_eq!(platform.runner.emit_case(&case).err(), expected, "{misa:#x}");
+    }
+}
+
+#[test]
+fn misa_keeps_fixed_bits_and_rejects_unreplayable_reads() {
+    let rocket = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let boom = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
+    let mut sample = user_instruction(0x0185, "c.addi x3, 1");
+    sample.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",0x8000_0000_0094_112du64)}));
+    let case = rocket.isa().generate_case(&sample).unwrap();
+    assert!(!rocket.runner.emit_case(&case).unwrap().assembly.contains("csrw misa"));
+
+    // C 关闭后，压缩指令应能在可写平台触发非法指令异常，固定平台仍无法装载该前态。
+    sample.result = json!({"ctor":"Illegal_Instruction","value":{"unit":true}});
+    sample.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",0x8000_0000_0094_1129u64)}));
+    let case = rocket.isa().generate_case(&sample).unwrap();
+    assert!(rocket.runner.emit_case(&case).unwrap().assembly.contains("csrw misa, t0"));
+    sample.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",0x8000_0000_0014_1129u64)}));
+    let case = boom.isa().generate_case(&sample).unwrap();
+    assert_eq!(boom.runner.emit_case(&case).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
+
+    let mut read = addi();
+    read.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}",0x301021f3)}));
+    read.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",0x8000_0000_0094_1125u64)}));
+    read.post_registers.insert("x3".into(), json!({"bits":format!("{:064b}",0x8000_0000_0094_1125u64)}));
+    read.isa_state.insert("$instruction".into(), "csrr x3, misa".into());
+    let case = rocket.isa().generate_case(&read).unwrap();
+    assert_eq!(rocket.runner.emit_case(&case).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
+}
+
+#[test]
+fn misa_writeback_uses_the_value_before_restoring_extensions() {
+    // 模拟两端固定位完全相同的平台，允许载荷直接访问 misa。
+    let mut settings = config("rocket");
+    settings.harness["csr_init"]["misa"]["reference"] = "0x800000000094112d".into();
+    let platform = Platform::from_config(settings, &CliOverrides::default()).unwrap();
+    let mut sample = addi();
+    sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}",0x30109073)}));
+    sample.isa_state.insert("$instruction".into(), "csrw misa, x1".into());
+    let misa = json!({"bits":format!("{:064b}",0x8000_0000_0094_1125u64)});
+    sample.pre_registers.insert("x1".into(), misa.clone());
+    sample.pre_registers.insert("misa".into(), misa.clone());
+    sample.post_registers.insert("misa".into(), misa);
+    sample.post_registers.remove("x3");
+    sample.checks.written_registers.remove("x3");
+    sample.checks.written_registers.insert("misa".into());
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+    let (_, checks) = assembly.split_once("csrrw t3, misa, t2").unwrap();
+    assert!(checks.contains("mv t1, t3\n    li t2, 0x8000000000941125\n    bne t1, t2, fail_csr"));
+}
+
+#[test]
+fn chipyard_rejects_unimplementable_mstatus_bits_and_mismatched_sd() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    for bad in [
+        0x0000_000a_9100_0000u64, // 未实现保留位/WPRI 位，FS=Off
+        0x0000_000a_0000_6000u64, // FS=Dirty 但 SD=0
+        0x8000_000a_0000_2000u64, // FS=Initial 但 SD=1
+        0x0000_000a_0000_1000u64, // MPP=2 保留特权级
+    ] {
+        let mut sample = addi();
+        sample.pre_registers.insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{bad:064b}")}}}));
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert_eq!(
+            platform.runner.emit_case(&case).err(),
+            Some(CaseGenerationError::UnobservableState("Chipyard 无法重放该 mstatus".into())),
+            "{bad:#x}"
+        );
+    }
+}
+
+#[test]
+fn chipyard_replays_only_implemented_fs_states() {
+    for (name, have_fs_dirty) in [("rocket", false), ("boom", true)] {
+        let platform = Platform::from_config(config(name), &CliOverrides::default()).unwrap();
+        for (status, legal) in [
+            (0x0000_000a_0000_0000u64, true),       // Off
+            (0x0000_000a_0000_2000, have_fs_dirty), // Initial
+            (0x0000_000a_0000_4000, have_fs_dirty), // Clean
+            (0x8000_000a_0000_6000, true),          // Dirty
+            (0x8000_000a_0000_2000, false),         // Initial 不能置 SD
+        ] {
+            let mut sample = addi();
+            sample.pre_registers.insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{status:064b}")}}}));
+            let case = platform.isa().generate_case(&sample).unwrap();
+            let expected =
+                (!legal).then(|| CaseGenerationError::UnobservableState("Chipyard 无法重放该 mstatus".into()));
+            assert_eq!(platform.runner.emit_case(&case).err(), expected, "{name} {status:#x}");
+        }
+    }
+}
+
 #[test]
 fn blank_pmp_allows_user_arithmetic_branches_and_jump_landing() {
     let mut compressed = user_instruction(0x0185, "c.addi x3, 1");
@@ -391,13 +575,7 @@ fn blank_pmp_allows_user_arithmetic_branches_and_jump_landing() {
     compressed.post_registers.insert("x3".into(), json!({"bits":format!("{:064b}",42)}));
     compressed.checks.written_registers.insert("x3".into());
 
-    let mut float = user_instruction(0x002081d3, "fadd.s f3, f1, f2, rne");
-    float.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0x8000000a00006000u64)}));
-    for reg in ["f1", "f2"] {
-        float.pre_registers.insert(reg.into(), json!({"bits":format!("{:064b}",0xffffffff3f800000u64)}));
-    }
-    float.post_registers.insert("f3".into(), json!({"bits":format!("{:064b}",0xffffffff40000000u64)}));
-    float.checks.written_registers.insert("f3".into());
+    let float = user_fadd_s();
 
     let branch = user_instruction(0x00001463, "bne x0, x0, 8");
     let mut jump = user_instruction(0x000ff06f, "jal x0, 0xff000");

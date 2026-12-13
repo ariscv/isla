@@ -630,6 +630,14 @@ fn consume(
     (hardware_seconds, panic)
 }
 
+fn budget_warning(budget: Option<usize>, initial_corpus_len: usize) -> Option<String> {
+    let budget = budget.filter(|&budget| budget < initial_corpus_len)?;
+    Some(format!(
+        "[FUZZ_WARNING] 警告：初始 corpus 共 {initial_corpus_len} 条，当前 --fuzz-budget {budget} 不足以完整覆盖初始 corpus；\
+         建议常规测试的预算至少从 {initial_corpus_len} 或 10,000 起步。"
+    ))
+}
+
 pub(super) fn run<B: BV>(
     options: &Options,
     history: (Option<&Path>, bool),
@@ -643,6 +651,9 @@ pub(super) fn run<B: BV>(
     #[cfg(test)] executor: &mut (impl Executor<Input = super::classifier::Job, Output = super::classifier::Outcome> + Send),
     threads: usize,
 ) -> Value {
+    if let Some(warning) = budget_warning(options.budget, corpus.len()) {
+        eprintln!("{warning}");
+    }
     let started = Instant::now();
     let isa = options.difftest.as_ref().map(|selection| selection.platform.isa()).or_else(|| target.sample_isa());
     let classes = directory.classes.keys().cloned().collect::<Vec<_>>();

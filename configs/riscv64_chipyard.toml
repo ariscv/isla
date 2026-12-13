@@ -38,10 +38,12 @@ cur_privilege = { allowed = ["Machine", "Supervisor", "User"] }
 satp = "symbolic"
 
 [symbolic_registers.mstatus]
-# 两个核均为 RV64，无 V 扩展。SXL、UXL 与 VS 为硬件固定值。
-pin_mask = "0x0000000f00000600"
+# 两个核均为 RV64，无 V、H、Smdbltrp 或非小端扩展；SXL/UXL 固定为 RV64，XS/VS/UBE/SBE/MBE 与保留位恒零，SD 只取决于 FS。
+pin_mask = "0x7fffffffff818655"
 pin_value = "0x0000000a00000000"
+derive_bit = { bit = 63, groups = [[14, 13]] }
 
+# FS 的可实现域由各核的 haveFSDirty 决定，额外限制在对应配置的 initial_extra 中声明。
 [constraints]
 initial = [
     "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b01) (= ((_ extract 12 11) mstatus.bits) #b11)",

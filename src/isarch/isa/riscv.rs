@@ -78,6 +78,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
         struct RiscvHarness {
             reserved: [toml::Value; 2],
             payload_addr: Option<toml::Value>,
+            m_trap_mstatus_set_mask: Option<toml::Value>,
             leaf_ppn_bits: Option<u32>,
             vlen_bits: Option<u32>,
             pmp_address_bits: Option<u8>,
@@ -99,6 +100,15 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             .as_ref()
             .map(|address| parse_u64_value(address, "platform.harness.payload_addr"))
             .transpose()?;
+        let m_trap_mstatus_set_mask = harness
+            .m_trap_mstatus_set_mask
+            .as_ref()
+            .map(|mask| parse_u64_value(mask, "platform.harness.m_trap_mstatus_set_mask"))
+            .transpose()?
+            .unwrap_or(0);
+        if m_trap_mstatus_set_mask > u64::MAX >> (64 - XLEN) {
+            return Err("platform.harness.m_trap_mstatus_set_mask 超出 XLEN".into());
+        }
         let layout =
             Harness { reserved, payload_addr, leaf_ppn_bits: harness.leaf_ppn_bits, vlen_bits: harness.vlen_bits };
         layout.validate_payload_addr()?;
@@ -142,6 +152,18 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             .get("plat_enable_misaligned_access")
             .and_then(toml::Value::as_bool)
             .ok_or("plat_enable_misaligned_access 必须为布尔值")?;
+        let writable_misa_mask = match primops.get("sys_enable_writable_misa") {
+            None | Some(toml::Value::Boolean(false)) => 0,
+            Some(toml::Value::Boolean(true)) => {
+                let pins = architecture
+                    .get("symbolic_registers")
+                    .and_then(|registers| registers.get("misa"))
+                    .and_then(|misa| misa.get("pin_mask"))
+                    .ok_or("回放可写 misa 需要 symbolic_registers.misa.pin_mask 区分固定位")?;
+                !parse_u64_value(pins, "symbolic_registers.misa.pin_mask")? & (u64::MAX >> (64 - XLEN))
+            }
+            Some(_) => return Err("sys_enable_writable_misa 必须为布尔值".into()),
+        };
         let pmp = match harness.pmp_address_bits {
             Some(address_bits) => {
                 let usable_entries = if harness.strict_pmp {
@@ -167,6 +189,8 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             pmp,
             paging: harness.paging,
             csr_init: harness.csr_init,
+            writable_misa_mask,
+            m_trap_mstatus_set_mask,
             misaligned_access,
         })
     }
