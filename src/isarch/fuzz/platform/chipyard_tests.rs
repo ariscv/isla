@@ -209,25 +209,141 @@ fn chipyard_disallows_napot_leaf() {
     }
 }
 
-#[test]
-fn chipyard_off_pmp_only_grants_fetch_inside_the_reserved_window_for_integer_alu() {
-    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
-    let mut alu = addi();
-    for regs in [&mut alu.pre_registers, &mut alu.post_registers] {
+fn with_blank_pmp(mut sample: Sample) -> Sample {
+    sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector":vec![json!({"bits":"0".repeat(64)});64]}));
+    sample
+        .pre_registers
+        .insert("pmpcfg_n".into(), json!({"vector":vec![json!({"struct":{"bits":{"bits":"00000000"}}});64]}));
+    sample
+}
+
+fn user_instruction(encoding: u32, instruction: &str) -> Sample {
+    let mut sample = with_blank_pmp(addi());
+    let width = if encoding & 3 == 3 { 32 } else { 16 };
+    sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{encoding:0width$b}")}));
+    for regs in [&mut sample.pre_registers, &mut sample.post_registers] {
         regs.insert("cur_privilege".into(), json!({"enum":"User"}));
+        regs.insert("nextPC".into(), json!({"bits":format!("{:064b}",0x80001000u64 + width as u64 / 8)}));
     }
-    let mut memory = load("User");
-    for sample in [&mut alu, &mut memory] {
-        sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector":vec![json!({"bits":"0".repeat(64)});64]}));
-        sample
-            .pre_registers
-            .insert("pmpcfg_n".into(), json!({"vector":vec![json!({"struct":{"bits":{"bits":"00000000"}}});64]}));
+    sample.isa_state.insert("$instruction".into(), instruction.into());
+    sample.checks = Default::default();
+    sample.post_registers.remove("x3");
+    sample
+}
+
+#[test]
+fn blank_pmp_allows_user_arithmetic_branches_and_jump_landing() {
+    let mut compressed = user_instruction(0x0185, "c.addi x3, 1");
+    compressed.pre_registers.insert("x3".into(), json!({"bits":format!("{:064b}",41)}));
+    compressed.post_registers.insert("x3".into(), json!({"bits":format!("{:064b}",42)}));
+    compressed.checks.written_registers.insert("x3".into());
+
+    let mut float = user_instruction(0x002081d3, "fadd.s f3, f1, f2, rne");
+    float.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0x8000000a00006000u64)}));
+    for reg in ["f1", "f2"] {
+        float.pre_registers.insert(reg.into(), json!({"bits":format!("{:064b}",0xffffffff3f800000u64)}));
     }
-    let emit = |sample| platform.runner.emit_case(&platform.isa().generate_case(sample).unwrap()).unwrap().assembly;
-    assert!(emit(&alu).contains("li t0, 0x2001ffff\n    csrw pmpaddr0, t0\n    li t0, 0x1c\n    csrw pmpcfg0, t0"));
-    let assembly = emit(&memory);
-    assert!(assembly.contains("li t0, 0x0\n    csrw pmpcfg0, t0"));
-    assert!(!assembly.contains("li t0, 0x1f\n    csrw pmpcfg0, t0"));
+    float.post_registers.insert("f3".into(), json!({"bits":format!("{:064b}",0xffffffff40000000u64)}));
+    float.checks.written_registers.insert("f3".into());
+
+    let branch = user_instruction(0x00001463, "bne x0, x0, 8");
+    let mut jump = user_instruction(0x000ff06f, "jal x0, 0xff000");
+    jump.post_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}",0x80100000u64)}));
+    let mut illegal = user_instruction(0x0000000b, "非法指令");
+    illegal.result = json!({"ctor":"Illegal_Instruction","value":{"unit":true}});
+
+    for (name, address) in [("rocket", "0x3fffffff"), ("boom", "0x3fffffff"), ("cva6", "0x3fffffffffffff")] {
+        let platform = Platform::from_config(config(name), &CliOverrides::default()).unwrap();
+        for (sample, landing) in
+            [(&compressed, false), (&float, false), (&branch, false), (&jump, true), (&illegal, false)]
+        {
+            let case = platform.isa().generate_case(sample).unwrap();
+            assert_eq!(case.riscv().pmp_entries.len(), 8);
+            let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+            assert!(assembly
+                .contains(&format!("li t0, {address}\n    csrw pmpaddr0, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0")));
+            assert!(assembly.contains("    mret\n"));
+            assert_eq!(assembly.contains("landing_ecall:\n    .dword 0x80100000"), landing);
+        }
+    }
+}
+
+#[test]
+fn blank_pmp_allows_supervisor_page_walk_but_preserves_nonzero_entries() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = with_blank_pmp(addi());
+    for regs in [&mut sample.pre_registers, &mut sample.post_registers] {
+        regs.insert("cur_privilege".into(), json!({"enum":"Supervisor"}));
+    }
+    let case = platform.isa().generate_case(&sample).unwrap();
+    assert!(platform.runner.emit_case(&case).unwrap().assembly.contains("li t0, 0x1f\n    csrw pmpcfg0, t0"));
+    sample.pre_registers.insert("satp".into(), json!({"bits":format!("{:064b}",0x8000000000080200u64)}));
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(assembly.contains("li t0, 0x1f\n    csrw pmpcfg0, t0"));
+    assert!(assembly.contains(".dword 0x80200010"));
+
+    sample.pre_registers.get_mut("pmpaddr_n").unwrap()["vector"][7]["bits"] = json!(format!("{:064b}", 1));
+    let case = platform.isa().generate_case(&sample).unwrap();
+    assert!(
+        matches!(platform.runner.emit_case(&case), Err(CaseGenerationError::UnobservableState(reason)) if reason.contains("PMP"))
+    );
+}
+
+#[test]
+fn blank_pmp_preserves_access_faults() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let case = platform.isa().generate_case(&with_blank_pmp(load("User"))).unwrap();
+    assert!(platform.runner.emit_case(&case).unwrap().assembly.contains("li t0, 0x0\n    csrw pmpcfg0, t0"));
+    for (word, instruction, exception, cause) in [
+        (0x0000c183, "lbu x3, 0(x1)", "E_Load_Access_Fault", 5),
+        (0x00008023, "sb x0, 0(x1)", "E_SAMO_Access_Fault", 7),
+    ] {
+        let mut sample = user_instruction(word, instruction);
+        sample.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}",0x80100000u64)}));
+        sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+            "tuple#%bv64_%union zExceptionType0":{"bits":format!("{:064b}",0x80100000u64)},
+            "tuple#%bv64_%union zExceptionType1":{"ctor":exception,"value":{"unit":true}}
+        }}});
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert_eq!(case.expected.trap_cause(), Some(cause));
+        let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+        assert!(assembly.contains("li t0, 0x0\n    csrw pmpcfg0, t0"));
+        assert!(!assembly.contains("li t0, 0x1f\n    csrw pmpcfg0, t0"));
+
+        sample.pre_registers.remove("pmpaddr_n");
+        sample.pre_registers.remove("pmpcfg_n");
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert!(!platform.runner.emit_case(&case).unwrap().assembly.contains("li t0, 0x1f\n    csrw pmpcfg0, t0"));
+    }
+}
+
+#[test]
+fn blank_pmp_never_overrides_pmp_csr_access_or_fetch_fault() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    for (word, instruction) in [
+        (0x3a0021f3, "csrr x3, pmpcfg0"),
+        (0x3b0021f3, "csrr x3, pmpaddr0"),
+        (0x3a009073, "csrw pmpcfg0, x1"),
+        (0x3b009073, "csrw pmpaddr0, x1"),
+    ] {
+        let mut sample = user_instruction(word, instruction);
+        sample.result = json!({"ctor":"Illegal_Instruction","value":{"unit":true}});
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert!(
+            matches!(platform.runner.emit_case(&case), Err(CaseGenerationError::UnobservableState(reason)) if reason.contains("PMP"))
+        );
+    }
+    let mut sample = user_instruction(0x00108193, "addi x3, x1, 1");
+    sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+        "tuple#%bv64_%union zExceptionType0":{"bits":format!("{:064b}",0x80001000u64)},
+        "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Fetch_Access_Fault","value":{"unit":true}}
+    }}});
+    let case = platform.isa().generate_case(&sample).unwrap();
+    assert_eq!(case.expected.trap_cause(), Some(1));
+    assert!(
+        matches!(platform.runner.emit_case(&case), Err(CaseGenerationError::UnobservableState(reason)) if reason.contains("PMP"))
+    );
 }
 
 #[test]
