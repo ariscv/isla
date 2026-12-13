@@ -1,4 +1,4 @@
-//! 在一次查询内按共享 DAG 直译。直译和模型恢复只在持有 Z3 上下文的线程执行。
+//! 在共享 DAG 上直译。直译和模型恢复只在持有 Z3 上下文的线程执行。
 mod ffi;
 use self::ffi::*;
 use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
@@ -12,10 +12,21 @@ use std::sync::Arc;
 use std::time::Instant;
 use z3_sys::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Session {
     tm: *mut Manager,
     options: *mut Options,
     solver: *mut ffi::Solver,
+    interrupt: Box<Interrupt>,
+    translated: Translation,
+}
+
+#[derive(Clone, Default)]
+struct Translation {
     sorts: AHashMap<Z3_sort, Sort>,
     functions: AHashMap<Z3_func_decl, Term>,
     terms: AHashMap<Z3_ast, Term>,
@@ -38,6 +49,19 @@ thread_local! {
     static EXACT_DONE: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(super) fn exact_done() -> bool {
+    EXACT_DONE.with_borrow(|state| state.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)))
+}
+
+// 永久层只保留当前求解器中确实出现的公共断言，持有根节点以固定整张 DAG 的指针身份。
+pub(super) struct Prefix<'ctx> {
+    session: Session,
+    roots: Vec<Ast<'ctx>>,
+    seed: Option<u32>,
+    retired: usize,
+}
+
+#[derive(Clone)]
 struct Interrupt {
     until: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
@@ -74,9 +98,15 @@ pub(super) unsafe fn check(
     seed: Option<u32>,
 ) -> Z3_lbool {
     let interrupt = Interrupt { until, cancel: EXACT_DONE.with_borrow(Clone::clone) };
-    let Some(session) = prepare(query, solver, assumptions, seed, &interrupt) else {
+    let z3 = query.ctx.z3_ctx;
+    let mut session = Session::new(seed, interrupt.clone());
+    let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
+    let roots = (0..Z3_ast_vector_size(z3, assertions.1))
+        .map(|i| Z3_ast_vector_get(z3, assertions.1, i))
+        .chain(assumptions.iter().copied());
+    if !session.assert_roots(z3, roots) {
         return Z3_L_UNDEF;
-    };
+    }
     let result = bitwuzla_check_sat(session.solver);
     finish(query, &session, result, &interrupt)
 }
@@ -87,8 +117,10 @@ pub(super) enum Outcome<T> {
 }
 
 /// 整式与试探使用相互独立的求解器。试探无结论时等待已经在运行的整式，不重新启动。
-pub(super) unsafe fn compete<T>(
-    query: &sat::Lowering<'_>,
+pub(super) unsafe fn compete<'ctx, T>(
+    query: &sat::Lowering<'ctx>,
+    cache: &mut Option<Prefix<'ctx>>,
+    stable: &[Z3_ast],
     solver: Z3_solver,
     until: Instant,
     info: SourceLoc,
@@ -98,9 +130,41 @@ pub(super) unsafe fn compete<T>(
     let start = Instant::now();
     let cancel = Arc::new(AtomicBool::new(false));
     let interrupt = Interrupt { until: Some(until), cancel: Some(cancel.clone()) };
-    let Some(mut session) = prepare(query, solver, &[], query.seed, &interrupt) else {
-        return Ok(Outcome::Exact(Z3_L_UNDEF));
+    let z3 = query.ctx.z3_ctx;
+    let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
+    let roots: Vec<_> =
+        (0..Z3_ast_vector_size(z3, assertions.1)).map(|i| Z3_ast_vector_get(z3, assertions.1, i)).collect();
+    // 只以实际入求解器的断言为准。被收窄或重新编码的项即使来源相同也不跨次复用。
+    let mut base: ahash::AHashSet<_> = stable.iter().copied().collect();
+    let current: ahash::AHashSet<_> = roots.iter().copied().collect();
+    base.retain(|term| current.contains(term));
+    let mut prefix = match cache
+        .take()
+        .filter(|old| old.seed == query.seed && old.roots.iter().all(|term| base.contains(&term.z3_ast)))
+    {
+        Some(mut old) => {
+            *old.session.interrupt = interrupt.clone();
+            old
+        }
+        None => Prefix {
+            session: Session::new(query.seed, interrupt.clone()),
+            roots: Vec::new(),
+            seed: query.seed,
+            retired: 0,
+        },
     };
+    let session = &mut prefix.session;
+    let known: ahash::AHashSet<_> = prefix.roots.iter().map(|term| term.z3_ast).collect();
+    let added = roots.iter().copied().filter(|term| base.contains(term) && !known.contains(term));
+    if !session.assert_roots(z3, added.clone()) {
+        return Ok(Outcome::Exact(Z3_L_UNDEF));
+    }
+    prefix.roots.extend(added.map(|term| witness_shadow::owned_ast(query.ctx, term)));
+    let permanent = session.translated.clone();
+    bitwuzla_push(session.solver, 1);
+    if !session.assert_roots(z3, roots.into_iter().filter(|term| !base.contains(term))) {
+        return Ok(Outcome::Exact(Z3_L_UNDEF));
+    }
     let checks = program_control::checks_enabled();
     let search = Search(&mut session.solver);
     let (probe, result, finished) = std::thread::scope(|scope| {
@@ -136,68 +200,76 @@ pub(super) unsafe fn compete<T>(
         return Ok(Outcome::Probe(answer));
     }
     // 已经 join，撤销标记只用于中止未完成的搜索。
-    Ok(Outcome::Exact(finish(query, &session, result, &Interrupt { until: Some(until), cancel: None })))
+    let answer = finish(query, session, result, &Interrupt { until: Some(until), cancel: None });
+    if answer != Z3_L_UNDEF && !prefix.roots.is_empty() {
+        // 先提取模型再撤销目标。原生管理器保留导出项，累积的临时 DAG 超过活跃 DAG 时释放整个会话。
+        prefix.retired += session.translated.terms.len() - permanent.terms.len();
+        if prefix.retired <= session.translated.terms.len() {
+            bitwuzla_pop(session.solver, 1);
+            session.translated = permanent;
+            *cache = Some(prefix);
+        }
+    }
+    Ok(Outcome::Exact(answer))
 }
 
-unsafe fn prepare(
-    query: &sat::Lowering<'_>,
-    solver: Z3_solver,
-    assumptions: &[Z3_ast],
-    seed: Option<u32>,
-    interrupt: &Interrupt,
-) -> Option<Session> {
-    let tm = bitwuzla_term_manager_new();
-    let options = bitwuzla_options_new();
-    bitwuzla_set_option(options, BITWUZLA_OPT_PRODUCE_MODELS, 1);
-    if let Some(seed) = seed {
-        bitwuzla_set_option(options, BITWUZLA_OPT_SEED, u64::from(seed));
-    }
-    let mut session = Session {
-        tm,
-        options,
-        solver: bitwuzla_new(tm, options),
-        sorts: AHashMap::new(),
-        functions: AHashMap::new(),
-        terms: AHashMap::new(),
-        applications: Vec::new(),
-    };
-    let z3 = query.ctx.z3_ctx;
-    let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
-    let roots = (0..Z3_ast_vector_size(z3, assertions.1))
-        .map(|i| Z3_ast_vector_get(z3, assertions.1, i))
-        .chain(assumptions.iter().copied());
-    let mut pending = Vec::new();
-    let mut args = Vec::new();
-    for root in roots {
-        pending.push((root, false));
-        while let Some((node, ready)) = pending.pop() {
-            if interrupt.stopped() {
-                return None;
-            }
-            if session.terms.contains_key(&node) {
-                continue;
-            }
-            let (app, kind) = rewrite::application(z3, node).expect("Bitwuzla 只接受无量词的应用项");
-            let arity = Z3_get_app_num_args(z3, app);
-            if !ready && arity > 0 {
-                pending.push((node, true));
-                for i in (0..arity).rev() {
-                    pending.push((Z3_get_app_arg(z3, app, i), false));
-                }
-                continue;
-            }
-            args.clear();
-            for i in 0..arity {
-                args.push(session.terms[&Z3_get_app_arg(z3, app, i)]);
-            }
-            let term = session.translate(z3, node, Z3_get_app_decl(z3, app), kind, &mut args);
-            session.terms.insert(node, term);
+impl Session {
+    unsafe fn new(seed: Option<u32>, interrupt: Interrupt) -> Self {
+        #[cfg(test)]
+        TEST_SESSIONS.set(TEST_SESSIONS.get() + 1);
+        let tm = bitwuzla_term_manager_new();
+        let options = bitwuzla_options_new();
+        bitwuzla_set_option(options, BITWUZLA_OPT_PRODUCE_MODELS, 1);
+        if let Some(seed) = seed {
+            bitwuzla_set_option(options, BITWUZLA_OPT_SEED, u64::from(seed));
         }
-        bitwuzla_assert(session.solver, session.terms[&root]);
+        let mut session = Session {
+            tm,
+            options,
+            solver: bitwuzla_new(tm, options),
+            interrupt: Box::new(interrupt),
+            translated: Translation::default(),
+        };
+        bitwuzla_set_termination_callback(
+            session.solver,
+            Interrupt::terminate,
+            ptr::from_mut(&mut *session.interrupt).cast(),
+        );
+        session
     }
-    // 调用者持有回调状态，直到会话销毁。
-    bitwuzla_set_termination_callback(session.solver, Interrupt::terminate, ptr::from_ref(interrupt).cast_mut().cast());
-    Some(session)
+
+    unsafe fn assert_roots(&mut self, z3: Z3_context, roots: impl Iterator<Item = Z3_ast>) -> bool {
+        let mut pending = Vec::new();
+        let mut args = Vec::new();
+        for root in roots {
+            pending.push((root, false));
+            while let Some((node, ready)) = pending.pop() {
+                if self.interrupt.stopped() {
+                    return false;
+                }
+                if self.translated.terms.contains_key(&node) {
+                    continue;
+                }
+                let (app, kind) = rewrite::application(z3, node).expect("Bitwuzla 只接受无量词的应用项");
+                let arity = Z3_get_app_num_args(z3, app);
+                if !ready && arity > 0 {
+                    pending.push((node, true));
+                    for i in (0..arity).rev() {
+                        pending.push((Z3_get_app_arg(z3, app, i), false));
+                    }
+                    continue;
+                }
+                args.clear();
+                for i in 0..arity {
+                    args.push(self.translated.terms[&Z3_get_app_arg(z3, app, i)]);
+                }
+                let term = self.translate(z3, node, Z3_get_app_decl(z3, app), kind, &mut args);
+                self.translated.terms.insert(node, term);
+            }
+            bitwuzla_assert(self.solver, self.translated.terms[&root]);
+        }
+        true
+    }
 }
 
 unsafe fn finish(query: &sat::Lowering<'_>, session: &Session, result: u32, interrupt: &Interrupt) -> Z3_lbool {
@@ -211,7 +283,7 @@ unsafe fn finish(query: &sat::Lowering<'_>, session: &Session, result: u32, inte
             let model = Z3_mk_model(z3);
             Z3_model_inc_ref(z3, model);
             let owned = witness_shadow::ModelCopy { ctx: query.ctx, model };
-            for &node in &session.applications {
+            for &node in &session.translated.applications {
                 if interrupt.stopped() {
                     return Z3_L_UNDEF;
                 }
@@ -237,7 +309,7 @@ unsafe fn finish(query: &sat::Lowering<'_>, session: &Session, result: u32, inte
 
 impl Session {
     unsafe fn sort(&mut self, z3: Z3_context, sort: Z3_sort) -> Sort {
-        if let Some(&value) = self.sorts.get(&sort) {
+        if let Some(&value) = self.translated.sorts.get(&sort) {
             return value;
         }
         let value = match Z3_get_sort_kind(z3, sort) {
@@ -253,14 +325,14 @@ impl Session {
             }
             other => panic!("Bitwuzla 收到未降低的排序 {other:?}"),
         };
-        self.sorts.insert(sort, value);
+        self.translated.sorts.insert(sort, value);
         value
     }
 
     unsafe fn value<'ctx>(&self, ctx: &'ctx Context, node: Z3_ast) -> Ast<'ctx> {
         let z3 = ctx.z3_ctx;
         let sort = Z3_get_sort(z3, node);
-        let mut term = bitwuzla_get_value(self.solver, self.terms[&node]);
+        let mut term = bitwuzla_get_value(self.solver, self.translated.terms[&node]);
         let scalar = |sort, term| match Z3_get_sort_kind(z3, sort) {
             SortKind::Bool => Ast::mk_bool(ctx, bitwuzla_term_value_get_bool(term)),
             SortKind::BV => {
@@ -338,8 +410,8 @@ impl Session {
                 return bitwuzla_mk_const_array(tm, self.sort(z3, Z3_get_sort(z3, node)), args[0])
             }
             decl_kind::UNINTERPRETED => {
-                self.applications.push(node);
-                let symbol = if let Some(&term) = self.functions.get(&decl) {
+                self.translated.applications.push(node);
+                let symbol = if let Some(&term) = self.translated.functions.get(&decl) {
                     term
                 } else {
                     let mut sort = self.sort(z3, Z3_get_sort(z3, node));
@@ -351,7 +423,7 @@ impl Session {
                     }
                     // 声明身份由指针区分，整数符号、同名重载和新鲜常量均不依赖打印名。
                     let term = bitwuzla_mk_const(tm, sort, ptr::null());
-                    self.functions.insert(decl, term);
+                    self.translated.functions.insert(decl, term);
                     term
                 };
                 if args.is_empty() {

@@ -44,6 +44,8 @@ extern "C" {
         indices: *const u64,
     ) -> Term;
     pub fn bitwuzla_assert(solver: *mut Solver, term: Term);
+    pub fn bitwuzla_push(solver: *mut Solver, levels: u32);
+    pub fn bitwuzla_pop(solver: *mut Solver, levels: u32);
     pub fn bitwuzla_check_sat(solver: *mut Solver) -> u32;
     pub fn bitwuzla_get_value(solver: *mut Solver, term: Term) -> Term;
     pub fn bitwuzla_term_value_get_bool(term: Term) -> bool;
