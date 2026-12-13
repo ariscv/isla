@@ -2449,6 +2449,14 @@ pub(super) mod tests {
                 Z3_L_FALSE,
             ),
             (
+                c"(declare-const words (Array (_ BitVec 61) (_ BitVec 64)))
+              (assert (and (= (select words (_ bv512 61)) #x7766554433221100)
+                (= (select words (_ bv513 61)) #xffeeddccbbaa9988)
+                (= ((_ extract 79 48) (concat (select words (_ bv513 61)) (select words (_ bv512 61)))) #x99887766)
+                (= (select (store words (_ bv512 61) #x0123456789abcdef) (_ bv513 61)) #xffeeddccbbaa9988)))",
+                Z3_L_TRUE,
+            ),
+            (
                 c"(declare-const a (Array Bool Bool)) (declare-const b (Array Bool Bool))
                (assert (and (select a true) (not (select a false)) (= a b)))",
                 Z3_L_TRUE,

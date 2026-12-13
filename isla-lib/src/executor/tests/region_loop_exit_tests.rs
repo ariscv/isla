@@ -376,7 +376,7 @@ fn region_loop_exit_nested_merges_returns_and_preserves_memory_events() {
         let check_returns = |paths: &[Path]| {
             // 初始 RAM 数组和布尔选择位同属所有路径共享的输入。
             use smtlib::Ty::{Array, BitVec, Bool};
-            let ram = Array(Box::new(BitVec(64)), Box::new(BitVec(8)));
+            let ram = Array(Box::new(BitVec(61)), Box::new(BitVec(64)));
             equivalent_scalar_paths_for_inputs(&plain, paths, std::iter::repeat_n(Bool, 4 + inputs.len()).chain([ram]));
         };
         for strategy in [Recursive, Flat] {

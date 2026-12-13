@@ -5,6 +5,11 @@ use crate::smt::{smtlib::bits64, Model};
 const BASE: u64 = 0x1000;
 type Formula = smtlib::Exp<Sym>;
 
+fn first_byte(version: Formula) -> Formula {
+    let word = Formula::Select(Box::new(version), Box::new(bits64(BASE >> 3, 61)));
+    Formula::Extract(7, 0, Box::new(word))
+}
+
 fn store(dst: Name, address: Exp<Name>, bytes: u32, value: u64) -> Instr<Name, B64> {
     Instr::PrimopVariadic(
         Loc::Id(dst),
@@ -552,7 +557,7 @@ fn 独占数据写报告可达的访存错误() {
                     };
                     assert_equivalent(&mut solver, smt_value(wrote, info()).unwrap(), Formula::Bool(false));
                     let version = Formula::Var(frame.memory().ram_version().unwrap());
-                    let byte = Formula::Select(Box::new(version), Box::new(bits64(0x1000, 64)));
+                    let byte = first_byte(version);
                     assert_equivalent(&mut solver, byte, bits64(0xA0, 8));
                     outcomes.lock().unwrap().push(true);
                 }
@@ -655,7 +660,7 @@ fn loop_exits_deliver_tagged_and_conditional_writes_before_read() {
             &[(Tagged, BASE, 1, 0xA0), (Exclusive, BASE, 1, 0xB2)],
             Some(&committed),
         );
-        let data = Formula::Select(Box::new(Formula::Var(*error_version)), Box::new(bits64(BASE, 64)));
+        let data = first_byte(Formula::Var(*error_version));
         assert_equivalent(&mut verify, data, bits64(byte, 8));
     }
     for (early, success, byte) in [(true, false, 0x11), (false, false, 0xA0), (false, true, 0xB2)] {
@@ -757,7 +762,7 @@ fn 独占数据写由另一工作线程导入事件及数组版本() {
     let value = smt_value(&pair[&BV_BIT_LEFT], info()).unwrap();
     let tag = smt_value(&pair[&BV_BIT_RIGHT], info()).unwrap();
     let version = Formula::Var(frame.memory().ram_version().unwrap());
-    let byte = Formula::Select(Box::new(version), Box::new(bits64(0x1000, 64)));
+    let byte = first_byte(version);
     for (skipped, committed, ram, expected) in [
         (true, false, 0x11, &[(Access::TaggedZero, BASE, 1, 0x11), (Read, BASE, 1, 0x11)][..]),
         (

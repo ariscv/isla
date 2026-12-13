@@ -20,6 +20,17 @@ impl<B: BV> Solver<'_, B> {
             Exp::Neq(left, right) => {
                 self.observation_term(left, depth)?.mk_eq(&self.observation_term(right, depth)?).mk_not()
             }
+            Exp::Extract(hi, lo, value) => self.observation_term(value, depth)?.extract(*hi, *lo),
+            Exp::ZeroExtend(bits, value) => self.observation_term(value, depth)?.zero_extend(*bits),
+            Exp::Bvshl(left, right) => {
+                self.observation_term(left, depth)?.mk_bvshl(&self.observation_term(right, depth)?)
+            }
+            Exp::Bvlshr(left, right) => {
+                self.observation_term(left, depth)?.mk_bvlshr(&self.observation_term(right, depth)?)
+            }
+            Exp::Bvsub(left, right) => {
+                self.observation_term(left, depth)?.mk_bvsub(&self.observation_term(right, depth)?)
+            }
             Exp::Select(left, right) => {
                 self.observation_term(left, depth)?.mk_select(&self.observation_term(right, depth)?)
             }

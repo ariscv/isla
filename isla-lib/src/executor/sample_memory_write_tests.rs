@@ -116,3 +116,54 @@ fn samples_同值条件写入仍须证明写足迹唯一() {
         assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(valid));
     }
 }
+
+#[test]
+fn samples_跨字读写按地址提取并认证每个后态字节() {
+    use crate::memory::{install_seq_memory, Memory};
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let mut memory = Memory::new();
+    install_seq_memory(&mut memory, 64, &mut solver, false);
+    let address = Val::Bits(B64::new(0x1006, 64));
+    let read = |memory: &Memory<B64>, solver: &mut Solver<B64>| {
+        memory.read(Val::Unit, address.clone(), Val::I128(4), solver, false, Default::default()).unwrap()
+    };
+    let before = read(&memory, &mut solver);
+    solver.assert_eq(smt_value(&before, loc).unwrap(), crate::smt::smtlib::bits64(0x44332211, 32));
+    memory
+        .write(
+            Val::Unit,
+            Val::Bits(B64::new(0x1007, 64)),
+            Val::Bits(B64::new(0xabcd, 16)),
+            &mut solver,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    read(&memory, &mut solver);
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::new(),
+        post: BTreeMap::new(),
+        result: Val::Unit,
+        memory: solver.trace().to_vec().into_iter().rev().filter(|e| e.is_memory_read_or_write()).cloned().collect(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    assert!(sat(&mut solver).unwrap());
+    let mut sample = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    let cells =
+        |memory: &[MemoryCell]| memory.iter().map(|c| (c.address, c.value.unwrap(), c.bytes)).collect::<Vec<_>>();
+    assert_eq!(cells(&sample.pre_memory), [(0x1006, 0x11, 1), (0x1007, 0x22, 1), (0x1008, 0x33, 1), (0x1009, 0x44, 1)]);
+    assert_eq!(
+        cells(&sample.post_memory),
+        [(0x1006, 0x11, 1), (0x1007, 0xcd, 1), (0x1008, 0xab, 1), (0x1009, 0x44, 1)]
+    );
+    assert_eq!(sample.checks.written_memory, BTreeSet::from([0x1007, 0x1008]));
+    assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(true));
+    sample.post_memory[2].value = Some(0xaa);
+    assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(false));
+}
