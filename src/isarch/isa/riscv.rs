@@ -79,6 +79,8 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             leaf_ppn_bits: Option<u32>,
             vlen_bits: Option<u32>,
             pmp_address_bits: Option<u8>,
+            #[serde(default)]
+            strict_pmp: bool,
             paging: Option<PagingIsa>,
             #[serde(default)]
             csr_init: Value,
@@ -139,7 +141,17 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             .and_then(toml::Value::as_bool)
             .ok_or("plat_enable_misaligned_access 必须为布尔值")?;
         let pmp = match harness.pmp_address_bits {
-            Some(address_bits) => Some(Pmp { entries, address_bits, grain }),
+            Some(address_bits) => {
+                let usable_entries = if harness.strict_pmp {
+                    integer("sys_pmp_usable_count")?.try_into().map_err(|_| "sys_pmp_usable_count 超出范围")?
+                } else {
+                    entries
+                };
+                if usable_entries > entries || entries > 64 {
+                    return Err("PMP 有效条目数或槽位数超出范围".into());
+                }
+                Some(Pmp { entries, usable_entries, address_bits, grain, strict: harness.strict_pmp })
+            }
             None if entries == 0 => None,
             None => return Err("启用 PMP 的平台必须声明 pmp_address_bits".into()),
         };

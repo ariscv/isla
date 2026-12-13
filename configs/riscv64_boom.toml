@@ -1,0 +1,15 @@
+includes = ["riscv64_chipyard.toml"]
+
+[const_primops]
+sys_enable_writable_misa = false
+
+[symbolic_registers.misa]
+pin_mask = "0xffffffffffffffff"
+pin_value = "0x800000000014112d"
+
+[platform.dut]
+name = "BOOM"
+executable = "chipyard/sims/verilator/simulator-chipyard.harness-SmallBoomV3Config"
+
+[platform.harness.csr_init]
+misa = "0x800000000014112d"

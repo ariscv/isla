@@ -472,3 +472,73 @@ fn setup_pre_state_resolves_vector_anybits_from_vlen() {
     };
     assert_eq!(solver.length(vr0), Some(128));
 }
+
+#[test]
+fn chipyard_pmp_initial_domain_keeps_writable_bits_symbolic() {
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let mut symtab = Symtab::new();
+    let addr = symtab.intern("zpmpaddr_n");
+    let cfg = symtab.intern("zpmpcfg_n");
+    let entry = symtab.intern("zPmpcfg_ent");
+    let bits = symtab.intern("zbits");
+    let defs = vec![
+        Def::Struct(entry, vec![(bits, Ty::Bits(8))]),
+        Def::Register(cfg, Ty::FixedVector(64, Box::new(Ty::Struct(entry))), vec![]),
+        Def::Register(addr, Ty::FixedVector(64, Box::new(Ty::Bits(64))), vec![]),
+    ];
+    let shared = SharedState::new(
+        symtab,
+        &defs,
+        IRTypeInfo::new(&defs),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        vec![],
+        vec![],
+        vec![],
+    );
+    let config: toml::Value = include_str!("../../../../configs/riscv64_chipyard.toml").parse().unwrap();
+    let constraints: Vec<_> = config["constraints"]["initial"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rule| rule.as_str().unwrap())
+        .filter(|rule| rule.contains("pmp"))
+        .map(|rule| isla_lib::smt_parser::ExpParser::new().parse(rule).unwrap())
+        .collect();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let mut regs = RegisterBindings::new();
+    let info = SourceLoc::unknown();
+    for name in [addr, cfg] {
+        regs.insert(name, false, UVal::Uninit(&shared.registers[&name]));
+    }
+    regs.apply_constraints(&constraints, &Bindings::default(), &shared, &mut solver, info).unwrap();
+    for (name, width) in [(addr, 64), (cfg, 8)] {
+        let Val::Vector(entries) = regs.get(name, &shared, &mut solver, info).unwrap().unwrap() else { panic!() };
+        for (index, entry) in entries.iter().enumerate() {
+            let field = if let Val::Struct(fields) = entry { &fields[&bits] } else { entry };
+            let value = smt_value(field, info).unwrap();
+            let mut check = |constant, expected| {
+                let constraint = smtlib::Exp::Eq(Box::new(value.clone()), Box::new(smtlib::bits64(constant, width)));
+                assert_eq!(
+                    solver.check_sat_with(&constraint, info),
+                    expected,
+                    "第 {index} 项，位宽 {width}，取值 {constant:#x}"
+                );
+            };
+            check(0, SmtResult::Sat);
+            if index >= 8 {
+                check(1, SmtResult::Unsat);
+            } else if name == addr {
+                check(0x3fff_ffff, SmtResult::Sat);
+                check(0x4000_0000, SmtResult::Unsat);
+                check(1 << 63, SmtResult::Unsat);
+            } else {
+                check(0x9f, SmtResult::Sat);
+                check(0x20, SmtResult::Unsat);
+                check(2, SmtResult::Unsat);
+            }
+        }
+    }
+}

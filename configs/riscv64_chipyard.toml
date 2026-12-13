@@ -1,0 +1,178 @@
+pc = "PC"
+model_primops = ["riscv_vector"]
+zero_announce_exit = true
+default_sizeof = 4
+in_program_order = ["sail_barrier"]
+clint_enabled = false
+
+[[toolchain]]
+name = "default"
+assembler = "riscv64-unknown-elf-as -march=rv64gc -mabi=lp64d"
+linker = "riscv64-unknown-elf-ld"
+nm = "riscv64-unknown-elf-nm"
+objdump = "riscv64-unknown-elf-objdump"
+
+[mmu]
+page_table_base = "0x300000"
+page_size = "4096"
+s2_page_table_base = "0x300000"
+s2_page_size = "4096"
+
+[threads]
+base = "0x80100000"
+top = "0x80300000"
+stride = "0x10000"
+
+[symbolic_addrs]
+base = "0x80310000"
+top = "0x80ff0000"
+stride = "0x10"
+
+[registers.defaults]
+PC = "0x0000000080001000"
+pc_reset_address = "0x0000000000010000"
+mhartid = "0x0000000000000000"
+
+[symbolic_registers]
+cur_privilege = { allowed = ["Machine", "Supervisor", "User"] }
+satp = "symbolic"
+
+[symbolic_registers.mstatus]
+# 两个核均为 RV64，无 V 扩展。SXL、UXL 与 VS 为硬件固定值。
+pin_mask = "0x0000000f00000600"
+pin_value = "0x0000000a00000000"
+
+[constraints]
+initial = [
+    "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b01) (= ((_ extract 12 11) mstatus.bits) #b11)",
+    "or (= ((_ extract 63 60) satp) #x0) (= ((_ extract 63 60) satp) #x8)",
+    # pmpaddr 仅实现低 30 位，配置保留位恒零，写权限要求读权限。
+    "= (bvand pmpaddr_n[0] #xffffffffc0000000) #x0000000000000000",
+    "and (= ((_ extract 6 5) pmpcfg_n[0].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[0].bits) #b10))",
+    "= (bvand pmpaddr_n[1] #xffffffffc0000000) #x0000000000000000",
+    "and (= ((_ extract 6 5) pmpcfg_n[1].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[1].bits) #b10))",
+    "= (bvand pmpaddr_n[2] #xffffffffc0000000) #x0000000000000000",
+    "and (= ((_ extract 6 5) pmpcfg_n[2].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[2].bits) #b10))",
+    "= (bvand pmpaddr_n[3] #xffffffffc0000000) #x0000000000000000",
+    "and (= ((_ extract 6 5) pmpcfg_n[3].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[3].bits) #b10))",
+    "= (bvand pmpaddr_n[4] #xffffffffc0000000) #x0000000000000000",
+    "and (= ((_ extract 6 5) pmpcfg_n[4].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[4].bits) #b10))",
+    "= (bvand pmpaddr_n[5] #xffffffffc0000000) #x0000000000000000",
+    "and (= ((_ extract 6 5) pmpcfg_n[5].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[5].bits) #b10))",
+    "= (bvand pmpaddr_n[6] #xffffffffc0000000) #x0000000000000000",
+    "and (= ((_ extract 6 5) pmpcfg_n[6].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[6].bits) #b10))",
+    "= (bvand pmpaddr_n[7] #xffffffffc0000000) #x0000000000000000",
+    "and (= ((_ extract 6 5) pmpcfg_n[7].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[7].bits) #b10))",
+    # Sail 向量的其余槽位未实现，地址和配置均只读为零。
+    "and (= pmpaddr_n[8] #x0000000000000000) (= pmpcfg_n[8].bits #x00)",
+    "and (= pmpaddr_n[9] #x0000000000000000) (= pmpcfg_n[9].bits #x00)",
+    "and (= pmpaddr_n[10] #x0000000000000000) (= pmpcfg_n[10].bits #x00)",
+    "and (= pmpaddr_n[11] #x0000000000000000) (= pmpcfg_n[11].bits #x00)",
+    "and (= pmpaddr_n[12] #x0000000000000000) (= pmpcfg_n[12].bits #x00)",
+    "and (= pmpaddr_n[13] #x0000000000000000) (= pmpcfg_n[13].bits #x00)",
+    "and (= pmpaddr_n[14] #x0000000000000000) (= pmpcfg_n[14].bits #x00)",
+    "and (= pmpaddr_n[15] #x0000000000000000) (= pmpcfg_n[15].bits #x00)",
+    "and (= pmpaddr_n[16] #x0000000000000000) (= pmpcfg_n[16].bits #x00)",
+    "and (= pmpaddr_n[17] #x0000000000000000) (= pmpcfg_n[17].bits #x00)",
+    "and (= pmpaddr_n[18] #x0000000000000000) (= pmpcfg_n[18].bits #x00)",
+    "and (= pmpaddr_n[19] #x0000000000000000) (= pmpcfg_n[19].bits #x00)",
+    "and (= pmpaddr_n[20] #x0000000000000000) (= pmpcfg_n[20].bits #x00)",
+    "and (= pmpaddr_n[21] #x0000000000000000) (= pmpcfg_n[21].bits #x00)",
+    "and (= pmpaddr_n[22] #x0000000000000000) (= pmpcfg_n[22].bits #x00)",
+    "and (= pmpaddr_n[23] #x0000000000000000) (= pmpcfg_n[23].bits #x00)",
+    "and (= pmpaddr_n[24] #x0000000000000000) (= pmpcfg_n[24].bits #x00)",
+    "and (= pmpaddr_n[25] #x0000000000000000) (= pmpcfg_n[25].bits #x00)",
+    "and (= pmpaddr_n[26] #x0000000000000000) (= pmpcfg_n[26].bits #x00)",
+    "and (= pmpaddr_n[27] #x0000000000000000) (= pmpcfg_n[27].bits #x00)",
+    "and (= pmpaddr_n[28] #x0000000000000000) (= pmpcfg_n[28].bits #x00)",
+    "and (= pmpaddr_n[29] #x0000000000000000) (= pmpcfg_n[29].bits #x00)",
+    "and (= pmpaddr_n[30] #x0000000000000000) (= pmpcfg_n[30].bits #x00)",
+    "and (= pmpaddr_n[31] #x0000000000000000) (= pmpcfg_n[31].bits #x00)",
+    "and (= pmpaddr_n[32] #x0000000000000000) (= pmpcfg_n[32].bits #x00)",
+    "and (= pmpaddr_n[33] #x0000000000000000) (= pmpcfg_n[33].bits #x00)",
+    "and (= pmpaddr_n[34] #x0000000000000000) (= pmpcfg_n[34].bits #x00)",
+    "and (= pmpaddr_n[35] #x0000000000000000) (= pmpcfg_n[35].bits #x00)",
+    "and (= pmpaddr_n[36] #x0000000000000000) (= pmpcfg_n[36].bits #x00)",
+    "and (= pmpaddr_n[37] #x0000000000000000) (= pmpcfg_n[37].bits #x00)",
+    "and (= pmpaddr_n[38] #x0000000000000000) (= pmpcfg_n[38].bits #x00)",
+    "and (= pmpaddr_n[39] #x0000000000000000) (= pmpcfg_n[39].bits #x00)",
+    "and (= pmpaddr_n[40] #x0000000000000000) (= pmpcfg_n[40].bits #x00)",
+    "and (= pmpaddr_n[41] #x0000000000000000) (= pmpcfg_n[41].bits #x00)",
+    "and (= pmpaddr_n[42] #x0000000000000000) (= pmpcfg_n[42].bits #x00)",
+    "and (= pmpaddr_n[43] #x0000000000000000) (= pmpcfg_n[43].bits #x00)",
+    "and (= pmpaddr_n[44] #x0000000000000000) (= pmpcfg_n[44].bits #x00)",
+    "and (= pmpaddr_n[45] #x0000000000000000) (= pmpcfg_n[45].bits #x00)",
+    "and (= pmpaddr_n[46] #x0000000000000000) (= pmpcfg_n[46].bits #x00)",
+    "and (= pmpaddr_n[47] #x0000000000000000) (= pmpcfg_n[47].bits #x00)",
+    "and (= pmpaddr_n[48] #x0000000000000000) (= pmpcfg_n[48].bits #x00)",
+    "and (= pmpaddr_n[49] #x0000000000000000) (= pmpcfg_n[49].bits #x00)",
+    "and (= pmpaddr_n[50] #x0000000000000000) (= pmpcfg_n[50].bits #x00)",
+    "and (= pmpaddr_n[51] #x0000000000000000) (= pmpcfg_n[51].bits #x00)",
+    "and (= pmpaddr_n[52] #x0000000000000000) (= pmpcfg_n[52].bits #x00)",
+    "and (= pmpaddr_n[53] #x0000000000000000) (= pmpcfg_n[53].bits #x00)",
+    "and (= pmpaddr_n[54] #x0000000000000000) (= pmpcfg_n[54].bits #x00)",
+    "and (= pmpaddr_n[55] #x0000000000000000) (= pmpcfg_n[55].bits #x00)",
+    "and (= pmpaddr_n[56] #x0000000000000000) (= pmpcfg_n[56].bits #x00)",
+    "and (= pmpaddr_n[57] #x0000000000000000) (= pmpcfg_n[57].bits #x00)",
+    "and (= pmpaddr_n[58] #x0000000000000000) (= pmpcfg_n[58].bits #x00)",
+    "and (= pmpaddr_n[59] #x0000000000000000) (= pmpcfg_n[59].bits #x00)",
+    "and (= pmpaddr_n[60] #x0000000000000000) (= pmpcfg_n[60].bits #x00)",
+    "and (= pmpaddr_n[61] #x0000000000000000) (= pmpcfg_n[61].bits #x00)",
+    "and (= pmpaddr_n[62] #x0000000000000000) (= pmpcfg_n[62].bits #x00)",
+    "and (= pmpaddr_n[63] #x0000000000000000) (= pmpcfg_n[63].bits #x00)",
+]
+
+[const_primops]
+# Sail 的槽位数取 16，CSRFile 只实现前 8 项，粒度为 4 字节。
+sys_pmp_count = "16 : %i64"
+sys_pmp_usable_count = "8 : %i64"
+sys_pmp_grain = "0 : %i64"
+sys_enable_writable_fiom = true
+sys_enable_experimental_extensions = false
+plat_enable_dirty_update = false
+plat_enable_misaligned_access = false
+plat_clint_base = "0x0000000002000000"
+plat_clint_size = "0x0000000000010000"
+
+# 仅在两侧共有的 DRAM 中重放，首个 1 MiB 留给测试桩。
+[[memory_regions]]
+name = "chipyard_sample_ram"
+base = "0x80100000"
+size = "0x0ff00000"
+region_type = "symbolic"
+
+[[pma_regions]]
+name = "chipyard_ram"
+base = "0x80000000"
+size = "0x10000000"
+attr = "ram"
+atomic_support = "arithmetic"
+misaligned = "alignment_fault"
+
+[platform]
+isa = "riscv64"
+runner = "chipyard"
+
+[platform.reference]
+name = "Spike"
+executable = "spike/bin/spike"
+
+[platform.runner_config]
+entry_mode = "mprv"
+
+[platform.harness]
+reserved = [0x80000000, 0x80100000]
+payload_addr = "0x80001000"
+pmp_address_bits = 30
+# 两侧的 WARL 行为不同，禁止由硬件各自截断不可实现的前态。
+strict_pmp = true
+leaf_ppn_bits = 20
+# 与上游 variables.mk 的 TIMEOUT_CYCLES 一致。
+max_cycles = 10000000
+timeout_seconds = 120
+
+[platform.harness.paging]
+standard_paging = true
+svnapot = false
+svrsw60t59b = false
+nonleaf_reserved = true

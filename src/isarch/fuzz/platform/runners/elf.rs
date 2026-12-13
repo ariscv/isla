@@ -70,17 +70,28 @@ pub(super) fn verify(
         return Err("陷入入口必须按 4 字节对齐".into());
     }
     let snapshot = symbol("snapshot")?;
+    let snapshot_bytes = if rv32 { super::riscv::RV32_SNAPSHOT_BYTES } else { 304 };
     if rv32 && snapshot % 4 != 0 {
         return Err("RV32 快照区必须按 4 字节对齐".into());
     }
     if !loads.iter().any(|segment| {
         segment.p_flags & ph::PF_W != 0
             && snapshot >= segment.p_vaddr
-            && snapshot
-                .checked_add(if rv32 { super::riscv::RV32_SNAPSHOT_BYTES } else { 304 })
-                .is_some_and(|limit| limit <= segment.p_vaddr + segment.p_memsz)
+            && snapshot.checked_add(snapshot_bytes).is_some_and(|limit| limit <= segment.p_vaddr + segment.p_memsz)
     }) {
         return Err("ELF 快照区必须位于可写装载段".into());
+    }
+
+    if artifact.symbols.contains_key("tohost") || artifact.symbols.contains_key("fromhost") {
+        let tohost = symbol("tohost")?;
+        if tohost % 16 != 0
+            || tohost.checked_add(8) != Some(symbol("fromhost")?)
+            || load(tohost, 16, ph::PF_W) != Some(&[0; 16])
+            || tohost < snapshot + snapshot_bytes
+            || tohost != symbol("_stack_top")?
+        {
+            return Err("ELF 的 tohost/fromhost 位置、间距或初值错误".into());
+        }
     }
 
     let mut instructions = BTreeMap::new();

@@ -1,0 +1,16 @@
+includes = ["riscv64_chipyard.toml"]
+
+[const_primops]
+sys_enable_writable_misa = true
+
+[symbolic_registers.misa]
+# Rocket 的 X 位表示 xrocket。A/C/D/F/M 可写，保留为符号位。
+pin_mask = "0xffffffffffffefd2"
+pin_value = "0x8000000000940100"
+
+[platform.dut]
+name = "Rocket"
+executable = "chipyard/sims/verilator/simulator-chipyard.harness-RocketConfig"
+
+[platform.harness.csr_init]
+misa = { dut = "0x800000000094112d", reference = "0x800000000014112d" }
