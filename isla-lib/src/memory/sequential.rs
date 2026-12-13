@@ -149,8 +149,11 @@ impl WordAccess {
                 if i == 0 || width <= 3 {
                     base.clone()
                 } else {
-                    Exp::Bvadd(Box::new(base.clone()), Box::new(bits64(bzhi_u64(i.into(), width - 3), width - 3)))
-                        .eval()
+                    Exp::Bvadd(
+                        Box::new(base.clone()),
+                        Box::new(bits64(bzhi_u64(i.into(), (width - 3).min(64)), width - 3)),
+                    )
+                    .eval()
                 }
             })
             .collect();
@@ -341,7 +344,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                 let byte_addr = solver.define_const(
                     Exp::Bvadd(
                         Box::new(array_addr.clone()),
-                        Box::new(bits64(bzhi_u64(i.into(), self.addr_size), self.addr_size)),
+                        Box::new(bits64(bzhi_u64(i.into(), self.addr_size.min(64)), self.addr_size)),
                     ),
                     SourceLoc::unknown(),
                 );
