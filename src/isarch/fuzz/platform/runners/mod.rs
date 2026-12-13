@@ -1,8 +1,10 @@
 //! 平台执行器的公共接口与外部工具。
 pub mod ara;
 mod elf;
+mod htif;
 pub(in crate::isarch::fuzz) mod process;
 pub(in crate::isarch::fuzz) mod riscv;
+pub mod vexiiriscv;
 pub(in crate::isarch::fuzz) mod xiangshan;
 
 use super::{CliOverrides, PlatformConfig};

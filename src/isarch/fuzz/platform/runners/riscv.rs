@@ -1,4 +1,4 @@
-//! 香山与 Ara 共用的寄存器装载、现场保存和载荷取证。
+//! 各 RISC-V 平台共用的寄存器装载、现场保存和载荷取证。
 use crate::isarch::isa::{
     riscv::{
         sample::{
@@ -164,7 +164,7 @@ enum Landing {
     FetchFault(u64),
 }
 
-fn uses_mret_entry(case: &GeneratedCase, mode: EntryMode) -> bool {
+pub(super) fn uses_mret_entry(case: &GeneratedCase, mode: EntryMode) -> bool {
     let sys = case.riscv();
     if sys.privilege == Privilege::Machine {
         return false;
