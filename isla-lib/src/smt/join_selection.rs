@@ -825,52 +825,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.select_join_symbol(version, &mut selection)
     }
 
-    /// 已选定的数组中，按指定字节序读取能从确定地址的 Store 链直接证明的字节。
-    pub(crate) fn concrete_ram_read(
-        &mut self,
-        version: Sym,
-        address: &Exp<Sym>,
-        width: u32,
-        bytes: u32,
-        byte_order: crate::memory::MemoryByteOrder,
-    ) -> Option<B> {
-        use super::finite_domain::ground::fold_shallow;
-
-        if bytes == 0 || bytes > B::MAX_WIDTH / 8 {
+    /// 复用实际的字读取表达式，连同部分写的掩码一起化简。可能别名的写入不能跳过。
+    pub(crate) fn concrete_ram_read(&self, version: Sym, read: &Exp<Sym>, bytes: u32) -> Option<B> {
+        if bytes > B::MAX_WIDTH / 8
+            || !self.constant_binding(version).unwrap().current_ast().rewrite_kind(decl_kind::STORE)
+        {
             return None;
         }
-        let array = self.constant_binding(version).unwrap().current_ast();
-        if !array.rewrite_kind(decl_kind::STORE) {
-            return None;
-        }
-        let address = fold_shallow(&self.translate_exp(address))?;
-        let mut value = B::zeros(8 * bytes);
-        for offset in 0..bytes {
-            let index = if offset == 0 {
-                address.clone()
-            } else {
-                fold_shallow(&address.mk_bvadd(&Ast::mk_bv_u64(self.ctx, width, u64::from(offset))))?
-            };
-            let mut array = array.clone();
-            loop {
-                if !array.rewrite_kind(decl_kind::STORE) {
-                    return None;
-                }
-                let [previous, written_index, data] = array.rewrite_args().try_into().ok().unwrap();
-                // 地址未定时可能覆盖本次读取，不可越过该写入。
-                let written_index = fold_shallow(&written_index)?;
-                if index.z3_ast == written_index.z3_ast {
-                    let byte = fold_shallow(&data)?.get_numeral_u64().ok()?;
-                    value = value.set_slice(
-                        8 * byte_order.value_byte_index(offset, bytes),
-                        B::from_u8(u8::try_from(byte).unwrap()),
-                    );
-                    break;
-                }
-                array = previous;
-            }
-        }
-        Some(value)
+        self.structural_bitvector(read)
     }
 
     /// 只特化继续帧内的引用。绑定首次化简后仍代表同一个值。
@@ -1542,11 +1504,15 @@ mod tests {
         let loc = SourceLoc::unknown();
         let a = solver.declare_const(Ty::Bool, loc);
         let b = solver.declare_const(Ty::Bool, loc);
-        let old = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(64)), Box::new(Ty::BitVec(8))), loc);
+        let old = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(61)), Box::new(Ty::BitVec(64))), loc);
         let payload = solver.declare_bitvector(8, loc);
         let address = smtlib::bits64(0x1000, 64);
         let write = solver.define_const(
-            Exp::Store(Box::new(Exp::Var(old)), Box::new(address.clone()), Box::new(Exp::Var(payload))),
+            Exp::Store(
+                Box::new(Exp::Var(old)),
+                Box::new(smtlib::bits64(0x200, 61)),
+                Box::new(Exp::ZeroExtend(56, Box::new(Exp::Var(payload)))),
+            ),
             loc,
         );
         let ite = |guard, yes, no| Exp::Ite(Box::new(guard), Box::new(yes), Box::new(no));
@@ -1582,7 +1548,7 @@ mod tests {
             let addr = Exp::Bvadd(Box::new(address.clone()), Box::new(Exp::ZeroExtend(56, Box::new(Exp::Var(read)))));
             assert!(solver.transaction_events.iter().any(|event| matches!(event.as_ref(),
                 Event::Smt(Def::Assert(Exp::Eq(left, right)), ..) if left.as_ref() == &Exp::Var(read)
-                    && matches!(right.as_ref(), Exp::Select(base, _) if base.as_ref() == &Exp::Var(write))
+                    && matches!(right.as_ref(), Exp::Extract(7, 0, word) if matches!(word.as_ref(), Exp::Select(base, _) if base.as_ref() == &Exp::Var(write)))
             )));
             let read = Exp::Var(read);
             assert!(solver

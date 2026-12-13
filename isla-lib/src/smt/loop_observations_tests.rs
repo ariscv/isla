@@ -60,8 +60,8 @@ fn read_observation_follows_the_sequential_ram_select_equality() {
     let address = Val::Bits(B64::new(0, 64));
     let written = Exp::Store(
         Box::new(old.clone()),
-        Box::new(smtlib::bits64(0, 64)),
-        Box::new(Exp::Ite(Box::new(data), Box::new(smtlib::bits64(1, 8)), Box::new(smtlib::bits64(2, 8)))),
+        Box::new(smtlib::bits64(0, 61)),
+        Box::new(Exp::Ite(Box::new(data), Box::new(smtlib::bits64(1, 64)), Box::new(smtlib::bits64(2, 64)))),
     );
     let array = solver.define_const(Exp::Ite(Box::new(merged.clone()), Box::new(written), Box::new(old)), location);
     memory.set_ram_version(array);

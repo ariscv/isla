@@ -222,7 +222,8 @@ fn check_ram(paths: &[Path], n: usize, ram: Name) {
             }
             matches += 1;
             let UVal::Init(Val::Symbolic(mem)) = path.variables[&ram] else { unreachable!() };
-            let byte = Select(Box::new(Var(mem)), Box::new(bits64(0x1000, 64)));
+            let word = Select(Box::new(Var(mem)), Box::new(bits64(0x200, 61)));
+            let byte = Extract(7, 0, Box::new(word));
             assert!(solver
                 .check_sat_with(&Neq(Box::new(byte), Box::new(bits64(count as u64, 8))), info())
                 .is_unsat()

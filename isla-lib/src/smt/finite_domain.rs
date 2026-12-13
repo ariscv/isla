@@ -694,6 +694,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         PathConditions::new(self).is_some_and(|prefix| slice.0.borrow_mut().excludes_guarded_assertion(exp, &prefix))
     }
 
+    /// 只接受由表达式定义确定的位向量常量，不读取当前求解模型。
+    pub(crate) fn structural_bitvector(&self, exp: &Exp<Sym>) -> Option<B> {
+        match &self.translate_exp(exp).finite_bits()? {
+            Exp::Bits64(bits) => Some(B::new(bits.lower_u64(), bits.len())),
+            Exp::Bits(bits) => Some(model_bits_to_bv(bits).unwrap()),
+            _ => unreachable!("结构常量必须是位向量"),
+        }
+    }
+
     pub(crate) fn structural_bits(&self, sym: Sym) -> Option<Vec<bool>> {
         match self.translate_exp(&Exp::Var(sym)).finite_bits()? {
             Exp::Bits(ref mut bits) => Some(std::mem::take(bits)),
@@ -702,17 +711,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    /// 一条路径可以复用其自身的标签约束。仅证明蕴含，路径可满足性另行判定。
     pub(crate) fn path_implies_tag(&self, tag: Sym, ctor: Name) -> bool {
+        self.path_implies_equality(&Exp::Var(tag), &ctor.to_smt())
+    }
+
+    /// 只复用当前路径已断言的等式，路径可满足性另行判定。
+    pub(crate) fn path_implies_equality(&self, lhs: &Exp<Sym>, rhs: &Exp<Sym>) -> bool {
         if self.transaction_invalid() {
             return false;
         }
         let Some(prefix) = PathConditions::new(self) else { return false };
-        let lhs = Exp::Var(tag);
-        let rhs = ctor.to_smt();
         let mut visited = HashSet::new();
-        let implied =
-            prefix.path_guards().any(|guard| implies_equality(guard, &lhs, &rhs, &prefix, false, &mut visited));
+        let implied = prefix.path_guards().any(|guard| implies_equality(guard, lhs, rhs, &prefix, false, &mut visited));
         implied
     }
 

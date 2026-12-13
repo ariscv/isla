@@ -1048,6 +1048,38 @@ mod tests {
     }
 
     #[test]
+    fn array_reads_补全跨字切片且保留未涉及的字节() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let words =
+            solver.declare_const(Ty::Array(Box::new(Ty::BitVec(61)), Box::new(Ty::BitVec(64))), SourceLoc::unknown());
+        let array = solver.translate_exp(&Exp::Var(words));
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let base = owned_ast(
+                &ctx,
+                Z3_mk_const_array(z3, Z3_get_sort(z3, bv(61, 0).z3_ast), bv(64, 0x7766554433221100).z3_ast),
+            );
+            let source = fixed_model(&ctx, &[(&array, &base)]);
+            let first = array.mk_select(&bv(61, 0x200));
+            let second = array.mk_select(&bv(61, 0x201));
+            let condition = second.mk_concat(&first).extract(79, 48).mk_eq(&bv(32, 0xaabbccdd));
+            let model = verify_or_complete_array_reads(&ctx, copy_model(&ctx, source.model), condition.z3_ast).unwrap();
+            assert_eq!(
+                evaluate_bool(&ctx, model.model, first.mk_eq(&bv(64, 0xccdd554433221100)).z3_ast, false),
+                Some(true)
+            );
+            assert_eq!(
+                evaluate_bool(&ctx, model.model, second.mk_eq(&bv(64, 0x776655443322aabb)).z3_ast, false),
+                Some(true)
+            );
+            assert_eq!(evaluate_bool(&ctx, source.model, condition.z3_ast, false), Some(false));
+        }
+    }
+
+    #[test]
     fn array_reads_retained_witness_preserves_source_and_existing_arrays() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());

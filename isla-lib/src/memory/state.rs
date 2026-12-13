@@ -80,13 +80,13 @@ impl<B: BV> Memory<B> {
     pub(crate) fn ram_version(&self) -> Option<Sym> {
         self.client_info
             .as_ref()
-            .and_then(|client| client.symbolic_state().get(super::sequential::BYTES))
+            .and_then(|client| client.symbolic_state().get(super::sequential::WORDS))
             .map(|slot| slot.symbol)
     }
 
     #[cfg(test)]
     pub(crate) fn set_ram_version(&mut self, version: Sym) {
-        self.client_info.as_mut().unwrap().symbolic_state_mut()[super::sequential::BYTES].symbol = version;
+        self.client_info.as_mut().unwrap().symbolic_state_mut()[super::sequential::WORDS].symbol = version;
     }
 
     fn slots(&self, backend: Backend) -> &[SymbolicMemorySlot] {
