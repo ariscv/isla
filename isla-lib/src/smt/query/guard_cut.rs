@@ -350,18 +350,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 guards.push(i);
             }
         }
-        if joint || hidden == 0 {
-            abstract_predicates(ctx, fragment, &nodes, &mut bindings)?;
-        } else {
-            // 守卫和非常量比较均被放宽。原式的每个模型都能用对应子式的值填充新变量。
-            for &i in &comparisons {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
-                let term = nodes[i].term;
-                bindings.push((owned(term), owned(fragment.fresh_const(z3, Z3_get_sort(z3, term))?)));
-            }
-        }
+        // 取核只依赖布尔结构。即使不可见比较很少，残留的数组读和位向量等式也可能
+        // 让原生求解器反复展开整条前缀。核内证明仍使用未放宽的局部前提。
+        abstract_predicates(ctx, fragment, &nodes, &mut bindings)?;
         let relaxed = formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
         // 只有提取假设核需要 Z3 的原生接口。核内各守卫的反证仍由所选后端执行。
         let probe = solver.query_from_assertions(&[relaxed.z3_ast]);

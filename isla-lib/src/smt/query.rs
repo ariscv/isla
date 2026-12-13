@@ -2989,6 +2989,33 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn guard_cut_uses_only_boolean_structure_to_select_local_proofs() {
+        if !backend_child("smt::query::tests::guard_cut_uses_only_boolean_structure_to_select_local_proofs") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        // 只有一个不可见比较。两个位向量等式不能同时成立，但布尔结构本身并不排斥 g。
+        // 在原式中可以令 g 为假。取核时无需为这两个等式启动位向量推理和后续局部检查。
+        let text = c"(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+             (declare-const u (_ BitVec 8)) (declare-const v (_ BitVec 8))
+             (declare-const w (_ BitVec 8)) (declare-const z (_ BitVec 8))
+             (declare-const a Bool) (declare-const b Bool)
+             (assert (let ((g (or (bvule x y) a)) (h (or (bvule u v) b)))
+                (and (bvule y x) (bvule u v) (not a) (not b) (= w #x00)
+                     (or (not g) (= w #x01)) (or (not h) (not a)) (or (and g h) (bvule z x)))))";
+        unsafe {
+            let root = parse_assertion(&ctx, text);
+            let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+            let solver = Solver::<B64>::new(&ctx);
+            let original = solver.query_from_assertions(&[root.z3_ast]);
+            assert_eq!(Z3_solver_check(ctx.z3_ctx, original.z3_solver), Z3_L_TRUE);
+            let before = z3_timeout::test_query_count();
+            assert!(!guard_cut::proves_unsat(&solver, &fragment, &root, 0, SourceLoc::unknown()).unwrap());
+            assert_eq!(z3_timeout::test_query_count() - before, 1);
+        }
+    }
+
+    #[test]
     fn guard_cut_skips_pairs_for_boolean_contradictions() {
         if !backend_child("smt::query::tests::guard_cut_skips_pairs_for_boolean_contradictions") {
             return;
@@ -3186,14 +3213,16 @@ pub(super) mod tests {
                 // 预处理可能消去大量比较。两种预算下都应保留条件值，并拒绝可满足的反例。
                 for original_comparisons in [0, fragment.nodes] {
                     let before = z3_timeout::test_query_count();
+                    TEST_PAIRED_LEMMAS.set(0);
                     assert_eq!(
                         guard_cut::proves_unsat(&solver, &fragment, &root, original_comparisons, SourceLoc::unknown())
                             .unwrap(),
                         expected
                     );
                     if expected && original_comparisons > 0 {
-                        // 一次成对守卫探针和一次保留条件值的反证，无需逐项证明。
-                        assert_eq!(z3_timeout::test_query_count() - before, 2);
+                        // 先无引理首查，再按需加入成对守卫假设，最后保留条件值联合反证。
+                        assert!(TEST_PAIRED_LEMMAS.get() > 0);
+                        assert_eq!(z3_timeout::test_query_count() - before, 3);
                     }
                 }
             }
