@@ -602,7 +602,7 @@ pub fn run<B: BV>(
         eprintln!("[PATH_CACHE_READY] {}", serde_json::to_string(&cache_timing).unwrap());
         cache.stages.record("campaign_start", 0.0, json!({"to_campaign_seconds":cache_timing.to_campaign_seconds}));
         let started = Instant::now();
-        let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus);
+        let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus, target.sample_isa());
         write_json(&output.join("input-audit.json"), &audit);
         let mut judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
         let judge_seconds = started.elapsed().as_secs_f64();

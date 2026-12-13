@@ -22,6 +22,11 @@ impl RegisteredRunner for IbexRunner {
 }
 
 impl Dut for Ibex {
+    const LINKER_NAME: &'static str = "rv32.ld";
+    const XLEN: usize = 32;
+    const PUTC: u64 = 0x20000;
+    const SPIKE_PRIV: Option<&'static str> = Some("mu");
+    const SERIAL_LOG: Option<&'static str> = Some("ibex_simple_system.log");
     const ENTRY_OFFSET: u64 = 0x80;
     fn backend(&self) -> Backend {
         Backend::Ibex
@@ -35,7 +40,7 @@ impl Dut for Ibex {
         Ok(())
     }
     fn exit(&self) -> String {
-        serial_exit(0x20000, 8, 1)
+        serial_exit(Self::PUTC as u32, 8, 1)
     }
     fn prepare(&self, command: &mut Command, _: &Path, _: &AtomicBool) -> Result<(), String> {
         command.arg("--meminit=ram,program.elf");

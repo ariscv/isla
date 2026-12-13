@@ -793,3 +793,143 @@ fn hardware_only_exit_requires_matching_actual_trace_words() {
     let duplicate = format!("{EVIDENCE_PREFIX}0000000000000082\n{EVIDENCE_PREFIX}0000000000000082");
     assert_eq!(parse_hardware_evidence(&duplicate), None);
 }
+
+#[test]
+fn hardware_only_exports_compressed_branch_csr_vector_and_float() {
+    let platform = Platform::from_config(config(), &Default::default()).unwrap();
+    let mut case = platform.isa().generate_case(&sample()).unwrap();
+    case.memory_writes.clear();
+    case.expected = ExpectedOutcome::UnmodeledSailException { location: "未建模".into() };
+    for bytes in [vec![0x85, 0], vec![0x63, 0x94, 0, 0], vec![0xf3, 0x21, 0, 0x30]] {
+        case.instruction_bytes = bytes;
+        let asm = platform.runner.emit_case(&case).unwrap().assembly;
+        assert!(asm.contains("3:  li s5, 35\n"));
+        if case.instruction_bytes == [0x63, 0x94, 0, 0] {
+            assert!(asm.contains("landing_ecall:\n    .dword 0x80001008"));
+            assert!(asm.contains("retired_witness_jump:"));
+            assert!(asm.contains("sd s2, 16(s4)"));
+        }
+    }
+    case.instruction_bytes = vec![0xd3, 0x81, 0x20, 0];
+    case.riscv_mut().status = 0x6000;
+    let asm = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(asm.contains("fsd f31, 248(t1)"));
+    assert!(asm.contains("csrr t3, fcsr"));
+    assert!(asm.contains("3:  li s5, 68\n"));
+    let mut case = platform.isa().generate_case(&vector_sample(2048, 0, 4)).unwrap();
+    case.expected = ExpectedOutcome::UnmodeledSailException { location: "未建模".into() };
+    assert!(platform.runner.emit_case(&case).unwrap().assembly.contains("3:  li s5, 35\n"));
+}
+
+#[test]
+fn machine_trap_keeps_supervisor_status_observable() {
+    let platform = Platform::from_config(config(), &Default::default()).unwrap();
+    let mut input = sample();
+    input.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}",0x00808067)}));
+    input.post_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}",0x80100008u64)}));
+    input.pre_registers.insert("sstatus".into(), json!({"bits":"0".repeat(64)}));
+    input.checks.written_registers.clear();
+    input.checks.preserved_registers.insert("sstatus".into());
+    let case = platform.isa().generate_case(&input).unwrap();
+    let asm = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(asm.contains("csrr s4, sstatus"));
+    assert!(asm.contains("mv t1, s4\n    li t2, 0x0\n    bne t1, t2, fail_csr"));
+}
+
+#[test]
+fn preserved_misa_uses_each_side_initial_value_and_envcfg_follows_config() {
+    let mut input = sample();
+    input.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",0x800000000034112du64)}));
+    input.checks.preserved_registers.extend(["misa".into(), "menvcfg".into(), "mcause".into()]);
+    input.pre_registers.insert("mcause".into(), json!({"bits":format!("{:064b}",11)}));
+    for reset_zero in [true, false] {
+        let mut settings = config();
+        settings.harness["menvcfg_reset_zero"] = reset_zero.into();
+        let platform = Platform::from_config(settings, &Default::default()).unwrap();
+        let case = platform.isa().generate_case(&input).unwrap();
+        let asm = platform.runner.emit_case(&case).unwrap().assembly;
+        assert!(asm.contains("csrr t1, 0x301\n    la t2, initial_misa\n    ld t2, 0(t2)\n    bne t1, t2, fail_csr"));
+        assert!(asm.contains("csrr t1, 0x342\n    li t2, 0xb\n    bne t1, t2, fail_csr"));
+        if reset_zero {
+            assert!(!asm.contains("csrw 0x30a"));
+        } else {
+            assert!(asm.contains("csrw 0x30a"));
+            assert!(asm.contains("csrr t1, 0x30a\n    li t2, 0x0\n    bne t1, t2, fail_csr"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "需要本机 Spike 向量扩展和交叉工具链"]
+fn spike_checks_vector_results_and_detects_preserved_csr_corruption() {
+    use super::super::build_elf;
+    let mut settings = config();
+    settings.harness["vlen_bits"] = 128.into();
+    let platform = Platform::from_config(settings, &Default::default()).unwrap();
+    let runner = AraRunner::new(Arc::clone(&platform.config), &Default::default()).unwrap();
+    let directory = work_dir("spike-vector");
+    let run = |input: &Sample| {
+        let case = platform.isa().generate_case(input).unwrap();
+        let program = runner.emit_case(&case).unwrap();
+        let built = build_elf(&program, &platform.tools, &directory, None).unwrap();
+        runner.verify_elf(&built, &case).unwrap();
+        let (mut elf, selector) = runner.elf_image(&built).unwrap();
+        elf[selector] = 1;
+        fs::write(&built.elf, elf).unwrap();
+        let root = PathBuf::from(std::env::var_os("ISLA_PLATFORM_DIR").unwrap());
+        let mut command = std::process::Command::new(root.join("spike/bin/spike"));
+        command.args(["--isa=rv64gcv_zvl128b", "--pmpregions=0", "-m0x80000000:0x1000000", "program.elf"]);
+        run_side(&mut command, &directory, &AtomicBool::new(false), Duration::from_secs(10), Backend::Spike, false)
+            .unwrap()
+            .0
+    };
+    for (word, expected) in [
+        (0x0a2081d7u32, 0x0000000300000003u64), // vsub.vv
+        (0x9620a1d7, 0x0000000a0000000a),       // vmul.vv
+        (0x3a20b1d7, 0x0000000500000000),       // vslideup.vi
+        (0x0220a1d7, 12),                       // vredsum.vs
+        (0x622081d7, 0),                        // vmseq.vv
+        (0x022091d7, 0x0000000700000007),       // vfadd.vv，两个非规格化数相加
+        (0x0200e187, 0x0000000b00000009),       // vle32.v
+    ] {
+        let mut input = vector_sample(128, 0, 2);
+        for (name, bits) in [
+            ("$encoding", format!("{word:032b}")),
+            ("vtype", format!("{:064b}", 0x50)),
+            ("mstatus", format!("{:064b}", 0x6600)),
+            ("vr1", format!("{:032b}", 2).repeat(4)),
+            ("vr2", format!("{:032b}", 5).repeat(4)),
+            ("vr3", "0".repeat(128)),
+        ] {
+            input.pre_registers.insert(name.into(), json!({"bits":bits}));
+        }
+        if word == 0x0200e187 {
+            input.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}",0x80100000u64)}));
+            input.pre_memory = [9, 0, 0, 0, 11, 0, 0, 0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| isla_lib::executor::samples::MemoryCell {
+                    address: 0x80100000 + i as u64,
+                    bytes: 1,
+                    value: Some(value),
+                })
+                .collect();
+            input.post_memory = input.pre_memory.clone();
+        }
+        input.checks.written_registers.insert("vr3".into());
+        input.post_registers.insert("vr3".into(), json!({"bits":format!("{expected:0128b}")}));
+        assert_eq!(run(&input), Outcome::Observed { code: 64, failed_check: None }, "{word:#x}");
+        if word == 0x622081d7 {
+            input.post_registers.insert("vr3".into(), json!({"bits":format!("{:0128b}",1)}));
+            assert_eq!(run(&input), Outcome::Observed { code: 64, failed_check: Some("vector") });
+        }
+    }
+    // 以实际写零的载荷模拟 DUT 篡改应保持的 mcause。
+    let mut input = sample();
+    input.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}",0x34201073)}));
+    input.pre_registers.insert("mcause".into(), json!({"bits":format!("{:064b}",11)}));
+    input.checks.written_registers.clear();
+    input.checks.preserved_registers.insert("mcause".into());
+    assert_eq!(run(&input), Outcome::Observed { code: 64, failed_check: Some("csr") });
+    fs::remove_dir_all(directory).unwrap();
+}

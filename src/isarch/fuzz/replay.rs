@@ -1,14 +1,16 @@
 //! 历史记录只描述显式改动；读取范围取自原批次输入，并逐字节验证。
 use super::{random_stream, Mode, Mutator, Options};
+use crate::isarch::isa::Isa;
 use isla_lib::executor::samples::{MemoryCell, Sample, SampleChecker};
 use rand_chacha::ChaCha8Rng;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub struct ReplayMutator {
+pub struct ReplayMutator<'a> {
+    pub isa: &'a dyn Isa,
     pub witnesses: BTreeMap<u64, Sample>,
 }
-impl Mutator for ReplayMutator {
+impl Mutator for ReplayMutator<'_> {
     fn mutate(&self, parent: &Sample, record: &Value, rng: &mut ChaCha8Rng) -> Sample {
         // 精确回放不消费随机数；未来算子仍使用同一编号独立随机流。
         let _ = rng;
@@ -94,7 +96,7 @@ impl Mutator for ReplayMutator {
                             .iter()
                             .filter(|c| (base..base + 8).contains(&c.address))
                             .fold(0u64, |w, c| w | ((c.value.unwrap() as u64) << (8 * (c.address - base))));
-                        assert!(word == 0 || word == 0x5a17c0de12345678, "未记录的新读取填值");
+                        assert!(self.isa.replay_fill_words().contains(&word), "未记录的新读取填值");
                         (word >> (8 * (cell.address - base))) as u8
                     }
                 };
@@ -113,7 +115,12 @@ impl Mutator for ReplayMutator {
     }
 }
 
-pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>, Value) {
+pub fn prepare(
+    options: &Options,
+    corpus: &[Sample],
+    source_corpus: &[Sample],
+    isa: Option<&dyn Isa>,
+) -> (Vec<Sample>, Vec<Value>, Value) {
     if matches!(options.mode, Mode::JudgeOnly) {
         let mut samples =
             SampleChecker::load_judge_inputs(options.inputs.as_ref().unwrap()).expect("读取 mutant 失败").samples;
@@ -124,8 +131,13 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
             .iter()
             .map(|s| json!({"sample_id":s.sample_id,"operator":"given","parent_corpus_entry":null,"changes":null}))
             .collect();
-        return (samples, records, json!({"mode":"judge-only","fcsr_patched":0}));
+        let mut audit = json!({"mode":"judge-only"});
+        if let Some(isa) = isa {
+            audit[isa.replay_patch_counter()] = json!(0);
+        }
+        return (samples, records, audit);
     }
+    let isa = isa.expect("回放历史变异需要指令集实现");
     let path = options.mutations.as_ref().unwrap();
     let mut records: Vec<Value> =
         serde_json::from_reader(std::fs::File::open(path).expect("读取变异记录失败")).expect("变异记录损坏");
@@ -175,48 +187,17 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
     let mut witnesses = BTreeMap::new();
     let mut patched = 0;
     for file in files {
-        // 原始对象用于证明补 fcsr 只改变两处；期望后态不参与判定。
         for line in std::fs::read_to_string(file).unwrap().lines() {
-            let original: Value = serde_json::from_str(line).unwrap();
-            let id = original["sample_id"].as_u64().unwrap();
-            let record = records_by_id[&id];
-            let parent = parents[&parent_id(record)];
-            let mut input = original.clone();
-            let pre_missing = input["pre_registers"].get("fcsr").is_none();
-            let isa_missing = input["isa_state"].get("fcsr").is_none();
-            if pre_missing {
-                input["pre_registers"]["fcsr"] = parent.pre_registers["fcsr"].clone();
-            }
-            if isa_missing {
-                input["isa_state"]["fcsr"] = json!(parent.isa_state["fcsr"]);
-            }
-            // 旧记录缺少编码与入口 PC 时，从当前已认证父样本对齐。记录中已有值仍须一致。
-            for name in ["$encoding", "PC", "nextPC"] {
-                if let Some(value) = parent.pre_registers.get(name) {
-                    let registers = input["pre_registers"].as_object_mut().unwrap();
-                    assert_eq!(
-                        registers.entry(name).or_insert_with(|| value.clone()),
-                        value,
-                        "历史输入的 {name} 与父样本不同"
-                    );
-                }
-                if let Some(value) = parent.isa_state.get(name) {
-                    let registers = input["isa_state"].as_object_mut().unwrap();
-                    assert_eq!(
-                        registers.entry(name).or_insert_with(|| json!(value)),
-                        value,
-                        "历史展示值的 {name} 与父样本不同"
-                    );
-                }
-            }
-            assert_eq!(input["pre_memory"], original["pre_memory"], "页表输入改变");
-            patched += usize::from(pre_missing || isa_missing);
-            let sample: Sample = serde_json::from_value(input).expect("历史输入不是 samples v1");
+            let mut sample: Sample = serde_json::from_str(line).expect("历史输入不是 samples v1");
+            let id = sample.sample_id;
+            let parent = parents[&parent_id(records_by_id[&id])];
+            patched +=
+                usize::from(isa.align_replay_registers(&mut sample.pre_registers, &mut sample.isa_state, parent));
             assert!(witnesses.insert(id, sample).is_none());
         }
     }
     assert_eq!(witnesses.len(), records.len());
-    let mutator = ReplayMutator { witnesses };
+    let mutator = ReplayMutator { isa, witnesses };
     records.sort_by_key(|r| r["sample_id"].as_u64().unwrap());
     let samples = records
         .iter()
@@ -241,6 +222,6 @@ pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -
     (
         samples,
         records,
-        json!({"mode":"replay-log","mutants":count,"fcsr_patched":patched,"derived_prestate_aligned":true,"pre_memory_unchanged":true,"replayed_bytes_match":true}),
+        json!({"mode":"replay-log","mutants":count,(isa.replay_patch_counter()):patched,"derived_prestate_aligned":true,"pre_memory_unchanged":true,"replayed_bytes_match":true}),
     )
 }

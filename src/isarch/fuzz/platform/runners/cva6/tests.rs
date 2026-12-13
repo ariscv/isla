@@ -294,7 +294,12 @@ fn rejects_unreplayable_csr_values_and_misa_writes() {
         let runner = Cva6Runner::from_config(Arc::new(cfg), &CliOverrides::default()).unwrap();
         let platform =
             Platform::from_config(if shared { config() } else { main_config() }, &CliOverrides::default()).unwrap();
-        let mut case = platform.isa().generate_case(&sample()).unwrap();
+        // 后续需要在 M 态直接读写 misa。
+        let mut input = sample();
+        for state in [&mut input.pre_registers, &mut input.post_registers] {
+            state.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+        }
+        let mut case = platform.isa().generate_case(&input).unwrap();
         for status in [
             0xa00008000u64,
             0xa00000600,

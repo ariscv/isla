@@ -698,7 +698,7 @@ pub(super) fn run<B: BV>(
     let (controls, control_records) = if options.control_percent > 0 {
         let mut replay_options = options.clone();
         replay_options.mode = Mode::ReplayLog;
-        let (samples, records, audit) = super::replay::prepare(&replay_options, corpus, source_corpus);
+        let (samples, records, audit) = super::replay::prepare(&replay_options, corpus, source_corpus, isa);
         super::io::write_json(&options.output.join("control-input-audit.json"), &audit);
         (samples, records)
     } else {

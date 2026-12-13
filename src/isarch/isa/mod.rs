@@ -9,6 +9,15 @@ pub trait SampleCodec {
     fn generate_case(&self, sample: &Sample) -> Result<GeneratedCase, CaseGenerationError>;
     fn expected_outcome(&self, sample: &Sample) -> Result<ExpectedOutcome, CaseGenerationError>;
 
+    fn replay_fill_words(&self) -> &[u64];
+    fn align_replay_registers(
+        &self,
+        pre_registers: &mut BTreeMap<String, serde_json::Value>,
+        isa_state: &mut BTreeMap<String, String>,
+        parent: &Sample,
+    ) -> bool;
+    fn replay_patch_counter(&self) -> &'static str;
+
     fn corpus_fixed_lists(&self) -> &[&str] {
         &[]
     }

@@ -10,7 +10,7 @@ pub(crate) fn uses_vector(bytes: &[u8]) -> bool {
     match bytes {
         [a, b, ..] if bytes.len() == 4 => {
             let opcode = a & 127;
-            opcode == 0x57 || (matches!(opcode, 0x07 | 0x27) && !matches!((b >> 4) & 7, 1..=3))
+            matches!(opcode, 0x57 | 0x77) || (matches!(opcode, 0x07 | 0x27) && !matches!((b >> 4) & 7, 1..=3))
         }
         _ => false,
     }
@@ -51,64 +51,197 @@ pub(super) fn prestate(pre: &BTreeMap<String, Value>) -> Result<RiscvVectorState
     Ok(RiscvVectorState { vstart, vtype, vl, vcsr, vlen_bits: width.try_into().unwrap(), vregs })
 }
 
-// 对同宽 vadd 可由指令字段和前态确定每个物理元素的约束。其他带未定元素的
-// 写回需要各自的 EEW、EMUL、掩码结果或访存重启语义，暂不认证这些约束。
+// Sail 给出活动元素的值。只解码影响目的布局、执行范围或未定策略的字段。
+pub(crate) struct VectorCheck {
+    pub width: usize,
+    pub bytes: Vec<u8>,
+    // 普通目的每元素一字节。0 严格相等，1 另允许全一，2 允许首次故障加载的额外写入。
+    // 掩码目的则按位记录可变位。
+    pub agnostic: Vec<u8>,
+    // 掩码目的逐位判定，普通目的逐元素判定。
+    pub packed_mask: bool,
+}
+
 pub(crate) fn poststate_elements(
     instruction: &[u8],
     state: &RiscvVectorState,
     index: u32,
     mut expected: Vec<u8>,
     written: bool,
-) -> Result<(usize, Vec<u8>, Vec<u8>), String> {
+    registers: &super::RegInit,
+    post_vl: Option<u64>,
+) -> Result<VectorCheck, String> {
     let original = || state.vregs.get(&(index as u8)).ok_or_else(|| format!("vr{index} 缺少前态"));
+    let preserved = || Ok(VectorCheck { width: 1, bytes: original()?.clone(), agnostic: vec![], packed_mask: false });
     if !written {
-        return Ok((1, original()?.clone(), Vec::new()));
+        return preserved();
     }
-    let instruction = u32::from_le_bytes(instruction.try_into().expect("向量指令必须是 32 位"));
-    let tail_agnostic = state.vtype & 0x40 != 0;
-    let mask_agnostic = state.vtype & 0x80 != 0;
-    let masked = instruction & (1 << 25) == 0;
-    if instruction & 0xfc00_007f != 0x57 || !matches!((instruction >> 12) & 7, 0 | 3 | 4) {
-        return Err("向量写回缺少逐元素约束".into());
+    let word = u32::from_le_bytes(instruction.try_into().map_err(|_| "向量指令必须是 32 位")?);
+    let opcode = word & 127;
+    let vd = (word >> 7) & 31;
+    let form = (word >> 12) & 7;
+    let vs1 = (word >> 15) & 31;
+    let vs2 = (word >> 20) & 31;
+    let vm = word & (1 << 25) != 0;
+    let op = word >> 26;
+    let load = opcode == 0x07;
+    let arithmetic = opcode == 0x57;
+    let integer = arithmetic && matches!(form, 0 | 3 | 4);
+    let float = arithmetic && matches!(form, 1 | 5);
+    let multiply = arithmetic && matches!(form, 2 | 6);
+    let unit = load && (word >> 26) & 3 == 0;
+    let whole_load = unit && vs2 == 8;
+    let whole_move = integer && form == 3 && op == 0x27;
+    let mask_load = unit && vs2 == 11;
+    let nf = (word >> 29) + 1;
+    let eew = match form {
+        0 => 1,
+        5..=7 => 1usize << (form - 4),
+        _ if load => return Err("保留的向量加载宽度".into()),
+        _ => 0,
+    };
+    if load && (word & (1 << 28) != 0 || unit && !matches!(vs2, 0 | 8 | 11 | 16)) {
+        return Err("保留的向量加载编码".into());
     }
-    let destination = (instruction >> 7) & 31;
+    if whole_load || whole_move {
+        // 整组转移与 vl 无关，整组加载即使 vill 置位也可执行。
+        let group = if whole_load { nf } else { vs1 + 1 };
+        if !matches!(group, 1 | 2 | 4 | 8) || !vm || vd % group != 0 || !(vd..vd + group).contains(&index) {
+            return Err("整组向量转移的寄存器组无效".into());
+        }
+        let width = if whole_load { eew } else { 1 << ((state.vtype >> 3) & 7) };
+        let start = (state.vstart as usize).saturating_mul(width);
+        let kept = start.saturating_sub((index - vd) as usize * expected.len()).min(expected.len());
+        if kept != 0 {
+            expected[..kept].copy_from_slice(&original()?[..kept]);
+        }
+        return Ok(VectorCheck { width: 1, bytes: expected, agnostic: vec![], packed_mask: false });
+    }
+    if !load && !(arithmetic && form != 7 || opcode == 0x77) {
+        return Err("指令没有向量寄存器目的".into());
+    }
     let lmul = (state.vtype & 7) as i32;
-    let sew = (state.vtype >> 3) & 7;
+    let sew = ((state.vtype >> 3) & 7) as i32;
     if state.vtype >> 8 != 0 || sew > 3 || lmul == 4 {
         return Err("向量写回使用了无效 vtype".into());
     }
-    let width = 1usize << sew;
-    let per_register = state.vlen_bits as usize / (8 * width);
-    let group = 1 << if lmul < 4 { lmul } else { 0 };
-    let vlmax = if lmul < 4 { per_register * group as usize } else { per_register >> (8 - lmul) };
-    if destination % group != 0
-        || !(destination..destination + group).contains(&index)
-        || state.vl > vlmax as u64
-        || masked && destination == 0
-    {
-        return Err("向量写回超出目的寄存器组或有效长度".into());
+    let lmul = if lmul > 4 { lmul - 8 } else { lmul };
+    let vlen = state.vlen_bits as usize / 8;
+    let vlmax = (vlen << (lmul + 3)) >> (sew + 3);
+    if state.vl > vlmax as u64 || expected.len() != vlen {
+        return Err("向量写回超出有效长度".into());
     }
-    let mask = if masked && state.vstart < state.vl {
-        Some(state.vregs.get(&0).ok_or("缺少 v0 掩码前态")?)
+    let reduction = multiply && form == 2 && op <= 7
+        || float && form == 1 && matches!(op, 1 | 3 | 5 | 7 | 0x31 | 0x33)
+        || integer && form == 0 && matches!(op, 0x30 | 0x31);
+    let scalar_move = (multiply || float) && matches!(form, 5 | 6) && op == 0x10;
+    let mask_logic = multiply && form == 2 && matches!(op, 0x18..=0x1f);
+    let mask_prefix = multiply && form == 2 && op == 0x14 && matches!(vs1, 1..=3);
+    let packed_mask = (integer || float) && matches!(op, 0x18..=0x1f)
+        || integer && matches!(op, 0x11 | 0x13)
+        || mask_logic
+        || mask_prefix;
+    let widening = (multiply || float) && op >= 0x30
+        || integer && (reduction || matches!(op, 0x35 | 0x3d | 0x3e))
+        || float && form == 1 && op == 0x12 && matches!(vs1, 8..=15);
+    // 索引访存的 width 编码描述索引，数据仍按 SEW 写回。
+    let width = if mask_load {
+        1
+    } else if load && word & (1 << 26) == 0 {
+        eew
     } else {
-        None
+        1usize << (sew + i32::from(widening))
     };
-    let mut agnostic = Vec::with_capacity(per_register);
-    for (slot, bytes) in expected.chunks_exact_mut(width).enumerate() {
-        let element = ((index - destination) as usize * per_register + slot) as u64;
-        let prestart = element < state.vstart || state.vstart >= state.vl;
-        let tail = element >= state.vl;
-        let inactive =
-            !prestart && !tail && mask.is_some_and(|mask| mask[element as usize / 8] & (1 << (element % 8)) == 0);
-        if prestart || tail || inactive {
-            bytes.copy_from_slice(&original()?[slot * width..(slot + 1) * width]);
+    let single = reduction || scalar_move || packed_mask || mask_load;
+    let emul = if single { 0 } else { lmul + width.ilog2() as i32 - sew };
+    let group = 1u32 << emul.max(0);
+    let fields = if load { nf } else { 1 };
+    if !(-3..=3).contains(&emul)
+        || width > 8
+        || group * fields > 8
+        || vd % group != 0
+        || vd + group * fields > 32
+        || !(vd..vd + group * fields).contains(&index)
+    {
+        return Err("向量写回超出目的寄存器组或元素宽度".into());
+    }
+    let vl = if mask_load { state.vl.div_ceil(8) } else { state.vl };
+    if state.vstart >= vl {
+        return preserved();
+    }
+    let bit = |bytes: &[u8], i: usize| bytes[i / 8] & (1 << (i % 8)) != 0;
+    let compress = multiply && form == 2 && op == 0x17;
+    let fault_only_first = unit && vs2 == 16;
+    let limit = if reduction || scalar_move {
+        1
+    } else if compress {
+        let select = state.vregs.get(&(vs1 as u8)).ok_or("缺少压缩选择掩码")?;
+        (0..vl as usize).filter(|&i| bit(select, i)).count()
+    } else if fault_only_first {
+        let shortened = post_vl.unwrap_or(vl);
+        if shortened > vl {
+            return Err("首次故障加载不能增大 vl".into());
         }
-        agnostic.push(u8::from(!prestart && (tail && tail_agnostic || inactive && mask_agnostic)));
+        shortened as usize
+    } else {
+        vl as usize
+    };
+    // 进位、借位和合并把 v0 当成数据。归约的掩码选择输入，不屏蔽目的元素 0。
+    let mask_operand = integer && matches!(op, 0x10..=0x13 | 0x17) || float && op == 0x17;
+    let masked = !vm && !mask_operand && !reduction;
+    if masked && vd == 0 && !packed_mask {
+        return Err("被掩码的目的组覆盖 v0".into());
+    }
+    let mask = if masked { Some(state.vregs.get(&0).ok_or("缺少 v0 掩码前态")?) } else { None };
+    let start = if integer && op == 0x0e {
+        let offset = match form {
+            3 => vs1 as u64,
+            4 if vs1 != 0 => *registers.get(&format!("x{vs1}")).ok_or("缺少滑动偏移寄存器")?,
+            _ => 0,
+        };
+        state.vstart.max(offset.min(vl))
+    } else {
+        state.vstart
+    } as usize;
+    let tail_agnostic = packed_mask || mask_load || state.vtype & 0x40 != 0;
+    let mask_agnostic = state.vtype & 0x80 != 0;
+    let count = if packed_mask { vlen * 8 } else { vlen / width };
+    let base = ((index - vd) % group) as usize * count;
+    let mut agnostic = vec![0; if packed_mask { vlen } else { count }];
+    for slot in 0..count {
+        let i = base + slot;
+        let prestart = i < start;
+        let tail = i >= limit;
+        // 首次故障加载缩短 vl 时，原活动范围内越过故障点的写入值没有约束。
+        // 分段访存还可部分完成故障段。原掩码关闭的元素仍按 vma 检查。
+        let trimmed = fault_only_first && tail && i < vl as usize;
+        let inactive = !prestart && (!tail || trimmed) && mask.is_some_and(|m| !bit(m, i));
+        if trimmed && !prestart && !inactive && (i > limit || fields > 1) {
+            agnostic[slot] = 2;
+            continue;
+        }
+        if !prestart && !tail && !inactive {
+            continue;
+        }
+        let flexible = !prestart && if inactive { mask_agnostic } else { tail && tail_agnostic };
+        if packed_mask {
+            let byte = slot / 8;
+            let flag = 1 << (slot % 8);
+            let old = original()?[byte] & flag;
+            expected[byte] = (expected[byte] & !flag) | old;
+            if flexible && (old == 0 || tail && (i < vlmax || mask_logic || mask_prefix)) {
+                agnostic[byte] |= flag;
+            }
+        } else {
+            let range = slot * width..(slot + 1) * width;
+            expected[range.clone()].copy_from_slice(&original()?[range]);
+            agnostic[slot] = u8::from(flexible);
+        }
     }
     if agnostic.iter().all(|&policy| policy == 0) {
         agnostic.clear();
     }
-    Ok((width, expected, agnostic))
+    Ok(VectorCheck { width: if packed_mask { 1 } else { width }, bytes: expected, agnostic, packed_mask })
 }
 
 #[cfg(test)]
@@ -124,7 +257,8 @@ fn vector_policy_keeps_prestart_and_accepts_both_agnostic_element_values() {
     };
     let expected = vec![0x24; 16];
     let word = 0x002081d7u32.to_le_bytes(); // vadd.vv v3, v2, v1, v0.t
-    let (width, values, agnostic) = poststate_elements(&word, &state, 3, expected, true).unwrap();
+    let VectorCheck { width, bytes: values, agnostic, .. } =
+        poststate_elements(&word, &state, 3, expected, true, &BTreeMap::new(), None).unwrap();
     assert_eq!(width, 2);
     assert_eq!(&values[..8], &[0x55, 0x55, 0x24, 0x24, 0x55, 0x55, 0x55, 0x55]);
     assert_eq!(&agnostic, &[0, 0, 1, 1, 1, 1, 1, 1]);
@@ -145,5 +279,103 @@ fn vector_policy_keeps_prestart_and_accepts_both_agnostic_element_values() {
     actual[4] = 0x55;
     assert!(!matches(&actual));
     let mask_result = 0x622081d7u32.to_le_bytes(); // vmseq.vv v3, v2, v1
-    assert!(poststate_elements(&mask_result, &state, 3, vec![0; 16], true).is_err());
+    let VectorCheck { bytes: values, .. } =
+        poststate_elements(&mask_result, &state, 3, vec![0; 16], true, &BTreeMap::new(), None).unwrap();
+    assert_eq!(values[0] & 7, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn arithmetic_load_slide_and_float_share_element_policy() {
+    let state = RiscvVectorState {
+        vstart: 1,
+        vl: 3,
+        vtype: 0xd0,
+        vcsr: 0,
+        vlen_bits: 128,
+        vregs: BTreeMap::from([(0, vec![2; 16]), (3, vec![0x55; 16])]),
+    };
+    // vsub.vv、vmul.vv、vle32.v、vslideup.vi、vfadd.vv、vrgather.vv
+    for word in [0x082081d7u32, 0x9420a1d7, 0x0000e187, 0x3820b1d7, 0x002091d7, 0x302081d7] {
+        let VectorCheck { width, bytes: values, agnostic: policy, .. } =
+            poststate_elements(&word.to_le_bytes(), &state, 3, vec![0x24; 16], true, &BTreeMap::new(), None).unwrap();
+        assert_eq!(width, 4);
+        assert_eq!(
+            values,
+            [0x55, 0x55, 0x55, 0x55, 0x24, 0x24, 0x24, 0x24, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55]
+        );
+        assert_eq!(policy, [0, 0, 1, 1]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vector_destination_layouts() {
+    let mut state = RiscvVectorState {
+        vstart: 0,
+        vl: 3,
+        vtype: 0x48,
+        vcsr: 0,
+        vlen_bits: 128,
+        vregs: BTreeMap::from([
+            (0, vec![0x02; 16]),
+            (1, vec![0x05; 16]),
+            (3, vec![0x55; 16]),
+            (4, vec![0x55; 16]),
+            (5, vec![0x55; 16]),
+        ]),
+    };
+    let check = |word: u32, index, state: &RiscvVectorState| {
+        poststate_elements(&word.to_le_bytes(), state, index, vec![0x24; 16], true, &BTreeMap::new(), None).unwrap()
+    };
+    // vredsum.vs、vcompress.vm、vmerge.vvm、vslideup.vi
+    assert_eq!(check(0x0020a1d7, 3, &state).agnostic, [0, 1, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(check(0x5e20a1d7, 3, &state).agnostic, [0, 0, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(&check(0x5c2081d7, 3, &state).bytes[..6], [0x24; 6]);
+    assert_eq!(&check(0x3a2131d7, 3, &state).bytes[..6], [0x55, 0x55, 0x55, 0x55, 0x24, 0x24]);
+    // vwadd.vv 的第二个物理寄存器，vlseg2e16 的第二个字段。
+    state.vl = 6;
+    assert_eq!(check(0xc620a257, 5, &state).agnostic, [0, 0, 1, 1]);
+    assert_eq!(check(0xd6208257, 5, &state).agnostic, [0, 0, 1, 1]);
+    assert_eq!(check(0x2200d207, 5, &state).agnostic, [0, 0, 0, 0, 0, 0, 1, 1]);
+}
+
+#[cfg(test)]
+#[test]
+fn packed_masks_fractional_groups_and_whole_loads() {
+    let mut state = RiscvVectorState {
+        vstart: 1,
+        vl: 4,
+        vtype: 0x87,
+        vcsr: 0,
+        vlen_bits: 128,
+        vregs: BTreeMap::from([(0, vec![0x02; 16]), (3, vec![0x55; 16])]),
+    };
+    let check = |word: u32, state: &RiscvVectorState, vl| {
+        poststate_elements(&word.to_le_bytes(), state, 3, vec![0; 16], true, &BTreeMap::new(), vl).unwrap()
+    };
+    // vmseq.vv 仅第 1 位活动，第 0 位保持，第 2 位原本为 1，也必须保持。
+    let result = check(0x602081d7, &state, None);
+    assert!(result.packed_mask);
+    assert_eq!(result.bytes[0], 0x55);
+    assert_eq!(result.agnostic[0], 0xf8);
+    assert_eq!(result.agnostic[1], 0xaa);
+    // vmsbf.m 可按 VLEN 位计算尾部，范围越过当前 VLMAX。
+    state.vstart = 0;
+    assert_eq!(check(0x5220a1d7, &state, None).agnostic[1], 0xff);
+    state.vstart = 4;
+    let none = check(0x0a2081d7, &state, None);
+    assert_eq!(none.bytes, [0x55; 16]);
+    assert!(none.agnostic.is_empty());
+    // vl1re16.v 使用由寄存器长度决定的有效元素数。
+    let whole = check(0x0280d187, &state, None);
+    assert_eq!(whole.bytes, [0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0, 0, 0, 0, 0, 0, 0, 0]);
+    state.vtype = 0x47;
+    state.vstart = 0;
+    let shortened = check(0x03008187, &state, Some(2));
+    assert_eq!(shortened.agnostic, [0, 0, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    // 原掩码关闭的元素不能被当作首次故障加载可额外更新的活动元素。
+    state.vtype = 7;
+    let masked = check(0x01008187, &state, Some(2));
+    assert!(masked.agnostic.is_empty());
 }
