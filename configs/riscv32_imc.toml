@@ -1,0 +1,40 @@
+# 两个 RV32IMC 平台共用工具链和无分页、无 PMP 的回放环境。
+pc = "PC"
+model_primops = ["riscv_vector"]
+zero_announce_exit = true
+default_sizeof = 4
+in_program_order = ["sail_barrier"]
+clint_enabled = false
+
+[[toolchain]]
+name = "default"
+assembler = "riscv64-unknown-elf-as -march=rv32imac -mabi=ilp32"
+linker = "riscv64-unknown-elf-ld -m elf32lriscv"
+nm = "riscv64-unknown-elf-nm"
+objdump = "riscv64-unknown-elf-objdump"
+
+[mmu]
+page_table_base = "0x300000"
+page_size = "4096"
+s2_page_table_base = "0x300000"
+s2_page_size = "4096"
+
+[registers.defaults]
+satp = "0x00000000"
+
+[const_primops]
+sys_pmp_count = "0 : %i64"
+sys_pmp_usable_count = "0 : %i64"
+sys_pmp_grain = "0 : %i64"
+sys_enable_writable_misa = false
+sys_enable_writable_fiom = false
+sys_enable_experimental_extensions = false
+plat_enable_dirty_update = false
+plat_clint_size = "0b0000000000000000000000000000000000"
+
+[platform.reference]
+name = "Spike"
+executable = "spike/bin/spike"
+
+[platform.harness]
+timeout_seconds = 120

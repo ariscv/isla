@@ -1,7 +1,16 @@
+use super::super::{BuiltArtifact, ExecutionRequest, PlatformRunner};
 use super::*;
+use crate::isarch::fuzz::platform::{observation::ObservedSideOutcome, SideObservation};
 use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform, FeedbackSelection};
 use crate::isarch::isa::riscv::RiscvVectorState;
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+use crate::isarch::isa::{CaseGenerationError, ExpectedOutcome, Privilege};
+use isla_lib::executor::samples::Sample;
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, fmt::Write, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn config() -> PlatformConfig {
     PlatformConfig::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_ara.toml").as_path(), None)
@@ -129,9 +138,9 @@ fn rejects_load_windows_outside_the_reserved_ram() {
 fn rejects_cycle_limits_larger_than_the_simulator_accepts() {
     let mut settings = config();
     settings.harness["max_cycles"] = toml::Value::Integer(2_147_483_647);
-    assert_eq!(AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().max_cycles, 2_147_483_647);
+    assert_eq!(AraRunner::new(Arc::new(settings), &CliOverrides::default()).unwrap().dut.max_cycles, 2_147_483_647);
     let largest = CliOverrides { max_cycles: Some(2_147_483_647), ..CliOverrides::default() };
-    assert_eq!(AraRunner::new(Arc::new(config()), &largest).unwrap().max_cycles, 2_147_483_647);
+    assert_eq!(AraRunner::new(Arc::new(config()), &largest).unwrap().dut.max_cycles, 2_147_483_647);
 
     let mut settings = config();
     settings.harness["max_cycles"] = toml::Value::Integer(2_147_483_648);
@@ -725,6 +734,7 @@ fn hardware_only_exit_requires_matching_actual_trace_words() {
         Outcome::Observed { code, failed_check: None }.observation(
             name,
             &expected,
+            Privilege::Machine,
             json!({"hardware_evidence":parse_hardware_evidence(&encoded)}),
             Some(2),
         )

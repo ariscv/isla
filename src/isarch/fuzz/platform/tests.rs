@@ -165,3 +165,85 @@ fn xiangshan_registry_reuses_architecture_and_rules() {
     let case = platform.isa().generate_case(&sample()).unwrap();
     assert_eq!(case.instruction_bytes, [0x03, 0xb1, 0, 0]);
 }
+
+#[test]
+fn rv32_platforms_build_checked_elf32() {
+    for (name, pc, entry) in [("ibex", 0x00101000u32, 0x00100080), ("vexriscv", 0x80001000, 0x80000000)] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config = PlatformConfig::load(&root.join(format!("configs/riscv32_{name}.toml")), None).unwrap().unwrap();
+        assert_eq!(config.isa, "riscv32");
+        assert_eq!(config.runner, name);
+        let platform = Platform::from_config(config, &Default::default()).unwrap();
+        let mut sample = sample();
+        let bits = |value: u32| json!({"bits":format!("{value:032b}")});
+        sample.pre_registers = BTreeMap::from([
+            ("PC".into(), bits(pc)),
+            ("nextPC".into(), bits(pc + 4)),
+            ("cur_privilege".into(), json!({"enum":"Machine"})),
+            ("mstatus".into(), bits(0)),
+            ("satp".into(), bits(0)),
+            ("x5".into(), bits(0xffffffff)),
+            ("$encoding".into(), bits(0x00128293)),
+        ]);
+        sample.post_registers = sample.pre_registers.clone();
+        sample.post_registers.insert("x5".into(), bits(0));
+        sample.pre_memory.clear();
+        sample.post_memory.clear();
+        sample.checks = Default::default();
+        sample.checks.written_registers.insert("x5".into());
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert_eq!(case.instruction_bytes, [0x93, 0x82, 0x12, 0]);
+        assert_eq!(case.riscv().registers["x5"], 4294967295);
+        let mut user = sample.clone();
+        for registers in [&mut user.pre_registers, &mut user.post_registers] {
+            registers.insert("cur_privilege".into(), json!({"enum":"User"}));
+        }
+        let user_case = platform.isa().generate_case(&user).unwrap();
+        let user_program = platform.runner.emit_case(&user_case);
+        if name == "ibex" {
+            let program = user_program.unwrap();
+            assert!(program.assembly.contains("    mret\n"));
+            assert!(program.assembly.contains("s_return:\n    ecall\n"));
+        } else {
+            assert!(user_program.is_err());
+        }
+        let mut bad = sample.clone();
+        bad.post_registers.insert("x5".into(), json!({"bits":"0".repeat(64)}));
+        let bad = platform.isa().generate_case(&bad).unwrap();
+        assert_eq!(platform.runner.emit_case(&bad).err().unwrap().to_string(), "要求 32 位具体位串");
+        let prepared = platform.runner.emit_case(&case).unwrap();
+        assert!(prepared.assembly.contains("lw t0, 16(t0)"));
+        assert!(prepared.assembly.contains("sw t1, 20(t0)"));
+        assert!(prepared.assembly.contains("lw t1, 20(t0)"));
+        assert!(!prepared.assembly.contains("sscratch"));
+        assert!(prepared.linker.contains("elf32-littleriscv"));
+        assert!(prepared.gcc_flags.contains(&"-march=rv32imac"));
+        assert!(prepared.gcc_flags.contains(&"-mabi=ilp32"));
+        let dir = std::env::temp_dir().join(format!("isarch-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let artifact = build_elf(&prepared, &platform.tools, &dir, None).unwrap();
+        assert_eq!(artifact.symbols["_start"], entry);
+        platform.runner.verify_elf(&artifact, &case).unwrap();
+        let mut bytes = std::fs::read(&artifact.elf).unwrap();
+        assert_eq!(&bytes[..6], b"\x7fELF\x01\x01");
+        bytes[4] = 2;
+        std::fs::write(&artifact.elf, bytes).unwrap();
+        assert!(platform.runner.verify_elf(&artifact, &case).is_err());
+        // GCC 路径和分离工具链都必须生成可核验的 ELF32。
+        let artifact = build_elf(&prepared, &BuildTools::Gcc("riscv64-unknown-elf-gcc".into()), &dir, None).unwrap();
+        platform.runner.verify_elf(&artifact, &case).unwrap();
+        let mut case = case;
+        case.memory_writes.push(crate::isarch::isa::MemoryWrite {
+            address: if name == "ibex" { 0x00110000 } else { 0x80010000 },
+            value: 0x89abcdef_01020304,
+            expected_value: 0xaabbccdd_55667788,
+        });
+        let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+        assert!(assembly.contains(", 0x1020304\n"));
+        assert!(assembly.contains(", 0x89abcdef\n"));
+        assert!(assembly.contains(", 0x55667788\n"));
+        assert!(assembly.contains(", 0xaabbccdd\n"));
+        assert!(assembly.contains("lw t4, 4(t1)"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

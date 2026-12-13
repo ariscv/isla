@@ -320,6 +320,12 @@ impl<B: BV> Default for RV32<B> {
 }
 
 impl<B: BV> Target<B> for RV32<B> {
+    fn sample_isa(&self) -> Option<&dyn crate::isarch::isa::Isa> {
+        use crate::isarch::isa::riscv::Riscv32Isa;
+        static ISA: Riscv32Isa = Riscv32Isa::new();
+        Some(&ISA)
+    }
+
     fn instruction_union(&self) -> &'static str {
         "zinstruction"
     }

@@ -929,7 +929,6 @@ fn isla_main() -> i32 {
             let xlen = detect_xlen(*shared_state, lets);
             let success = match xlen {
                 32 => {
-                    panic!("RV32 solve-state 暂不支持");
                     let mut target = RV32::default();
                     target.pmp_symbolic = model_target.pmp_symbolic;
                     target.platform = model_target.platform;

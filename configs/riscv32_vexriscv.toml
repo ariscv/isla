@@ -1,0 +1,57 @@
+# VexRiscv 简单总线回归平台，使用复位地址起的 16 MiB 共同 RAM。
+includes = ["riscv32_imc.toml"]
+
+[threads]
+base = "0x80010000"
+top = "0x80020000"
+stride = "0x1000"
+
+[symbolic_addrs]
+base = "0x80020000"
+top = "0x80100000"
+stride = "0x10"
+
+[registers.defaults]
+PC = "0x80001000"
+pc_reset_address = "0x80000000"
+
+[symbolic_registers]
+cur_privilege = { allowed = ["Machine"] }
+
+[symbolic_registers.misa]
+pin_mask = "0xffffffff"
+pin_value = "0x40001104"
+
+[const_primops]
+plat_enable_misaligned_access = false
+
+[[memory_regions]]
+name = "vexriscv_sample_ram"
+base = "0x80010000"
+size = "0x00ff0000"
+region_type = "symbolic"
+
+[[pma_regions]]
+name = "vexriscv_ram"
+base = "0x80000000"
+size = "0x01000000"
+attr = "ram"
+atomic = false
+atomic_support = "none"
+reservability = "none"
+misaligned = "alignment_fault"
+
+[platform]
+isa = "riscv32"
+runner = "vexriscv"
+
+[platform.dut]
+name = "VexRiscv"
+executable = "vexriscv/src/test/cpp/regression/obj_dir/VVexRiscv"
+
+[platform.harness]
+reserved = [0x80000000, 0x80010000]
+payload_addr = "0x80001000"
+
+[platform.harness.csr_init]
+misa = "0x40001104"
