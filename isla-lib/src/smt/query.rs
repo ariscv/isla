@@ -1994,7 +1994,7 @@ pub(super) mod tests {
         }
     }
 
-    unsafe fn parse_assertion<'ctx>(ctx: &'ctx Context, input: &CStr) -> Ast<'ctx> {
+    pub(super) unsafe fn parse_assertion<'ctx>(ctx: &'ctx Context, input: &CStr) -> Ast<'ctx> {
         let z3 = ctx.z3_ctx;
         // z3-sys 0.5 将 Z3_ast_vector 的返回类型声明成了 Z3_ast。
         let terms =
