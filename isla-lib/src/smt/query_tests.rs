@@ -642,6 +642,61 @@ fn field_slice_only_delivers_verified_models() {
 }
 
 #[test]
+fn shared_field_choice_requires_a_complete_witness() {
+    if !query::tests::backend_child("smt::query_tests::shared_field_choice_requires_a_complete_witness") {
+        return;
+    }
+    for (reject, conflict) in [(false, false), (true, false), (false, true)] {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let selector = solver.declare_bitvector(8, info);
+        let field = |id, n| Eq(Box::new(Extract(5, 2, Box::new(Var(id)))), Box::new(smtlib::bits64(n, 4)));
+        let choice = field(selector, 7);
+        // 相同用途的输入必须取不同值，首个等值试片无解。公用析取项能同时满足多个子句。
+        for n in 0..4 {
+            let input = solver.declare_bitvector(8, info);
+            let other = solver.declare_bitvector(8, info);
+            solver.assert(field(input, n));
+            solver.assert(Or(Box::new(choice.clone()), Box::new(Bvule(Box::new(Var(input)), Box::new(Var(other))))));
+        }
+        if conflict {
+            // 位域试片不能证明矛盾。两个等价守卫必须相异时，应先在原式上反证。
+            let x = solver.declare_bitvector(8, info);
+            let y = solver.declare_bitvector(8, info);
+            let flag = solver.declare_const(Ty::Bool, info);
+            let guard = |a, b| Or(Box::new(Var(flag)), Box::new(Bvule(Box::new(a), Box::new(b))));
+            let g = guard(Var(x), Var(y));
+            let h = guard(Bvnot(Box::new(Var(y))), Bvnot(Box::new(Var(x))));
+            let extra = solver.declare_const(Ty::Bool, info);
+            solver.assert(Neq(Box::new(g.clone()), Box::new(h.clone())));
+            let both = And(Box::new(g.clone()), Box::new(h.clone()));
+            let neither = And(Box::new(Not(Box::new(g))), Box::new(Not(Box::new(h))));
+            solver.assert(Or(Box::new(Var(extra)), Box::new(Or(Box::new(both), Box::new(neither)))));
+        }
+        let before = z3_timeout::test_query_count();
+        let original = Ast::mk_bool(&ctx, !reject);
+        let result = solver.flat_query(&[], 0, &[], Some(&original), info, query::FlatQueryMode::AllowSlices).unwrap();
+        if conflict {
+            assert!(matches!(result, Some(query::FlatQuery::ProvenUnsat)));
+            assert!(!solver.has_stashed_model());
+            // 同用途等值试片、布尔核和一个守卫等价证明，不再运行额外的位域试片。
+            assert_eq!(z3_timeout::test_query_count() - before, 3);
+            continue;
+        }
+        if reject {
+            assert!(matches!(result, Some(query::FlatQuery::Complete(_))));
+            assert!(!solver.has_stashed_model());
+        } else {
+            assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+            assert_eq!(solver.cached_bool_value(&choice).unwrap(), Some(true));
+        }
+        assert_eq!(solver.check_sat_with(&Not(Box::new(choice)), info), Sat);
+    }
+}
+
+#[test]
 fn large_positive_disjunction_delivers_the_first_verified_slice() {
     in_default_process("large_positive_disjunction_delivers_the_first_verified_slice", || {
         let ctx = Context::new(Config::new());
@@ -3796,6 +3851,33 @@ fn entry_sat_lowering_restores_enum_array_indices_and_values() {
         drop(model);
         assert_eq!(entry_check(&mut solver, &entry_and(wide, entry_eq(alias, label(value_id, 1))), info), Unsat);
     });
+}
+
+#[test]
+fn entry_sat_lowering_expands_reads_over_writes_in_large_queries() {
+    if !query::tests::backend_child("smt::query_tests::entry_sat_lowering_expands_reads_over_writes_in_large_queries") {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for (index, expected) in [(1, Unsat), (2, Sat)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+        let addr = solver.declare_bitvector(8, info);
+        let byte = |value| smtlib::bits64(value, 8);
+        let store = Store(Box::new(Var(array)), Box::new(byte(1)), Box::new(byte(7)));
+        let read = Select(Box::new(store), Box::new(Var(addr)));
+        solver.assert(entry_eq(read.clone(), byte(9)));
+        let xor = entry_xor(&mut solver, info);
+        let target = entry_and(entry_eq(xor, byte(129)), entry_eq(Var(addr), byte(index)));
+        assert_eq!(entry_check(&mut solver, &target, info), expected);
+        if expected == Sat {
+            let mut model = Model::new(&solver);
+            assert_eq!(model.get_exp(&read).unwrap().unwrap_exp(), byte(9));
+            assert_eq!(model.get_exp(&target).unwrap().unwrap_exp(), Bool(true));
+        }
+    }
 }
 
 #[test]

@@ -131,6 +131,26 @@ fn supported(nodes: &[Node], mut flags: Vec<bool>, free: u32) -> Result<Vec<bool
     Ok(flags)
 }
 
+fn assumption_core(
+    probe: &QuerySolver<'_>,
+    assumptions: &[Z3_ast],
+    info: SourceLoc,
+) -> Result<ahash::AHashSet<Z3_ast>, SmtError> {
+    let started = Instant::now();
+    let z3 = probe.ctx.z3_ctx;
+    z3_timeout::assumption_core(z3, probe.z3_solver, assumptions, info).map_err(|error| {
+        z3_timeout::probe_error(
+            SmtOperation::CheckSatAssuming,
+            info,
+            z3,
+            probe.z3_solver,
+            assumptions,
+            started.elapsed(),
+            error,
+        )
+    })
+}
+
 pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     solver: &Solver<'ctx, B>,
     fragment: &SatLoweringFragment<'_>,
@@ -152,7 +172,12 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     let mut nodes = graph(z3, formula.z3_ast)?;
     // 消去等式可能引入比较，也可能消去整片比较。分别在原式与预处理后的
     // 整式上计数，取较大者作为工作量基准。投影与守卫标记都会改变后续计数。
-    let comparison_budget = original_comparisons.max(nodes.iter().filter(|node| node.comparison).count());
+    let original: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.comparison)
+        .map(|n| (n.term, [nodes[n.args[0]].term, nodes[n.args[1]].term]))
+        .collect();
+    let comparison_budget = original_comparisons.max(original.len());
     let mut comparisons = Vec::new();
     // 先在守卫影响位向量值处引入同宽自由值，再寻找外层判定中的共享守卫。
     for project in [true, false] {
@@ -200,11 +225,13 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     let local: Vec<_> = top.args.iter().copied().filter(|&i| !nodes[i].below_guard).collect();
     let used = reachable(&nodes, local.iter().copied())?;
     let local_cost = comparisons.iter().filter(|&&i| used[i]).count();
-    let visible = supported(&nodes, used, free)?;
-    if comparisons.iter().all(|&i| visible[i]) {
+    let visible = supported(&nodes, used.clone(), free)?;
+    let hidden = comparisons.iter().filter(|&&i| !visible[i]).count();
+    let shared = reachable(&nodes, (0..nodes.len()).filter(|&i| nodes[i].guard && visible[i]))?;
+    let shared_local = comparisons.iter().any(|&i| used[i] && shared[i]);
+    if hidden == 0 && !shared_local {
         return Ok(false);
     }
-    let shared = reachable(&nodes, (0..nodes.len()).filter(|&i| nodes[i].guard && visible[i]))?;
     let related = supported(&nodes, shared, free)?;
     let candidates: Vec<_> = nodes
         .iter()
@@ -218,10 +245,6 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         })
         .map(|(_, n)| owned(n.term))
         .collect();
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-
     let query = |term| -> Result<_, SmtError> {
         if stopping() {
             return Err(SmtError::ProgramStopped);
@@ -232,7 +255,42 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         let result = q.check_probe(SmtOperation::CheckSat, info, &[])?;
         Ok((q, result))
     };
-    if local_cost.saturating_mul(candidates.len() + 1) >= comparison_budget {
+    let expensive = local_cost.saturating_mul(candidates.len() + 1) >= comparison_budget;
+    let joint = hidden > comparisons.len() / 2;
+    // 少数可见守卫不一定能决定放宽式。逐项检查成本低、不可见比较占多数时，
+    // 先找跨越可见与不可见输入的成对关系，未证明时仍可独立检查局部前提。
+    if (candidates.is_empty() || (joint && !expensive)) && paired_guards(solver, fragment, &nodes, info)? {
+        return Ok(true);
+    }
+    let check_congruence = || -> Result<bool, SmtError> {
+        let Some(relaxed) = comparison_congruence(ctx, fragment, root, &original)? else {
+            return Ok(false);
+        };
+        Ok(query(relaxed.z3_ast)?.1 == Z3_L_FALSE)
+    };
+    if candidates.is_empty() {
+        return check_congruence();
+    }
+    let check_visible = |reduced: &Ast<'ctx>| -> Result<bool, SmtError> {
+        let mut bindings = Vec::new();
+        for &i in &comparisons {
+            if stopping() {
+                return Err(SmtError::ProgramStopped);
+            }
+            if !visible[i] {
+                let term = nodes[i].term;
+                bindings.push((owned(term), owned(fragment.fresh_const(z3, Z3_get_sort(z3, term))?)));
+            }
+        }
+        let relaxed = reduced.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        Ok(query(relaxed.z3_ast)?.1 == Z3_L_FALSE)
+    };
+    if expensive {
+        // 可见守卫与局部前提复用同一比较时，先在布尔放宽式上寻找需要单独证明的守卫。
+        // 若布尔结构不足以反证，再联合检查可见守卫之间的关系。
+        if joint && !shared_local {
+            return check_visible(&formula);
+        }
         // 反复检查整个局部前提代价过高时，只证明放宽式的不可满足核实际用到的守卫。
         // 至少要有两条带比较的局部前提，才有按守卫区分相关前提的余地。
         if local.iter().filter(|&&i| nodes[i].comparison).nth(1).is_none() {
@@ -252,113 +310,99 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 guards.push(i);
             }
         }
-        // 守卫和非常量比较均被放宽。原式的每个模型都能用对应子式的值填充新变量。
-        for &i in &comparisons {
-            if stopping() {
-                return Err(SmtError::ProgramStopped);
+        if joint || hidden == 0 {
+            abstract_predicates(ctx, fragment, &nodes, &mut bindings)?;
+        } else {
+            // 守卫和非常量比较均被放宽。原式的每个模型都能用对应子式的值填充新变量。
+            for &i in &comparisons {
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                let term = nodes[i].term;
+                bindings.push((owned(term), owned(fragment.fresh_const(z3, Z3_get_sort(z3, term))?)));
             }
-            let term = nodes[i].term;
-            bindings.push((owned(term), owned(fragment.fresh_const(z3, Z3_get_sort(z3, term))?)));
         }
         let relaxed = formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
         // 只有提取假设核需要 Z3 的原生接口。核内各守卫的反证仍由所选后端执行。
         let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
-        if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
-            return Ok(false);
-        }
-        let started = Instant::now();
-        let core = z3_timeout::assumption_core(z3, probe.z3_solver, &assumptions, info).map_err(|error| {
-            z3_timeout::probe_error(
-                SmtOperation::CheckSatAssuming,
-                info,
-                z3,
-                probe.z3_solver,
-                &assumptions,
-                started.elapsed(),
-                error,
-            )
-        })?;
-        let required: Vec<_> =
-            guards.into_iter().zip(assumptions).filter_map(|(i, atom)| core.contains(&atom).then_some(i)).collect();
-        assert_eq!(required.len(), core.len(), "不可满足核只能包含本次的守卫假设");
-        drop(probe);
-        // 全部守卫共享的输入不能区分局部前提。先选公共比较和共用局部输入的比较，
-        // 再补充只涉及已选输入及公共符号的其他前提。丢掉合取项只会削弱前提。
-        let mut common = vec![true; nodes.len()];
-        for &i in &required {
-            let used = reachable(&nodes, std::iter::once(i))?;
-            for (same, used) in common.iter_mut().zip(used) {
-                *same &= used;
-            }
-        }
-        let general = supported(&nodes, (0..nodes.len()).map(|i| common[i] || !related[i]).collect(), free)?;
-        // 仅在本次核内复用已证矛盾。完整的声明身份保留提取范围等参数，
-        // 局部自由常量按排序和首次出现次序编号，不能合并同一问题里的不同常量。
-        #[derive(Hash, PartialEq, Eq)]
-        enum Shape {
-            Local(Z3_sort, usize),
-            Fixed(Z3_ast),
-            App(Z3_func_decl, Vec<usize>),
-        }
-        let mut shapes = ahash::AHashMap::new();
-        let mut proven = ahash::AHashSet::new();
         let mut cost = 0usize;
-        for i in required {
-            let used = reachable(&nodes, std::iter::once(i))?;
-            let separate = supported(&nodes, (0..nodes.len()).map(|j| general[j] || !used[j]).collect(), free)?;
-            let mut facts: Vec<_> =
-                local.iter().copied().filter(|&j| nodes[j].comparison && (general[j] || !separate[j])).collect();
-            let active = reachable(&nodes, facts.iter().copied().chain(std::iter::once(i)))?;
-            let relevant = supported(&nodes, (0..nodes.len()).map(|j| general[j] || active[j]).collect(), free)?;
-            facts.extend(local.iter().copied().filter(|&j| !nodes[j].comparison && relevant[j]));
-            let included = reachable(&nodes, facts.iter().copied().chain(std::iter::once(i)))?;
-            let mut numbers = ahash::AHashMap::new();
-            let mut ids = vec![0; nodes.len()];
-            for (j, node) in nodes.iter().enumerate() {
-                if !included[j] {
+        'cores: loop {
+            if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
+                break;
+            }
+            let core = assumption_core(&probe, &assumptions, info)?;
+            let required: Vec<_> = guards
+                .iter()
+                .copied()
+                .zip(assumptions.iter().copied())
+                .filter_map(|(i, atom)| core.contains(&atom).then_some(i))
+                .collect();
+            assert_eq!(required.len(), core.len(), "不可满足核只能包含本次的守卫假设");
+            // 核可同时包含多组守卫。一组共用的输入未必出现在另一组里，不宜据此
+            // 把整组前提重复装入每个局部问题。按共享输入关联前提会产生平方次配对，
+            // 超过核大小时将它当作公共输入。只丢弃合取项，仍须反证每个必要守卫。
+            let mut uses = vec![0usize; nodes.len()];
+            for &i in &required {
+                let used = reachable(&nodes, std::iter::once(i))?;
+                for (count, used) in uses.iter_mut().zip(used) {
+                    *count += usize::from(used);
+                }
+            }
+            let general = supported(
+                &nodes,
+                uses.into_iter()
+                    .zip(&related)
+                    .map(|(n, related)| !related || n == required.len() || n.saturating_mul(n) > required.len())
+                    .collect(),
+                free,
+            )?;
+            let mut shapes = ahash::AHashMap::new();
+            let mut proven = ahash::AHashSet::new();
+            for i in required {
+                let used = reachable(&nodes, std::iter::once(i))?;
+                let separate = supported(&nodes, (0..nodes.len()).map(|j| general[j] || !used[j]).collect(), free)?;
+                let mut facts: Vec<_> =
+                    local.iter().copied().filter(|&j| nodes[j].comparison && (general[j] || !separate[j])).collect();
+                let active = reachable(&nodes, facts.iter().copied().chain(std::iter::once(i)))?;
+                let relevant = supported(&nodes, (0..nodes.len()).map(|j| general[j] || active[j]).collect(), free)?;
+                facts.extend(local.iter().copied().filter(|&j| !nodes[j].comparison && relevant[j]));
+                let included = reachable(&nodes, facts.iter().copied().chain(std::iter::once(i)))?;
+                let ids = shape_ids(z3, &nodes, &included, &general, &mut shapes)?;
+                let mut premises: Vec<_> = facts.iter().map(|&j| ids[j]).collect();
+                premises.sort_unstable();
+                let key = (ids[i], premises);
+                if proven.contains(&key) {
                     continue;
                 }
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
+                cost = cost.saturating_add(comparisons.iter().filter(|&&j| active[j]).count());
+                if cost >= comparison_budget {
+                    return Ok(false);
                 }
-                let shape = if node.kind == free && node.args.is_empty() && !general[j] {
-                    let sort = Z3_get_sort(z3, node.term);
-                    let index = numbers.entry(sort).or_insert(0);
-                    *index += 1;
-                    Shape::Local(sort, *index)
-                } else if node.args.is_empty() {
-                    Shape::Fixed(node.term)
-                } else {
-                    let decl = Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, node.term));
-                    let mut args: Vec<_> = node.args.iter().map(|&k| ids[k]).collect();
-                    if node.kind == decl_kind::AND || node.kind == decl_kind::OR || node.kind == decl_kind::EQ {
-                        args.sort_unstable();
+                let mut terms: Vec<_> = facts.iter().map(|&j| nodes[j].term).collect();
+                let opposite = owned(nodes[i].term).mk_not();
+                terms.push(opposite.z3_ast);
+                let premise = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
+                if query(premise.z3_ast)?.1 != Z3_L_FALSE {
+                    // 反例只说明当前局部前提不足。撤回这一项正假设，不把它的否定加入公式。
+                    // 核外仍有候选时才重新取核，全部尝试共享同一比较预算和查询截止时间。
+                    if core.len() == assumptions.len() {
+                        break 'cores;
                     }
-                    Shape::App(decl, args)
-                };
-                let next = shapes.len();
-                ids[j] = *shapes.entry(shape).or_insert(next);
+                    let index = guards.iter().position(|&guard| guard == i).unwrap();
+                    guards.remove(index);
+                    assumptions.remove(index);
+                    continue 'cores;
+                }
+                proven.insert(key);
             }
-            let mut premises: Vec<_> = facts.iter().map(|&j| ids[j]).collect();
-            premises.sort_unstable();
-            let key = (ids[i], premises);
-            if proven.contains(&key) {
-                continue;
-            }
-            cost = cost.saturating_add(comparisons.iter().filter(|&&j| active[j]).count());
-            if cost >= comparison_budget {
-                return Ok(false);
-            }
-            let mut terms: Vec<_> = facts.iter().map(|&j| nodes[j].term).collect();
-            let opposite = owned(nodes[i].term).mk_not();
-            terms.push(opposite.z3_ast);
-            let premise = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
-            if query(premise.z3_ast)?.1 != Z3_L_FALSE {
-                return Ok(false);
-            }
-            proven.insert(key);
+            return Ok(true);
         }
-        return Ok(true);
+        // 逐个守卫未能证明时，它们之间仍可能存在足够强的关系。此处不保留任何猜测。
+        drop(probe);
+        return if joint { check_visible(&formula) } else { Ok(false) };
+    }
+    if hidden == 0 {
+        return Ok(false);
     }
     let terms: Vec<_> = local.iter().map(|&i| nodes[i].term).collect();
     let premise = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
@@ -402,17 +446,311 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         }
     }
     drop(base);
-    if bindings.is_empty() {
-        return Ok(false);
-    }
-    let reduced = formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
-    bindings.clear();
-    for i in comparisons {
-        if !visible[i] {
-            let term = nodes[i].term;
-            bindings.push((owned(term), owned(fragment.fresh_const(z3, Z3_get_sort(z3, term))?)));
+    if !bindings.is_empty() {
+        let reduced = formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        if check_visible(&reduced)? {
+            return Ok(true);
         }
     }
-    let relaxed = reduced.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
-    Ok(query(relaxed.z3_ast)?.1 == Z3_L_FALSE)
+    // 固定部分守卫仍可能丢失跨层关系。不可见比较占多数且未证成时，
+    // 从投影前的原式独立进行同余反证，不带入任何局部绑定。
+    if joint {
+        check_congruence()
+    } else {
+        Ok(false)
+    }
+}
+
+// 仅在本次核内复用已证矛盾。完整的声明身份保留提取范围等参数，
+// 局部自由常量按排序和首次出现次序编号，不能合并同一问题里的不同常量。
+#[derive(Hash, PartialEq, Eq)]
+enum Shape {
+    Local(Z3_sort, usize),
+    Fixed(Z3_ast),
+    App(Z3_func_decl, Vec<usize>),
+}
+
+unsafe fn shape_ids(
+    z3: Z3_context,
+    nodes: &[Node],
+    included: &[bool],
+    general: &[bool],
+    shapes: &mut ahash::AHashMap<Shape, usize>,
+) -> Result<Vec<usize>, SmtError> {
+    let free = decl_kind::UNINTERPRETED;
+    let mut numbers = ahash::AHashMap::new();
+    let mut ids = vec![0; nodes.len()];
+    for (j, node) in nodes.iter().enumerate() {
+        if !included[j] {
+            continue;
+        }
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        let shape = if node.kind == free && node.args.is_empty() && !general[j] {
+            let sort = Z3_get_sort(z3, node.term);
+            let index = numbers.entry(sort).or_insert(0);
+            *index += 1;
+            Shape::Local(sort, *index)
+        } else if node.args.is_empty() {
+            Shape::Fixed(node.term)
+        } else {
+            let decl = Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, node.term));
+            let mut args: Vec<_> = node.args.iter().map(|&k| ids[k]).collect();
+            if node.kind == decl_kind::AND || node.kind == decl_kind::OR || node.kind == decl_kind::EQ {
+                args.sort_unstable();
+            }
+            Shape::App(decl, args)
+        };
+        let next = shapes.len();
+        ids[j] = *shapes.entry(shape).or_insert(next);
+    }
+
+    Ok(ids)
+}
+
+unsafe fn abstract_predicates<'ctx>(
+    ctx: &'ctx Context,
+    fragment: &SatLoweringFragment<'_>,
+    nodes: &[Node],
+    bindings: &mut Vec<(Ast<'ctx>, Ast<'ctx>)>,
+) -> Result<(), SmtError> {
+    let z3 = ctx.z3_ctx;
+    let owned = |term| witness_shadow::owned_ast(ctx, term);
+    // 将每个接收非布尔参数的布尔项换成独立命题。整式和所有引理同时替换，
+    // 共享项始终对应同一命题，原模型给这些命题赋原项真值即可满足放宽式。
+    for n in nodes {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        let sort = Z3_get_sort(z3, n.term);
+        if rewrite::sort_kind_raw(z3, sort) == SortKind::Bool as u32
+            && n.args
+                .iter()
+                .any(|&j| rewrite::sort_kind_raw(z3, Z3_get_sort(z3, nodes[j].term)) != SortKind::Bool as u32)
+        {
+            bindings.push((owned(n.term), owned(fragment.fresh_const(z3, sort)?)));
+        }
+    }
+    Ok(())
+}
+
+// 两个守卫可在同一前驱下等价，即使局部前提不能单独决定任一守卫的真值。
+// 同输入和共享子项只用来猜测等式。先在布尔放宽式上提取假设核，再逐条证明。
+unsafe fn paired_guards<'ctx, B: BV>(
+    solver: &Solver<'ctx, B>,
+    fragment: &SatLoweringFragment<'_>,
+    nodes: &[Node],
+    info: SourceLoc,
+) -> Result<bool, SmtError> {
+    let ctx = solver.ctx;
+    let z3 = ctx.z3_ctx;
+    let owned = |term| witness_shadow::owned_ast(ctx, term);
+    let mut inputs = vec![Vec::new(); nodes.len()];
+    let mut groups = ahash::AHashMap::new();
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        if n.below_guard {
+            continue;
+        }
+        if n.kind == decl_kind::UNINTERPRETED {
+            inputs[i].push(i);
+        } else {
+            let mut symbols: Vec<_> = n.args.iter().flat_map(|&j| inputs[j].iter().copied()).collect();
+            symbols.sort_unstable();
+            symbols.dedup();
+            inputs[i] = symbols;
+        }
+        if n.comparison && (n.positive || n.negative) && (n.kind == decl_kind::OR || n.kind == decl_kind::ITE) {
+            let group = *groups.entry(inputs[i].clone()).or_insert_with(|| {
+                members.push(Vec::new());
+                members.len() - 1
+            });
+            members[group].push(i);
+        }
+    }
+    // 共用输入涉及的组越少，越能区分同一合取中的前驱。可见性不影响前驱下的等价关系。
+    // 排除本组以免把待证明的等式一侧选作前驱。选择只用于猜测，每条核内蕴含都须反证。
+    let mut counts = vec![0usize; nodes.len()];
+    for symbols in groups.keys() {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        for &sym in symbols {
+            counts[sym] += 1;
+        }
+    }
+    let mut predecessors = vec![None; members.len()];
+    let mut scores = vec![usize::MAX; members.len()];
+    for n in nodes.iter().filter(|n| n.kind == decl_kind::AND) {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        for &j in &n.args {
+            if nodes[j].kind != decl_kind::NOT {
+                continue;
+            }
+            let i = nodes[j].args[0];
+            if !nodes[i].guard {
+                continue;
+            }
+            let group = groups[&inputs[i]];
+            for &p in &n.args {
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                if !nodes[p].guard || inputs[p] == inputs[i] {
+                    continue;
+                }
+                for &x in &inputs[p] {
+                    if counts[x] < scores[group] && inputs[i].binary_search(&x).is_ok() {
+                        scores[group] = counts[x];
+                        predecessors[group] = Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let mut lemmas = Vec::new();
+    let mut pairs = Vec::new();
+    for (group, indices) in members.iter().enumerate() {
+        if !indices.iter().any(|&i| nodes[i].guard) {
+            continue;
+        }
+        for (k, &i) in indices.iter().enumerate() {
+            for &j in &indices[..k] {
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                if !nodes[i].args.iter().any(|x| nodes[j].args.contains(x)) {
+                    continue;
+                }
+                let eq = owned(nodes[i].term).mk_eq(&owned(nodes[j].term));
+                let condition = predecessors[group];
+                let lemma = match condition {
+                    Some(p) => owned(nodes[p].term).mk_not().mk_or(&eq),
+                    None => eq,
+                };
+                pairs.push((i, j, condition));
+                lemmas.push(lemma);
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(false);
+    }
+    let mut bindings = Vec::new();
+    abstract_predicates(ctx, fragment, nodes, &mut bindings)?;
+    let mut terms = vec![nodes.last().unwrap().term];
+    let mut assumptions = Vec::new();
+    let mut clauses = Vec::new();
+    for lemma in &lemmas {
+        let atom = owned(fragment.fresh_const(z3, Z3_mk_bool_sort(z3))?);
+        let clause = atom.mk_not().mk_or(lemma);
+        assumptions.push(atom.z3_ast);
+        terms.push(clause.z3_ast);
+        clauses.push(clause);
+    }
+    let relaxed = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()))
+        .substitute_bindings(&bindings)
+        .ok_or(SmtError::ProgramStopped)?;
+    let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
+    if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
+        return Ok(false);
+    }
+    let core = assumption_core(&probe, &assumptions, info)?;
+    drop(probe);
+    let mut shapes = ahash::AHashMap::new();
+    let mut proven = ahash::AHashSet::new();
+    // 只复用包含前驱和等式两端的完整反证。前驱仅出现在蕴含内部，不加入全局前提。
+    let mut checked = 0;
+    let fixed = vec![false; nodes.len()];
+    for ((i, j, condition), (lemma, atom)) in pairs.into_iter().zip(lemmas.iter().zip(assumptions)) {
+        if !core.contains(&atom) {
+            continue;
+        }
+        checked += 1;
+        let included = reachable(nodes, [i, j].into_iter().chain(condition))?;
+        let ids = shape_ids(z3, nodes, &included, &fixed, &mut shapes)?;
+        let key = (ids[i].min(ids[j]), ids[i].max(ids[j]), condition.map(|p| ids[p]));
+        if proven.contains(&key) {
+            continue;
+        }
+        let query =
+            QuerySolver::lowered(ctx, fragment.ackermann_pairs, SMT_CONFIG.get().unwrap().backend, solver.seed.value());
+        Z3_solver_assert(z3, query.z3_solver, lemma.mk_not().z3_ast);
+        if query.check_probe(SmtOperation::CheckSat, info, &[])? != Z3_L_FALSE {
+            return Ok(false);
+        }
+        proven.insert(key);
+    }
+    assert_eq!(checked, core.len(), "不可满足核只能包含本次的等价假设");
+    Ok(true)
+}
+
+// 保留跨层条件值，只放宽两侧都反复出现的比较。例：以命题 p、q 代替
+// x <= a、y <= a 时，保留 x = y ⇒ p = q。每个原模型均可用原比较结果扩展。
+unsafe fn comparison_congruence<'ctx>(
+    ctx: &'ctx Context,
+    fragment: &SatLoweringFragment<'_>,
+    root: &Ast<'ctx>,
+    comparisons: &[(Z3_ast, [Z3_ast; 2])],
+) -> Result<Option<Ast<'ctx>>, SmtError> {
+    let z3 = ctx.z3_ctx;
+    let owned = |term| witness_shadow::owned_ast(ctx, term);
+    let mut uses = ahash::AHashMap::new();
+    for (_, args) in comparisons {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        for arg in args {
+            *uses.entry(*arg).or_insert(0usize) += 1;
+        }
+    }
+    let mut groups = ahash::AHashMap::<_, Vec<(Z3_ast, usize)>>::new();
+    let mut bindings: Vec<(Ast<'ctx>, Ast<'ctx>)> = Vec::new();
+    let mut clauses = Vec::new();
+    let mut cost = 0usize;
+    let mut saved = 0usize;
+    for &(term, args) in comparisons {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        // 把使用次数较多的一侧作为自变量，另一侧及其位置共同确定比较族。
+        let side = usize::from(uses[&args[0]] < uses[&args[1]]);
+        let fixed = args[1 - side];
+        if uses[&fixed] < 2 {
+            continue;
+        }
+        let varying = args[side];
+        let group = groups.entry((side, fixed)).or_default();
+        let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, varying)) as usize;
+        // 用移去的比较位数限制同余子句的成对展开，只约束这次反证的试探开销。
+        saved = saved.saturating_add(width);
+        cost = cost.saturating_add(group.len());
+        if cost >= saved {
+            return Ok(None);
+        }
+        let atom = owned(fragment.fresh_const(z3, Z3_mk_bool_sort(z3))?);
+        for &(other, index) in group.iter() {
+            if stopping() {
+                return Err(SmtError::ProgramStopped);
+            }
+            let equal = owned(varying).mk_eq(&owned(other));
+            let agree = atom.mk_eq(&bindings[index].1);
+            clauses.push(equal.mk_not().mk_or(&agree));
+        }
+        group.push((varying, bindings.len()));
+        bindings.push((owned(term), atom));
+    }
+    if clauses.is_empty() || saved <= comparisons.len() {
+        return Ok(None);
+    }
+    let mut terms = vec![root.z3_ast];
+    terms.extend(clauses.iter().map(|a| a.z3_ast));
+    let formula = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
+    Ok(Some(formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?))
 }
