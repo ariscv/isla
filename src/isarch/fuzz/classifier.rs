@@ -403,6 +403,13 @@ pub fn run<B: BV>(
         }
     };
     if let Some((temporary_path, _, enumerations, _, _)) = &mut generated_initial_corpus {
+        // 枚举阶段只有单个见证。仅新生成的语料在第一次认证时补齐非确定集合，外部语料必须原样复核。
+        for (sample, row) in corpus.iter_mut().zip(&corpus_rows) {
+            let row = row.as_ref().expect("初始 corpus 的全部样本必须经认证接纳");
+            if let Some(names) = row["sample"]["checks"].get("nondeterministic_registers") {
+                sample.checks.nondeterministic_registers = serde_json::from_value(names.clone()).unwrap();
+            }
+        }
         let class_ids = canonicalize_generated_class_ids(&mut corpus, &corpus_rows, &options.scenario);
         write_lines(temporary_path, &corpus);
         canonicalize_enumeration_class_ids(enumerations, &class_ids);

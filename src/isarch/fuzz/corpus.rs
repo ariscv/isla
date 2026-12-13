@@ -17,6 +17,22 @@ pub(super) fn incompatible(detail: impl std::fmt::Display) -> String {
     format!("语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：{detail}")
 }
 
+/// 两次求解可以选择不同见证。仅对齐双方都已登记且实际存在的后态值，保留其余字段供严格比较。
+pub(super) fn align_nondeterministic_registers(sample: &mut Value, certified: &Value) -> bool {
+    let names = &certified["checks"]["nondeterministic_registers"];
+    if sample["checks"]["nondeterministic_registers"] != *names {
+        return false;
+    }
+    if let Some(names) = names.as_array() {
+        for name in names {
+            let name = name.as_str().expect("认证的寄存器名必须是字符串");
+            let Some(value) = sample["post_registers"].get_mut(name) else { return false };
+            value.clone_from(certified["post_registers"].get(name).expect("认证的非确定寄存器必须有后态"));
+        }
+    }
+    true
+}
+
 // 样本 v1 的寄存器值是 JSON，外层反序列化无法校验 IR 内的结构体字段。
 fn value_shape<B: BV>(value: &Value, current: Option<&Val<B>>, shared: &SharedState<B>) -> bool {
     if let Some(Val::Guarded(_, choices)) = current {
@@ -171,7 +187,10 @@ impl Directory {
             if row["guard_unique"] != true || row["post_unique"] != true {
                 return Err(invalid("的守卫或后态不唯一"));
             }
-            let expected = serde_json::to_value(input).unwrap();
+            let mut expected = serde_json::to_value(input).unwrap();
+            if !align_nondeterministic_registers(&mut expected, &row["sample"]) {
+                return Err(invalid("的非确定寄存器集合改变或缺少后态"));
+            }
             for field in [
                 "terminal",
                 "result",

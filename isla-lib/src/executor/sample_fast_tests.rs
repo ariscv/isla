@@ -29,6 +29,8 @@ fn fast_facts_skip_only_proven_queries() {
     let actual = path.classify(&mut solver, &shared, &sample, &[], 1, &facts, |_, _| Ok(())).unwrap().unwrap();
     let timing = profile::take();
     assert_eq!(solver.trace().to_vec().len(), trace_len, "快档查询不得改动原路径定义或断言");
+    assert!(actual.sample.checks.nondeterministic_registers.is_empty());
+    assert!(!timing.contains_key("post_unique"));
     assert!(!timing.contains_key("guard_unique"));
     assert!(!timing.contains_key("recheck_bind"));
     let expected = path.judge(&mut solver, &shared, &sample, &[], 1, |_, _| Ok(())).unwrap().unwrap();

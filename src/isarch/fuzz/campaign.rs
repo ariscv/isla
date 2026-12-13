@@ -913,6 +913,9 @@ pub(super) fn run<B: BV>(
                             let started = Instant::now();
                             let Some(certified) = until_program_stop(classify(&sample, true), "fuzz 认证判定失败") else { break; };
                             preparation.certify_seconds += started.elapsed().as_secs_f64();
+                            if let (Some(fast), Some(proof)) = (&mut judged, &certified) {
+                                assert!(corpus::align_nondeterministic_registers(&mut fast["sample"], &proof["sample"]), "快档与认证档结果不同");
+                            }
                             assert_eq!(judged, certified, "快档与认证档结果不同");
                             certified
                         };

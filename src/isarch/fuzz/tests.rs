@@ -169,6 +169,39 @@ fn p1b_path_aliases_start_at_one() {
 }
 
 #[test]
+fn 快档与认证档仅对齐同名非确定寄存器的见证() {
+    let mut fast = json!({"checks":{"nondeterministic_registers":["x4"]},"post_registers":{"x3":42,"x4":1}});
+    let certified = json!({"checks":{"nondeterministic_registers":["x4"]},"post_registers":{"x3":43,"x4":2}});
+    assert!(super::corpus::align_nondeterministic_registers(&mut fast, &certified));
+    assert_eq!(fast["post_registers"], json!({"x3":42,"x4":2}));
+    fast["checks"]["nondeterministic_registers"] = json!(["x3"]);
+    assert!(!super::corpus::align_nondeterministic_registers(&mut fast, &certified));
+}
+
+#[test]
+fn reconfirm_仅允许登记一致的非确定寄存器取不同值() {
+    let mut sample = example_sample();
+    sample.post_registers.insert("a".into(), json!({"bool":false}));
+    sample.post_registers.insert("b".into(), json!({"bool":true}));
+    sample.checks.nondeterministic_registers.insert("a".into());
+    let output = std::env::temp_dir().join(format!("reconfirm-registers-{}", std::process::id()));
+    std::fs::create_dir_all(&output).unwrap();
+    let mut row =
+        json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":sample});
+    row["sample"]["post_registers"]["a"] = json!({"bool":true});
+    let check =
+        |row| super::corpus::Directory::reconfirm("场景", std::slice::from_ref(&sample), &[Some(row)], &output, None);
+    check(row.clone()).unwrap();
+    let mut wrong = row.clone();
+    wrong["sample"]["post_registers"]["b"] = json!({"bool":false});
+    assert!(check(wrong).is_err());
+    row["sample"]["checks"]["nondeterministic_registers"] = json!([]);
+    row["sample"]["post_registers"]["a"] = json!({"bool":false});
+    assert!(check(row).is_err());
+    std::fs::remove_dir_all(output).unwrap();
+}
+
+#[test]
 fn reconfirm_rejects_changed_path_and_state() {
     let sample = example_sample();
     let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm");

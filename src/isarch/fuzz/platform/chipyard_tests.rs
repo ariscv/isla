@@ -55,6 +55,52 @@ fn addi() -> Sample {
 }
 
 #[test]
+fn chipyard_跳过非确定写回并拒绝非确定落点() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = addi();
+    sample.post_registers.insert("x4".into(), json!({"bits":format!("{:064b}", 99)}));
+    sample.checks.written_registers.insert("x4".into());
+    sample.checks.nondeterministic_registers.insert("x4".into());
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(assembly.contains("    ld t1, 24(t0)\n    li t2, 0x2a\n    bne t1, t2, fail_rd"));
+    assert!(!assembly.contains("    ld t1, 32(t0)\n    li t2, 0x63"));
+    assert!(assembly.contains("bne t3, t4, fail_memory"));
+    let output = std::env::temp_dir().join(format!("chipyard-pc-{}", std::process::id()));
+    for (index, name) in ["PC", "nextPC", "cur_privilege"].into_iter().enumerate() {
+        let mut invalid = sample.clone();
+        invalid.checks.nondeterministic_registers.insert(name.into());
+        assert_eq!(
+            platform.isa().generate_case(&invalid).unwrap_err(),
+            CaseGenerationError::UnobservableState(name.into())
+        );
+        let result = platform.run_case(&output, index, &invalid, &AtomicBool::new(false), &FeedbackSelection::None);
+        assert_eq!(result.observation.bucket, "unreplayable");
+    }
+    std::fs::remove_dir_all(output).unwrap();
+}
+
+#[test]
+fn chipyard_非确定寄存器不影响异常原因和地址取证() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = user_instruction(0x0000c183, "lbu x3, 0(x1)");
+    sample.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}",0x80100000u64)}));
+    sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+        "tuple#%bv64_%union zExceptionType0":{"bits":format!("{:064b}",0x80100000u64)},
+        "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Load_Access_Fault","value":{"unit":true}}
+    }}});
+    sample.post_registers.insert("x4".into(), json!({"bits":format!("{:064b}",99)}));
+    sample.checks.preserved_registers.insert("x4".into());
+    sample.checks.nondeterministic_registers.insert("x4".into());
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(!assembly.contains("    ld t1, 32(t0)\n    li t2, 0x63"));
+    assert!(assembly.contains("    li t1, 5\n    xor a2, s0, t1"));
+    assert!(assembly.contains("    li t1, 0x80100000\n    xor t1, t1, s1"));
+    assert!(assembly.contains("    bnez t1, fail_tval"));
+}
+
+#[test]
 fn chipyard_user_entry_covers_dram_with_30_bit_pmpaddr() {
     let platform = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
     let mut sample = addi();

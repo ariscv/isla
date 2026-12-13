@@ -774,7 +774,9 @@ pub(in crate::isarch::fuzz) fn prepare(
         let mut vector_checks = String::new();
         let mut vector_dump = false;
         for name in expected.written_registers.union(&expected.preserved_registers) {
-            if matches!(name.as_str(), "PC" | "nextPC" | "cur_privilege" | "x0") {
+            if expected.nondeterministic_registers.contains(name)
+                || matches!(name.as_str(), "PC" | "nextPC" | "cur_privilege" | "x0")
+            {
                 continue;
             }
             let written = expected.written_registers.contains(name);

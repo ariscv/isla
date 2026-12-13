@@ -162,6 +162,9 @@ pub struct ExpectedStateChecks {
     pub written_registers: BTreeSet<String>,
     pub preserved_registers: BTreeSet<String>,
     pub written_memory: BTreeSet<u64>,
+    /// 固定前态后仍有多个合法取值。写守卫照常认证，具体值只作见证。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nondeterministic_registers: BTreeSet<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -651,10 +654,11 @@ impl<B: BV> SamplePath<B> {
         let timing = profile::Span::new("rollback");
         solver.rollback_transaction(tx);
         drop(timing);
-        let judged = outcome?;
-        if let Some(judged) = &judged {
-            match self.check(solver, shared, &judged.sample)? {
-                Some(true) => (),
+        let mut judged = outcome?;
+        if let Some(judged) = &mut judged {
+            let mut nondeterministic = BTreeSet::new();
+            match self.check_post(solver, shared, &judged.sample, &mut nondeterministic)? {
+                Some(true) => judged.sample.checks.nondeterministic_registers = nondeterministic,
                 Some(false) => {
                     return Err(ExecError::Type("后态不唯一：同一前态存在不同结果或后态".into(), SourceLoc::unknown()))
                 }
@@ -670,6 +674,18 @@ impl<B: BV> SamplePath<B> {
         shared: &SharedState<B>,
         sample: &Sample,
     ) -> Result<Option<bool>, ExecError> {
+        let mut nondeterministic = BTreeSet::new();
+        let checked = self.check_post(solver, shared, sample, &mut nondeterministic)?;
+        Ok(checked.map(|valid| valid && nondeterministic == sample.checks.nondeterministic_registers))
+    }
+
+    fn check_post(
+        &self,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        sample: &Sample,
+        nondeterministic: &mut BTreeSet<String>,
+    ) -> Result<Option<bool>, ExecError> {
         assert_eq!(solver.transaction_depth(), 0, "成员检查必须在路径结束后运行");
         let tx = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
         let outcome = (|| {
@@ -682,8 +698,8 @@ impl<B: BV> SamplePath<B> {
             let timing = profile::Span::new("post_prepare");
             let accesses = self.accesses();
             let mut checks = Vec::new();
-            checks.push(Exp::Bool(self.terminal == sample.terminal));
-            checks.push(equal(&self.result, &sample.result, shared, solver)?);
+            checks.push((None, Exp::Bool(self.terminal == sample.terminal)));
+            checks.push((None, equal(&self.result, &sample.result, shared, solver)?));
             let ExpectedStateChecks { written_registers, preserved_registers, .. } = &sample.checks;
             if written_registers
                 .iter()
@@ -697,13 +713,14 @@ impl<B: BV> SamplePath<B> {
                 if preserved_registers.contains(name) != (!written && self.pre.contains_key(name)) {
                     return Ok(Some(false));
                 }
-                checks.push(if written { guard.clone() } else { Exp::Not(Box::new(guard.clone())).eval() });
+                checks.push((None, if written { guard.clone() } else { Exp::Not(Box::new(guard.clone())).eval() }));
             }
             for (name, value) in &sample.post_registers {
                 if self.pre.get(name) == self.post.get(name) && sample.pre_registers.get(name) == Some(value) {
                     continue;
                 }
-                checks.push(equal(self.post.get(name).expect("路径缺少样本后置寄存器"), value, shared, solver)?);
+                let condition = equal(self.post.get(name).expect("路径缺少样本后置寄存器"), value, shared, solver)?;
+                checks.push((Some(name), condition));
             }
             for cell in &sample.post_memory {
                 let byte = cell.value.expect("后置内存必须具体");
@@ -717,9 +734,12 @@ impl<B: BV> SamplePath<B> {
                     seen = Exp::Or(Box::new(seen), Box::new(hit.clone()));
                     final_value = Exp::Ite(Box::new(hit), Box::new(value.clone()), Box::new(final_value));
                 }
-                checks.push(Exp::And(
-                    Box::new(seen),
-                    Box::new(Exp::Eq(Box::new(final_value), Box::new(Exp::Bits64(B64::new(byte as u64, 8))))),
+                checks.push((
+                    None,
+                    Exp::And(
+                        Box::new(seen),
+                        Box::new(Exp::Eq(Box::new(final_value), Box::new(Exp::Bits64(B64::new(byte as u64, 8))))),
+                    ),
                 ));
             }
             // 后置足迹也必须相等；额外触碰样本之外的字节不能被漏报为一致。
@@ -730,26 +750,29 @@ impl<B: BV> SamplePath<B> {
                         Box::new(Exp::Eq(Box::new(address.clone()), Box::new(Exp::Bits64(B64::new(cell.address, 64))))),
                     )
                 });
-                checks.push(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(covered)));
+                checks.push((None, Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(covered))));
             }
             drop(timing);
-            for condition in checks {
+            for (register, condition) in checks {
                 if let Exp::Bool(known) = condition {
-                    if known {
-                        continue;
-                    } else {
+                    if !known {
                         return Ok(Some(false));
                     }
+                    continue;
                 }
                 let timing = profile::Span::new("post_unique");
-                let result = solver.check_sat_with(&Exp::Not(Box::new(condition)), SourceLoc::unknown());
+                // 外部样本的登记不可信。只有见证本身可达，取反可满足才证明存在两个值。
+                // judge 的见证来自当前路径的求解模型，尚无登记，无需重复查询。
+                if register.is_some_and(|name| sample.checks.nondeterministic_registers.contains(name))
+                    && !solver.check_sat_with(&condition, SourceLoc::unknown()).is_sat()?
+                {
+                    return Ok(Some(false));
+                }
+                let different = solver.check_sat_with(&Exp::Not(Box::new(condition)), SourceLoc::unknown()).is_sat()?;
                 drop(timing);
-                match result {
-                    // 后态取反查询保持原有逐字段顺序。
-                    SmtResult::Unsat => (),
-                    SmtResult::Sat => return Ok(Some(false)),
-                    SmtResult::Unproven(error) => return Err(ExecError::Unproven(error)),
-                    SmtResult::Error(error) => return Err(ExecError::Smt(error)),
+                if different {
+                    let Some(name) = register else { return Ok(Some(false)) };
+                    nondeterministic.insert(name.clone());
                 }
             }
             Ok(Some(true))
@@ -830,6 +853,7 @@ pub struct JudgedSample {
     pub guard_vector: String,
     pub guard_assignment: BTreeMap<String, bool>,
     pub guard_unique: bool,
+    /// 除显式登记的非确定寄存器值外，所有待核对的后态均已证明唯一。
     pub post_unique: bool,
     pub sample: Sample,
 }
@@ -1268,6 +1292,65 @@ mod tests {
             single_arm_reads: Vec::new().into(),
             memory_reads: Vec::new().into(),
         }
+    }
+
+    #[test]
+    fn samples_judge_仅标记自由寄存器并严格核对其余后态() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let loc = SourceLoc::unknown();
+        let free = solver.declare_bitvector(8, loc);
+        let written = solver.declare_const(crate::smt::smtlib::Ty::Bool, loc);
+        let mut path = SamplePath {
+            terminal: Terminal::Normal,
+            pre: BTreeMap::new(),
+            post: BTreeMap::from([("a".into(), Val::Symbolic(free)), ("b".into(), Val::Bits(B64::new(42, 8)))]),
+            result: Val::Unit,
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::from([("a".into(), Exp::Bool(true)), ("b".into(), Exp::Bool(true))]),
+        };
+        assert!(sat(&mut solver).unwrap());
+        let input = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        assert!(serde_json::to_value(&input.checks).unwrap().get("nondeterministic_registers").is_none());
+        let judged = path.judge(&mut solver, &shared, &input, &[], 1, |_, _| Ok(())).unwrap().unwrap();
+        assert!(judged.guard_unique && judged.post_unique);
+        let sample = judged.sample;
+        assert_eq!(serde_json::to_value(&sample.checks).unwrap()["nondeterministic_registers"], json!(["a"]));
+        assert_eq!(sample.checks.written_registers, ["a".into(), "b".into()].into());
+        assert_eq!(sample.post_registers["b"], json!({"bits":"00101010"}));
+        assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(true));
+        let mut wrong = sample.clone();
+        wrong.post_registers.insert("b".into(), json!({"bits":"00101011"}));
+        assert_eq!(path.check(&mut solver, &shared, &wrong).unwrap(), Some(false));
+        wrong.checks.nondeterministic_registers.insert("b".into());
+        assert_eq!(path.check(&mut solver, &shared, &wrong).unwrap(), Some(false));
+        let mut wrong = sample;
+        wrong.terminal = Terminal::SailException { throw_location: "fixture:1".into() };
+        assert_eq!(path.check(&mut solver, &shared, &wrong).unwrap(), Some(false));
+
+        path.result = Val::Symbolic(free);
+        assert!(path.judge(&mut solver, &shared, &input, &[], 1, |_, _| Ok(())).is_err());
+        path.result = Val::Unit;
+        path.memory.push(Event::WriteMem {
+            value: written,
+            write_kind: Val::Unit,
+            address: Val::Bits(B64::new(4096, 64)),
+            data: Val::Symbolic(free),
+            bytes: 1,
+            tag_value: None,
+            opts: Default::default(),
+            region: "ram",
+        });
+        assert!(path.judge(&mut solver, &shared, &input, &[], 1, |_, _| Ok(())).is_err());
+        path.memory_guards.insert(0, Exp::Var(written));
+        if let Event::WriteMem { data, .. } = &mut path.memory[0] {
+            *data = Val::Bits(B64::new(42, 8));
+        }
+        assert!(path.judge(&mut solver, &shared, &input, &[], 1, |_, _| Ok(())).is_err());
+        assert_eq!(solver.transaction_depth(), 0);
     }
 
     #[test]

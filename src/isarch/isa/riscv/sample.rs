@@ -586,6 +586,11 @@ pub(super) fn decode_trap(result: &Value, xlen: usize) -> Result<Option<(u64, Op
 }
 
 pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedOutcome, CaseGenerationError> {
+    for name in ["PC", "nextPC"] {
+        if sample.checks.nondeterministic_registers.contains(name) {
+            return Err(CaseGenerationError::UnobservableState(name.into()));
+        }
+    }
     match &sample.terminal {
         Terminal::SailException { throw_location } => {
             return Ok(ExpectedOutcome::UnmodeledSailException { location: throw_location.clone() });
@@ -605,6 +610,9 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
     let ctor = sample.result["ctor"].as_str().ok_or("缺少 Sail 结局构造子")?;
     match ctor {
         "Retire_Success" if sample.result["value"] == serde_json::json!({"unit":true}) => {
+            if sample.checks.nondeterministic_registers.contains("cur_privilege") {
+                return Err(CaseGenerationError::UnobservableState("cur_privilege".into()));
+            }
             Ok(ExpectedOutcome::Retired {
                 next_pc: bits(&sample.post_registers["nextPC"], xlen)?,
                 post_privilege: privilege(&sample.post_registers["cur_privilege"])?,
