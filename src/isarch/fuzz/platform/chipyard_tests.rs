@@ -119,6 +119,92 @@ fn csr_sample(word: u32, instruction: &str, privilege: &str, rd: u64) -> Sample 
 }
 
 #[test]
+fn preserved_sie_requires_both_loaded_machine_csrs() {
+    let platform = Platform::from_config(config("xiangshan"), &Default::default()).unwrap();
+    for (mut sample, mie, mideleg, loaded) in [
+        (addi(), false, false, false),
+        (addi(), true, false, false),
+        (addi(), false, true, false),
+        (addi(), true, true, true),
+        (csr_sample(0x104021f3, "csrr x3, sie", "Machine", 2), false, false, true),
+    ] {
+        // 前态中有值不代表已经装载。sie 应按实际写入的 mie 和 mideleg 取交集。
+        for (name, value, preserve) in [("sie", 0x222, true), ("mie", 0xa2, mie), ("mideleg", 0x202, mideleg)] {
+            sample.pre_registers.insert(name.into(), json!({"bits":format!("{value:064b}")}));
+            if preserve {
+                sample.checks.preserved_registers.insert(name.into());
+            }
+        }
+        let case = platform.isa().generate_case(&sample).unwrap();
+        let asm = platform.runner.emit_case(&case).unwrap().assembly;
+        assert_eq!(asm.contains("li t0, 0xa2\n    csrw 0x304, t0"), mie || loaded);
+        assert_eq!(asm.contains("li t0, 0x202\n    csrw 0x303, t0"), mideleg || loaded);
+        let checks = asm.split_once("check_result:").unwrap().1;
+        if loaded {
+            assert!(checks.contains("csrr t1, 0x104\n    li t2, 0x2\n    bne t1, t2, fail_csr"));
+        } else {
+            assert!(!checks.contains("csrr t1, 0x104"));
+        }
+    }
+}
+
+#[test]
+fn preserved_sstatus_clears_xiangshan_sdt_only_on_initialization() {
+    let platform = Platform::from_config(config("xiangshan"), &Default::default()).unwrap();
+    let mut sample = addi();
+    sample
+        .pre_registers
+        .insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{:064b}",0xa01000020u64)}}}));
+    sample.pre_registers.insert("sstatus".into(), json!({"bits":format!("{:064b}",0x201000020u64)}));
+    sample.checks.preserved_registers.insert("sstatus".into());
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let asm = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(asm.contains("li t0, 0xa00000020\n    csrw sscratch, t0"));
+    assert!(asm.contains("mv t1, s4\n    li t2, 0x200000020\n    bne t1, t2, fail_csr"));
+
+    let mut write = csr_sample(0x100091f3, "csrrw x3, sstatus, x1", "Machine", 0x8000000200006000);
+    write.pre_registers.insert("sstatus".into(), json!({"bits":format!("{:064b}",0x8000000200006000u64)}));
+    write.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}",0x201000020u64)}));
+    write.post_registers.insert("sstatus".into(), write.pre_registers["x1"].clone());
+    write.checks.written_registers.insert("sstatus".into());
+    let case = platform.isa().generate_case(&write).unwrap();
+    let asm = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(asm.contains("mv t1, s4\n    li t2, 0x201000020\n    bne t1, t2, fail_csr"));
+}
+
+#[test]
+fn preserved_csrs_check_warl_before_payload() {
+    let platform = Platform::from_config(config("xiangshan"), &Default::default()).unwrap();
+    let mut sample = addi();
+    let csrs = [
+        ("mepc", 0x341, 0x1000),
+        ("sepc", 0x141, 0x2000),
+        ("mcause", 0x342, 11),
+        ("scause", 0x142, 8),
+        ("menvcfg", 0x30a, 1),
+        ("senvcfg", 0x10a, 1),
+        ("mcounteren", 0x306, 5),
+        ("scounteren", 0x106, 3),
+        ("mcountinhibit", 0x320, 1),
+    ];
+    for (name, _, value) in csrs {
+        sample.pre_registers.insert(name.into(), json!({"struct":{"bits":{"bits":format!("{value:064b}")}}}));
+        sample.checks.preserved_registers.insert(name.into());
+    }
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let asm = platform.runner.emit_case(&case).unwrap().assembly;
+    let init = asm.split_once("payload_ins:").unwrap().0;
+    for (name, number, value) in csrs {
+        assert!(
+            init.contains(&format!(
+                "li t0, {value:#x}\n    csrw {number:#x}, t0\n    csrr t1, {number:#x}\n    bne t1, t0, fail_init"
+            )),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn csr_初始化保留直接操作数和写回检查() {
     let platform = Platform::from_config(config("vexiiriscv"), &CliOverrides::default()).unwrap();
     let emit = |sample: &Sample| {
