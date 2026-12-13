@@ -48,17 +48,23 @@ fn validates_hardware_limits_and_current_main_profile() {
 #[test]
 fn cva6_exit_requires_unique_marker_and_matching_process_status() {
     let retired = "program.elf *** FAILED *** (tohost = 64) after 326 cycles";
-    assert_eq!(decode_exit(retired, 64, Backend::Cva6, None), Outcome::Observed { code: 64, failed_check: None });
+    assert_eq!(decode_exit(retired, "", 64, Backend::Cva6, None), Outcome::Observed { code: 64, failed_check: None });
     assert_eq!(
-        decode_exit("program.elf *** FAILED *** (tohost = 17472) after 521 cycles", 64, Backend::Cva6, None),
+        decode_exit("program.elf *** FAILED *** (tohost = 17472) after 521 cycles", "", 64, Backend::Cva6, None),
         Outcome::Observed { code: 64, failed_check: Some("rd") }
     );
     assert_eq!(
-        decode_exit("program.elf *** FAILED *** (tohost = 130) after 335 cycles", 130, Backend::Cva6, None),
+        decode_exit("program.elf *** FAILED *** (tohost = 130) after 335 cycles", "", 130, Backend::Cva6, None),
         Outcome::Observed { code: 130, failed_check: None }
     );
     assert_eq!(
-        decode_exit("program.elf *** FAILED *** (tohost = 2147483647) after 2000014 cycles", 255, Backend::Cva6, None),
+        decode_exit(
+            "program.elf *** FAILED *** (tohost = 2147483647) after 2000014 cycles",
+            "",
+            255,
+            Backend::Cva6,
+            None,
+        ),
         Outcome::Unobserved(Failure::CycleLimit)
     );
     for (log, status) in [
@@ -69,7 +75,7 @@ fn cva6_exit_requires_unique_marker_and_matching_process_status() {
         ("program.elf *** FAILED *** (tohost = 320) after 326 cycles", 64),
         (&format!("{retired}\n{retired}"), 64),
     ] {
-        assert_eq!(decode_exit(log, status, Backend::Cva6, None), Outcome::Unobserved(Failure::InvalidExit));
+        assert_eq!(decode_exit(log, "", status, Backend::Cva6, None), Outcome::Unobserved(Failure::InvalidExit));
     }
 }
 
@@ -149,11 +155,11 @@ fn validates_payload_and_htif_before_execution() {
 #[test]
 fn signal_overrides_valid_exit_marker() {
     assert_eq!(
-        decode_exit("program.elf *** FAILED *** (tohost = 64) after 326 cycles", -15, Backend::Cva6, None),
+        decode_exit("program.elf *** FAILED *** (tohost = 64) after 326 cycles", "", -15, Backend::Cva6, None),
         Outcome::Unobserved(Failure::Signal)
     );
     assert_eq!(
-        decode_exit("*** FAILED *** (tohost = 64)", -9, Backend::Spike, None),
+        decode_exit("*** FAILED *** (tohost = 64)", "", -9, Backend::Spike, None),
         Outcome::Unobserved(Failure::Signal)
     );
     let dir = std::env::temp_dir().join(format!(
@@ -205,8 +211,8 @@ fn payload_trap_checks_saved_mpp_and_rejects_wrong_privilege() {
             "ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {mpp}\n    bne t1, t2, fail_privilege"
         )));
         let wrong =
-            decode_exit("program.elf *** FAILED *** (tohost = 19842) after 326 cycles", 130, Backend::Cva6, None);
-        let correct = decode_exit("*** FAILED *** (tohost = 130)", 130, Backend::Spike, None);
+            decode_exit("program.elf *** FAILED *** (tohost = 19842) after 326 cycles", "", 130, Backend::Cva6, None);
+        let correct = decode_exit("*** FAILED *** (tohost = 130)", "", 130, Backend::Spike, None);
         let result = spike::finish_pair(
             &runner.config,
             &input,

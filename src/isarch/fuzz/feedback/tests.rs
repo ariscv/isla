@@ -14,7 +14,12 @@ fn word(address: u64, value: u64) -> impl Iterator<Item = MemoryCell> {
     })
 }
 
-fn sample(mode: u64, va: u64, ptes_and_data: &[(u64, u64)], exception: Option<&str>) -> Sample {
+pub(in crate::isarch::fuzz) fn sample(
+    mode: u64,
+    va: u64,
+    ptes_and_data: &[(u64, u64)],
+    exception: Option<&str>,
+) -> Sample {
     let attributes = json!({"struct":{
         "atomic_support":{"enum":"AMOCASQ"}, "cacheable":{"bool":true},
         "coherent":{"bool":true}, "executable":{"bool":true}, "misaligned_fault":{"enum":"NoFault"},

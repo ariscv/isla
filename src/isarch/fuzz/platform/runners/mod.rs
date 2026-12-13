@@ -7,6 +7,7 @@ pub mod ibex;
 pub(in crate::isarch::fuzz) mod process;
 pub(in crate::isarch::fuzz) mod riscv;
 mod spike;
+pub mod vexiiriscv;
 pub mod vexriscv;
 pub(in crate::isarch::fuzz) mod xiangshan;
 

@@ -24,4 +24,4 @@ impl DerefMut for Generated {
 
 #[cfg(test)]
 #[path = "testcase/tests.rs"]
-mod tests;
+pub(in crate::isarch::fuzz) mod tests;

@@ -57,19 +57,19 @@ Aborting...
     let complete = format!("{retired}[UART] UART0 is here (stdin/stdout).\n{marker}{stop}");
     let invalid = Outcome::Unobserved(Failure::InvalidExit);
     // fesvr 收到 SIGTERM 后可能返回 0，RTL 甚至还会打印正常的 $finish。
-    assert_eq!(decode_exit(&signalled, 0, TSI, None), invalid);
-    assert_eq!(decode_exit(retired, 0, SPIKE, None), invalid);
-    assert_eq!(decode_exit(&complete, 255, TSI, None), Outcome::Observed { code: 64, failed_check: None });
+    assert_eq!(decode_exit(&signalled, "", 0, TSI, None), invalid);
+    assert_eq!(decode_exit(retired, "", 0, SPIKE, None), invalid);
+    assert_eq!(decode_exit(&complete, "", 255, TSI, None), Outcome::Observed { code: 64, failed_check: None });
     assert_eq!(
-        decode_exit(&format!("{retired}{marker}"), 73, SPIKE, None),
+        decode_exit(&format!("{retired}{marker}"), "", 73, SPIKE, None),
         Outcome::Observed { code: 64, failed_check: None }
     );
     assert_eq!(
-        decode_exit(&format!("49534c41333637000000000000004440\n{marker}"), 73, SPIKE, None),
+        decode_exit(&format!("49534c41333637000000000000004440\n{marker}"), "", 73, SPIKE, None),
         Outcome::Observed { code: 64, failed_check: Some("rd") }
     );
     assert_eq!(
-        decode_exit(&format!("49534c41333637000000000000000082\n{marker}"), 73, SPIKE, None),
+        decode_exit(&format!("49534c41333637000000000000000082\n{marker}"), "", 73, SPIKE, None),
         Outcome::Observed { code: 130, failed_check: None }
     );
     for log in [
@@ -79,7 +79,7 @@ Aborting...
         format!("{retired}*** FAILED *** (tohost = 74)\n"),
         format!("{retired}{retired}{marker}"),
     ] {
-        assert_eq!(decode_exit(&log, 73, SPIKE, None), invalid);
+        assert_eq!(decode_exit(&log, "", 73, SPIKE, None), invalid);
     }
     for log in [
         format!("{retired}{marker}"),
@@ -95,23 +95,23 @@ Aborting...
         complete.replace("0040\n", "00400000000000000001\n"),
         complete.replace("0040\n", "0000\n"),
     ] {
-        assert!(matches!(decode_exit(&log, 255, TSI, None), Outcome::Unobserved(_)), "{log}");
+        assert!(matches!(decode_exit(&log, "", 255, TSI, None), Outcome::Unobserved(_)), "{log}");
     }
-    assert!(decode_exit(&complete, 0, TSI, None).failure().is_some());
-    assert_eq!(decode_exit(&format!("{retired}{marker}"), 0, SPIKE, None), invalid);
+    assert!(decode_exit(&complete, "", 0, TSI, None).failure().is_some());
+    assert_eq!(decode_exit(&format!("{retired}{marker}"), "", 0, SPIKE, None), invalid);
     assert_eq!(
-        decode_exit("*** FAILED ***           (timeout) after    123 simulation cycles", -6, TSI, None),
+        decode_exit("*** FAILED ***           (timeout) after    123 simulation cycles", "", -6, TSI, None),
         Outcome::Unobserved(Failure::CycleLimit)
     );
-    assert_eq!(decode_exit("%Error: Assertion failed", -6, TSI, None), Outcome::Unobserved(Failure::Assertion));
-    assert_eq!(decode_exit(&signalled, -11, TSI, None), Outcome::Unobserved(Failure::Signal));
+    assert_eq!(decode_exit("%Error: Assertion failed", "", -6, TSI, None), Outcome::Unobserved(Failure::Assertion));
+    assert_eq!(decode_exit(&signalled, "", -11, TSI, None), Outcome::Unobserved(Failure::Signal));
 }
 
 #[test]
 fn ara_skips_console_for_interrupts_failures_and_unavailable_poststate() {
     for tsi in [false, true] {
         let mut assembly = String::new();
-        write_hardware_evidence(&mut assembly, 0, true, tsi);
+        write_hardware_evidence(&mut assembly, 0, true, tsi, 0, 0xc000_0000);
         let target = if tsi { "evidence_print" } else { "evidence_done" };
         assert!(assembly.contains(&format!("bne a0, t1, {target}\n")));
         assert!(assembly.contains(&format!("bgeu a0, t1, {target}\n")));

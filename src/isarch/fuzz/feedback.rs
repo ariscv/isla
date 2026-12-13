@@ -245,4 +245,4 @@ impl FeedbackState {
 
 #[cfg(test)]
 #[path = "feedback/tests.rs"]
-mod tests;
+pub(super) mod tests;

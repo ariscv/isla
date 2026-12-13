@@ -1,6 +1,7 @@
 //! Ara 的硬件参数和仿真器配置。
 use super::{spike::*, RegisteredRunner};
 use crate::isarch::fuzz::platform::{CliOverrides, PlatformConfig};
+use crate::isarch::isa::{CaseGenerationError, GeneratedCase};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 
@@ -68,12 +69,18 @@ impl AraRunner {
     }
 }
 impl Dut for Ara {
-    const BACKEND: Backend = Backend::Ara;
+    const PUTC: u64 = 0xc000_0000;
+    fn backend(&self) -> Backend {
+        Backend::Ara
+    }
     fn vlen(&self) -> Option<u32> {
         Some(self.vlen_bits)
     }
+    fn check_case(&self, case: &GeneratedCase, _: [u64; 2], _: u64) -> Result<(), CaseGenerationError> {
+        check_bare_privileges(case, "Ara", false)
+    }
     fn exit(&self) -> String {
-        format!("    li t0, {:#x}\n    sd a0, 0(t0)\n", self.exit_address)
+        format!("    li t0, {:#x}\n    sd a0, 0(t0)\n1:  j 1b\n", self.exit_address)
     }
     fn prepare(
         &self,

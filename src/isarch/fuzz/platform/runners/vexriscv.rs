@@ -1,9 +1,10 @@
 //! VexRiscv 上游回归仿真器的 RUN_HEX 装载与串口。
 use super::{
-    spike::{serial_exit, Backend, Dut, SpikeRunner},
+    spike::{check_bare_privileges, serial_exit, Backend, Dut, SpikeRunner},
     RegisteredRunner,
 };
 use crate::isarch::fuzz::platform::{CliOverrides, PlatformConfig};
+use crate::isarch::isa::{CaseGenerationError, GeneratedCase};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -35,7 +36,28 @@ impl RegisteredRunner for VexRiscvRunner {
 }
 
 impl Dut for VexRiscv {
-    const BACKEND: Backend = Backend::VexRiscv;
+    fn backend(&self) -> Backend {
+        Backend::VexRiscv
+    }
+    fn check_case(
+        &self,
+        case: &GeneratedCase,
+        load_window: [u64; 2],
+        ram_size: u64,
+    ) -> Result<(), CaseGenerationError> {
+        check_bare_privileges(case, "VexRiscv", false)?;
+        // DBusSimplePlugin 未启用 catchAccessFault，窗口外可能是普通存储或仿真控制端口。
+        // 即使 Sail 预期陷入，也不能让载荷在 DUT 上访问这些地址。
+        if let Some(access) = case.riscv().scalar_access {
+            if access.va < load_window[0]
+                || access.va + access.width > load_window[0] + ram_size
+                || !case.riscv().replay.ram_range(access.va, access.width)
+            {
+                return Err(CaseGenerationError::OutsideCommonRam(access.va));
+            }
+        }
+        Ok(())
+    }
 
     fn exit(&self) -> String {
         serial_exit(0xf00fff00, 32, 0)
@@ -57,13 +79,13 @@ impl Dut for VexRiscv {
 fn vexriscv_requires_one_exit_and_clean_completion() {
     use super::spike::{decode_exit, Failure, Outcome};
     let log = "ISLA=0040\nSUCCESS run\n";
-    assert_eq!(decode_exit(log, 0, Backend::VexRiscv, None), Outcome::Observed { code: 64, failed_check: None });
+    assert_eq!(decode_exit(log, "", 0, Backend::VexRiscv, None), Outcome::Observed { code: 64, failed_check: None });
     assert_eq!(
-        decode_exit("ISLA=4440\nSUCCESS run\n", 0, Backend::VexRiscv, None),
+        decode_exit("ISLA=4440\nSUCCESS run\n", "", 0, Backend::VexRiscv, None),
         Outcome::Observed { code: 64, failed_check: Some("rd") }
     );
     for invalid in ["ISLA=0040\n", "ISLA=0040\nISLA=0040\nSUCCESS run\n", "ISLA=FFFF\nSUCCESS run\n"] {
-        assert_eq!(decode_exit(invalid, 0, Backend::VexRiscv, None), Outcome::Unobserved(Failure::InvalidExit));
+        assert_eq!(decode_exit(invalid, "", 0, Backend::VexRiscv, None), Outcome::Unobserved(Failure::InvalidExit));
     }
 }
 

@@ -67,6 +67,7 @@ impl RunnerRegistry {
         let mut registry = Self::default();
         registry.register::<runners::xiangshan::XiangShanRunner>();
         registry.register::<runners::ara::AraRunner>();
+        registry.register::<runners::vexiiriscv::VexiiRiscvRunner>();
         registry.register::<runners::chipyard::ChipyardRunner>();
         registry.register::<runners::cva6::Cva6Runner>();
         registry.register::<runners::ibex::IbexRunner>();

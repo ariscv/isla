@@ -34,13 +34,39 @@ const RV32_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic
 const TSI_COMPLETION: u64 = 73;
 
 pub trait Dut: Send + Sync {
-    const BACKEND: Backend;
     const ENTRY_OFFSET: u64 = 0;
+    const ATOMICS: bool = false;
+    const LINKER_NAME: &'static str = "ara.ld";
+    const PUTC: u64 = 0;
+    fn backend(&self) -> Backend;
     fn vlen(&self) -> Option<u32> {
         None
     }
+    fn check_case(&self, case: &GeneratedCase, load_window: [u64; 2], ram_size: u64)
+        -> Result<(), CaseGenerationError>;
     fn exit(&self) -> String;
+    fn verify_elf(&self, _artifact: &BuiltArtifact, _words: &BTreeMap<u64, (u32, usize)>) -> Result<(), String> {
+        Ok(())
+    }
     fn prepare(&self, command: &mut Command, directory: &Path, stop: &AtomicBool) -> Result<(), String>;
+}
+
+pub(super) fn check_bare_privileges(
+    case: &GeneratedCase,
+    dut_name: &str,
+    allow_user: bool,
+) -> Result<(), CaseGenerationError> {
+    let sys = case.riscv();
+    let supported = |privilege| privilege == Privilege::Machine || (allow_user && privilege == Privilege::User);
+    if !supported(sys.privilege)
+        || sys.satp != 0
+        || sys.status & (1 << 17) != 0
+        || !sys.pmp_entries.is_empty()
+        || matches!(case.expected, ExpectedOutcome::Retired { post_privilege, .. } if !supported(post_privilege))
+    {
+        return Err(CaseGenerationError::UnobservableState(format!("{dut_name} 不支持该特权级、地址转换或 PMP 前态")));
+    }
+    Ok(())
 }
 
 // 以固定宽度输出检查码。只有看到串口记录和仿真器正常停机两项证据才接受结果。
@@ -64,14 +90,16 @@ pub(super) fn serial_exit(port: u32, control_offset: u32, stop: u32) -> String {
     li t1, 10
     sw t1, 0(t0)
     li t1, {stop}
-    sw t1, {control_offset}(t0)"
+    sw t1, {control_offset}(t0)
+1:  j 1b
+"
     )
     .unwrap();
     text
 }
 
 pub(super) enum ExitProtocol {
-    Selected { dut_exit: String, store: &'static str, entry_offset: u64, linker_name: &'static str },
+    Selected { dut_exit: String, store: &'static str, entry_offset: u64, linker_name: &'static str, putc: u64 },
     Htif { linker_name: &'static str },
     Tsi,
 }
@@ -99,17 +127,21 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
 
     let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
     let tsi = matches!(exit, ExitProtocol::Tsi);
+    let putc = match &exit {
+        ExitProtocol::Selected { putc, .. } => *putc,
+        ExitProtocol::Htif { .. } | ExitProtocol::Tsi => 0,
+    };
     if hardware_only || tsi {
         let words = if hardware_only { retired_evidence_words(case).unwrap_or(0) } else { 0 };
         writeln!(harness.snapshot, ".balign 8\nhardware_evidence: .zero {}", (words + 3) * 8).unwrap();
-        write_hardware_evidence(&mut exits, words, hardware_only, tsi);
+        write_hardware_evidence(&mut exits, words, hardware_only, tsi, case.memory_writes.len(), putc);
     }
     let (entry_offset, linker_name) = match exit {
-        ExitProtocol::Selected { dut_exit, store, entry_offset, linker_name } => {
+        ExitProtocol::Selected { dut_exit, store, entry_offset, linker_name, .. } => {
             harness.snapshot.insert_str(0, "exit_target: .byte 0\n.balign 8\n");
             writeln!(
                 exits,
-                "    la t0, exit_target\n    lbu t0, 0(t0)\n    bnez t0, spike_exit\n{dut_exit}1:  j 1b\nspike_exit:\n    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    {store} a1, 0(t0)\n1:  j 1b"
+                "    la t0, exit_target\n    lbu t0, 0(t0)\n    bnez t0, spike_exit\n{dut_exit}spike_exit:\n    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\n    {store} a1, 0(t0)\n1:  j 1b"
             )
             .unwrap();
             (entry_offset, linker_name)
@@ -230,7 +262,7 @@ pub(super) fn finish_pair(
         Some(failure) => RunStatus::InfraError(failure.label().into()),
         None => RunStatus::Completed,
     };
-    let source = if riscv::uses_mret_entry(case, entry_mode) { case.riscv().privilege } else { Privilege::Machine };
+    let source = riscv::payload_privilege(case, entry_mode);
     let dut_side = dut.observation(&config.dut.name, &case.expected, source, dut_evidence.clone(), retired_words);
     let ref_side = reference.observation(&config.reference.name, &case.expected, source, ref_evidence, retired_words);
     let status = if status == RunStatus::Completed
@@ -406,7 +438,7 @@ impl<D: Dut> SpikeRunner<D> {
         let bytes = fs::read(&artifact.elf).map_err(|e| format!("读取 {platform} ELF 失败：{e}"))?;
         let elf = Elf::parse(&bytes).map_err(|e| format!("解析 {platform} ELF 失败：{e}"))?;
         let [base, end] = self.load_window;
-        let rv32 = !matches!(D::BACKEND, Backend::Ara);
+        let rv32 = matches!(self.dut.backend(), Backend::Ibex | Backend::VexRiscv);
         let entry = base + D::ENTRY_OFFSET;
         if elf.is_64 == rv32
             || !elf.little_endian
@@ -485,7 +517,7 @@ impl<D: Dut> SpikeRunner<D> {
 
 impl<D: Dut> PlatformRunner for SpikeRunner<D> {
     fn supported_feedback(&self) -> Vec<&'static str> {
-        if !matches!(D::BACKEND, Backend::Ara) {
+        if !matches!(self.dut.backend(), Backend::Ara) {
             return Vec::new();
         }
         let mut channels = vec!["dut_native_perf"];
@@ -497,42 +529,14 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
 
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
         let sys = case.riscv();
-        let rv32 = !matches!(D::BACKEND, Backend::Ara);
+        let rv32 = matches!(self.dut.backend(), Backend::Ibex | Backend::VexRiscv);
         if rv32 != (sys.replay.xlen == 32)
             || rv32 && matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. })
         {
             return Err(CaseGenerationError::UnobservableState("不匹配的 XLEN 或缺少 RV32 后态判据".into()));
         }
-        let supported = |privilege| {
-            privilege == Privilege::Machine || (matches!(D::BACKEND, Backend::Ibex) && privilege == Privilege::User)
-        };
-        if !supported(sys.privilege)
-            || sys.satp != 0
-            || sys.status & (1 << 17) != 0
-            || !sys.pmp_entries.is_empty()
-            || matches!(case.expected, ExpectedOutcome::Retired { post_privilege, .. } if !supported(post_privilege))
-        {
-            return Err(CaseGenerationError::UnobservableState(format!(
-                "{} 不支持该特权级、地址转换或 PMP 前态",
-                self.config.dut.name
-            )));
-        }
-        // DBusSimplePlugin 未启用 catchAccessFault，窗口外可能是普通存储或仿真控制端口。
-        // 即使 Sail 预期陷入，也不能让载荷在 DUT 上访问这些地址。
-        if let (Backend::VexRiscv, Some(access)) = (D::BACKEND, sys.scalar_access) {
-            if access.va < self.load_window[0]
-                || access.va + access.width > self.load_window[0] + self.ram_size
-                || !sys.replay.ram_range(access.va, access.width)
-            {
-                return Err(CaseGenerationError::OutsideCommonRam(access.va));
-            }
-        }
-        if matches!(D::BACKEND, Backend::Ibex) && sys.scalar_access.is_some_and(|access| access.va % access.width != 0)
-        {
-            // Ibex 支持非对齐访问，指定的 rv32imc Spike 未启用 Zicclsm。
-            return Err(CaseGenerationError::UnobservableState("两侧的非对齐访存能力不同".into()));
-        }
-        let harness = riscv::prepare(case, EntryMode::Mprv, self.dut.vlen(), false)?;
+        self.dut.check_case(case, self.load_window, self.ram_size)?;
+        let harness = riscv::prepare(case, EntryMode::Mprv, self.dut.vlen(), D::ATOMICS)?;
         Ok(prepare_case(
             case,
             harness,
@@ -540,14 +544,22 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                 dut_exit: self.dut.exit(),
                 store: if rv32 { "sw" } else { "sd" },
                 entry_offset: D::ENTRY_OFFSET,
-                linker_name: if rv32 { "rv32.ld" } else { "ara.ld" },
+                linker_name: if rv32 { "rv32.ld" } else { D::LINKER_NAME },
+                putc: D::PUTC,
             },
         ))
     }
 
     fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
-        verify_exits(artifact, case, EntryMode::Mprv, self.load_window[0] + D::ENTRY_OFFSET, &self.config.dut.name)?;
-        self.elf_image(artifact).map(|_| ())
+        let words = verify_exits(
+            artifact,
+            case,
+            EntryMode::Mprv,
+            self.load_window[0] + D::ENTRY_OFFSET,
+            &self.config.dut.name,
+        )?;
+        self.elf_image(artifact)?;
+        self.dut.verify_elf(artifact, &words)
     }
 
     fn execute(
@@ -559,8 +571,9 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
         request: ExecutionRequest<'_>,
     ) -> ExecutionResult {
         let stop = request.stop;
-        let capture_perf = matches!(D::BACKEND, Backend::Ara) && request.feedback.enabled("dut_native_perf");
-        let verilator_cov = matches!(D::BACKEND, Backend::Ara)
+        let backend = self.dut.backend();
+        let capture_perf = matches!(backend, Backend::Ara) && request.feedback.enabled("dut_native_perf");
+        let verilator_cov = matches!(backend, Backend::Ara)
             && self.config.dut.verilator_coverage
             && request.feedback.enabled("verilator_cov");
         execute_pair(
@@ -570,7 +583,7 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
             request,
             EntryMode::Mprv,
             self.timeout,
-            D::BACKEND,
+            backend,
             Backend::Spike,
             capture_perf,
             || {
@@ -596,14 +609,14 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                     dut.env_remove("ARA_COVERAGE_FILE");
                 }
                 let mut spike = Command::new(&self.config.reference.executable);
-                match D::BACKEND {
+                match backend {
                     Backend::Ibex => {
                         spike.arg("--priv=mu");
                     }
                     Backend::VexRiscv => {
                         spike.arg("--priv=m");
                     }
-                    Backend::Ara => (),
+                    Backend::Ara | Backend::VexiiRiscv { .. } => (),
                     Backend::Cva6 | Backend::Spike | Backend::Tsi { .. } | Backend::TsiSpike { .. } => unreachable!(),
                 }
                 spike
@@ -660,7 +673,14 @@ pub(super) fn parse_hardware_evidence(log: &str) -> Option<Vec<u64>> {
         .collect()
 }
 
-fn write_hardware_evidence(exits: &mut String, retired_words: usize, hardware_only: bool, tsi: bool) {
+fn write_hardware_evidence(
+    exits: &mut String,
+    retired_words: usize,
+    hardware_only: bool,
+    tsi: bool,
+    memory_words: usize,
+    putc: u64,
+) {
     // 常规三方检查只输出完整检查码。未建模异常还需要两侧独立采集的实际后态。
     writeln!(
         exits,
@@ -688,6 +708,8 @@ evidence_capture:
         if retired_words == 0 {
             writeln!(exits, "    j {skip}").unwrap();
         } else {
+            // S 态取指映射会向 initial_memory 追加页表项。只导出样本中的地址和值，避免越过证据区。
+            let memory_bytes = memory_words * 16;
             writeln!(
                 exits,
                 r"
@@ -703,7 +725,8 @@ evidence_capture:
     addi t2, t2, -1
     bnez t2, 1b
     la t0, initial_memory
-    la t2, initial_memory_end
+    li t2, {memory_bytes}
+    add t2, t0, t2
 2:  beq t0, t2, 3f
     ld t3, 0(t0)
     ld t3, 0(t3)
@@ -728,7 +751,7 @@ evidence_print:
         );
     }
     if !tsi {
-        exits.push_str("    la t0, exit_target\n    lbu s6, 0(t0)\n    li s9, 0xc0000000\n");
+        writeln!(exits, "    la t0, exit_target\n    lbu s6, 0(t0)\n    li s9, {putc:#x}").unwrap();
     }
     exits.push_str(
         r"
@@ -793,6 +816,7 @@ pub(super) enum Failure {
     Assertion,
     Signal,
     Spawn,
+    Load,
     InvalidExit,
     InitTrap,
     ObservationTrap,
@@ -808,6 +832,7 @@ impl Failure {
             Self::Assertion => "assertion",
             Self::Signal => "signal",
             Self::Spawn => "spawn-error",
+            Self::Load => "argument-or-load-error",
             Self::InvalidExit => "invalid-exit",
             Self::InitTrap => "init-trap",
             Self::ObservationTrap => "observation-trap",
@@ -910,6 +935,7 @@ pub enum Backend {
     Cva6,
     Ibex,
     VexRiscv,
+    VexiiRiscv { max_cycles: u64 },
     Spike,
     Tsi { hardware_only: bool },
     TsiSpike { hardware_only: bool },
@@ -925,7 +951,13 @@ pub(super) fn run_side(
 ) -> Result<(Outcome, Value, BTreeMap<String, u64>), String> {
     let log_path: PathBuf = directory.join("run.log");
     let log_file = File::create(&log_path).map_err(|e| e.to_string())?;
-    let error_log = log_file.try_clone().map_err(|e| e.to_string())?;
+    // 原生 VexiiRiscv 的退出与周期耗尽分属两个流。仅在单独创建标准错误日志时写入证据。
+    let stderr_path = matches!(backend, Backend::VexiiRiscv { .. }).then(|| directory.join("stderr.log"));
+    let error_log = match &stderr_path {
+        Some(path) => File::create(path),
+        None => log_file.try_clone(),
+    }
+    .map_err(|e| e.to_string())?;
     let arguments = command_line(command);
     command.current_dir(directory).stdin(Stdio::null()).stdout(log_file).stderr(error_log);
     let started = Instant::now();
@@ -933,6 +965,8 @@ pub(super) fn run_side(
     let elapsed = started.elapsed().as_secs_f64();
     let log = fs::read(&log_path).map_err(|e| e.to_string())?;
     let log = String::from_utf8_lossy(&log);
+    let stderr = stderr_path.as_ref().map(fs::read).transpose().map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(stderr.as_deref().unwrap_or_default());
     let serial_path = matches!(backend, Backend::Ibex).then(|| directory.join("ibex_simple_system.log"));
     let serial = serial_path.as_ref().map(fs::read_to_string);
     let (observed, process) = match process {
@@ -944,6 +978,7 @@ pub(super) fn run_side(
             } else {
                 decode_exit(
                     &log,
+                    &stderr,
                     process.code().expect("已退出进程必须有退出状态"),
                     backend,
                     serial.as_ref().and_then(|result| result.as_deref().ok()),
@@ -958,6 +993,9 @@ pub(super) fn run_side(
         "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
         "reason":observed.reason(),"hardware_evidence":parse_hardware_evidence(&log),"perf_gauges":gauges
     });
+    if let Some(path) = stderr_path {
+        evidence["stderr_log"] = json!(path);
+    }
     if let Some(path) = serial_path {
         evidence["serial_log"] = json!(path);
         if let Some(Err(error)) = serial {
@@ -967,7 +1005,7 @@ pub(super) fn run_side(
     Ok((observed, evidence, counters))
 }
 
-pub(super) fn decode_exit(log: &str, status: i64, backend: Backend, serial: Option<&str>) -> Outcome {
+pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend, serial: Option<&str>) -> Outcome {
     static ARA_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)Core Test \*\*\* (SUCCESS|FAILED) \*\*\* \(tohost =\s*(\d+)\)\r?$").unwrap());
     static CVA6_EXIT: LazyLock<Regex> = LazyLock::new(|| {
@@ -1012,13 +1050,14 @@ pub(super) fn decode_exit(log: &str, status: i64, backend: Backend, serial: Opti
     });
     let stop = if matches!(backend, Backend::Tsi { .. }) && status == 255 { TSI_STOP.find(log) } else { None };
     let log = stop.as_ref().map_or(log, |suffix| &log[..suffix.start()]);
-    if ASSERTION.is_match(log) {
+    if ASSERTION.is_match(log) || ASSERTION.is_match(stderr) {
         return Outcome::Unobserved(Failure::Assertion);
     }
     if status < 0 {
         return Outcome::Unobserved(Failure::Signal);
     }
     let code = match backend {
+        Backend::VexiiRiscv { max_cycles } => return super::vexiiriscv::decode_mmio(log, stderr, status, max_cycles),
         Backend::Tsi { hardware_only } | Backend::TsiSpike { hardware_only } => {
             let completed = match backend {
                 Backend::Tsi { .. } => stop.is_some(),
@@ -1089,7 +1128,7 @@ pub(super) fn decode_exit(log: &str, status: i64, backend: Backend, serial: Opti
     outcome_code(code)
 }
 
-fn outcome_code(code: u64) -> Outcome {
+pub(super) fn outcome_code(code: u64) -> Outcome {
     let base = code & 255;
     let failed = code >> 8;
     match (base, failed) {

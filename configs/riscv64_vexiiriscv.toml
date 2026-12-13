@@ -1,0 +1,140 @@
+# 单核 VexiiRiscv TestBench，RV64GC、S/U、Sv39、32 位物理地址，未启用 PMP。
+pc = "PC"
+model_primops = ["riscv_vector"]
+zero_announce_exit = true
+default_sizeof = 4
+in_program_order = ["sail_barrier"]
+clint_enabled = false
+
+[[toolchain]]
+name = "default"
+assembler = "riscv64-unknown-elf-as -march=rv64gc -mabi=lp64d"
+linker = "riscv64-unknown-elf-ld"
+nm = "riscv64-unknown-elf-nm"
+objdump = "riscv64-unknown-elf-objdump"
+
+[mmu]
+page_table_base = "0x300000"
+page_size = "4096"
+s2_page_table_base = "0x300000"
+s2_page_size = "4096"
+
+[threads]
+base = "0x80100000"
+top = "0x80300000"
+stride = "0x10000"
+
+[symbolic_addrs]
+base = "0x80310000"
+top = "0x80ff0000"
+stride = "0x10"
+
+[registers.defaults]
+# 单指令入口要求具体的 64 位 PC。首个页面留给寄存器和内存装载程序。
+PC = "0x0000000080001000"
+pc_reset_address = "0x0000000080000000"
+mvendorid = "0x00000000"
+marchid = "0x000000000000002e"
+mimpid = "0x0000000000000000"
+mhartid = "0x0000000000000000"
+
+[symbolic_registers]
+cur_privilege = { allowed = ["Machine", "Supervisor", "User"] }
+
+[symbolic_registers.misa]
+# PrivilegedPlugin 的 RV64IMAFDCSU，只读。
+pin_mask = "0xffffffffffffffff"
+pin_value = "0x800000000014112d"
+
+[symbolic_registers.mstatus]
+# SXL、UXL 固定为 RV64，VS、XS 及保留位读零。FS、MPP、MPRV 等可写位保持符号。
+pin_mask = "0x7fffffffff818655"
+pin_value = "0x0000000a00000000"
+# PrivilegedPlugin 仅在 FS 为 Dirty 时置 SD。
+derive_bit = { bit = 63, groups = [[14, 13]] }
+
+[symbolic_registers.satp]
+# MmuCtrlPlugin 允许 Bare 和 Sv39，ASID 宽度为 0，PPN 为 20 位。
+pin_mask = "0x7ffffffffff00000"
+pin_value = "0x0000000000000000"
+
+[constraints]
+# PrivilegedPlugin 只允许向 MPP 写入 U、S 或 M，排除保留编码。
+initial = [
+    "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b01) (= ((_ extract 12 11) mstatus.bits) #b11)",
+]
+
+[const_primops]
+sys_pmp_count = "0 : %i64"
+sys_pmp_usable_count = "0 : %i64"
+sys_pmp_grain = "0 : %i64"
+sys_enable_writable_misa = false
+sys_enable_writable_fiom = false
+sys_enable_experimental_extensions = false
+plat_enable_dirty_update = false
+plat_enable_misaligned_access = false
+# CLINT_TIME 位于 CLINT 基址加 0xbff8，即 0x1001bff8。
+plat_clint_base = "0x0000000010010000"
+plat_clint_size = "0x0000000000010000"
+
+# 仿真器提供 128 MiB 可缓存 RAM，首个 1 MiB 留给测试桩。
+[[memory_regions]]
+name = "vexiiriscv_sample_ram"
+base = "0x80100000"
+size = "0x07f00000"
+region_type = "symbolic"
+
+[[pma_regions]]
+name = "vexiiriscv_ram"
+base = "0x80000000"
+size = "0x08000000"
+attr = "ram"
+atomic = true
+atomic_support = "arithmetic"
+reservability = "eventual"
+supports_cbo_zero = false
+misaligned = "alignment_fault"
+
+[[pma_regions]]
+name = "vexiiriscv_io"
+base = "0x10000000"
+size = "0x10000000"
+attr = "mmio"
+atomic = false
+
+[platform]
+isa = "riscv64"
+runner = "vexiiriscv"
+
+[platform.dut]
+name = "VexiiRiscv"
+# --platform-dir 指向两个平台的共同上级。
+executable = "vexiiriscv/sim/vexiiriscv_sim"
+
+[platform.reference]
+name = "Spike"
+executable = "spike/bin/spike"
+
+[platform.runner_config]
+entry_mode = "mprv"
+
+[platform.harness]
+reserved = [0x80000000, 0x80100000]
+payload_addr = "0x80001000"
+leaf_ppn_bits = 20
+ram_size = 0x08000000
+exit_address = 0x10000008
+# 沿用原生仿真器 SimConfig 的缺省周期数和项目的进程超时，可分别用命令行覆盖。
+max_cycles = 1000000
+timeout_seconds = 120
+
+[platform.harness.csr_init]
+misa = "0x800000000014112d"
+
+[platform.harness.paging]
+standard_paging = true
+nonleaf_reserved = true
+svrsw60t59b = false
+# 冻结 RV64D 模型启用 Svnapot，RTL 和 Spike rv64gc 均将 N 视为保留位。
+svnapot = { platform = false, model = true }
+svpbmt = { platform = false, model = false }
