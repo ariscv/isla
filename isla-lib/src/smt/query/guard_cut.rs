@@ -292,10 +292,12 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             return Ok(false);
         }
         let intact = root.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
-        if intact.z3_ast == root.z3_ast || intact.z3_ast == relaxed.z3_ast {
-            return Ok(false);
+        if intact.z3_ast != root.z3_ast && intact.z3_ast != relaxed.z3_ast && query(intact.z3_ast)?.1 == Z3_L_FALSE {
+            return Ok(true);
         }
-        Ok(query(intact.z3_ast)?.1 == Z3_L_FALSE)
+        // 不可见比较各自独立时会丢失相等操作数之间的关系。重新从原式出发，
+        // 尝试按比较族保留同余性，不带入取核时的任何假设。
+        check_congruence()
     };
     if expensive {
         // 可见守卫与局部前提复用同一比较时，先在布尔放宽式上寻找需要单独证明的守卫。

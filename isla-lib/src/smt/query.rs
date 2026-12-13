@@ -2886,7 +2886,14 @@ pub(super) mod tests {
                            (or (and f b) (not f) f (bvule k x) (bvule k y) (bvule k i) (bvule k j))";
         // 即使局部前提能固定 f，替换它也不能单独排除不一致的重复比较。
         let fixed = format!("(= i j) {independent}");
+        // 可见守卫与局部前提共用比较，重取核也无法固定真值。投影前仍有跨层同余关系。
+        let shared = "(or (bvule i j) (bvule j i)) (or (= (ite f i j) i) (= (ite f i j) j))
+                      (or (not f) (not (or b (bvule j i))))
+                      (or (and f (or b (bvule j i)))
+                          (bvule k x) (bvule k y) (bvule k i) (bvule k j) (bvule k v) (bvule k w))";
         for (relation, rhs, expected, extra) in [
+            ("=", "(bvule y u)", true, shared),
+            ("distinct", "(bvule y u)", false, shared),
             ("=", "(bvule y u)", true, fixed.as_str()),
             ("distinct", "(bvule y u)", false, fixed.as_str()),
             ("=", "(bvule y u)", true, independent),
