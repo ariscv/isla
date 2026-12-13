@@ -1,7 +1,12 @@
+use super::super::htif::{decode_exit, parse_hardware_evidence, Failure, Outcome, EVIDENCE_PREFIX};
 use super::*;
+use crate::isarch::fuzz::platform::observation::ObservedSideOutcome;
+use crate::isarch::fuzz::platform::SideObservation;
 use crate::isarch::fuzz::{difftest::SIGNAL_TEST_LOCK, platform::Platform, FeedbackSelection};
 use crate::isarch::isa::riscv::RiscvVectorState;
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+use std::{fmt::Write, path::PathBuf};
 
 fn config() -> PlatformConfig {
     PlatformConfig::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_ara.toml").as_path(), None)
@@ -725,6 +730,7 @@ fn hardware_only_exit_requires_matching_actual_trace_words() {
         Outcome::Observed { code, failed_check: None }.observation(
             name,
             &expected,
+            Privilege::Machine,
             json!({"hardware_evidence":parse_hardware_evidence(&encoded)}),
             Some(2),
         )

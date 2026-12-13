@@ -165,3 +165,16 @@ fn xiangshan_registry_reuses_architecture_and_rules() {
     let case = platform.isa().generate_case(&sample()).unwrap();
     assert_eq!(case.instruction_bytes, [0x03, 0xb1, 0, 0]);
 }
+
+#[test]
+fn cva6_registry_and_platform_assets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config =
+        PlatformConfig::load(&root.join("configs/riscv64_cva6.toml"), Some(Path::new("/platforms"))).unwrap().unwrap();
+    let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
+    assert_eq!(platform.config().isa, "riscv64");
+    assert_eq!(platform.config().runner, "cva6");
+    assert_eq!(platform.config().dut.name, "CVA6");
+    assert_eq!(platform.config().reference.executable, Path::new("/platforms/spike/bin/spike"));
+    assert_eq!(platform.config().architecture["const_primops"]["sys_pmp_usable_count"].as_str(), Some("8 : %i64"));
+}

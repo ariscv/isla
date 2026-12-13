@@ -1,6 +1,8 @@
 //! 平台执行器的公共接口与外部工具。
 pub mod ara;
+pub mod cva6;
 mod elf;
+mod htif;
 pub(in crate::isarch::fuzz) mod process;
 pub(in crate::isarch::fuzz) mod riscv;
 pub(in crate::isarch::fuzz) mod xiangshan;
