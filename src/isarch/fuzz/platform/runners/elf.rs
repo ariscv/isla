@@ -73,6 +73,18 @@ pub(super) fn verify(
         return Err("ELF 快照区必须位于可写装载段".into());
     }
 
+    if artifact.symbols.contains_key("tohost") || artifact.symbols.contains_key("fromhost") {
+        let tohost = symbol("tohost")?;
+        if tohost % 16 != 0
+            || tohost.checked_add(8) != Some(symbol("fromhost")?)
+            || load(tohost, 16, ph::PF_W) != Some(&[0; 16])
+            || tohost < snapshot + 304
+            || tohost != symbol("_stack_top")?
+        {
+            return Err("ELF 的 tohost/fromhost 位置、间距或初值错误".into());
+        }
+    }
+
     let mut instructions = BTreeMap::new();
     for section in elf
         .section_headers

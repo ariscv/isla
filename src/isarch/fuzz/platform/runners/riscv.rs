@@ -1,4 +1,4 @@
-//! 香山与 Ara 共用的寄存器装载、现场保存和载荷取证。
+//! RISC-V 各平台共用的寄存器装载、现场保存和载荷取证。
 use crate::isarch::isa::{
     riscv::{
         sample::{
@@ -529,7 +529,8 @@ pub(in crate::isarch::fuzz) fn prepare(
 
     if install_permissive_pmp {
         let pmp = pmp.expect("permissive PMP 仅在平台支持 PMP 时安装");
-        let all_napot = (1u64 << (pmp.address_bits.saturating_sub(2))) - 1;
+        // address_bits 已是 pmpaddr 的位宽，不含物理地址最低两位。
+        let all_napot = (1u64 << pmp.address_bits) - 1;
         writeln!(init, "    li t0, {all_napot:#x}\n    csrw pmpaddr0, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0")
             .unwrap();
     } else {

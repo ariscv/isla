@@ -60,6 +60,7 @@ impl RunnerRegistry {
         let mut registry = Self::default();
         registry.register::<runners::xiangshan::XiangShanRunner>();
         registry.register::<runners::ara::AraRunner>();
+        registry.register::<runners::chipyard::ChipyardRunner>();
         registry
     }
 }
@@ -268,3 +269,6 @@ impl Platform {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod chipyard_tests;
