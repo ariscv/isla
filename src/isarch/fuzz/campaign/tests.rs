@@ -42,6 +42,7 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
         record: json!({"sample_id":sample_id}),
         judged: Some(row.clone()),
         certificate: Some(row),
+        extraction: Duration::ZERO,
         feature: None,
         parent_entry: None,
     }
@@ -245,6 +246,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
             &crate::isarch::target::RV64::default(),
             &mut NoModel,
             1,
+            Duration::ZERO,
         );
         assert_eq!(timing["mutants"], 0);
         timing
@@ -467,8 +469,20 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
             ]
         );
     }
-    let timing =
-        run(&options, (None, false), &corpus, &corpus, &directory, &paths, &facts, &shared, target, &mut NoModel, 1);
+    let timing = run(
+        &options,
+        (None, false),
+        &corpus,
+        &corpus,
+        &directory,
+        &paths,
+        &facts,
+        &shared,
+        target,
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    );
     let samples = lines(&options.output.join("mutants.jsonl"));
     let records = lines(&options.output.join("mutations.jsonl"));
     if stop_on_model {
@@ -566,6 +580,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
             record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
             judged: Some(row.clone()),
             certificate: Some(row),
+            extraction: Duration::ZERO,
             feature: None,
             parent_entry: None,
         };
@@ -737,7 +752,6 @@ fn campaign_certify_all_compares_fast_and_certified_results() {
 
 struct MockCampaignRunner {
     worker: std::path::PathBuf,
-    policy: KnownBugPolicy,
 }
 
 impl super::super::platform::PlatformRunner for MockCampaignRunner {
@@ -770,7 +784,7 @@ impl super::super::platform::PlatformRunner for MockCampaignRunner {
         request: super::super::platform::runners::ExecutionRequest<'_>,
     ) -> ExecutionResult {
         use super::super::platform::{
-            observation::{MismatchCategory, ObservedSideOutcome, RunStatus},
+            observation::{ObservedSideOutcome, RunStatus},
             runners::{process::run_command, ExecutionResult},
             DifftestObservation, SideObservation,
         };
@@ -795,7 +809,13 @@ impl super::super::platform::PlatformRunner for MockCampaignRunner {
             (side("DUT"), side("REF"), "cancelled", RunStatus::Cancelled)
         } else {
             assert_eq!(outcome.code(), Some(7));
-            (trap("DUT", 5, None), trap("REF", 13, Some(0x20000000)), "dut!=ref", RunStatus::Completed)
+            let known = std::fs::read_to_string(directory.join("known.json")).unwrap() == "true";
+            (
+                trap("DUT", 5, known.then_some(0x20000000)),
+                trap("REF", 13, Some(0x20000000)),
+                "dut!=ref",
+                RunStatus::Completed,
+            )
         };
         let mut observation = DifftestObservation::from_sides(
             sample.sample_id,
@@ -805,12 +825,6 @@ impl super::super::platform::PlatformRunner for MockCampaignRunner {
             reference,
             status,
         );
-        if !outcome.cancelled && std::fs::read_to_string(directory.join("known.json")).unwrap() == "true" {
-            observation.mismatch.category = MismatchCategory::KnownBug;
-            observation.mismatch.filtered = self.policy == KnownBugPolicy::Filter;
-            observation.mismatch.rule_id = Some("R-XS-001".into());
-            observation.mismatch.details.insert("policy".into(), json!(self.policy));
-        }
         observation.evidence = outcome.evidence().as_object().unwrap().clone();
         observation.evidence.extend(json!({"phase":"execute","reason":"cause","log":log_path,"elf_sha256":"相同的测试程序","log_complete":true})
             .as_object().unwrap().clone());
@@ -879,14 +893,20 @@ sys.exit(7)
     }
     certify_fixture(&mut parent, 0x0000b103);
     let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
-    let config = Arc::new(PlatformConfig::load(&config_path, None).unwrap().unwrap());
+    let mut config = PlatformConfig::load(&config_path, None).unwrap().unwrap();
+    // 替身仅产生两侧观测，由平台公共入口匹配完整根因键、应用策略并写回证据。
+    config.rules = Default::default();
+    config.rules.known_bug_policy = known_bug_policy;
+    config.rules.known_bugs.push(json!({"rule_id":"R-XS-001","reason":"测试用已知异常","key":{
+        "direction":"ref","isla":{"trap":13},"dut_check":null,"ref_check":null,
+        "dut":{"kind":"sync_trap","cause":5,"tval":536870912,"trap_priv":null,"source_priv":null},
+        "ref":{"kind":"sync_trap","cause":13,"tval":536870912,"trap_priv":null,"source_priv":null}
+    }}));
+    let config = Arc::new(config);
     let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
-    let platform = Platform::new(
-        config,
-        Arc::new(Riscv64Isa::with_replay(replay)),
-        Arc::new(MockCampaignRunner { worker, policy: known_bug_policy }),
-    )
-    .unwrap();
+    let platform =
+        Platform::new(config, Arc::new(Riscv64Isa::with_replay(replay)), Arc::new(MockCampaignRunner { worker }))
+            .unwrap();
     parent.path_signature = 123;
     parent.sample_id = 0;
     parent.class_id = Some(0);
@@ -954,6 +974,7 @@ sys.exit(7)
         &crate::isarch::target::RV64::default(),
         &mut model,
         threads,
+        Duration::from_nanos(77),
     );
     let samples = lines(&output.join("mutants.jsonl"));
     let records = lines(&output.join("mutations.jsonl"));
@@ -976,7 +997,18 @@ sys.exit(7)
     );
     let read_summary =
         |name| -> Value { serde_json::from_reader(std::fs::File::open(output.join(name)).unwrap()).unwrap() };
-    assert_eq!(read_summary("findings-summary.json")["executed"], executed);
+    assert_eq!(read_summary("findings-summary.json")["attempts"], executed);
+    assert_eq!(read_summary("findings-summary.json")["executed"], if cancel.is_some() { 0 } else { 3 });
+    assert_eq!(timing["stages"]["execute_test"]["count"], executed);
+    assert_eq!(timing["stages"]["update_corpus"]["count"], executed);
+    assert_eq!(timing["stages"]["mutate"]["count"], 0);
+    assert_eq!(timing["stages"]["initial_corpus_solve"], json!({"total_ns":77,"count":1,"mean_ns":77.0}));
+    if cancel.is_none() {
+        assert_eq!(timing["stages"]["certify"]["count"], 3);
+    }
+    let stages = read_summary("campaign-stop.json");
+    assert_eq!(read_summary("run-manifest.json")["stages"], stages["stages"]);
+    assert_eq!(read_summary("feedback-summary.json")["stages"], stages["stages"]);
     let feedback = read_summary("feedback-summary.json");
     assert_eq!(feedback["selection"], "all");
     assert_eq!(feedback["initial"]["model_semantic"]["class_value_buckets"], 42);
@@ -1018,6 +1050,13 @@ sys.exit(7)
             observations.iter().find(|observation| observation["finding"]["mismatch_category"] == "known_bug").unwrap();
         assert_eq!(known["finding"]["rule_id"], "R-XS-001");
         assert_eq!(known["finding"]["known_bug_policy"], policy);
+        let evidence = read_summary(if known_bug_policy == KnownBugPolicy::Seed {
+            "difftest/input-000002/result.json"
+        } else {
+            "difftest/input-000003/result.json"
+        });
+        assert_eq!(evidence["mismatch"]["rule_id"], "R-XS-001");
+        assert_eq!(evidence["mismatch"]["policy"], policy);
         let summary = read_summary("findings-summary.json");
         assert_eq!(summary["known_bugs"], 1);
         assert_eq!(summary["allowed_mismatches"], 0);
@@ -1208,6 +1247,7 @@ fn check_stub_campaign(stop_on_round: bool) {
                     record,
                     judged: Some(row.clone()),
                     certificate: Some(row),
+                    extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, parent_index)),
                 },
@@ -1327,7 +1367,7 @@ fn check_stub_campaign(stop_on_round: bool) {
     assert_eq!(samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(), [0, 1, 7, 5, 4, 3]);
     assert_eq!(resumed.entries[0][2].origin, "known_bug_seed");
     assert_eq!(resumed.entries[0][2].input_id, "mutant:7");
-    assert_eq!(resumed.feedback.model.unwrap().snapshot()["class_value_buckets"], 1);
+    assert_eq!(resumed.feedback.model.unwrap().snapshot()["class_value_buckets"], 5);
     assert_eq!(resumed.feedback.verilator.unwrap().snapshot(), json!({"hits":{"point":5}}));
     assert_eq!(resumed.feedback.dut_perf.unwrap().snapshot(), json!({"counters":{"hardware_cycles":16}}));
     drop(writer);
@@ -1450,6 +1490,7 @@ fn campaign_import_uses_history_maximum_and_attributes_control_to_mutant_parent(
         &crate::isarch::target::RV64::default(),
         &mut model,
         1,
+        Duration::ZERO,
     );
     assert_eq!(timing["completed_samples"], 1);
     let rows = lines(&output.join("mutations.jsonl"));
@@ -1537,6 +1578,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
                     record,
                     judged: Some(row.clone()),
                     certificate: Some(row),
+                    extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, 0)),
                 },
@@ -1550,4 +1592,44 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
     assert_eq!(state.pending, 0);
     write_corpus_lineage(output, &state.entries);
     writer.finish(&options, &options.feedback, &initial, &state);
+}
+
+#[test]
+fn concurrent_candidates_are_claimed_once_before_certification() {
+    let schedule = test_schedule(0);
+    let mut sample = super::super::tests::example_sample();
+    sample.path_signature = 0;
+    std::thread::scope(|scope| {
+        let jobs = (0..16).map(|_| scope.spawn(|| schedule.claim_candidate(&sample, 123))).collect::<Vec<_>>();
+        assert_eq!(jobs.into_iter().map(|job| usize::from(job.join().unwrap())).sum::<usize>(), 1);
+    });
+    assert!(schedule.claim_candidate(&sample, 124));
+    assert_eq!(schedule.state.lock().unwrap().pending, 0);
+}
+
+#[test]
+fn invalid_attempts_leave_effective_progress_unchanged_and_have_a_separate_limit() {
+    let now = Instant::now();
+    let mut progress = StopProgress::new(now);
+    for _ in 0..1023 {
+        progress.invalid_attempt();
+    }
+    assert_eq!(progress.reason(None, None, Some(1), None, 0, now), None);
+    progress.record(false, false, now);
+    for _ in 0..1024 {
+        progress.invalid_attempt();
+    }
+    assert_eq!((progress.completed, progress.stalled, progress.bugs), (1, 1, 0));
+    assert_eq!(progress.reason(None, None, Some(2), None, 0, now), Some("consecutive-invalid-attempts"));
+}
+
+#[test]
+fn stage_totals_merge_and_zero_counts_are_well_defined() {
+    let mut stage = Stage::default();
+    assert_eq!(stage.snapshot(), json!({"total_ns":0,"count":0,"mean_ns":0.0}));
+    stage.record(Duration::from_nanos(2));
+    let mut other = Stage::default();
+    other.record(Duration::from_nanos(5));
+    stage.merge(other);
+    assert_eq!(stage.snapshot(), json!({"total_ns":7,"count":2,"mean_ns":3.5}));
 }

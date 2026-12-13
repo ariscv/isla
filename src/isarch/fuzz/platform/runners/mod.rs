@@ -34,6 +34,10 @@ pub struct ExecutionRequest<'a> {
 }
 
 pub trait PlatformRunner: Send + Sync {
+    fn mismatch_predicates(&self) -> Vec<super::MismatchPredicate> {
+        Vec::new()
+    }
+
     fn supported_feedback(&self) -> Vec<&'static str> {
         Vec::new()
     }

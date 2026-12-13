@@ -58,6 +58,7 @@ fn registry_uses_injected_factories_and_reports_platform_names() {
     let mut config = config();
     config.isa = "mock-architecture".into();
     config.runner = "mock-runner".into();
+    config.rules = Default::default();
     config.dut.name = "待测模拟模型".into();
     config.reference.name = "参考模拟模型".into();
     let overrides = CliOverrides::default();
@@ -68,6 +69,7 @@ fn registry_uses_injected_factories_and_reports_platform_names() {
     let mut config = self::config();
     config.isa = "mock-architecture".into();
     config.runner = "mock-runner".into();
+    config.rules = Default::default();
     config.dut.name = "待测模拟模型".into();
     config.reference.name = "参考模拟模型".into();
     isas.register_fn("mock-architecture", |config, _| {
@@ -373,4 +375,57 @@ fn vexriscv_checks_full_access_even_when_sail_traps() {
             }
         }
     }
+}
+
+#[test]
+fn every_platform_matches_exact_rules_with_selected_policy() {
+    use crate::isarch::fuzz::{difftest::tests::mock_comparison, KnownBugPolicy};
+    use observation::MismatchCategory;
+    let base = config();
+    let isa = Riscv64Isa::with_replay(Riscv64Isa::replay_config(&base.architecture, &base.harness).unwrap());
+    let mut case = crate::isarch::isa::SampleCodec::generate_case(&isa, &sample()).unwrap();
+    case.riscv_mut().pte_addresses.clear();
+    case.riscv_mut().pte_levels.clear();
+    case.riscv_mut().scalar_access.as_mut().unwrap().va = 0x80002000;
+    let rule = json!({"key":{"ptes":[],"dut_cause":5,"ref_cause":13,"isla_consistent_side":"ref",
+        "instruction":"0x0000b103","effective_address":"0x0000000080002000"},"reason":"测试差异","rule_id":"R-TEST"});
+    for name in [
+        "riscv64_xiangshan",
+        "riscv64_ara",
+        "riscv64_boom",
+        "riscv64_rocket",
+        "riscv64_cva6",
+        "riscv64_vexiiriscv",
+        "riscv32_ibex",
+        "riscv32_vexriscv",
+    ] {
+        for (policy, filtered) in
+            [(KnownBugPolicy::Filter, true), (KnownBugPolicy::Guide, false), (KnownBugPolicy::Seed, false)]
+        {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("configs/{name}.toml"));
+            let mut config = PlatformConfig::load(&path, None).unwrap().unwrap();
+            config.rules.known_bugs.push(rule.clone());
+            let platform =
+                Platform::from_config(config, &CliOverrides { known_bug_policy: policy, ..Default::default() })
+                    .unwrap();
+            let mut observation = mock_comparison(1, 1, "dut!=ref");
+            platform.rules.apply(&case, &mut observation);
+            assert_eq!(observation.mismatch.category, MismatchCategory::KnownBug, "{name}");
+            assert_eq!(observation.mismatch.filtered, filtered);
+            assert_eq!(observation.mismatch.rule_id.as_deref(), Some("R-TEST"));
+            assert_eq!(observation.mismatch.details["policy"], json!(policy));
+            let mut failed = mock_comparison(2, 2, "dut!=ref");
+            failed.status = RunStatus::InfraError("测试".into());
+            platform.rules.apply(&case, &mut failed);
+            assert_eq!(failed.mismatch.category, MismatchCategory::Unknown);
+        }
+    }
+    let mut config = rv32_config("ibex");
+    config.rules.allowed_mismatches.push(rule.clone());
+    config.rules.known_bugs.push(rule);
+    let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
+    let mut observation = mock_comparison(1, 1, "dut!=ref");
+    platform.rules.apply(&case, &mut observation);
+    assert_eq!(observation.mismatch.category, MismatchCategory::AllowedMismatch);
+    assert!(observation.mismatch.filtered);
 }

@@ -26,10 +26,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod output;
+mod timing;
 #[cfg(test)]
 use super::Executor;
 pub(super) use output::recover_history;
 use output::CampaignOutput;
+use timing::Stage;
 
 pub(super) struct FeedbackScheduler {
     counts: Vec<usize>,
@@ -207,14 +209,19 @@ struct StopProgress {
     completed: usize,
     bugs: usize,
     stalled: usize,
+    consecutive_invalid: usize,
     last_progress: Instant,
 }
 
 impl StopProgress {
     fn new(now: Instant) -> Self {
-        Self { completed: 0, bugs: 0, stalled: 0, last_progress: now }
+        Self { completed: 0, bugs: 0, stalled: 0, consecutive_invalid: 0, last_progress: now }
+    }
+    fn invalid_attempt(&mut self) {
+        self.consecutive_invalid += 1;
     }
     fn record(&mut self, covered: bool, bug: bool, now: Instant) {
+        self.consecutive_invalid = 0;
         self.completed += 1;
         self.bugs += usize::from(bug);
         if covered || bug {
@@ -233,7 +240,10 @@ impl StopProgress {
         rounds: usize,
         now: Instant,
     ) -> Option<&'static str> {
-        if max_rounds.is_some_and(|limit| rounds >= limit) {
+        // 只限制连续无效的差分尝试，避免全不可回放的对照流永不结束。
+        if self.consecutive_invalid >= 1024 {
+            Some("consecutive-invalid-attempts")
+        } else if max_rounds.is_some_and(|limit| rounds >= limit) {
             Some("max-rounds")
         } else if stop_on_bugs.is_some_and(|limit| self.bugs >= limit) {
             Some("stop-on-bugs")
@@ -254,6 +264,7 @@ type MutationKey = (usize, usize, usize);
 struct Schedule {
     entries: Vec<Vec<CorpusEntry>>,
     keys: BTreeSet<u128>,
+    candidates: BTreeSet<u128>,
     feedback: FeedbackState,
     hits: Vec<usize>,
     findings: Vec<(bool, bool)>,
@@ -274,6 +285,7 @@ impl Schedule {
         let keys = entries.iter().flatten().map(|entry| corpus::input_key(&entry.sample)).collect();
         Self {
             entries,
+            candidates: BTreeSet::new(),
             keys,
             feedback,
             hits: vec![0; classes],
@@ -359,6 +371,13 @@ struct CampaignSchedule {
 }
 
 impl CampaignSchedule {
+    fn claim_candidate(&self, sample: &Sample, signature: u64) -> bool {
+        // 变异器清除了未认证样本的路径签名，键仍须按目标路径隔离。哈希计算留在锁外。
+        let key = corpus::input_key_on_path(sample, signature);
+        let mut state = self.state.lock().unwrap();
+        !state.keys.contains(&key) && state.candidates.insert(key)
+    }
+
     fn stop(&self, reason: &'static str) {
         // 异常发生在持锁区时，守卫仍然必须唤醒其余线程。
         let state = self.state.lock();
@@ -435,11 +454,11 @@ impl Drop for Reservation {
 
 #[derive(Default)]
 struct Preparation {
-    attempts: usize,
+    duplicates: usize,
     exhausted: usize,
-    generate_seconds: f64,
+    mutate: Stage,
     fast_seconds: f64,
-    certify_seconds: f64,
+    certify: Stage,
 }
 
 struct Prepared {
@@ -448,6 +467,7 @@ struct Prepared {
     judged: Option<Value>,
     certificate: Option<Value>,
     feature: Option<Feature>,
+    extraction: Duration,
     parent_entry: Option<(usize, usize)>,
 }
 
@@ -650,6 +670,7 @@ pub(super) fn run<B: BV>(
     target: &dyn Target<B>,
     #[cfg(test)] executor: &mut (impl Executor<Input = super::classifier::Job, Output = super::classifier::Outcome> + Send),
     threads: usize,
+    initial_solve: Duration,
 ) -> Value {
     if let Some(warning) = budget_warning(options.budget, corpus.len()) {
         eprintln!("{warning}");
@@ -876,16 +897,16 @@ pub(super) fn run<B: BV>(
                             state = schedule.changed.wait(state).unwrap();
                         }
                     };
-                    let generate_started = Instant::now();
                     let (sample, mut record, parent_entry) = match scheduled {
                         Scheduled::Control(sample, record, parent_entry) => (sample, record, Some(parent_entry)),
                         Scheduled::Mutation { mut job, parent_entry, target_index } => {
-                            preparation.attempts += 1;
+                            let generate_started = Instant::now();
                             let key = classes[target_index].path_key();
                             let mutator = mutators.entry(key).or_insert_with(|| {
                                 super::mutator::SolverMutator::new(paths_by_key[&key], &context, shared, target)
                             });
                             let candidate = until_program_stop(mutator.generate(&job.parent, &job.record, &mut job.rng), "求解器变异失败");
+                            preparation.mutate.record(generate_started.elapsed());
                             let Some(candidate) = candidate else { break 'produce; };
                             let exhausted = candidate.is_none().then(|| {
                                 let targets = targets_by_path[&classes[cluster_id].path_key()].as_slice();
@@ -896,22 +917,27 @@ pub(super) fn run<B: BV>(
                                 preparation.exhausted += 1;
                                 continue;
                             };
+                            if !schedule.claim_candidate(&sample,classes[target_index].path_signature) {
+                                preparation.duplicates += 1;
+                                continue;
+                            }
                             job.record["changes"] = json!(*mutator.changes.borrow());
                             (sample, job.record, Some(parent_entry))
                         }
                     };
-                    preparation.generate_seconds += generate_started.elapsed().as_secs_f64();
                     if schedule.producer_stop.requested() || difftest::cancelled_requested() { break; }
                     let direct_certified = options.difftest.is_some() && !options.certify_all;
                     let classification_started = Instant::now();
-                    let Some(mut judged) = until_program_stop(classify(&sample, direct_certified), "fuzz 判定失败") else { break; };
-                    if direct_certified { preparation.certify_seconds += classification_started.elapsed().as_secs_f64(); }
+                    let judged = until_program_stop(classify(&sample, direct_certified), "fuzz 判定失败");
+                    if direct_certified { preparation.certify.record(classification_started.elapsed()); }
                     else { preparation.fast_seconds += classification_started.elapsed().as_secs_f64(); }
+                    let Some(mut judged) = judged else { break; };
                     let actual = judged.as_ref().map(|row| directory.identity(&options.scenario, row));
                     record["actual_identity"] = json!(actual);
                     if !record["target_identity"].is_null() {
                         assert_eq!(record["target_identity"], json!(actual), "求解器 mutant 未命中目标类");
                     }
+                    let extraction = Instant::now();
                     let feature = actual.as_ref().filter(|_| selection.enabled("model_semantic")).map(|identity| {
                         let concrete = serde_json::from_value(judged.as_ref().unwrap()["sample"].clone()).unwrap();
                         super::feedback::extract(&concrete, identity, isa.expect("模型覆盖需要指令集实现"))
@@ -919,12 +945,14 @@ pub(super) fn run<B: BV>(
                     let novel = feature.as_ref().is_some_and(|feature| {
                         schedule.state.lock().unwrap().feedback.model.as_ref().unwrap().is_novel(feature)
                     });
+                    let extraction = extraction.elapsed();
                     let needs_certificate = judged.is_some() && (options.certify_all || options.difftest.is_some() || novel);
                     let mut certificate = if needs_certificate {
                         let certified = if direct_certified { judged.clone() } else {
                             let started = Instant::now();
-                            let Some(certified) = until_program_stop(classify(&sample, true), "fuzz 认证判定失败") else { break; };
-                            preparation.certify_seconds += started.elapsed().as_secs_f64();
+                            let certified = until_program_stop(classify(&sample, true), "fuzz 认证判定失败");
+                            preparation.certify.record(started.elapsed());
+                            let Some(certified) = certified else { break; };
                             if let (Some(fast), Some(proof)) = (&mut judged, &certified) {
                                 assert!(corpus::align_nondeterministic_registers(&mut fast["sample"], &proof["sample"]), "快档与认证档结果不同");
                             }
@@ -940,7 +968,7 @@ pub(super) fn run<B: BV>(
                             row["sample"]["class_id"] = json!(class_id);
                         }
                     }
-                    let input = Prepared { sample, record, judged, certificate, feature, parent_entry };
+                    let input = Prepared { sample, record, judged, certificate, feature, extraction, parent_entry };
                     if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) { break; }
                 }
                 guard.disarm();
@@ -953,11 +981,11 @@ pub(super) fn run<B: BV>(
         for producer in producers {
             match producer.join() {
                 Ok(local) => {
-                    preparation.attempts += local.attempts;
+                    preparation.duplicates += local.duplicates;
                     preparation.exhausted += local.exhausted;
-                    preparation.generate_seconds += local.generate_seconds;
+                    preparation.mutate.merge(local.mutate);
                     preparation.fast_seconds += local.fast_seconds;
-                    preparation.certify_seconds += local.certify_seconds;
+                    preparation.certify.merge(local.certify);
                 }
                 Err(payload) => {
                     panic.get_or_insert(payload);
@@ -994,7 +1022,13 @@ pub(super) fn run<B: BV>(
     assert_eq!(state.pending, 0, "停机后仍有已调度样本");
     refresh_round(&mut state);
     write_corpus_lineage(&options.output, &state.entries);
-    writer.finish(options, &selection, &initial_coverage, &state);
+    writer.stages.initial_corpus_solve = Stage { count: corpus.len(), total: initial_solve };
+    writer.stages.mutate = preparation.mutate;
+    writer.stages.certify = preparation.certify;
+    let stages = writer.finish(options, &selection, &initial_coverage, &state);
+    let mut manifest = options.difftest.as_ref().map_or_else(|| json!({"schema_version":1}), Selection::manifest);
+    manifest["stages"] = stages.clone();
+    super::io::write_json(&options.output.join("run-manifest.json"), &manifest);
     let panic_message = panic.as_ref().map(|payload| {
         payload
             .downcast_ref::<String>()
@@ -1002,11 +1036,17 @@ pub(super) fn run<B: BV>(
             .or(payload.downcast_ref::<&str>().copied())
             .unwrap_or("非字符串线程异常")
     });
-    let timing = json!({"campaign_seconds":started.elapsed().as_secs_f64(),"producers":producer_threads,"prepared_capacity":capacity,
-        "generate_seconds":preparation.generate_seconds,"fast_seconds":preparation.fast_seconds,"hardware_seconds":hardware_seconds,
-        "certify_seconds":preparation.certify_seconds,"solver_attempts":preparation.attempts,"exhausted_requests":preparation.exhausted,
-        "certified":writer.certified,"corpus_added":state.admitted,"completed_samples":state.progress.completed,"rounds":state.rounds.completed,
-        "mutants":writer.completed,"cancelled":cancelled.is_some(),"stop_reason":stop_reason,"stop_signal":stop_signal,"panic":panic_message});
+    let timing = json!({
+        "campaign_seconds":started.elapsed().as_secs_f64(),"producers":producer_threads,"prepared_capacity":capacity,
+        "stages":stages,"generate_seconds":preparation.mutate.total.as_secs_f64(),
+        "fast_seconds":preparation.fast_seconds,"hardware_seconds":hardware_seconds,
+        "certify_seconds":preparation.certify.total.as_secs_f64(),"solver_attempts":preparation.mutate.count,
+        "duplicate_candidates":preparation.duplicates,"exhausted_requests":preparation.exhausted,
+        "certified":writer.certified,"corpus_added":state.admitted,"completed_samples":state.progress.completed,
+        "stalled":state.progress.stalled,"consecutive_invalid":state.progress.consecutive_invalid,
+        "attempts":writer.attempts,"rounds":state.rounds.completed,"mutants":writer.attempts,
+        "cancelled":cancelled.is_some(),"stop_reason":stop_reason,"stop_signal":stop_signal,"panic":panic_message
+    });
     super::io::write_json(&options.output.join("campaign-stop.json"), &timing);
     eprintln!("[FUZZ_CAMPAIGN_STOP] {timing}");
     if let Some(payload) = panic {

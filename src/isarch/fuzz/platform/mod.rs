@@ -1,10 +1,13 @@
 //! 指令集与平台执行器通过统一配置组合。
 mod config;
 pub mod observation;
+mod rules;
 pub mod runners;
 
 pub use config::{CliOverrides, PlatformConfig};
 pub use observation::{DifftestObservation, MismatchVerdict, SideObservation, SideStatus};
+pub use rules::MismatchPredicate;
+use rules::MismatchRules;
 pub use runners::{PlatformRunner, RegisteredRunner};
 
 use self::runners::{build_elf, BuildTools, ExecutionRequest, ExecutionResult};
@@ -84,6 +87,7 @@ pub struct Platform {
     dut_name: String,
     ref_name: String,
     rule_ids: Vec<String>,
+    rules: MismatchRules,
     manifest: Value,
 }
 
@@ -111,6 +115,7 @@ impl Platform {
         tools: BuildTools,
         manifest: Value,
     ) -> Self {
+        let rules = MismatchRules::new(&config.rules, runner.mismatch_predicates());
         let rule_ids =
             config.rules.known_bugs.iter().filter_map(|rule| rule["rule_id"].as_str().map(str::to_owned)).collect();
         Self {
@@ -118,6 +123,7 @@ impl Platform {
             runner,
             tools,
             rule_ids,
+            rules,
             dut_name: config.dut.name.clone(),
             ref_name: config.reference.name.clone(),
             config,
@@ -244,13 +250,15 @@ impl Platform {
                                 return Err("cancelled".into());
                             }
                             self.runner.verify_elf(&artifact, &generated.case)?;
-                            Ok(self.runner.execute(
+                            let mut result = self.runner.execute(
                                 sample,
                                 &generated.case,
                                 &artifact,
                                 &directory,
                                 ExecutionRequest { submit_index: index, stop, feedback },
-                            ))
+                            );
+                            self.rules.apply(&generated.case, &mut result.observation);
+                            Ok(result)
                         };
                         match run() {
                             Ok(result) => result,

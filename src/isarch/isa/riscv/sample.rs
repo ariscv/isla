@@ -413,6 +413,20 @@ pub(crate) struct ScalarAccess {
     pub store: bool,
 }
 
+pub(crate) fn instruction_csr(bytes: &[u8]) -> Option<(u16, bool)> {
+    let [a, b, c, d] = *bytes else { return None };
+    let word = u32::from_le_bytes([a, b, c, d]);
+    let op = (word >> 12) & 7;
+    if word & 127 != 0x73 || op == 0 || op == 4 {
+        return None;
+    }
+    Some(((word >> 20) as u16, op & 3 == 1 || (word >> 15) & 31 != 0))
+}
+
+pub(crate) fn register_index(name: &str, prefix: &str) -> Option<u32> {
+    name.strip_prefix(prefix)?.parse().ok().filter(|index| *index < 32)
+}
+
 pub(crate) fn instruction_encoding(sample: &Sample) -> Result<Vec<u8>, String> {
     let value = sample.pre_registers.get("$encoding").ok_or("缺少认证机器码 $encoding")?;
     let width = value["bits"].as_str().ok_or("$encoding 必须为位串")?.len();

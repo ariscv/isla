@@ -21,7 +21,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct DifftestResults {
-    executed: usize,
+    attempts: usize,
     findings: usize,
     groups: BTreeMap<String, Value>,
     root_cause_groups: BTreeMap<String, Value>,
@@ -68,7 +68,7 @@ impl DifftestResults {
     pub(super) fn write_summary(&self, output: &Path) {
         write_json(
             &output.join("findings-summary.json"),
-            &json!({"executed":self.executed,"agree":self.agree,
+            &json!({"attempts":self.attempts,"executed":self.attempts-self.infrastructure-self.unreplayable-self.cancelled,"agree":self.agree,
                 "mismatch":self.findings-self.infrastructure-self.unreplayable-self.cancelled,
                 "filtered":self.filtered,"duplicate_unknown":self.duplicate_unknown,
                 "allowed_mismatches":self.allowed_mismatches,"known_bugs":self.known_bugs,
@@ -98,7 +98,7 @@ impl DifftestResults {
         identity: &Value,
         index: usize,
     ) -> (Value, Option<Value>, bool) {
-        self.executed += 1;
+        self.attempts += 1;
         let mut new = false;
         if let Some(finding) = &mut finding {
             finding["sample_id"] = json!(index);
@@ -177,6 +177,7 @@ impl RecordedFinding {
     }
 }
 
+const JOURNAL_BATCH: usize = 64;
 const JOURNAL: &str = "feedback-state.jsonl";
 const CORPUS: &str = "corpus.jsonl";
 const ADMISSIONS: &str = "corpus-added.jsonl";
@@ -261,7 +262,8 @@ pub(super) struct CampaignOutput<'a> {
     feedback: JsonLines,
     streams: BTreeMap<&'static str, JsonLines>,
     hardware: DifftestResults,
-    pub(super) completed: usize,
+    pub(super) stages: super::timing::Stages,
+    pub(super) attempts: usize,
     pub(super) certified: usize,
 }
 
@@ -325,7 +327,8 @@ impl<'a> CampaignOutput<'a> {
                     .collect(),
                 ..DifftestResults::default()
             },
-            completed: 0,
+            stages: Default::default(),
+            attempts: 0,
             certified: 0,
         };
 
@@ -386,7 +389,16 @@ impl<'a> CampaignOutput<'a> {
         submission: Submission,
         result: Option<super::ExecutionResult>,
     ) {
+        let started = Instant::now();
         let Submission { input, cluster_id, reservation } = submission;
+        // 纯模型模式按模型试验计数。差分模式只接受取得完整观测的结果。
+        let effective = match &result {
+            Some(result) => {
+                self.stages.execute_test.record(result.execution_time);
+                result.observation.status == RunStatus::Completed
+            }
+            None => options.difftest.is_none(),
+        };
         let PreparedFields { model, points, perf, observed, finding, new_bug, cancelled } =
             self.feedback_inputs(&input, result);
         let index = input.sample.sample_id as usize;
@@ -399,7 +411,7 @@ impl<'a> CampaignOutput<'a> {
         let finding_reward = new_bug && options.feedback != FeedbackSelection::None;
         let can_admit = regression || (!known && (model.is_some() || points.is_some() || finding_reward));
         let certified_sample =
-            input.certificate.as_ref().filter(|_| actual_class.is_some() && can_admit && !cancelled).map(|row| {
+            input.certificate.as_ref().filter(|_| actual_class.is_some() && can_admit && effective).map(|row| {
                 let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
                 let key = corpus::input_key(&sample);
                 (sample, key)
@@ -409,8 +421,8 @@ impl<'a> CampaignOutput<'a> {
             let mut state = schedule.state.lock().unwrap();
             let new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
             if let Some(class) = actual_class {
-                state.hits[class] += usize::from(!cancelled);
-                if !cancelled
+                state.hits[class] += usize::from(effective);
+                if effective
                     && state.weighted.is_none()
                     && options.budget.is_some_and(|budget| state.hits[class] == budget.div_ceil(classes.len()))
                 {
@@ -418,7 +430,7 @@ impl<'a> CampaignOutput<'a> {
                 }
                 update_class_findings(&mut state.findings[class], finding.as_ref());
             }
-            if let Some((parent, entry)) = input.parent_entry.filter(|_| input.judged.is_some() && !cancelled) {
+            if let Some((parent, entry)) = input.parent_entry.filter(|_| input.judged.is_some() && effective) {
                 let entry = &mut state.entries[parent][entry];
                 entry.children_executed += 1;
                 entry.children_novel_buckets += new_coverage;
@@ -426,7 +438,7 @@ impl<'a> CampaignOutput<'a> {
                 entry.children_new_disagreements += usize::from(new_bug);
             }
             let credible = !known && (new_coverage != 0 || finding_reward);
-            let added = actual_class.filter(|_| (regression || credible) && !cancelled).and_then(|class| {
+            let added = actual_class.filter(|_| (regression || credible) && effective).and_then(|class| {
                 let (sample, key) = certified_sample.as_ref().expect("新增语料必须先认证");
                 state.keys.insert(*key).then(|| {
                     let origin = if regression { "known_bug_seed" } else { "novel" };
@@ -439,9 +451,11 @@ impl<'a> CampaignOutput<'a> {
                     (sample, id, origin)
                 })
             });
-            if !cancelled {
+            if effective {
                 state.rounds.complete(cluster_id);
                 state.progress.record(new_coverage != 0, new_bug, Instant::now());
+            } else if !cancelled {
+                state.progress.invalid_attempt();
             }
             let before = state.weighted.as_ref().map(|scheduler| scheduler.scores.clone());
             state.update_scores(classes);
@@ -506,14 +520,18 @@ impl<'a> CampaignOutput<'a> {
                 .collect(),
         };
         self.feedback.record(&record);
-        self.feedback.sync();
+        // JSONL 逐条刷新，确保在线读者可见。每 64 条同步提交日志，收尾补齐最后一批。
+        if (self.attempts + 1) % JOURNAL_BATCH == 0 {
+            self.feedback.sync();
+        }
         for (name, (_, row)) in &record.rows {
             self.streams.get_mut(name.as_str()).unwrap().record_text(row);
         }
         self.report.accumulate(&rows["ledger.jsonl"]);
-        self.completed += 1;
+        self.attempts += 1;
         self.certified += usize::from(input.certificate.is_some());
         drop(reservation);
+        self.stages.update_corpus.record(input.extraction + started.elapsed());
     }
 
     fn feedback_inputs(&mut self, input: &super::Prepared, result: Option<super::ExecutionResult>) -> PreparedFields {
@@ -541,7 +559,19 @@ impl<'a> CampaignOutput<'a> {
         }
     }
 
-    pub(super) fn finish(&self, options: &Options, selection: &FeedbackSelection, initial: &Value, state: &Schedule) {
+    pub(super) fn finish(
+        &mut self,
+        options: &Options,
+        selection: &FeedbackSelection,
+        initial: &Value,
+        state: &Schedule,
+    ) -> Value {
+        if self.attempts % JOURNAL_BATCH != 0 {
+            let started = Instant::now();
+            self.feedback.sync();
+            self.stages.update_corpus.total += started.elapsed();
+        }
+        let stages = self.stages.snapshot();
         self.report.finish();
         self.hardware.write_summary(&options.output);
         write_json(
@@ -549,8 +579,10 @@ impl<'a> CampaignOutput<'a> {
             &json!({
                 "selection":options.feedback,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
                 "corpus_added":state.admitted,"rounds":state.rounds.completed,
+                "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
             }),
         );
+        stages
     }
 }
 
@@ -594,5 +626,5 @@ fn restores_legacy_root_cause_and_run_status() {
     }
     assert_eq!(results.root_cause_groups.len(), 1);
     assert_eq!(results.root_cause_groups.values().next().unwrap()["key"], json!({"cause":5}));
-    assert_eq!((results.executed, results.infrastructure, results.unreplayable, results.cancelled), (4, 1, 1, 1));
+    assert_eq!((results.attempts, results.infrastructure, results.unreplayable, results.cancelled), (4, 1, 1, 1));
 }
