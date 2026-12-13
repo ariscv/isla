@@ -283,6 +283,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             }
         }
         let relaxed = reduced.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        if relaxed.z3_ast == root.z3_ast {
+            return Ok(false);
+        }
         if query(relaxed.z3_ast)?.1 == Z3_L_FALSE {
             return Ok(true);
         }
@@ -431,6 +434,11 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     }
     if hidden == 0 {
         return Ok(false);
+    }
+    // 即使逐项检查便宜，投影也可能切断决定守卫的条件值。不可见比较占多数时，
+    // 先在投影前的原式上放宽结构未变的比较，不要求局部前提能独立固定守卫。
+    if joint && formula.z3_ast != root.z3_ast && check_visible(root)? {
+        return Ok(true);
     }
     let terms: Vec<_> = local.iter().map(|&i| nodes[i].term).collect();
     let premise = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));

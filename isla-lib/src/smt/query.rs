@@ -3182,10 +3182,19 @@ pub(super) mod tests {
                     Z3_solver_check(ctx.z3_ctx, original.z3_solver),
                     if expected { Z3_L_FALSE } else { Z3_L_TRUE }
                 );
-                assert_eq!(
-                    guard_cut::proves_unsat(&solver, &fragment, &root, 0, SourceLoc::unknown()).unwrap(),
-                    expected
-                );
+                // 预处理可能消去大量比较。两种预算下都应保留条件值，并拒绝可满足的反例。
+                for original_comparisons in [0, fragment.nodes] {
+                    let before = z3_timeout::test_query_count();
+                    assert_eq!(
+                        guard_cut::proves_unsat(&solver, &fragment, &root, original_comparisons, SourceLoc::unknown())
+                            .unwrap(),
+                        expected
+                    );
+                    if expected && original_comparisons > 0 {
+                        // 一次成对守卫探针和一次保留条件值的反证，无需逐项证明。
+                        assert_eq!(z3_timeout::test_query_count() - before, 2);
+                    }
+                }
             }
         }
     }
