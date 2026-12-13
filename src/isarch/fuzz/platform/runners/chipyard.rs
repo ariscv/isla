@@ -20,7 +20,7 @@ pub struct ChipyardRunner {
     timeout: Duration,
     max_cycles: u64,
     ram_size: u64,
-    pmp_regions: u64,
+    pmp_regions: usize,
 }
 
 impl RegisteredRunner for ChipyardRunner {
@@ -60,17 +60,9 @@ impl RegisteredRunner for ChipyardRunner {
         if max_cycles == 0 || timeout == 0 {
             return Err("Chipyard 周期上限与超时秒数必须大于零".into());
         }
-        let count =
-            config.architecture["const_primops"].get("sys_pmp_usable_count").ok_or("Chipyard 缺少有效 PMP 条目数")?;
-        let number = count
-            .as_str()
-            .and_then(|literal| literal.split_once(':'))
-            .filter(|(_, ty)| ty.trim() == "%i64")
-            .map(|(value, _)| toml::Value::String(value.trim().into()));
-        let pmp_regions = isla_lib::config::parse_u64_value(number.as_ref().unwrap_or(count), "sys_pmp_usable_count")?;
-        if pmp_regions != 8
-            || replay.pmp.as_ref().is_none_or(|pmp| pmp.entries != 16 || pmp.address_bits != 30 || pmp.grain != 0)
-        {
+        let pmp = replay.pmp.as_ref().ok_or("Chipyard 缺少 PMP 配置")?;
+        let pmp_regions = pmp.usable_entries;
+        if pmp_regions != 8 || pmp.entries != 16 || pmp.address_bits != 30 || pmp.grain != 0 {
             return Err("Chipyard 需要 16 个 PMP 槽、8 个有效条目、30 位 pmpaddr 和 4 字节粒度".into());
         }
         Ok(Self {

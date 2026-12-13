@@ -26,6 +26,9 @@ use std::{
 
 const GCC_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic", "-march=rv64gc", "-mabi=lp64d"];
 
+// 零退出码与 fesvr 收到 SIGTERM 的结果相同。非零邮箱码由宿主独立回显。
+const TSI_COMPLETION: u64 = 73;
+
 pub(super) enum Exit {
     Ara(u64),
     Tsi,
@@ -63,8 +66,8 @@ pub(super) fn prepare(case: &GeneratedCase, mut harness: riscv::Harness, exit: E
             "ara.ld"
         }
         Exit::Tsi => {
-            // SimTSI 将所有非零退出码视为断言失败，结果已由 HTIF 控制台完整送达。
-            exits.push_str("    la t0, tohost\n    li a1, 1\n    sd a1, 0(t0)\n1:  j 1b\n");
+            writeln!(exits, "    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n1:  j 1b", (TSI_COMPLETION << 1) | 1)
+                .unwrap();
             "chipyard.ld"
         }
     };
@@ -296,16 +299,20 @@ fn write_hardware_evidence(exits: &mut String, retired_words: usize, hardware_on
     // 常规三方检查只输出完整检查码。未建模异常还需要两侧独立采集的实际后态。
     writeln!(exits, "    la s4, hardware_evidence\n    li t1, 0x{EVIDENCE_PREFIX}\n    sd t1, 0(s4)\n    sd a0, 8(s4)\n    li s5, 2").unwrap();
     if hardware_only {
+        let skip = match exit {
+            Exit::Ara(_) => "evidence_done",
+            Exit::Tsi => "evidence_print",
+        };
         writeln!(
             exits,
             r"
     li t1, {TRAP_BASE}
     bgeu a0, t1, 1f
     li t1, {RETIRED}
-    bne a0, t1, evidence_print
+    bne a0, t1, {skip}
     j evidence_capture
 1:  li t1, {INTERRUPT_BASE}
-    bgeu a0, t1, evidence_print
+    bgeu a0, t1, {skip}
 evidence_capture:
     li t1, {RETIRED}
     bne a0, t1, evidence_trap
@@ -313,7 +320,7 @@ evidence_capture:
         )
         .unwrap();
         if retired_words == 0 {
-            exits.push_str("    j evidence_print\n");
+            writeln!(exits, "    j {skip}").unwrap();
         } else {
             writeln!(
                 exits,
@@ -608,6 +615,21 @@ fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
     {
         return Outcome::Unobserved(Failure::CycleLimit);
     }
+    // SimTSI 对所有非零邮箱码执行断言。只剥离与本协议严格匹配的末尾诊断；
+    // 此前的任何其他断言、超时或重复的邮箱记录仍使本次运行失败。
+    static TSI_STOP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"(?m)^\[\d+\] %Error: TestHarness\.sv:\d+: Assertion failed in TestDriver\.testHarness: ",
+                r"Assertion failed: \*\*\* FAILED \*\*\* \(exit code = +{}\)\r?\n\r?\n",
+                r#"    at SimTSI\.scala:\d+ assert\(!error, "\*\*\* FAILED \*\*\* \(exit code = %%d\)\\n", exit >> 1\.U\)\r?\n\r?\n"#,
+                r"%Error: (?:[^\r\n]*/)?TestHarness\.sv:\d+: Verilog \$stop\r?\nAborting\.\.\.\r?\n\z"
+            ),
+            TSI_COMPLETION
+        )).unwrap()
+    });
+    let stop = if matches!(backend, Backend::Tsi { .. }) && status == 255 { TSI_STOP.find(log) } else { None };
+    let log = stop.as_ref().map_or(log, |suffix| &log[..suffix.start()]);
     if ASSERTION.is_match(log) {
         return Outcome::Unobserved(Failure::Assertion);
     }
@@ -616,9 +638,21 @@ fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
     }
     let code = match backend {
         Backend::Tsi { hardware_only } | Backend::TsiSpike { hardware_only } => {
-            static FINISH: LazyLock<Regex> =
-                LazyLock::new(|| Regex::new(r"(?m)^- (?:.*/)?TestDriver\.v:\d+: Verilog \$finish\r?$").unwrap());
-            if status != 0 || log.contains("*** FAILED ***") {
+            let completed = match backend {
+                Backend::Tsi { .. } => stop.is_some(),
+                Backend::TsiSpike { .. } => status == TSI_COMPLETION as i64,
+                _ => unreachable!(),
+            };
+            let Some(marker) = SPIKE_EXIT.captures(log) else {
+                return Outcome::Unobserved(Failure::InvalidExit);
+            };
+            let before = &log[..marker.get(0).unwrap().start()];
+            if !completed
+                || marker[2].parse::<u64>() != Ok(TSI_COMPLETION)
+                || !log[marker.get(0).unwrap().end()..].trim().is_empty()
+                || before.contains("*** FAILED ***")
+                || before.contains("Verilog $finish")
+            {
                 return Outcome::Unobserved(Failure::InvalidExit);
             }
             let Some(words) = parse_hardware_evidence(log) else {
@@ -626,15 +660,6 @@ fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
             };
             if !hardware_only && words.len() != 1 {
                 return Outcome::Unobserved(Failure::InvalidExit);
-            }
-            if matches!(backend, Backend::Tsi { .. }) {
-                let mut finishes = FINISH.find_iter(log);
-                let Some(finish) = finishes.next() else { return Outcome::Unobserved(Failure::InvalidExit) };
-                if finishes.next().is_some()
-                    || !log[..finish.start()].lines().any(|line| line.starts_with(EVIDENCE_PREFIX))
-                {
-                    return Outcome::Unobserved(Failure::InvalidExit);
-                }
             }
             words[0]
         }
