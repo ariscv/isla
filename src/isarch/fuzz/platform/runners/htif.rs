@@ -274,8 +274,7 @@ SECTIONS {{
                 Some(failure) => RunStatus::InfraError(failure.label().into()),
                 None => RunStatus::Completed,
             };
-            let source_priv =
-                if riscv::uses_mret_entry(case, EntryMode::Mprv) { case.riscv().privilege } else { Privilege::Machine };
+            let source_priv = riscv::payload_privilege(case, EntryMode::Mprv);
             let dut_side = dut.observation(
                 &self.config.dut.name,
                 &case.expected,
@@ -578,7 +577,8 @@ impl Outcome {
                                 Some(*mtval)
                             }
                             (ExpectedOutcome::SyncTrap { cause: expected, tval, .. }, _)
-                                if cause == *expected && !matches!(failed_check, Some("cause" | "tval")) =>
+                                if cause == *expected
+                                    && !matches!(failed_check, Some("privilege" | "cause" | "tval")) =>
                             {
                                 *tval
                             }
@@ -588,7 +588,7 @@ impl Outcome {
                             cause,
                             tval,
                             trap_priv: Some(Privilege::Machine),
-                            source_priv: Some(source_priv),
+                            source_priv: (failed_check != Some("privilege")).then_some(source_priv),
                         }
                     }
                     INTERRUPT_BASE..=255 => ObservedSideOutcome::Interrupt { cause: code - INTERRUPT_BASE },
@@ -678,14 +678,14 @@ fn run_side(
         Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error})),
     };
     let (counters, gauges) = capture_perf.then(|| parse_perf(&log)).unwrap_or_default();
-    Ok((
-        observed,
-        json!({
-            "command":arguments,"log":log_path,"stderr_log":stderr_path,"process":process,"elapsed":elapsed,
-            "reason":observed.reason(),"hardware_evidence":parse_hardware_evidence(&log),"perf_gauges":gauges
-        }),
-        counters,
-    ))
+    let mut evidence = json!({
+        "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
+        "reason":observed.reason(),"hardware_evidence":parse_hardware_evidence(&log),"perf_gauges":gauges
+    });
+    if let Some(path) = stderr_path {
+        evidence["stderr_log"] = json!(path);
+    }
+    Ok((observed, evidence, counters))
 }
 
 pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend) -> Outcome {

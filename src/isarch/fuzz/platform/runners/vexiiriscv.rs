@@ -106,6 +106,10 @@ impl PlatformRunner for VexiiRiscvRunner {
         if case.riscv().satp & !0x8000_0000_000f_ffff != 0 {
             return Err(CaseGenerationError::UnobservableState("VexiiRiscv 的 satp".into()));
         }
+        // RTL 忽略 misa 写入，Spike 可改写扩展位。Sail 后态不变也不能证明两侧一致。
+        if riscv::instruction_csr(&case.instruction_bytes) == Some((0x301, true)) {
+            return Err(CaseGenerationError::UnobservableState("misa".into()));
+        }
         let harness = riscv::prepare(case, EntryMode::Mprv, None, true)?;
         // 非缓存的 EXIT 接收完整的 64 位结果。DUT 写入即停机，保留结束符号以核验出口。
         let exit = format!(
@@ -191,13 +195,13 @@ mod tests {
     use super::*;
     use crate::isarch::fuzz::{
         platform::{
-            observation::{compare, ComparisonScope, SideStatus},
+            observation::{compare, ComparisonScope, ObservedSideOutcome, RunStatus, SideStatus},
             runners::{build_elf, command_line, htif::decode_exit},
-            Platform,
+            DifftestObservation, Platform,
         },
         testcase::tests::{case, config},
     };
-    use crate::isarch::isa::{ExpectedOutcome, Privilege};
+    use crate::isarch::isa::{riscv::RiscvPte, ExpectedOutcome, Privilege};
     use serde_json::json;
     use std::fs;
 
@@ -210,6 +214,12 @@ mod tests {
         assert_eq!(cfg.dut.executable, Path::new("/platforms/vexiiriscv/sim/vexiiriscv_sim"));
         assert_eq!(cfg.reference.executable, Path::new("/platforms/spike/bin/spike"));
         assert_eq!(cfg.architecture["symbolic_registers"]["misa"]["pin_value"].as_str(), Some("0x800000000014112d"));
+        let status = &cfg.architecture["symbolic_registers"]["mstatus"];
+        assert_eq!(status["pin_mask"].as_str(), Some("0x7fffffffff818655"));
+        assert_eq!(status["pin_value"].as_str(), Some("0x0000000a00000000"));
+        assert_eq!(serde_json::to_value(&status["derive_bit"]).unwrap(), json!({"bit":63,"groups":[[14,13]]}));
+        assert_eq!(cfg.harness["paging"]["svnapot"]["model"].as_bool(), Some(true));
+        assert_eq!(cfg.harness["paging"]["svnapot"]["platform"].as_bool(), Some(false));
         assert_eq!(cfg.architecture["symbolic_registers"]["cur_privilege"]["allowed"].as_array().unwrap().len(), 3);
         assert!(cfg.architecture["registers"]["defaults"].get("satp").is_none());
         let platform = Platform::from_config(cfg, &CliOverrides::default()).unwrap();
@@ -288,6 +298,186 @@ mod tests {
             runner.emit_case(&generated).err(),
             Some(CaseGenerationError::UnobservableState("VexiiRiscv 的 satp".into()))
         );
+    }
+
+    #[test]
+    fn payload_trap_checks_saved_mpp_before_accepting_the_source() {
+        let runner = VexiiRiscvRunner::from_config(Arc::new(config("vexiiriscv")), &Default::default()).unwrap();
+        for (privilege, mpp, cause) in
+            [(Privilege::User, 0, 8), (Privilege::Supervisor, 1, 9), (Privilege::Machine, 3, 11)]
+        {
+            let mut generated = case("vexiiriscv", &0x00000073u32.to_le_bytes());
+            generated.riscv_mut().privilege = privilege;
+            generated.expected = ExpectedOutcome::SyncTrap { cause, tval: Some(0), partial_checks: Default::default() };
+            let asm = runner.emit_case(&generated).unwrap().assembly;
+            let trap = asm.split_once("payload_trap:\n").unwrap().1.split_once("payload_trap_witness_jump:").unwrap().0;
+            assert!(trap.contains(&format!(
+                "    addi a0, s0, 128\n    mv a1, a0\n    li a2, 0\n    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {mpp}\n    bne t1, t2, fail_privilege\n"
+            )));
+            assert!(asm.contains("fail_privilege:\n    li t1, 19712\n    add a0, a0, t1\n"));
+        }
+
+        // U 态 ecall 的原因码正确，但 MPP 核验失败，退出码为 (77 << 8) | (128 + 8)。
+        let expected = ExpectedOutcome::SyncTrap { cause: 8, tval: Some(0), partial_checks: Default::default() };
+        let bad = decode_exit("[VEXIIRISCV] exit=0x4d88 cycles=30", "", 0, DUT).observation(
+            "VexiiRiscv",
+            &expected,
+            json!({}),
+            None,
+            Privilege::User,
+        );
+        let good = decode_exit("*** FAILED *** (tohost = 136)", "", 136, Backend::Spike).observation(
+            "Spike",
+            &expected,
+            json!({}),
+            None,
+            Privilege::User,
+        );
+        assert_eq!(bad.failed_check.as_deref(), Some("privilege"));
+        assert_eq!(
+            bad.outcome,
+            ObservedSideOutcome::SyncTrap {
+                cause: 8,
+                tval: None,
+                trap_priv: Some(Privilege::Machine),
+                source_priv: None,
+            }
+        );
+        assert_eq!(compare(&expected, &bad, &good), (ComparisonScope::ThreeWay, SideStatus::Ref, false));
+        assert_eq!(compare(&expected, &bad, &bad), (ComparisonScope::ThreeWay, SideStatus::Neither, false));
+        // 即使不要求核验 mtval，单独的 MPP 错误也必须导致不一致。
+        let cause_only = ExpectedOutcome::SyncTrap { cause: 8, tval: None, partial_checks: Default::default() };
+        let observation =
+            DifftestObservation::from_sides(0, String::new(), Some(&cause_only), bad, good, RunStatus::Completed);
+        assert!(!observation.agree);
+    }
+
+    #[test]
+    fn misa_rejects_write_intent_even_when_sail_keeps_the_old_value() {
+        let runner = VexiiRiscvRunner::from_config(Arc::new(config("vexiiriscv")), &Default::default()).unwrap();
+        let mut generated = case("vexiiriscv", &0x30101073u32.to_le_bytes());
+        generated.riscv_mut().csrs.insert("misa".into(), 0x800000000014112d);
+        generated
+            .riscv_mut()
+            .post_values
+            .insert("misa".into(), json!({"bits":format!("{:064b}",0x800000000014112du64)}));
+        for word in [0x30101073u32, 0x3010a073, 0x3010b073, 0x30105073, 0x3010e073, 0x3010f073] {
+            generated.instruction_bytes = word.to_le_bytes().to_vec();
+            assert_eq!(runner.emit_case(&generated).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
+        }
+        for word in [0x301020f3u32, 0x301030f3, 0x301060f3, 0x301070f3] {
+            generated.instruction_bytes = word.to_le_bytes().to_vec();
+            assert!(runner.emit_case(&generated).is_ok());
+        }
+    }
+
+    fn load_sample(va: u64, leaf: Option<u64>, exception: Option<&str>) -> Sample {
+        // Sv39 访问 0x20003000 的三级索引依次为 0、256、3。
+        let mut words = Vec::new();
+        if let Some(pte) = leaf {
+            assert_eq!(va, 0x2000_3000);
+            words.extend([(0x8020_0000, 0x2008_0401), (0x8020_1800, 0x2008_0801), (0x8020_2018, pte)]);
+            if exception.is_none() {
+                words.push((0x8030_3000, 42));
+            }
+        }
+        let mut sample =
+            crate::isarch::fuzz::feedback::tests::sample(if leaf.is_some() { 8 } else { 0 }, va, &words, exception);
+        let bits = |value: u64| json!({"bits":format!("{value:064b}")});
+        let pre = &mut sample.pre_registers;
+        pre.remove("pma_regions");
+        pre.insert("PC".into(), bits(0x8000_1000));
+        pre.insert("nextPC".into(), bits(0x8000_1004));
+        pre.insert("mstatus".into(), json!({"struct":{"bits":bits(0x0000_000a_0000_0000)}}));
+        if leaf.is_none() {
+            pre.insert("satp".into(), bits(0));
+        }
+        sample.post_registers = pre.clone();
+        sample.post_memory = sample.pre_memory.clone();
+        sample
+    }
+
+    #[test]
+    fn svnapot_mismatch_blocks_valid_leaves_but_keeps_reserved_page_faults() {
+        let platform = Platform::from_config(config("vexiiriscv"), &Default::default()).unwrap();
+        let isa = platform.isa();
+        let va = 0x2000_3000;
+        let napot = 0x8000_0000_200c_20d3;
+        // 64 KiB 叶的 PPN 低四位为 8。模型可翻译，硬件把 N 当作保留位。
+        for (pte, exception) in [(napot, None), (0x8000_0000_4000_20d3, Some("E_Load_Access_Fault"))] {
+            let sample = load_sample(va, Some(pte), exception);
+            assert_eq!(
+                isa.generate_case(&sample).unwrap_err(),
+                CaseGenerationError::UnobservableState("Svnapot".into())
+            );
+        }
+        assert!(isa.generate_case(&load_sample(va, Some(0x200c_0cd3), None)).is_ok());
+        for pte in [0x8000_0000_200c_00d3, napot | (1 << 54)] {
+            let sample = load_sample(va, Some(pte), Some("E_Load_Page_Fault"));
+            let generated = isa.generate_case(&sample).unwrap();
+            assert_eq!(
+                generated.expected,
+                ExpectedOutcome::SyncTrap { cause: 13, tval: Some(va), partial_checks: Default::default() }
+            );
+            assert!(platform.runner.emit_case(&generated).is_ok());
+        }
+    }
+
+    #[test]
+    fn physical_address_boundary_preserves_full_ppn_and_faulting_va() {
+        let platform = Platform::from_config(config("vexiiriscv"), &Default::default()).unwrap();
+        let isa = platform.isa();
+        for (ppn, bucket, pa) in
+            [(0xfffff, "outside_ram", 0xffff_f000), (0x100000, "ge_platform_leaf_ppn", 0x1_0000_0000)]
+        {
+            let leaf = RiscvPte::new(ppn, 0xd3).bits;
+            let fault = load_sample(0x2000_3000, Some(leaf), Some("E_Load_Access_Fault"));
+            assert!(isa.extract_coverage(&fault).buckets.contains(&format!(r#"[0,"PPN","{bucket}"]"#)));
+            let generated = isa.generate_case(&fault).unwrap();
+            assert_eq!(
+                generated.expected,
+                ExpectedOutcome::SyncTrap { cause: 5, tval: Some(0x2000_3000), partial_checks: Default::default() }
+            );
+            let asm = platform.runner.emit_case(&generated).unwrap().assembly;
+            assert!(asm.contains("    li t1, 0x20003000\n    xor t1, t1, s1\n"));
+            assert_eq!(
+                isa.generate_case(&load_sample(0x2000_3000, Some(leaf), None)).unwrap_err(),
+                CaseGenerationError::OutsideCommonRam(pa)
+            );
+        }
+
+        let va = 0x1_0000_0000;
+        assert_eq!(
+            isa.generate_case(&load_sample(va, None, None)).unwrap_err(),
+            CaseGenerationError::OutsideCommonRam(va)
+        );
+        let bare = isa.generate_case(&load_sample(va, None, Some("E_Load_Access_Fault"))).unwrap();
+        assert_eq!(
+            bare.expected,
+            ExpectedOutcome::SyncTrap { cause: 5, tval: Some(va), partial_checks: Default::default() }
+        );
+        let asm = platform.runner.emit_case(&bare).unwrap().assembly;
+        let trap = asm.split_once("payload_trap:\n").unwrap().1.split_once("payload_trap_witness_jump:").unwrap().0;
+        // U 态标量访问由 M 态通过 MPRV 代理，陷入时的 MPP 必须为 3。
+        assert!(trap.contains("    li t2, 3\n    bne t1, t2, fail_privilege\n"));
+        assert!(trap.contains("    li t1, 0x100000000\n    xor t1, t1, s1\n"));
+        assert!(trap.contains("    bnez t1, fail_tval\n"));
+        let wrong = decode_exit("[VEXIIRISCV] exit=0x4985 cycles=75", "", 0, DUT).observation(
+            "VexiiRiscv",
+            &bare.expected,
+            json!({}),
+            None,
+            Privilege::Machine,
+        );
+        let good = decode_exit("*** FAILED *** (tohost = 133)", "", 133, Backend::Spike).observation(
+            "Spike",
+            &bare.expected,
+            json!({}),
+            None,
+            Privilege::Machine,
+        );
+        assert_eq!(wrong.failed_check.as_deref(), Some("tval"));
+        assert_eq!(compare(&bare.expected, &wrong, &good), (ComparisonScope::ThreeWay, SideStatus::Ref, false));
     }
 
     #[test]

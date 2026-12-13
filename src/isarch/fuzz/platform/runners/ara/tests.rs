@@ -459,6 +459,9 @@ fn ara_classify_rd_and_memory_mismatch_verdicts() {
         assert_eq!(observation["reason"], reason);
         assert_eq!(observation["dut"]["failed_check"], json!(dut_reason));
         assert_eq!(observation["reference"]["failed_check"], json!(ref_reason));
+        for side in ["dut", "reference"] {
+            assert!(observation[side].get("stderr_log").is_none());
+        }
     }
     fs::remove_dir_all(directory).unwrap();
     drop(signal_lock);

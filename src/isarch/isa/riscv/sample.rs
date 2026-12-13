@@ -106,10 +106,17 @@ pub(crate) fn pte_ppn(pte: &RiscvPte) -> u64 {
 
 impl PagingIsa {
     pub(crate) fn pte_kind(&self, pte: &RiscvPte, level: usize, menvcfg: u64) -> (bool, bool) {
+        let (invalid, nonleaf) = self.pte_encoding(pte, level, menvcfg);
+        let unsupported_napot =
+            pte.bits >> 63 != 0 && self.svnapot.as_ref().is_some_and(|ext| !ext.model || !ext.platform);
+        (invalid || unsupported_napot, nonleaf)
+    }
+
+    // 先检查编码本身，再区分模型和平台能否解释合法的 NAPOT 叶项。
+    fn pte_encoding(&self, pte: &RiscvPte, level: usize, menvcfg: u64) -> (bool, bool) {
         let nonleaf = !(pte.has_read() || pte.has_write() || pte.has_execute());
         let n = pte.bits >> 63 != 0;
         let pbmt = (pte.bits >> 61) & 3;
-        let napot = self.standard_paging && self.svnapot.as_ref().map_or(true, |ext| ext.model && ext.platform);
         let pbmte = self.svpbmt.as_ref().is_some_and(|ext| ext.model && ext.platform) && menvcfg & (1 << 62) != 0;
         let invalid = !pte.is_valid()
             || (pte.has_write() && !pte.has_read())
@@ -117,7 +124,7 @@ impl PagingIsa {
             || (!self.svrsw60t59b && pte.bits & (3 << 59) != 0)
             || (nonleaf && ((self.nonleaf_reserved.unwrap_or(self.standard_paging) && pte.bits & 0xd0 != 0) || n))
             || (pbmt != 0 && (!pbmte || nonleaf || pbmt == 3))
-            || (n && (!napot || level != 0 || pte_ppn(pte) & 15 != 8));
+            || (n && (!self.standard_paging || level != 0 || pte_ppn(pte) & 15 != 8));
         (invalid, nonleaf)
     }
 }
@@ -684,6 +691,17 @@ pub(super) fn generate_case(
         }
     }
     let pages = coverage::walked_ptes(sample, Some(platform), scalar_access)?;
+    // 即使模型翻译后发生访问异常，另一侧也会因 N 位提前发生页异常。
+    if let Some(paging) =
+        platform.paging.as_ref().filter(|paging| paging.svnapot.as_ref().is_some_and(|ext| ext.model != ext.platform))
+    {
+        if pages.iter().any(|entry| {
+            entry.value >> 63 != 0
+                && paging.pte_encoding(&RiscvPte { bits: entry.value }, entry.level, menvcfg) == (false, false)
+        }) {
+            return Err(CaseGenerationError::UnobservableState("Svnapot".into()));
+        }
+    }
     let mut seen = BTreeSet::new();
     let (pte_addresses, pte_levels) =
         pages.iter().filter(|entry| seen.insert(entry.address)).map(|entry| (entry.address, entry.level)).unzip();

@@ -67,7 +67,7 @@ pub(super) fn branch_target(case: &GeneratedCase) -> Option<u64> {
     (next_pc != case.riscv().pc.wrapping_add(case.instruction_bytes.len() as u64)).then_some(next_pc)
 }
 
-fn instruction_csr(bytes: &[u8]) -> Option<(u16, bool)> {
+pub(super) fn instruction_csr(bytes: &[u8]) -> Option<(u16, bool)> {
     let [a, b, c, d] = *bytes else { return None };
     let word = u32::from_le_bytes([a, b, c, d]);
     let op = (word >> 12) & 7;
@@ -164,10 +164,11 @@ enum Landing {
     FetchFault(u64),
 }
 
-pub(super) fn uses_mret_entry(case: &GeneratedCase, mode: EntryMode) -> bool {
+// MPRV 只改变数据访问权限，代理执行载荷的仍是 M 态。
+pub(super) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privilege {
     let sys = case.riscv();
     if sys.privilege == Privilege::Machine {
-        return false;
+        return Privilege::Machine;
     }
     let csr = instruction_csr(&case.instruction_bytes);
     let atomic = matches!(case.instruction_bytes.as_slice(), [a, _, _, _] if a & 127 == 0x2f);
@@ -182,7 +183,11 @@ pub(super) fn uses_mret_entry(case: &GeneratedCase, mode: EntryMode) -> bool {
         && sys.vector.is_none()
         && !uses_float(&case.instruction_bytes, csr)
         && post_privilege == sys.privilege;
-    !mprv_proxy
+    if mprv_proxy {
+        Privilege::Machine
+    } else {
+        sys.privilege
+    }
 }
 
 fn prepare_memory(
@@ -192,7 +197,7 @@ fn prepare_memory(
     let sys = case.riscv();
     let mut writes = case.memory_writes.clone();
     if sys.satp >> 60 != 0
-        && (uses_mret_entry(case, mode)
+        && (payload_privilege(case, mode) != Privilege::Machine
             || sys.privilege == Privilege::Machine
                 && matches!(case.expected, ExpectedOutcome::Retired { post_privilege: Privilege::Supervisor, .. }))
     {
@@ -357,7 +362,8 @@ pub(in crate::isarch::fuzz) fn prepare(
         ExpectedOutcome::Retired { post_privilege, .. } => post_privilege,
         _ => sys.privilege,
     };
-    let uses_mret = uses_mret_entry(case, mode);
+    let source_priv = payload_privilege(case, mode);
+    let uses_mret = source_priv != Privilege::Machine;
     let mprv_proxy = sys.privilege != Privilege::Machine && !uses_mret;
     if mode == EntryMode::S && sys.privilege != Privilege::Supervisor {
         return Err(unobservable("S 态入口的特权级"));
@@ -638,6 +644,9 @@ pub(in crate::isarch::fuzz) fn prepare(
     } else {
         capture.push_str("    j fail_observation\n");
     }
+    let check_mpp = |code| {
+        format!("    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege\n")
+    };
     if uses_ecall || landing.is_some() {
         let actual_priv = if mprv_proxy { Privilege::Machine } else { post_privilege };
         let code = trap_source(actual_priv);
@@ -645,10 +654,14 @@ pub(in crate::isarch::fuzz) fn prepare(
             Some(Landing::FetchFault(cause)) => cause,
             _ => 8 + code,
         };
-        writeln!(capture, "    li a0, {RETIRED}\n    li t1, {}\n    bne s0, t1, fail_observation\n    mv a1, a0\n    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege\n    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", cause).unwrap();
+        writeln!(capture, "    li a0, {RETIRED}\n    li t1, {cause}\n    bne s0, t1, fail_observation\n    mv a1, a0")
+            .unwrap();
+        capture.push_str(&check_mpp(code));
+        capture.push_str("    li a2, 0\nexit_trap_witness_jump:\n    j witnessed\n");
     }
     capture.push_str("payload_trap:\n    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n");
     writeln!(capture, "    addi a0, s0, {TRAP_BASE}\n    mv a1, a0\n    li a2, 0").unwrap();
+    capture.push_str(&check_mpp(trap_source(source_priv)));
     if let ExpectedOutcome::SyncTrap { cause, tval, .. } = &case.expected {
         // 将原因差异留到后态检查之后，避免规则掩盖同时发生的写回失败。
         writeln!(capture, "    li t1, {cause}\n    xor a2, s0, t1").unwrap();

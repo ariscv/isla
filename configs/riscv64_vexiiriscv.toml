@@ -47,9 +47,11 @@ pin_mask = "0xffffffffffffffff"
 pin_value = "0x800000000014112d"
 
 [symbolic_registers.mstatus]
-# SXL 和 UXL 固定为 64 位，保留 FS、MPRV 和特权级等运行状态。
-pin_mask = "0x0000000f00000000"
+# SXL、UXL 固定为 RV64，VS、XS 及保留位读零。FS、MPP、MPRV 等可写位保持符号。
+pin_mask = "0x7fffffffff818655"
 pin_value = "0x0000000a00000000"
+# PrivilegedPlugin 仅在 FS 为 Dirty 时置 SD。
+derive_bit = { bit = 63, groups = [[14, 13]] }
 
 [symbolic_registers.satp]
 # MmuCtrlPlugin 允许 Bare 和 Sv39，ASID 宽度为 0，PPN 为 20 位。
@@ -133,5 +135,6 @@ misa = "0x800000000014112d"
 standard_paging = true
 nonleaf_reserved = true
 svrsw60t59b = false
-svnapot = { platform = false, model = false }
+# 冻结 RV64D 模型启用 Svnapot，RTL 和 Spike rv64gc 均将 N 视为保留位。
+svnapot = { platform = false, model = true }
 svpbmt = { platform = false, model = false }
