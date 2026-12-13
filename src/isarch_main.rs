@@ -932,6 +932,7 @@ fn isla_main() -> i32 {
                     let mut target = RV32::default();
                     target.pmp_symbolic = model_target.pmp_symbolic;
                     target.platform = model_target.platform;
+                    target.initial_state = isa_config.initial_state.clone();
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
                         isla::isarch::target::riscv::MemoryBuilder::from_config(&target, &isa_config)

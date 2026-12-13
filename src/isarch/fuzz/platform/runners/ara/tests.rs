@@ -701,25 +701,28 @@ fn recognizes_assertion_diagnostics_without_matching_paths() {
         "[980] %Error: ara_tb_verilator.sv:47: Assertion failed in TOP.ara_tb_verilator",
         "Assertion failed: invalid state",
     ] {
-        assert_eq!(decode_exit(diagnostic, -6, Backend::Ara).failure(), Some(Failure::Assertion));
+        assert_eq!(decode_exit(diagnostic, -6, Backend::Ara, None).failure(), Some(Failure::Assertion));
     }
     let log = "Loading fixtures/%Error: records/Assertion failed/program.elf\n\
                %Error-cases/Assertion failed/program.elf\n\
                Assertion failed/program.elf\n\
                Core Test *** FAILED *** (tohost = 64)";
-    assert_eq!(decode_exit(log, 64, Backend::Ara), Outcome::Observed { code: 64, failed_check: None });
+    assert_eq!(decode_exit(log, 64, Backend::Ara, None), Outcome::Observed { code: 64, failed_check: None });
 }
 
 #[test]
 fn rejects_exit_codes_without_a_unique_matching_marker() {
     let retired = "Core Test *** FAILED *** (tohost = 64)";
-    assert_eq!(decode_exit(&format!("{retired}\n{retired}"), 64, Backend::Ara).failure(), Some(Failure::InvalidExit));
     assert_eq!(
-        decode_exit("Core Test *** FAILED *** (tohost = 320)", 64, Backend::Ara).failure(),
+        decode_exit(&format!("{retired}\n{retired}"), 64, Backend::Ara, None).failure(),
         Some(Failure::InvalidExit)
     );
-    assert_eq!(decode_exit("", 64, Backend::Spike).failure(), Some(Failure::InvalidExit));
-    assert_eq!(decode_exit(retired, -6, Backend::Ara).failure(), Some(Failure::Signal));
+    assert_eq!(
+        decode_exit("Core Test *** FAILED *** (tohost = 320)", 64, Backend::Ara, None).failure(),
+        Some(Failure::InvalidExit)
+    );
+    assert_eq!(decode_exit("", 64, Backend::Spike, None).failure(), Some(Failure::InvalidExit));
+    assert_eq!(decode_exit(retired, -6, Backend::Ara, None).failure(), Some(Failure::Signal));
 }
 
 #[test]

@@ -305,6 +305,7 @@ pub struct RV32<B: BV> {
     pub model_bindings: Vec<(String, Sym)>,
     pub symbolic_csrs: Vec<SymbolicRegisterConfig>,
     pub pre_state: PreStateCtx<B>,
+    pub initial_state: Vec<InitialRegisterConfig>,
 }
 
 impl<B: BV> Default for RV32<B> {
@@ -315,6 +316,7 @@ impl<B: BV> Default for RV32<B> {
             model_bindings: Vec::new(),
             symbolic_csrs: Vec::new(),
             pre_state: PreStateCtx::new(),
+            initial_state: Vec::new(),
         }
     }
 }
@@ -393,6 +395,10 @@ impl<B: BV> Target<B> for RV32<B> {
 
     fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
         validate_initial_state(entries)
+    }
+
+    fn initial_state(&self) -> &[InitialRegisterConfig] {
+        &self.initial_state
     }
 
     fn arch_name(&self) -> &'static str {

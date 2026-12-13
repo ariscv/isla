@@ -240,6 +240,16 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                 self.config.dut.name
             )));
         }
+        // DBusSimplePlugin 未启用 catchAccessFault，窗口外可能是普通存储或仿真控制端口。
+        // 即使 Sail 预期陷入，也不能让载荷在 DUT 上访问这些地址。
+        if let (Backend::VexRiscv, Some(access)) = (D::BACKEND, sys.scalar_access) {
+            if access.va < self.load_window[0]
+                || access.va + access.width > self.load_window[0] + self.ram_size
+                || !sys.replay.ram_range(access.va, access.width)
+            {
+                return Err(CaseGenerationError::OutsideCommonRam(access.va));
+            }
+        }
         if matches!(D::BACKEND, Backend::Ibex) && sys.scalar_access.is_some_and(|access| access.va % access.width != 0)
         {
             // Ibex 支持非对齐访问，指定的 rv32imc Spike 未启用 Zicclsm。
@@ -487,13 +497,18 @@ SECTIONS {{
             Ok(observation)
         };
         let observation = run().unwrap_or_else(|reason| {
+            let (bucket, status) = if reason == "cancelled" {
+                ("cancelled", RunStatus::Cancelled)
+            } else {
+                ("worker-error", RunStatus::InfraError(reason.clone()))
+            };
             let mut observation = DifftestObservation::from_sides(
                 sample.sample_id,
-                "worker-error".into(),
+                bucket.into(),
                 Some(&case.expected),
                 SideObservation::unobserved(&self.config.dut.name, "execute", &reason),
                 SideObservation::unobserved(&self.config.reference.name, "execute", &reason),
-                RunStatus::InfraError(reason.clone()),
+                status,
             );
             observation.evidence.extend([("phase".into(), json!("execute")), ("reason".into(), json!(reason))]);
             observation
@@ -718,7 +733,8 @@ impl Outcome {
                                 Some(*mtval)
                             }
                             (ExpectedOutcome::SyncTrap { cause: expected, tval, .. }, _)
-                                if cause == *expected && !matches!(failed_check, Some("cause" | "tval")) =>
+                                if cause == *expected
+                                    && !matches!(failed_check, Some("cause" | "tval" | "privilege")) =>
                             {
                                 *tval
                             }
@@ -728,7 +744,7 @@ impl Outcome {
                             cause,
                             tval,
                             trap_priv: Some(Privilege::Machine),
-                            source_priv: Some(source_privilege),
+                            source_priv: (failed_check != Some("privilege")).then_some(source_privilege),
                         }
                     }
                     INTERRUPT_BASE..=255 => ObservedSideOutcome::Interrupt { cause: code - INTERRUPT_BASE },
@@ -796,14 +812,9 @@ fn run_side(
     let process = run_command(command, Some(stop), timeout);
     let elapsed = started.elapsed().as_secs_f64();
     let log = fs::read(&log_path).map_err(|e| e.to_string())?;
-    let mut log = String::from_utf8_lossy(&log);
-    if matches!(backend, Backend::Ibex) {
-        let output = directory.join("ibex_simple_system.log");
-        if output.exists() {
-            let serial = fs::read_to_string(output).map_err(|e| e.to_string())?;
-            writeln!(log.to_mut(), "\n{serial}").unwrap();
-        }
-    }
+    let log = String::from_utf8_lossy(&log);
+    let serial_path = matches!(backend, Backend::Ibex).then(|| directory.join("ibex_simple_system.log"));
+    let serial = serial_path.as_ref().map(fs::read_to_string);
     let (observed, process) = match process {
         Ok(process) => {
             let observed = if process.cancelled {
@@ -811,24 +822,32 @@ fn run_side(
             } else if process.timed_out {
                 Outcome::Unobserved(Failure::Timeout)
             } else {
-                decode_exit(&log, process.code().expect("已退出进程必须有退出状态"), backend)
+                decode_exit(
+                    &log,
+                    process.code().expect("已退出进程必须有退出状态"),
+                    backend,
+                    serial.as_ref().and_then(|result| result.as_deref().ok()),
+                )
             };
             (observed, process.evidence())
         }
         Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error})),
     };
     let (counters, gauges) = capture_perf.then(|| parse_perf(&log)).unwrap_or_default();
-    Ok((
-        observed,
-        json!({
-            "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
-            "reason":observed.reason(),"hardware_evidence":parse_hardware_evidence(&log),"perf_gauges":gauges
-        }),
-        counters,
-    ))
+    let mut evidence = json!({
+        "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
+        "reason":observed.reason(),"hardware_evidence":parse_hardware_evidence(&log),"perf_gauges":gauges
+    });
+    if let Some(path) = serial_path {
+        evidence["serial_log"] = json!(path);
+        if let Some(Err(error)) = serial {
+            evidence["serial_error"] = json!(error.to_string());
+        }
+    }
+    Ok((observed, evidence, counters))
 }
 
-pub(super) fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
+pub(super) fn decode_exit(log: &str, status: i64, backend: Backend, serial: Option<&str>) -> Outcome {
     static ARA_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)Core Test \*\*\* (SUCCESS|FAILED) \*\*\* \(tohost =\s*(\d+)\)\r?$").unwrap());
     static SPIKE_EXIT: LazyLock<Regex> =
@@ -851,12 +870,15 @@ pub(super) fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
         return Outcome::Unobserved(Failure::Signal);
     }
     if matches!(backend, Backend::Ibex | Backend::VexRiscv) {
-        let completion = match backend {
-            Backend::Ibex => "Terminating simulation by software request.",
-            Backend::VexRiscv => "SUCCESS run",
+        let (completion, output) = match backend {
+            Backend::Ibex => {
+                let Some(serial) = serial else { return Outcome::Unobserved(Failure::InvalidExit) };
+                ("Terminating simulation by software request.", serial)
+            }
+            Backend::VexRiscv => ("SUCCESS run", log),
             _ => unreachable!(),
         };
-        let mut exits = log.lines().filter_map(|line| line.strip_prefix("ISLA="));
+        let mut exits = output.lines().filter_map(|line| line.strip_prefix("ISLA="));
         let Some(code) = exits.next() else { return Outcome::Unobserved(Failure::InvalidExit) };
         if status != 0
             || log.lines().filter(|line| *line == completion).count() != 1
@@ -895,5 +917,58 @@ fn outcome_code(code: u64) -> Outcome {
             failed_check: Some(FAILURES.iter().find(|(_, code)| *code == failed).unwrap().0),
         },
         _ => Outcome::Unobserved(Failure::InvalidExit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ibex_requires_separate_serial_and_simulator_evidence() {
+        let directory = std::env::temp_dir().join(format!("ibex-evidence-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let serial = directory.join("ibex_simple_system.log");
+        let completion = "Terminating simulation by software request.";
+        let invalid = Outcome::Unobserved(Failure::InvalidExit);
+        for (stdout, uart, expected) in [
+            (format!("ISLA=0040\n{completion}"), None, invalid),
+            (String::new(), Some(format!("ISLA=0040\n{completion}")), invalid),
+            (completion.into(), Some("ISLA=0040\nISLA=0040".into()), invalid),
+            (completion.into(), Some("ISLA=0040".into()), Outcome::Observed { code: 64, failed_check: None }),
+        ] {
+            if let Some(uart) = uart {
+                fs::write(&serial, uart).unwrap();
+            }
+            let mut command = Command::new("printf");
+            command.args(["%s\n", &stdout]);
+            let (outcome, evidence, _) = run_side(
+                &mut command,
+                &directory,
+                &AtomicBool::new(false),
+                Duration::from_secs(5),
+                Backend::Ibex,
+                false,
+            )
+            .unwrap();
+            assert_eq!(outcome, expected);
+            assert_eq!(evidence["serial_log"], json!(serial));
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn privilege_failure_does_not_claim_verified_source() {
+        let expected =
+            ExpectedOutcome::SyncTrap { cause: 5, tval: Some(0x81000000), partial_checks: Default::default() };
+        let observe = |code| outcome_code(code).observation("测试", &expected, Privilege::Machine, json!({}), None);
+        let dut = observe(0x4d85);
+        let reference = observe(0x85);
+        assert_eq!(dut.failed_check.as_deref(), Some("privilege"));
+        assert!(matches!(dut.outcome, ObservedSideOutcome::SyncTrap { source_priv: None, .. }));
+        assert!(
+            !DifftestObservation::from_sides(1, String::new(), Some(&expected), dut, reference, RunStatus::Completed)
+                .agree
+        );
     }
 }

@@ -22,6 +22,11 @@ cur_privilege = { allowed = ["Machine"] }
 pin_mask = "0xffffffff"
 pin_value = "0x40001104"
 
+# 生成的 RTL 复位时 MPP 为 M，软件写入只接受 M。MIE 和 MPIE 仍参与求解。
+[symbolic_registers.mstatus]
+pin_mask = "0x1800"
+pin_value = "0x1800"
+
 [const_primops]
 plat_enable_misaligned_access = false
 
@@ -55,3 +60,5 @@ payload_addr = "0x80001000"
 
 [platform.harness.csr_init]
 misa = "0x40001104"
+mstatus_mask = "0x1800"
+mstatus_value = "0x1800"

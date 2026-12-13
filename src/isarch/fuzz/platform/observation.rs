@@ -116,7 +116,15 @@ pub fn compare(
             agree,
         );
     }
+    // 两侧各自匹配原因和 mtval 后，来源特权级仍须一致。
     let side = match (dut.matches(expected), reference.matches(expected)) {
+        (true, true)
+            if matches!((&dut.outcome, &reference.outcome),
+                (ObservedSideOutcome::SyncTrap { source_priv: a, .. }, ObservedSideOutcome::SyncTrap { source_priv: b, .. }) if a != b
+            ) =>
+        {
+            SideStatus::Neither
+        }
         (true, true) => SideStatus::Both,
         (true, false) => SideStatus::Dut,
         (false, true) => SideStatus::Ref,
@@ -235,6 +243,32 @@ mod outcome_tests {
         assert_eq!(compare(&expected, &dut, &reference), (ComparisonScope::ThreeWay, SideStatus::Ref, false));
         dut.outcome = ObservedSideOutcome::Unobserved { phase: "init".into(), reason: "trap".into() };
         assert_eq!(compare(&expected, &dut, &reference), (ComparisonScope::ThreeWay, SideStatus::Ref, false));
+    }
+
+    #[test]
+    fn equal_cause_and_tval_with_different_source_privileges_disagree() {
+        let expected =
+            ExpectedOutcome::SyncTrap { cause: 5, tval: Some(0x81000000), partial_checks: Default::default() };
+        let trap = |source| {
+            SideObservation::new(
+                "测试",
+                ObservedSideOutcome::SyncTrap {
+                    cause: 5,
+                    tval: Some(0x81000000),
+                    trap_priv: Some(Privilege::Machine),
+                    source_priv: Some(source),
+                },
+            )
+        };
+        let result = DifftestObservation::from_sides(
+            1,
+            String::new(),
+            Some(&expected),
+            trap(Privilege::User),
+            trap(Privilege::Machine),
+            RunStatus::Completed,
+        );
+        assert!(!result.agree);
     }
 
     #[test]

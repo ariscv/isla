@@ -443,7 +443,19 @@ pub(in crate::isarch::fuzz) fn prepare(
     let writes_csr = |number| csr == Some((number, true));
     let writes_register =
         |name: &str| case.expected.checks().is_some_and(|checks| checks.written_registers.contains(name));
-    let xret = matches!(case.instruction_bytes.as_slice(), [0x73, 0, 0x20, 0x30 | 0x10]);
+    let mret = case.instruction_bytes == [0x73, 0, 0x20, 0x30];
+    let xret = mret || case.instruction_bytes == [0x73, 0, 0x20, 0x10];
+    if rv32 && mret {
+        // 用 mret 进入 U 态会覆盖载荷自身依赖的 mepc。
+        let mepc = *sys.csrs.get("mepc").ok_or_else(|| unobservable("mepc"))?;
+        if uses_mret
+            || mepc > mask
+            || mepc & 1 != 0
+            || matches!(case.expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc != mepc)
+        {
+            return Err(unobservable("MRET 的 mepc 前态"));
+        }
+    }
     let mut misa_mask = (3 << (xlen - 2)) | misa_extension(b'I') | misa_extension(b'E');
     if supervisor || xret || sys.status & MPRV != 0 {
         misa_mask |= misa_extension(b'S') | misa_extension(b'U');
@@ -571,13 +583,16 @@ pub(in crate::isarch::fuzz) fn prepare(
             "satp" | "mtvec" | "mstatus" | "sstatus" | "misa" | "mie" | "sie" | "medeleg" | "mideleg" => continue,
             _ => (),
         }
-        if rv32 && !checked_csr(number) {
+        if rv32 && !checked_csr(number) && !(mret && name == "mepc") {
             continue;
         }
         if let Some(value) = sys.csrs.get(name) {
             // Ara 没有实现 menvcfg 的可写位。零值由复位状态提供。
             if name != "menvcfg" || *value != 0 {
                 writeln!(init, "    li t0, {value:#x}\n    csrw {number:#x}, t0").unwrap();
+                if rv32 && name == "mepc" {
+                    writeln!(init, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
+                }
             }
         }
     }
@@ -646,7 +661,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     if rv32 {
         // RV32IMC 不依赖 S 态 sscratch。MPRV 已由入口条件排除。
-        writeln!(init, "    li t0, {:#x}\n    csrw mstatus, t0\n    la t0, initial_registers", status & mask).unwrap();
+        writeln!(init, "    li t0, {:#x}\n    csrw mstatus, t0\n    csrr t1, mstatus\n    bne t1, t0, fail_init\n    la t0, initial_registers", status & mask).unwrap();
     } else {
         writeln!(init, "    li t0, {status:#x}\n    csrw sscratch, t0\n    la t0, initial_registers").unwrap();
     }
@@ -683,6 +698,9 @@ pub(in crate::isarch::fuzz) fn prepare(
     } else {
         capture.push_str("    j fail_observation\n");
     }
+    let check_mpp = |code: u64| {
+        format!("    {load} t1, {status_offset}(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege\n")
+    };
     if uses_ecall || landing.is_some() {
         let actual_priv = if mprv_proxy { Privilege::Machine } else { post_privilege };
         let code = trap_source(actual_priv);
@@ -690,10 +708,12 @@ pub(in crate::isarch::fuzz) fn prepare(
             Some(Landing::FetchFault(cause)) => cause,
             _ => 8 + code,
         };
-        writeln!(capture, "    li a0, {RETIRED}\n    li t1, {}\n    bne s0, t1, fail_observation\n    mv a1, a0\n    {load} t1, {status_offset}(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege\n    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", cause).unwrap();
+        writeln!(capture, "    li a0, {RETIRED}\n    li t1, {}\n    bne s0, t1, fail_observation\n    mv a1, a0\n{}    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", cause, check_mpp(code)).unwrap();
     }
     capture.push_str("payload_trap:\n    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n");
     writeln!(capture, "    addi a0, s0, {TRAP_BASE}\n    mv a1, a0\n    li a2, 0").unwrap();
+    // MPRV 只改变数据访问权限，载荷仍在 M 态执行。
+    capture.push_str(&check_mpp(trap_source(if mprv_proxy { Privilege::Machine } else { sys.privilege })));
     if let ExpectedOutcome::SyncTrap { cause, tval, .. } = &case.expected {
         // 将原因差异留到后态检查之后，避免规则掩盖同时发生的写回失败。
         writeln!(capture, "    li t1, {cause}\n    xor a2, s0, t1").unwrap();
