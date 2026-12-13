@@ -1413,7 +1413,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     for eq in &fields {
                         unsafe { Z3_solver_assert(ctx, query.z3_solver, eq.z3_ast) };
                     }
-                    if verified_slice(solver, &query)? {
+                    #[cfg(has_bitwuzla)]
+                    let query = {
+                        let mut query = query;
+                        if config.backend == Z3Backend::Bitwuzla {
+                            // 相等关系只在此试片内固定。下次使用时仍须核对实际降低后的断言集。
+                            let (ordered, stable_len) = solver.region_query_complete(assumptions, Some(path_len));
+                            let stable = ordered[..stable_len]
+                                .iter()
+                                .map(|&term| unsafe { witness_shadow::owned_ast(solver.ctx, term) })
+                                .chain(fields.iter().cloned())
+                                .collect();
+                            query.lowering.as_mut().unwrap().trial =
+                                Some(bitwuzla::Trial { stable, cache: Cell::new(solver.bitwuzla_trial.take()) });
+                        }
+                        query
+                    };
+                    let verified = verified_slice(solver, &query)?;
+                    #[cfg(has_bitwuzla)]
+                    if let Some(trial) = query.lowering.as_ref().and_then(|lowering| lowering.trial.as_ref()) {
+                        solver.bitwuzla_trial = trial.cache.take();
+                    }
+                    if verified {
                         return Ok(Some(FlatQuery::VerifiedSat));
                     }
                     drop(query);

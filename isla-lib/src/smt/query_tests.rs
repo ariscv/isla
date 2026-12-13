@@ -582,6 +582,42 @@ fn flat_query_choices(solver: &mut Solver<B64>, info: SourceLoc) -> ([Sym; 4], [
     (short, long)
 }
 
+#[cfg(has_bitwuzla)]
+#[test]
+fn bitwuzla_field_slice_reuses_only_matching_equalities_and_retracts_the_target() {
+    if !query::tests::backend_child(
+        "smt::query_tests::bitwuzla_field_slice_reuses_only_matching_equalities_and_retracts_the_target",
+    ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    let inputs: [Sym; 4] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+    let flag = solver.declare_const(Ty::Bool, info);
+    let before = bitwuzla::TEST_SESSIONS.get();
+    // 改变首次出现顺序会改变等值试片的配对，旧配对和新取值冲突。
+    for (order, positive, sessions) in [([0, 1, 2, 3], true, 1), ([0, 1, 2, 3], false, 1), ([0, 2, 1, 3], true, 2)] {
+        let [a, b, c, d] = order.map(|i| inputs[i]);
+        let pair = |x, y| Bvule(Box::new(Var(x)), Box::new(Var(y)));
+        let mut terms = vec![pair(a, b), pair(c, d)];
+        for (sym, value) in [(a, 1), (b, 2), (c, 1), (d, 2)] {
+            terms.push(Eq(Box::new(Extract(5, 2, Box::new(Var(sym)))), Box::new(smtlib::bits64(value, 4))));
+        }
+        terms.push(if positive { Var(flag) } else { Not(Box::new(Var(flag))) });
+        let targets: Vec<_> = terms.iter().map(|t| solver.translate_exp(t)).collect();
+        let roots: Vec<_> = targets.iter().map(|t| t.z3_ast).collect();
+        let result = solver.flat_query(&roots, 0, &[], None, info, query::FlatQueryMode::Complete).unwrap();
+        assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+        for term in terms {
+            assert_eq!(solver.cached_bool_value(&term).unwrap(), Some(true));
+        }
+        assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, sessions);
+    }
+}
+
 #[test]
 fn field_slice_only_delivers_verified_models() {
     if !query::tests::backend_child("smt::query_tests::field_slice_only_delivers_verified_models") {

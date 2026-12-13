@@ -61,6 +61,12 @@ pub(super) struct Prefix<'ctx> {
     retired: usize,
 }
 
+// 等值试片与整式各自保留一份会话，禁止将试取的相等关系带到整式或守卫证明。
+pub(super) struct Trial<'ctx> {
+    pub stable: Vec<Ast<'ctx>>,
+    pub cache: std::cell::Cell<Option<Prefix<'ctx>>>,
+}
+
 #[derive(Clone)]
 struct Interrupt {
     until: Option<Instant>,
@@ -99,11 +105,25 @@ pub(super) unsafe fn check(
 ) -> Z3_lbool {
     let interrupt = Interrupt { until, cancel: EXACT_DONE.with_borrow(Clone::clone) };
     let z3 = query.ctx.z3_ctx;
-    let mut session = Session::new(seed, interrupt.clone());
     let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
     let roots = (0..Z3_ast_vector_size(z3, assertions.1))
         .map(|i| Z3_ast_vector_get(z3, assertions.1, i))
         .chain(assumptions.iter().copied());
+    if let Some(trial) = &query.trial {
+        let stable = trial.stable.iter().map(|term| term.z3_ast);
+        let Some((prefix, permanent)) =
+            Prefix::prepare(query, trial.cache.take(), stable, roots.collect(), interrupt.clone())
+        else {
+            return Z3_L_UNDEF;
+        };
+        let result = bitwuzla_check_sat(prefix.session.solver);
+        let answer = finish(query, &prefix.session, result, &interrupt);
+        if answer != Z3_L_UNDEF {
+            trial.cache.set(prefix.retract(permanent));
+        }
+        return answer;
+    }
+    let mut session = Session::new(seed, interrupt.clone());
     if !session.assert_roots(z3, roots) {
         return Z3_L_UNDEF;
     }
@@ -134,37 +154,11 @@ pub(super) unsafe fn compete<'ctx, T>(
     let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
     let roots: Vec<_> =
         (0..Z3_ast_vector_size(z3, assertions.1)).map(|i| Z3_ast_vector_get(z3, assertions.1, i)).collect();
-    // 只以实际入求解器的断言为准。被收窄或重新编码的项即使来源相同也不跨次复用。
-    let mut base: ahash::AHashSet<_> = stable.iter().copied().collect();
-    let current: ahash::AHashSet<_> = roots.iter().copied().collect();
-    base.retain(|term| current.contains(term));
-    let mut prefix = match cache
-        .take()
-        .filter(|old| old.seed == query.seed && old.roots.iter().all(|term| base.contains(&term.z3_ast)))
-    {
-        Some(mut old) => {
-            *old.session.interrupt = interrupt.clone();
-            old
-        }
-        None => Prefix {
-            session: Session::new(query.seed, interrupt.clone()),
-            roots: Vec::new(),
-            seed: query.seed,
-            retired: 0,
-        },
+    let Some((mut prefix, permanent)) = Prefix::prepare(query, cache.take(), stable.iter().copied(), roots, interrupt)
+    else {
+        return Ok(Outcome::Exact(Z3_L_UNDEF));
     };
     let session = &mut prefix.session;
-    let known: ahash::AHashSet<_> = prefix.roots.iter().map(|term| term.z3_ast).collect();
-    let added = roots.iter().copied().filter(|term| base.contains(term) && !known.contains(term));
-    if !session.assert_roots(z3, added.clone()) {
-        return Ok(Outcome::Exact(Z3_L_UNDEF));
-    }
-    prefix.roots.extend(added.map(|term| witness_shadow::owned_ast(query.ctx, term)));
-    let permanent = session.translated.clone();
-    bitwuzla_push(session.solver, 1);
-    if !session.assert_roots(z3, roots.into_iter().filter(|term| !base.contains(term))) {
-        return Ok(Outcome::Exact(Z3_L_UNDEF));
-    }
     let checks = program_control::checks_enabled();
     let search = Search(&mut session.solver);
     let (probe, result, finished) = std::thread::scope(|scope| {
@@ -201,16 +195,65 @@ pub(super) unsafe fn compete<'ctx, T>(
     }
     // 已经 join，撤销标记只用于中止未完成的搜索。
     let answer = finish(query, session, result, &Interrupt { until: Some(until), cancel: None });
-    if answer != Z3_L_UNDEF && !prefix.roots.is_empty() {
-        // 先提取模型再撤销目标。原生管理器保留导出项，累积的临时 DAG 超过活跃 DAG 时释放整个会话。
-        prefix.retired += session.translated.terms.len() - permanent.terms.len();
-        if prefix.retired <= session.translated.terms.len() {
-            bitwuzla_pop(session.solver, 1);
-            session.translated = permanent;
-            *cache = Some(prefix);
-        }
+    if answer != Z3_L_UNDEF {
+        *cache = prefix.retract(permanent);
     }
     Ok(Outcome::Exact(answer))
+}
+
+impl<'ctx> Prefix<'ctx> {
+    unsafe fn prepare(
+        query: &sat::Lowering<'ctx>,
+        cache: Option<Self>,
+        stable: impl Iterator<Item = Z3_ast>,
+        roots: Vec<Z3_ast>,
+        interrupt: Interrupt,
+    ) -> Option<(Self, Translation)> {
+        let z3 = query.ctx.z3_ctx;
+        // 只以实际入求解器的断言为准。被收窄或重新编码的项即使来源相同也不跨次复用。
+        let mut base: ahash::AHashSet<_> = stable.collect();
+        let current: ahash::AHashSet<_> = roots.iter().copied().collect();
+        base.retain(|term| current.contains(term));
+        let mut prefix = match cache
+            .filter(|old| old.seed == query.seed && old.roots.iter().all(|term| base.contains(&term.z3_ast)))
+        {
+            Some(mut old) => {
+                *old.session.interrupt = interrupt.clone();
+                old
+            }
+            None => Prefix {
+                session: Session::new(query.seed, interrupt.clone()),
+                roots: Vec::new(),
+                seed: query.seed,
+                retired: 0,
+            },
+        };
+        let session = &mut prefix.session;
+        let known: ahash::AHashSet<_> = prefix.roots.iter().map(|term| term.z3_ast).collect();
+        let added = roots.iter().copied().filter(|term| base.contains(term) && !known.contains(term));
+        if !session.assert_roots(z3, added.clone()) {
+            return None;
+        }
+        prefix.roots.extend(added.map(|term| witness_shadow::owned_ast(query.ctx, term)));
+        let permanent = session.translated.clone();
+        bitwuzla_push(session.solver, 1);
+        if !session.assert_roots(z3, roots.into_iter().filter(|term| !base.contains(term))) {
+            return None;
+        }
+        Some((prefix, permanent))
+    }
+
+    unsafe fn retract(mut self, permanent: Translation) -> Option<Self> {
+        // 先提取模型再撤销目标。原生管理器保留导出项，累积的临时 DAG 超过活跃 DAG 时释放整个会话。
+        let session = &mut self.session;
+        self.retired += session.translated.terms.len() - permanent.terms.len();
+        if self.roots.is_empty() || self.retired > session.translated.terms.len() {
+            return None;
+        }
+        bitwuzla_pop(session.solver, 1);
+        session.translated = permanent;
+        Some(self)
+    }
 }
 
 impl Session {
