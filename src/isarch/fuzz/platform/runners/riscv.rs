@@ -7,7 +7,7 @@ use crate::isarch::isa::{
             pmp_allows_s_instruction_fetch, pte_address, pte_ppn, CSR_REGISTERS,
         },
         vector::{poststate_elements, uses_vector, vector_bytes},
-        EntryMode, RiscvPte,
+        EntryMode, Pmp, RiscvPte,
     },
     CaseGenerationError, ExpectedOutcome, GeneratedCase, MemoryWrite, Privilege,
 };
@@ -93,8 +93,24 @@ fn trap_source(privilege: Privilege) -> u64 {
     }
 }
 
+// 初态约束会为未访问 PMP 的指令补齐全零条目。显式访存前态、PMP CSR 和
+// 取指、加载、存储访问异常都可能依赖原权限，不能用测试桩的 RWX 配置替换。
+fn can_install_permissive_pmp(case: &GeneratedCase) -> bool {
+    let sys = case.riscv();
+    let blank_pmp =
+        sys.pmp_entries.is_empty() || sys.pmp_entries.iter().all(|entry| entry.cfg == 0 && entry.address == 0);
+    blank_pmp
+        && (sys.scalar_access.is_none() || sys.pmp_entries.is_empty())
+        && !matches!(instruction_csr(&case.instruction_bytes), Some((0x3a0..=0x3ef, _)))
+        && !matches!(case.expected.trap_cause(), Some(1 | 5 | 7))
+}
+
 // S 态的取指窗口使用恒等映射，保留样本已有的高层指针。
-fn map_instruction_window(case: &GeneratedCase, writes: &mut Vec<MemoryWrite>) -> Result<(), CaseGenerationError> {
+fn map_instruction_window(
+    case: &GeneratedCase,
+    writes: &mut Vec<MemoryWrite>,
+    pmp: Option<&Pmp>,
+) -> Result<(), CaseGenerationError> {
     let sys = case.riscv();
     let [start, end] = sys.replay.harness.reserved;
     let page = start & !((1 << 30) - 1);
@@ -108,11 +124,7 @@ fn map_instruction_window(case: &GeneratedCase, writes: &mut Vec<MemoryWrite>) -
     for level in (2..levels).rev() {
         let address = pte_address(table, start, level);
         if !sys.replay.ram(address)
-            || sys
-                .replay
-                .pmp
-                .as_ref()
-                .is_some_and(|pmp| !pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, address, 8, 1))
+            || pmp.is_some_and(|pmp| !pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, address, 8, 1))
         {
             return Err(error());
         }
@@ -189,14 +201,16 @@ fn prepare_memory(
 ) -> Result<(Vec<MemoryWrite>, Option<Landing>), CaseGenerationError> {
     let sys = case.riscv();
     let mut writes = case.memory_writes.clone();
+    // 页表遍历和跳转落点必须按测试桩实际安装的权限检查，ELF 校验也走此路径。
+    let pmp = sys.replay.pmp.as_ref().filter(|_| !can_install_permissive_pmp(case));
     if sys.satp >> 60 != 0
         && (payload_privilege(case, mode) != Privilege::Machine
             || sys.privilege == Privilege::Machine
                 && matches!(case.expected, ExpectedOutcome::Retired { post_privilege: Privilege::Supervisor, .. }))
     {
-        map_instruction_window(case, &mut writes)?;
+        map_instruction_window(case, &mut writes, pmp)?;
     }
-    let landing = branch_landing(case, &writes)?;
+    let landing = branch_landing(case, &writes, pmp)?;
     Ok((writes, landing))
 }
 
@@ -207,7 +221,11 @@ pub(super) fn landing_write(case: &GeneratedCase, mode: EntryMode) -> Result<Opt
     })
 }
 
-fn branch_landing(case: &GeneratedCase, writes: &[MemoryWrite]) -> Result<Option<Landing>, CaseGenerationError> {
+fn branch_landing(
+    case: &GeneratedCase,
+    writes: &[MemoryWrite],
+    pmp: Option<&Pmp>,
+) -> Result<Option<Landing>, CaseGenerationError> {
     let Some(target) = branch_target(case) else { return Ok(None) };
     let ExpectedOutcome::Retired { post_privilege, .. } = case.expected else { unreachable!() };
     let sys = case.riscv();
@@ -234,7 +252,7 @@ fn branch_landing(case: &GeneratedCase, writes: &[MemoryWrite]) -> Result<Option
         for level in (0..levels).rev() {
             let pte_pa = pte_address(table, target, level);
             if !sys.replay.region(pte_pa, 8).is_some_and(|region| region.is_ram())
-                || sys.replay.pmp.as_ref().is_some_and(|pmp| {
+                || pmp.is_some_and(|pmp| {
                     !pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, pte_pa, 8, 1)
                 })
             {
@@ -272,7 +290,7 @@ fn branch_landing(case: &GeneratedCase, writes: &[MemoryWrite]) -> Result<Option
     let region = sys.replay.region(physical_address, 4).ok_or_else(error)?;
     let pmp_allows_fetch = |end| {
         sys.pmp_entries.is_empty()
-            || sys.replay.pmp.as_ref().is_none_or(|pmp| {
+            || pmp.is_none_or(|pmp| {
                 if post_privilege == Privilege::Machine {
                     pmp_allows_m_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
                 } else {
@@ -410,24 +428,13 @@ pub(in crate::isarch::fuzz) fn prepare(
     let needs_non_m_fetch = uses_mret || (!mprv_proxy && post_privilege != Privilege::Machine);
     let needs_non_m_data =
         sys.scalar_access.is_some() && effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
-    let install_permissive_pmp = pmp.is_some() && sys.pmp_entries.is_empty() && (needs_non_m_fetch || needs_non_m_data);
-    // 初态约束也会让不读 PMP 的纯整数指令带上全零向量。只给测试桩保留区取指权限，
-    // 不改变任何数据权限，也不替换访存、CSR、分页或已有有效条目的前态。
-    let fetch_only = pmp.is_some_and(|pmp| pmp.strict)
-        && uses_mret
-        && sys.satp == 0
-        && matches!(case.expected, ExpectedOutcome::Retired { .. })
-        && matches!(case.instruction_bytes.as_slice(), [op, _, _, _] if matches!(op & 127, 0x13 | 0x17 | 0x1b | 0x33 | 0x37 | 0x3b))
-        && !sys.pmp_entries.is_empty()
-        && sys.pmp_entries.iter().all(|entry| entry.cfg == 0 && entry.address == 0)
-        && (end - start).is_power_of_two()
-        && start % (end - start) == 0;
-    if let Some(pmp) = pmp {
-        if !sys.pmp_entries.is_empty()
-            && (!pmp_allows_m_harness_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, end)
-                || (needs_non_m_fetch
-                    && !fetch_only
-                    && !pmp_allows_s_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, end)))
+    let install_permissive_pmp =
+        pmp.is_some() && (needs_non_m_fetch || needs_non_m_data) && can_install_permissive_pmp(case);
+    if let Some(pmp) = pmp.filter(|_| !install_permissive_pmp) {
+        if !pmp_allows_m_harness_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, end)
+            || (needs_non_m_fetch
+                && (sys.pmp_entries.is_empty()
+                    || !pmp_allows_s_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, end)))
         {
             return Err(unobservable("PMP 阻止测试桩取指或写入快照"));
         }
@@ -581,11 +588,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     init.push_str("    fence rw, rw\n    fence.i\n");
 
-    if fetch_only {
-        let address = crate::isarch::target::riscv::encode_napot(start, end - start);
-        writeln!(init, "    li t0, {address:#x}\n    csrw pmpaddr0, t0\n    li t0, 0x1c\n    csrw pmpcfg0, t0")
-            .unwrap();
-    } else if install_permissive_pmp {
+    if install_permissive_pmp {
         let pmp = pmp.expect("permissive PMP 仅在平台支持 PMP 时安装");
         // address_bits 已是 pmpaddr 的位宽，不含物理地址最低两位。
         let all_napot = (1u64 << pmp.address_bits) - 1;
