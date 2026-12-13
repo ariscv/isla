@@ -1278,6 +1278,44 @@ mod tests {
     }
 
     #[test]
+    fn repair_bit_flip_propagates_mixed_scalar_definitions_and_rechecks_the_source() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let sym = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(sym))
+        };
+        let word = declare(Ty::BitVec(8));
+        let sum = declare(Ty::BitVec(8));
+        let flag = declare(Ty::Bool);
+        let output = declare(Ty::BitVec(8));
+        let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
+        let no = Ast::mk_bool(&ctx, false);
+        let source = fixed_model(&ctx, &[(&word, &bv(2)), (&sum, &bv(3)), (&flag, &no), (&output, &bv(5))]);
+        let target = word.extract(0, 0).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 1));
+        let input_def = word.mk_bvadd(&bv(1)).mk_eq(&sum);
+        let flag_def = flag.mk_eq(&sum.mk_eq(&bv(4)));
+        let output_def = output.mk_eq(&flag.ite(&sum.mk_bvadd(&bv(3)), &bv(5)));
+        let definitions = output_def.mk_and(&flag_def).mk_and(&input_def);
+        let complete = definitions.mk_and(&target);
+        let before = test_query_count();
+        unsafe {
+            let repaired = repair_compound(&complete, source.model, target.z3_ast, true)
+                .expect("翻转输入位后须重算依赖的位向量与布尔定义");
+            assert_eq!(evaluate_bool(&ctx, repaired.model, complete.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, repaired.model, output.mk_eq(&bv(7)).z3_ast, false), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, definitions.z3_ast, true), Some(true));
+            assert_eq!(evaluate_bool(&ctx, source.model, target.z3_ast, false), Some(false));
+            let conflict = output.mk_eq(&bv(5)).mk_and(&complete).mk_and(&word.mk_eq(&bv(3)));
+            assert!(repair_compound(&conflict, source.model, target.z3_ast, true).is_none());
+            let cycle = sum.mk_eq(&sum.mk_bvadd(&bv(1))).mk_and(&target);
+            assert!(repair_compound(&cycle, source.model, target.z3_ast, true).is_none());
+        }
+        assert_eq!(test_query_count() - before, 0);
+    }
+
+    #[test]
     fn premise_repair_recomputes_definitions_after_a_guard_change() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -4272,15 +4310,15 @@ unsafe fn repairable_premise(
     None
 }
 
-/// 找到左侧可重算的自由布尔定义。两个自由常量之间的等式没有固定的定义方向。
-unsafe fn boolean_definition(ctx: &Context, term: Z3_ast) -> Option<(Z3_func_decl, Z3_ast)> {
+/// 只有一端为自由常量时才有明确的试值方向。
+unsafe fn scalar_definition(ctx: &Context, term: Z3_ast) -> Option<(Z3_func_decl, Z3_ast)> {
     let z3 = ctx.z3_ctx;
     let (app, kind) = application(z3, term)?;
     if kind != decl_kind::EQ {
         return None;
     }
     let left = Z3_get_app_arg(z3, app, 0);
-    if sort_kind_raw(z3, Z3_get_sort(z3, left)) != SortKind::Bool as u32 {
+    if !matches!(Z3_get_sort_kind(z3, Z3_get_sort(z3, left)), SortKind::Bool | SortKind::BV) {
         return None;
     }
     let right = Z3_get_app_arg(z3, app, 1);
@@ -4293,6 +4331,11 @@ unsafe fn boolean_definition(ctx: &Context, term: Z3_ast) -> Option<(Z3_func_dec
         (None, Some(decl)) => Some((decl, left)),
         _ => None,
     }
+}
+
+unsafe fn boolean_definition(ctx: &Context, term: Z3_ast) -> Option<(Z3_func_decl, Z3_ast)> {
+    scalar_definition(ctx, term)
+        .filter(|&(_, expr)| sort_kind_raw(ctx.z3_ctx, Z3_get_sort(ctx.z3_ctx, expr)) == SortKind::Bool as u32)
 }
 
 /// 传播布尔定义至不动点，使长依赖链共享一份候选模型并记录已改写的定义项。
@@ -4448,6 +4491,11 @@ unsafe fn repair_compound<'ctx>(
             && evaluate_bool(ctx, copy.model, target, false) == Some(true)
         {
             let premise = first_violated_premise(root, copy.model, &premises);
+            if premise.is_none_or(|term| scalar_definition(ctx, term).is_some()) {
+                if let Some(verified) = fast_eval::recompute_witness(root, copy.model, premises.get()?) {
+                    return Some(verified);
+                }
+            }
             if let Some(verified) =
                 premise.and_then(|premise| repair_array_read_premises(ctx, copy.model, root.z3_ast, premise))
             {
