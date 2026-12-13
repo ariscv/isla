@@ -641,6 +641,52 @@ fn field_slice_only_delivers_verified_models() {
     }
 }
 
+#[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+#[test]
+fn bitwuzla_complete_search_checks_the_original_after_a_failed_field_slice() {
+    if !query::tests::backend_child(
+        "smt::query_tests::bitwuzla_complete_search_checks_the_original_after_a_failed_field_slice",
+    ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let info = SourceLoc::unknown();
+    z3_timeout::enable_native_check_count();
+    for reject in [false, true] {
+        let before = z3_timeout::native_check_count();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        // 用途相同的四个输入必须取互异的位域值。等值试片无解，整式却有解。
+        let inputs: [Sym; 4] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+        for (n, &input) in inputs.iter().enumerate() {
+            solver.assert(Eq(Box::new(Extract(5, 2, Box::new(Var(input)))), Box::new(smtlib::bits64(n as u64, 4))));
+        }
+        for pair in inputs.chunks_exact(2) {
+            solver.assert(Bvule(Box::new(Var(pair[0])), Box::new(Var(pair[1]))));
+        }
+        let original = Ast::mk_bool(&ctx, !reject);
+        let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(30), info);
+        let result = z3_timeout::with_query_deadline(deadline, || {
+            solver.flat_query(&[], 0, &[], Some(&original), info, query::FlatQueryMode::Complete)
+        })
+        .unwrap();
+        if reject {
+            assert!(matches!(result, Some(query::FlatQuery::Complete(_))));
+            assert!(!solver.has_stashed_model());
+        } else {
+            assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+            assert_eq!(Model::new(&solver).get_var(prefix).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+            assert_eq!(
+                solver.cached_bool_value(&Neq(Box::new(Var(inputs[0])), Box::new(Var(inputs[2])))).unwrap(),
+                Some(true)
+            );
+        }
+        assert_eq!(z3_timeout::native_check_count() - before, 2, "首个加强试片和并行整式各检查一次");
+        assert_eq!(query::HEAVY_QUERIES.active(), 0);
+    }
+}
+
 #[test]
 fn shared_field_choice_requires_a_complete_witness() {
     if !query::tests::backend_child("smt::query_tests::shared_field_choice_requires_a_complete_witness") {

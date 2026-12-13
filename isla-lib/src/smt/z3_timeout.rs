@@ -196,6 +196,12 @@ fn solver_check(context: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast], 
 
 static NATIVE_CHECK_COUNT: OnceLock<AtomicU64> = OnceLock::new();
 
+pub(super) fn count_native_check() {
+    if let Some(counter) = NATIVE_CHECK_COUNT.get() {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// 为一次独立执行启用原生 Z3 检查计数，覆盖所有工作线程。
 pub fn enable_native_check_count() {
     assert!(NATIVE_CHECK_COUNT.set(AtomicU64::new(0)).is_ok(), "原生检查计数只能启用一次");
@@ -296,7 +302,7 @@ impl ArmErrorSmtCall {
     }
 }
 
-fn record_path_smt_call(operation: SmtOperation, source_loc: SourceLoc, wall: Duration, timed_out: bool) {
+pub(super) fn record_path_smt_call(operation: SmtOperation, source_loc: SourceLoc, wall: Duration, timed_out: bool) {
     if let Some(previous) = ARM_ERROR_CALL.get() {
         assert!(previous.is_none(), "单个错误叶只能触发一次增量 SMT 查询");
         ARM_ERROR_CALL.set(Some(Some(ArmErrorSmtCall { operation, source: source_loc, wall, timed_out })));
@@ -591,9 +597,7 @@ fn checked_solver_call(
         local.map(|limit| (limit, z3_sys::Z3_L_UNDEF)),
         || Some(formula_size(context, solver, assumptions.len())),
         || {
-            if let Some(counter) = NATIVE_CHECK_COUNT.get() {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
+            count_native_check();
             match lowering {
                 Some(query) => unsafe { query.check(solver, assumptions, effective.map(|d| d.until)) },
                 None => solver_check(context, solver, assumptions, count),

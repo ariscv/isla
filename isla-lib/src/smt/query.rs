@@ -48,6 +48,16 @@ impl QueryAdmission {
         self.acquire_until(None).map(|permit| permit.expect("无限时的准入等待必须取得许可"))
     }
 
+    #[cfg(has_bitwuzla)]
+    fn try_acquire(&self) -> Option<QueryPermit<'_>> {
+        let mut active = self.state.active.lock().unwrap();
+        if *active == self.capacity {
+            return None;
+        }
+        *active += 1;
+        Some(QueryPermit(self))
+    }
+
     pub(super) fn acquire_until(&self, deadline: Option<Instant>) -> Result<Option<QueryPermit<'_>>, SmtError> {
         let mut listener = None;
         let mut active = self.state.active.lock().unwrap();
@@ -1367,14 +1377,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         // Context 自带的预算优先。试片和完整检查使用同一个查询截止时间。
         if self.ctx.config.rlimit.is_none() && self.ctx.config.native_timeout.is_none() {
-            let verified_slice = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
-                let result = query.check_probe(SmtOperation::CheckSat, info, &[])?;
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
-                if result != Z3_L_TRUE {
-                    return Ok(false);
-                }
+            let verify = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
                 solver.record_check_result_with(
                     &Sat,
                     || query.model(),
@@ -1392,9 +1395,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     },
                 )
             };
+            let verified_slice = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
+                let result = query.check_probe(SmtOperation::CheckSat, info, &[])?;
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                if result != Z3_L_TRUE {
+                    return Ok(false);
+                }
+                verify(solver, query)
+            };
             // 相同位域的自由输入先试取相等的值。附加等式仅存在于独立试片内。
             let (fields, comparisons) = unsafe { field_slice::equalities(self.ctx, &complete)? };
-            if !fields.is_empty() {
+            let original = if !fields.is_empty() {
                 let query = unsafe { self.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
                 for eq in fields {
                     unsafe { Z3_solver_assert(ctx, query.z3_solver, eq.z3_ast) };
@@ -1412,69 +1425,128 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         .collect();
                     guard_cut::preprocess(self.ctx, &fragment, &terms)?
                 };
-                // 先反证，再试取共享位域。加强式无解不能交付结论，原式已矛盾时可省去这次搜索。
-                if unsafe { guard_cut::proves_unsat(self, &fragment, &original, comparisons, info)? } {
-                    self.record_check_result(&Unsat, self.z3_solver);
-                    return Ok(Some(FlatQuery::ProvenUnsat));
-                }
-                if let Some(choice) = unsafe { field_slice::shared_choice(&original)? } {
-                    let query =
-                        unsafe { self.build_sat_lowering_query(&fragment, &lowering, &complete, Some(choice))? };
-                    if verified_slice(self, &query)? {
-                        return Ok(Some(FlatQuery::VerifiedSat));
-                    }
-                }
-            }
-            let slice = if matches!(mode, FlatQueryMode::AllowSlices) {
-                let _setup = WorkTimer::start(WorkKind::QuerySetup);
-                let mut conjuncts =
-                    unsafe { flatten_connective(ctx, &complete, decl_kind::AND) }.ok_or(SmtError::ProgramStopped)?;
-                let mut largest = Vec::new();
-                let mut selected = 0;
-                for (index, &term) in conjuncts.iter().enumerate() {
-                    if stopping() {
-                        return Err(SmtError::ProgramStopped);
-                    }
-                    if unsafe { rewrite::application(ctx, term) }.is_some_and(|(_, kind)| kind == decl_kind::OR) {
-                        let disjuncts = unsafe { flatten_connective(ctx, &[term], decl_kind::OR) }
-                            .ok_or(SmtError::ProgramStopped)?;
-                        if disjuncts.len() > largest.len() {
-                            selected = index;
-                            largest = disjuncts;
-                        }
-                    }
-                }
-                if largest.len() >= MIN_DISJUNCTS {
-                    conjuncts.remove(selected);
-                    largest.retain(|&term| unsafe { Z3_get_bool_value(ctx, term) } != Z3_L_FALSE);
-                    largest.sort_by_cached_key(|&term| unsafe { self.bounded_ast_nodes(vec![term], usize::MAX).0 });
-                    Some((conjuncts, largest))
-                } else {
-                    None
-                }
+                Some(original)
             } else {
                 None
             };
-            if let Some((conjuncts, arms)) = slice {
-                let global_timeout_ms = z3_global_timeout_ms();
-                let started = Instant::now();
-                for arm in arms.into_iter().take(SLICE_ATTEMPTS) {
-                    if stopping() {
-                        return Err(SmtError::ProgramStopped);
+            let try_proofs = |solver: &mut Self| -> Result<Option<FlatQuery<'ctx>>, SmtError> {
+                if let Some(original) = &original {
+                    // 先反证，再试取共享位域。加强式无解不能交付结论，原式已矛盾时可省去这次搜索。
+                    if unsafe { guard_cut::proves_unsat(solver, &fragment, original, comparisons, info)? } {
+                        solver.record_check_result(&Unsat, solver.z3_solver);
+                        return Ok(Some(FlatQuery::ProvenUnsat));
                     }
-                    let remaining = SLICE_TOTAL_BUDGET.saturating_sub(started.elapsed()).as_millis();
-                    if remaining == 0 {
-                        break;
-                    }
-                    let query = {
-                        let _setup = WorkTimer::start(WorkKind::QuerySetup);
-                        unsafe { self.build_sat_lowering_query(&fragment, &lowering, &conjuncts, Some(arm))? }
-                    };
-                    query.set_timeout_ms(remaining.min(u128::from(global_timeout_ms.min(SLICE_TIMEOUT_MS))) as u32);
-                    if verified_slice(self, &query)? {
-                        return Ok(Some(FlatQuery::VerifiedSat));
+                    if let Some(choice) = unsafe { field_slice::shared_choice(original)? } {
+                        let query =
+                            unsafe { solver.build_sat_lowering_query(&fragment, &lowering, &complete, Some(choice))? };
+                        if verified_slice(solver, &query)? {
+                            return Ok(Some(FlatQuery::VerifiedSat));
+                        }
                     }
                 }
+                let slice = if matches!(mode, FlatQueryMode::AllowSlices) {
+                    let _setup = WorkTimer::start(WorkKind::QuerySetup);
+                    let mut conjuncts = unsafe { flatten_connective(ctx, &complete, decl_kind::AND) }
+                        .ok_or(SmtError::ProgramStopped)?;
+                    let mut largest = Vec::new();
+                    let mut selected = 0;
+                    for (index, &term) in conjuncts.iter().enumerate() {
+                        if stopping() {
+                            return Err(SmtError::ProgramStopped);
+                        }
+                        if unsafe { rewrite::application(ctx, term) }.is_some_and(|(_, kind)| kind == decl_kind::OR) {
+                            let disjuncts = unsafe { flatten_connective(ctx, &[term], decl_kind::OR) }
+                                .ok_or(SmtError::ProgramStopped)?;
+                            if disjuncts.len() > largest.len() {
+                                selected = index;
+                                largest = disjuncts;
+                            }
+                        }
+                    }
+                    if largest.len() >= MIN_DISJUNCTS {
+                        conjuncts.remove(selected);
+                        largest.retain(|&term| unsafe { Z3_get_bool_value(ctx, term) } != Z3_L_FALSE);
+                        largest
+                            .sort_by_cached_key(|&term| unsafe { solver.bounded_ast_nodes(vec![term], usize::MAX).0 });
+                        Some((conjuncts, largest))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((conjuncts, arms)) = slice {
+                    let global_timeout_ms = z3_global_timeout_ms();
+                    let started = Instant::now();
+                    for arm in arms.into_iter().take(SLICE_ATTEMPTS) {
+                        if stopping() {
+                            return Err(SmtError::ProgramStopped);
+                        }
+                        let remaining = SLICE_TOTAL_BUDGET.saturating_sub(started.elapsed()).as_millis();
+                        if remaining == 0 {
+                            break;
+                        }
+                        let query = {
+                            let _setup = WorkTimer::start(WorkKind::QuerySetup);
+                            unsafe { solver.build_sat_lowering_query(&fragment, &lowering, &conjuncts, Some(arm))? }
+                        };
+                        query.set_timeout_ms(remaining.min(u128::from(global_timeout_ms.min(SLICE_TIMEOUT_MS))) as u32);
+                        if verified_slice(solver, &query)? {
+                            return Ok(Some(FlatQuery::VerifiedSat));
+                        }
+                    }
+                }
+                Ok(None)
+            };
+            // 有共同截止时间时，连续试探可能耗尽整式搜索所需的时间。只借用空闲额度，
+            // 整式和试探各自保留独立的原生状态，只有当前线程提取并验真模型。
+            #[cfg(has_bitwuzla)]
+            let parallel = z3_timeout::query_deadline()
+                .filter(|_| {
+                    original.is_some() && config.backend == Z3Backend::Bitwuzla && z3_global_timeout_ms() == u32::MAX
+                })
+                .and_then(|deadline| HEAVY_QUERIES.try_acquire().map(|permit| (deadline, permit)));
+            #[cfg(has_bitwuzla)]
+            if let Some((deadline, _permit)) = parallel {
+                let query = unsafe { self.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
+                let result = unsafe {
+                    bitwuzla::compete(query.lowering.as_ref().unwrap(), query.z3_solver, deadline.until, info, || {
+                        try_proofs(self)
+                    })?
+                };
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                if Instant::now() >= deadline.until {
+                    return Err(z3_timeout::probe_error(
+                        SmtOperation::CheckSat,
+                        info,
+                        ctx,
+                        query.z3_solver,
+                        &[],
+                        deadline.started.elapsed(),
+                        Z3TimeoutError::Interrupted(deadline.limit),
+                    ));
+                }
+                match result {
+                    bitwuzla::Outcome::Probe(answer) => return Ok(Some(answer)),
+                    bitwuzla::Outcome::Exact(Z3_L_FALSE) => {
+                        self.record_check_result(&Unsat, self.z3_solver);
+                        return Ok(Some(FlatQuery::ProvenUnsat));
+                    }
+                    bitwuzla::Outcome::Exact(Z3_L_TRUE) => {
+                        if verify(self, &query)? {
+                            return Ok(Some(FlatQuery::VerifiedSat));
+                        }
+                    }
+                    bitwuzla::Outcome::Exact(other) => panic!("Bitwuzla 整式检查意外结束 {other}"),
+                }
+            } else if let Some(answer) = try_proofs(self)? {
+                return Ok(Some(answer));
+            }
+            #[cfg(not(has_bitwuzla))]
+            if let Some(answer) = try_proofs(self)? {
+                return Ok(Some(answer));
             }
         }
         if stopping() {
@@ -2390,6 +2462,38 @@ pub(super) mod tests {
             assert_eq!(lowering.reason.get(), "timeout");
             assert!(lowering.model.borrow().is_none());
             assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_parallel_search_releases_the_peer_after_proof_error_and_unwind() {
+        if !default_tactic_child(
+            "smt::query::tests::bitwuzla_parallel_search_releases_the_peer_after_proof_error_and_unwind",
+        ) {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            let lowering = query.lowering.as_ref().unwrap();
+            let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #x7f))");
+            Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root.z3_ast);
+            let until = Instant::now() + Duration::from_secs(30);
+            let race = |probe: fn() -> Result<Option<()>, SmtError>| {
+                bitwuzla::compete(lowering, query.z3_solver, until, info, probe)
+            };
+            assert!(matches!(race(|| Ok(Some(()))), Ok(bitwuzla::Outcome::Probe(()))));
+            assert!(matches!(race(|| Err(SmtError::ProgramStopped)), Err(SmtError::ProgramStopped)));
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| race(|| panic!("模拟试探中断"))));
+            assert!(panic.is_err());
+            assert!(matches!(race(|| Ok(None)), Ok(bitwuzla::Outcome::Exact(Z3_L_TRUE))));
+            assert!(witness_shadow::verify_complete_query(&ctx, query.model(), &[root.z3_ast], None));
+            Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root.mk_not().z3_ast);
+            assert!(matches!(race(|| Ok(None)), Ok(bitwuzla::Outcome::Exact(Z3_L_FALSE))));
+            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_FALSE));
         }
     }
 

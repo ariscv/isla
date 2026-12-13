@@ -282,7 +282,7 @@ pub(super) struct Lowering<'ctx> {
     pub(super) ctx: &'ctx Context,
     pipeline: Option<Pipeline>,
     backend: Z3Backend,
-    seed: Option<u32>,
+    pub(super) seed: Option<u32>,
     pub(super) reason: Cell<&'static str>,
     pub(super) probe_timeout: Cell<Option<Duration>>,
     pub(super) timeout: Cell<Option<Duration>>,

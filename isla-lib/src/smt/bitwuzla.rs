@@ -1,10 +1,14 @@
-//! 在一次查询内按共享 DAG 直译。所有原生句柄都由当前线程的会话持有。
+//! 在一次查询内按共享 DAG 直译。直译和模型恢复只在持有 Z3 上下文的线程执行。
 mod ffi;
 use self::ffi::*;
-use super::{decl_kind, rewrite, sat, witness_shadow, Ast, Context};
+use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
+use crate::source_loc::SourceLoc;
+use crate::timeout::SmtOperation;
 use ahash::AHashMap;
 use std::ffi::CStr;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 use z3_sys::*;
 
@@ -29,6 +33,39 @@ impl Drop for Session {
     }
 }
 
+// 原式求解完成只撤销本次试探，不触发程序停止，也不改变逻辑查询的截止时间。
+thread_local! {
+    static EXACT_DONE: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Interrupt {
+    until: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Interrupt {
+    fn stopped(&self) -> bool {
+        sat::interrupted(self.until) || self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    unsafe extern "C" fn terminate(state: *mut std::ffi::c_void) -> i32 {
+        let interrupt = &*state.cast::<Self>();
+        let until = ptr::from_ref(&interrupt.until).cast_mut().cast();
+        (sat::terminate(until) != 0 || interrupt.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)))
+            .into()
+    }
+}
+
+// 作用域线程仅独占调用一次 check_sat，不操作 Z3 对象，也不释放原生会话。
+struct Search<'a>(&'a mut *mut ffi::Solver);
+unsafe impl Send for Search<'_> {}
+
+impl Search<'_> {
+    unsafe fn solve(self) -> u32 {
+        bitwuzla_check_sat(*self.0)
+    }
+}
+
 pub(super) unsafe fn check(
     query: &sat::Lowering<'_>,
     solver: Z3_solver,
@@ -36,7 +73,79 @@ pub(super) unsafe fn check(
     until: Option<Instant>,
     seed: Option<u32>,
 ) -> Z3_lbool {
-    let state = ptr::from_ref(&until).cast_mut().cast();
+    let interrupt = Interrupt { until, cancel: EXACT_DONE.with_borrow(Clone::clone) };
+    let Some(session) = prepare(query, solver, assumptions, seed, &interrupt) else {
+        return Z3_L_UNDEF;
+    };
+    let result = bitwuzla_check_sat(session.solver);
+    finish(query, &session, result, &interrupt)
+}
+
+pub(super) enum Outcome<T> {
+    Probe(T),
+    Exact(Z3_lbool),
+}
+
+/// 整式与试探使用相互独立的求解器。试探无结论时等待已经在运行的整式，不重新启动。
+pub(super) unsafe fn compete<T>(
+    query: &sat::Lowering<'_>,
+    solver: Z3_solver,
+    until: Instant,
+    info: SourceLoc,
+    run: impl FnOnce() -> Result<Option<T>, SmtError>,
+) -> Result<Outcome<T>, SmtError> {
+    use crate::executor::program_control;
+    let start = Instant::now();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let interrupt = Interrupt { until: Some(until), cancel: Some(cancel.clone()) };
+    let Some(mut session) = prepare(query, solver, &[], query.seed, &interrupt) else {
+        return Ok(Outcome::Exact(Z3_L_UNDEF));
+    };
+    let checks = program_control::checks_enabled();
+    let search = Search(&mut session.solver);
+    let (probe, result, finished) = std::thread::scope(|scope| {
+        let done = Arc::new(AtomicBool::new(false));
+        let signal = done.clone();
+        let worker = scope.spawn(move || {
+            let _checks = program_control::CheckScope::enter(checks);
+            z3_timeout::count_native_check();
+            let result = search.solve();
+            signal.store(true, Ordering::Relaxed);
+            (result, Instant::now())
+        });
+        // 提前返回、异常展开和正常完成都必须在离开作用域之前撤销另一侧。
+        struct Reset(Arc<AtomicBool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                EXACT_DONE.take();
+            }
+        }
+        let reset = Reset(cancel);
+        assert!(EXACT_DONE.replace(Some(done)).is_none());
+        let probe = run();
+        if !matches!(probe, Ok(None)) {
+            reset.0.store(true, Ordering::Relaxed);
+        }
+        let (result, finished) = worker.join().expect("Bitwuzla 整式查询线程异常退出");
+        (probe, result, finished)
+    });
+    // 归入发起查询的路径；只计至原生搜索结束，避免把等待另一侧的时间算入检查。
+    z3_timeout::record_path_smt_call(SmtOperation::CheckSat, info, finished - start, finished >= until);
+    if let Some(answer) = probe? {
+        return Ok(Outcome::Probe(answer));
+    }
+    // 已经 join，撤销标记只用于中止未完成的搜索。
+    Ok(Outcome::Exact(finish(query, &session, result, &Interrupt { until: Some(until), cancel: None })))
+}
+
+unsafe fn prepare(
+    query: &sat::Lowering<'_>,
+    solver: Z3_solver,
+    assumptions: &[Z3_ast],
+    seed: Option<u32>,
+    interrupt: &Interrupt,
+) -> Option<Session> {
     let tm = bitwuzla_term_manager_new();
     let options = bitwuzla_options_new();
     bitwuzla_set_option(options, BITWUZLA_OPT_PRODUCE_MODELS, 1);
@@ -52,21 +161,18 @@ pub(super) unsafe fn check(
         terms: AHashMap::new(),
         applications: Vec::new(),
     };
-    // state 的栈槽活到 session 销毁，回调只在本次同步检查中读取它。
-    bitwuzla_set_termination_callback(session.solver, sat::terminate, state);
     let z3 = query.ctx.z3_ctx;
     let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
     let roots = (0..Z3_ast_vector_size(z3, assertions.1))
         .map(|i| Z3_ast_vector_get(z3, assertions.1, i))
         .chain(assumptions.iter().copied());
-    let interrupted = || sat::interrupted(until);
     let mut pending = Vec::new();
     let mut args = Vec::new();
     for root in roots {
         pending.push((root, false));
         while let Some((node, ready)) = pending.pop() {
-            if interrupted() {
-                return Z3_L_UNDEF;
+            if interrupt.stopped() {
+                return None;
             }
             if session.terms.contains_key(&node) {
                 continue;
@@ -89,10 +195,16 @@ pub(super) unsafe fn check(
         }
         bitwuzla_assert(session.solver, session.terms[&root]);
     }
-    let result = bitwuzla_check_sat(session.solver);
-    if interrupted() {
+    // 调用者持有回调状态，直到会话销毁。
+    bitwuzla_set_termination_callback(session.solver, Interrupt::terminate, ptr::from_ref(interrupt).cast_mut().cast());
+    Some(session)
+}
+
+unsafe fn finish(query: &sat::Lowering<'_>, session: &Session, result: u32, interrupt: &Interrupt) -> Z3_lbool {
+    if interrupt.stopped() {
         return Z3_L_UNDEF;
     }
+    let z3 = query.ctx.z3_ctx;
     match result {
         BITWUZLA_UNSAT => Z3_L_FALSE,
         BITWUZLA_SAT => {
@@ -100,7 +212,7 @@ pub(super) unsafe fn check(
             Z3_model_inc_ref(z3, model);
             let owned = witness_shadow::ModelCopy { ctx: query.ctx, model };
             for &node in &session.applications {
-                if interrupted() {
+                if interrupt.stopped() {
                     return Z3_L_UNDEF;
                 }
                 let app = rewrite::ast_as_app_unchecked(z3, node);
