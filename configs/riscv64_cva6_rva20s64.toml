@@ -1,12 +1,29 @@
 # 上游 main 的 profile_rva20s64 与原 cv64a6_imafdc_sv39 同为 RV64GC/Sv39，
-# 但关闭了 RVB，且采用 cook.py 的标准构建目录。
+# 关闭 RVB、Svnapot 和大端支持，sfiom_q 与 fiom_q 独立。
 includes = ["riscv64_cva6.toml"]
 
 [symbolic_registers.misa]
 pin_value = "0x800000000014112d"
+
+[symbolic_registers.mstatus]
+pin_mask = "0x7fffffffff818655"
+
+# 数组整体覆盖，保留两版共有的 satp 和 MPP 约束。
+[constraints]
+initial = [
+    "or (= ((_ extract 63 60) satp) #x0) (= ((_ extract 63 60) satp) #x8)",
+    "not (= ((_ extract 12 11) mstatus.bits) #b10)",
+]
+
+[platform.harness]
+profile = "profile_rva20s64"
+
+[platform.harness.paging]
+svnapot = { platform = false, model = false }
 
 [platform.dut]
 executable = "cva6/build/profile_rva20s64/elab/sim_rtl_verilator_testharness/Variane_testharness"
 
 [platform.harness.csr_init.misa]
 dut = "0x800000000014112d"
+reference = "0x800000000014112d"

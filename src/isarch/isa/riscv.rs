@@ -13,6 +13,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
 mod coverage;
+mod cva6;
+pub(crate) use cva6::Cva6Profile;
 pub mod pma;
 mod pte;
 pub(crate) mod sample;
@@ -76,6 +78,8 @@ impl Riscv64Isa {
             leaf_ppn_bits: Option<u32>,
             vlen_bits: Option<u32>,
             pmp_address_bits: Option<u8>,
+            #[serde(default)]
+            pmp_strict_warl: bool,
             paging: Option<PagingIsa>,
             #[serde(default)]
             csr_init: Value,
@@ -129,14 +133,25 @@ impl Riscv64Isa {
                 _ => parse_u64_value(value, name),
             }
         };
-        let entries = integer("sys_pmp_count")?.try_into().map_err(|_| "sys_pmp_count 超出范围")?;
+        let slots = integer("sys_pmp_count")?;
+        let usable = if slots == 0 && primops.get("sys_pmp_usable_count").is_none() {
+            0
+        } else {
+            integer("sys_pmp_usable_count")?
+        };
+        if usable > slots || slots > 64 {
+            return Err("PMP 必须满足 sys_pmp_usable_count ≤ sys_pmp_count ≤ 64".into());
+        }
+        let entries = usable as usize;
         let grain = integer("sys_pmp_grain")?.try_into().map_err(|_| "sys_pmp_grain 超出范围")?;
         let misaligned_access = primops
             .get("plat_enable_misaligned_access")
             .and_then(toml::Value::as_bool)
             .ok_or("plat_enable_misaligned_access 必须为布尔值")?;
         let pmp = match harness.pmp_address_bits {
-            Some(address_bits) => Some(Pmp { entries, address_bits, grain }),
+            Some(address_bits) => {
+                Some(Pmp { slots: slots as usize, entries, address_bits, grain, strict_warl: harness.pmp_strict_warl })
+            }
             None if entries == 0 => None,
             None => return Err("启用 PMP 的平台必须声明 pmp_address_bits".into()),
         };

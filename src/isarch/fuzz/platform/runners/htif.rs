@@ -184,10 +184,6 @@ pub(super) fn verify_elf(
     let words = elf::verify(artifact, case, target, "fail_init")?;
     let exit = artifact.symbols.get("_exit").copied().ok_or("HTIF ELF 缺少 _exit")?;
     let success = artifact.symbols["checked_exit"];
-    let (jump, width) = words[&success];
-    if jump & 0xfff != 0x06f || elf::direct_target(success, jump, width)? != Some(exit) {
-        return Err("HTIF 自检通过后必须直接跳转到出口".into());
-    }
     let failure_jumps = FAILURES
         .iter()
         .map(|(reason, _)| {
@@ -517,7 +513,8 @@ impl Outcome {
                                 Some(*mtval)
                             }
                             (ExpectedOutcome::SyncTrap { cause: expected, tval, .. }, _)
-                                if cause == *expected && !matches!(failed_check, Some("cause" | "tval")) =>
+                                if cause == *expected
+                                    && !matches!(failed_check, Some("cause" | "tval" | "privilege")) =>
                             {
                                 *tval
                             }
@@ -527,7 +524,7 @@ impl Outcome {
                             cause,
                             tval,
                             trap_priv: Some(Privilege::Machine),
-                            source_priv: Some(source),
+                            source_priv: (failed_check != Some("privilege")).then_some(source),
                         }
                     }
                     INTERRUPT_BASE..=255 => ObservedSideOutcome::Interrupt { cause: code - INTERRUPT_BASE },

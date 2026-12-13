@@ -4,6 +4,7 @@ use super::super::{
 };
 use super::*;
 use crate::isarch::fuzz::platform::Platform;
+use crate::isarch::isa::riscv::{Riscv64Isa, RiscvPte};
 use serde_json::json;
 
 fn config() -> PlatformConfig {
@@ -11,10 +12,14 @@ fn config() -> PlatformConfig {
     PlatformConfig::load(&path, None).unwrap().unwrap()
 }
 
+fn main_config() -> PlatformConfig {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_cva6_rva20s64.toml");
+    PlatformConfig::load(&path, None).unwrap().unwrap()
+}
+
 #[test]
 fn validates_hardware_limits_and_current_main_profile() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_cva6_rva20s64.toml");
-    let current = PlatformConfig::load(&path, None).unwrap().unwrap();
+    let current = main_config();
     assert_eq!(current.architecture["symbolic_registers"]["misa"]["pin_value"].as_str(), Some("0x800000000014112d"));
     assert_eq!(current.harness["csr_init"]["misa"]["reference"].as_str(), Some("0x800000000014112d"));
     assert!(current
@@ -22,6 +27,9 @@ fn validates_hardware_limits_and_current_main_profile() {
         .executable
         .ends_with("profile_rva20s64/elab/sim_rtl_verilator_testharness/Variane_testharness"));
     Platform::from_config(current, &CliOverrides::default()).unwrap();
+    let mut mismatch = config();
+    mismatch.harness["csr_init"]["misa"]["reference"] = "0x800000000014112d".into();
+    assert!(Cva6Runner::from_config(Arc::new(mismatch), &CliOverrides::default()).is_err());
     let mut invalid = config();
     invalid.harness["reserved"] = toml::Value::Array(vec![0x80000000i64.into(), 0x81000000i64.into()]);
     assert_eq!(
@@ -75,11 +83,8 @@ fn rvfi_checks_store_pc_mailbox_and_full_check_code() {
     assert!(!verify_store(&trace.repeat(2), 0x80002000, 0x80004000, 17472));
 }
 
-#[test]
-fn validates_payload_and_htif_before_execution() {
-    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
-    let runner = Cva6Runner::from_config(Arc::new(config()), &CliOverrides::default()).unwrap();
-    let sample: Sample = serde_json::from_value(json!({
+fn sample() -> Sample {
+    serde_json::from_value(json!({
         "schema_version":1,"sample_id":37,"mode":"test","path_signature":0,"class_id":null,"truncated":false,
         "pre_registers":{
             "$encoding":{"bits":"00000000000100001000000100010011"},
@@ -93,7 +98,14 @@ fn validates_payload_and_htif_before_execution() {
         "pre_memory":[],"post_memory":[],"result":{"ctor":"Retire_Success","value":{"unit":true}},
         "ret_val":"Retire_Success(())"
     }))
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn validates_payload_and_htif_before_execution() {
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+    let runner = Cva6Runner::from_config(Arc::new(config()), &CliOverrides::default()).unwrap();
+    let sample = sample();
     let case = platform.isa().generate_case(&sample).unwrap();
     let mut prepared = runner.emit_case(&case).unwrap();
     assert!(prepared.assembly.contains("    mret\n"));
@@ -105,6 +117,12 @@ fn validates_payload_and_htif_before_execution() {
     let mut artifact = build(&prepared);
     assert_eq!(artifact.symbols["payload_ins"], 0x80001000);
     assert_eq!(runner.verify_elf(&artifact, &case), Ok(()));
+    let invalid_jump = PreparedCase {
+        assembly: prepared.assembly.replace("checked_exit:\n    j _exit", "checked_exit:\n    nop"),
+        linker: prepared.linker.clone(),
+        ..prepared
+    };
+    assert!(runner.verify_elf(&build(&invalid_jump), &case).unwrap_err().contains("直接跳转"));
     let invalid_store = PreparedCase {
         assembly: prepared.assembly.replace("htif_store:\n    sd a1, 0(t0)", "htif_store:\n    sd zero, 0(t0)"),
         linker: prepared.linker.clone(),
@@ -121,4 +139,179 @@ fn validates_payload_and_htif_before_execution() {
     prepared.assembly = prepared.assembly.replace("after_test:\n", "after_test:\n    j _exit\n");
     assert_eq!(runner.verify_elf(&build(&prepared), &case).unwrap_err(), "ELF 顺序出口缺少 ecall 指令");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn signal_overrides_valid_exit_marker() {
+    assert_eq!(
+        decode_exit("program.elf *** FAILED *** (tohost = 64) after 326 cycles", -15, Backend::Cva6),
+        Outcome::Unobserved(Failure::Signal)
+    );
+    assert_eq!(decode_exit("*** FAILED *** (tohost = 64)", -9, Backend::Spike), Outcome::Unobserved(Failure::Signal));
+    let dir = std::env::temp_dir().join(format!(
+        "cva6-signal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut command = Command::new("sh");
+    command.args(["-c", "echo 'program.elf *** FAILED *** (tohost = 64) after 326 cycles'; kill -TERM $$"]);
+    let (outcome, evidence, _) = htif::run_side(
+        &mut command,
+        &dir,
+        &std::sync::atomic::AtomicBool::new(false),
+        Duration::from_secs(5),
+        Backend::Cva6,
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome, Outcome::Unobserved(Failure::Signal));
+    assert_eq!(evidence["process"]["signal"], 15);
+    assert!(evidence["process"]["exit_code"].is_null());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn payload_trap_checks_saved_mpp_and_rejects_wrong_privilege() {
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+    let runner = Cva6Runner::from_config(Arc::new(config()), &CliOverrides::default()).unwrap();
+    for (privilege, insn, mpp) in
+        [("User", 0x0000000bu32, 0), ("Supervisor", 0x0000000b, 1), ("Machine", 0x0000000b, 3), ("User", 0x0000b103, 3)]
+    {
+        let mut input = sample();
+        input.pre_registers.insert("cur_privilege".into(), json!({"enum":privilege}));
+        input.pre_registers.insert("$encoding".into(), json!({"bits":format!("{insn:032b}")}));
+        input.result = json!({"ctor":"Illegal_Instruction","value":{"unit":true}});
+        input.checks = Default::default();
+        let case = platform.isa().generate_case(&input).unwrap();
+        let program = runner.emit_case(&case).unwrap();
+        let trap = program
+            .assembly
+            .split_once("payload_trap:\n")
+            .unwrap()
+            .1
+            .split_once("payload_trap_witness_jump:")
+            .unwrap()
+            .0;
+        assert!(trap.contains(&format!(
+            "ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {mpp}\n    bne t1, t2, fail_privilege"
+        )));
+        let wrong = decode_exit("program.elf *** FAILED *** (tohost = 19842) after 326 cycles", 130, Backend::Cva6);
+        let correct = decode_exit("*** FAILED *** (tohost = 130)", 130, Backend::Spike);
+        let result = htif::compare(
+            &runner.config,
+            &input,
+            &case,
+            Instant::now(),
+            String::new(),
+            (wrong, json!({})),
+            (correct, json!({})),
+        );
+        assert_eq!(result.dut.failed_check.as_deref(), Some("privilege"));
+        assert!(matches!(
+            result.dut.outcome,
+            crate::isarch::fuzz::platform::observation::ObservedSideOutcome::SyncTrap { source_priv: None, .. }
+        ));
+        assert!(!result.agree);
+    }
+}
+
+#[test]
+fn pmp_checks_only_eight_entries_and_forbids_na4() {
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+    let runner = Cva6Runner::from_config(Arc::new(config()), &CliOverrides::default()).unwrap();
+    let mut input = sample();
+    let mut cfg = vec![json!({"struct":{"bits":{"bits":"00000000"}}}); 64];
+    let mut addr = vec![json!({"bits":"0".repeat(64)}); 64];
+    for (index, value, address, valid) in [
+        (7, 0x1f, 0x003f_ffff_ffff_ffffu64, true),
+        (7, 0x17, 0, false),
+        (0, 0x1a, 0, false),
+        (0, 0x60, 0, false),
+        (7, 0, 1 << 54, false),
+        (8, 0x1f, 0, false),
+        (63, 0, 1, false),
+    ] {
+        cfg[index]["struct"]["bits"]["bits"] = json!(format!("{value:08b}"));
+        addr[index]["bits"] = json!(format!("{address:064b}"));
+        input.pre_registers.insert("pmpcfg_n".into(), json!({"vector":cfg}));
+        input.pre_registers.insert("pmpaddr_n".into(), json!({"vector":addr}));
+        let case = platform.isa().generate_case(&input);
+        if valid {
+            let case = case.unwrap();
+            assert_eq!(case.riscv().pmp_entries.len(), 8);
+            let asm = runner.emit_case(&case).unwrap().assembly;
+            assert!(asm.contains("csrw pmpaddr7, t0"));
+            assert!(!asm.contains("csrw pmpaddr8, t0"));
+        } else {
+            assert!(case.is_err(), "{index} / {value:#x}");
+        }
+        cfg[index]["struct"]["bits"]["bits"] = json!("00000000");
+        addr[index]["bits"] = json!("0".repeat(64));
+    }
+    input.pre_registers.remove("pmpaddr_n");
+    assert!(platform.isa().generate_case(&input).is_err());
+    let mut invalid = config();
+    invalid.architecture["const_primops"]["sys_pmp_usable_count"] = "65 : %i64".into();
+    assert!(Riscv64Isa::replay_config(&invalid.architecture, &invalid.harness).is_err());
+}
+
+#[test]
+fn paging_and_misa_follow_rtl_profile() {
+    for (mut cfg, napot, misa) in [(config(), true, "0x800000000014112f"), (main_config(), false, "0x800000000014112d")]
+    {
+        let replay = Riscv64Isa::replay_config(&cfg.architecture, &cfg.harness).unwrap();
+        let paging = replay.paging.unwrap();
+        assert_eq!(paging.pte_kind(&RiscvPte { bits: 0x8000000000002003 }, 0, 0), (!napot, false));
+        assert_eq!(paging.pte_kind(&RiscvPte { bits: 0x8000000000001003 }, 0, 0), (true, false));
+        assert_eq!(paging.pte_kind(&RiscvPte { bits: 0x8000000000002003 }, 1, 0), (true, false));
+        assert_eq!(cfg.harness["csr_init"]["misa"]["reference"].as_str(), Some(misa));
+        cfg.harness["paging"]["svnapot"]["model"] = (!napot).into();
+        assert!(Cva6Runner::from_config(Arc::new(cfg), &CliOverrides::default()).is_err());
+    }
+}
+
+#[test]
+fn rejects_unreplayable_csr_values_and_misa_writes() {
+    for (cfg, shared) in [(config(), true), (main_config(), false)] {
+        let runner = Cva6Runner::from_config(Arc::new(cfg), &CliOverrides::default()).unwrap();
+        let platform =
+            Platform::from_config(if shared { config() } else { main_config() }, &CliOverrides::default()).unwrap();
+        let mut case = platform.isa().generate_case(&sample()).unwrap();
+        for status in [
+            0xa00008000u64,
+            0xa00000600,
+            0xa00001000,
+            0xa00006000,
+            0x8000000a00000000,
+            0xa00000040,
+            0xa00800000,
+            0x4a00000000,
+        ] {
+            case.riscv_mut().status = status;
+            assert!(runner.emit_case(&case).is_err(), "{status:#x}");
+        }
+        for status in [0xa00000000, 0xa00002000, 0xa00004000, 0x8000000a00006000] {
+            case.riscv_mut().status = status;
+            runner.emit_case(&case).unwrap();
+        }
+        case.riscv_mut().csrs.insert("senvcfg".into(), 2);
+        assert!(runner.emit_case(&case).is_err());
+        case.riscv_mut().csrs.insert("senvcfg".into(), 1);
+        assert_eq!(runner.emit_case(&case).is_err(), shared);
+        case.riscv_mut().csrs.insert("senvcfg".into(), 0);
+        let misa = if shared { 0x800000000014112fu64 } else { 0x800000000014112d };
+        case.riscv_mut().csrs.insert("misa".into(), misa);
+        case.riscv_mut().post_values.insert("misa".into(), json!({"struct":{"bits":{"bits":format!("{misa:064b}")}}}));
+        for word in [0x30109073u32, 0x30105073, 0x3010e073, 0x3010b073] {
+            case.instruction_bytes = word.to_le_bytes().to_vec();
+            assert!(runner.emit_case(&case).is_err());
+        }
+        case.instruction_bytes = 0x30102173u32.to_le_bytes().to_vec();
+        runner.emit_case(&case).unwrap();
+        case.instruction_bytes = 0x4000f133u32.to_le_bytes().to_vec(); // andn
+        assert_eq!(runner.emit_case(&case).is_ok(), shared);
+        case.riscv_mut().csrs.insert("misa".into(), 0x800000000034112f);
+        assert!(runner.emit_case(&case).is_err());
+    }
 }

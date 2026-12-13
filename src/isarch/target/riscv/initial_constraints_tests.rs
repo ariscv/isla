@@ -472,3 +472,112 @@ fn setup_pre_state_resolves_vector_anybits_from_vlen() {
     };
     assert_eq!(solver.length(vr0), Some(128));
 }
+
+#[test]
+fn cva6_profiles_constrain_hart_supports_and_initial_csrs() {
+    use crate::isarch::exec::concrete_function_result;
+    use isla_lib::{
+        config::{read_merged_config, ISAConfig},
+        init::initialize_architecture,
+        ir::AssertionMode,
+    };
+    use std::path::Path;
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    for (file, original) in [("riscv64_cva6.toml", true), ("riscv64_cva6_rva20s64.toml", false)] {
+        let merged = read_merged_config(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs").join(file)).unwrap();
+        let mut symtab = Symtab::new();
+        let source = r#"
+enum zPrivilege { zUser, zSupervisor, zMachine }
+enum zextension { zExt_M, zExt_Svnapot, zExt_B, zExt_Zba, zExt_Zbb, zExt_Zbc, zExt_Zbs,
+    zExt_Zbkb, zExt_Zbkc, zExt_Zbkx, zExt_Zknd, zExt_Zkne, zExt_Zknh, zExt_Zicbom,
+    zExt_Svpbmt, zExt_Svrsw60t59b, zExt_Sv48, zExt_Sv57, zExt_Zicbozz }
+struct zCsr { zbits: %bv64 }
+struct zPmpcfg_ent { zbits: %bv8 }
+register zcur_privilege : %enum zPrivilege
+register zmstatus : %struct zCsr
+register zmisa : %struct zCsr
+register zmenvcfg : %struct zCsr
+register zsenvcfg : %struct zCsr
+register zsatp : %bv64
+register zpmpcfg_n : %fvec(64, %struct zPmpcfg_ent)
+register zpmpaddr_n : %fvec(64, %bv64)
+val zhartSupports : (%enum zextension) -> %bool
+fn zhartSupports(zext) {
+  return = true;
+  end;
+}
+"#;
+        let mut defs: Vec<Def<Name, B64>> =
+            isla_lib::ir_parser::IrParser::new().parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(source)).unwrap();
+        symtab.intern("zpc");
+        let types = IRTypeInfo::new(&defs);
+        let mut selected: toml::Value = include_str!("../../../../test/linearize/base.toml").parse().unwrap();
+        for section in ["symbolic_registers", "constraints"] {
+            selected.as_table_mut().unwrap().insert(section.into(), merged[section].clone());
+        }
+        let mut config = ISAConfig::parse(&selected.to_string(), None, &symtab, &types).unwrap();
+        cva6::configure(&merged, &symtab, &mut defs, &mut config).unwrap();
+        let arch = initialize_architecture(&mut defs, symtab, types, &config, AssertionMode::Optimistic, false);
+        let shared = &arch.shared_state;
+        for (name, supported) in [
+            ("zExt_Svnapot", original),
+            ("zExt_Zbc", original),
+            ("zExt_Zicbom", !original),
+            ("zExt_Svpbmt", false),
+            ("zExt_M", true),
+        ] {
+            let ext = Val::Enum(EnumMember::from_name(shared.symtab.lookup(name), shared));
+            assert_eq!(
+                concrete_function_result("zhartSupports", ext, shared, &arch.regs, &arch.lets).unwrap(),
+                Val::Bool(supported),
+                "{name}"
+            );
+        }
+        let mut target = RV64::default();
+        target.symbolic_csrs = config.symbolic_registers;
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let mut regs = arch.regs;
+        target.apply_symbolic_csrs_to_registers(&mut regs, shared, &arch.lets, &mut solver).unwrap();
+        regs.apply_constraints(&shared.initial_constraints, &arch.lets, shared, &mut solver, info).unwrap();
+        let reg = |name| regs.get_last_if_initialized(shared.symtab.lookup(name)).unwrap();
+        let bits = |value: &Val<B64>| {
+            let Val::Struct(fields) = value else { panic!() };
+            smt_value(&fields[&shared.symtab.lookup("zbits")], info).unwrap()
+        };
+        let eq = |exp, value, width| smtlib::Exp::Eq(Box::new(exp), Box::new(smtlib::bits64(value, width)));
+        for (status, legal) in [
+            (0xa00000000, true),
+            (0xa00002000, true),
+            (0xa00004000, true),
+            (0x8000000a00006000, true),
+            (0xa00006000, false),
+            (0xa00008000, false),
+            (0xa00001000, false),
+            (0xa00000040, false),
+            (0x3a00000040, original),
+        ] {
+            assert_eq!(
+                solver.check_sat_with(&eq(bits(reg("zmstatus")), status, 64), info),
+                if legal { SmtResult::Sat } else { SmtResult::Unsat },
+                "{file} / {status:#x}"
+            );
+        }
+        let different = smtlib::Exp::Not(Box::new(smtlib::Exp::Eq(
+            Box::new(bits(reg("zmenvcfg"))),
+            Box::new(bits(reg("zsenvcfg"))),
+        )));
+        assert_eq!(solver.check_sat_with(&different, info), if original { SmtResult::Unsat } else { SmtResult::Sat });
+        for name in ["zmenvcfg", "zsenvcfg"] {
+            assert_eq!(solver.check_sat_with(&eq(bits(reg(name)), 2, 64), info), SmtResult::Unsat);
+            assert_eq!(solver.check_sat_with(&eq(bits(reg(name)), 1, 64), info), SmtResult::Sat);
+        }
+        let Val::Vector(cfg) = reg("zpmpcfg_n") else { panic!() };
+        let Val::Vector(addr) = reg("zpmpaddr_n") else { panic!() };
+        assert_eq!(solver.check_sat_with(&eq(bits(&cfg[7]), 0x1f, 8), info), SmtResult::Sat);
+        assert_eq!(solver.check_sat_with(&eq(bits(&cfg[7]), 0x17, 8), info), SmtResult::Unsat);
+        assert_eq!(solver.check_sat_with(&eq(bits(&cfg[8]), 0x1f, 8), info), SmtResult::Unsat);
+        assert_eq!(solver.check_sat_with(&eq(smt_value(&addr[63], info).unwrap(), 1, 64), info), SmtResult::Unsat);
+    }
+}

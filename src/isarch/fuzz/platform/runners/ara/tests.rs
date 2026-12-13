@@ -166,6 +166,12 @@ fn emits_and_verifies_the_shared_elf_layout() {
     assert_eq!(linked.symbols["payload_ins"], 0x8000_1000);
     assert_eq!(linked.symbols["after_test"], 0x8000_1004);
     assert_eq!(runner.verify_elf(&linked, &case), Ok(()));
+    let legacy = super::super::PreparedCase {
+        assembly: prepared.assembly.replace("checked_exit:\n    j _exit", "checked_exit:\n    nop"),
+        linker: prepared.linker.clone(),
+        ..prepared
+    };
+    assert_eq!(runner.verify_elf(&build_elf(&legacy, &platform.tools, &directory, None).unwrap(), &case), Ok(()));
     let bypass = super::super::PreparedCase {
         assembly: prepared.assembly.replacen("after_test:\n", "after_test:\n    j _exit\n", 1),
         ..prepared

@@ -33,9 +33,11 @@ pub struct RiscvReplayConfig {
 
 #[derive(Clone, Debug)]
 pub struct Pmp {
+    pub slots: usize,
     pub entries: usize,
     pub address_bits: u8,
     pub grain: u8,
+    pub strict_warl: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,23 +151,37 @@ impl RiscvReplayConfig {
 
 fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>) -> Result<Vec<PmpEntry>, String> {
     let Some(pmp) = pmp.filter(|pmp| pmp.entries != 0) else { return Ok(Vec::new()) };
-    if pmp.entries > 64 || !(1..=54).contains(&pmp.address_bits) || pmp.grain > 53 {
+    if pmp.entries > pmp.slots || pmp.slots > 64 || !(1..=54).contains(&pmp.address_bits) || pmp.grain > 53 {
         return Err("PMP 项数、地址位宽或粒度超出 RV64 范围".into());
     }
     match (pre.get("pmpcfg_n"), pre.get("pmpaddr_n")) {
+        (None, None) => Ok(Vec::new()),
+        (None, _) | (_, None) if pmp.strict_warl => Err("样本必须同时提供 PMP 配置和地址".into()),
         (None, _) | (_, None) => Ok(Vec::new()),
         (Some(cfg), Some(address)) => {
             let cfg = cfg["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 配置必须为向量")?;
             let address = address["vector"].as_array().map(Vec::as_slice).ok_or("样本 PMP 地址必须为向量")?;
-            if cfg.len() != address.len() || cfg.len() < pmp.entries {
+            if cfg.len() != address.len() || !(pmp.entries..=64).contains(&cfg.len()) {
                 return Err("样本的 PMP 地址与配置条目不完整".into());
             }
-            let mut entries = vec![PmpEntry { address: 0, cfg: 0 }; pmp.entries];
-            for (index, entry) in entries.iter_mut().enumerate() {
-                *entry = PmpEntry {
-                    address: bits(&address[index], 64)?,
-                    cfg: bits(&cfg[index]["struct"]["bits"], 8)? as u8,
-                };
+            let mut entries = Vec::with_capacity(pmp.entries);
+            for (index, (cfg, address)) in cfg.iter().zip(address).enumerate() {
+                let address = bits(address, 64)?;
+                let cfg = bits(&cfg["struct"]["bits"], 8)? as u8;
+                if index >= pmp.entries {
+                    // 历史样本曾将相同值复制到全部 64 个槽位。未实现项始终不参与权限检查。
+                    if pmp.strict_warl && (cfg != 0 || address != 0) {
+                        return Err(format!("未实现的 PMP 项 {index} 必须为零"));
+                    }
+                    continue;
+                }
+                if pmp.grain != 0 && cfg & 0x18 == 0x10 {
+                    return Err(format!("PMP 项 {index} 在当前粒度下不支持 NA4"));
+                }
+                if pmp.strict_warl && (address >> pmp.address_bits != 0 || cfg & 0x60 != 0 || cfg & 3 == 2) {
+                    return Err(format!("PMP 项 {index} 的地址、保留位或读写权限不合法"));
+                }
+                entries.push(PmpEntry { address, cfg });
             }
             Ok(entries)
         }

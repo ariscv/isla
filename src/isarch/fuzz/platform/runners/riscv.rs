@@ -67,7 +67,7 @@ pub(super) fn branch_target(case: &GeneratedCase) -> Option<u64> {
     (next_pc != case.riscv().pc.wrapping_add(case.instruction_bytes.len() as u64)).then_some(next_pc)
 }
 
-fn instruction_csr(bytes: &[u8]) -> Option<(u16, bool)> {
+pub(super) fn instruction_csr(bytes: &[u8]) -> Option<(u16, bool)> {
     let [a, b, c, d] = *bytes else { return None };
     let word = u32::from_le_bytes([a, b, c, d]);
     let op = (word >> 12) & 7;
@@ -638,17 +638,24 @@ pub(in crate::isarch::fuzz) fn prepare(
     } else {
         capture.push_str("    j fail_observation\n");
     }
+    let check_saved_mpp = |code| {
+        format!("    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege")
+    };
     if uses_ecall || landing.is_some() {
         let actual_priv = if mprv_proxy { Privilege::Machine } else { post_privilege };
         let code = trap_source(actual_priv);
+        let check_mpp = check_saved_mpp(code);
         let cause = match landing {
             Some(Landing::FetchFault(cause)) => cause,
             _ => 8 + code,
         };
-        writeln!(capture, "    li a0, {RETIRED}\n    li t1, {}\n    bne s0, t1, fail_observation\n    mv a1, a0\n    ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {code}\n    bne t1, t2, fail_privilege\n    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", cause).unwrap();
+        writeln!(capture, "    li a0, {RETIRED}\n    li t1, {}\n    bne s0, t1, fail_observation\n    mv a1, a0\n{check_mpp}\n    li a2, 0\nexit_trap_witness_jump:\n    j witnessed", cause).unwrap();
     }
     capture.push_str("payload_trap:\n    bltz s0, payload_interrupt\n    li t1, 64\n    bgeu s0, t1, fail_unknown\n");
     writeln!(capture, "    addi a0, s0, {TRAP_BASE}\n    mv a1, a0\n    li a2, 0").unwrap();
+    // MPRV 只改变数据访存权限。代理执行时，陷入保存的来源特权级仍是 M。
+    let source = if uses_mret { sys.privilege } else { Privilege::Machine };
+    writeln!(capture, "{}", check_saved_mpp(trap_source(source))).unwrap();
     if let ExpectedOutcome::SyncTrap { cause, tval, .. } = &case.expected {
         // 将原因差异留到后态检查之后，避免规则掩盖同时发生的写回失败。
         writeln!(capture, "    li t1, {cause}\n    xor a2, s0, t1").unwrap();

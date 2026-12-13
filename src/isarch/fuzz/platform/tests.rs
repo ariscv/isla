@@ -158,7 +158,7 @@ fn xiangshan_registry_reuses_architecture_and_rules() {
     let config = config();
     let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
     let pmp = replay.pmp.as_ref().unwrap();
-    assert_eq!((pmp.entries, pmp.grain), (64, 10));
+    assert_eq!((pmp.entries, pmp.grain), (32, 10));
     assert!(replay.misaligned_access);
     let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
     assert_eq!(platform.rule_ids(), &["R-XS-001"]);

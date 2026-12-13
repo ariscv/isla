@@ -2,6 +2,7 @@
 use super::*;
 use isla_lib::log;
 mod clause;
+pub mod cva6;
 pub(in crate::isarch) mod execution;
 mod input_plan;
 mod memory_builder;
