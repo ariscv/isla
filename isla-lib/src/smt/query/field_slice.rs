@@ -69,3 +69,44 @@ pub(super) unsafe fn equalities<'ctx>(
     }
     Ok((equalities, comparisons))
 }
+
+/// 多数析取子句可由同一个位域取值满足时，优先尝试该取值。预处理仅用于
+/// 挑选候选，不能用消去等式后的公式代替完整查询来恢复求解模型。
+pub(super) unsafe fn shared_choice(root: &Ast<'_>) -> Result<Option<Z3_ast>, SmtError> {
+    let z3 = root.ctx.z3_ctx;
+    let mut counts = ahash::AHashMap::new();
+    let mut clauses = 0;
+    let mut best = None;
+    let mut most = 0;
+    for term in flatten_connective(z3, &[root.z3_ast], decl_kind::AND).ok_or(SmtError::ProgramStopped)? {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        if !rewrite::application(z3, term).is_some_and(|(_, kind)| kind == decl_kind::OR) {
+            continue;
+        }
+        clauses += 1;
+        for arm in flatten_connective(z3, &[term], decl_kind::OR).ok_or(SmtError::ProgramStopped)? {
+            if stopping() {
+                return Err(SmtError::ProgramStopped);
+            }
+            let Some((app, decl_kind::EQ)) = rewrite::application(z3, arm) else { continue };
+            let lhs = Z3_get_app_arg(z3, app, 0);
+            let rhs = Z3_get_app_arg(z3, app, 1);
+            let (field, value) = if rewrite::is_bitvector_numeral(z3, lhs) { (rhs, lhs) } else { (lhs, rhs) };
+            let Some((input, ..)) = rewrite::extract_bitfield(z3, field) else { continue };
+            if !rewrite::is_bitvector_numeral(z3, value)
+                || !rewrite::application(z3, input).is_some_and(|(_, kind)| kind == decl_kind::UNINTERPRETED)
+            {
+                continue;
+            }
+            let count = counts.entry(arm).or_insert(0usize);
+            *count += 1;
+            if *count > most {
+                most = *count;
+                best = Some(arm);
+            }
+        }
+    }
+    Ok(best.filter(|_| most > 1 && most > clauses / 2))
+}
