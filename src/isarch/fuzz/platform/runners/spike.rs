@@ -100,6 +100,7 @@ pub(super) fn serial_exit(port: u32, control_offset: u32, stop: u32) -> String {
 
 pub(super) enum ExitProtocol {
     Selected { dut_exit: String, store: &'static str, entry_offset: u64, linker_name: &'static str, putc: u64 },
+    Htif { linker_name: &'static str },
     Tsi,
 }
 
@@ -128,7 +129,7 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
     let tsi = matches!(exit, ExitProtocol::Tsi);
     let putc = match &exit {
         ExitProtocol::Selected { putc, .. } => *putc,
-        ExitProtocol::Tsi => 0,
+        ExitProtocol::Htif { .. } | ExitProtocol::Tsi => 0,
     };
     if hardware_only || tsi {
         let words = if hardware_only { retired_evidence_words(case).unwrap_or(0) } else { 0 };
@@ -144,6 +145,14 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
             )
             .unwrap();
             (entry_offset, linker_name)
+        }
+        ExitProtocol::Htif { linker_name } => {
+            writeln!(
+                exits,
+                "    la t0, tohost\n    slli a1, a0, 1\n    ori a1, a1, 1\nhtif_store:\n    sd a1, 0(t0)\n1:  j 1b"
+            )
+            .unwrap();
+            (0, linker_name)
         }
         ExitProtocol::Tsi => {
             writeln!(exits, "    la t0, tohost\n    li a1, {}\n    sd a1, 0(t0)\n1:  j 1b", (TSI_COMPLETION << 1) | 1)
@@ -235,15 +244,110 @@ pub(super) struct PairCommands {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn finish_pair(
+    config: &PlatformConfig,
+    sample: &Sample,
+    case: &GeneratedCase,
+    entry_mode: EntryMode,
+    started: Instant,
+    elf_sha256: String,
+    (dut, dut_evidence): (Outcome, Value),
+    (reference, ref_evidence): (Outcome, Value),
+) -> Result<DifftestObservation, String> {
+    let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
+    let retired_words = retired_evidence_words(case);
+    let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
+    let status = match failure {
+        Some(Failure::Cancelled) => RunStatus::Cancelled,
+        Some(failure) => RunStatus::InfraError(failure.label().into()),
+        None => RunStatus::Completed,
+    };
+    let source = riscv::payload_privilege(case, entry_mode);
+    let dut_side = dut.observation(&config.dut.name, &case.expected, source, dut_evidence.clone(), retired_words);
+    let ref_side = reference.observation(&config.reference.name, &case.expected, source, ref_evidence, retired_words);
+    let status = if status == RunStatus::Completed
+        && hardware_only
+        && [&dut_side, &ref_side].into_iter().any(|side| match side.outcome {
+            ObservedSideOutcome::Retired => !side.evidence.contains_key("retired_poststate"),
+            ObservedSideOutcome::SyncTrap { tval, .. } => tval.is_none(),
+            _ => false,
+        }) {
+        RunStatus::InfraError("缺少待测核或 Spike 的实际载荷后态证据".into())
+    } else {
+        status
+    };
+    let mut observation = DifftestObservation::from_sides(
+        sample.sample_id,
+        String::new(),
+        Some(&case.expected),
+        dut_side,
+        ref_side,
+        status,
+    );
+    observation.bucket = match failure {
+        Some(Failure::Cancelled) => "cancelled",
+        Some(Failure::Timeout) => "timeout",
+        Some(Failure::CycleLimit) => "limit",
+        Some(Failure::Assertion) => "framework-abort",
+        Some(_) => "other-failure",
+        None if observation.agree => "agree",
+        None if observation.status != RunStatus::Completed => "other-failure",
+        None if observation.scope == ComparisonScope::HardwareOnlyDiff => "dut!=ref",
+        None if observation.dut.outcome != observation.reference.outcome
+            || matches!(observation.isla_consistent_side, SideStatus::Dut | SideStatus::Ref) =>
+        {
+            "dut!=ref"
+        }
+        None => "dut!=expected",
+    }
+    .into();
+    observation.evidence.extend([
+        ("phase".into(), json!("execute")),
+        ("elf_sha256".into(), json!(elf_sha256)),
+        ("reason".into(), json!(failure.map(Failure::label).or(dut.reason()).or(reference.reason()))),
+        ("command".into(), dut_evidence["command"].clone()),
+        ("log".into(), dut_evidence["log"].clone()),
+        ("exit_code".into(), dut_evidence["process"]["exit_code"].clone()),
+        ("signal".into(), dut_evidence["process"]["signal"].clone()),
+        ("elapsed".into(), json!(started.elapsed().as_secs_f64())),
+        ("log_complete".into(), json!(true)),
+    ]);
+    Ok(observation)
+}
+
+pub(super) fn worker_error(
+    config: &PlatformConfig,
+    sample: &Sample,
+    case: &GeneratedCase,
+    reason: String,
+) -> DifftestObservation {
+    let (bucket, status) = if reason == "cancelled" {
+        ("cancelled", RunStatus::Cancelled)
+    } else {
+        ("worker-error", RunStatus::InfraError(reason.clone()))
+    };
+    let mut observation = DifftestObservation::from_sides(
+        sample.sample_id,
+        bucket.into(),
+        Some(&case.expected),
+        SideObservation::unobserved(&config.dut.name, "execute", &reason),
+        SideObservation::unobserved(&config.reference.name, "execute", &reason),
+        status,
+    );
+    observation.evidence.extend([("phase".into(), json!("execute")), ("reason".into(), json!(reason))]);
+    observation
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_pair(
     config: &PlatformConfig,
     sample: &Sample,
     case: &GeneratedCase,
     request: ExecutionRequest<'_>,
+    entry_mode: EntryMode,
     timeout: Duration,
     dut_backend: Backend,
     ref_backend: Backend,
-    entry_mode: EntryMode,
     capture_perf: bool,
     setup: impl FnOnce() -> Result<PairCommands, String>,
 ) -> ExecutionResult {
@@ -257,85 +361,18 @@ pub(super) fn execute_pair(
         let (dut, dut_evidence, counters) = run_side(&mut dut, &dut_dir, stop, timeout, dut_backend, capture_perf)?;
         perf_counters = counters;
         let (reference, ref_evidence, _) = run_side(&mut spike, &spike_dir, stop, timeout, ref_backend, false)?;
-        let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
-        let retired_words = retired_evidence_words(case);
-        let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
-        let status = match failure {
-            Some(Failure::Cancelled) => RunStatus::Cancelled,
-            Some(failure) => RunStatus::InfraError(failure.label().into()),
-            None => RunStatus::Completed,
-        };
-        let source_priv = riscv::payload_privilege(case, entry_mode);
-        let dut_side =
-            dut.observation(&config.dut.name, &case.expected, source_priv, dut_evidence.clone(), retired_words);
-        let ref_side =
-            reference.observation(&config.reference.name, &case.expected, source_priv, ref_evidence, retired_words);
-        let status = if status == RunStatus::Completed
-            && hardware_only
-            && [&dut_side, &ref_side].into_iter().any(|side| match side.outcome {
-                ObservedSideOutcome::Retired => !side.evidence.contains_key("retired_poststate"),
-                ObservedSideOutcome::SyncTrap { tval, .. } => tval.is_none(),
-                _ => false,
-            }) {
-            RunStatus::InfraError("缺少待测核或 Spike 的实际载荷后态证据".into())
-        } else {
-            status
-        };
-        let mut observation = DifftestObservation::from_sides(
-            sample.sample_id,
-            String::new(),
-            Some(&case.expected),
-            dut_side,
-            ref_side,
-            status,
-        );
-        observation.bucket = match failure {
-            Some(Failure::Cancelled) => "cancelled",
-            Some(Failure::Timeout) => "timeout",
-            Some(Failure::CycleLimit) => "limit",
-            Some(Failure::Assertion) => "framework-abort",
-            Some(_) => "other-failure",
-            None if observation.agree => "agree",
-            None if observation.status != RunStatus::Completed => "other-failure",
-            None if observation.scope == ComparisonScope::HardwareOnlyDiff => "dut!=ref",
-            None if observation.dut.outcome != observation.reference.outcome
-                || matches!(observation.isla_consistent_side, SideStatus::Dut | SideStatus::Ref) =>
-            {
-                "dut!=ref"
-            }
-            None => "dut!=expected",
-        }
-        .into();
-        observation.evidence.extend([
-            ("phase".into(), json!("execute")),
-            ("elf_sha256".into(), json!(elf_sha256)),
-            ("reason".into(), json!(failure.map(Failure::label).or(dut.reason()).or(reference.reason()))),
-            ("command".into(), dut_evidence["command"].clone()),
-            ("log".into(), dut_evidence["log"].clone()),
-            ("exit_code".into(), dut_evidence["process"]["exit_code"].clone()),
-            ("signal".into(), dut_evidence["process"]["signal"].clone()),
-            ("elapsed".into(), json!(started.elapsed().as_secs_f64())),
-            ("log_complete".into(), json!(true)),
-        ]);
-        Ok(observation)
+        finish_pair(
+            config,
+            sample,
+            case,
+            entry_mode,
+            started,
+            elf_sha256,
+            (dut, dut_evidence),
+            (reference, ref_evidence),
+        )
     };
-    let observation = run().unwrap_or_else(|reason| {
-        let (bucket, status) = if reason == "cancelled" {
-            ("cancelled", RunStatus::Cancelled)
-        } else {
-            ("worker-error", RunStatus::InfraError(reason.clone()))
-        };
-        let mut observation = DifftestObservation::from_sides(
-            sample.sample_id,
-            bucket.into(),
-            Some(&case.expected),
-            SideObservation::unobserved(&config.dut.name, "execute", &reason),
-            SideObservation::unobserved(&config.reference.name, "execute", &reason),
-            status,
-        );
-        observation.evidence.extend([("phase".into(), json!("execute")), ("reason".into(), json!(reason))]);
-        observation
-    });
+    let observation = run().unwrap_or_else(|reason| worker_error(config, sample, case, reason));
     ExecutionResult { submit_index: request.submit_index, observation, coverage_file, perf_counters }
 }
 
@@ -544,10 +581,10 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
             sample,
             case,
             request,
+            EntryMode::Mprv,
             self.timeout,
             backend,
             Backend::Spike,
-            EntryMode::Mprv,
             capture_perf,
             || {
                 let mut coverage_file = None;
@@ -580,7 +617,7 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                         spike.arg("--priv=m");
                     }
                     Backend::Ara | Backend::VexiiRiscv { .. } => (),
-                    Backend::Spike | Backend::Tsi { .. } | Backend::TsiSpike { .. } => unreachable!(),
+                    Backend::Cva6 | Backend::Spike | Backend::Tsi { .. } | Backend::TsiSpike { .. } => unreachable!(),
                 }
                 spike
                     .arg(format!("--isa={}", self.spike_isa))
@@ -895,6 +932,7 @@ impl Outcome {
 #[derive(Clone, Copy)]
 pub enum Backend {
     Ara,
+    Cva6,
     Ibex,
     VexRiscv,
     VexiiRiscv { max_cycles: u64 },
@@ -903,7 +941,7 @@ pub enum Backend {
     TsiSpike { hardware_only: bool },
 }
 
-fn run_side(
+pub(super) fn run_side(
     command: &mut Command,
     directory: &Path,
     stop: &AtomicBool,
@@ -970,6 +1008,10 @@ fn run_side(
 pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend, serial: Option<&str>) -> Outcome {
     static ARA_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)Core Test \*\*\* (SUCCESS|FAILED) \*\*\* \(tohost =\s*(\d+)\)\r?$").unwrap());
+    static CVA6_EXIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^program\.elf \*\*\* (SUCCESS|FAILED) \*\*\* \(tohost = (\d+)\) after [0-9]+ cycles\r?$")
+            .unwrap()
+    });
     static SPIKE_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^\*\*\* (FAILED) \*\*\* \(tohost = (\d+)\)\r?$").unwrap());
     static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
@@ -1063,13 +1105,22 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
             }
             u64::from_str_radix(code, 16).unwrap()
         }
-        Backend::Ara | Backend::Spike => {
-            let marker = if matches!(backend, Backend::Ara) { &*ARA_EXIT } else { &*SPIKE_EXIT };
+        Backend::Ara | Backend::Cva6 | Backend::Spike => {
+            let marker = match backend {
+                Backend::Ara => &*ARA_EXIT,
+                Backend::Cva6 => &*CVA6_EXIT,
+                Backend::Spike => &*SPIKE_EXIT,
+                _ => unreachable!(),
+            };
             let mut exits = marker.captures_iter(log);
             let Some(exit) = exits.next() else { return Outcome::Unobserved(Failure::InvalidExit) };
             let Ok(code) = exit[2].parse::<u64>() else { return Outcome::Unobserved(Failure::InvalidExit) };
             if exits.next().is_some() || (code == 0) != (&exit[1] == "SUCCESS") || (code & 255) as i64 != status {
                 return Outcome::Unobserved(Failure::InvalidExit);
+            }
+            // RVFI 超过 +time_out 后给出 0xffffffff，驱动右移一位作为退出码。
+            if matches!(backend, Backend::Cva6) && code == 0x7fff_ffff {
+                return Outcome::Unobserved(Failure::CycleLimit);
             }
             code
         }

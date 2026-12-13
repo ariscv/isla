@@ -756,6 +756,11 @@ fn isla_main() -> i32 {
         return 1;
     }
 
+    if let Err(error) = isarch::target::riscv::cva6::configure(&merged_config, &symtab, &mut arch, &mut isa_config) {
+        eprintln!("{error}");
+        return 1;
+    }
+
     // 符号化 CSR 与具体默认值的冲突兜底。[registers.defaults] 的同名
     // 冲突在配置解析期已硬失败；PMP 规则在上面才注入 default_registers，
     // 这里对注入后的全集复查一次。

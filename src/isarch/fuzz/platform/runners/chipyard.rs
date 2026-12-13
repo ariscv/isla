@@ -108,10 +108,10 @@ impl PlatformRunner for ChipyardRunner {
             sample,
             case,
             request,
+            self.entry_mode,
             self.timeout,
             Backend::Tsi { hardware_only },
             Backend::TsiSpike { hardware_only },
-            self.entry_mode,
             false,
             || {
                 let dut_dir = directory.join("chipyard");
