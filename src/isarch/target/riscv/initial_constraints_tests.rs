@@ -583,6 +583,71 @@ fn zhartSupports(zext) {
 }
 
 #[test]
+fn chipyard_initial_fs_and_misa_domains() {
+    use isla_lib::{
+        config::{read_merged_config, ISAConfig},
+        init::initialize_architecture,
+        ir::AssertionMode,
+    };
+    use std::path::Path;
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    for (file, intermediate_fs) in [("riscv64_rocket.toml", SmtResult::Unsat), ("riscv64_boom.toml", SmtResult::Sat)] {
+        let merged = read_merged_config(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs").join(file)).unwrap();
+        let mut symtab = Symtab::new();
+        let source = r#"
+enum zPrivilege { zUser, zSupervisor, zMachine }
+struct zCsr { zbits: %bv64 }
+struct zPmpcfg_ent { zbits: %bv8 }
+register zcur_privilege : %enum zPrivilege
+register zmstatus : %struct zCsr
+register zmisa : %struct zCsr
+register zsatp : %bv64
+register zpmpcfg_n : %fvec(64, %struct zPmpcfg_ent)
+register zpmpaddr_n : %fvec(64, %bv64)
+"#;
+        let mut defs: Vec<Def<Name, B64>> =
+            isla_lib::ir_parser::IrParser::new().parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(source)).unwrap();
+        symtab.intern("zpc");
+        let types = IRTypeInfo::new(&defs);
+        let mut selected: toml::Value = include_str!("../../../../test/linearize/base.toml").parse().unwrap();
+        for section in ["symbolic_registers", "constraints"] {
+            selected.as_table_mut().unwrap().insert(section.into(), merged[section].clone());
+        }
+        let config = ISAConfig::parse(&selected.to_string(), None, &symtab, &types).unwrap();
+        let arch = initialize_architecture(&mut defs, symtab, types, &config, AssertionMode::Optimistic, false);
+        let shared = &arch.shared_state;
+        let mut target = RV64::default();
+        target.symbolic_csrs = config.symbolic_registers;
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let mut regs = arch.regs;
+        target.apply_symbolic_csrs_to_registers(&mut regs, shared, &arch.lets, &mut solver).unwrap();
+        regs.apply_constraints(&shared.initial_constraints, &arch.lets, shared, &mut solver, info).unwrap();
+        let mut check = |name, value, expected| {
+            let Val::Struct(fields) = regs.get_last_if_initialized(shared.symtab.lookup(name)).unwrap() else {
+                panic!()
+            };
+            let bits = smt_value(&fields[&shared.symtab.lookup("zbits")], info).unwrap();
+            let eq = smtlib::Exp::Eq(Box::new(bits), Box::new(smtlib::bits64(value, 64)));
+            assert_eq!(solver.check_sat_with(&eq, info), expected, "{file} {name} {value:#x}");
+        };
+        check("zmstatus", 0x0000_000a_0000_0000, SmtResult::Sat);
+        check("zmstatus", 0x0000_000a_0000_2000, intermediate_fs.clone());
+        check("zmstatus", 0x0000_000a_0000_4000, intermediate_fs);
+        check("zmstatus", 0x8000_000a_0000_6000, SmtResult::Sat);
+        check("zmstatus", 0x0000_000a_0000_6000, SmtResult::Unsat);
+        check("zmstatus", 0x0000_000a_0000_1000, SmtResult::Unsat); // 仍应用共享 MPP 约束
+        if file == "riscv64_rocket.toml" {
+            check("zmisa", 0x8000_0000_0094_1105, SmtResult::Sat);
+            check("zmisa", 0x8000_0000_0094_110d, SmtResult::Unsat);
+            check("zmisa", 0x8000_0000_0094_1125, SmtResult::Sat);
+            check("zmisa", 0x8000_0000_0094_112d, SmtResult::Sat);
+        }
+    }
+}
+
+#[test]
 fn chipyard_pmp_initial_domain_keeps_writable_bits_symbolic() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let mut symtab = Symtab::new();

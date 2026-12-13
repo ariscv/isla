@@ -93,6 +93,12 @@ fn trap_source(privilege: Privilege) -> u64 {
     }
 }
 
+fn mstatus_after_ecall(status: u64, source: Privilege, set_mask: u64) -> u64 {
+    // 取证 ecall 将原 MIE 压入 MPIE，清 MIE，记录来源特权级，并置平台要求的位。
+    let mie = status & (1 << 3);
+    (status & !((3 << 11) | (1 << 7) | (1 << 3))) | (trap_source(source) << 11) | (mie << 4) | set_mask
+}
+
 // 初态约束会为未访问 PMP 的指令补齐全零条目。显式访存前态、PMP CSR 和
 // 取指、加载、存储访问异常都可能依赖原权限，不能用测试桩的 RWX 配置替换。
 fn can_install_permissive_pmp(case: &GeneratedCase) -> bool {
@@ -513,6 +519,10 @@ pub(in crate::isarch::fuzz) fn prepare(
     let writable_misa = sys.replay.writable_misa_mask;
     let mut misa_switch = None;
     if let Some(&sample_misa) = sys.csrs.get("misa") {
+        // 可写 misa 在 F=0 时会清零 D，即使载荷不使用浮点也无法装载该前态。
+        if writable_misa != 0 && sample_misa & (misa_extension(b'D') | misa_extension(b'F')) == misa_extension(b'D') {
+            return Err(unobservable("misa"));
+        }
         let capability = sys.replay.csr_init.get("misa").ok_or_else(|| unobservable("misa"))?;
         let mask = if checked_csr(0x301) || writes_register("misa") { u64::MAX } else { misa_mask };
         let values = if let Some(sides) = capability.as_object() {
@@ -922,11 +932,7 @@ pub(in crate::isarch::fuzz) fn prepare(
                         {
                             return Err(unobservable(name));
                         }
-                        // U/S 态退休后，取证 ecall 将原 MIE 压入 MPIE，清 MIE，并记录来源特权级。
-                        let mie = value & (1 << 3);
-                        value = (value & !((3 << 11) | (1 << 7) | (1 << 3)))
-                            | (trap_source(exit_privilege) << 11)
-                            | (mie << 4);
+                        value = mstatus_after_ecall(value, exit_privilege, sys.replay.m_trap_mstatus_set_mask);
                     }
                     writeln!(checks, "    {load} t1, {status_offset}(t0)").unwrap();
                 } else if name == "misa" && misa_switch.is_some() {

@@ -2020,6 +2020,9 @@ impl<B: BV> ISAConfig<B> {
             return Err(format!("initial_state.{} 不支持覆盖执行入口程序计数器", entry.name));
         }
 
+        // includes 会整体替换数组，平台可用 initial_extra 补充继承来的初态约束。
+        let mut initial_constraints = get_constraints(&config, "initial")?;
+        initial_constraints.extend(get_constraints(&config, "initial_extra")?);
         Ok(ISAConfig {
             pc,
             register_event_sets: get_register_event_sets(&config, symtab)?,
@@ -2042,7 +2045,7 @@ impl<B: BV> ISAConfig<B> {
             default_registers,
             reset_registers: get_reset_registers(&config, symtab, type_info)?,
             reset_constraints: get_constraints(&config, "reset")?,
-            initial_constraints: get_constraints(&config, "initial")?,
+            initial_constraints,
             const_primops: get_const_primops(&config, symtab, type_info)?,
             function_replacements: get_function_replacements(&config, symtab)?,
             function_assumptions: Vec::new(),

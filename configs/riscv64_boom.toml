@@ -11,5 +11,9 @@ pin_value = "0x800000000014112d"
 name = "BOOM"
 executable = "chipyard/sims/verilator/simulator-chipyard.harness-SmallBoomV3Config"
 
+[platform.harness]
+# BOOM 支持 Off、Initial、Clean 和 Dirty。
+have_fs_dirty = true
+
 [platform.harness.csr_init]
 misa = "0x800000000014112d"

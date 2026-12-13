@@ -43,6 +43,7 @@ pin_mask = "0x7fffffffff818655"
 pin_value = "0x0000000a00000000"
 derive_bit = { bit = 63, groups = [[14, 13]] }
 
+# FS 的可实现域由各核的 haveFSDirty 决定，额外限制在对应配置的 initial_extra 中声明。
 [constraints]
 initial = [
     "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b01) (= ((_ extract 12 11) mstatus.bits) #b11)",

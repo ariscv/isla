@@ -233,7 +233,7 @@ fn user_instruction(encoding: u32, instruction: &str) -> Sample {
 
 fn user_fadd_s() -> Sample {
     let mut sample = user_instruction(0x002081d3, "fadd.s f3, f1, f2, rne");
-    sample.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0x0000_000a_0000_2000u64)}));
+    sample.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0x8000_000a_0000_6000u64)}));
     for reg in ["f1", "f2"] {
         sample.pre_registers.insert(reg.into(), json!({"bits":format!("{:064b}",0xffffffff3f800000u64)}));
     }
@@ -244,12 +244,14 @@ fn user_fadd_s() -> Sample {
 
 #[test]
 fn ecall_checks_the_entire_dirty_mstatus_from_user_and_supervisor() {
-    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
-    // FS 从 Initial 变为 Dirty，SD 置位。两组的 MIE 与 MPIE 相反，SUM、MXR 均置位。
-    for (privilege, before, after, snapshot) in [
-        ("User", 0x0000_000a_000c_3808u64, 0x8000_000a_000c_7808u64, 0x8000_000a_000c_6080u64),
-        ("Supervisor", 0x0000_000a_000c_3880, 0x8000_000a_000c_7880, 0x8000_000a_000c_6800),
+    // 香山与 BOOM 从 Initial 变为 Dirty，只有香山陷入时置 MDT。Rocket 只能从 Dirty 开始。
+    for (name, privilege, before, after, snapshot) in [
+        ("xiangshan", "User", 0x0000_000a_000c_3808u64, 0x8000_000a_000c_7808u64, 0x8000_040a_000c_6080u64),
+        ("boom", "User", 0x0000_000a_000c_3808, 0x8000_000a_000c_7808, 0x8000_000a_000c_6080),
+        ("rocket", "User", 0x8000_000a_000c_7808, 0x8000_000a_000c_7808, 0x8000_000a_000c_6080),
+        ("boom", "Supervisor", 0x0000_000a_000c_3880, 0x8000_000a_000c_7880, 0x8000_000a_000c_6800),
     ] {
+        let platform = Platform::from_config(config(name), &CliOverrides::default()).unwrap();
         let mut sample = user_fadd_s();
         for (regs, status) in [(&mut sample.pre_registers, before), (&mut sample.post_registers, after)] {
             regs.insert("cur_privilege".into(), json!({"enum":privilege}));
@@ -293,7 +295,7 @@ fn rocket_restores_misa_before_checking_preserved_float_on_payload_trap() {
     let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
     let mut sample = user_instruction(0x022081d3, "fadd.d f3, f1, f2, rne");
     sample.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",0x8000_0000_0094_1125u64)}));
-    sample.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0xa00002000u64)}));
+    sample.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0x8000_000a_0000_6000u64)}));
     for regs in [&mut sample.pre_registers, &mut sample.post_registers] {
         regs.insert("f3".into(), json!({"bits":format!("{:064b}",0x3ff0_0000_0000_0000u64)}));
     }
@@ -304,6 +306,23 @@ fn rocket_restores_misa_before_checking_preserved_float_on_payload_trap() {
     let (_, trap) = assembly.split_once("payload_trap_witness_jump:\n    j witnessed").unwrap();
     let (checks, _) = trap.split_once("fmv.x.d t1, f3").unwrap();
     assert!(checks.contains("csrw misa, t2"));
+}
+
+#[test]
+fn rocket_rejects_misa_d_without_f_even_for_integer_payloads() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    for (misa, legal) in [
+        (0x8000_0000_0094_1105u64, true),
+        (0x8000_0000_0094_110d, false),
+        (0x8000_0000_0094_1125, true),
+        (0x8000_0000_0094_112d, true),
+    ] {
+        let mut sample = addi();
+        sample.pre_registers.insert("misa".into(), json!({"bits":format!("{misa:064b}")}));
+        let case = platform.isa().generate_case(&sample).unwrap();
+        let expected = (!legal).then(|| CaseGenerationError::UnobservableState("misa".into()));
+        assert_eq!(platform.runner.emit_case(&case).err(), expected, "{misa:#x}");
+    }
 }
 
 #[test]
@@ -359,7 +378,7 @@ fn misa_writeback_uses_the_value_before_restoring_extensions() {
 fn chipyard_rejects_unimplementable_mstatus_bits_and_mismatched_sd() {
     let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
     for bad in [
-        0x0000_000a_9100_2000u64, // 未实现保留位/WPRI 位
+        0x0000_000a_9100_0000u64, // 未实现保留位/WPRI 位，FS=Off
         0x0000_000a_0000_6000u64, // FS=Dirty 但 SD=0
         0x8000_000a_0000_2000u64, // FS=Initial 但 SD=1
         0x0000_000a_0000_1000u64, // MPP=2 保留特权级
@@ -373,11 +392,26 @@ fn chipyard_rejects_unimplementable_mstatus_bits_and_mismatched_sd() {
             "{bad:#x}"
         );
     }
-    for good in [0x0000_000a_0000_2000u64, 0x8000_000a_0000_6000u64] {
-        let mut sample = addi();
-        sample.pre_registers.insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{good:064b}")}}}));
-        let case = platform.isa().generate_case(&sample).unwrap();
-        assert!(platform.runner.emit_case(&case).is_ok(), "{good:#x}");
+}
+
+#[test]
+fn chipyard_replays_only_implemented_fs_states() {
+    for (name, have_fs_dirty) in [("rocket", false), ("boom", true)] {
+        let platform = Platform::from_config(config(name), &CliOverrides::default()).unwrap();
+        for (status, legal) in [
+            (0x0000_000a_0000_0000u64, true),       // Off
+            (0x0000_000a_0000_2000, have_fs_dirty), // Initial
+            (0x0000_000a_0000_4000, have_fs_dirty), // Clean
+            (0x8000_000a_0000_6000, true),          // Dirty
+            (0x8000_000a_0000_2000, false),         // Initial 不能置 SD
+        ] {
+            let mut sample = addi();
+            sample.pre_registers.insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{status:064b}")}}}));
+            let case = platform.isa().generate_case(&sample).unwrap();
+            let expected =
+                (!legal).then(|| CaseGenerationError::UnobservableState("Chipyard 无法重放该 mstatus".into()));
+            assert_eq!(platform.runner.emit_case(&case).err(), expected, "{name} {status:#x}");
+        }
     }
 }
 
@@ -388,8 +422,7 @@ fn blank_pmp_allows_user_arithmetic_branches_and_jump_landing() {
     compressed.post_registers.insert("x3".into(), json!({"bits":format!("{:064b}",42)}));
     compressed.checks.written_registers.insert("x3".into());
 
-    let mut float = user_fadd_s();
-    float.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0x8000000a00006000u64)}));
+    let float = user_fadd_s();
 
     let branch = user_instruction(0x00001463, "bne x0, x0, 8");
     let mut jump = user_instruction(0x000ff06f, "jal x0, 0xff000");

@@ -633,8 +633,8 @@ fn consume(
 fn budget_warning(budget: Option<usize>, initial_corpus_len: usize) -> Option<String> {
     let budget = budget.filter(|&budget| budget < initial_corpus_len)?;
     Some(format!(
-        "[FUZZ_WARNING] 警告：初始 corpus 共 {initial_corpus_len} 条，当前 --fuzz-budget {budget} 不足以完整执行初始 corpus。\
-         若先逐条执行初始 corpus，预算将提前耗尽，不会进入变异阶段。建议常规测试的预算至少从 10,000 起步。"
+        "[FUZZ_WARNING] 警告：初始 corpus 共 {initial_corpus_len} 条，当前 --fuzz-budget {budget} 不足以完整覆盖初始 corpus；\
+         建议常规测试的预算至少从 {initial_corpus_len} 或 10,000 起步。"
     ))
 }
 
