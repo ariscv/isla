@@ -282,7 +282,7 @@ mod tests {
         let assembly = runner.emit_case(&generated).unwrap().assembly;
         assert!(assembly.contains("    mret\n"));
         assert!(assembly.contains("    li s9, 0x10000000\n"));
-        assert!(assembly.contains("    li s5, 35\n"));
+        assert!(assembly.contains("3:  li s5, 35\n"));
         generated.riscv_mut().satp = 0x9000000000000000;
         assert_eq!(
             runner.emit_case(&generated).err(),
