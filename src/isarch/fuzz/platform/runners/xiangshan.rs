@@ -172,7 +172,7 @@ SECTIONS {{
 
     fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
         let target = riscv::landing_write(case, self.entry_mode).map_err(|error| error.to_string())?;
-        let words = elf::verify(artifact, case, target, "fail_init")?;
+        let words = elf::verify(artifact, case, target, "fail_init", case.riscv().replay.harness.reserved[0])?;
         let symbol = |name: &str| artifact.symbols.get(name).copied().ok_or_else(|| format!("ELF 缺少符号 {name}"));
         let mut exits = std::collections::BTreeSet::new();
         let good = symbol("good_trap_ins")?;

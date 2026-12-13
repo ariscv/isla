@@ -143,7 +143,7 @@ reserved = [0x80000000, 0x80100000]
 payload_addr = "0x80001000"
 leaf_ppn_bits = 44
 pmp_address_bits = 54
-pmp_strict_warl = true
+strict_pmp = true
 # 上游 rvfi_tracer.sv 的默认周期限额，另设外层进程超时。
 max_cycles = 2000000
 timeout_seconds = 120

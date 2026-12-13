@@ -21,7 +21,7 @@ impl Cva6Profile {
             .map_err(|error| format!("CVA6 profile 无效：{error}"))?;
         let replay = Riscv64Isa::replay_config(architecture, harness)?;
         let pmp = replay.pmp.ok_or("CVA6 缺少 PMP 配置")?;
-        if !pmp.strict_warl || (pmp.slots, pmp.entries, pmp.grain, pmp.address_bits) != (64, 8, 1, 54) {
+        if !pmp.strict || (pmp.entries, pmp.usable_entries, pmp.grain, pmp.address_bits) != (64, 8, 1, 54) {
             return Err("CVA6 要求 64 个 PMP 槽位、8 个有效项、8 字节粒度和 54 位 pmpaddr".into());
         }
         let paging = replay.paging.ok_or("CVA6 缺少分页配置")?;

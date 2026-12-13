@@ -1,6 +1,6 @@
 use super::super::{
     build_elf,
-    htif::{decode_exit, Failure, Outcome},
+    spike::{decode_exit, Failure, Outcome},
 };
 use super::*;
 use crate::isarch::fuzz::platform::Platform;
@@ -48,17 +48,17 @@ fn validates_hardware_limits_and_current_main_profile() {
 #[test]
 fn cva6_exit_requires_unique_marker_and_matching_process_status() {
     let retired = "program.elf *** FAILED *** (tohost = 64) after 326 cycles";
-    assert_eq!(decode_exit(retired, 64, Backend::Cva6), Outcome::Observed { code: 64, failed_check: None });
+    assert_eq!(decode_exit(retired, 64, Backend::Cva6, None), Outcome::Observed { code: 64, failed_check: None });
     assert_eq!(
-        decode_exit("program.elf *** FAILED *** (tohost = 17472) after 521 cycles", 64, Backend::Cva6),
+        decode_exit("program.elf *** FAILED *** (tohost = 17472) after 521 cycles", 64, Backend::Cva6, None),
         Outcome::Observed { code: 64, failed_check: Some("rd") }
     );
     assert_eq!(
-        decode_exit("program.elf *** FAILED *** (tohost = 130) after 335 cycles", 130, Backend::Cva6),
+        decode_exit("program.elf *** FAILED *** (tohost = 130) after 335 cycles", 130, Backend::Cva6, None),
         Outcome::Observed { code: 130, failed_check: None }
     );
     assert_eq!(
-        decode_exit("program.elf *** FAILED *** (tohost = 2147483647) after 2000014 cycles", 255, Backend::Cva6),
+        decode_exit("program.elf *** FAILED *** (tohost = 2147483647) after 2000014 cycles", 255, Backend::Cva6, None),
         Outcome::Unobserved(Failure::CycleLimit)
     );
     for (log, status) in [
@@ -69,7 +69,7 @@ fn cva6_exit_requires_unique_marker_and_matching_process_status() {
         ("program.elf *** FAILED *** (tohost = 320) after 326 cycles", 64),
         (&format!("{retired}\n{retired}"), 64),
     ] {
-        assert_eq!(decode_exit(log, status, Backend::Cva6), Outcome::Unobserved(Failure::InvalidExit));
+        assert_eq!(decode_exit(log, status, Backend::Cva6, None), Outcome::Unobserved(Failure::InvalidExit));
     }
 }
 
@@ -107,7 +107,7 @@ fn validates_payload_and_htif_before_execution() {
     let runner = Cva6Runner::from_config(Arc::new(config()), &CliOverrides::default()).unwrap();
     let sample = sample();
     let case = platform.isa().generate_case(&sample).unwrap();
-    let mut prepared = runner.emit_case(&case).unwrap();
+    let prepared = runner.emit_case(&case).unwrap();
     assert!(prepared.assembly.contains("    mret\n"));
     assert!(prepared.assembly.contains("    ld t1, 16(t0)\n    li t2, 0x2a\n    bne t1, t2, fail_rd"));
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -130,24 +130,32 @@ fn validates_payload_and_htif_before_execution() {
     };
     assert_eq!(runner.verify_elf(&build(&invalid_store), &case).unwrap_err(), "CVA6 ELF 的 HTIF 出口写入指令不正确");
     artifact.symbols.remove("tohost");
-    assert_eq!(runner.verify_elf(&artifact, &case).unwrap_err(), "CVA6 ELF 缺少符号 tohost");
-    prepared.assembly = prepared.assembly.replace("tohost: .dword 0", "tohost: .dword 1");
+    assert_eq!(runner.verify_elf(&artifact, &case).unwrap_err(), "CVA6 ELF 缺少符号 tohost/fromhost");
+    let bad_tohost = PreparedCase {
+        assembly: prepared.assembly.replace("tohost: .dword 0", "tohost: .dword 1"),
+        linker: prepared.linker.clone(),
+        ..prepared
+    };
     assert_eq!(
-        runner.verify_elf(&build(&prepared), &case).unwrap_err(),
-        "CVA6 ELF 的 tohost/fromhost 对齐、间距或初值错误"
+        runner.verify_elf(&build(&bad_tohost), &case).unwrap_err(),
+        "ELF 的 tohost/fromhost 位置、间距或初值错误"
     );
-    prepared.assembly = prepared.assembly.replace("after_test:\n", "after_test:\n    j _exit\n");
-    assert_eq!(runner.verify_elf(&build(&prepared), &case).unwrap_err(), "ELF 顺序出口缺少 ecall 指令");
+    let bad_fallthrough =
+        PreparedCase { assembly: prepared.assembly.replace("after_test:\n", "after_test:\n    j _exit\n"), ..prepared };
+    assert_eq!(runner.verify_elf(&build(&bad_fallthrough), &case).unwrap_err(), "ELF 顺序出口缺少 ecall 指令");
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn signal_overrides_valid_exit_marker() {
     assert_eq!(
-        decode_exit("program.elf *** FAILED *** (tohost = 64) after 326 cycles", -15, Backend::Cva6),
+        decode_exit("program.elf *** FAILED *** (tohost = 64) after 326 cycles", -15, Backend::Cva6, None),
         Outcome::Unobserved(Failure::Signal)
     );
-    assert_eq!(decode_exit("*** FAILED *** (tohost = 64)", -9, Backend::Spike), Outcome::Unobserved(Failure::Signal));
+    assert_eq!(
+        decode_exit("*** FAILED *** (tohost = 64)", -9, Backend::Spike, None),
+        Outcome::Unobserved(Failure::Signal)
+    );
     let dir = std::env::temp_dir().join(format!(
         "cva6-signal-{}-{}",
         std::process::id(),
@@ -156,7 +164,7 @@ fn signal_overrides_valid_exit_marker() {
     fs::create_dir(&dir).unwrap();
     let mut command = Command::new("sh");
     command.args(["-c", "echo 'program.elf *** FAILED *** (tohost = 64) after 326 cycles'; kill -TERM $$"]);
-    let (outcome, evidence, _) = htif::run_side(
+    let (outcome, evidence, _) = spike::run_side(
         &mut command,
         &dir,
         &std::sync::atomic::AtomicBool::new(false),
@@ -196,17 +204,20 @@ fn payload_trap_checks_saved_mpp_and_rejects_wrong_privilege() {
         assert!(trap.contains(&format!(
             "ld t1, 256(t0)\n    srli t1, t1, 11\n    andi t1, t1, 3\n    li t2, {mpp}\n    bne t1, t2, fail_privilege"
         )));
-        let wrong = decode_exit("program.elf *** FAILED *** (tohost = 19842) after 326 cycles", 130, Backend::Cva6);
-        let correct = decode_exit("*** FAILED *** (tohost = 130)", 130, Backend::Spike);
-        let result = htif::compare(
+        let wrong =
+            decode_exit("program.elf *** FAILED *** (tohost = 19842) after 326 cycles", 130, Backend::Cva6, None);
+        let correct = decode_exit("*** FAILED *** (tohost = 130)", 130, Backend::Spike, None);
+        let result = spike::finish_pair(
             &runner.config,
             &input,
             &case,
+            EntryMode::Mprv,
             Instant::now(),
             String::new(),
             (wrong, json!({})),
             (correct, json!({})),
-        );
+        )
+        .unwrap();
         assert_eq!(result.dut.failed_check.as_deref(), Some("privilege"));
         assert!(matches!(
             result.dut.outcome,

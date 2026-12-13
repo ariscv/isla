@@ -59,7 +59,7 @@ fn vector_register_width<B: BV>(name: &str, lets: &Bindings<B>, symtab: &Symtab)
 
 pub use super::super::isa::riscv::RiscvPte;
 
-fn encode_napot(base: u64, size: u64) -> u64 {
+pub(in crate::isarch) fn encode_napot(base: u64, size: u64) -> u64 {
     (base >> 2) | ((size >> 3) - 1)
 }
 
@@ -306,6 +306,7 @@ pub struct RV32<B: BV> {
     pub model_bindings: Vec<(String, Sym)>,
     pub symbolic_csrs: Vec<SymbolicRegisterConfig>,
     pub pre_state: PreStateCtx<B>,
+    pub initial_state: Vec<InitialRegisterConfig>,
 }
 
 impl<B: BV> Default for RV32<B> {
@@ -316,11 +317,18 @@ impl<B: BV> Default for RV32<B> {
             model_bindings: Vec::new(),
             symbolic_csrs: Vec::new(),
             pre_state: PreStateCtx::new(),
+            initial_state: Vec::new(),
         }
     }
 }
 
 impl<B: BV> Target<B> for RV32<B> {
+    fn sample_isa(&self) -> Option<&dyn crate::isarch::isa::Isa> {
+        use crate::isarch::isa::riscv::Riscv32Isa;
+        static ISA: Riscv32Isa = Riscv32Isa::new();
+        Some(&ISA)
+    }
+
     fn instruction_union(&self) -> &'static str {
         "zinstruction"
     }
@@ -388,6 +396,10 @@ impl<B: BV> Target<B> for RV32<B> {
 
     fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
         validate_initial_state(entries)
+    }
+
+    fn initial_state(&self) -> &[InitialRegisterConfig] {
+        &self.initial_state
     }
 
     fn arch_name(&self) -> &'static str {

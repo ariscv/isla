@@ -1,10 +1,13 @@
 //! 平台执行器的公共接口与外部工具。
 pub mod ara;
+pub mod chipyard;
 pub mod cva6;
 mod elf;
-mod htif;
+pub mod ibex;
 pub(in crate::isarch::fuzz) mod process;
 pub(in crate::isarch::fuzz) mod riscv;
+mod spike;
+pub mod vexriscv;
 pub(in crate::isarch::fuzz) mod xiangshan;
 
 use super::{CliOverrides, PlatformConfig};

@@ -2071,6 +2071,43 @@ mod initial_state_tests {
         }
     }
     #[test]
+    fn rv32_initial_state_whole_register_partial_bits_and_range() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        for (range, value, candidate, expected) in [
+            (None, 0xdeadbeef, 0xdeadbeef, Some(SmtResult::Sat)),
+            (None, 0xdeadbeef, 0xdeadbeee, Some(SmtResult::Unsat)),
+            (Some((31, 28)), 0xa, 0xa0000000, Some(SmtResult::Sat)),
+            (Some((31, 28)), 0xa, 0xafffffff, Some(SmtResult::Sat)),
+            (Some((31, 28)), 0xa, 0xb0000000, Some(SmtResult::Unsat)),
+            (Some((32, 31)), 0, 0, None),
+            (None, 1u64 << 32, 0, None),
+        ] {
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let mut symtab = Symtab::new();
+            let name = symtab.intern("zx1");
+            let mut shared = SharedState::empty(symtab);
+            shared.registers.insert(name, Ty::Bits(32));
+            let mut regs = RegisterBindings::new();
+            regs.insert(name, false, UVal::Init(Val::Bits(B64::new(0, 32))));
+            let mut target = RV32::<B64>::default();
+            target.initial_state =
+                vec![InitialRegisterConfig { name: "x1".into(), fields: vec![(range, Some(value))] }];
+            let result = target.setup_pre_state(&mut regs, &Bindings::default(), &shared, &mut solver, &HashMap::new());
+            if let Some(expected) = expected {
+                result.unwrap();
+                let expr = smt_value(regs.get_last_if_initialized(name).unwrap(), SourceLoc::unknown()).unwrap();
+                solver.assert_eq(expr, smtlib::bits64(candidate, 32));
+                assert_eq!(solver.check_sat(SourceLoc::unknown()), expected);
+            } else {
+                assert!(
+                    matches!(result,Err(ExecError::Type(message, _)) if message.contains("initial_state.x1") && message.contains("超出"))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn initial_state_whole_register_and_validation() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         for (width, range, concrete, valid) in [

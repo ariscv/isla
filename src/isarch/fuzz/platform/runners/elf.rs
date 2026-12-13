@@ -9,6 +9,7 @@ pub(super) fn verify(
     case: &GeneratedCase,
     target: Option<u64>,
     protected_exit_end: &str,
+    entry: u64,
 ) -> Result<BTreeMap<u64, (u32, usize)>, String> {
     let bytes = std::fs::read(&artifact.elf).map_err(|error| error.to_string())?;
     let elf = Elf::parse(&bytes).map_err(|error| error.to_string())?;
@@ -16,15 +17,16 @@ pub(super) fn verify(
     let payload = symbol("payload_ins")?;
     let after = symbol("after_test")?;
     let [start, end] = case.riscv().replay.harness.reserved;
-    if !elf.is_64
+    let rv32 = case.riscv().replay.xlen == 32;
+    if elf.is_64 == rv32
         || !elf.little_endian
         || elf.header.e_machine != header::EM_RISCV
         || elf.header.e_type != header::ET_EXEC
-        || elf.entry != start
-        || symbol("_start")? != start
+        || elf.entry != entry
+        || symbol("_start")? != entry
         || elf.program_headers.iter().any(|header| matches!(header.p_type, ph::PT_DYNAMIC | ph::PT_INTERP))
     {
-        return Err("要求入口位于测试窗口的静态小端 RV64 ELF".into());
+        return Err(format!("要求入口位于测试窗口的静态小端 RV{} ELF", case.riscv().replay.xlen));
     }
     let mut loads: Vec<_> =
         elf.program_headers.iter().filter(|header| header.p_type == ph::PT_LOAD && header.p_memsz != 0).collect();
@@ -61,16 +63,35 @@ pub(super) fn verify(
         return Err("ELF 载荷机器码、地址或顺序落点与认证 case 不一致".into());
     }
     let trap = symbol("trap_handler")?;
+    if rv32 && (trap % 256 != 0 || symbol("init_trap")? % 256 != 0) {
+        return Err("RV32 陷入向量必须按 256 字节对齐".into());
+    }
     if trap % 4 != 0 || symbol("init_trap")? % 4 != 0 {
         return Err("陷入入口必须按 4 字节对齐".into());
     }
     let snapshot = symbol("snapshot")?;
+    let snapshot_bytes = if rv32 { super::riscv::RV32_SNAPSHOT_BYTES } else { 304 };
+    if rv32 && snapshot % 4 != 0 {
+        return Err("RV32 快照区必须按 4 字节对齐".into());
+    }
     if !loads.iter().any(|segment| {
         segment.p_flags & ph::PF_W != 0
             && snapshot >= segment.p_vaddr
-            && snapshot.checked_add(304).is_some_and(|limit| limit <= segment.p_vaddr + segment.p_memsz)
+            && snapshot.checked_add(snapshot_bytes).is_some_and(|limit| limit <= segment.p_vaddr + segment.p_memsz)
     }) {
         return Err("ELF 快照区必须位于可写装载段".into());
+    }
+
+    if artifact.symbols.contains_key("tohost") || artifact.symbols.contains_key("fromhost") {
+        let tohost = symbol("tohost")?;
+        if tohost % 16 != 0
+            || tohost.checked_add(8) != Some(symbol("fromhost")?)
+            || load(tohost, 16, ph::PF_W) != Some(&[0; 16])
+            || tohost < snapshot + snapshot_bytes
+            || tohost != symbol("_stack_top")?
+        {
+            return Err("ELF 的 tohost/fromhost 位置、间距或初值错误".into());
+        }
     }
 
     let mut instructions = BTreeMap::new();
@@ -123,19 +144,24 @@ pub(super) fn verify(
     if let Some(target) = target {
         let data = symbol("landing_ecall")?;
         let install = symbol("install_landing")?;
-        let contents = load(data, 12, ph::PF_R).ok_or("ELF 跳转目标取证数据未装载")?;
+        let slot = case.riscv().replay.xlen / 8;
+        let contents = load(data, (slot + 4) as u64, ph::PF_R).ok_or("ELF 跳转目标取证数据未装载")?;
         let upper = instructions.get(&install).map(|&(word, _)| word).ok_or("ELF 缺少取证安装指令")?;
         let lower = instructions.get(&(install + 4)).map(|&(word, _)| word).ok_or("ELF 缺少取证安装指令")?;
         let data_address = install
             .wrapping_add_signed(i64::from((upper & 0xffff_f000) as i32))
             .wrapping_add_signed(signed(lower >> 20, 12));
-        let stores = [0x0002b303, 0x0082d383, 0x00731023, 0x00a2d383, 0x00731123];
+        let stores = if rv32 {
+            [0x0002a303, 0x0042d383, 0x00731023, 0x0062d383, 0x00731123]
+        } else {
+            [0x0002b303, 0x0082d383, 0x00731023, 0x00a2d383, 0x00731123]
+        };
         if !(start..payload).contains(&install)
             || upper & 0xfff != 0x297
             || lower & 0xfffff != 0x28293
             || data_address != data
-            || u64::from_le_bytes(contents[..8].try_into().unwrap()) != target
-            || contents[8..] != 0x00000073u32.to_le_bytes()
+            || contents[..slot] != target.to_le_bytes()[..slot]
+            || contents[slot..] != 0x00000073u32.to_le_bytes()
             || stores
                 .iter()
                 .enumerate()
@@ -180,7 +206,7 @@ pub(super) fn verify(
             return Err("跳转绕过出口检查".into());
         }
     }
-    if !instructions.contains_key(&start)
+    if !instructions.contains_key(&entry)
         || instructions.get(&payload).is_none_or(|(_, width)| *width != case.instruction_bytes.len())
         || ![after, trap, checked_exit, check_result, witnessed, witness_jump]
             .iter()

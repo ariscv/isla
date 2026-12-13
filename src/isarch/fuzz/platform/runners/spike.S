@@ -19,8 +19,6 @@ after_test:
 {{data}}
 .section .data.snapshot, "aw", @progbits
 .balign 16
-exit_target: .byte 0
-.balign 8
 {{snapshot}}
 
 .section .stack, "aw", @nobits

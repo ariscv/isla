@@ -40,7 +40,7 @@ fn ppn_bucket(
     (buckets.iter().find(|(_, matches)| *matches).unwrap().0, buckets.len())
 }
 
-pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> ValueCoverage {
+pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>, xlen: usize) -> ValueCoverage {
     const FIELDS: [(&str, u32, u32); 13] = [
         ("V", 0, 1),
         ("R", 1, 1),
@@ -59,7 +59,7 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
     let mut feature = ValueCoverage::default();
     let pre = &sample.pre_registers;
     let access = match instruction_encoding(sample) {
-        Ok(bytes) => scalar_access(&bytes, pre).expect("认证样本的标量访存前态不完整"),
+        Ok(bytes) => scalar_access(&bytes, pre, xlen).expect("认证样本的标量访存前态不完整"),
         Err(_)
             if pre
                 .get("$instruction")
@@ -69,7 +69,7 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>) -> 
         }
         Err(_) => None,
     };
-    if access.is_none() {
+    if access.is_none() || xlen == 32 {
         if let Some(privilege) = pre.get("cur_privilege") {
             let privilege = privilege["enum"].as_str().expect("特权级必须为具体枚举值");
             feature.buckets.insert(format!("privilege:{privilege}"));
@@ -140,7 +140,7 @@ pub(super) fn walked_ptes(
     let regions = pre.get("pma_regions").map(|pma| pma["list"].as_array().expect("PMA 区域必须为列表"));
     let access_fault = if access.store { 7 } else { 5 };
     let mut entries = Vec::with_capacity(levels * 2);
-    let trap = decode_trap(&sample.result)?;
+    let trap = decode_trap(&sample.result, 64)?;
     let cause = trap.map(|(cause, _)| cause);
     let fault_tval = trap.and_then(|(_, tval)| tval);
     for (page_va, width) in access.page_segments(true) {

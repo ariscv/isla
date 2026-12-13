@@ -1,7 +1,8 @@
 //! CVA6 官方 ariane_testharness 的预装载、RVFI 和 HTIF 退出协议。
 use super::{
-    htif::{self, Backend, Failure, Outcome},
-    riscv, BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner,
+    riscv,
+    spike::{self, Backend, ExitProtocol, Failure, Outcome},
+    BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner,
 };
 use crate::isarch::{
     fuzz::{
@@ -136,20 +137,22 @@ impl PlatformRunner for Cva6Runner {
             return Err(CaseGenerationError::UnobservableState("CVA6 自检需要已建模的载荷后态".into()));
         }
         let harness = riscv::prepare(case, EntryMode::Mprv, None, true)?;
-        Ok(htif::prepare(case, harness, None, "cva6.ld"))
+        Ok(spike::prepare_case(case, harness, ExitProtocol::Htif { linker_name: "cva6.ld" }))
     }
 
     fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
-        let words = htif::verify_elf(artifact, case)?;
+        if !artifact.symbols.contains_key("tohost") || !artifact.symbols.contains_key("fromhost") {
+            return Err("CVA6 ELF 缺少符号 tohost/fromhost".into());
+        }
+        let words = spike::verify_exits(artifact, case, EntryMode::Mprv, self.load_window[0], "CVA6")?;
         let success = artifact.symbols["checked_exit"];
         let exit = artifact.symbols["_exit"];
         let (jump, width) = words[&success];
         if jump & 0xfff != 0x06f || super::elf::direct_target(success, jump, width)? != Some(exit) {
             return Err("CVA6 自检通过后必须直接跳转到出口".into());
         }
-        htif::elf_image(artifact, self.load_window, "CVA6")?;
         let store = artifact.symbols.get("htif_store").ok_or("CVA6 ELF 缺少符号 htif_store")?;
-        if words.get(store) != Some(&(0x00b2b023, 4)) || *store < artifact.symbols["_exit"] {
+        if words.get(store) != Some(&(0x00b2b023, 4)) || *store < exit {
             return Err("CVA6 ELF 的 HTIF 出口写入指令不正确".into());
         }
         Ok(())
@@ -180,7 +183,7 @@ impl PlatformRunner for Cva6Runner {
                 .arg("program.elf")
                 .arg(format!("+tohost_addr={tohost:x}"));
             let (mut outcome, mut evidence, _) =
-                htif::run_side(&mut dut, &dut_dir, request.stop, self.timeout, Backend::Cva6, false)?;
+                spike::run_side(&mut dut, &dut_dir, request.stop, self.timeout, Backend::Cva6, false)?;
             if let Outcome::Observed { code, failed_check } = outcome {
                 let failed =
                     failed_check.map_or(0, |check| riscv::FAILURES.iter().find(|(name, _)| *name == check).unwrap().1);
@@ -205,10 +208,19 @@ impl PlatformRunner for Cva6Runner {
                 .arg(format!("-m{DRAM:#x}:{RAM_BYTES:#x}"))
                 .arg("program.elf");
             let (reference, ref_evidence, _) =
-                htif::run_side(&mut spike, &spike_dir, request.stop, self.timeout, Backend::Spike, false)?;
-            Ok(htif::compare(&self.config, sample, case, started, hash, (outcome, evidence), (reference, ref_evidence)))
+                spike::run_side(&mut spike, &spike_dir, request.stop, self.timeout, Backend::Spike, false)?;
+            spike::finish_pair(
+                &self.config,
+                sample,
+                case,
+                EntryMode::Mprv,
+                started,
+                hash,
+                (outcome, evidence),
+                (reference, ref_evidence),
+            )
         };
-        let observation = run().unwrap_or_else(|reason| htif::worker_error(&self.config, sample, case, reason));
+        let observation = run().unwrap_or_else(|reason| spike::worker_error(&self.config, sample, case, reason));
         ExecutionResult::new(request.submit_index, observation)
     }
 }
