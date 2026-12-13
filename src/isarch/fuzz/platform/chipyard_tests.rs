@@ -101,6 +101,31 @@ fn chipyard_非确定寄存器不影响异常原因和地址取证() {
 }
 
 #[test]
+fn csr_初始化保留直接操作数和计数器权限依赖() {
+    let platform = Platform::from_config(config("vexiiriscv"), &CliOverrides::default()).unwrap();
+    let emit = |word: u32| {
+        let mut sample = addi();
+        sample.pre_registers.insert("$encoding".into(), json!({"bits":format!("{word:032b}")}));
+        for name in ["scounteren", "mcounteren", "senvcfg", "mcountinhibit"] {
+            sample.pre_registers.insert(name.into(), json!({"bits":format!("{:064b}",1)}));
+        }
+        let case = platform.isa().generate_case(&sample).unwrap();
+        platform.runner.emit_case(&case).unwrap().assembly
+    };
+    let flags = emit(0x001021f3);
+    for instruction in ["csrw 0x106, t0", "csrw 0x306, t0", "csrw 0x10a, t0", "csrw 0x320, t0"] {
+        assert!(!flags.contains(instruction), "{instruction}");
+    }
+    assert!(flags.contains("csrw fcsr, t0"));
+    assert!(flags.contains("li t2, 0x2a\n    bne t1, t2, fail_rd"));
+    let counter = emit(0xc00021f3);
+    assert!(counter.contains("csrw 0x106, t0"));
+    assert!(counter.contains("csrw 0x306, t0"));
+    assert!(counter.contains("csrw 0x320, t0"));
+    assert!(emit(0x10a021f3).contains("csrw 0x10a, t0"));
+}
+
+#[test]
 fn chipyard_user_entry_covers_dram_with_30_bit_pmpaddr() {
     let platform = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
     let mut sample = addi();

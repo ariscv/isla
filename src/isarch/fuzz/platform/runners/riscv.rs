@@ -614,6 +614,21 @@ pub(in crate::isarch::fuzz) fn prepare(
         if rv32 && !checked_csr(number) && !(mret && name == "mepc") {
             continue;
         }
+        if let Some((address, _)) = csr {
+            // 合并路径的前态包含其他 CSR 分支读到的寄存器。写入无关的可选 CSR
+            // 可能在载荷前陷入。保留直接访问、模型写入及计数器的间接依赖。
+            let user_counter = matches!(address, 0xc00..=0xc1f | 0xc80..=0xc9f);
+            let indirect = match name {
+                "scounteren" => user_counter,
+                "mcounteren" => user_counter || matches!(address, 0x14d | 0x15d), // stimecmp、stimecmph
+                "mcountinhibit" => user_counter || matches!(address, 0xb00..=0xb1f | 0xb80..=0xb9f),
+                "menvcfg" => true, // 取指翻译及下级 CSR 的访问权限
+                _ => false,
+            };
+            if !checked_csr(number) && !writes_register(name) && !indirect {
+                continue;
+            }
+        }
         if let Some(value) = sys.csrs.get(name) {
             // Ara 没有实现 menvcfg 的可写位。零值由复位状态提供。
             if name != "menvcfg" || *value != 0 {
