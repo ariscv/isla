@@ -267,6 +267,34 @@ fn ara_generates_vector_sample_with_exact_instruction_bytes() {
 }
 
 #[test]
+fn ara_向量尾部非确定时仍检查活动元素和保持元素() {
+    let mut settings = config();
+    settings.harness["vlen_bits"] = toml::Value::Integer(128);
+    let platform = Platform::from_config(settings, &CliOverrides::default()).unwrap();
+    for name in ["vr3", "v3"] {
+        let mut sample = vector_sample(128, 1, 2);
+        sample.pre_registers.insert("vtype".into(), json!({"bits":format!("{:064b}", 0x50)}));
+        sample.pre_registers.insert(name.into(), json!({"bits":"01010101".repeat(16)}));
+        sample
+            .post_registers
+            .insert(name.into(), json!({"bits":format!("{:0128b}", 0xffff_ffff_ffff_ffff_b491_b491_5555_5555u128)}));
+        sample.checks.written_registers.insert(name.into());
+        sample.checks.nondeterministic_registers.insert(name.into());
+        let case = platform.isa().generate_case(&sample).unwrap();
+        let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+        for sequence in [
+            "expected_v3:\n    .byte 0x55, 0x55, 0x55, 0x55, 0x91, 0xb4, 0x91, 0xb4, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55",
+            "agnostic_v3:\n    .byte 0x00, 0x00, 0x01, 0x01",
+            "la t2, expected_v3\n    .4byte 0x020301a7\n    li t3, 4",
+            "1:  lw t4, 0(t1)\n    lw t5, 0(t2)",
+            "beq t4, t5, 2f\n    beqz s3, fail_vector\n    li t5, -1\n    bne t4, t5, fail_vector",
+        ] {
+            assert!(assembly.contains(sequence), "{name} 缺少 {sequence}");
+        }
+    }
+}
+
+#[test]
 fn ara_rejects_retired_vector_sample_when_vs_is_off() {
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let mut sample = vector_sample(2048, 0, 4);
@@ -402,8 +430,14 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
 fn ara_emit_case_checks_expected_memory_writes() {
     let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
     let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
-    let case = platform.isa().generate_case(&store_sample()).unwrap();
+    let mut sample = store_sample();
+    sample.checks.preserved_registers.insert("x4".into());
+    sample.checks.nondeterministic_registers.insert("x4".into());
+    sample.post_registers.insert("x4".into(), json!({"bits":format!("{:064b}",99)}));
+    assert_eq!(sample.checks.written_memory, [0x8010_0000].into());
+    let case = platform.isa().generate_case(&sample).unwrap();
     let assembly = runner.emit_case(&case).unwrap().assembly;
+    assert!(!assembly.contains("    ld t1, 32(t0)\n    li t2, 0x63"));
     for sequence in [
         "initial_memory:\n    .dword 0x80100000, 0x5a5a5a5a5a5a5a2a\ninitial_memory_end:\n",
         "expected_memory:\n    .dword 0x80100000, 0x5a5a5a5a5a5a5a5d\nexpected_memory_end:\n",

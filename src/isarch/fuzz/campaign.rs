@@ -763,7 +763,8 @@ pub(super) fn run<B: BV>(
                         executor.submit(vec![(sample.sample_id as usize, sample.clone(), certified)]);
                         return Ok(executor.drain().pop().unwrap().1);
                     }
-                    super::classifier::classify_input(sample, certified, paths, &mut solvers, facts, shared, target)
+                    let mode = super::classifier::Classification::for_mutant(certified);
+                    super::classifier::classify_input(sample, mode, paths, &mut solvers, facts, shared, target)
                 };
                 'produce: loop {
                     let (scheduled, cluster_id, mut reservation) = {

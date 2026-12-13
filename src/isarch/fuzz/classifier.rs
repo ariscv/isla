@@ -156,9 +156,26 @@ pub(super) fn classify(
     rows
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Classification {
+    Fast,
+    Certified,
+    ExternalCorpus,
+}
+
+impl Classification {
+    pub(super) fn for_mutant(certified: bool) -> Self {
+        if certified {
+            Self::Certified
+        } else {
+            Self::Fast
+        }
+    }
+}
+
 pub(super) fn classify_input<B: BV>(
     input: &Sample,
-    certified: bool,
+    mode: Classification,
     paths: &[ResidentPath<B>],
     solvers: &mut [Solver<B>],
     facts: &[FastFacts],
@@ -175,14 +192,36 @@ pub(super) fn classify_input<B: BV>(
             sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
             Ok(())
         };
-        let row = if certified {
+        let row = if mode != Classification::Fast {
             path.path.judge(solver, shared, input, &path.records, path.signature, consume)
         } else {
             path.path.classify(solver, shared, input, &path.records, path.signature, fact, consume)
         }?;
-        if let Some(row) = row {
+        if let Some(mut row) = row {
             if accepted.is_some() {
                 return Err(ExecError::Type(format!("输入 {} 被多条路径接纳", input.sample_id), SourceLoc::unknown()));
+            }
+            if mode == Classification::ExternalCorpus {
+                let names = &input.checks.nondeterministic_registers;
+                if *names != row.sample.checks.nondeterministic_registers {
+                    return Err(ExecError::Type("非确定寄存器集合改变".into(), SourceLoc::unknown()));
+                }
+                for name in names {
+                    if !input
+                        .post_registers
+                        .get(name)
+                        .is_some_and(|value| super::corpus::value_shape(value, path.path.post.get(name), shared))
+                    {
+                        return Err(ExecError::Type(format!("非确定寄存器 {name} 缺少合法后态"), SourceLoc::unknown()));
+                    }
+                }
+                if !path.path.check_register_witness(solver, shared, input)? {
+                    return Err(ExecError::Type("非确定寄存器的联合见证不可达".into(), SourceLoc::unknown()));
+                }
+                // 原见证已联合验证。保留它供目录严格比较，写守卫等字段仍取自独立认证。
+                for name in names {
+                    row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
+                }
             }
             let mut row = serde_json::to_value(row).unwrap();
             row["clause_id"] = json!(path.clause_id);
@@ -377,6 +416,7 @@ pub fn run<B: BV>(
             paths.iter().map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone())).collect::<Vec<_>>();
         let mut rows = Vec::with_capacity(corpus.len());
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+        let mode = if options.corpus.is_some() { Classification::ExternalCorpus } else { Classification::Certified };
         for batch in corpus.chunks(MODEL_BATCH_SIZE) {
             for input in batch {
                 if isla_lib::executor::program_control::stopping() {
@@ -386,7 +426,7 @@ pub fn run<B: BV>(
                     ));
                 }
                 rows.push(
-                    classify_input(input, true, &paths, &mut solvers, &facts, shared, target)
+                    classify_input(input, mode, &paths, &mut solvers, &facts, shared, target)
                         .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?,
                 );
             }
@@ -408,6 +448,9 @@ pub fn run<B: BV>(
             let row = row.as_ref().expect("初始 corpus 的全部样本必须经认证接纳");
             if let Some(names) = row["sample"]["checks"].get("nondeterministic_registers") {
                 sample.checks.nondeterministic_registers = serde_json::from_value(names.clone()).unwrap();
+                for name in &sample.checks.nondeterministic_registers {
+                    sample.post_registers.get_mut(name).unwrap().clone_from(&row["sample"]["post_registers"][name]);
+                }
             }
         }
         let class_ids = canonicalize_generated_class_ids(&mut corpus, &corpus_rows, &options.scenario);
@@ -517,8 +560,16 @@ pub fn run<B: BV>(
                         .collect::<Vec<_>>();
                     ready_tx.send(()).unwrap();
                     for (index, input, certified) in input_rx {
-                        let accepted = classify_input(&input, certified, paths, &mut solvers, facts, shared, target)
-                            .expect("fuzz 判定失败");
+                        let accepted = classify_input(
+                            &input,
+                            Classification::for_mutant(certified),
+                            paths,
+                            &mut solvers,
+                            facts,
+                            shared,
+                            target,
+                        )
+                        .expect("fuzz 判定失败");
                         if output_tx.send(Ok((index, accepted))).is_err() {
                             break;
                         }

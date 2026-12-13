@@ -37,11 +37,14 @@ pub(super) fn prestate(pre: &BTreeMap<String, Value>) -> Result<RiscvVectorState
         .transpose()?
         .map(|value| usize::try_from(value.checked_mul(8).expect("VLEN 不得溢出")).unwrap());
     for index in 0..32 {
-        let name = format!("vr{index}");
-        if let Some(value) = pre.get(&name) {
+        for name in [format!("vr{index}"), format!("v{index}")] {
+            let Some(value) = pre.get(&name) else { continue };
             let length = value["bits"].as_str().ok_or("向量前态必须为位串")?.len();
             let length = *width.get_or_insert(length);
-            vregs.insert(index, vector_bytes(value, length).map_err(|error| format!("{name}：{error}"))?);
+            let bytes = vector_bytes(value, length).map_err(|error| format!("{name}：{error}"))?;
+            if vregs.insert(index, bytes).is_some() {
+                return Err(format!("v{index} 与 vr{index} 重复指定向量前态"));
+            }
         }
     }
     let width = width.filter(|width| *width >= 128 && width.is_power_of_two()).ok_or("缺少合法模型 VLEN")?;
