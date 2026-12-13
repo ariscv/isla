@@ -48,6 +48,10 @@ pub struct RiscvReplayConfig {
     pub writable_misa_mask: u64,
     /// 陷入 M 态时由平台额外置位的 mstatus 位。
     pub m_trap_mstatus_set_mask: u64,
+    /// 进入载荷前需清除的平台状态位。
+    pub mstatus_clear_mask: u64,
+    /// 平台没有可写 menvcfg，零值由复位提供。
+    pub menvcfg_reset_zero: bool,
     pub misaligned_access: bool,
 }
 
@@ -193,10 +197,10 @@ impl RiscvReplayConfig {
     }
 }
 
-fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>) -> Result<Vec<PmpEntry>, String> {
+fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>, xlen: usize) -> Result<Vec<PmpEntry>, String> {
     let Some(pmp) = pmp.filter(|pmp| pmp.entries != 0) else { return Ok(Vec::new()) };
     if pmp.entries > 64 || !(1..=54).contains(&pmp.address_bits) || pmp.grain > 53 {
-        return Err("PMP 项数、地址位宽或粒度超出 RV64 范围".into());
+        return Err("PMP 项数、地址位宽或粒度超出架构范围".into());
     }
     match (pre.get("pmpcfg_n"), pre.get("pmpaddr_n")) {
         (None, None) => Ok(Vec::new()),
@@ -213,7 +217,7 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, pmp: Option<&Pmp>) -> Result<Vec<P
                 if !pmp.strict && index == pmp.entries {
                     break;
                 }
-                let address = bits(addr, 64)?;
+                let address = bits(addr, xlen)?;
                 let cfg = bits(&config["struct"]["bits"], 8)? as u8;
                 if index >= pmp.usable_entries {
                     if address != 0 || cfg != 0 {
@@ -440,7 +444,7 @@ pub(crate) fn scalar_access(
                 return Ok(None);
             }
             let store = f >= 5;
-            let width = if f & 3 == 2 { 4 } else { 8 };
+            let width = if f & 3 == 2 || xlen == 32 && f & 3 == 3 { 4 } else { 8 };
             let offset = match (quad, store, width) {
                 (0, _, 4) => ((word >> 7) & 0x38) | ((word >> 4) & 4) | ((word << 1) & 0x40),
                 (0, _, _) => ((word >> 7) & 0x38) | ((word << 1) & 0xc0),
@@ -731,7 +735,7 @@ pub(super) fn generate_case(
     let satp = pre.get("satp").map(|v| bits(v, xlen)).transpose()?.unwrap_or(0);
     let status = csr_value(&pre["mstatus"])?;
     let menvcfg = pre.get("menvcfg").map(csr_value).transpose()?.unwrap_or(0);
-    let pmp_entries = pmp_entries(pre, platform.pmp.as_ref())?;
+    let pmp_entries = pmp_entries(pre, platform.pmp.as_ref(), xlen)?;
     for (name, actual) in [("mstatus", status), ("menvcfg", menvcfg)] {
         if let Some(mask) = platform.csr_init.get(format!("{name}_mask")) {
             if actual & integer(mask)? != integer(&platform.csr_init[format!("{name}_value")])? {
@@ -905,4 +909,20 @@ pub(super) fn generate_case(
             replay: Arc::clone(platform),
         }),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn compressed_float_and_doubleword_offsets_follow_xlen() {
+    for (word, offset32, offset64, store) in
+        [(0x6040u16, 4, 128, false), (0xe040, 4, 128, true), (0x6012, 4, 256, false), (0xe202, 4, 256, true)]
+    {
+        for (xlen, va, width) in [(32, offset32, 4), (64, offset64, 8)] {
+            let pre = BTreeMap::from_iter(
+                ["x2", "x8"].map(|name| (name.into(), serde_json::json!({"bits":"0".repeat(xlen)}))),
+            );
+            let access = scalar_access(&word.to_le_bytes(), &pre, xlen).unwrap().unwrap();
+            assert_eq!((access.va, access.width, access.store), (va, width, store));
+        }
+    }
 }

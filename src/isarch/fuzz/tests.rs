@@ -103,7 +103,8 @@ fn replay_mutator_applies_record_and_rejects_wrong_old_value() {
     let parent = example_sample();
     let mut witness = parent.clone();
     witness.pre_memory[0].value = Some(0x81);
-    let mutator = super::replay::ReplayMutator { witnesses: [(0, witness)].into_iter().collect() };
+    let mutator =
+        super::replay::ReplayMutator { isa: &Riscv64Isa::new(), witnesses: [(0, witness)].into_iter().collect() };
     let record = json!({"sample_id":0,"operator":"M1","address":4096,"old_value":1,"new_value":129,"bits":[7]});
     let mutant = mutator.mutate(&parent, &record, &mut random_stream(0, "场景", 0));
     assert_eq!(mutant.sample_id, 0);
@@ -387,6 +388,8 @@ fn replay_按源类号定位父样本后记录本地类号() {
     local.class_id = Some(0);
     let mut witness = local.clone();
     witness.sample_id = 0;
+    witness.pre_registers.remove("fcsr");
+    witness.isa_state.remove("fcsr");
     witness.pre_memory[0].value = Some(129);
     super::io::write_lines(&inputs, &[witness]);
     let options = Options {
@@ -411,7 +414,11 @@ fn replay_按源类号定位父样本后记录本地类号() {
         difftest: None,
     };
 
-    let (samples, records, _) = super::replay::prepare(&options, &[local], &[source]);
+    let (samples, records, audit) = super::replay::prepare(&options, &[local], &[source], Some(&Riscv64Isa::new()));
+    assert_eq!(audit["fcsr_patched"], 1);
+    assert_eq!(samples[0].isa_state["fcsr"], "0");
+    assert_eq!(samples[0].pre_memory[0].value, Some(129));
+    assert_eq!(audit["pre_memory_unchanged"], true);
 
     assert_eq!(samples.len(), 1);
     assert_eq!(records[0]["parent_class_id"], 0);
@@ -494,7 +501,8 @@ fn replay_copies_page_and_changes_only_recorded_bits() {
     let mut witness = parent.clone();
     witness.pre_memory[1].value = Some(12);
     witness.pre_memory.push(MemoryCell { address: 12288, value: Some(9), bytes: 1 });
-    let mutator = super::replay::ReplayMutator { witnesses: [(0, witness)].into_iter().collect() };
+    let mutator =
+        super::replay::ReplayMutator { isa: &Riscv64Isa::new(), witnesses: [(0, witness)].into_iter().collect() };
     let record = json!({"sample_id":0,"operator":"M2","address":4096,"old_value":2049,"new_value":3073,"ppn":3,"m2_mode":"move","old_page":8192,"new_page":12288});
     let actual = mutator.mutate(&parent, &record, &mut random_stream(0, "场景", 0));
     assert_eq!(actual.pre_memory.last().unwrap().value, Some(9));
@@ -502,7 +510,8 @@ fn replay_copies_page_and_changes_only_recorded_bits() {
     let mut witness = parent.clone();
     witness.pre_memory[0].value = Some(33);
     witness.pre_memory[1].value = Some(3);
-    let mutator = super::replay::ReplayMutator { witnesses: [(0, witness)].into_iter().collect() };
+    let mutator =
+        super::replay::ReplayMutator { isa: &Riscv64Isa::new(), witnesses: [(0, witness)].into_iter().collect() };
     let record = json!({"sample_id":0,"operator":"M5","address":4096,"old_value":1,"new_value":801,"free_mask":7});
     let actual = mutator.mutate(&parent, &record, &mut random_stream(0, "场景", 0));
     assert_eq!(actual.pre_memory[0].value, Some(33));

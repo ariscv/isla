@@ -18,6 +18,8 @@ isa = "riscv64"
 runner = "xiangshan"
 
 [platform.harness]
+# 入口清除 MDT 和 SDT，避免取证陷入触发双重陷入。
+mstatus_clear_mask = "0x0000040001000000"
 reserved = ["0x80000000", "0x80100000"]
 payload_addr = "0x80001000"
 leaf_ppn_bits = 36

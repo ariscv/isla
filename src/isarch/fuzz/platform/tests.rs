@@ -163,6 +163,8 @@ fn xiangshan_registry_reuses_architecture_and_rules() {
     let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
     let pmp = replay.pmp.as_ref().unwrap();
     assert_eq!((pmp.entries, pmp.grain), (64, 10));
+    assert_eq!(replay.mstatus_clear_mask, 0x0000_0400_0100_0000);
+    assert!(!replay.menvcfg_reset_zero);
     assert!(replay.misaligned_access);
     let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
     assert_eq!(platform.rule_ids(), &["R-XS-001"]);
@@ -370,6 +372,113 @@ fn vexriscv_checks_full_access_even_when_sail_traps() {
                 result.unwrap();
             } else {
                 assert_eq!(result.err(), Some(CaseGenerationError::OutsideCommonRam(u64::from(address))));
+            }
+        }
+    }
+}
+
+#[test]
+fn rv32_preserved_architectural_csrs_and_synthetic_state() {
+    let platform = Platform::from_config(rv32_config("ibex"), &Default::default()).unwrap();
+    let mut sample = rv32_sample(0x101000);
+    for name in ["mstatus", "mcounteren", "__isla_internal", "tlb", "pma_regions"] {
+        sample.checks.preserved_registers.insert(name.into());
+    }
+    for name in ["__isla_internal", "tlb", "pma_regions"] {
+        sample.post_registers.insert(name.into(), json!({"vector":[]}));
+    }
+    sample.pre_registers.insert("mcounteren".into(), rv32_bits(5));
+    sample.post_registers.insert("mcounteren".into(), rv32_bits(5));
+    sample.pre_registers.insert("$encoding".into(), rv32_bits(0x306022f3));
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let asm = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(asm.contains("li t0, 0x5\n    csrw 0x306, t0"));
+    assert!(asm.contains("csrr t1, 0x306\n    li t2, 0x5\n    bne t1, t2, fail_csr"));
+    assert!(asm.contains("lw t1, 128(t0)\n    li t2, 0x1800\n    bne t1, t2, fail_csr"));
+    sample.checks.nondeterministic_registers.insert("mcounteren".into());
+    let case = platform.isa().generate_case(&sample).unwrap();
+    let asm = platform.runner.emit_case(&case).unwrap().assembly;
+    assert!(!asm.split_once("check_result:").unwrap().1.contains("csrr t1, 0x306"));
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"User"}));
+    let case = platform.isa().generate_case(&sample).unwrap();
+    assert_eq!(
+        platform.runner.emit_case(&case).err(),
+        Some(CaseGenerationError::UnobservableState("CSR 的特权级或只读属性".into()))
+    );
+}
+
+#[test]
+fn rv32_pmp_uses_four_slots_per_consecutive_csr() {
+    let mut config = rv32_config("ibex");
+    config.architecture["const_primops"]["sys_pmp_count"] = "16 : %i64".into();
+    config.harness.as_table_mut().unwrap().insert("pmp_address_bits".into(), 32.into());
+    let platform = Platform::from_config(config, &Default::default()).unwrap();
+    let mut input = rv32_sample(0x101000);
+    input.pre_registers.insert("pmpaddr_n".into(), json!({"vector":vec![rv32_bits(0);16]}));
+    input
+        .pre_registers
+        .insert("pmpcfg_n".into(), json!({"vector":vec![json!({"struct":{"bits":{"bits":"00011001"}}});16]}));
+    let case = platform.isa().generate_case(&input).unwrap();
+    let harness = runners::riscv::prepare(&case, crate::isarch::isa::riscv::EntryMode::Mprv, None, false).unwrap();
+    assert!(harness.init.contains("li t0, 0x19191919\n    csrw pmpcfg1, t0"));
+    assert!(harness.checks.contains("csrw pmpcfg2, zero\n    csrw pmpcfg3, zero"));
+}
+
+#[test]
+fn rv32_hardware_only_uses_elf32_snapshot_and_serial() {
+    let platform = Platform::from_config(rv32_config("ibex"), &Default::default()).unwrap();
+    let mut case = platform.isa().generate_case(&rv32_sample(0x101000)).unwrap();
+    case.expected = crate::isarch::isa::ExpectedOutcome::UnmodeledSailException { location: "未建模".into() };
+    let program = platform.runner.emit_case(&case).unwrap();
+    assert!(program.assembly.contains("sw s2, 16(s4)"));
+    assert!(program.assembly.contains("li s9, 0x20000"));
+    assert!(program.assembly.contains("li s5, 35"));
+    let dir = std::env::temp_dir().join(format!("rv32-evidence-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let artifact = build_elf(&program, &platform.tools, &dir, None).unwrap();
+    platform.runner.verify_elf(&artifact, &case).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "需要本机 Ibex、VexiiRiscv 和 Spike"]
+fn real_hardware_only_checks_both_pc_paths_and_float() {
+    let root = std::path::PathBuf::from(std::env::var_os("ISLA_PLATFORM_DIR").unwrap());
+    let output = std::path::PathBuf::from(std::env::var_os("ISLA_EVIDENCE_OUTPUT").unwrap());
+    for (index, (config, word, pc, words)) in [
+        ("riscv32_ibex", 0x00128293u32, 0x101004u64, 33),
+        ("riscv64_vexiiriscv", 0x00000463, 0x80001008, 33),
+        ("riscv64_vexiiriscv", 0x00001463, 0x80001004, 33),
+        ("riscv64_vexiiriscv", 0x022081d3, 0x80001004, 66),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("configs/{config}.toml"));
+        let settings = PlatformConfig::load(&path, Some(&root)).unwrap().unwrap();
+        let platform = Platform::from_config(settings, &Default::default()).unwrap();
+        let mut input = rv32_sample(0x101000);
+        input.terminal = isla_lib::executor::samples::Terminal::SailException { throw_location: "未建模".into() };
+        if index != 0 {
+            input.pre_registers = BTreeMap::from([
+                ("$encoding".into(), rv32_bits(word)),
+                ("PC".into(), json!({"bits":format!("{:064b}",0x80001000u64)})),
+                ("nextPC".into(), json!({"bits":format!("{:064b}",0x80001004u64)})),
+                ("mstatus".into(), json!({"bits":format!("{:064b}",if index==3 {0x6000} else {0})})),
+                ("cur_privilege".into(), json!({"enum":"Machine"})),
+            ]);
+        }
+        let result =
+            platform.run_case(&output, index, &input, &AtomicBool::new(false), &FeedbackSelection::None).observation;
+        assert!(result.agree, "{result:#?}");
+        for side in [result.dut, result.reference] {
+            let actual = side.evidence["retired_poststate"].as_array().unwrap();
+            assert_eq!(actual.len(), words);
+            assert_eq!(actual[0], pc);
+            assert_eq!(actual[6], 0);
+            if index == 3 {
+                assert_eq!(actual[36], 0);
+                assert_eq!(actual[65], 0);
             }
         }
     }

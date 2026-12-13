@@ -69,6 +69,9 @@ impl AraRunner {
     }
 }
 impl Dut for Ara {
+    const LINKER_NAME: &'static str = "ara.ld";
+    const NATIVE_PERF: bool = true;
+    const COVERAGE_ENV: Option<&'static str> = Some("ARA_COVERAGE_FILE");
     const PUTC: u64 = 0xc000_0000;
     fn backend(&self) -> Backend {
         Backend::Ara

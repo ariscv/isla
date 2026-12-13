@@ -18,9 +18,15 @@ fn ibex_requires_separate_serial_and_simulator_evidence() {
         }
         let mut command = Command::new("printf");
         command.args(["%s\n", &stdout]);
-        let (outcome, evidence, _) =
-            run_side(&mut command, &directory, &AtomicBool::new(false), Duration::from_secs(5), Backend::Ibex, false)
-                .unwrap();
+        let (outcome, evidence, _) = run_side(
+            &mut command,
+            &directory,
+            &AtomicBool::new(false),
+            Duration::from_secs(5),
+            super::super::ibex::Ibex.side(),
+            false,
+        )
+        .unwrap();
         assert_eq!(outcome, expected);
         assert_eq!(evidence["serial_log"], json!(serial));
     }
@@ -108,14 +114,20 @@ Aborting...
 }
 
 #[test]
-fn ara_skips_console_for_interrupts_failures_and_unavailable_poststate() {
+fn hardware_only_skips_console_for_interrupts_and_failures() {
     for tsi in [false, true] {
         let mut assembly = String::new();
-        write_hardware_evidence(&mut assembly, 0, true, tsi, 0, 0xc000_0000);
+        write_hardware_evidence(
+            &mut assembly,
+            &EvidenceLayout { rv32: false, float: false, memory_words: 0 },
+            true,
+            tsi,
+            0xc000_0000,
+        );
         let target = if tsi { "evidence_print" } else { "evidence_done" };
         assert!(assembly.contains(&format!("bne a0, t1, {target}\n")));
         assert!(assembly.contains(&format!("bgeu a0, t1, {target}\n")));
-        assert!(assembly.contains(&format!("bne a0, t1, evidence_trap\n\n    j {target}\n")));
+        assert!(assembly.contains("bne a0, t1, evidence_trap\n    sd s2, 16(s4)"));
         assert!(assembly.contains("evidence_trap:\n    sd s1, 16(s4)"));
     }
 }

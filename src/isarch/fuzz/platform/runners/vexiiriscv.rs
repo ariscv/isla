@@ -106,6 +106,7 @@ impl VexiiRiscv {
 }
 
 impl Dut for VexiiRiscv {
+    const SEPARATE_STDERR: bool = true;
     const ATOMICS: bool = true;
     const LINKER_NAME: &'static str = "vexiiriscv.ld";
     const PUTC: u64 = PUTC;

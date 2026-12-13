@@ -36,6 +36,10 @@ impl RegisteredRunner for VexRiscvRunner {
 }
 
 impl Dut for VexRiscv {
+    const LINKER_NAME: &'static str = "rv32.ld";
+    const XLEN: usize = 32;
+    const PUTC: u64 = 0xf00fff00;
+    const SPIKE_PRIV: Option<&'static str> = Some("m");
     fn backend(&self) -> Backend {
         Backend::VexRiscv
     }
@@ -60,7 +64,7 @@ impl Dut for VexRiscv {
     }
 
     fn exit(&self) -> String {
-        serial_exit(0xf00fff00, 32, 0)
+        serial_exit(Self::PUTC as u32, 32, 0)
     }
     fn prepare(&self, _: &mut Command, directory: &Path, stop: &AtomicBool) -> Result<(), String> {
         let mut objcopy = Command::new(&self.objcopy);

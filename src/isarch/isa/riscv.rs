@@ -79,6 +79,9 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             reserved: [toml::Value; 2],
             payload_addr: Option<toml::Value>,
             m_trap_mstatus_set_mask: Option<toml::Value>,
+            mstatus_clear_mask: Option<toml::Value>,
+            #[serde(default)]
+            menvcfg_reset_zero: bool,
             leaf_ppn_bits: Option<u32>,
             vlen_bits: Option<u32>,
             pmp_address_bits: Option<u8>,
@@ -100,15 +103,17 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             .as_ref()
             .map(|address| parse_u64_value(address, "platform.harness.payload_addr"))
             .transpose()?;
-        let m_trap_mstatus_set_mask = harness
-            .m_trap_mstatus_set_mask
-            .as_ref()
-            .map(|mask| parse_u64_value(mask, "platform.harness.m_trap_mstatus_set_mask"))
-            .transpose()?
-            .unwrap_or(0);
-        if m_trap_mstatus_set_mask > u64::MAX >> (64 - XLEN) {
-            return Err("platform.harness.m_trap_mstatus_set_mask 超出 XLEN".into());
-        }
+        let status_mask = |value: Option<&toml::Value>, name: &str| {
+            let mask = value.map(|v| parse_u64_value(v, name)).transpose()?.unwrap_or(0);
+            if mask > u64::MAX >> (64 - XLEN) {
+                return Err(format!("{name} 超出 XLEN"));
+            }
+            Ok(mask)
+        };
+        let m_trap_mstatus_set_mask =
+            status_mask(harness.m_trap_mstatus_set_mask.as_ref(), "platform.harness.m_trap_mstatus_set_mask")?;
+        let mstatus_clear_mask =
+            status_mask(harness.mstatus_clear_mask.as_ref(), "platform.harness.mstatus_clear_mask")?;
         let layout =
             Harness { reserved, payload_addr, leaf_ppn_bits: harness.leaf_ppn_bits, vlen_bits: harness.vlen_bits };
         layout.validate_payload_addr()?;
@@ -171,7 +176,7 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
                 } else {
                     entries
                 };
-                if usable_entries > entries || entries > 64 {
+                if usable_entries > entries || entries > 64 || address_bits as usize > XLEN {
                     return Err("PMP 有效条目数或槽位数超出范围".into());
                 }
                 Some(Pmp { entries, usable_entries, address_bits, grain, strict: harness.strict_pmp })
@@ -179,8 +184,8 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             None if entries == 0 => None,
             None => return Err("启用 PMP 的平台必须声明 pmp_address_bits".into()),
         };
-        if XLEN == 32 && (reserved[1] > 1 << 32 || pmp.is_some() || harness.paging.is_some()) {
-            return Err("RV32 回放要求 32 位窗口、Bare 且无 PMP".into());
+        if XLEN == 32 && (reserved[1] > 1 << 32 || harness.paging.is_some()) {
+            return Err("RV32 回放要求 32 位窗口和 Bare".into());
         }
         Ok(RiscvReplayConfig {
             xlen: XLEN,
@@ -191,6 +196,8 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             csr_init: harness.csr_init,
             writable_misa_mask,
             m_trap_mstatus_set_mask,
+            mstatus_clear_mask,
+            menvcfg_reset_zero: harness.menvcfg_reset_zero,
             misaligned_access,
         })
     }
@@ -202,6 +209,40 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
 }
 
 impl<const XLEN: usize> SampleCodec for RiscvIsa<XLEN> {
+    fn replay_fill_words(&self) -> &[u64] {
+        &[0, 0x5a17_c0de_1234_5678]
+    }
+
+    fn replay_patch_counter(&self) -> &'static str {
+        "fcsr_patched"
+    }
+
+    fn align_replay_registers(
+        &self,
+        pre_registers: &mut BTreeMap<String, serde_json::Value>,
+        isa_state: &mut BTreeMap<String, String>,
+        parent: &Sample,
+    ) -> bool {
+        let mut patched = false;
+        for name in ["fcsr", "$encoding", "PC", "nextPC"] {
+            if let Some(value) = parent.pre_registers.get(name) {
+                let actual = pre_registers.entry(name.into()).or_insert_with(|| {
+                    patched |= name == "fcsr";
+                    value.clone()
+                });
+                assert_eq!(actual, value, "历史输入的 {name} 与父样本不同");
+            }
+            if let Some(value) = parent.isa_state.get(name) {
+                let actual = isa_state.entry(name.into()).or_insert_with(|| {
+                    patched |= name == "fcsr";
+                    value.clone()
+                });
+                assert_eq!(actual, value, "历史展示值的 {name} 与父样本不同");
+            }
+        }
+        patched
+    }
+
     fn corpus_fixed_lists(&self) -> &[&str] {
         &["pma_regions"]
     }
