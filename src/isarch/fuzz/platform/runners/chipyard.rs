@@ -80,8 +80,15 @@ impl RegisteredRunner for ChipyardRunner {
 
 impl PlatformRunner for ChipyardRunner {
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
-        if !matches!(case.riscv().satp >> 60, 0 | 8) {
+        let sys = case.riscv();
+        if !matches!(sys.satp >> 60, 0 | 8) {
             return Err(CaseGenerationError::UnobservableState("Chipyard 仅支持 Bare 与 Sv39".into()));
+        }
+        if sys.status & 0x7fff_ffff_ff81_8655 != 0x0000_000a_0000_0000
+            || sys.status >> 63 != u64::from(sys.status & 0x6000 == 0x6000)
+            || sys.status & 0x1800 == 0x1000
+        {
+            return Err(CaseGenerationError::UnobservableState("Chipyard 无法重放该 mstatus".into()));
         }
         let harness = riscv::prepare(case, self.entry_mode, None, true)?;
         Ok(spike::prepare_case(case, harness, ExitProtocol::Tsi))

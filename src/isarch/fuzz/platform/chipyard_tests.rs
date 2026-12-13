@@ -356,6 +356,32 @@ fn misa_writeback_uses_the_value_before_restoring_extensions() {
 }
 
 #[test]
+fn chipyard_rejects_unimplementable_mstatus_bits_and_mismatched_sd() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    for bad in [
+        0x0000_000a_9100_2000u64, // 未实现保留位/WPRI 位
+        0x0000_000a_0000_6000u64, // FS=Dirty 但 SD=0
+        0x8000_000a_0000_2000u64, // FS=Initial 但 SD=1
+        0x0000_000a_0000_1000u64, // MPP=2 保留特权级
+    ] {
+        let mut sample = addi();
+        sample.pre_registers.insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{bad:064b}")}}}));
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert_eq!(
+            platform.runner.emit_case(&case).err(),
+            Some(CaseGenerationError::UnobservableState("Chipyard 无法重放该 mstatus".into())),
+            "{bad:#x}"
+        );
+    }
+    for good in [0x0000_000a_0000_2000u64, 0x8000_000a_0000_6000u64] {
+        let mut sample = addi();
+        sample.pre_registers.insert("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{good:064b}")}}}));
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert!(platform.runner.emit_case(&case).is_ok(), "{good:#x}");
+    }
+}
+
+#[test]
 fn blank_pmp_allows_user_arithmetic_branches_and_jump_landing() {
     let mut compressed = user_instruction(0x0185, "c.addi x3, 1");
     compressed.pre_registers.insert("x3".into(), json!({"bits":format!("{:064b}",41)}));
