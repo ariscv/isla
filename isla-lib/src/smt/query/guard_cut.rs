@@ -326,6 +326,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         // 只有提取假设核需要 Z3 的原生接口。核内各守卫的反证仍由所选后端执行。
         let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
         let mut cost = 0usize;
+        // 撤回只改变假设核。局部反证只用原式前提，图中同一守卫的结论仍成立。
+        // 形状编号依赖本轮的公共输入划分，不能带到下一个核。
+        let mut proved_guards = ahash::AHashSet::new();
         'cores: loop {
             if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
                 break;
@@ -359,6 +362,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             let mut shapes = ahash::AHashMap::new();
             let mut proven = ahash::AHashSet::new();
             for i in required {
+                if proved_guards.contains(&i) {
+                    continue;
+                }
                 let used = reachable(&nodes, std::iter::once(i))?;
                 let separate = supported(&nodes, (0..nodes.len()).map(|j| general[j] || !used[j]).collect(), free)?;
                 let mut facts: Vec<_> =
@@ -372,6 +378,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 premises.sort_unstable();
                 let key = (ids[i], premises);
                 if proven.contains(&key) {
+                    proved_guards.insert(i);
                     continue;
                 }
                 cost = cost.saturating_add(comparisons.iter().filter(|&&j| active[j]).count());
@@ -382,6 +389,12 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 let opposite = owned(nodes[i].term).mk_not();
                 terms.push(opposite.z3_ast);
                 let premise = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
+                #[cfg(test)]
+                TEST_LOCAL_GUARDS.with_borrow_mut(|guards| {
+                    if let Some(guards) = guards {
+                        guards.push(nodes[i].term);
+                    }
+                });
                 if query(premise.z3_ast)?.1 != Z3_L_FALSE {
                     // 反例只说明当前局部前提不足。撤回这一项正假设，不把它的否定加入公式。
                     // 核外仍有候选时才重新取核，全部尝试共享同一比较预算和查询截止时间。
@@ -394,6 +407,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                     continue 'cores;
                 }
                 proven.insert(key);
+                proved_guards.insert(i);
             }
             return Ok(true);
         }
@@ -546,13 +560,41 @@ unsafe fn paired_guards<'ctx, B: BV>(
     let ctx = solver.ctx;
     let z3 = ctx.z3_ctx;
     let owned = |term| witness_shadow::owned_ast(ctx, term);
+    // 原式的布尔放宽已矛盾时，无需分组或构造任何等价假设。后续子句沿用同一套命题。
+    let mut bindings = Vec::new();
+    abstract_predicates(ctx, fragment, nodes, &mut bindings)?;
+    let relaxed = owned(nodes.last().unwrap().term).substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+    let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
+    match probe.check_probe(SmtOperation::CheckSat, info, &[])? {
+        Z3_L_FALSE => return Ok(true),
+        Z3_L_TRUE => (),
+        _ => return Ok(false),
+    }
+    let deadline = z3_timeout::query_deadline();
+    let check_running = || {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline.until {
+                return Err(z3_timeout::probe_error(
+                    SmtOperation::CheckSat,
+                    info,
+                    z3,
+                    probe.z3_solver,
+                    &[],
+                    deadline.started.elapsed(),
+                    Z3TimeoutError::Interrupted(deadline.limit),
+                ));
+            }
+        }
+        Ok(())
+    };
     let mut inputs = vec![Vec::new(); nodes.len()];
     let mut groups = ahash::AHashMap::new();
     let mut members: Vec<Vec<usize>> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        check_running()?;
         if n.below_guard {
             continue;
         }
@@ -572,13 +614,27 @@ unsafe fn paired_guards<'ctx, B: BV>(
             members[group].push(i);
         }
     }
+    // 先按同组候选数计入所有配对尝试（包括最终没有共享子项的对）。
+    // 每对至多产生一条引理和一条子句，总尝试数不超过原式的 DAG 节点数。
+    let mut remaining = fragment.nodes;
+    for indices in &members {
+        check_running()?;
+        if indices.iter().any(|&i| nodes[i].guard) {
+            let pairs = indices.len().saturating_mul(indices.len() - 1) / 2;
+            let Some(rest) = remaining.checked_sub(pairs) else {
+                return Ok(false);
+            };
+            remaining = rest;
+        }
+    }
+    if remaining == fragment.nodes {
+        return Ok(false);
+    }
     // 共用输入涉及的组越少，越能区分同一合取中的前驱。可见性不影响前驱下的等价关系。
     // 排除本组以免把待证明的等式一侧选作前驱。选择只用于猜测，每条核内蕴含都须反证。
     let mut counts = vec![0usize; nodes.len()];
     for symbols in groups.keys() {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        check_running()?;
         for &sym in symbols {
             counts[sym] += 1;
         }
@@ -586,9 +642,7 @@ unsafe fn paired_guards<'ctx, B: BV>(
     let mut predecessors = vec![None; members.len()];
     let mut scores = vec![usize::MAX; members.len()];
     for n in nodes.iter().filter(|n| n.kind == decl_kind::AND) {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        check_running()?;
         for &j in &n.args {
             if nodes[j].kind != decl_kind::NOT {
                 continue;
@@ -599,9 +653,7 @@ unsafe fn paired_guards<'ctx, B: BV>(
             }
             let group = groups[&inputs[i]];
             for &p in &n.args {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
+                check_running()?;
                 if !nodes[p].guard || inputs[p] == inputs[i] {
                     continue;
                 }
@@ -617,14 +669,13 @@ unsafe fn paired_guards<'ctx, B: BV>(
     let mut lemmas = Vec::new();
     let mut pairs = Vec::new();
     for (group, indices) in members.iter().enumerate() {
+        check_running()?;
         if !indices.iter().any(|&i| nodes[i].guard) {
             continue;
         }
         for (k, &i) in indices.iter().enumerate() {
             for &j in &indices[..k] {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
+                check_running()?;
                 if !nodes[i].args.iter().any(|x| nodes[j].args.contains(x)) {
                     continue;
                 }
@@ -634,6 +685,8 @@ unsafe fn paired_guards<'ctx, B: BV>(
                     Some(p) => owned(nodes[p].term).mk_not().mk_or(&eq),
                     None => eq,
                 };
+                #[cfg(test)]
+                TEST_PAIRED_LEMMAS.set(TEST_PAIRED_LEMMAS.get() + 1);
                 pairs.push((i, j, condition));
                 lemmas.push(lemma);
             }
@@ -642,22 +695,23 @@ unsafe fn paired_guards<'ctx, B: BV>(
     if pairs.is_empty() {
         return Ok(false);
     }
-    let mut bindings = Vec::new();
-    abstract_predicates(ctx, fragment, nodes, &mut bindings)?;
-    let mut terms = vec![nodes.last().unwrap().term];
-    let mut assumptions = Vec::new();
-    let mut clauses = Vec::new();
+    let mut assumptions = Vec::with_capacity(lemmas.len());
+    let mut terms = Vec::with_capacity(lemmas.len());
+    let mut clauses = Vec::with_capacity(lemmas.len());
     for lemma in &lemmas {
+        check_running()?;
         let atom = owned(fragment.fresh_const(z3, Z3_mk_bool_sort(z3))?);
         let clause = atom.mk_not().mk_or(lemma);
         assumptions.push(atom.z3_ast);
         terms.push(clause.z3_ast);
         clauses.push(clause);
     }
+    check_running()?;
     let relaxed = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()))
         .substitute_bindings(&bindings)
         .ok_or(SmtError::ProgramStopped)?;
-    let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
+    check_running()?;
+    Z3_solver_assert(z3, probe.z3_solver, relaxed.z3_ast);
     if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
         return Ok(false);
     }

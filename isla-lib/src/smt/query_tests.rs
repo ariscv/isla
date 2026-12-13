@@ -681,8 +681,8 @@ fn shared_field_choice_requires_a_complete_witness() {
         if conflict {
             assert!(matches!(result, Some(query::FlatQuery::ProvenUnsat)));
             assert!(!solver.has_stashed_model());
-            // 同用途等值试片、布尔核和一个守卫等价证明，不再运行额外的位域试片。
-            assert_eq!(z3_timeout::test_query_count() - before, 3);
+            // 等值试片、无引理布尔检查、带等价假设的取核和一次等价证明，之后无需再试位域。
+            assert_eq!(z3_timeout::test_query_count() - before, 4);
             continue;
         }
         if reject {
