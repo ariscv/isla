@@ -106,7 +106,7 @@ fn csr_sample(word: u32, instruction: &str, privilege: &str, rd: u64) -> Sample 
             "$encoding":{"bits":format!("{word:032b}")},
             "PC":{"bits":format!("{:064b}",0x80001000u64)},
             "nextPC":{"bits":format!("{:064b}",0x80001004u64)},
-            "mstatus":{"struct":{"bits":{"bits":format!("{:064b}",0xa00006000u64)}}},
+            "mstatus":{"struct":{"bits":{"bits":format!("{:064b}",0x8000_000a_0000_6000u64)}}},
             "cur_privilege":{"enum":privilege},
             "scounteren":{"bits":format!("{:064b}",7)}, "mcounteren":{"bits":format!("{:064b}",7)},
             "senvcfg":{"bits":format!("{:064b}",1)}, "mcountinhibit":{"bits":format!("{:064b}",1)},
@@ -166,7 +166,7 @@ fn csr_计数器权限按载荷特权级初始化() {
 fn csr_测试桩拒绝非确定控制寄存器() {
     let platform = Platform::from_config(config("boom"), &CliOverrides::default()).unwrap();
     for (name, word, instruction, value) in [
-        ("mstatus", 0x300091f3, "csrrw x3, mstatus, x1", 0xa00006000u64),
+        ("mstatus", 0x300091f3, "csrrw x3, mstatus, x1", 0x8000_000a_0000_6000u64),
         ("mie", 0x304091f3, "csrrw x3, mie, x1", 0),
         ("medeleg", 0x302091f3, "csrrw x3, medeleg, x1", 0),
         ("mideleg", 0x303091f3, "csrrw x3, mideleg, x1", 0),

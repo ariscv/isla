@@ -152,10 +152,8 @@ impl Session {
                 "validity":"当前模型语义重新确认；来源哈希仅记录，不作为门槛"
             }),
         );
-        if let Some(difftest::Selection { platform, workers }) = &options.difftest {
-            let mut manifest = platform.manifest().clone();
-            manifest["workers"] = serde_json::json!(workers);
-            io::write_json(&options.output.join("run-manifest.json"), &manifest);
+        if let Some(selection) = &options.difftest {
+            io::write_json(&options.output.join("run-manifest.json"), &selection.manifest());
         }
         Ok(Self { options, corpus, campaign_lock, campaign_source })
     }

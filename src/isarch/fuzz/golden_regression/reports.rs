@@ -256,11 +256,16 @@ fn golden_difftest_oracle_and_reports_exact() {
     assert_eq!(findings[4]["group_key"], key);
     assert_eq!(
         json!(summary),
-        json!({"executed":8,"agree":1,"mismatch":5,"filtered":2,"duplicate_unknown":1,
+        json!({"attempts":8,"executed":6,"agree":1,"mismatch":5,"filtered":2,"duplicate_unknown":1,
         "allowed_mismatches":1,"known_bugs":2,"new_disagreements":1,"infrastructure_failures":1,"unreplayable":1,"cancelled":0,
         "rule_counts":{"R-XS-001":2,"R-DIFF-001":1}})
     );
 
+    let feedback: Value = read_json(&path.join("feedback-summary.json"));
+    assert_eq!(feedback["attempts"], 8);
+    assert_eq!(feedback["completed_samples"], 6);
+    assert_eq!(feedback["rounds"], 6);
+    assert_eq!(feedback["stalled"], 1);
     let stats: Value = read_json(&path.join("statistics.json"));
     let expected_stats = json!({"total":8,"accepted":8,"stay":0,"jump":0,"new":0,"unaccepted":0,
         "stay_ratio":0.0,"jump_ratio":0.0,"total_classes":1,"hit_classes":1,"unhit_classes":0,"hit_ratio":1.0});

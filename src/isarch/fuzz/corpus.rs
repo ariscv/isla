@@ -269,6 +269,10 @@ impl Directory {
 
 /// 已认证前态的轻量键。样本编号、类号和可重新判定的后态不参与去重。
 pub(super) fn input_key(sample: &Sample) -> u128 {
+    input_key_on_path(sample, sample.path_signature)
+}
+
+pub(super) fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
     fn hash_value(value: &Value, hash: &mut impl Hasher) {
         std::mem::discriminant(value).hash(hash);
         match value {
@@ -301,7 +305,7 @@ pub(super) fn input_key(sample: &Sample) -> u128 {
         use std::hash::BuildHasher;
         let mut hash = state.build_hasher();
         sample.clause_id.hash(&mut hash);
-        sample.path_signature.hash(&mut hash);
+        signature.hash(&mut hash);
         for (name, value) in &sample.pre_registers {
             name.hash(&mut hash);
             hash_value(value, &mut hash);

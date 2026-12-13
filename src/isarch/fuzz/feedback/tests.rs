@@ -222,14 +222,14 @@ fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
 }
 
 #[test]
-fn extract_skips_reserved_satp_mode() {
+fn extract_reserved_satp_records_only_non_paging_semantics() {
     let identity = Feature::example("reserved-satp", "").identity;
     let sample = sample(1, 0x8000_0000, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
 
     let feature = extract(&sample, &identity, &Riscv64Isa::new());
 
-    assert_eq!(feature.potential, 0);
-    assert!(feature.buckets.is_empty());
+    assert!(feature.buckets.contains("cause:13"));
+    assert!(feature.buckets.contains("access:aligned"));
 }
 
 fn set_scalar_instruction(sample: &mut Sample, store: bool) {
@@ -261,14 +261,13 @@ fn extract_keeps_pte_buckets_for_unaligned_lw() {
 }
 
 #[test]
-fn extract_misaligned_fault_without_root_pte_is_empty() {
+fn extract_misaligned_fault_without_root_pte_records_cause() {
     let identity = Feature::example("misaligned", "").identity;
     for (access, exception) in [(false, "E_Load_Addr_Align"), (true, "E_SAMO_Addr_Align")] {
         let mut sample = sample(8, 0x8000_0000, &[], Some(exception));
         set_scalar_instruction(&mut sample, access);
         let feature = extract(&sample, &identity, &Riscv64Isa::new());
-        assert_eq!(feature.potential, 0, "{access:?}");
-        assert!(feature.buckets.is_empty(), "{access:?}");
+        assert!(feature.buckets.contains(if access { "cause:6" } else { "cause:4" }));
     }
 }
 
@@ -373,4 +372,83 @@ fn unified_selection_counts_only_new_coverage() {
     let mut metrics = PerfMetrics::default();
     assert_eq!(metrics.record(&perf), 0);
     assert_eq!(metrics.snapshot()["counters"]["cycles"], 3);
+}
+
+#[test]
+fn semantic_integer_boundaries_drive_novelty_and_score() {
+    use crate::isarch::isa::riscv::Riscv32Isa;
+    let mut input = sample(0, 0, &[], None);
+    input.pre_registers = BTreeMap::from([
+        ("$encoding".into(), bits(0x00108113, 32)),
+        ("x1".into(), bits(0, 32)),
+        ("cur_privilege".into(), json!({"enum":"Machine"})),
+    ]);
+    input.post_registers.insert("x2".into(), bits(1, 32));
+    let identity = Feature::example("rv32", "").identity;
+    let mut model = ModelCoverage::default();
+    let isa = Riscv32Isa::new();
+    let initial = extract(&input, &identity, &isa);
+    assert_eq!(initial.potential, 30);
+    assert_eq!(model.record(&initial), 4);
+    assert_eq!(model.score(&identity, false, false), 4.466666666666667);
+    for (value, bucket) in [
+        (0xffffffff, "ones"),
+        (0x80000000, "min"),
+        (0x7fffffff, "max"),
+        (8, "pow2"),
+        (7, "positive"),
+        (0xfffffffd, "negative"),
+    ] {
+        input.pre_registers.insert("x1".into(), bits(value, 32));
+        let feature = extract(&input, &identity, &isa);
+        assert!(feature.buckets.contains(&format!("pre.x1:{bucket}")));
+        assert_eq!(model.record(&feature), 1);
+        assert_eq!(model.record(&feature), 0);
+    }
+    assert_eq!(model.score(&identity, false, false), 3.6666666666666665);
+}
+
+#[test]
+fn semantic_float_vector_csr_and_control_flow() {
+    let mut input = sample(0, 0, &[], None);
+    input.pre_registers = BTreeMap::from([
+        ("$encoding".into(), bits(0x300110f3, 32)),
+        ("PC".into(), bits(0x1000, 64)),
+        ("f1".into(), bits(0x7ff8000000000000, 64)),
+        ("f2".into(), bits(0xffff_ffff_7f80_0000, 64)),
+        ("fcsr".into(), bits(0x61, 32)),
+        ("vtype".into(), bits(0x12, 64)),
+        ("vstart".into(), bits(1, 64)),
+        ("vl".into(), bits(4, 64)),
+    ]);
+    input.post_registers.insert("nextPC".into(), bits(0xffc, 64));
+    input.post_registers.insert("f3".into(), bits(1, 64));
+    let feature = Riscv64Isa::new().extract_coverage(&input);
+    for bucket in [
+        "csr:0x300",
+        "pc:backward",
+        "pre.f1:nan",
+        "pre.f2:infinite",
+        "post.f3:subnormal",
+        "pre.frm:3",
+        "pre.fflags:1",
+        "pre.sew:32",
+        "pre.lmul:2",
+        "pre.vstart:one",
+        "pre.vl:pow2",
+    ] {
+        assert!(feature.buckets.contains(bucket), "{bucket}");
+    }
+}
+
+#[test]
+fn bare_and_machine_access_without_walk_have_address_feedback() {
+    for (mode, privilege) in [(0, "User"), (8, "Machine")] {
+        let mut input = sample(mode, 0x80000fff, &[(0x80000fff, 0)], None);
+        input.pre_registers.insert("cur_privilege".into(), json!({"enum":privilege}));
+        let feature = Riscv64Isa::new().extract_coverage(&input);
+        assert!(feature.buckets.contains("access:cross_page"));
+        assert!(feature.buckets.contains("address:positive"));
+        assert!(feature.buckets.contains("memory:zero"));
+    }
 }

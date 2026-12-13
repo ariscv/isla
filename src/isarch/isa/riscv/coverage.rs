@@ -1,8 +1,8 @@
-//! 按实际页表遍历提取 RISC-V 覆盖桶。
+//! 按实际页表遍历或指令操作数、结局提取 RISC-V 覆盖桶。
 use super::{
     sample::{
-        bits, decode_trap, effective_data_privilege, instruction_encoding, is_canonical, memory, privilege,
-        pte_address, pte_ppn, read_word, scalar_access, ScalarAccess,
+        bits, csr_value, decode_trap, effective_data_privilege, instruction_csr, instruction_encoding, is_canonical,
+        memory, privilege, pte_address, pte_ppn, read_word, register_index, scalar_access, ScalarAccess, CSR_REGISTERS,
     },
     Privilege, RiscvPte, RiscvReplayConfig, ValueCoverage,
 };
@@ -40,6 +40,159 @@ fn ppn_bucket(
     (buckets.iter().find(|(_, matches)| *matches).unwrap().0, buckets.len())
 }
 
+fn integer_bucket(value: u64, width: usize) -> &'static str {
+    let sign = 1u64 << (width - 1);
+    match value {
+        0 => "zero",
+        1 => "one",
+        v if v == u64::MAX >> (64 - width) => "ones",
+        v if v == sign => "min",
+        v if v == sign - 1 => "max",
+        v if v.is_power_of_two() => "pow2",
+        v if v & sign != 0 => "negative",
+        _ => "positive",
+    }
+}
+
+fn semantic_coverage(
+    sample: &Sample,
+    xlen: usize,
+    encoding: Option<&[u8]>,
+    access: Option<ScalarAccess>,
+) -> ValueCoverage {
+    use isla_lib::executor::samples::Terminal;
+    let mut feature = ValueCoverage::default();
+    let mut add = |bucket: String, domain: usize| {
+        feature.buckets.insert(bucket);
+        feature.potential += domain;
+    };
+    let pre = &sample.pre_registers;
+    if let Some(privilege) = pre.get("cur_privilege") {
+        add(format!("privilege:{}", privilege["enum"].as_str().expect("特权级必须为具体枚举值")), 3);
+    }
+    match (&sample.terminal, sample.result["ctor"].as_str()) {
+        (Terminal::ExecutionError { .. }, _) => panic!("执行错误不能成为认证样本"),
+        (Terminal::SailException { .. }, _) => add("terminal:sail_exception".into(), 2),
+        (Terminal::Normal, None) => add("terminal:normal".into(), 2),
+        // 正常返回、等待、四种陷入请求、四种扩展检查失败和 Sail 异常。
+        (Terminal::Normal, Some(outcome)) => add(format!("outcome:{outcome}"), 11),
+    }
+    if let Some((cause, _)) = decode_trap(&sample.result, xlen).expect("认证样本异常码无效") {
+        add(format!("cause:{cause}"), 24);
+    }
+    if let Some((csr, _)) = encoding.and_then(instruction_csr) {
+        add(format!("csr:{csr:#05x}"), 4096);
+    }
+    if let (Some(pc), Some(next), Some(bytes)) = (pre.get("PC"), sample.post_registers.get("nextPC"), encoding) {
+        if !sample.checks.nondeterministic_registers.contains("nextPC") {
+            let delta = bits(next, xlen).unwrap().wrapping_sub(bits(pc, xlen).unwrap()) & (u64::MAX >> (64 - xlen));
+            let direction = match delta {
+                0 => "self",
+                n if n == bytes.len() as u64 => "sequential",
+                n if n >> (xlen - 1) != 0 => "backward",
+                _ => "forward",
+            };
+            add(format!("pc:{direction}"), 4);
+        }
+    }
+    // 从模型实际提供的操作数取值，跳过未写回或无确定值的后态。
+    for (phase, registers) in [("pre", pre), ("post", &sample.post_registers)] {
+        for (name, value) in registers {
+            if phase == "post"
+                && (sample.checks.nondeterministic_registers.contains(name)
+                    || sample.checks.preserved_registers.contains(name))
+            {
+                continue;
+            }
+            let numbered = |prefix| register_index(name, prefix).is_some();
+            match name.as_str() {
+                "vl" | "vstart" => {
+                    add(format!("{phase}.{name}:{}", integer_bucket(csr_value(value).unwrap(), xlen)), 8)
+                }
+                "vtype" => {
+                    let vtype = csr_value(value).unwrap();
+                    add(format!("{phase}.sew:{}", 8 << ((vtype >> 3) & 7)), 8);
+                    add(format!("{phase}.lmul:{}", vtype & 7), 8);
+                }
+                "fcsr" => {
+                    let fcsr = csr_value(value).unwrap();
+                    add(format!("{phase}.frm:{}", (fcsr >> 5) & 7), 8);
+                    add(format!("{phase}.fflags:{}", fcsr & 31), 32);
+                }
+                "frm" | "fflags" => {
+                    add(format!("{phase}.{name}:{}", csr_value(value).unwrap()), if name == "frm" { 8 } else { 32 })
+                }
+                _ if numbered("x") => {
+                    add(format!("{phase}.{name}:{}", integer_bucket(bits(value, xlen).unwrap(), xlen)), 8)
+                }
+                _ if numbered("f") => {
+                    let raw = csr_value(value).unwrap();
+                    let class = if value["bits"].as_str().unwrap().len() == 32 || raw >> 32 == 0xffff_ffff {
+                        f32::from_bits(raw as u32).classify()
+                    } else {
+                        f64::from_bits(raw).classify()
+                    };
+                    add(format!("{phase}.{name}:{class:?}").to_ascii_lowercase(), 5);
+                }
+                _ if numbered("v") || numbered("vr") => {
+                    let text = value["bits"].as_str().expect("向量寄存器必须为具体位串");
+                    let ones = text.bytes().filter(|b| *b == b'1').count();
+                    let density = match ones {
+                        0 => "zero",
+                        1 => "one_hot",
+                        n if n == text.len() => "ones",
+                        n if n * 2 < text.len() => "sparse",
+                        _ => "dense",
+                    };
+                    add(format!("{phase}.{name}:{density}"), 5);
+                }
+                _ if CSR_REGISTERS.iter().any(|(csr, _)| name == csr) => {
+                    let raw = csr_value(value).unwrap();
+                    add(format!("{phase}.{name}:{}", integer_bucket(raw, xlen)), 8);
+                    if name == "mstatus" {
+                        add(format!("{phase}.mpp:{}", (raw >> 11) & 3), 4);
+                        add(format!("{phase}.mprv:{}", (raw >> 17) & 1), 2);
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    if let Some(fields) = pre.get("$instruction").and_then(|v| v["value"]["struct"].as_object()) {
+        for (name, field) in fields {
+            if let Some(text) = field["bits"].as_str().filter(|s| (1..=64).contains(&s.len())) {
+                let width = text.len();
+                add(
+                    format!("operand.{name}:{}", integer_bucket(bits(field, width).unwrap(), width)),
+                    1usize << width.min(3),
+                );
+            }
+        }
+    }
+    if let Some(access) = access {
+        let alignment = if access.page_segments(true).nth(1).is_some() {
+            "cross_page"
+        } else if access.va % access.width == 0 {
+            "aligned"
+        } else {
+            "unaligned"
+        };
+        add(format!("access:{alignment}"), 3);
+        add(format!("address:{}", integer_bucket(access.va, xlen)), 8);
+    }
+    if !sample.pre_memory.is_empty() {
+        feature.potential += 8;
+        let mut seen = BTreeSet::new();
+        for byte in sample.pre_memory.iter().filter_map(|cell| cell.value) {
+            if seen.insert(integer_bucket(byte.into(), 8)) && seen.len() == 8 {
+                break;
+            }
+        }
+        feature.buckets.extend(seen.into_iter().map(|bucket| format!("memory:{bucket}")));
+    }
+    feature
+}
+
 pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>, xlen: usize) -> ValueCoverage {
     const FIELDS: [(&str, u32, u32); 13] = [
         ("V", 0, 1),
@@ -58,29 +211,17 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>, xle
     ];
     let mut feature = ValueCoverage::default();
     let pre = &sample.pre_registers;
-    let access = match instruction_encoding(sample) {
-        Ok(bytes) => scalar_access(&bytes, pre, xlen).expect("认证样本的标量访存前态不完整"),
-        Err(_)
-            if pre
-                .get("$instruction")
-                .is_some_and(|value| matches!(value["ctor"].as_str(), Some("LOAD" | "STORE"))) =>
-        {
-            return feature
-        }
-        Err(_) => None,
+    let encoding = pre.get("$encoding").map(|_| instruction_encoding(sample).expect("认证机器码无效"));
+    let access =
+        encoding.as_deref().and_then(|bytes| scalar_access(bytes, pre, xlen).expect("认证样本的标量访存前态不完整"));
+    let entries = if xlen == 64 && access.is_some() {
+        walked_ptes(sample, platform, access).expect("认证样本的页表足迹无效")
+    } else {
+        Vec::new()
     };
-    if access.is_none() || xlen == 32 {
-        if let Some(privilege) = pre.get("cur_privilege") {
-            let privilege = privilege["enum"].as_str().expect("特权级必须为具体枚举值");
-            feature.buckets.insert(format!("privilege:{privilege}"));
-        }
-        if let Some(outcome) = sample.result["ctor"].as_str() {
-            feature.buckets.insert(format!("outcome:{outcome}"));
-        }
-        return feature;
-    }
-    let entries = walked_ptes(sample, platform, access).expect("认证样本的页表足迹无效");
-    let Some(first) = entries.first() else { return feature };
+    let Some(first) = entries.first() else {
+        return semantic_coverage(sample, xlen, encoding.as_deref(), access);
+    };
     let root = first.table;
     let mut potential_levels = BTreeSet::new();
     for &WalkedPte { level, value, ppn, .. } in &entries {

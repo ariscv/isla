@@ -24,6 +24,7 @@ struct RulePaths {
 
 #[derive(Debug, Default, Serialize)]
 pub struct RulesConfig {
+    pub known_bug_policy: KnownBugPolicy,
     pub allowed_mismatches: Vec<Value>,
     pub known_bugs: Vec<Value>,
     pub allowed_mismatches_path: Option<PathBuf>,
@@ -97,6 +98,7 @@ impl PlatformConfig {
         let allowed_mismatches_path = rules.allowed_mismatches.map(|path| directory.join(path));
         let known_bugs_path = rules.known_bugs.map(|path| directory.join(path));
         let rules = RulesConfig {
+            known_bug_policy: KnownBugPolicy::default(),
             allowed_mismatches: read_rules(allowed_mismatches_path.as_deref())?,
             known_bugs: read_rules(known_bugs_path.as_deref())?,
             allowed_mismatches_path,
@@ -106,6 +108,7 @@ impl PlatformConfig {
     }
 
     pub(super) fn with_overrides(mut self, overrides: &CliOverrides) -> Result<Self, String> {
+        self.rules.known_bug_policy = overrides.known_bug_policy;
         if let Some(path) = &overrides.allowed_mismatches {
             let path = std::path::absolute(path).map_err(|error| error.to_string())?;
             self.rules.allowed_mismatches.extend(read_rules(Some(&path))?);

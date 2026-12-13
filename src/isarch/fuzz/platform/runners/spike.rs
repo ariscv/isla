@@ -373,7 +373,7 @@ pub(super) fn execute_pair(
         )
     };
     let observation = run().unwrap_or_else(|reason| worker_error(config, sample, case, reason));
-    ExecutionResult { submit_index: request.submit_index, observation, coverage_file, perf_counters }
+    ExecutionResult { coverage_file, perf_counters, ..ExecutionResult::new(request.submit_index, observation) }
 }
 
 pub struct SpikeRunner<D> {

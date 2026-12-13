@@ -89,6 +89,7 @@ impl Feature {
 
 pub fn extract(sample: &Sample, identity: &ClassIdentity, isa: &dyn FeedbackExtractor) -> Feature {
     let coverage = isa.extract_coverage(sample);
+    assert!(coverage.potential > 0 && !coverage.buckets.is_empty(), "认证样本缺少语义覆盖域");
     Feature { identity: identity.clone(), buckets: coverage.buckets, potential: coverage.potential }
 }
 
@@ -113,8 +114,9 @@ impl ModelCoverage {
 
     pub(super) fn score(&self, identity: &ClassIdentity, known: bool, unknown: bool) -> f64 {
         let Some(state) = self.classes.get(identity) else { return 1.0 };
+        assert!(state.potential > 0, "参与调度的守卫类缺少语义覆盖域");
         let remaining = state.potential.saturating_sub(state.buckets.len());
-        let coverage = 1.0 + 4.0 * remaining as f64 / state.potential.max(1) as f64;
+        let coverage = 1.0 + 4.0 * remaining as f64 / state.potential as f64;
         if known && !unknown && self.round >= state.last_new_round + 2 {
             coverage / 8.0
         } else {

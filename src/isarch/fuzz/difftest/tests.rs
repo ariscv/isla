@@ -132,6 +132,7 @@ fn pure_model_records_a_non_memory_sample_without_platform_lowering() {
     let mut parent = super::super::tests::example_sample();
     parent.sample_id = 0;
     parent.clause_id = "MRET".into();
+    parent.pre_memory.clear();
     parent.pre_registers = BTreeMap::from([
         ("$instruction".into(), json!({"ctor":"MRET","value":{"unit":true}})),
         ("cur_privilege".into(), json!({"enum":"Machine"})),
@@ -149,8 +150,57 @@ fn pure_model_records_a_non_memory_sample_without_platform_lowering() {
     );
     let row = super::super::io::read_lines::<Value>(&root.join("observations.jsonl")).next().unwrap();
     assert_eq!(row["sample_id"], 1);
-    assert_eq!(row["new_coverage"], 2);
-    assert_eq!(row["feature"]["buckets"], json!(["outcome:Illegal_Instruction", "privilege:User"]));
+    assert_eq!(row["new_coverage"], 3);
+    assert_eq!(row["feature"]["buckets"], json!(["cause:2", "outcome:Illegal_Instruction", "privilege:User"]));
     assert_eq!(super::super::io::read_lines::<Value>(&root.join("difftest-results.jsonl")).count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn invalid_attempts_do_not_consume_alu_novelty_or_rounds_across_journal_batches() {
+    use super::super::{campaign::tests::record_sample_feedback, io::read_lines};
+    let root = std::env::temp_dir().join(format!("alu-feedback-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    parent.clause_id = "ADDI".into();
+    parent.pre_memory.clear();
+    parent.result = json!({"ctor":"Retire_Success","value":{"unit":true}});
+    parent.post_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}",0x1004)}));
+    parent.post_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    parent.pre_registers.insert("$encoding".into(), json!({"bits":"00000000000100001000000100010011"}));
+    parent.pre_registers.insert("x1".into(), json!({"bits":"0".repeat(64)}));
+    let cases = (1..=65)
+        .map(|index| {
+            let mut child = parent.clone();
+            child.sample_id = index as u64;
+            child.pre_registers.insert("x1".into(), json!({"bits":"1".repeat(64)}));
+            let mut observation = mock_comparison(index, child.sample_id, "agree");
+            if index <= 63 {
+                observation.agree = false;
+                observation.status = if index % 2 == 1 {
+                    RunStatus::Unreplayable("不可回放".into())
+                } else {
+                    RunStatus::InfraError("执行中断".into())
+                };
+            }
+            (child, Some(ExecutionResult::new(index, observation)))
+        })
+        .collect();
+    record_sample_feedback(&root, &parent, cases, "model_semantic".parse().unwrap());
+    let summary = |name| -> Value { serde_json::from_reader(std::fs::File::open(root.join(name)).unwrap()).unwrap() };
+    let feedback = summary("feedback-summary.json");
+    assert_eq!(feedback["attempts"], 65);
+    assert_eq!(feedback["completed_samples"], 2);
+    assert_eq!(feedback["rounds"], 2);
+    assert_eq!(feedback["stalled"], 1);
+    assert_eq!(feedback["corpus_added"], 1);
+    let findings = summary("findings-summary.json");
+    assert_eq!(findings["unreplayable"], 32);
+    assert_eq!(findings["infrastructure_failures"], 31);
+    assert_eq!(findings["executed"], 2);
+    assert_eq!(read_lines::<Value>(&root.join("feedback-state.jsonl")).count(), 65);
+    assert_eq!(read_lines::<Value>(&root.join("corpus-added.jsonl")).next().unwrap()["sample_id"], 64);
+    assert_eq!(summary("corpus-lineage.json")["origins"][0]["children_executed"], 2);
     std::fs::remove_dir_all(root).unwrap();
 }

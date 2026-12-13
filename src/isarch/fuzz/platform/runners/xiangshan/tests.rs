@@ -328,7 +328,7 @@ fn abort_requires_dut_payload_boundary_and_an_independent_nemu_exit() {
 fn fault_rules_require_synchronous_exceptions_without_extra_check_failures() {
     use super::{DifftestObservation, RunStatus, SideObservation};
     use crate::isarch::{
-        fuzz::{options::KnownBugPolicy, platform::observation::ObservedSideOutcome},
+        fuzz::platform::{observation::ObservedSideOutcome, rules::MismatchRules},
         isa::{
             riscv::{Riscv64Isa, RiscvPte},
             ExpectedOutcome, SampleCodec,
@@ -351,8 +351,7 @@ fn fault_rules_require_synchronous_exceptions_without_extra_check_failures() {
     let expected_trap =
         |cause, tval| ExpectedOutcome::SyncTrap { cause, tval: Some(tval), partial_checks: Default::default() };
     let sync = |cause, tval| ObservedSideOutcome::SyncTrap { cause, tval, trap_priv: None, source_priv: None };
-    let rules =
-        observe::MismatchRules::new(&observe::allowed_rules(), &observe::known_bug_rules(), KnownBugPolicy::Filter);
+    let rules = MismatchRules::new(&platform.rules, observe::predicates());
     let comparison = |case: &crate::isarch::isa::GeneratedCase, dut, reference, failure: Option<&str>| {
         let mut dut = SideObservation::new("香山", dut);
         dut.failed_check = failure.map(str::to_owned);

@@ -345,6 +345,8 @@ pub fn run<B: BV>(
         generated_initial_corpus = Some((temporary_path, path, enumerations, stopped_by_class_limit, started));
         generated
     };
+    // 枚举和重认证之间的路径索引、DAG 导出单独计时。
+    let enumeration = generated_initial_corpus.as_ref().map_or(std::time::Duration::ZERO, |entry| entry.4.elapsed());
     let index_start = Instant::now();
     let mut cache_timing = cache.loaded.as_mut().map(|loaded| std::mem::take(&mut loaded.timing)).unwrap_or_default();
     cache_timing.paths = paths.len();
@@ -504,7 +506,8 @@ pub fn run<B: BV>(
         &output.join("corpus-judged.jsonl"),
         &corpus_rows.iter().map(|r| r.as_ref().unwrap()).collect::<Vec<_>>(),
     );
-    let reconfirm_seconds = started.elapsed().as_secs_f64();
+    let reconfirm = started.elapsed();
+    let reconfirm_seconds = reconfirm.as_secs_f64();
     cache.stages.record("corpus_certification", reconfirm_seconds, json!({"entries":corpus.len(),"certified":true}));
     if matches!(options.mode, Mode::Campaign) {
         cache_timing.to_campaign_seconds = cache.started.elapsed().as_secs_f64();
@@ -524,6 +527,7 @@ pub fn run<B: BV>(
             #[cfg(test)]
             &mut super::campaign::tests::NoModel,
             threads,
+            enumeration + reconfirm,
         );
         write_json(
             &output.join("timing.json"),

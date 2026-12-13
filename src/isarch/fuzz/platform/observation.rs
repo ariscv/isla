@@ -134,7 +134,7 @@ pub fn compare(
     (ComparisonScope::ThreeWay, side, side == SideStatus::Both)
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MismatchCategory {
     #[default]
@@ -177,6 +177,13 @@ pub struct DifftestObservation {
 }
 
 impl DifftestObservation {
+    pub(super) fn synchronous_causes_only(&self) -> bool {
+        [&self.dut, &self.reference].into_iter().all(|side| {
+            matches!(side.outcome, ObservedSideOutcome::SyncTrap { .. })
+                && side.failed_check.as_deref().is_none_or(|check| check == "cause")
+        })
+    }
+
     pub fn from_sides(
         sample_id: u64,
         bucket: String,

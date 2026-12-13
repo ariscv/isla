@@ -1,5 +1,7 @@
 //! 香山测试程序、ELF 出口验证与模拟器差分执行。
-use super::super::{observation::RunStatus, CliOverrides, DifftestObservation, PlatformConfig, SideObservation};
+use super::super::{
+    observation::RunStatus, CliOverrides, DifftestObservation, MismatchPredicate, PlatformConfig, SideObservation,
+};
 use super::feedback::parse_perf;
 use super::process::{run_command, ProcessOutcome};
 use super::{
@@ -30,7 +32,6 @@ pub struct XiangShanRunner {
     settings: HostSettings,
     entry_mode: EntryMode,
     files: Value,
-    mismatch_rules: observe::MismatchRules,
     dut_name: String,
     ref_name: String,
     verilator_coverage: bool,
@@ -72,14 +73,11 @@ impl XiangShanRunner {
             return Err("香山周期上限与超时秒数必须大于零".into());
         }
         let settings = HostSettings { observer, max_cycles, timeout };
-        let mut allowed = observe::allowed_rules();
-        allowed.extend(config.rules.allowed_mismatches.iter().cloned());
         Ok(Self {
             host: overrides.host.clone().unwrap_or(EmuHost::Local),
             settings,
             entry_mode,
             files: json!({"emu": config.dut.executable, "nemu": config.reference.executable}),
-            mismatch_rules: observe::MismatchRules::new(&allowed, &config.rules.known_bugs, overrides.known_bug_policy),
             dut_name: config.dut.name.clone(),
             ref_name: config.reference.name.clone(),
             verilator_coverage: config.dut.verilator_coverage,
@@ -128,6 +126,10 @@ mod tests {
 }
 
 impl PlatformRunner for XiangShanRunner {
+    fn mismatch_predicates(&self) -> Vec<MismatchPredicate> {
+        observe::predicates()
+    }
+
     fn supported_feedback(&self) -> Vec<&'static str> {
         let mut channels = vec!["dut_native_perf"];
         if self.verilator_coverage && matches!(self.host, EmuHost::Local) {
@@ -334,7 +336,7 @@ SECTIONS {{
                     }
                     .into();
                     if !observation.agree && observation.status == RunStatus::Completed {
-                        self.mismatch_rules.apply(case, &mut observation);
+                        observe::describe_walk(case, &mut observation);
                     }
                     observation
                 } else {
@@ -358,7 +360,7 @@ SECTIONS {{
             observation.evidence.extend([("phase".into(), json!("execute")), ("reason".into(), json!(reason))]);
             observation
         });
-        ExecutionResult { submit_index: request.submit_index, observation, coverage_file, perf_counters }
+        ExecutionResult { coverage_file, perf_counters, ..ExecutionResult::new(request.submit_index, observation) }
     }
 }
 
@@ -736,10 +738,7 @@ mod host {
 pub(super) mod observe {
     use super::riscv::{FAILURES, INTERRUPT_BASE, RETIRED, TRAP_BASE};
     use super::{DifftestObservation, GeneratedCase, RunStatus, SideObservation};
-    use crate::isarch::fuzz::{
-        options::KnownBugPolicy,
-        platform::observation::{MismatchCategory, ObservedSideOutcome, SideStatus},
-    };
+    use crate::isarch::fuzz::platform::observation::{MismatchCategory, ObservedSideOutcome, SideStatus};
     use crate::isarch::isa::{
         riscv::{
             sample::{effective_data_privilege, leaf_physical_address, pte_ppn},
@@ -752,40 +751,30 @@ pub(super) mod observe {
     use std::collections::BTreeMap;
 
     const LEAF_PPN_PRIORITY: &str = "leaf_ppn_access_fault_before_permission";
-    pub(in crate::isarch::fuzz) const FAULT_PRIORITY_RULE: &str = "misaligned_access_fault_priority";
+    const FAULT_PRIORITY_RULE: &str = "misaligned_access_fault_priority";
 
-    pub(super) fn allowed_rules() -> Vec<Value> {
-        vec![json!({"rule":FAULT_PRIORITY_RULE,"rule_id":"R-DIFF-001","classification":"suspected-fault-priority",
-            "reason":"疑似两侧对同一非对齐访存使用不同的异常优先级"})]
-    }
-
-    pub(in crate::isarch::fuzz) fn known_bug_rules() -> Vec<Value> {
-        serde_json::from_str(include_str!("../../../../../configs/rules/xiangshan-known-bugs.json"))
-            .expect("内置兼容规则表损坏")
-    }
-
-    fn mismatch_key(case: &GeneratedCase, observation: &DifftestObservation) -> Option<Value> {
-        let access = case.riscv().scalar_access?;
-        let ptes: Vec<_> = case
-            .riscv()
-            .pte_addresses
-            .iter()
-            .zip(&case.riscv().pte_levels)
-            .map(|(address, level)| {
-                let word =
-                    case.memory_writes.iter().find(|word| word.address == *address).expect("实际 PTE 不在初始化表");
-                json!({"level":level,"address":address,"value":format!("0x{:016x}",word.value)})
-            })
-            .collect();
-        let mut key = json!({"ptes":ptes,"dut_cause":observation.dut_cause,"ref_cause":observation.ref_cause,
-            "isla_consistent_side":observation.isla_consistent_side});
-        if ptes.is_empty() {
-            let mut bytes = [0; 4];
-            bytes[..case.instruction_bytes.len()].copy_from_slice(&case.instruction_bytes);
-            key["instruction"] = json!(format!("0x{:08x}", u32::from_le_bytes(bytes)));
-            key["effective_address"] = json!(format!("0x{:016x}", access.va));
-        }
-        Some(key)
+    pub(super) fn predicates() -> Vec<super::MismatchPredicate> {
+        let known: Vec<Value> =
+            serde_json::from_str(include_str!("../../../../../configs/rules/xiangshan-known-bugs.json"))
+                .expect("香山规则表损坏");
+        let leaf = known.into_iter().find(|rule| rule["predicate"] == LEAF_PPN_PRIORITY).expect("缺少叶 PPN 规则");
+        vec![
+            super::MismatchPredicate {
+                category: MismatchCategory::AllowedMismatch,
+                definition: json!({"rule":FAULT_PRIORITY_RULE,"rule_id":"R-DIFF-001","classification":"suspected-fault-priority",
+                    "reason":"疑似两侧对同一非对齐访存使用不同的异常优先级"}),
+                matches: |case, observation| observation.synchronous_causes_only() && fault_priority(case, observation),
+                enabled_by_default: true,
+            },
+            super::MismatchPredicate {
+                category: MismatchCategory::KnownBug,
+                definition: leaf,
+                matches: |case, observation| {
+                    observation.synchronous_causes_only() && leaf_ppn_access_fault_before_permission(case, observation)
+                },
+                enabled_by_default: false,
+            },
+        ]
     }
 
     fn leaf_ppn_access_fault_before_permission(case: &GeneratedCase, observation: &DifftestObservation) -> bool {
@@ -834,201 +823,43 @@ pub(super) mod observe {
         false
     }
 
-    pub(in crate::isarch::fuzz) struct MismatchRules {
-        allowed: MismatchEntries,
-        known_bugs: MismatchEntries,
-        known_bug_policy: KnownBugPolicy,
-    }
-
-    #[derive(Default)]
-    struct MismatchEntries {
-        exact: BTreeMap<String, Rule>,
-        rules: BTreeMap<String, Rule>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Rule {
-        rule: Option<String>,
-        rule_id: Option<String>,
-        reason: String,
-        predicate: Option<String>,
-        classification: Option<String>,
-    }
-
-    impl MismatchRules {
-        pub(in crate::isarch::fuzz) fn new(
-            allowed: &[Value],
-            known_bugs: &[Value],
-            known_bug_policy: KnownBugPolicy,
-        ) -> Self {
-            let mut rules =
-                Self { allowed: MismatchEntries::default(), known_bugs: MismatchEntries::default(), known_bug_policy };
-            Self::load_entries(&mut rules.allowed, allowed, &allowed_rules(), FAULT_PRIORITY_RULE, "规范允许差异");
-            Self::load_entries(
-                &mut rules.known_bugs,
-                known_bugs,
-                &known_bug_rules(),
-                LEAF_PPN_PRIORITY,
-                "已知硬件缺陷",
-            );
-            rules
-        }
-
-        fn load_entries(entries: &mut MismatchEntries, items: &[Value], legacy: &[Value], predicate: &str, name: &str) {
-            for item in items {
-                let object = item.as_object().unwrap();
-                assert!(object.contains_key("reason"));
-                assert_ne!(object.contains_key("rule"), object.contains_key("key"), "{name}条目必须恰有 rule 或 key");
-                assert!(object.keys().all(|key| key == "rule"
-                    || key == "key"
-                    || key == "reason"
-                    || ["issue", "rule_id", "predicate", "classification"].contains(&key.as_str())));
-                assert!(object.get("issue").is_none_or(|issue| issue.as_str().is_some_and(|issue| !issue.is_empty())));
-                let reason = item["reason"].as_str().unwrap_or_else(|| panic!("{name}缺少原因"));
-                assert!(!reason.is_empty());
-                if let Some(rule) = object.get("rule") {
-                    let rule_name = rule.as_str().unwrap();
-                    let mut definition = item.clone();
-                    if item["rule_id"].is_null() {
-                        let old = legacy
-                            .iter()
-                            .find(|entry| entry["rule"] == rule_name)
-                            .unwrap_or_else(|| panic!("未登记的{name}规则：{rule_name}"));
-                        definition["rule_id"] = old["rule_id"].clone();
-                        if !old["predicate"].is_null() {
-                            definition["predicate"] = old["predicate"].clone();
-                        }
-                        if !old["classification"].is_null() {
-                            definition["classification"] = old["classification"].clone();
-                        }
-                    }
-                    let rule: Rule = serde_json::from_value(definition).expect("窄规则定义损坏");
-                    let matcher = rule.predicate.as_deref().unwrap_or(rule_name);
-                    assert_eq!(matcher, predicate, "未登记的{name}判定");
-                    assert!(entries.rules.insert(matcher.to_owned(), rule).is_none());
-                } else {
-                    assert!(object.contains_key("key"));
-                    let exact_key = &item["key"];
-                    let key = exact_key.as_object().unwrap();
-                    let ptes = exact_key["ptes"].as_array().unwrap();
-                    assert_eq!(key.len(), if ptes.is_empty() { 6 } else { 4 });
-                    assert!(["ptes", "dut_cause", "ref_cause", "isla_consistent_side"]
-                        .iter()
-                        .all(|name| key.contains_key(*name)));
-                    if ptes.is_empty() {
-                        let instruction = exact_key["instruction"].as_str().unwrap();
-                        let effective_address = exact_key["effective_address"].as_str().unwrap();
-                        assert!(Regex::new(r"^0x[0-9a-f]{8}$").unwrap().is_match(instruction));
-                        assert!(Regex::new(r"^0x[0-9a-f]{16}$").unwrap().is_match(effective_address));
-                    }
-                    assert!(exact_key["dut_cause"].is_number() && exact_key["ref_cause"].is_number());
-                    assert!(matches!(
-                        exact_key["isla_consistent_side"].as_str().unwrap(),
-                        "dut" | "ref" | "both" | "neither"
-                    ));
-                    let hex = Regex::new(r"^0x[0-9a-f]{16}$").unwrap();
-                    for pte in ptes {
-                        assert_eq!(pte.as_object().unwrap().len(), 3);
-                        assert!(
-                            pte["level"].is_u64()
-                                && pte["address"].is_u64()
-                                && hex.is_match(pte["value"].as_str().unwrap())
-                        );
-                    }
-                    let rule = Rule {
-                        rule: None,
-                        rule_id: serde_json::from_value(item["rule_id"].clone())
-                            .expect("精确规则的 rule_id 必须是字符串"),
-                        reason: reason.into(),
-                        predicate: None,
-                        classification: None,
-                    };
-                    assert!(entries.exact.insert(super::io::canonical_json(exact_key), rule).is_none());
-                }
-            }
-        }
-    }
-
-    impl MismatchRules {
-        pub(super) fn apply(&self, case: &GeneratedCase, observation: &mut DifftestObservation) {
-            let synchronous = [&observation.dut, &observation.reference].into_iter().all(|side| {
-                matches!(side.outcome, ObservedSideOutcome::SyncTrap { .. })
-                    && side.failed_check.as_deref().is_none_or(|check| check == "cause")
-            });
-            let (allowed, known) = if synchronous {
-                let key = mismatch_key(case, observation).as_ref().map(super::io::canonical_json);
-                let allowed = self
-                    .allowed
-                    .rules
-                    .get(FAULT_PRIORITY_RULE)
-                    .filter(|_| fault_priority(case, observation))
-                    .or_else(|| key.as_ref().and_then(|key| self.allowed.exact.get(key)));
-                let known = self
-                    .known_bugs
-                    .rules
-                    .get(LEAF_PPN_PRIORITY)
-                    .filter(|_| leaf_ppn_access_fault_before_permission(case, observation))
-                    .or_else(|| key.as_ref().and_then(|key| self.known_bugs.exact.get(key)));
-                (allowed, known)
-            } else {
-                (None, None)
+    pub(super) fn describe_walk(case: &GeneratedCase, observation: &mut DifftestObservation) {
+        let verdict = &mut observation.mismatch;
+        verdict.group_key["known_rule"] = Value::Null;
+        if let Some((address, level, va)) = case
+            .riscv()
+            .pte_addresses
+            .last()
+            .zip(case.riscv().pte_levels.last())
+            .zip(case.riscv().scalar_access.map(|access| access.va))
+            .map(|((address, level), va)| (address, level, va))
+        {
+            let sys = case.riscv();
+            let pte = RiscvPte {
+                bits: case
+                    .memory_writes
+                    .iter()
+                    .find(|word| word.address == *address)
+                    .expect("实际 PTE 不在初始化表")
+                    .value,
             };
-            let verdict = &mut observation.mismatch;
-            if let Some(rule) = allowed {
-                verdict.category = MismatchCategory::AllowedMismatch;
-                verdict.filtered = true;
-                verdict.known_rule = rule.rule.clone();
-                verdict.rule_id = rule.rule_id.clone();
-                if let Some(classification) = &rule.classification {
-                    verdict.details.insert("classification".into(), json!(classification));
-                }
-            } else if let Some(rule) = known {
-                verdict.category = MismatchCategory::KnownBug;
-                verdict.filtered = matches!(self.known_bug_policy, KnownBugPolicy::Filter);
-                verdict.known_rule = rule.rule.clone();
-                verdict.rule_id = rule.rule_id.clone();
-                verdict.details.insert("policy".into(), json!(self.known_bug_policy));
-            }
-            if let Some(rule) = allowed.or(known) {
-                verdict.details.insert("known_reason".into(), json!(rule.reason));
-            }
-            verdict.group_key["known_rule"] = json!(verdict.known_rule);
-            if let Some((address, level, va)) = case
-                .riscv()
-                .pte_addresses
-                .last()
-                .zip(case.riscv().pte_levels.last())
-                .zip(case.riscv().scalar_access.map(|access| access.va))
-                .map(|((address, level), va)| (address, level, va))
+            let va = match &case.expected {
+                crate::isarch::isa::ExpectedOutcome::SyncTrap { tval: Some(va), .. } => *va,
+                _ => va,
+            };
+            let region = match leaf_physical_address(&pte, va, *level).and_then(|address| sys.replay.region(address, 1))
             {
-                let sys = case.riscv();
-                let pte = RiscvPte {
-                    bits: case
-                        .memory_writes
-                        .iter()
-                        .find(|word| word.address == *address)
-                        .expect("实际 PTE 不在初始化表")
-                        .value,
-                };
-                let va = match &case.expected {
-                    crate::isarch::isa::ExpectedOutcome::SyncTrap { tval: Some(va), .. } => *va,
-                    _ => va,
-                };
-                let region = match leaf_physical_address(&pte, va, *level)
-                    .and_then(|address| sys.replay.region(address, 1))
+                Some(region) if region.is_ram() => "ram",
+                Some(region)
+                    if region.attributes.readable || region.attributes.writable || region.attributes.executable =>
                 {
-                    Some(region) if region.is_ram() => "ram",
-                    Some(region)
-                        if region.attributes.readable || region.attributes.writable || region.attributes.executable =>
-                    {
-                        "device"
-                    }
-                    Some(_) => "hole",
-                    None => "hole",
-                };
-                verdict.group_key["page_walk"] = json!({"leaf_level":level,
-                    "leaf_rsw60t59b_nonzero":pte.bits & (3 << 59) != 0,"leaf_pa_region":region});
-            }
+                    "device"
+                }
+                Some(_) => "hole",
+                None => "hole",
+            };
+            verdict.group_key["page_walk"] = json!({"leaf_level":level,
+        "leaf_rsw60t59b_nonzero":pte.bits & (3 << 59) != 0,"leaf_pa_region":region});
         }
     }
 

@@ -29,6 +29,12 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub(super) fn manifest(&self) -> serde_json::Value {
+        let mut manifest = self.platform.manifest().clone();
+        manifest["workers"] = json!(self.workers);
+        manifest
+    }
+
     pub(super) fn workers(&self) -> usize {
         self.workers
     }
@@ -79,12 +85,19 @@ pub struct ExecutionResult {
     pub submit_index: usize,
     pub observation: DifftestObservation,
     pub coverage_file: Option<PathBuf>,
+    pub(super) execution_time: Duration,
     pub perf_counters: BTreeMap<String, u64>,
 }
 
 impl ExecutionResult {
     pub fn new(submit_index: usize, observation: DifftestObservation) -> Self {
-        Self { submit_index, observation, coverage_file: None, perf_counters: BTreeMap::new() }
+        Self {
+            submit_index,
+            observation,
+            coverage_file: None,
+            perf_counters: BTreeMap::new(),
+            execution_time: Duration::ZERO,
+        }
     }
 
     #[cfg(test)]
@@ -148,8 +161,12 @@ impl DifftestExecutor {
                 let run = run.clone();
                 std::thread::spawn(move || {
                     for (index, sample) in input_rx {
-                        let result =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(index, &sample, &stop)));
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let started = std::time::Instant::now();
+                            let mut result = run(index, &sample, &stop);
+                            result.execution_time = started.elapsed();
+                            result
+                        }));
                         if result.is_err() {
                             stop.store(true, Ordering::SeqCst);
                             program_control::cancel_internal();

@@ -1,10 +1,11 @@
 //! RISC-V 各平台共用的寄存器装载、现场保存和载荷取证。
+pub(super) use crate::isarch::isa::riscv::sample::instruction_csr;
 use crate::isarch::isa::{
     riscv::{
         sample::{
             bits, check_harness_controls, csr_value, effective_data_privilege, integer, is_canonical,
             leaf_physical_address, pmp_allows_m_harness_fetch, pmp_allows_m_instruction_fetch, pmp_allows_s_access,
-            pmp_allows_s_instruction_fetch, pte_address, pte_ppn, CSR_REGISTERS,
+            pmp_allows_s_instruction_fetch, pte_address, pte_ppn, register_index, CSR_REGISTERS,
         },
         vector::{poststate_elements, uses_vector, vector_bytes},
         EntryMode, Pmp, RiscvPte,
@@ -57,16 +58,6 @@ fn payload(case: &GeneratedCase) -> String {
 pub(super) fn branch_target(case: &GeneratedCase) -> Option<u64> {
     let ExpectedOutcome::Retired { next_pc, .. } = case.expected else { return None };
     (next_pc != case.riscv().pc.wrapping_add(case.instruction_bytes.len() as u64)).then_some(next_pc)
-}
-
-pub(super) fn instruction_csr(bytes: &[u8]) -> Option<(u16, bool)> {
-    let [a, b, c, d] = *bytes else { return None };
-    let word = u32::from_le_bytes([a, b, c, d]);
-    let op = (word >> 12) & 7;
-    if word & 127 != 0x73 || op == 0 || op == 4 {
-        return None;
-    }
-    Some(((word >> 20) as u16, op & 3 == 1 || (word >> 15) & 31 != 0))
 }
 
 fn uses_float(bytes: &[u8], csr: Option<(u16, bool)>) -> bool {
@@ -1016,10 +1007,6 @@ pub(in crate::isarch::fuzz) fn prepare(
         writeln!(snapshot, ".balign {slot}\nreset_misa: .zero {slot}").unwrap();
     }
     Ok(Harness { init, payload: payload(case), fallthrough, capture, checks, data, snapshot })
-}
-
-fn register_index(name: &str, prefix: &str) -> Option<u32> {
-    name.strip_prefix(prefix)?.parse().ok().filter(|index| *index < 32)
 }
 
 fn write_bytes(assembly: &mut String, bytes: &[u8]) {
