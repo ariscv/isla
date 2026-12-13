@@ -283,7 +283,19 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             }
         }
         let relaxed = reduced.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
-        Ok(query(relaxed.z3_ast)?.1 == Z3_L_FALSE)
+        if query(relaxed.z3_ast)?.1 == Z3_L_FALSE {
+            return Ok(true);
+        }
+        // 联合反证也可能需要跨层条件值。把同一批替换直接应用于投影前的整式，
+        // 只有投影后结构未变的比较会被放宽。每个新命题仍可取原比较的真值。
+        if !joint || !expensive || formula.z3_ast == root.z3_ast {
+            return Ok(false);
+        }
+        let intact = root.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        if intact.z3_ast == root.z3_ast || intact.z3_ast == relaxed.z3_ast {
+            return Ok(false);
+        }
+        Ok(query(intact.z3_ast)?.1 == Z3_L_FALSE)
     };
     if expensive {
         // 可见守卫与局部前提复用同一比较时，先在布尔放宽式上寻找需要单独证明的守卫。

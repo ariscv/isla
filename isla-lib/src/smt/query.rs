@@ -3147,6 +3147,43 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn guard_cut_keeps_conditional_values_when_projection_loses_a_contradiction() {
+        if !backend_child("smt::query::tests::guard_cut_keeps_conditional_values_when_projection_loses_a_contradiction")
+        {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        // 取值相等强制 g、h 同真。切掉条件值后，单靠局部比较无法决定任一守卫。
+        for (last, expected) in [("x", true), ("y", false)] {
+            let text = CString::new(format!(
+                "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                 (declare-const u (_ BitVec 8)) (declare-const v (_ BitVec 8))
+                 (declare-const z (_ BitVec 8)) (declare-const a Bool) (declare-const b Bool)
+                 (assert (let ((g (or (bvule x y) a)) (h (or (bvule u v) b)))
+                    (and (distinct x y) (or a b) (or (bvule x y) (bvule u v)) (or (bvule y x) a) (or (bvule u y) a)
+                         (= (ite g x y) x) (= (ite h x y) {last}) (or (not g) (not h))
+                         (or (and g h) (bvule z x) (bvule z y) (bvule z u) (bvule z v)
+                             (bvule x z) (bvule y z) (bvule u z) (bvule v z)))))"
+            ))
+            .unwrap();
+            unsafe {
+                let root = parse_assertion(&ctx, &text);
+                let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                let solver = Solver::<B64>::new(&ctx);
+                let original = solver.query_from_assertions(&[root.z3_ast]);
+                assert_eq!(
+                    Z3_solver_check(ctx.z3_ctx, original.z3_solver),
+                    if expected { Z3_L_FALSE } else { Z3_L_TRUE }
+                );
+                assert_eq!(
+                    guard_cut::proves_unsat(&solver, &fragment, &root, 0, SourceLoc::unknown()).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn guard_cut_preserves_relations_between_unfixed_visible_guards() {
         if !backend_child("smt::query::tests::guard_cut_preserves_relations_between_unfixed_visible_guards") {
             return;
