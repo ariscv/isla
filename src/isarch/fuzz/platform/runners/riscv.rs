@@ -1,10 +1,10 @@
-//! 各 RISC-V 平台共用的寄存器装载、现场保存和载荷取证。
+//! RISC-V 各平台共用的寄存器装载、现场保存和载荷取证。
 use crate::isarch::isa::{
     riscv::{
         sample::{
-            bits, csr_value, integer, is_canonical, leaf_physical_address, pmp_allows_m_harness_fetch,
-            pmp_allows_m_instruction_fetch, pmp_allows_s_access, pmp_allows_s_instruction_fetch, pte_address, pte_ppn,
-            CSR_REGISTERS,
+            bits, csr_value, effective_data_privilege, integer, is_canonical, leaf_physical_address,
+            pmp_allows_m_harness_fetch, pmp_allows_m_instruction_fetch, pmp_allows_s_access,
+            pmp_allows_s_instruction_fetch, pte_address, pte_ppn, CSR_REGISTERS,
         },
         vector::{poststate_elements, uses_vector, vector_bytes},
         EntryMode, RiscvPte,
@@ -408,11 +408,25 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     let pmp = sys.replay.pmp.as_ref();
     let needs_non_m_fetch = uses_mret || (!mprv_proxy && post_privilege != Privilege::Machine);
-    let install_permissive_pmp = pmp.is_some() && sys.pmp_entries.is_empty() && needs_non_m_fetch;
+    let needs_non_m_data =
+        sys.scalar_access.is_some() && effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
+    let install_permissive_pmp = pmp.is_some() && sys.pmp_entries.is_empty() && (needs_non_m_fetch || needs_non_m_data);
+    // 初态约束也会让不读 PMP 的纯整数指令带上全零向量。只给测试桩保留区取指权限，
+    // 不改变任何数据权限，也不替换访存、CSR、分页或已有有效条目的前态。
+    let fetch_only = pmp.is_some_and(|pmp| pmp.strict)
+        && uses_mret
+        && sys.satp == 0
+        && matches!(case.expected, ExpectedOutcome::Retired { .. })
+        && matches!(case.instruction_bytes.as_slice(), [op, _, _, _] if matches!(op & 127, 0x13 | 0x17 | 0x1b | 0x33 | 0x37 | 0x3b))
+        && !sys.pmp_entries.is_empty()
+        && sys.pmp_entries.iter().all(|entry| entry.cfg == 0 && entry.address == 0)
+        && (end - start).is_power_of_two()
+        && start % (end - start) == 0;
     if let Some(pmp) = pmp {
         if !sys.pmp_entries.is_empty()
             && (!pmp_allows_m_harness_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, end)
                 || (needs_non_m_fetch
+                    && !fetch_only
                     && !pmp_allows_s_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, start, end)))
         {
             return Err(unobservable("PMP 阻止测试桩取指或写入快照"));
@@ -567,9 +581,14 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     init.push_str("    fence rw, rw\n    fence.i\n");
 
-    if install_permissive_pmp {
+    if fetch_only {
+        let address = crate::isarch::target::riscv::encode_napot(start, end - start);
+        writeln!(init, "    li t0, {address:#x}\n    csrw pmpaddr0, t0\n    li t0, 0x1c\n    csrw pmpcfg0, t0")
+            .unwrap();
+    } else if install_permissive_pmp {
         let pmp = pmp.expect("permissive PMP 仅在平台支持 PMP 时安装");
-        let all_napot = (1u64 << (pmp.address_bits.saturating_sub(2))) - 1;
+        // address_bits 已是 pmpaddr 的位宽，不含物理地址最低两位。
+        let all_napot = (1u64 << pmp.address_bits) - 1;
         writeln!(init, "    li t0, {all_napot:#x}\n    csrw pmpaddr0, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0")
             .unwrap();
     } else {
@@ -1007,8 +1026,9 @@ mod tests {
         let case = platform.isa().generate_case(&sample).unwrap();
         assert_eq!(case.riscv().pmp_entries.len(), 0);
         let harness = prepare(&case, EntryMode::Mprv, None, true).unwrap();
-        assert!(harness.init.contains("csrw pmpaddr0, t0"));
-        assert!(harness.init.contains("csrw pmpcfg0, t0"));
+        assert!(harness
+            .init
+            .contains("    li t0, 0x3fffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0"));
         assert!(harness.init.contains("    mret\n"));
         assert!(harness.fallthrough.contains("ecall"));
         assert!(harness.payload.contains(".2byte 0x0085"));

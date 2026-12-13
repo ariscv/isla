@@ -1,0 +1,121 @@
+use super::*;
+
+#[test]
+fn ibex_requires_separate_serial_and_simulator_evidence() {
+    let directory = std::env::temp_dir().join(format!("ibex-evidence-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let serial = directory.join("ibex_simple_system.log");
+    let completion = "Terminating simulation by software request.";
+    let invalid = Outcome::Unobserved(Failure::InvalidExit);
+    for (stdout, uart, expected) in [
+        (format!("ISLA=0040\n{completion}"), None, invalid),
+        (String::new(), Some(format!("ISLA=0040\n{completion}")), invalid),
+        (completion.into(), Some("ISLA=0040\nISLA=0040".into()), invalid),
+        (completion.into(), Some("ISLA=0040".into()), Outcome::Observed { code: 64, failed_check: None }),
+    ] {
+        if let Some(uart) = uart {
+            fs::write(&serial, uart).unwrap();
+        }
+        let mut command = Command::new("printf");
+        command.args(["%s\n", &stdout]);
+        let (outcome, evidence, _) =
+            run_side(&mut command, &directory, &AtomicBool::new(false), Duration::from_secs(5), Backend::Ibex, false)
+                .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(evidence["serial_log"], json!(serial));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn privilege_failure_does_not_claim_verified_source() {
+    let expected = ExpectedOutcome::SyncTrap { cause: 5, tval: Some(0x81000000), partial_checks: Default::default() };
+    let observe = |code| outcome_code(code).observation("测试", &expected, Privilege::Machine, json!({}), None);
+    let dut = observe(0x4d85);
+    let reference = observe(0x85);
+    assert_eq!(dut.failed_check.as_deref(), Some("privilege"));
+    assert!(matches!(dut.outcome, ObservedSideOutcome::SyncTrap { source_priv: None, .. }));
+    assert!(
+        !DifftestObservation::from_sides(1, String::new(), Some(&expected), dut, reference, RunStatus::Completed).agree
+    );
+}
+
+#[test]
+fn chipyard_tsi_and_spike_require_a_unique_result_and_normal_exit() {
+    const TSI: Backend = Backend::Tsi { hardware_only: false };
+    const SPIKE: Backend = Backend::TsiSpike { hardware_only: false };
+    let retired = "49534c41333637000000000000000040\n";
+    let signalled = format!("{retired}- TestDriver.v:158: Verilog $finish\n");
+    let marker = "*** FAILED *** (tohost = 73)\n";
+    let stop = r#"[38165000] %Error: TestHarness.sv:99: Assertion failed in TestDriver.testHarness: Assertion failed: *** FAILED *** (exit code =         73)
+
+    at SimTSI.scala:21 assert(!error, "*** FAILED *** (exit code = %%d)\n", exit >> 1.U)
+
+%Error: /rtl/TestHarness.sv:99: Verilog $stop
+Aborting...
+"#;
+    let complete = format!("{retired}[UART] UART0 is here (stdin/stdout).\n{marker}{stop}");
+    let invalid = Outcome::Unobserved(Failure::InvalidExit);
+    // fesvr 收到 SIGTERM 后可能返回 0，RTL 甚至还会打印正常的 $finish。
+    assert_eq!(decode_exit(&signalled, "", 0, TSI, None), invalid);
+    assert_eq!(decode_exit(retired, "", 0, SPIKE, None), invalid);
+    assert_eq!(decode_exit(&complete, "", 255, TSI, None), Outcome::Observed { code: 64, failed_check: None });
+    assert_eq!(
+        decode_exit(&format!("{retired}{marker}"), "", 73, SPIKE, None),
+        Outcome::Observed { code: 64, failed_check: None }
+    );
+    assert_eq!(
+        decode_exit(&format!("49534c41333637000000000000004440\n{marker}"), "", 73, SPIKE, None),
+        Outcome::Observed { code: 64, failed_check: Some("rd") }
+    );
+    assert_eq!(
+        decode_exit(&format!("49534c41333637000000000000000082\n{marker}"), "", 73, SPIKE, None),
+        Outcome::Observed { code: 130, failed_check: None }
+    );
+    for log in [
+        retired.to_owned(),
+        format!("{marker}{retired}"),
+        format!("{retired}{marker}{marker}"),
+        format!("{retired}*** FAILED *** (tohost = 74)\n"),
+        format!("{retired}{retired}{marker}"),
+    ] {
+        assert_eq!(decode_exit(&log, "", 73, SPIKE, None), invalid);
+    }
+    for log in [
+        format!("{retired}{marker}"),
+        format!("{retired}{stop}"),
+        format!("{marker}{complete}"),
+        format!("{retired}{complete}"),
+        format!("{signalled}{complete}"),
+        format!("{complete}{stop}"),
+        format!("%Error: actual failure\n{complete}"),
+        complete.replace("         73", "         74"),
+        complete.replace("SimTSI.scala", "Other.scala"),
+        complete.replace("tohost = 73", "tohost = 74"),
+        complete.replace("0040\n", "00400000000000000001\n"),
+        complete.replace("0040\n", "0000\n"),
+    ] {
+        assert!(matches!(decode_exit(&log, "", 255, TSI, None), Outcome::Unobserved(_)), "{log}");
+    }
+    assert!(decode_exit(&complete, "", 0, TSI, None).failure().is_some());
+    assert_eq!(decode_exit(&format!("{retired}{marker}"), "", 0, SPIKE, None), invalid);
+    assert_eq!(
+        decode_exit("*** FAILED ***           (timeout) after    123 simulation cycles", "", -6, TSI, None),
+        Outcome::Unobserved(Failure::CycleLimit)
+    );
+    assert_eq!(decode_exit("%Error: Assertion failed", "", -6, TSI, None), Outcome::Unobserved(Failure::Assertion));
+    assert_eq!(decode_exit(&signalled, "", -11, TSI, None), Outcome::Unobserved(Failure::Signal));
+}
+
+#[test]
+fn ara_skips_console_for_interrupts_failures_and_unavailable_poststate() {
+    for tsi in [false, true] {
+        let mut assembly = String::new();
+        write_hardware_evidence(&mut assembly, 0, true, tsi, 0, 0xc000_0000);
+        let target = if tsi { "evidence_print" } else { "evidence_done" };
+        assert!(assembly.contains(&format!("bne a0, t1, {target}\n")));
+        assert!(assembly.contains(&format!("bgeu a0, t1, {target}\n")));
+        assert!(assembly.contains(&format!("bne a0, t1, evidence_trap\n\n    j {target}\n")));
+        assert!(assembly.contains("evidence_trap:\n    sd s1, 16(s4)"));
+    }
+}

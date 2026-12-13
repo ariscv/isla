@@ -58,7 +58,7 @@ fn vector_register_width<B: BV>(name: &str, lets: &Bindings<B>, symtab: &Symtab)
 
 pub use super::super::isa::riscv::RiscvPte;
 
-fn encode_napot(base: u64, size: u64) -> u64 {
+pub(in crate::isarch) fn encode_napot(base: u64, size: u64) -> u64 {
     (base >> 2) | ((size >> 3) - 1)
 }
 

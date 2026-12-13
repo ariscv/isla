@@ -273,7 +273,8 @@ mod tests {
         assert_eq!(runner.verify_elf(&built, &case).unwrap_err(), "VexiiRiscv ELF 结束点无效");
         built.symbols.insert("isla_done".into(), done);
         built.symbols.remove("tohost");
-        assert_eq!(runner.verify_elf(&built, &case).unwrap_err(), "VexiiRiscv ELF 缺少符号 tohost");
+        assert_eq!(runner.verify_elf(&built, &case).unwrap_err(), "ELF 缺少符号 tohost");
+        assert_eq!(runner.elf_image(&built).unwrap_err(), "VexiiRiscv ELF 缺少符号 tohost");
         fs::remove_dir_all(dir).unwrap();
     }
 
