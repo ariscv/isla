@@ -58,12 +58,15 @@ pub struct RiscvSystemState {
     pub replay: Arc<RiscvReplayConfig>,
 }
 
+pub type Riscv32Isa = RiscvIsa<32>;
+pub type Riscv64Isa = RiscvIsa<64>;
+
 #[derive(Default, Debug)]
-pub struct Riscv64Isa {
+pub struct RiscvIsa<const XLEN: usize> {
     replay: Option<Arc<RiscvReplayConfig>>,
 }
 
-impl Riscv64Isa {
+impl<const XLEN: usize> RiscvIsa<XLEN> {
     pub const fn new() -> Self {
         Self { replay: None }
     }
@@ -104,7 +107,7 @@ impl Riscv64Isa {
                 .and_then(|defaults| defaults.get("PC"))
                 .and_then(toml::Value::as_str)
                 .and_then(|literal| B64::from_str(literal.trim()));
-            if let Some(pc) = pc.filter(|pc| pc.len() == 64 && pc.lower_u64() != address) {
+            if let Some(pc) = pc.filter(|pc| pc.len() as usize == XLEN && pc.lower_u64() != address) {
                 return Err(format!(
                     "registers.defaults.PC {:#x} 与 platform.harness.payload_addr {address:#x} 不一致",
                     pc.lower_u64()
@@ -152,7 +155,11 @@ impl Riscv64Isa {
             None if entries == 0 => None,
             None => return Err("启用 PMP 的平台必须声明 pmp_address_bits".into()),
         };
+        if XLEN == 32 && (reserved[1] > 1 << 32 || pmp.is_some() || harness.paging.is_some()) {
+            return Err("RV32 回放要求 32 位窗口、Bare 且无 PMP".into());
+        }
         Ok(RiscvReplayConfig {
+            xlen: XLEN,
             regions,
             harness: layout,
             pmp,
@@ -163,11 +170,12 @@ impl Riscv64Isa {
     }
 
     pub fn with_replay(config: RiscvReplayConfig) -> Self {
+        assert_eq!(config.xlen, XLEN);
         Self { replay: Some(Arc::new(config)) }
     }
 }
 
-impl SampleCodec for Riscv64Isa {
+impl<const XLEN: usize> SampleCodec for RiscvIsa<XLEN> {
     fn corpus_fixed_lists(&self) -> &[&str] {
         &["pma_regions"]
     }
@@ -182,12 +190,28 @@ impl SampleCodec for Riscv64Isa {
     }
 
     fn expected_outcome(&self, sample: &Sample) -> Result<ExpectedOutcome, CaseGenerationError> {
-        sample::expected_outcome(sample)
+        sample::expected_outcome(sample, XLEN)
     }
 }
 
-impl FeedbackExtractor for Riscv64Isa {
+impl<const XLEN: usize> FeedbackExtractor for RiscvIsa<XLEN> {
     fn extract_coverage(&self, sample: &Sample) -> ValueCoverage {
-        coverage::extract(sample, self.replay.as_deref())
+        coverage::extract(sample, self.replay.as_deref(), XLEN)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rv32_retirement_requires_32_bit_pc() {
+        let mut sample: Sample =
+            serde_json::from_str(include_str!("../../../tests/testcase_fixtures/sv39-load-0/sample.json")).unwrap();
+        sample.post_registers.insert("cur_privilege".into(), serde_json::json!({"enum":"Machine"}));
+        sample.post_registers.insert("nextPC".into(), serde_json::json!({"bits":"0".repeat(64)}));
+        let isa = Riscv32Isa::new();
+        assert!(isa.expected_outcome(&sample).is_err());
+        sample.post_registers.insert("nextPC".into(), serde_json::json!({"bits":"10000000000000000001000000000100"}));
+        assert!(matches!(isa.expected_outcome(&sample).unwrap(), ExpectedOutcome::Retired { next_pc: 0x80001004, .. }));
     }
 }

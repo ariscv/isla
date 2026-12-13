@@ -2,9 +2,11 @@
 pub mod ara;
 pub mod chipyard;
 mod elf;
-mod htif;
+pub mod ibex;
 pub(in crate::isarch::fuzz) mod process;
 pub(in crate::isarch::fuzz) mod riscv;
+mod spike;
+pub mod vexriscv;
 pub(in crate::isarch::fuzz) mod xiangshan;
 
 use super::{CliOverrides, PlatformConfig};

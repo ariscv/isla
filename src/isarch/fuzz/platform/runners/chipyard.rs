@@ -1,6 +1,8 @@
 //! 单核 Rocket 与 BOOM 使用同一份 ELF，通过 Chipyard 的 SimTSI 和 Spike 的 HTIF 取证。
 use super::{
-    htif, riscv, BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner,
+    riscv,
+    spike::{self, Backend, ExitProtocol, PairCommands},
+    BuiltArtifact, ExecutionRequest, ExecutionResult, PlatformRunner, PreparedCase, RegisteredRunner,
 };
 use crate::isarch::fuzz::{
     options::EmuHost,
@@ -8,7 +10,7 @@ use crate::isarch::fuzz::{
 };
 use crate::isarch::isa::{
     riscv::{EntryMode, Riscv64Isa},
-    CaseGenerationError, GeneratedCase,
+    CaseGenerationError, ExpectedOutcome, GeneratedCase,
 };
 use isla_lib::executor::samples::Sample;
 use sha2::{Digest, Sha256};
@@ -82,11 +84,14 @@ impl PlatformRunner for ChipyardRunner {
             return Err(CaseGenerationError::UnobservableState("Chipyard 仅支持 Bare 与 Sv39".into()));
         }
         let harness = riscv::prepare(case, self.entry_mode, None, true)?;
-        Ok(htif::prepare(case, harness, htif::Exit::Tsi))
+        Ok(spike::prepare_case(case, harness, ExitProtocol::Tsi))
     }
 
     fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
-        htif::verify(artifact, case, self.entry_mode)
+        if !artifact.symbols.contains_key("tohost") || !artifact.symbols.contains_key("fromhost") {
+            return Err("HTIF ELF 缺少 tohost/fromhost".into());
+        }
+        spike::verify_exits(artifact, case, self.entry_mode, 0x8000_0000, "HTIF")
     }
 
     fn execute(
@@ -97,35 +102,38 @@ impl PlatformRunner for ChipyardRunner {
         directory: &Path,
         request: ExecutionRequest<'_>,
     ) -> ExecutionResult {
-        htif::execute(&self.config, sample, case, request, self.timeout, || {
-            let dut_dir = directory.join("chipyard");
-            let spike_dir = directory.join("spike");
-            fs::create_dir(&dut_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
-            let elf = artifact.elf.canonicalize().map_err(|e| e.to_string())?;
-            let image = fs::read(&elf).map_err(|e| e.to_string())?;
-            let elf_sha256 = format!("{:x}", Sha256::digest(&image));
-            let mut dut = Command::new(&self.config.dut.executable);
-            // 官方 LOADMEM=1 路径直接装载 DRAM，启动、控制台和退出仍由 TSI 完成。
-            dut.arg("+permissive")
-                .arg(format!("+max-cycles={}", self.max_cycles))
-                .arg(format!("+loadmem={}", elf.display()))
-                .arg("+permissive-off")
-                .arg(&elf);
-            let mut spike = Command::new(&self.config.reference.executable);
-            spike
-                .arg("--isa=rv64gc")
-                .arg(format!("--pmpregions={}", self.pmp_regions))
-                .arg(format!("-m0x80000000:{:#x}", self.ram_size))
-                .arg(&elf);
-            Ok(htif::Commands {
-                dut,
-                spike,
-                dut_dir,
-                spike_dir,
-                elf_sha256,
-                coverage_file: None,
-                exit: htif::Exit::Tsi,
-            })
-        })
+        let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
+        spike::execute_pair(
+            &self.config,
+            sample,
+            case,
+            request,
+            self.timeout,
+            Backend::Tsi { hardware_only },
+            Backend::TsiSpike { hardware_only },
+            false,
+            || {
+                let dut_dir = directory.join("chipyard");
+                let spike_dir = directory.join("spike");
+                fs::create_dir(&dut_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
+                let elf = artifact.elf.canonicalize().map_err(|e| e.to_string())?;
+                let image = fs::read(&elf).map_err(|e| e.to_string())?;
+                let elf_sha256 = format!("{:x}", Sha256::digest(&image));
+                let mut dut = Command::new(&self.config.dut.executable);
+                // 官方 LOADMEM=1 路径直接装载 DRAM，启动、控制台和退出仍由 TSI 完成。
+                dut.arg("+permissive")
+                    .arg(format!("+max-cycles={}", self.max_cycles))
+                    .arg(format!("+loadmem={}", elf.display()))
+                    .arg("+permissive-off")
+                    .arg(&elf);
+                let mut spike = Command::new(&self.config.reference.executable);
+                spike
+                    .arg("--isa=rv64gc")
+                    .arg(format!("--pmpregions={}", self.pmp_regions))
+                    .arg(format!("-m0x80000000:{:#x}", self.ram_size))
+                    .arg(&elf);
+                Ok(PairCommands { dut, spike, dut_dir, spike_dir, elf_sha256, coverage_file: None })
+            },
+        )
     }
 }
