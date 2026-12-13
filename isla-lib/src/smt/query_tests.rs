@@ -661,6 +661,12 @@ fn shared_field_choice_requires_a_complete_witness() {
             solver.assert(field(input, n));
             solver.assert(Or(Box::new(choice.clone()), Box::new(Bvule(Box::new(Var(input)), Box::new(Var(other))))));
         }
+        // 不含位域等式的独立析取不参与取值选择，数量超过候选子句也不应稀释覆盖率。
+        for _ in 0..6 {
+            let a = solver.declare_const(Ty::Bool, info);
+            let b = solver.declare_const(Ty::Bool, info);
+            solver.assert(Or(Box::new(Var(a)), Box::new(Var(b))));
+        }
         if conflict {
             // 位域试片不能证明矛盾。两个等价守卫必须相异时，应先在原式上反证。
             let x = solver.declare_bitvector(8, info);
