@@ -1631,6 +1631,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if target.is_none() && !large_query_dag(ctx, assertions.iter().copied()) {
                 return Ok(None);
             }
+            let partition = target
+                .filter(|_| self.ctx.has_unbounded_rewriting())
+                .and_then(|goal| finite_domain::singleton::partition_shift(goal, assertions));
+            let mut specialized;
+            let assertions = if let Some(partition) = &partition {
+                specialized = assertions.to_vec();
+                let goal = target.unwrap().z3_ast;
+                *specialized.iter_mut().find(|term| **term == goal).expect("完整查询必须包含目标") = partition.z3_ast;
+                &specialized[..]
+            } else {
+                assertions
+            };
             // 大型入口和整式查询共用后端的数组处理方式。无目标的出口保持原有准入范围。
             let Some(fragment) = sat_lowering_fragment(self.ctx, assertions, target.is_some())? else {
                 return Ok(None);
@@ -1758,6 +1770,73 @@ pub(super) mod tests {
                 .collect();
             Z3_ast_vector_dec_ref(z3, assertions);
             terms
+        }
+    }
+
+    #[test]
+    fn finite_shift_partition_preserves_all_guards_and_mixed_disjunctions() {
+        if !backend_child("smt::query::tests::finite_shift_partition_preserves_all_guards_and_mixed_disjunctions") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (mixed, input, output, expected) in [
+            (false, 2, 8, Z3_L_TRUE),
+            (false, 3, 16, Z3_L_TRUE),
+            (false, 2, 16, Z3_L_FALSE),
+            (false, 4, 32, Z3_L_FALSE),
+            (true, 4, 32, Z3_L_TRUE),
+        ] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let variable = solver.declare_bitvector(8, info);
+            let value = solver.translate_exp(&Exp::Var(variable));
+            let bits = |number| Ast::mk_bv_u64(&ctx, 8, number);
+            let shift = value.mk_bvadd(&bits(1));
+            let other = if mixed { value.mk_eq(&bits(4)) } else { bits(4).mk_eq(&shift) };
+            let domain = shift.mk_eq(&bits(3)).mk_or(&other);
+            let mut target = domain.mk_and(&bits(1).mk_bvshl(&shift).mk_eq(&bits(output)));
+            for _ in 0..160 {
+                let flag = solver.declare_const(Ty::Bool, info);
+                target = target.mk_and(&solver.translate_exp(&Exp::Var(flag)));
+            }
+            solver.assert(Exp::Eq(Box::new(Exp::Var(variable)), Box::new(smtlib::bits64(input, 8))));
+            let query = solver.sat_lowering_query(Some(&target), &[target.z3_ast]).unwrap().unwrap();
+            let terms = native_assertions(&ctx, query.z3_solver);
+            assert_eq!(terms.last().unwrap().rewrite_kind(decl_kind::OR), !mixed);
+            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn large_obligation_groups_lower_the_complete_guarded_query() {
+        if !backend_child("smt::query::tests::large_obligation_groups_lower_the_complete_guarded_query") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (blocked, expected) in [(true, Unsat), (false, Sat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let left = solver.declare_const(Ty::Bool, info);
+            let right = solver.declare_const(Ty::Bool, info);
+            let prefix = (0..160)
+                .map(|_| Exp::Var(solver.declare_const(Ty::Bool, info)))
+                .reduce(|earlier, fact| Exp::And(Box::new(earlier), Box::new(fact)))
+                .unwrap();
+            solver.assert(Exp::Not(Box::new(Exp::Var(left))));
+            if blocked {
+                solver.assert(Exp::Not(Box::new(Exp::Var(right))));
+            }
+            let alternatives = Exp::Or(Box::new(Exp::Var(left)), Box::new(Exp::Var(right)));
+            let goal = Exp::And(Box::new(prefix), Box::new(alternatives));
+            let target = solver.translate_exp(&goal);
+            let result = solver.check_sat_with_target(&goal, info, QueryPurpose::ExitObligationGroup, Some(target));
+            assert_eq!(result, expected);
+            assert_eq!(take_test_obligation_selectors().len(), 0);
+            if !blocked {
+                assert_eq!(solver.cached_bool_value(&Exp::Var(left)).unwrap(), Some(false));
+                assert_eq!(solver.cached_bool_value(&Exp::Var(right)).unwrap(), Some(true));
+                assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+            }
         }
     }
 

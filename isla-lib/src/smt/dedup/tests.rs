@@ -64,6 +64,70 @@ fn branch_conjunct_refutation_uses_only_the_active_prefix() {
 }
 
 #[test]
+fn recomputed_enum_comparison_uses_only_the_active_prefix() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for positive in [true, false] {
+        let mut solver = Solver::<B64>::new(&context);
+        let enum_id = solver.get_enum(Name::from_u32(7), 3);
+        let choice = solver.declare_const(Ty::Enum(enum_id), info);
+        let matches = || Eq(Box::new(Enum(EnumMember { enum_id, member: 1 })), Box::new(Var(choice)));
+        let first = solver.define_const(matches(), info);
+        let root = solver.start_transaction();
+        let guard = if positive { Var(first) } else { Not(Box::new(Var(first))) };
+        let arm = solver.start_transaction_with_guard(Some(guard));
+        let repeated = solver.define_const(matches(), info);
+        let opposite = if positive { Not(Box::new(Var(repeated))) } else { Var(repeated) };
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&opposite, info, true), Some(Unsat));
+        assert_eq!(test_query_count() - before, 0);
+        solver.rollback_transaction(arm);
+        assert_eq!(solver.check_sat_with_for_branch(&matches(), info, true), Some(Sat));
+        assert_eq!(solver.check_sat_with_for_branch(&Not(Box::new(matches())), info, true), Some(Sat));
+        solver.rollback_transaction(root);
+    }
+}
+
+#[test]
+fn deferred_branch_refutes_recomputed_and_disjoint_enum_guards() {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let context = Context::new(config);
+        let mut solver = Solver::<B64>::new(&context);
+        let enum_id = solver.get_enum(Name::from_u32(12), 3);
+        let choice = solver.declare_const(Ty::Enum(enum_id), info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        let matches = |member| Eq(Box::new(Enum(EnumMember { enum_id, member })), Box::new(Var(choice)));
+        let first = solver.define_const(matches(1), info);
+        let repeated = solver.define_const(matches(1), info);
+        let other = solver.define_const(matches(2), info);
+        let bits = solver.declare_bitvector(2, info);
+        let equal_bits = solver.define_const(Eq(Box::new(Var(bits)), Box::new(bits64(1, 2))), info);
+        let before = test_query_count();
+        solver.with_deferred_region_queries(|solver| {
+            let arm = solver.start_transaction_with_guard(Some(And(Box::new(Var(flag)), Box::new(Var(first)))));
+            assert_eq!(solver.check_sat_with_for_branch(&Var(other), info, true), Some(Unsat));
+            assert_eq!(solver.check_sat_with_for_branch(&Not(Box::new(Var(repeated))), info, true), Some(Unsat));
+            assert_eq!(solver.check_sat_with_for_branch(&Var(repeated), info, true), None);
+            assert_eq!(solver.check_sat_with_for_branch(&Not(Box::new(Var(flag))), info, true), None);
+            solver.rollback_transaction(arm);
+            assert_eq!(solver.check_sat_with_for_branch(&Var(other), info, true), None);
+            let arm = solver.start_transaction_with_guard(Some(Or(Box::new(Var(flag)), Box::new(Var(first)))));
+            assert_eq!(solver.check_sat_with_for_branch(&Var(other), info, true), None);
+            solver.rollback_transaction(arm);
+            let arm = solver.start_transaction_with_guard(Some(Var(equal_bits)));
+            assert!(!solver.arm_refutes_enum_comparison(&Not(Box::new(Var(equal_bits)))));
+            solver.rollback_transaction(arm);
+        });
+        assert_eq!(test_query_count() - before, 0);
+    }
+}
+
+#[test]
 fn dedup_deferred_branch_discards_structurally_false_condition() {
     configure_tastic(Tactic::Qfaufbv);
     let info = SourceLoc::unknown();

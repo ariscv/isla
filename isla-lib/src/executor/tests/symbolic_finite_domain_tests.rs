@@ -66,6 +66,10 @@ pub(super) fn run_length_consumer(
                         assert_eq!(bits, expected_bits(bits.len()));
                         bits.len()
                     }
+                    Val::Vector(elements) => {
+                        assert!(elements.iter().all(|value| *value == Val::I128(37)));
+                        u32::try_from(elements.len()).unwrap()
+                    }
                     Val::Symbolic(data) => {
                         let width = solver.length(data).expect("路径出口须有定长位向量");
                         let different =
@@ -390,6 +394,82 @@ fn symbolic_finite_domain_concretizes_scaled_length_and_range() {
     solver.assert_test_bitvector(&slice, B64::ones(64));
     for tx in txs.into_iter().rev() {
         solver.rollback_transaction(tx);
+    }
+}
+
+#[test]
+fn symbolic_finite_domain_vector_allocation_keeps_residual_constraints() {
+    for operation in ["vector_init", "undefined_vector"] {
+        for (no_smt, constrained, expected) in [
+            (true, false, vec![(2, vec![2]), (5, vec![5])]),
+            (false, false, vec![(2, vec![2]), (5, vec![5])]),
+            (true, true, vec![(2, vec![2]), (5, vec![])]),
+            (false, true, vec![(2, vec![2])]),
+        ] {
+            let (results, queries) = run_length_consumer(no_smt, B64::zeros, |solver, input, variable| {
+                solver.assert(Formula::Or(Box::new(equal(input, 2)), Box::new(equal(input, 5))));
+                let other = solver.declare_bitvector(64, info());
+                solver.assert_eq(
+                    Formula::Bvadd(Box::new(Formula::Var(input)), Box::new(Formula::Var(other))),
+                    smtlib::bits64(9, 64),
+                );
+                if constrained {
+                    solver.assert(equal(other, 7));
+                }
+                let size = solver.define_const(Formula::SignExtend(64, Box::new(Formula::Var(input))), info());
+                assert!(
+                    matches!(solver.finite_domain(size), crate::smt::FiniteDomain::Bounded(values) if values.len() == 2)
+                );
+                (
+                    size,
+                    Instr::PrimopBinary(
+                        Loc::Id(RETURN),
+                        primop::binary_primops()[operation],
+                        Exp::Id(variable),
+                        Exp::I128(37),
+                        info(),
+                    ),
+                )
+            });
+            let mut paths: Vec<_> = results.into_iter().collect::<Result<_, _>>().unwrap();
+            paths.sort();
+            assert_eq!(paths, expected);
+            if no_smt {
+                assert_eq!(queries, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn symbolic_finite_domain_vector_allocation_rejects_invalid_bounds() {
+    for invalid in [u64::MAX, 0x7fff_ffff_ffff_ffff] {
+        let (results, queries) = run_length_consumer(true, B64::zeros, |solver, input, variable| {
+            solver.assert(Formula::Or(Box::new(equal(input, 2)), Box::new(equal(input, invalid))));
+            let other = solver.declare_bitvector(64, info());
+            solver.assert_eq(
+                Formula::Bvadd(Box::new(Formula::Var(input)), Box::new(Formula::Var(other))),
+                smtlib::bits64(9, 64),
+            );
+            let size = solver.define_const(Formula::SignExtend(64, Box::new(Formula::Var(input))), info());
+            (
+                size,
+                Instr::PrimopBinary(
+                    Loc::Id(RETURN),
+                    primop::binary_primops()["vector_init"],
+                    Exp::Id(variable),
+                    Exp::I128(37),
+                    info(),
+                ),
+            )
+        });
+        let [Err(ExecError::Smt(crate::error::SmtError::FiniteDomain { width: 128, candidates: Some(values), .. }))] =
+            results.as_slice()
+        else {
+            panic!("不得丢弃不可分配的候选，实际 {results:?}")
+        };
+        assert_eq!(values.len(), 2);
+        assert_eq!(queries, 0);
     }
 }
 

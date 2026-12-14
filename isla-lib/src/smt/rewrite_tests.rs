@@ -30,6 +30,38 @@ fn narrow(ast: Ast<'_>) -> Ast<'_> {
 }
 
 #[test]
+fn signed_product_guard_requires_matching_low_factors_and_a_real_sign_extension() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let left = variable(&mut solver, 4);
+    let right = variable(&mut solver, 4);
+    let prefix = variable(&mut solver, 4);
+    let wide_left = prefix.mk_concat(&left);
+    let wide_right = right.sign_extend(4);
+    let product = raw_product(&wide_left, &wide_right);
+    let low = raw_product(&right, &left);
+    let sign = low.extract(3, 3);
+    let repeated = sign.mk_concat(&sign).mk_concat(&sign).mk_concat(&sign).mk_concat(&low);
+    for original in [product.mk_eq(&low.sign_extend(4)), repeated.mk_eq(&product)] {
+        let guarded = narrow(original.clone());
+        assert!(guarded.rewrite_kind(decl_kind::OR));
+        equivalent(&ctx, &guarded, &original);
+        for (high, first, second, expected) in [(15, 14, 15, true), (0, 3, 2, true), (0, 7, 2, false), (1, 1, 1, false)]
+        {
+            let fixed = [(prefix.clone(), high), (left.clone(), first), (right.clone(), second)]
+                .map(|(term, value)| (term, Ast::mk_bv_u64(&ctx, 4, value)));
+            let mut result = guarded.substitute_and_simplify(&fixed).unwrap();
+            assert_eq!(result.structural_bool(), Some(expected));
+        }
+    }
+    for unrelated in [low.zero_extend(4), raw_product(&left, &left).sign_extend(4), prefix.mk_concat(&low)] {
+        let original = product.mk_eq(&unrelated);
+        assert_eq!(narrow(original.clone()).z3_ast, original.z3_ast);
+    }
+}
+
+#[test]
 fn effective_width_add_and_sub_keep_carry_and_borrow() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

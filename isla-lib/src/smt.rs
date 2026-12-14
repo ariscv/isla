@@ -4024,7 +4024,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.translate_exp(exp)
     }
 
-    fn assertion_ast(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
+    fn assertion_ast(&self, exp: &Exp<Sym>, buffered: bool) -> Ast<'ctx> {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::ReplayAssert,
         );
@@ -4043,6 +4043,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     value.mk_not()
                 }
             }
+            None if native && buffered => self.translate_exp_with_replay(exp, true),
             None => self.translate_exp(exp),
         };
         if !native && (!arm_entry || self.replay_assertions.is_none()) {
@@ -4052,7 +4053,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn z3_assert(&mut self, exp: &Exp<Sym>) {
-        let ast = self.assertion_ast(exp);
+        let ast = self.assertion_ast(exp, false);
         self.publish_assertion(ast);
     }
 
@@ -5166,7 +5167,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             None
         };
-        let sat_query = if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_)) {
+        let sat_query = if matches!(
+            purpose,
+            query::QueryPurpose::EntryBranchFeasibility(_) | query::QueryPurpose::ExitObligationGroup
+        ) {
             match self.sat_lowering_query(Some(&ast), &assumptions) {
                 Ok(query) => query,
                 Err(error) => return Error(error),

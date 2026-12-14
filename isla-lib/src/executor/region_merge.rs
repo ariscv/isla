@@ -2836,7 +2836,47 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             live_forks.set(suspended + exit_prefix.len());
         }
         super::stats::memory_stats::poll(frame, solver);
-        if pending.work(frontier).completed == 2 {
+        let work = pending.work_mut(frontier);
+        if iterative && work.completed == 0 {
+            let mode = work.base.region_execution.as_ref().unwrap().mode;
+            if let Some(pc) = normal_continuation::pause_pc(&work.base, state, shared, &work.region, mode) {
+                work.base.region_execution.as_mut().unwrap().continuation_pc = Some(normal_continuation::Pause {
+                    function: work.base.function_name,
+                    depth: work.base.backtrace.len(),
+                    pc,
+                    callee_scope: None,
+                });
+            }
+        }
+        if work.completed == 2 {
+            if let Some(pause) = work.base.region_execution.as_ref().unwrap().continuation_pc {
+                let cut = normal_continuation::resume(
+                    pause,
+                    false,
+                    &mut work.base,
+                    &mut work.arms,
+                    tid,
+                    task_id,
+                    fraction,
+                    timeout,
+                    stop,
+                    sink,
+                    state,
+                    shared,
+                    solver,
+                    work.info,
+                )?;
+                assert!(!cut, "有环区域不允许在轮内续行提交前缀");
+                let (continuing, finished): (Vec<_>, Vec<_>) = work.arms[0]
+                    .drain(..)
+                    .partition(|part| part.region_execution.as_ref().unwrap().pending_branch.is_some());
+                work.arms[0] = finished;
+                work.continuations.extend(continuing.into_iter());
+                if let Some(next) = take_loop_continuation(work, state) {
+                    frontier = pending.attach(frontier, 0, next);
+                    continue;
+                }
+            }
             let (mut work, parent) = pending.complete(frontier);
             if back_edges.contains(&work.target) && !back_edges.contains(&(work.original.pc + 1)) {
                 work.arms.swap(0, 1);
@@ -2908,7 +2948,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             if let Some((parent, side)) = parent {
                 frontier = parent;
                 let parent = pending.work_mut(parent);
-                assert_eq!(parent.completed, side, "调用栈组织者按两臂顺序收尾");
+                assert_eq!(if parent.completed == 2 { 0 } else { parent.completed }, side, "轮内续行须按完整守卫收尾");
                 match result {
                     RegionResult::Merged => {
                         promote_initials(&mut parent.base, &work.original, solver);
@@ -2933,7 +2973,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 }
                 if let Some(next) = take_loop_continuation(parent, state) {
                     frontier = pending.attach(frontier, side, next);
-                } else {
+                } else if parent.completed < 2 {
                     parent.completed += 1;
                     parent.active_arm = None;
                 }
@@ -3219,6 +3259,12 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             } else {
                 assert!(
                     work.region.join == RegionPoint::Instruction(arm.pc)
+                        || arm
+                            .region_execution
+                            .as_ref()
+                            .unwrap()
+                            .continuation_pc
+                            .is_some_and(|pause| { pause.at(arm.function_name, arm.backtrace.len(), arm.pc) })
                         || (work.region.join == RegionPoint::FunctionExit && matches!(arm.instrs[arm.pc], Instr::End)),
                     "非分叉挂起必须抵达共同出口"
                 );

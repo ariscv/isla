@@ -905,6 +905,8 @@ fn abs_int<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<
             None => Err(ExecError::Overflow),
         },
         Val::Symbolic(x) => {
+            let safe = Exp::Neq(Box::new(Exp::Var(x)), Box::new(smt_i128(i128::MIN)));
+            check_range(safe, ExecError::Overflow, solver, info)?;
             let y = solver.fresh();
             solver.add(Def::DefineConst(
                 y,
@@ -1036,8 +1038,6 @@ macro_rules! symbolic_compare {
 }
 
 fn max_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    let x = concretize_proven_i128(x, solver, info)?;
-    let y = concretize_proven_i128(y, solver, info)?;
     match (x, y) {
         (Val::I128(x), Val::I128(y)) => Ok(Val::I128(i128::max(x, y))),
         (Val::I128(x), Val::Symbolic(y)) => symbolic_compare!(Exp::Bvsgt, smt_i128(x), Exp::Var(y), solver),
@@ -1048,8 +1048,6 @@ fn max_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
 }
 
 fn min_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    let x = concretize_proven_i128(x, solver, info)?;
-    let y = concretize_proven_i128(y, solver, info)?;
     match (x, y) {
         (Val::I128(x), Val::I128(y)) => Ok(Val::I128(i128::min(x, y))),
         (Val::I128(x), Val::Symbolic(y)) => symbolic_compare!(Exp::Bvslt, smt_i128(x), Exp::Var(y), solver),
@@ -2791,12 +2789,12 @@ fn check_slice_update_bounds<B: BV>(
     };
     assert!(matches!(width, 64 | 128), "更新索引必须是机器整数或整数");
     let in_bounds = Exp::Bvule(Box::new(index), Box::new(smt_u64_width(u64::from(max_index), width)));
-    check_vector_range(in_bounds, "vector_update", solver, info)
+    check_range(in_bounds, ExecError::OutOfBounds("vector_update"), solver, info)
 }
 
-fn check_vector_range<B: BV>(
+fn check_range<B: BV>(
     in_bounds: Exp<Sym>,
-    operation: &'static str,
+    error: ExecError,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<(), ExecError> {
@@ -2804,7 +2802,7 @@ fn check_vector_range<B: BV>(
         && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
     {
         if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
-            return Err(ExecError::OutOfBounds(operation));
+            return Err(error);
         }
         return Err(ExecError::RetryCondition(in_bounds, info));
     }
@@ -3169,7 +3167,7 @@ fn undefined_vector<B: BV>(
             Err(ExecError::Overflow)
         }
     } else {
-        Err(ExecError::SymbolicLength("undefined_vector", info, LengthRetry::Operands(&[0])))
+        Err(ExecError::SymbolicLength("undefined_vector", info, LengthRetry::VectorInit))
     }
 }
 
@@ -3318,7 +3316,8 @@ fn undefined_string<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result
     Ok(Val::Poison)
 }
 
-fn string_to_i128<B: BV>(s: Val<B>, _: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+fn string_to_i128<B: BV>(s: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+    let s = text::concretize(s, solver, info)?;
     if let Val::String(s) = s {
         if let Ok(n) = i128::from_str(&s) {
             Ok(Val::I128(n))
@@ -3591,19 +3590,41 @@ pub(crate) fn neq_anything<B: BV>(
     }
 }
 
+/// 只在需要具体值的边界取模型。反证针对输出值，允许源表达式仍有多个解。
+pub(crate) fn concretize_unique_scalar<B: BV>(
+    value: Val<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    if solver.region_queries_deferred()
+        || solver.check_candidate_sat(info).map(|r| r.is_sat()).transpose()? != Some(true)
+    {
+        return Ok(value);
+    }
+    let candidate = Model::new(solver).get_val(&value)?;
+    let equal = eq_anything(value.clone(), candidate.clone(), solver, info)?;
+    let different = Exp::Not(Box::new(smt_value(&equal, info)?));
+    if solver.check_sat_with(&different, info).is_unsat()? {
+        Ok(candidate)
+    } else {
+        Ok(value)
+    }
+}
+
 fn string_startswith<B: BV>(
     s: Val<B>,
     prefix: Val<B>,
-    _: &mut Solver<B>,
+    solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    match (s, prefix) {
+    match (text::concretize(s, solver, info)?, text::concretize(prefix, solver, info)?) {
         (Val::String(s), Val::String(prefix)) => Ok(Val::Bool(s.starts_with(&prefix))),
         other => Err(ExecError::Type(format!("string_startswith {:?}", &other), info)),
     }
 }
 
-fn string_length<B: BV>(s: Val<B>, _: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+fn string_length<B: BV>(s: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+    let s = text::concretize(s, solver, info)?;
     if let Val::String(s) = s {
         Ok(Val::I128(s.len() as i128))
     } else {
@@ -3613,7 +3634,7 @@ fn string_length<B: BV>(s: Val<B>, _: &mut Solver<B>, info: SourceLoc) -> Result
 
 fn string_drop<B: BV>(s: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     let n = concretize_proven_i128(n, solver, info)?;
-    match (s, n) {
+    match (text::concretize(s, solver, info)?, n) {
         (Val::String(s), Val::I128(n)) => Ok(Val::String(s.get((n as usize)..).unwrap_or("").to_string())),
         (Val::String(_), Val::Symbolic(_)) => {
             Err(ExecError::SymbolicLength("string_drop", info, LengthRetry::Operands(&[1])))
@@ -3624,7 +3645,7 @@ fn string_drop<B: BV>(s: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: Source
 
 fn string_take<B: BV>(s: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     let n = concretize_proven_i128(n, solver, info)?;
-    match (s, n) {
+    match (text::concretize(s, solver, info)?, n) {
         (Val::String(s), Val::I128(n)) => Ok(Val::String(s.get(..(n as usize)).unwrap_or(&s).to_string())),
         (Val::String(_), Val::Symbolic(_)) => {
             Err(ExecError::SymbolicLength("string_take", info, LengthRetry::Operands(&[1])))
@@ -3806,8 +3827,7 @@ fn vector_init<B: BV>(len: Val<B>, init: Val<B>, solver: &mut Solver<B>, info: S
     panic_if_negative_concretized_nat("vector_init", &len);
     match len {
         Val::I128(n) => Ok(Val::Vector(vec![init; n as usize])),
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::Operands(&[0]))),
-        _ => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::Operands(&[0]))),
+        _ => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::VectorInit)),
     }
 }
 
@@ -5881,12 +5901,95 @@ mod tests {
         // 查询入口还会求值已有模型上的新增条件；统计把这一次模型操作也计入calls。
         assert!(one_proof <= 6, "证明失败时用了 {} 次SMT操作", one_proof);
 
-        // max_int 会对两个参数各做一次具体化，逐 lane 调用时这里的常数就是路径预算的关键。
         crate::smt::reset_path_smt_stats();
         let _ = max_int(Val::Symbolic(vs1), Val::Symbolic(vs2), &mut solver, SourceLoc::unknown())?;
         let max_calls = crate::smt::path_smt_stats().calls;
         assert!(max_calls <= 12, "一次 max_int 用了 {} 次SMT操作", max_calls);
 
+        Ok(())
+    }
+
+    #[test]
+    fn signed_extrema_abs_preserves_overflow() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::BitVec(128), info);
+        solver.assert_eq(Exp::Var(x), smt_i128(i128::MIN));
+        let y = min_int(Val::Symbolic(x), Val::I128(0), &mut solver, info)?;
+        for input in [Val::I128(i128::MIN), y] {
+            assert!(matches!(abs_int(input, &mut solver, info), Err(ExecError::Overflow)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_extrema_abs_splits_only_when_overflow_is_possible() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::BitVec(128), info);
+        let y = min_int(Val::Symbolic(x), Val::I128(0), &mut solver, info)?;
+        let Err(ExecError::RetryCondition(safe, _)) = abs_int(y.clone(), &mut solver, info) else {
+            panic!("正常和溢出路径均可达时必须分叉");
+        };
+        let overflow = Exp::Eq(Box::new(Exp::Var(x)), Box::new(smt_i128(i128::MIN)));
+        assert!(solver.check_sat_with(&Exp::Eq(Box::new(safe.clone()), Box::new(overflow)), info).is_unsat()?);
+        solver.assert(safe);
+        let result = abs_int(y, &mut solver, info)?;
+        solver.assert_eq(Exp::Var(x), smt_i128(-42));
+        let Val::Symbolic(result) = result else { panic!("正常分支应保留符号表达式") };
+        assert_eq!(proven_symbolic_i128(result, &mut solver, info)?, Some(42));
+        Ok(())
+    }
+
+    #[test]
+    fn signed_extrema_formatted_integer_consumers() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::BitVec(128), info);
+        solver.assert_eq(Exp::Var(x), smt_i128(42));
+        let y = max_int(Val::Symbolic(x), Val::I128(0), &mut solver, info)?;
+        let s = dec_str(y, &mut solver, info)?;
+        assert_eq!(string_length(s.clone(), &mut solver, info)?, Val::I128(2));
+        assert_eq!(string_take(s.clone(), Val::I128(1), &mut solver, info)?, Val::String("4".into()));
+        assert_eq!(string_drop(s.clone(), Val::I128(1), &mut solver, info)?, Val::String("2".into()));
+        assert_eq!(string_startswith(s.clone(), Val::String("4".into()), &mut solver, info)?, Val::Bool(true));
+        assert_eq!(string_startswith(Val::String("41".into()), s.clone(), &mut solver, info)?, Val::Bool(false));
+        assert_eq!(string_to_i128(s, &mut solver, info)?, Val::I128(42));
+        let free = solver.declare_const(Ty::BitVec(128), info);
+        let text = dec_str(Val::Symbolic(free), &mut solver, info)?;
+        assert!(matches!(string_length(text, &mut solver, info), Err(ExecError::Type(..))));
+        Ok(())
+    }
+
+    #[test]
+    fn signed_extrema_build_terms_without_probing_operands() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (left, right, low, high) in [(-9, 7, -9, 7), (3, -5, -5, 3), (-2, -2, -2, -2)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let first = solver.declare_const(Ty::BitVec(128), info);
+            let second = solver.declare_const(Ty::BitVec(128), info);
+            let before = crate::smt::test_query_count();
+            let minimum = min_int(Val::Symbolic(first), Val::Symbolic(second), &mut solver, info)?;
+            let maximum = max_int(Val::Symbolic(first), Val::Symbolic(second), &mut solver, info)?;
+            let lower = min_int(Val::I128(-12), maximum.clone(), &mut solver, info)?;
+            let upper = max_int(minimum.clone(), Val::I128(17), &mut solver, info)?;
+            assert_eq!(crate::smt::test_query_count() - before, 0);
+            solver.assert_eq(Exp::Var(first), smt_i128(left));
+            solver.assert_eq(Exp::Var(second), smt_i128(right));
+            assert_eq!(solver.check_sat(info), SmtResult::Sat);
+            for (result, expected) in [(minimum, low), (maximum, high), (lower, -12), (upper, 17)] {
+                let mismatch = Exp::Neq(Box::new(smt_value(&result, info)?), Box::new(smt_i128(expected)));
+                assert_eq!(solver.check_sat_with(&mismatch, info), SmtResult::Unsat);
+            }
+        }
         Ok(())
     }
 

@@ -23,7 +23,7 @@ pub(super) fn checked_index<B: BV>(
         Box::new(zero_extend(index.clone(), 128u32.saturating_sub(width))),
         Box::new(zero_extend(Exp::Var(len), width.saturating_sub(128))),
     );
-    check_vector_range(valid, operation, solver, info)?;
+    check_range(valid, ExecError::OutOfBounds(operation), solver, info)?;
     Ok((index, width))
 }
 
