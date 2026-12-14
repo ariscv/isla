@@ -54,7 +54,8 @@ impl PathMergeOptions {
             options.merge_enumeration = enumeration.clone();
         }
         let rules = config.policies();
-        if !rules.is_empty() {
+        // 未指定全局开关时仍可按局部规则合并。显式关闭则禁用所有规则。
+        if config.enabled != Some(false) && !rules.is_empty() {
             options.merge_policy = rules
                 .iter()
                 .enumerate()
@@ -134,12 +135,8 @@ impl ExecutionOptions {
     }
 
     pub fn for_symbolic_dag(config: &ExecutionConfig, symtab: &Symtab) -> Self {
-        let mut options = Self::from_config(config, symtab);
         let enabled = config.path_merge.enabled.unwrap_or(true);
-        if !enabled {
-            options.path_merge.merge_policy.clear();
-        }
-        options.with_path_merging(enabled).with_region_loop_analysis(enabled)
+        Self::from_config(config, symtab).with_path_merging(enabled).with_region_loop_analysis(enabled)
     }
 
     pub fn with_limits(mut self, limits: ExecutionLimits) -> Self {
@@ -149,6 +146,9 @@ impl ExecutionOptions {
 
     pub fn with_path_merging(mut self, enabled: bool) -> Self {
         self.path_merge.path_merging = enabled;
+        if !enabled {
+            self.path_merge.merge_policy.clear();
+        }
         self
     }
 
@@ -174,14 +174,14 @@ mod tests {
     use crate::source_loc::SourceRegionSpec;
 
     #[test]
-    fn execution_options_keeps_local_merge_policy_with_global_merging_off() {
+    fn local_merge_policy_distinguishes_implicit_and_explicit_disable() {
         use crate::bitvector::b64::B64;
         use crate::executor::TaskState;
 
         let mut symtab = Symtab::new();
         let function = symtab.intern("zf");
         for mode in [MergeMode::Force, MergeMode::Adaptive, MergeMode::Off] {
-            let config = ExecutionConfig {
+            let mut config = ExecutionConfig {
                 path_merge: PathMergeConfig {
                     regions: Some(vec![MergePolicyConfig {
                         mode,
@@ -195,8 +195,18 @@ mod tests {
             assert!(!options.path_merge.path_merging);
             assert_eq!(options.path_merge.uses_arm_workers(), mode == MergeMode::Adaptive);
             let state = TaskState::<B64>::new().with_execution_options(options);
-            let options = state.execution_options.expect("全局 off 时也必须保留局部 merge_policy");
+            let options = state.execution_options.expect("未指定全局开关时必须保留局部策略");
             assert_eq!(options.path_merge.merge_mode(function, SourceLoc::unknown(), None), mode);
+            config.path_merge.enabled = Some(false);
+            for disabled in [
+                ExecutionOptions::from_config(&config, &symtab),
+                ExecutionOptions::for_symbolic_dag(&config, &symtab),
+                options.with_path_merging(false),
+            ] {
+                assert!(!disabled.path_merge.path_merging);
+                assert_eq!(disabled.path_merge.merge_rule(function, SourceLoc::unknown()), None);
+                assert!(!disabled.path_merge.uses_arm_workers());
+            }
         }
     }
 

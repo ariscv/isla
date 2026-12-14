@@ -116,6 +116,23 @@ pub fn apply_execution_files(matches: &Matches, config: &mut isla_lib::config::E
     Ok(())
 }
 
+/// 普通执行和性质验证都必须用 SMT 认证路径。
+pub fn configure_smt_execution(
+    matches: &Matches,
+    config: &mut isla_lib::config::ExecutionConfig,
+) -> Result<(), String> {
+    apply_execution_files(matches, config)?;
+    if let Some(enabled) = path_merge_cli(matches)? {
+        config.path_merge.enabled = Some(enabled);
+    }
+    let options = isla_lib::smt::SolverOptions::from_config(config);
+    if options.no_smt {
+        return Err("no_smt 只支持 solve-state --path-cache-only --path-cache-write".into());
+    }
+    isla_lib::smt::configure_solver_options(options);
+    Ok(())
+}
+
 pub fn path_merge_cli(matches: &getopts::Matches) -> Result<Option<bool>, &'static str> {
     let isla_lib::config::path_merge::PathMergeCli::Toggle { enable, disable, conflict, .. } = path_merge_toggle()
     else {

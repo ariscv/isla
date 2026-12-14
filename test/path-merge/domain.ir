@@ -1,0 +1,51 @@
+register zpc : %bv64
+val zint = "%i64->%i" : (%i64) -> %i
+val zeq_bits = "eq_bits" : (%bv, %bv) -> %bool
+val zeq_int = "eq_int" : (%i, %i) -> %bool
+val zaccess = "vector_access" : (%bv, %i) -> %bv1
+val zsigned = "sail_signed" : (%bv) -> %i
+val zmul = "mult_int" : (%i, %i) -> %i
+val zpow2 = "pow2" : (%i) -> %i
+val zdiv = "tdiv_int" : (%i, %i) -> %i
+
+val zguarded : (%bv2) -> %bool
+fn zguarded(zx) {
+  ze : %i;
+  ze = zsigned(zx);
+  zsq : %i;
+  zsq = zmul(ze, ze);
+  zfour : %i;
+  zfour = zint(4);
+  zg : %bool;
+  zg = zeq_int(zsq, zfour);
+  jump zg goto 11;
+  return = true;
+  goto 16;
+  zn : %i;
+  zn = zint(0);
+  zr : %i;
+  zr = zpow2(ze);
+  return = zeq_int(zr, zn);
+  end;
+}
+
+val zchoose : (%bv2) -> %bool
+fn zchoose(zx) {
+  zone : %i;
+  zone = zint(1);
+  zb : %bv1;
+  zb = zaccess(zx, zone);
+  zg : %bool;
+  zg = zeq_bits(zb, 0b1);
+  jump zg goto 9;
+  return = true;
+  goto 10;
+  return = zguarded(zx);
+  end;
+}
+
+val zprop : (%bv2) -> %bool
+fn zprop(zx) {
+  return = zchoose(zx);
+  end;
+}

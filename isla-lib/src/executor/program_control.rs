@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const CLOSING: i32 = -3;
 const INACTIVE: i32 = -2;
 const TIMEOUT: i32 = -1;
-const INTERNAL_ERROR: i32 = -3;
+const INTERNAL_ERROR: i32 = -4;
 const RUNNING: i32 = 0;
 static STATE: AtomicI32 = AtomicI32::new(INACTIVE);
 static NOTIFICATION: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
@@ -126,7 +126,7 @@ impl StopDispatcher {
                 match STATE.load(Ordering::SeqCst) {
                     CLOSING => return,
                     RUNNING => (),
-                    TIMEOUT | libc::SIGINT | libc::SIGTERM => {
+                    TIMEOUT | INTERNAL_ERROR | libc::SIGINT | libc::SIGTERM => {
                         let callbacks = std::mem::take(&mut *STOP_CALLBACKS.lock().unwrap());
                         let mut first_panic = None;
                         for on_stop in callbacks.into_values() {
@@ -363,6 +363,20 @@ mod tests {
         assert_eq!(*result.unwrap_err().downcast::<u32>().unwrap(), 17);
         assert!(!active());
         drop(ProgramControl::install());
+    }
+
+    #[test]
+    fn internal_error_dispatches_stop_callbacks() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::internal_error_dispatches_stop_callbacks")) {
+            return;
+        }
+        let control = ProgramControl::install();
+        let (finished, completion) = mpsc::channel();
+        let listener = StopListener::new(move || finished.send(reason()).unwrap());
+        cancel_internal();
+        drop(control);
+        assert_eq!(completion.try_recv().unwrap(), Some("internal-error"));
+        drop(listener);
     }
 
     #[test]

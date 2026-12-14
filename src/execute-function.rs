@@ -95,19 +95,10 @@ fn isla_main() -> i32 {
     let CommonOpts { num_threads, mut arch, mut symtab, type_info, mut isa_config, source_path: _, .. } =
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
 
-    if let Err(error) = opts::apply_execution_files(&matches, &mut isa_config.execution) {
+    if let Err(error) = opts::configure_smt_execution(&matches, &mut isa_config.execution) {
         eprintln!("{error}");
         return 1;
     }
-    match opts::path_merge_cli(&matches) {
-        Ok(Some(enabled)) => isa_config.execution.path_merge.enabled = Some(enabled),
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("{error}");
-            return 1;
-        }
-    }
-    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions::from_config(&isa_config.execution));
     let timeout: Option<u64> = match matches.opt_get("timeout") {
         Ok(timeout) => timeout,
         Err(e) => {

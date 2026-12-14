@@ -244,6 +244,23 @@ fn check_nat_domain<B: BV>(op: &str, value: &Val<B>, solver: &mut Solver<B>, inf
     let negative = match value {
         Val::I64(value) if *value < 0 => i128::from(*value),
         Val::I128(value) if *value < 0 => *value,
+        Val::Symbolic(sym) if solver.region_queries_deferred() && solver.validates_candidates() => {
+            // 普通路径已在具体化时检查唯一值。延迟区域只对可能为负的操作数补做同一证明。
+            let width = solver.length(*sym).expect("自然数操作数必须是位向量");
+            if solver.known_signed_range(*sym).is_some_and(|range| *range.start() >= 0)
+                || solver.structural_bool(&Exp::Bvsge(Box::new(Exp::Var(*sym)), Box::new(bits64(0, width))))
+                    == Some(true)
+            {
+                return Ok(());
+            }
+            solver.check_domain_error_path(info)?;
+            let unique =
+                solver.with_region_resume_queries(|solver| unique_i128_from_model(*sym, width, solver, info))?;
+            if let Some(value) = unique.filter(|value| *value < 0) {
+                panic_negative_nat_invariant(op, value);
+            }
+            return Ok(());
+        }
         _ => return Ok(()),
     };
     solver.check_domain_error_path(info)?;
@@ -298,10 +315,10 @@ fn check_same_width<B: BV>(
 }
 
 macro_rules! binary_primop_copy {
-    ($f:ident, $name:expr, $unwrap:path, $wrap:path, $concrete_op:path, $smt_op:path, $to_symbolic:path) => {
-        binary_primop_copy!($f, $name, $unwrap, $wrap, $concrete_op, $smt_op, $to_symbolic, define_const);
+    ($f:ident, $name:expr, $unwrap:path, $wrap:path, $concrete_op:path, $smt_op:path, $to_symbolic:path $(, invalid = $invalid:expr)?) => {
+        binary_primop_copy!($f, $name, $unwrap, $wrap, $concrete_op, $smt_op, $to_symbolic, define_const $(, invalid = $invalid)?);
     };
-    ($f:ident, $name:expr, $unwrap:path, $wrap:path, $concrete_op:path, $smt_op:path, $to_symbolic:path, $define:ident) => {
+    ($f:ident, $name:expr, $unwrap:path, $wrap:path, $concrete_op:path, $smt_op:path, $to_symbolic:path, $define:ident $(, invalid = $invalid:expr)?) => {
         pub fn $f<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
             match (replace_mixed_bits(x, solver, info)?, replace_mixed_bits(y, solver, info)?) {
                 (Val::Symbolic(x), Val::Symbolic(y)) => {
@@ -319,7 +336,12 @@ macro_rules! binary_primop_copy {
                     check_same_width(&$name, &lhs, &rhs, solver, info)?;
                     solver.$define($smt_op(Box::new(lhs), Box::new(rhs)), info).into()
                 }
-                ($unwrap(x), $unwrap(y)) => Ok($wrap($concrete_op(x, y))),
+                ($unwrap(x), $unwrap(y)) => {
+                    $(if ($invalid)(y) {
+                        solver.check_domain_error_path(info)?;
+                    })?
+                    Ok($wrap($concrete_op(x, y)))
+                }
                 (_, _) => Err(ExecError::Type($name, info)),
             }
         }
@@ -973,7 +995,16 @@ fn emod_i128<V: Clone>(x: Box<Exp<V>>, y: Box<Exp<V>>) -> Exp<V> {
 binary_primop_copy!(sub_int, "sub_int".to_string(), Val::I128, Val::I128, i128::wrapping_sub, Exp::Bvsub, smt_i128);
 binary_primop_copy!(mult_int, "mult_int".to_string(), Val::I128, Val::I128, i128::wrapping_mul, Exp::Bvmul, smt_i128);
 unary_primop_copy!(neg_int, "neg_int".to_string(), Val::I128, Val::I128, i128::wrapping_neg, Exp::Bvneg);
-binary_primop_copy!(tdiv_int, "tdiv_int".to_string(), Val::I128, Val::I128, i128::wrapping_div, Exp::Bvsdiv, smt_i128);
+binary_primop_copy!(
+    tdiv_int,
+    "tdiv_int".to_string(),
+    Val::I128,
+    Val::I128,
+    i128::wrapping_div,
+    Exp::Bvsdiv,
+    smt_i128,
+    invalid = |n| n == 0
+);
 binary_primop_copy!(
     ediv_int,
     "ediv_int".to_string(),
@@ -981,9 +1012,19 @@ binary_primop_copy!(
     Val::I128,
     i128::wrapping_div_euclid,
     ediv_i128,
-    smt_i128
+    smt_i128,
+    invalid = |n| n == 0
 );
-binary_primop_copy!(tmod_int, "tmod_int".to_string(), Val::I128, Val::I128, i128::wrapping_rem, Exp::Bvsrem, smt_i128);
+binary_primop_copy!(
+    tmod_int,
+    "tmod_int".to_string(),
+    Val::I128,
+    Val::I128,
+    i128::wrapping_rem,
+    Exp::Bvsrem,
+    smt_i128,
+    invalid = |n| n == 0
+);
 binary_primop_copy!(
     emod_int,
     "emod_int".to_string(),
@@ -991,13 +1032,59 @@ binary_primop_copy!(
     Val::I128,
     i128::wrapping_rem_euclid,
     emod_i128,
-    smt_i128
+    smt_i128,
+    invalid = |n| n == 0
 );
-binary_primop_copy!(shl_int, "shl_int".to_string(), Val::I128, Val::I128, i128::shl, Exp::Bvshl, smt_i128);
-binary_primop_copy!(shr_int, "shr_int".to_string(), Val::I128, Val::I128, i128::shr, Exp::Bvashr, smt_i128);
-binary_primop_copy!(shl_mach_int, "shl_mach_int".to_string(), Val::I64, Val::I64, i64::shl, Exp::Bvshl, smt_i64);
-binary_primop_copy!(shr_mach_int, "shr_mach_int".to_string(), Val::I64, Val::I64, i64::shr, Exp::Bvashr, smt_i64);
-binary_primop_copy!(udiv_int, "udiv_int".to_string(), Val::I128, Val::I128, i128::wrapping_div, Exp::Bvudiv, smt_i128);
+binary_primop_copy!(
+    shl_int,
+    "shl_int".to_string(),
+    Val::I128,
+    Val::I128,
+    i128::shl,
+    Exp::Bvshl,
+    smt_i128,
+    invalid = |n| !(0..128).contains(&n)
+);
+binary_primop_copy!(
+    shr_int,
+    "shr_int".to_string(),
+    Val::I128,
+    Val::I128,
+    i128::shr,
+    Exp::Bvashr,
+    smt_i128,
+    invalid = |n| !(0..128).contains(&n)
+);
+binary_primop_copy!(
+    shl_mach_int,
+    "shl_mach_int".to_string(),
+    Val::I64,
+    Val::I64,
+    i64::shl,
+    Exp::Bvshl,
+    smt_i64,
+    invalid = |n| !(0..64).contains(&n)
+);
+binary_primop_copy!(
+    shr_mach_int,
+    "shr_mach_int".to_string(),
+    Val::I64,
+    Val::I64,
+    i64::shr,
+    Exp::Bvashr,
+    smt_i64,
+    invalid = |n| !(0..64).contains(&n)
+);
+binary_primop_copy!(
+    udiv_int,
+    "udiv_int".to_string(),
+    Val::I128,
+    Val::I128,
+    i128::wrapping_div,
+    Exp::Bvudiv,
+    smt_i128,
+    invalid = |n| n == 0
+);
 
 pub(crate) fn add_int<B: BV>(
     x: Val<B>,
@@ -1061,8 +1148,14 @@ fn pow2<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val
     let x = concretize_proven_i128(x, solver, info)?;
     check_nat_domain("pow2", &x, solver, info)?;
     match x {
-        Val::I128(x) => Ok(Val::I128(1 << x)),
-        Val::Symbolic(x) => solver.define_const(Exp::Bvshl(Box::new(smt_i128(1)), Box::new(Exp::Var(x))), info).into(),
+        Val::I128(_) => shl_int(Val::I128(1), x, solver, info),
+        Val::Symbolic(x) => {
+            // 只有直接消费符号指数时才给未认证候选增加前提。长度重试必须保留完整候选集。
+            if solver.no_smt() {
+                solver.no_smt_safety(&Exp::Bvsge(Box::new(Exp::Var(x)), Box::new(smt_i128(0))), info);
+            }
+            solver.define_const(Exp::Bvshl(Box::new(smt_i128(1)), Box::new(Exp::Var(x))), info).into()
+        }
         _ => Err(ExecError::Type(format!("pow2 {:?}", &x), info)),
     }
 }
@@ -1071,7 +1164,14 @@ fn pow_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
     let y = concretize_proven_i128(y, solver, info)?;
     match (x, y) {
         (_, Val::Symbolic(_)) => Err(ExecError::SymbolicLength("pow_int", info, LengthRetry::Operands(&[1]))),
-        (Val::I128(x), Val::I128(y)) => Ok(Val::I128(x.pow(y.try_into().map_err(|_| ExecError::Overflow)?))),
+        (Val::I128(x), Val::I128(y)) => {
+            let exponent = y.try_into().map_err(|_| ExecError::Overflow)?;
+            if let Some(result) = x.checked_pow(exponent) {
+                return Ok(Val::I128(result));
+            }
+            solver.check_domain_error_path(info)?;
+            Ok(Val::I128(x.pow(exponent)))
+        }
         (Val::Symbolic(base), Val::I128(exp)) => {
             let exp = u32::try_from(exp).map_err(|_| ExecError::Overflow)?;
             if exp == 0 {
@@ -1116,7 +1216,16 @@ fn sub_nat<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
     let x = concretize_proven_i128(x, solver, info)?;
     let y = concretize_proven_i128(y, solver, info)?;
     match (x, y) {
-        (Val::I128(x), Val::I128(y)) => Ok(Val::I128(i128::max(x - y, 0))),
+        (Val::I128(x), Val::I128(y)) => {
+            let difference = match x.checked_sub(y) {
+                Some(value) => value,
+                None => {
+                    solver.check_domain_error_path(info)?;
+                    x - y
+                }
+            };
+            Ok(Val::I128(difference.max(0)))
+        }
         (Val::I128(x), Val::Symbolic(y)) => {
             symbolic_compare!(Exp::Bvsgt, Exp::Bvsub(Box::new(smt_i128(x)), Box::new(Exp::Var(y))), smt_i128(0), solver)
         }
@@ -1533,6 +1642,16 @@ fn proven_symbolic_i128_in_scope<B: BV>(
         SmtResult::Error(error) => return Err(ExecError::Smt(error)),
     }
 
+    unique_i128_from_model(sym, width, solver, info)
+}
+
+/// 调用方已确认当前前缀可达并保存了模型。只在排除其他取值后返回具体值。
+fn unique_i128_from_model<B: BV>(
+    sym: Sym,
+    width: u32,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Option<i128>, ExecError> {
     let candidate = {
         let mut model = Model::new(solver);
         model.set_complete_model(true);
@@ -1553,6 +1672,7 @@ fn proven_symbolic_i128_in_scope<B: BV>(
     // Unsat 表示 sym 不可能取别的值；Sat 表示还有别的取值，Unknown 同样不能安全具体化。
     match solver.check_sat_with(&Exp::Neq(Box::new(Exp::Var(sym)), Box::new(candidate_exp)), info) {
         SmtResult::Unsat => Ok(Some(candidate)),
+        SmtResult::Unproven(error) if solver.region_queries_deferred() => Err(ExecError::Unproven(error)),
         SmtResult::Sat | SmtResult::Unproven(_) => Ok(None),
         SmtResult::Error(error) => Err(ExecError::Smt(error)),
     }
@@ -6095,6 +6215,96 @@ mod tests {
     }
 
     #[test]
+    fn deferred_nonnegative_exponents_need_no_queries() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_bitvector(7, info);
+        let unsigned = solver.define_const(Exp::ZeroExtend(121, Box::new(Exp::Var(x))), info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        let finite =
+            solver.define_const(Exp::Ite(Box::new(Exp::Var(flag)), Box::new(smt_i128(0)), Box::new(smt_i128(7))), info);
+        crate::smt::reset_path_smt_stats();
+        solver.with_deferred_region_queries(|solver| {
+            for exponent in [unsigned, finite] {
+                assert!(matches!(pow2(Val::Symbolic(exponent), solver, info), Ok(Val::Symbolic(_))));
+            }
+        });
+        assert_eq!(crate::smt::path_smt_stats().calls, 0);
+    }
+
+    #[test]
+    fn deferred_multivalued_exponent_stays_symbolic() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let input = solver.declare_bitvector(2, info);
+        let exponent = solver.define_const(Exp::SignExtend(126, Box::new(Exp::Var(input))), info);
+        solver.with_deferred_region_queries(|solver| {
+            assert!(matches!(pow2(Val::Symbolic(exponent), solver, info), Ok(Val::Symbolic(_))));
+        });
+        for n in [-2, -1, 0, 1] {
+            let guard = Exp::Eq(Box::new(Exp::Var(exponent)), Box::new(smt_i128(n)));
+            assert_eq!(solver.check_sat_with(&guard, info), SmtResult::Sat);
+        }
+    }
+
+    #[test]
+    fn deferred_dead_arm_prunes_integer_domain_errors() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        solver.assert(Exp::Var(flag));
+        solver.with_deferred_region_queries(|solver| {
+            let tx = solver.start_transaction_with_guard(Some(Exp::Not(Box::new(Exp::Var(flag)))));
+            for op in [tdiv_int, ediv_int, udiv_int, tmod_int, emod_int] {
+                assert!(matches!(op(Val::I128(0), Val::I128(0), solver, info), Err(ExecError::SolverDroppedPath)));
+            }
+            for op in [shl_int, shr_int] {
+                for amount in [-1, 128, 1 << 40] {
+                    assert!(matches!(
+                        op(Val::I128(1), Val::I128(amount), solver, info),
+                        Err(ExecError::SolverDroppedPath)
+                    ));
+                }
+            }
+            for op in [shl_mach_int, shr_mach_int] {
+                for amount in [-1, 64, 1 << 40] {
+                    assert!(matches!(
+                        op(Val::I64(1), Val::I64(amount), solver, info),
+                        Err(ExecError::SolverDroppedPath)
+                    ));
+                }
+            }
+            assert!(matches!(pow2(Val::I128(128), solver, info), Err(ExecError::SolverDroppedPath)));
+            assert!(matches!(pow_int(Val::I128(2), Val::I128(127), solver, info), Err(ExecError::SolverDroppedPath)));
+            assert!(matches!(
+                sub_nat(Val::I128(i128::MIN), Val::I128(1), solver, info),
+                Err(ExecError::SolverDroppedPath)
+            ));
+            solver.rollback_transaction(tx);
+            assert_eq!(sub_nat(Val::I128(1), Val::I128(2), solver, info).unwrap(), Val::I128(0));
+            assert_eq!(pow2(Val::I128(127), solver, info).unwrap(), Val::I128(i128::MIN));
+            assert_eq!(tdiv_int(Val::I128(i128::MIN), Val::I128(-1), solver, info).unwrap(), Val::I128(i128::MIN));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to divide by zero")]
+    fn deferred_live_arm_preserves_division_by_zero() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        solver.with_deferred_region_queries(|solver| {
+            tdiv_int(Val::I128(0), Val::I128(0), solver, SourceLoc::unknown()).unwrap();
+        });
+    }
+
+    #[test]
     fn deferred_dead_arm_prunes_negative_nat_operands() {
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -7669,6 +7879,25 @@ mod no_smt_tests {
             solver.rollback_transaction(outer);
         });
         assert_eq!(path_smt_stats().calls, 0);
+    }
+
+    #[test]
+    fn no_smt_symbolic_exponent_keeps_the_natural_number_constraint() {
+        configure_tastic(Tactic::Qfaufbv);
+        let mut cfg = Config::new();
+        cfg.solver_options.no_smt = true;
+        let context = Context::new(cfg);
+        let mut solver = Solver::<B64>::new(&context);
+        let info = SourceLoc::unknown();
+        let exponent = solver.declare_const(smtlib::Ty::BitVec(128), info);
+        reset_path_smt_stats();
+        assert!(matches!(pow2(Val::Symbolic(exponent), &mut solver, info), Ok(Val::Symbolic(_))));
+        assert_eq!(path_smt_stats().calls, 0);
+        let verification = Context::new(Config::new());
+        let mut verified = Solver::from_checkpoint(&verification, crate::smt::checkpoint(&mut solver));
+        let negative = Exp::Bvslt(Box::new(Exp::Var(exponent)), Box::new(smt_i128(0)));
+        assert_eq!(verified.check_sat_with(&negative, info), SmtResult::Unsat);
+        assert_eq!(verified.check_sat(info), SmtResult::Sat);
     }
 
     #[test]

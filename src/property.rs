@@ -65,19 +65,10 @@ fn isla_main() -> i32 {
             return 3;
         }
     };
-    if let Err(error) = opts::apply_execution_files(&matches, &mut isa_config.execution) {
+    if let Err(error) = opts::configure_smt_execution(&matches, &mut isa_config.execution) {
         eprintln!("{error}");
         return 3;
     }
-    match opts::path_merge_cli(&matches) {
-        Ok(Some(enabled)) => isa_config.execution.path_merge.enabled = Some(enabled),
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("{error}");
-            return 3;
-        }
-    }
-    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions::from_config(&isa_config.execution));
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
     let assertion_mode =
