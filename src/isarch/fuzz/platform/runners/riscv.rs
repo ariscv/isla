@@ -397,7 +397,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         let resource = match address {
             0x340 => Some("mscratch"),
             0x140 => Some("sscratch"),
-            0x105 if write => Some("stvec"),
+            0x105 if write && sys.csrs.get("medeleg").copied().unwrap_or(0) != 0 => Some("stvec"),
             0x305 if write => Some("mtvec"),
             0x180 if write => Some("satp"),
             0x3a0..=0x3ef if write => Some("PMP"),
@@ -935,6 +935,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         let mut float_checks = String::new();
         let mut vector_checks = String::new();
         let mut vector_dump = false;
+        let mut checked_vregs = std::collections::BTreeSet::new();
         for name in expected.written_registers.union(&expected.preserved_registers) {
             // 向量只有部分元素可能未定，活动元素和保持元素仍由 poststate_elements 约束。
             let vector_index = register_index(name, "vr").or_else(|| register_index(name, "v"));
@@ -1079,6 +1080,7 @@ pub(in crate::isarch::fuzz) fn prepare(
                     "    addi t1, t1, {width}\n    addi t2, t2, {width}\n    addi t3, t3, -1\n    bnez t3, 1b"
                 )
                 .unwrap();
+                checked_vregs.insert(index);
                 vector_dump = true;
             } else if let Some(index) = ["vtype", "vl", "vstart", "vcsr"].iter().position(|reg| *reg == name) {
                 if sys.vector.is_none() {
@@ -1096,6 +1098,29 @@ pub(in crate::isarch::fuzz) fn prepare(
                 .unwrap();
             } else if written {
                 return Err(unobservable(name));
+            }
+        }
+        if let Some(vector) = sys.vector.as_ref() {
+            if matches!(case.expected, ExpectedOutcome::Retired { .. }) {
+                for (&vreg, original) in &vector.vregs {
+                    let index = u32::from(vreg);
+                    if checked_vregs.contains(&index)
+                        || expected.nondeterministic_registers.contains(&format!("vr{index}"))
+                        || expected.nondeterministic_registers.contains(&format!("v{index}"))
+                    {
+                        continue;
+                    }
+                    writeln!(data, ".balign 8\nexpected_v{index}:").unwrap();
+                    write_bytes(&mut data, original);
+                    let store = 0x02030027 | (index << 7);
+                    let elements = original.len();
+                    writeln!(
+                        vector_checks,
+                        "    la t1, vector_snapshot\n    la t2, expected_v{index}\n    .4byte {store:#010x}\n    li t3, {elements}\n1:  lb t4, 0(t1)\n    lb t5, 0(t2)\n    bne t4, t5, fail_vector\n    addi t1, t1, 1\n    addi t2, t2, 1\n    addi t3, t3, -1\n    bnez t3, 1b"
+                    )
+                    .unwrap();
+                    vector_dump = true;
+                }
             }
         }
         if !float_checks.is_empty() {
@@ -1243,6 +1268,56 @@ mod tests {
         assert!(harness.init.contains("    mret\n"));
         assert!(harness.fallthrough.contains("ecall"));
         assert!(harness.payload.contains(".2byte 0x0085"));
+    }
+
+    #[test]
+    fn stvec_write_is_observable_when_medeleg_is_zero() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
+        let config = PlatformConfig::load(&path, None).unwrap().unwrap();
+        let platform = Platform::from_config(config, &Default::default()).unwrap();
+        let mut pre = BTreeMap::new();
+        // csrrw x2, stvec, x1 -> 0x10509173
+        pre.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x1050_9173u32)}));
+        pre.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+        pre.insert("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)}));
+        pre.insert("cur_privilege".into(), json!({"enum": "Machine"}));
+        pre.insert(
+            "mstatus".into(),
+            json!({"struct": {"bits": {"bits": format!("{:064b}", 0x0000_000a_0000_0000u64)}}}),
+        );
+        pre.insert("misa".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x8000_0000_0034_112fu64)}}}));
+        pre.insert("satp".into(), json!({"bits": format!("{:064b}", 0u64)}));
+        pre.insert("medeleg".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        pre.insert("stvec".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        pre.insert("pmpcfg_n".into(), json!({"vector": vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64]}));
+        pre.insert("x1".into(), json!({"bits": format!("{:064b}", 0x8000_100cu64)}));
+        pre.insert("__isla_use_extra_ops".into(), json!({"bool": false}));
+        let mut post = pre.clone();
+        post.insert("stvec".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0x8000_100cu64)}}}));
+        post.insert("x2".into(), json!({"bits": format!("{:064b}", 0u64)}));
+        let mut sample = Sample {
+            terminal: Terminal::Normal,
+            schema_version: 1,
+            sample_id: 3,
+            mode: "fast".into(),
+            path_signature: 0,
+            clause_id: "zCSRReg".into(),
+            class_id: Some(0),
+            truncated: false,
+            pre_registers: pre,
+            post_registers: post,
+            checks: Default::default(),
+            isa_state: BTreeMap::from([("$instruction".into(), "csrrw x2, stvec, x1".into())]),
+            pre_memory: Vec::new(),
+            post_memory: Vec::new(),
+            result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
+            ret_val: "Retire_Success(())".into(),
+        };
+        sample.checks.written_registers.insert("stvec".into());
+        sample.checks.written_registers.insert("x2".into());
+        let case = platform.isa().generate_case(&sample).unwrap();
+        let harness = prepare(&case, EntryMode::Mprv, None, true).unwrap();
+        assert!(harness.checks.contains("csrr t1, 0x105\n    li t2, 0x8000100c\n    bne t1, t2, fail_csr"));
     }
 }
 

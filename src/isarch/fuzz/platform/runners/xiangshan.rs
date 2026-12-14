@@ -139,7 +139,7 @@ impl PlatformRunner for XiangShanRunner {
     }
 
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
-        let harness = riscv::prepare(case, self.entry_mode, None, true)?;
+        let harness = riscv::prepare(case, self.entry_mode, case.riscv().replay.harness.vlen_bits, true)?;
         let mut exits = String::from(
             "checked_exit:\n    la t0, snapshot\n    ld t1, 264(t0)\n    li t2, 0x367\n    bne t1, t2, fail_witness\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\n",
         );
@@ -329,6 +329,10 @@ SECTIONS {{
                     }
                     observation.bucket = if observation.agree {
                         "agree"
+                    } else if observation.status == RunStatus::Completed && matches!(bucket, "limit" | "assertion") {
+                        "dut!=ref"
+                    } else if observation.status != RunStatus::Completed && bucket == "assertion" {
+                        "framework-abort"
                     } else if bucket == "agree" {
                         "three-way-mismatch"
                     } else {
@@ -370,7 +374,7 @@ mod classify {
     use std::collections::BTreeMap;
 
     pub(in crate::isarch::fuzz) fn requires_observation(result: &Value) -> bool {
-        matches!(result["bucket"].as_str().unwrap(), "agree" | "dut!=expected" | "dut!=ref")
+        matches!(result["bucket"].as_str().unwrap(), "agree" | "dut!=expected" | "dut!=ref" | "limit" | "assertion")
     }
 
     pub(in crate::isarch::fuzz) fn classify_log(
@@ -399,6 +403,8 @@ mod classify {
         let false_good = good && reason.is_some();
         let hash_matches = elf_sha256.is_some() && elf_sha256 == expected_elf_sha256;
         let limit = Regex::new(r"EXCEEDING (?:CYCLE|INSTR|CYCLE/INSTR) LIMIT").unwrap().is_match(&text);
+        let assertion =
+            Regex::new(r"(?i)(?:Assertion failed|%Error:)").unwrap().is_match(&text) || returncode == Some(-6);
         let abort = text.contains("ABORT");
         let agree = hash_matches
             && returncode == Some(0)
@@ -410,6 +416,7 @@ mod classify {
             && symbol == Some("good_trap_ins")
             && !l2
             && !abort
+            && !assertion
             && !limit;
         let bucket = if returncode.is_none() {
             "timeout"
@@ -419,6 +426,8 @@ mod classify {
             "other-failure"
         } else if l2 {
             "framework-abort"
+        } else if assertion {
+            "assertion"
         } else if abort {
             "dut!=ref"
         } else if hit_count == 1 && reason.is_some() {
@@ -429,7 +438,7 @@ mod classify {
             "other-failure"
         };
         json!({"agree":agree,"bucket":bucket,"good_trap":good,"bad_trap":bad,
-            "abort":abort,"trap_pc":pc,"trap_symbol":symbol,"bad_pc":if bad {pc} else {None},
+            "abort":abort,"assertion":assertion,"trap_pc":pc,"trap_symbol":symbol,"bad_pc":if bad {pc} else {None},
             "bad_symbol":if bad {symbol} else {None},"false_good":false_good,"l2tlb_failed":l2,
             "reason":reason,"hit_count":hit_count,"elf_hash_matches":hash_matches,"limit":limit})
     }
@@ -932,7 +941,14 @@ pub(super) mod observe {
         let parse_hex = |digits: &str| u64::from_str_radix(digits, 16).unwrap();
         let regs = Regex::new(r"ECFG3_REF pc=0x([0-9a-f]+) mcause=(\d+) mtval=0x([0-9a-f]+) mepc=0x([0-9a-f]+) x2=0x[0-9a-f]+ outcome=(\d+) mstatus=0x([0-9a-f]+)").unwrap();
         let mut dut = SideObservation::unobserved(dut_name, "execute", "缺少待测端载荷证据");
-        if classified["abort"] == true {
+        if classified["limit"] == true {
+            dut = SideObservation::new(dut_name, ObservedSideOutcome::Hang);
+        } else if classified["assertion"] == true {
+            dut = SideObservation::new(
+                dut_name,
+                ObservedSideOutcome::AssertionCrash { reason: "dut assertion failure".into() },
+            );
+        } else if classified["abort"] == true {
             let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
             let log = ansi.replace_all(log, "");
             let mismatches = Regex::new(

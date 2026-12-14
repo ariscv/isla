@@ -279,20 +279,39 @@ pub(super) fn finish_pair(
 ) -> Result<DifftestObservation, String> {
     let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
     let retired_words = hardware_only.then(|| EvidenceLayout::new(case).retired_words());
-    let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
+    let dut_failure = dut.failure();
+    let ref_failure = reference.failure();
+    let asymmetric_dut_fault =
+        ref_failure.is_none() && matches!(dut_failure, Some(Failure::CycleLimit | Failure::Assertion));
+    let failure =
+        if asymmetric_dut_fault { None } else { [dut, reference].into_iter().filter_map(Outcome::failure).min() };
     let status = match failure {
         Some(Failure::Cancelled) => RunStatus::Cancelled,
         Some(failure) => RunStatus::InfraError(failure.label().into()),
         None => RunStatus::Completed,
     };
     let source = riscv::payload_privilege(case, entry_mode);
-    let dut_side = dut.observation(&config.dut.name, &case.expected, source, dut_evidence.clone(), retired_words);
+    let dut_side = if asymmetric_dut_fault {
+        let outcome = match dut_failure.unwrap() {
+            Failure::CycleLimit => ObservedSideOutcome::Hang,
+            Failure::Assertion => ObservedSideOutcome::AssertionCrash {
+                reason: dut_evidence["log"].as_str().unwrap_or("assertion").into(),
+            },
+            _ => unreachable!(),
+        };
+        let mut side = SideObservation::new(&config.dut.name, outcome);
+        side.evidence = dut_evidence.as_object().cloned().unwrap_or_default();
+        side
+    } else {
+        dut.observation(&config.dut.name, &case.expected, source, dut_evidence.clone(), retired_words)
+    };
     let ref_side = reference.observation(&config.reference.name, &case.expected, source, ref_evidence, retired_words);
     let status = if status == RunStatus::Completed
         && hardware_only
         && [&dut_side, &ref_side].into_iter().any(|side| match side.outcome {
             ObservedSideOutcome::Retired => !side.evidence.contains_key("retired_poststate"),
             ObservedSideOutcome::SyncTrap { tval, .. } => tval.is_none(),
+            ObservedSideOutcome::Hang | ObservedSideOutcome::AssertionCrash { .. } => false,
             _ => false,
         }) {
         RunStatus::InfraError("缺少待测核或 Spike 的实际载荷后态证据".into())
