@@ -4,6 +4,7 @@ use crate::executor::merge_record::{context, guard_order, model_guards, Atoms, S
 use crate::smt::smtlib::{bits64, Def, Ty};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -25,7 +26,7 @@ struct Field {
     expression: Exp<Sym>,
     active: Exp<Sym>,
     deduplicate: bool,
-    width: Option<u32>,
+    ty: Ty,
     atoms: Vec<Atoms>,
     mutable: bool,
 }
@@ -40,8 +41,10 @@ pub struct Mutation {
     pub changes: Vec<Value>,
 }
 
+/// 增量阻断历史中的符号只在创建变异器的求解器实例中有效。
 pub struct PathMutator<B: BV> {
     pub profile: MutationProfile,
+    solver_identity: Arc<()>,
     fields: Vec<Field>,
     guards: Vec<Exp<Sym>>,
     guard_atoms: Vec<Atoms>,
@@ -233,16 +236,13 @@ impl<B: BV> PathMutator<B> {
         let fields: Vec<_> = values
             .into_iter()
             .map(|(name, expression, active, deduplicate)| {
-                let width = match expression.infer(&type_context, &HashMap::new()) {
-                    Some(Ty::BitVec(w)) => Some(w),
-                    _ => None,
-                };
-                let atoms: Vec<_> = match width {
-                    Some(w) => (0..w).map(|bit| support.collect(&expression, Some((bit, bit)))).collect(),
-                    None => vec![support.collect(&expression, None)],
+                let ty = expression.infer(&type_context, &HashMap::new()).expect("变异字段必须有确定的 SMT 类型");
+                let atoms: Vec<_> = match ty {
+                    Ty::BitVec(w) => (0..w).map(|bit| support.collect(&expression, Some((bit, bit)))).collect(),
+                    _ => vec![support.collect(&expression, None)],
                 };
                 let mutable = name.starts_with("read.") || atoms.iter().any(|a| !a.is_disjoint(&relevant));
-                Field { name, expression, active, deduplicate, width, atoms, mutable }
+                Field { name, expression, active, deduplicate, ty, atoms, mutable }
             })
             .collect();
         let mut fields_by_name = BTreeMap::<&str, Vec<usize>>::new();
@@ -251,6 +251,7 @@ impl<B: BV> PathMutator<B> {
         }
         Self {
             profile: MutationProfile::default(),
+            solver_identity: Arc::clone(solver.identity()),
             fields_by_name: fields_by_name.into_values().collect(),
             fields,
             guards,
@@ -290,6 +291,7 @@ impl<B: BV> PathMutator<B> {
         neighbor: bool,
         random: &mut impl FnMut() -> u64,
     ) -> Result<Option<Mutation>, ExecError> {
+        assert!(Arc::ptr_eq(&self.solver_identity, solver.identity()), "变异器必须复用创建时的求解器");
         assert_eq!(solver.transaction_depth(), 0);
         assert_eq!(target.len(), self.guards.len(), "目标守卫长度与路径不同");
         let parent_started = Instant::now();
@@ -385,7 +387,7 @@ impl<B: BV> PathMutator<B> {
                 if !active[i] || !field.mutable {
                     continue;
                 }
-                if let Some(width) = field.width {
+                if let Ty::BitVec(width) = field.ty {
                     for lo in (0..width).step_by(8) {
                         let hi = (lo + 8).min(width);
                         if field.atoms[lo as usize..hi as usize].iter().all(BTreeSet::is_empty) {
@@ -412,7 +414,7 @@ impl<B: BV> PathMutator<B> {
                 conditions.push(different(self.fields[i].expression.clone(), baseline[i].clone()));
             }
             for (i, field) in self.fields.iter().enumerate() {
-                if let Some(width) = field.width {
+                if let Ty::BitVec(width) = field.ty {
                     let mask = &masks[i];
                     if mask.iter().all(|v| !*v) {
                         conditions.push(Exp::Or(
@@ -457,7 +459,7 @@ impl<B: BV> PathMutator<B> {
                 if !query(solver, &conjunction([condition.clone(), field.active.clone()]))? {
                     continue;
                 }
-                if let Some(width) = field.width {
+                if let Ty::BitVec(width) = field.ty {
                     let mut open = (0..width as usize).filter(|b| masks[i][*b] || !active[i]).collect::<Vec<_>>();
                     // 相邻位组成桶，避免把固定的高位与可变低位打散。
                     // 桶顺序和桶内极性仍由该 mutant 的独立随机流选择。
@@ -589,8 +591,13 @@ impl<B: BV> PathMutator<B> {
             let same = conjunction(self.fields_by_name.iter().filter_map(|fields| {
                 let matches = |current: usize, selected: usize| {
                     let field = &self.fields[current];
+                    let inactive = Exp::Not(Box::new(field.active.clone()));
+                    // 历史具体值保留当时活动分支的类型。异型分支只有未激活时才不影响匹配。
+                    if field.ty != self.fields[selected].ty {
+                        return inactive;
+                    }
                     Exp::Or(
-                        Box::new(Exp::Not(Box::new(field.active.clone()))),
+                        Box::new(inactive),
                         Box::new(Exp::Eq(Box::new(field.expression.clone()), Box::new(values[selected].clone()))),
                     )
                 };
