@@ -1,4 +1,5 @@
 //! 在共享 DAG 上直译。直译和模型恢复只在持有 Z3 上下文的线程执行。
+mod aligned;
 mod ffi;
 use self::ffi::*;
 use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
@@ -33,6 +34,7 @@ struct Translation {
     functions: AHashMap<Z3_func_decl, Term>,
     terms: AHashMap<Z3_ast, Term>,
     applications: Vec<Z3_ast>,
+    bounds: Vec<Z3_ast>,
 }
 
 impl Drop for Session {
@@ -130,8 +132,18 @@ pub(super) unsafe fn check(
         return answer;
     }
     let mut session = Session::new(seed, interrupt);
-    if !session.assert_roots(z3, roots) {
+    if !session.assert_roots(z3, roots.clone()) {
         return Z3_L_UNDEF;
+    }
+    if session.interrupt.cancel.is_none()
+        && query.timeout.get().is_none()
+        && session.translated.bounds.len() >= super::query::MIN_DAG_NODES
+    {
+        if let Some(permit) = super::query::HEAVY_QUERIES.try_acquire() {
+            let result = aligned::compete(query, &mut session, &roots.collect::<Vec<_>>());
+            drop(permit);
+            return result;
+        }
     }
     let result = bitwuzla_check_sat(session.solver);
     finish(query, &session, result, &session.interrupt)
@@ -316,6 +328,9 @@ impl Session {
                     args.push(self.translated.terms[&Z3_get_app_arg(z3, app, i)]);
                 }
                 let term = self.translate(z3, node, Z3_get_app_decl(z3, app), kind, &mut args);
+                if kind == decl_kind::ULEQ {
+                    self.translated.bounds.push(node);
+                }
                 self.translated.terms.insert(node, term);
             }
             bitwuzla_assert(self.solver, self.translated.terms[&root]);

@@ -49,7 +49,7 @@ impl QueryAdmission {
     }
 
     #[cfg(has_bitwuzla)]
-    fn try_acquire(&self) -> Option<QueryPermit<'_>> {
+    pub(super) fn try_acquire(&self) -> Option<QueryPermit<'_>> {
         let mut active = self.state.active.lock().unwrap();
         if *active == self.capacity {
             return None;
@@ -250,7 +250,7 @@ unsafe fn completed_model_ast(z3: Z3_context, model: Z3_model, ast: Z3_ast) -> R
     Ok(evaluated)
 }
 
-const MIN_DAG_NODES: usize = 2000;
+pub(super) const MIN_DAG_NODES: usize = 2000;
 
 struct SatLoweringFragment<'ctx> {
     nodes: usize,
