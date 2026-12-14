@@ -2,6 +2,71 @@ use super::loop_segment_tests::{equivalent_scalar_paths, scan_paths_with_limits}
 use super::*;
 
 #[test]
+fn loop_early_return_shares_the_tail_of_each_iteration() {
+    let shared = empty_shared_state();
+    let [index, choices, active, value, marker] = [1800, 1801, 1802, 1803, 1804].map(test_name);
+    let visits = Arc::new(AtomicUsize::new(0));
+    let count = visits.clone();
+    let program = vec![
+        Instr::Init(index, Ty::I128, Exp::I128(0), info()),
+        Instr::Init(value, Ty::Bool, Exp::Bool(false), info()),
+        Instr::Jump(Exp::Call(Op::Eq, vec![Exp::Id(index), Exp::I128(4)]), 13, info()),
+        Instr::PrimopBinary(
+            Loc::Id(active),
+            primop::binary_primops()["vector_access"],
+            Exp::Id(choices),
+            Exp::Id(index),
+            info(),
+        ),
+        Instr::Jump(Exp::Id(active), 6, info()),
+        Instr::Goto(8),
+        Instr::Jump(input(4), 11, info()),
+        Instr::Copy(Loc::Id(value), Exp::Bool(true), info()),
+        Instr::PrimopReset(
+            Loc::Id(marker),
+            Arc::new(move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(Val::Unit)
+            }),
+            primop::Effect::Pure,
+            None,
+            info(),
+        ),
+        Instr::PrimopBinary(Loc::Id(index), primop::binary_primops()["add_int"], Exp::Id(index), Exp::I128(1), info()),
+        Instr::Goto(2),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(14),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(value), info()),
+        Instr::End,
+    ];
+    let run = |merge| {
+        super::loop_segment_tests::segment_paths(
+            program.clone(),
+            &shared,
+            5,
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            crate::memory::Memory::new(),
+            |frame| {
+                let values = (900..904)
+                    .map(|slot| match &frame.vars()[&test_name(slot)] {
+                        UVal::Init(value) => value.clone(),
+                        _ => panic!("循环条件必须已初始化"),
+                    })
+                    .collect();
+                frame.vars_mut().insert(choices, UVal::Init(Val::Vector(values)));
+                frame.vars_mut().insert(active, UVal::Uninit(&Ty::Bool));
+                frame.vars_mut().insert(marker, UVal::Uninit(&Ty::Unit));
+            },
+        )
+    };
+    let ordinary = run(false);
+    visits.store(0, Ordering::Relaxed);
+    let merged = run(true);
+    assert_eq!(equivalent_paths(&ordinary, &merged, 5, true), (20, 1));
+    assert_eq!(visits.load(Ordering::Relaxed), 4);
+}
+
+#[test]
 fn scan_certifies_the_whole_exit_instead_of_each_iteration() {
     let shared = empty_shared_state();
     let [index, end, offset, choices, hit] = [1800, 1801, 1802, 1803, 1804].map(test_name);

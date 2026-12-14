@@ -511,7 +511,9 @@ impl RegionCfg {
                 }
             }
         }
-        // 区域已验证无环。共同前驱存在时，该 PC 属于已经可以共享的尾块。
+        if region.has_back_edge && !self.predecessors(region.branch_pc).any(|pc| reach.get(&pc) == Some(&3)) {
+            return None;
+        }
         region.nodes.iter().copied().find(|pc| {
             reach.get(pc) == Some(&3)
                 && !self.graph.neighbors_directed(self.pcs[*pc], Direction::Incoming).any(|pred| {
@@ -551,7 +553,7 @@ impl RegionCfg {
                 }
             }
         }
-        early_return
+        early_return && (!region.has_back_edge || self.topological_order(&visited.into_iter().collect()).is_some())
     }
 
     /// 校验候选节点集的所有出边与无环性，可用于审计外部提供的区域边界。
@@ -1047,7 +1049,7 @@ impl<B: BV> FunctionRegions<B> {
             RegionPoint::Instruction(pc) => matches!(self.instrs[pc], Instr::End),
             RegionPoint::FunctionExit => true,
         };
-        let continuation = if returns && !region.has_back_edge {
+        let continuation = if returns {
             self.cfg().common_continuation(&region).filter(|pc| {
                 !matches!(self.instrs[*pc], Instr::End | Instr::Exit(..) | Instr::Arbitrary)
                     && self.cfg().ordinary_return_bypass(&region, *pc, &self.instrs, allow_terminal)
