@@ -250,15 +250,9 @@ unsafe fn completed_model_ast(z3: Z3_context, model: Z3_model, ast: Z3_ast) -> R
     if stopping() {
         return Err(ModelPreparationError::Solver(SmtError::ProgramStopped));
     }
-    let mut evaluated = ptr::null_mut();
-    let success =
-        z3_timeout::verify_model_eval(z3, model, ast, true, &mut evaluated).map_err(ModelPreparationError::Solver)?;
-    // 整式可在任一次模型求值期间结束。撤销整个试探副本，绝不读取中断调用的输出。
-    if z3_timeout::probe_canceled() {
-        return Err(ModelPreparationError::ProbeCanceled);
-    }
-    assert!(success && !evaluated.is_null(), "补全求解模型必须得到具体值");
-    Ok(evaluated)
+    z3_timeout::verify_model_eval(z3, model, ast, z3_timeout::ModelEvalMode::RequireValue)
+        .map_err(ModelPreparationError::Solver)?
+        .ok_or(ModelPreparationError::ProbeCanceled)
 }
 
 pub(super) const MIN_DAG_NODES: usize = 2000;
@@ -2615,6 +2609,54 @@ pub(super) mod tests {
                 }
                 assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, sessions);
             }
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    #[should_panic(expected = "补全求解模型必须得到具体值")]
+    fn bitwuzla_exact_completion_after_model_eval_failure_preserves_invariant() {
+        let ctx = Context::new(Config::new());
+        let z3 = ctx.z3_ctx;
+        let info = SourceLoc::unknown();
+        let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(30), info);
+        unsafe {
+            let exact = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            Z3_solver_assert(z3, exact.z3_solver, Z3_mk_true(z3));
+            let model = Z3_mk_model(z3);
+            Z3_model_inc_ref(z3, model);
+            let model = witness_shadow::ModelCopy { ctx: &ctx, model };
+            // 排序是合法 AST，但不能作为表达式求值。让 Z3 返回错误而不终止进程。
+            let sort = Z3_sort_to_ast(z3, Z3_mk_bool_sort(z3));
+            Z3_set_error_handler(z3, None);
+            let (failed, start) = std::sync::mpsc::channel();
+            bitwuzla::TEST_START_SEARCH.set(Some(start));
+            z3_timeout::TEST_AFTER_MODEL_EVAL.set(Some(Box::new(move |success| {
+                assert!(!success);
+                assert_eq!(Z3_get_error_code(z3), ErrorCode::InvalidArg);
+                // 失败后才放行整式，等中断落在尚未注销的调用槽上。
+                failed.send(()).unwrap();
+                while !z3_timeout::watchdog_canceled(z3) {
+                    assert!(deadline.started.elapsed() < Duration::from_secs(5));
+                    std::thread::yield_now();
+                }
+                assert!(bitwuzla::exact_done());
+            })));
+            z3_timeout::with_query_deadline(deadline, || {
+                bitwuzla::compete(
+                    exact.lowering.as_ref().unwrap(),
+                    &mut None,
+                    &[],
+                    exact.z3_solver,
+                    deadline.until,
+                    info,
+                    || {
+                        let _ = completed_model_ast(z3, model.model, sort);
+                        Ok(None::<()>)
+                    },
+                )
+            })
+            .unwrap();
         }
     }
 

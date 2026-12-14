@@ -143,10 +143,32 @@ mod tests {
     use super::*;
     use crate::smt::{query::tests::parse_assertion, Config};
 
+    unsafe fn check_bounds(ctx: &Context, root: &Ast<'_>, relaxed: u32, expected: u32) {
+        let z3 = ctx.z3_ctx;
+        let session = || Session::new(None, Interrupt { until: None, cancel: None });
+        let mut exact = session();
+        assert!(exact.assert_roots(z3, [root.z3_ast].into_iter()));
+        let mut proof = session();
+        assert!(prepare(ctx, &exact, &mut proof, &[root.z3_ast]));
+        assert_eq!(bitwuzla_check_sat(proof.solver), relaxed);
+        assert_eq!(bitwuzla_check_sat(exact.solver), expected);
+        let query = sat::Lowering::new(ctx, None, crate::smt::Z3Backend::Bitwuzla, None);
+        let mut full = session();
+        assert!(full.assert_roots(z3, [root.z3_ast].into_iter()));
+        let result = compete(&query, &mut full, &[root.z3_ast]);
+        if expected == BITWUZLA_SAT {
+            assert_eq!(result, Z3_L_TRUE);
+            let model = query.model.take().unwrap();
+            assert!(witness_shadow::verify_complete_query(ctx, model.model, &[root.z3_ast], None));
+        } else {
+            assert_eq!(result, Z3_L_FALSE);
+            assert!(query.model.take().is_none());
+        }
+    }
+
     #[test]
     fn aligned_bounds_preserve_rounding_and_wraparound() {
         let ctx = Context::new(Config::new());
-        let z3 = ctx.z3_ctx;
         unsafe {
             // 低两位为零的边界。左侧向上取整，右侧向下取整，最大值向上取整需保留进位。
             for (first, second, expected) in [
@@ -168,23 +190,32 @@ mod tests {
                 ))
                 .unwrap();
                 let root = parse_assertion(&ctx, &text);
-                let mut exact = Session::new(None, Interrupt { until: None, cancel: None });
-                assert!(exact.assert_roots(z3, [root.z3_ast].into_iter()));
-                let mut proof = Session::new(None, Interrupt { until: None, cancel: None });
-                assert!(prepare(&ctx, &exact, &mut proof, &[root.z3_ast]));
-                assert_eq!(bitwuzla_check_sat(proof.solver), expected, "{first}, {second}");
-                assert_eq!(bitwuzla_check_sat(exact.solver), expected);
-                let query = sat::Lowering::new(&ctx, None, crate::smt::Z3Backend::Bitwuzla, None);
-                let mut full = Session::new(None, Interrupt { until: None, cancel: None });
-                assert!(full.assert_roots(z3, [root.z3_ast].into_iter()));
-                let result = compete(&query, &mut full, &[root.z3_ast]);
-                if expected == BITWUZLA_SAT {
-                    assert_eq!(result, Z3_L_TRUE);
-                    let model = query.model.take().unwrap();
-                    assert!(witness_shadow::verify_complete_query(&ctx, model.model, &[root.z3_ast], None));
-                } else {
-                    assert_eq!(result, Z3_L_FALSE);
-                    assert!(query.model.take().is_none());
+                check_bounds(&ctx, &root, expected, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_bounds_full_width_preserves_floor_and_carry() {
+        let ctx = Context::new(Config::new());
+        // 乘零构造非字面的全宽对齐边界。向下取整恒为零，向上取整须区分零和所有正数。
+        for width in [2, 65, 129] {
+            for (x, first, second, expected) in [
+                (0, "(bvule b x)", "(bvule b y)", BITWUZLA_UNSAT),
+                (0, "(bvule x b)", "(bvule y b)", BITWUZLA_SAT),
+                (1, "(bvule x b)", "(bvule y b)", BITWUZLA_UNSAT),
+            ] {
+                let text = std::ffi::CString::new(format!(
+                    "(declare-const a (_ BitVec {width}))
+                     (declare-const x (_ BitVec {width})) (declare-const y (_ BitVec {width}))
+                     (assert (let ((b (bvmul a (_ bv0 {width}))))
+                       (and (= x (_ bv{x} {width})) (= y (bvnot (_ bv0 {width})))
+                            {first} (not {second}))))"
+                ))
+                .unwrap();
+                unsafe {
+                    let root = parse_assertion(&ctx, &text);
+                    check_bounds(&ctx, &root, expected, expected);
                 }
             }
         }
@@ -202,12 +233,9 @@ mod tests {
                 (assert (let ((b (concat a #b00)))
                     (and (= x #x09) (= y #x01) (bvule x b) (not (bvule y b)))))",
             );
+            check_bounds(&ctx, &root, BITWUZLA_SAT, BITWUZLA_UNSAT);
             let mut exact = Session::new(None, Interrupt { until: None, cancel: None });
             assert!(exact.assert_roots(ctx.z3_ctx, [root.z3_ast].into_iter()));
-            let mut proof = Session::new(None, Interrupt { until: None, cancel: None });
-            assert!(prepare(&ctx, &exact, &mut proof, &[root.z3_ast]));
-            assert_eq!(bitwuzla_check_sat(proof.solver), BITWUZLA_SAT);
-            assert_eq!(bitwuzla_check_sat(exact.solver), BITWUZLA_UNSAT);
             let mut expired = Session::new(None, Interrupt { until: Some(Instant::now()), cancel: None });
             assert!(!prepare(&ctx, &exact, &mut expired, &[root.z3_ast]));
         }
