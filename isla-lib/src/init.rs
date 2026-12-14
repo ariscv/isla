@@ -51,21 +51,22 @@
 //! * Finally use the [initialize_architecture] function in this
 //!   module to set up everything ready for symbolic execution.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::bitvector::BV;
 use crate::config::ISAConfig;
-use crate::executor::start_single;
-use crate::executor::{LocalFrame, TaskId, TaskState};
+use crate::executor::{start_initializer, LocalFrame, TaskId, TaskState};
 use crate::ir::*;
 use crate::log;
 use crate::primop;
 use crate::register::RegisterBindings;
-use crate::smt::EnumMember;
+use crate::smt::{Context, EnumMember};
 use crate::zencode;
 
 fn initialize_letbinding<'ir, B: BV>(
+    context: &OnceCell<Context>,
     bindings: &'ir [(Name, Ty<Name>)],
     setup: &'ir [Instr<Name, B>],
     shared_state: &SharedState<'ir, B>,
@@ -91,8 +92,9 @@ fn initialize_letbinding<'ir, B: BV>(
             .task(TaskId::fresh(), &task_state)
     };
 
-    start_single(
+    start_initializer(
         task,
+        context,
         shared_state,
         &letbindings,
         &move |_tid, _task_id, result, shared_state, mut solver, letbindings| match result {
@@ -139,6 +141,7 @@ fn initialize_letbinding<'ir, B: BV>(
 }
 
 fn initialize_register<'ir, B: BV>(
+    context: &OnceCell<Context>,
     id: &Name,
     ty: &'ir Ty<Name>,
     setup: &'ir [Instr<Name, B>],
@@ -169,7 +172,7 @@ fn initialize_register<'ir, B: BV>(
             regs.insert(*id, relaxed_registers.contains(id), UVal::Uninit(ty));
         }
 
-        if use_model_init {
+        if use_model_init && !setup.is_empty() {
             let task_state = TaskState::new();
             let task = {
                 let lets = letbindings.lock().unwrap();
@@ -180,8 +183,9 @@ fn initialize_register<'ir, B: BV>(
                     .task(TaskId::fresh(), &task_state)
             };
 
-            start_single(
+            start_initializer(
                 task,
+                context,
                 shared_state,
                 &(),
                 &move |_tid, _task_id, result, _shared_state, _solver, _| match result {
@@ -474,13 +478,15 @@ pub fn try_initialize_architecture<'ir, B: BV>(
 
     let lets = Mutex::new(HashMap::default());
     let regs = Mutex::new(RegisterBindings::new());
+    let context = OnceCell::new();
 
     for def in arch.iter() {
         match def {
             Def::Let(bindings, setup) => {
-                initialize_letbinding(bindings, setup, &shared_state, &isa_config.const_primops, &regs, &lets)
+                initialize_letbinding(&context, bindings, setup, &shared_state, &isa_config.const_primops, &regs, &lets)
             }
             Def::Register(id, ty, setup) => initialize_register(
+                &context,
                 id,
                 ty,
                 setup,
@@ -524,7 +530,7 @@ where
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
-    use crate::executor::Run;
+    use crate::executor::{start_single, Run};
     use crate::source_loc::SourceLoc;
     use std::sync::Arc;
 
@@ -822,6 +828,25 @@ fn zmultiply(zlow, za, zb) {
         Val::Bits(B64::new(value, 8))
     }
 
+    #[test]
+    fn initializers_share_one_context_but_not_solver_state() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let model = r#"
+            register zPC : %i64
+            let (zbase: %bv8) { zbase = 0x23; end; }
+            register zsaved : %bv8 { zsaved = zbase; }
+            let (zstep: %bv8) { zstep = 0x07; end; }
+            val zread : (%unit) -> %bv8
+            fn zread(zarg) { return = @bvadd(zsaved, zstep); end; }
+        "#;
+        let before = crate::smt::TEST_CONTEXT_LIFETIMES.get();
+        let solvers = crate::smt::REPLAY_SOLVERS.get();
+        assert_eq!(run_configured_bits(model, "", "zread", &[Val::Unit]), bits(42));
+        let after = crate::smt::TEST_CONTEXT_LIFETIMES.get();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (2, 2));
+        assert_eq!(crate::smt::REPLAY_SOLVERS.get() - solvers, 4);
+    }
+
     fn run_configured_bits(model: &str, replacement: &str, function: &str, args: &[Val<B64>]) -> Val<B64> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
@@ -857,11 +882,14 @@ stride = "16"
             &type_info,
         )
         .unwrap();
-        let Initialized { shared_state, .. } =
-            initialize_architecture(&mut defs, symtab, type_info, &config, AssertionMode::Pessimistic, false);
+        let Initialized { shared_state, regs, lets } =
+            initialize_architecture(&mut defs, symtab, type_info, &config, AssertionMode::Pessimistic, true);
         let (params, ty, body) = &shared_state.functions[&function];
         let state = TaskState::new();
-        let task = LocalFrame::new(function, params, ty, Some(args), body).task(TaskId::fresh(), &state);
+        let task = LocalFrame::new(function, params, ty, Some(args), body)
+            .add_regs(&regs)
+            .add_lets(&lets)
+            .task(TaskId::fresh(), &state);
         let result = Mutex::new(None);
         start_single(task, &shared_state, &result, &|_, _, execution, _, _, result| {
             let Ok((Run::Finished(value), _)) = execution else { panic!("替换函数应正常返回位向量") };
@@ -898,7 +926,15 @@ stride = "16"
         let letbindings = Mutex::new(HashMap::default());
         let Def::Let(bindings, setup) = &defs[0] else { panic!("测试定义必须是顶层 let") };
 
-        initialize_letbinding(bindings, setup, &shared_state, &const_primops, &registers, &letbindings);
+        initialize_letbinding(
+            &OnceCell::new(),
+            bindings,
+            setup,
+            &shared_state,
+            &const_primops,
+            &registers,
+            &letbindings,
+        );
 
         let state = letbindings.into_inner().unwrap();
         match state.get(&id) {

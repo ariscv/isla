@@ -4633,6 +4633,29 @@ fn start_single_with_timeout<'ir, B: BV, R>(
     collected: &R,
     collector: &ScopedCollector<'ir, '_, B, R>,
 ) {
+    run_single_queue(task, timeout, None, shared_state, collected, collector);
+}
+
+pub(crate) fn start_initializer<'ir, B: BV, R>(
+    task: Task<'ir, '_, B>,
+    context: &std::cell::OnceCell<Context>,
+    shared_state: &SharedState<'ir, B>,
+    collected: &R,
+    collector: &Collector<'ir, B, R>,
+) {
+    assert!(!task.state.validation, "初始化任务不能使用验收求解配置");
+    let context = context.get_or_init(|| Context::new(Config::new()));
+    run_single_queue(task, PathTimeout::from_seconds(None), Some(context), shared_state, collected, collector);
+}
+
+fn run_single_queue<'ir, B: BV, R>(
+    task: Task<'ir, '_, B>,
+    timeout: PathTimeout,
+    initializer: Option<&Context>,
+    shared_state: &SharedState<'ir, B>,
+    collected: &R,
+    collector: &ScopedCollector<'ir, '_, B, R>,
+) {
     let queue = Worker::new_lifo();
     queue.push(task);
     while let Some(mut task) = queue.pop() {
@@ -4640,12 +4663,19 @@ fn start_single_with_timeout<'ir, B: BV, R>(
             continue;
         }
         let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.id.as_usize()));
-        let mut cfg = Config::new();
-        cfg.validation = task.state.validation;
-        let ctx = Context::new(cfg);
+        let owned;
+        let ctx = match initializer {
+            Some(context) => context,
+            None => {
+                let mut cfg = Config::new();
+                cfg.validation = task.state.validation;
+                owned = Context::new(cfg);
+                &owned
+            }
+        };
         let checks =
             program_control::CheckScope::enter(task.state.stopped_paths.is_some() && task.frame.arm_error.is_none());
-        let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond);
+        let mut solver = restore_task_solver(ctx, task.checkpoint, task.fork_cond);
         let fork_sink = SingleForkSink { queue: &queue };
         let result = run(
             0,
