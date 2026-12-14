@@ -2620,6 +2620,7 @@ thread_local! {
 /// let mut solver = Solver::from_checkpoint(&ctx, point);
 /// assert!(solver.check_sat(SourceLoc::unknown()) == SmtResult::Unsat);
 pub struct Solver<'ctx, B> {
+    identity: std::cell::OnceCell<Arc<()>>,
     trace: Trace<B>,
     call_memo: call_memo::Memo<B>,
     next_var: u32,
@@ -3322,7 +3323,7 @@ pub(crate) mod test_queries {
         static OPTIONS: Cell<Option<SolverOptions>> = const { Cell::new(None) };
         static RESULTS: RefCell<VecDeque<Option<z3_sys::Z3_lbool>>> = const { RefCell::new(VecDeque::new()) };
         static OBSERVED_BRANCHES: RefCell<Option<ObservedBranches>> = const { RefCell::new(None) };
-        static PURPOSES: RefCell<VecDeque<&'static str>> = const { RefCell::new(VecDeque::new()) };
+        static PURPOSES: RefCell<VecDeque<(&'static str, &'static str)>> = const { RefCell::new(VecDeque::new()) };
     }
 
     pub(super) fn solver_options() -> Option<SolverOptions> {
@@ -3361,9 +3362,17 @@ pub(crate) mod test_queries {
     }
 
     pub(crate) fn with_unknown_purposes<T>(purposes: &[&'static str], run: impl FnOnce() -> T) -> T {
+        with_query_failures(purposes, "测试注入", run)
+    }
+
+    pub(crate) fn with_query_failures<T>(
+        purposes: &[&'static str],
+        reason: &'static str,
+        run: impl FnOnce() -> T,
+    ) -> T {
         PURPOSES.with(|slot| {
             assert!(slot.borrow().is_empty());
-            slot.borrow_mut().extend(purposes);
+            slot.borrow_mut().extend(purposes.iter().map(|&purpose| (purpose, reason)));
         });
         struct Reset;
         impl Drop for Reset {
@@ -3421,9 +3430,8 @@ pub(crate) mod test_queries {
         }
         PURPOSES.with(|slot| {
             let mut list = slot.borrow_mut();
-            if list.front().is_some_and(|purpose| *purpose == label) {
-                list.pop_front();
-                Some("测试注入")
+            if list.front().is_some_and(|(purpose, _)| *purpose == label) {
+                list.pop_front().map(|(_, reason)| reason)
             } else {
                 None
             }
@@ -3596,6 +3604,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.ctx
     }
 
+    /// 实例标识随求解器移动，从检查点恢复的新实例拥有独立标识。
+    pub(crate) fn identity(&self) -> &Arc<()> {
+        self.identity.get_or_init(|| Arc::new(()))
+    }
+
     pub fn new(ctx: &'ctx Context) -> Self {
         Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Integer, None, false)
     }
@@ -3632,6 +3645,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             };
 
             Solver {
+                identity: std::cell::OnceCell::new(),
                 ctx,
                 z3_solver,
                 native_assertions: Vec::new(),

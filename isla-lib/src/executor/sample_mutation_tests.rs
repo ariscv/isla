@@ -118,6 +118,144 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
 }
 
 #[test]
+fn mutation_历史增量阻断不污染父本与其他目标类() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let loc = SourceLoc::unknown();
+    let payload = solver.declare_bitvector(3, loc);
+    let flag = solver.declare_const(Ty::Bool, loc);
+    let records = vec![super::tests::judge_record(0, flag)];
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("flag".into(), Val::Symbolic(flag)), ("data".into(), Val::Symbolic(payload))]),
+        post: BTreeMap::new(),
+        result: Val::Symbolic(payload),
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(sat(&mut solver).unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    parent.pre_registers.insert("data".into(), json!({"bits":"000"}));
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut seen = BTreeSet::new();
+    for round in 0..8 {
+        for target in ["0", "1"] {
+            parent.pre_registers.insert("flag".into(), json!({"bool":target == "1"}));
+            let changed = mutator.generate(&path, &mut solver, &shared, &parent, target, false, &mut || 0).unwrap();
+            assert_eq!(changed.is_none(), round == 7);
+            if let Some(changed) = changed {
+                assert_eq!(changed.sample.pre_registers["flag"], json!({"bool":target == "1"}));
+                let data = changed.sample.pre_registers["data"]["bits"].as_str().unwrap();
+                assert_ne!(data, "000");
+                assert!(seen.insert((target, data.to_owned())));
+                assert_eq!(path.check(&mut solver, &shared, &changed.sample).unwrap(), Some(true));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 14);
+    assert_eq!(solver.transaction_depth(), 0);
+}
+
+#[test]
+fn mutation_异宽守卫分支按位宽分别阻断() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let loc = SourceLoc::unknown();
+    let guard = solver.declare_const(Ty::Bool, loc);
+    let short = solver.declare_bitvector(4, loc);
+    let long = solver.declare_bitvector(8, loc);
+    solver.assert_eq(Exp::Var(short), bits64(1, 4));
+    solver.assert_eq(Exp::Var(long), bits64(1, 8));
+    let value = Val::Guarded(guard, Box::new((Val::Symbolic(short), Val::Symbolic(long))));
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("data".into(), value.clone())]),
+        post: BTreeMap::new(),
+        result: value,
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(sat(&mut solver).unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    parent.pre_registers.insert("data".into(), json!({"bits":"00000001"}));
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    for expected in ["0001", "00000001"] {
+        let changed = mutator.generate(&path, &mut solver, &shared, &parent, "", false, &mut || 1).unwrap().unwrap();
+        assert_eq!(changed.sample.pre_registers["data"], json!({"bits":expected}));
+        assert_eq!(changed.sample.result, json!({"bits":expected}));
+        parent = changed.sample;
+    }
+    assert!(mutator.generate(&path, &mut solver, &shared, &parent, "", false, &mut || 1).unwrap().is_none());
+}
+
+#[test]
+fn mutation_未证明和超时后重试保留历史且不跳过候选() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let x = solver.declare_bitvector(2, SourceLoc::unknown());
+    solver.assert(Exp::Neq(Box::new(Exp::Var(x)), Box::new(bits64(3, 2))));
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("x".into(), Val::Symbolic(x))]),
+        post: BTreeMap::new(),
+        result: Val::Symbolic(x),
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(sat(&mut solver).unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    parent.pre_registers.insert("x".into(), json!({"bits":"00"}));
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut generate =
+        |solver: &mut Solver<B64>| mutator.generate(&path, solver, &shared, &parent, "", false, &mut || 1);
+    assert_eq!(generate(&mut solver).unwrap().unwrap().sample.pre_registers["x"], json!({"bits":"01"}));
+    let failed = solver.with_deferred_region_queries(&mut generate);
+    assert!(matches!(failed, Err(ExecError::Unproven(_))));
+    assert_eq!(solver.transaction_depth(), 0);
+    // 父本绑定成功后，让第一条带历史阻断的候选查询超时。
+    let failed = crate::smt::test_queries::with_query_failures(&["general"], "timeout", || generate(&mut solver));
+    assert!(matches!(failed, Err(ExecError::Smt(crate::error::SmtError::Z3Timeout(_)))));
+    assert_eq!(solver.transaction_depth(), 0);
+    assert_eq!(generate(&mut solver).unwrap().unwrap().sample.pre_registers["x"], json!({"bits":"10"}));
+    assert!(generate(&mut solver).unwrap().is_none());
+}
+
+#[test]
+#[should_panic(expected = "变异器必须复用创建时的求解器")]
+fn mutation_拒绝同一上下文中的其他求解器() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let x = solver.declare_bitvector(1, SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("x".into(), Val::Symbolic(x))]),
+        post: BTreeMap::new(),
+        result: Val::Symbolic(x),
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(sat(&mut solver).unwrap());
+    let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut moved = solver;
+    mutator.generate(&path, &mut moved, &shared, &parent, "", false, &mut || 1).unwrap().unwrap();
+    let mut other = Solver::from_checkpoint(&context, crate::smt::checkpoint(&mut moved));
+    mutator.generate(&path, &mut other, &shared, &parent, "", false, &mut || 1).unwrap();
+}
+
+#[test]
 fn mutation_a_mutates_an_active_boolean_field() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
