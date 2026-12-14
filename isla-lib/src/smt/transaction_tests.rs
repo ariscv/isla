@@ -5,6 +5,45 @@ use smtlib::Def::*;
 use smtlib::Exp::*;
 
 #[test]
+fn buffered_assertions_reuse_shared_definitions_without_first_read_simplification() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for commit in [false, true] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let input = solver.declare_bitvector(8, info);
+        let guard = solver.declare_const(Ty::Bool, info);
+        let sum = solver.define_const(Bvadd(Box::new(Var(input)), Box::new(smtlib::bits64(3, 8))), info);
+        let test = solver.define_const(Eq(Box::new(Var(sum)), Box::new(smtlib::bits64(17, 8))), info);
+        let root = solver.start_transaction();
+        solver.start_transaction_with_guard(Some(Var(guard)));
+        solver.assert(Var(test));
+        solver.commit_transaction();
+        let before = AST_SIMPLIFY_CALLS.get();
+        assert_eq!(solver.transaction_assertions().len(), 1);
+        if commit {
+            solver.commit_transaction();
+        } else {
+            solver.rollback_transaction(root);
+        }
+        assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+        let case = |active, value| {
+            And(
+                Box::new(if active { Var(guard) } else { Not(Box::new(Var(guard))) }),
+                Box::new(Eq(Box::new(Var(input)), Box::new(smtlib::bits64(value, 8)))),
+            )
+        };
+        assert!(solver.check_sat_with(&case(false, 0), info).is_sat().unwrap());
+        assert!(solver.check_sat_with(&case(true, 14), info).is_sat().unwrap());
+        if commit {
+            assert!(solver.check_sat_with(&case(true, 0), info).is_unsat().unwrap());
+        } else {
+            assert!(solver.check_sat_with(&case(true, 0), info).is_sat().unwrap());
+        }
+    }
+}
+
+#[test]
 fn compact_declaration_undo_replays_shared_prefix() {
     assert_eq!(std::mem::size_of::<DeclarationUndoOp>(), 8);
     configure_tastic(Tactic::Qfaufbv);
