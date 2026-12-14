@@ -665,6 +665,96 @@ fn bitwuzla_input_trial_releases_definitions_and_never_refutes_the_original() {
     }
 }
 
+#[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+#[test]
+fn bitwuzla_exhausted_field_trial_still_allows_the_proof() {
+    if !query::tests::backend_child("smt::query_tests::bitwuzla_exhausted_field_trial_still_allows_the_proof")
+        || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    let inputs: [Sym; 4] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+    for &input in &inputs {
+        solver.assert_eq(Extract(5, 2, Box::new(Var(input))), smtlib::bits64(3, 4));
+    }
+    for pair in inputs.chunks_exact(2) {
+        solver.assert(Bvule(Box::new(Var(pair[0])), Box::new(Var(pair[1]))));
+    }
+    // 占满整式竞速的额度，强制在同一线程上依次试取见证和反证。
+    let permits: Vec<_> = (0..query::HEAVY_QUERY_CAPACITY).map(|_| query::HEAVY_QUERIES.acquire().unwrap()).collect();
+    let flag = solver.declare_const(Ty::Bool, info);
+    let term = solver.translate_exp(&Var(flag));
+    let neg = term.mk_not();
+    let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(2), info);
+    let before = z3_timeout::path_smt_stats();
+    sat::TEST_WAIT_FOR_DEADLINE.set(true);
+    let result = z3_timeout::with_query_deadline(deadline, || {
+        solver.flat_query(&[term.z3_ast, neg.z3_ast], 0, &[], None, info, query::FlatQueryMode::Complete)
+    });
+    drop(permits);
+    assert!(!sat::TEST_WAIT_FOR_DEADLINE.get());
+    assert!(matches!(result, Ok(Some(query::FlatQuery::ProvenUnsat))));
+    assert_eq!(z3_timeout::path_smt_stats().timeouts, before.timeouts);
+    assert!(solver.bitwuzla_trial.is_none());
+}
+
+#[test]
+fn flat_query_rejects_exhausted_bitvector_domains_without_native_search() {
+    if !query::tests::backend_child(
+        "smt::query_tests::flat_query_rejects_exhausted_bitvector_domains_without_native_search",
+    ) {
+        return;
+    }
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    let x = solver.declare_bitvector(16, info);
+    let y = solver.declare_bitvector(16, info);
+    let guard = solver.declare_const(Ty::Bool, info);
+    for width in [1, 2, 3] {
+        let expr = |word| Extract(width + 1, 2, Box::new(Var(word)));
+        let exclude = |word, n| {
+            let field = Box::new(expr(word));
+            let value = Box::new(smtlib::bits64(n, width));
+            if n % 2 == 0 {
+                Not(Box::new(Eq(field, value)))
+            } else {
+                Neq(value, field)
+            }
+        };
+        let last = (1 << width) - 1;
+        let common = (0..last).map(|n| exclude(x, n)).reduce(|a, b| And(Box::new(a), Box::new(b))).unwrap();
+        let common = solver.translate_exp(&common);
+        for (final_term, dead) in [
+            (exclude(x, last), true),
+            (exclude(x, 0), false),
+            (exclude(y, last), false),
+            (Or(Box::new(Var(guard)), Box::new(exclude(x, last))), false),
+            (Not(Box::new(exclude(x, last))), false),
+        ] {
+            let final_term = solver.translate_exp(&final_term);
+            let before = z3_timeout::test_query_count();
+            let result = solver
+                .flat_query(&[common.z3_ast, final_term.z3_ast], 1, &[], None, info, query::FlatQueryMode::Complete)
+                .unwrap();
+            assert_eq!(z3_timeout::test_query_count(), before);
+            if dead {
+                assert!(matches!(result, Some(query::FlatQuery::ProvenUnsat)));
+            } else {
+                let Some(query::FlatQuery::Complete(q)) = result else {
+                    panic!("未穷尽取值时必须保留整式")
+                };
+                assert_eq!(q.check_lowered(SmtOperation::CheckSat, &[], info).unwrap(), Z3_L_TRUE);
+            }
+        }
+    }
+}
+
 #[test]
 fn field_slice_only_delivers_verified_models() {
     if !query::tests::backend_child("smt::query_tests::field_slice_only_delivers_verified_models") {

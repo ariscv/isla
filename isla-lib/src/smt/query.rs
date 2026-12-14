@@ -1362,6 +1362,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return Ok(None);
             }
         }
+        if unsafe { finite_domain::exhausted_by_disequalities(ctx, &complete)? } {
+            self.record_check_result(&Unsat, self.z3_solver);
+            return Ok(Some(FlatQuery::ProvenUnsat));
+        }
         if crate::executor::stats::region_progress::needs_footprint() {
             self.profile_query_footprint(assumptions, path_len);
         }
@@ -1409,6 +1413,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let (fields, comparisons) = unsafe { field_slice::equalities(self.ctx, &complete)? };
             let try_proofs = |solver: &mut Self| -> Result<Option<FlatQuery<'ctx>>, SmtError> {
                 if !fields.is_empty() {
+                    // 见证搜索和守卫反证共用一个线程。平分剩余时间，见证提前结束时
+                    // 全部余量仍留给反证；独立整式搜索始终保留原截止时间。
+                    let witness_until = z3_timeout::query_deadline()
+                        .filter(|_| config.backend == Z3Backend::Bitwuzla)
+                        .map(|deadline| {
+                            let now = Instant::now();
+                            now + deadline.until.saturating_duration_since(now) / 2
+                        });
+                    let try_witness = |solver: &mut Self, query: &QuerySolver<'ctx>| {
+                        if let Some(until) = witness_until {
+                            let remaining = until.saturating_duration_since(Instant::now()).as_millis();
+                            if remaining == 0 {
+                                return Ok(false);
+                            }
+                            query.set_timeout_ms(remaining.min(u128::from(u32::MAX)) as u32);
+                        }
+                        verified_slice(solver, query)
+                    };
                     let query = unsafe { solver.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
                     for eq in &fields {
                         unsafe { Z3_solver_assert(ctx, query.z3_solver, eq.z3_ast) };
@@ -1429,7 +1451,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                         query
                     };
-                    let verified = verified_slice(solver, &query)?;
+                    let verified = try_witness(solver, &query)?;
                     #[cfg(has_bitwuzla)]
                     if let Some(trial) = query.lowering.as_ref().and_then(|lowering| lowering.trial.as_ref()) {
                         solver.bitwuzla_trial = trial.cache.take();
@@ -1445,7 +1467,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     // 相同用途的输入未必能取相同值。若已有见证能固定更多独立输入，
                     // 允许保留各自的旧值，重新求解当前目标和所有依赖定义。
                     #[cfg(has_bitwuzla)]
-                    if config.backend == Z3Backend::Bitwuzla && path_len < assumptions.len() {
+                    if config.backend == Z3Backend::Bitwuzla
+                        && path_len < assumptions.len()
+                        && witness_until.is_none_or(|until| Instant::now() < until)
+                    {
                         let mut targets = assumptions[path_len..].to_vec();
                         targets.extend(original_target.map(|term| term.z3_ast));
                         let locks = solver.input_witness_locks(&complete, &targets)?;
@@ -1458,7 +1483,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 }
                                 unsafe { Z3_solver_assert(ctx, query.z3_solver, eq.z3_ast) };
                             }
-                            if verified_slice(solver, &query)? {
+                            if try_witness(solver, &query)? {
                                 return Ok(Some(FlatQuery::VerifiedSat));
                             }
                         }
