@@ -2635,6 +2635,10 @@ pub struct Solver<'ctx, B> {
     native_assertions: Vec<Ast<'ctx>>,
     seed: SolverSeed,
     incremental_checks: bool,
+    #[cfg(has_bitwuzla)]
+    bitwuzla_prefix: Option<bitwuzla::Prefix<'ctx>>,
+    #[cfg(has_bitwuzla)]
+    bitwuzla_trial: Option<bitwuzla::Prefix<'ctx>>,
     region_query: Option<query::RegionQuery<'ctx>>,
     floating_point_seen: Cell<bool>,
     ctx: &'ctx Context,
@@ -3651,6 +3655,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 native_assertions: Vec::new(),
                 seed,
                 incremental_checks: false,
+                #[cfg(has_bitwuzla)]
+                bitwuzla_prefix: None,
+                #[cfg(has_bitwuzla)]
+                bitwuzla_trial: None,
                 region_query: None,
                 floating_point_seen: Cell::new(false),
                 next_var: 0,

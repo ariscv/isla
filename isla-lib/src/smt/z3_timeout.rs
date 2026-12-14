@@ -37,6 +37,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_WAIT_FOR_WATCHDOG: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_ON_ARM: Cell<Option<std::sync::mpsc::Sender<()>>> = const { Cell::new(None) };
     pub(super) static TEST_AFTER_WATCHDOG: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     pub(super) static TEST_INTERRUPT_NEXT_MODEL_EVAL: Cell<bool> = const { Cell::new(false) };
     pub(super) static TEST_EXPECT_MODEL_CANCELED: Cell<bool> = const { Cell::new(false) };
@@ -196,6 +197,12 @@ fn solver_check(context: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast], 
 
 static NATIVE_CHECK_COUNT: OnceLock<AtomicU64> = OnceLock::new();
 
+pub(super) fn count_native_check() {
+    if let Some(counter) = NATIVE_CHECK_COUNT.get() {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// 为一次独立执行启用原生 Z3 检查计数，覆盖所有工作线程。
 pub fn enable_native_check_count() {
     assert!(NATIVE_CHECK_COUNT.set(AtomicU64::new(0)).is_ok(), "原生检查计数只能启用一次");
@@ -296,7 +303,7 @@ impl ArmErrorSmtCall {
     }
 }
 
-fn record_path_smt_call(operation: SmtOperation, source_loc: SourceLoc, wall: Duration, timed_out: bool) {
+pub(super) fn record_path_smt_call(operation: SmtOperation, source_loc: SourceLoc, wall: Duration, timed_out: bool) {
     if let Some(previous) = ARM_ERROR_CALL.get() {
         assert!(previous.is_none(), "单个错误叶只能触发一次增量 SMT 查询");
         ARM_ERROR_CALL.set(Some(Some(ArmErrorSmtCall { operation, source: source_loc, wall, timed_out })));
@@ -490,6 +497,16 @@ pub(super) fn with_query_deadline<T>(deadline: QueryDeadline, query: impl FnOnce
 // 关闭全局 SMT 限时时，析取试片仍有局部预算。
 mod watchdog;
 
+#[cfg(has_bitwuzla)]
+pub(super) use super::bitwuzla::exact_done as probe_canceled;
+#[cfg(has_bitwuzla)]
+pub(super) use watchdog::probe_interrupt;
+
+#[cfg(not(has_bitwuzla))]
+pub(super) fn probe_canceled() -> bool {
+    false
+}
+
 pub(super) fn watchdog_canceled(context: Z3_context) -> bool {
     watchdog::canceled(context)
 }
@@ -502,7 +519,7 @@ fn timed_call<T>(
     local: Option<(QueryDeadline, T)>,
     formula_size: impl FnOnce() -> Option<(u32, usize)>,
     call: impl FnOnce() -> T,
-) -> (Result<T, Z3TimeoutError>, Duration) {
+) -> (Result<Option<T>, Z3TimeoutError>, Duration) {
     let started = Instant::now();
     let account = path_account::Scope::smt(started);
     let clear = ClearCancellation::new(context);
@@ -524,21 +541,18 @@ fn timed_call<T>(
             .or(deadline)
             .or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(started, limit, source)))
         {
-            if started >= deadline.until {
-                return Err(Z3TimeoutError::Interrupted(deadline.limit));
-            }
             return watchdog::call_until(context, deadline.until, deadline.limit, &clear.query, operation, run);
         }
-        Ok(run())
+        Ok(Some(run()))
     });
     drop(clear);
     let result = match result {
         None => Err(Z3TimeoutError::ProgramStopped),
-        Some(Err(_)) if crate::executor::program_control::stopping() => Err(Z3TimeoutError::ProgramStopped),
+        Some(Err(_) | Ok(None)) if crate::executor::program_control::stopping() => Err(Z3TimeoutError::ProgramStopped),
         // 局部限额只结束试探。注销期间若整次查询也到期，以整次查询的限时为准。
         Some(Err(Z3TimeoutError::Interrupted(_))) if local.is_some() => match deadline {
             Some(outer) if Instant::now() >= outer.until => Err(Z3TimeoutError::Interrupted(outer.limit)),
-            _ => Ok(local.unwrap().1),
+            _ => Ok(Some(local.unwrap().1)),
         },
         Some(result) => result,
     };
@@ -591,22 +605,20 @@ fn checked_solver_call(
         local.map(|limit| (limit, z3_sys::Z3_L_UNDEF)),
         || Some(formula_size(context, solver, assumptions.len())),
         || {
-            if let Some(counter) = NATIVE_CHECK_COUNT.get() {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
+            count_native_check();
             match lowering {
                 Some(query) => unsafe { query.check(solver, assumptions, effective.map(|d| d.until)) },
                 None => solver_check(context, solver, assumptions, count),
             }
         },
     );
-    if local.is_some() && result == Ok(z3_sys::Z3_L_UNDEF) {
+    if local.is_some() && result == Ok(Some(z3_sys::Z3_L_UNDEF)) {
         let reason = &lowering.unwrap().reason;
         if reason.get() == "unknown" {
             reason.set("timeout");
         }
     }
-    (result, elapsed)
+    (result.map(|answer| answer.unwrap_or(z3_sys::Z3_L_UNDEF)), elapsed)
 }
 
 #[cfg(feature = "smt-thread-interrupt")]
@@ -687,10 +699,14 @@ fn probe_timeout(
 }
 
 /// 守卫预处理与后续探针共用逻辑查询的截止时间。只在中断时装配导出用的断言。
-pub(super) fn preprocess<T>(ctx: &super::Context, terms: &[Z3_ast], apply: impl FnOnce() -> T) -> Result<T, SmtError> {
+pub(super) fn preprocess<T>(
+    ctx: &super::Context,
+    terms: &[Z3_ast],
+    apply: impl FnOnce() -> T,
+) -> Result<Option<T>, SmtError> {
     let context = ctx.z3_ctx;
     let Some(deadline) = query_deadline() else {
-        return program_call(context, apply).ok_or(SmtError::ProgramStopped);
+        return program_call(context, apply).map(Some).ok_or(SmtError::ProgramStopped);
     };
     let operation = SmtOperation::CheckSat;
     let source = deadline.source;
@@ -777,7 +793,7 @@ pub(super) fn assumption_core(
     solver: Z3_solver,
     assumptions: &[Z3_ast],
     source: SourceLoc,
-) -> Result<ahash::AHashSet<Z3_ast>, Z3TimeoutError> {
+) -> Result<Option<ahash::AHashSet<Z3_ast>>, Z3TimeoutError> {
     use crate::executor::program_control::stopping;
     use z3_sys::*;
     struct Core(Z3_context, Z3_ast_vector);
@@ -808,6 +824,9 @@ pub(super) fn assumption_core(
                 if stopping() {
                     return Err(Z3TimeoutError::ProgramStopped);
                 }
+                if probe_canceled() {
+                    break;
+                }
                 if let Some(deadline) = deadline {
                     if Instant::now() >= deadline.until {
                         return Err(Z3TimeoutError::Interrupted(deadline.limit));
@@ -819,6 +838,7 @@ pub(super) fn assumption_core(
         },
     )
     .0?
+    .transpose()
 }
 
 #[allow(non_snake_case)]
@@ -874,6 +894,7 @@ pub(super) fn timeout_Z3_model_eval(
         || unsafe { model_eval(context, model, ast, completion, result) },
     )
     .0
+    .map(|evaluated| evaluated.expect("直接模型求值不能参与整式竞速"))
 }
 
 pub(super) unsafe fn verify_model_eval(
@@ -903,7 +924,7 @@ pub(super) unsafe fn verify_model_eval(
     )
     .0
     {
-        Ok(evaluated) => Ok(evaluated),
+        Ok(evaluated) => Ok(evaluated == Some(true)),
         Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
         Err(Z3TimeoutError::Interrupted(limit)) => {
             #[cfg(feature = "smt-thread-interrupt")]
@@ -1004,7 +1025,7 @@ mod tests {
     ) -> Result<T, Z3TimeoutError> {
         let source = SourceLoc::unknown();
         let deadline = QueryDeadline::new(Instant::now(), duration, source);
-        timed_call(context, SmtOperation::CheckSat, source, Some(deadline), None, || None, call).0
+        timed_call(context, SmtOperation::CheckSat, source, Some(deadline), None, || None, call).0.map(Option::unwrap)
     }
 
     #[test]
@@ -1095,7 +1116,7 @@ mod smtperf_tests {
         let (result, _) =
             timed_call(context.z3_ctx, SmtOperation::ModelEval, SourceLoc::unknown(), None, None, || None, || true);
 
-        assert_eq!(result, Ok(true));
+        assert_eq!(result, Ok(Some(true)));
         let report = take_smtperf_report();
         assert!(report.contains("SMT 未超时求解耗时样本总数: 1"));
         assert!(report.contains("operation: ModelEval"));

@@ -45,6 +45,41 @@ fn required_constant<T>(value: Option<T>, invariant: &str) -> Option<T> {
 
 type Bound = Option<Vec<Exp<Sym>>>;
 
+/// 只有正合取中的不等式可以直接排除取值。按当前 AST 的身份归组，
+/// 不依赖符号编号、位域来源或固定宽度，也不枚举尚未出现的值。
+pub(super) unsafe fn exhausted_by_disequalities(ctx: Z3_context, roots: &[Z3_ast]) -> Result<bool, SmtError> {
+    let terms = query::flatten_connective(ctx, roots, decl_kind::AND).ok_or(SmtError::ProgramStopped)?;
+    let mut excluded = ahash::AHashMap::<Z3_ast, ahash::AHashSet<u128>>::new();
+    for &term in &terms {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        let Some((app, kind)) = rewrite::application(ctx, term) else { continue };
+        let comparison = match kind {
+            decl_kind::NOT => {
+                let Some((eq, decl_kind::EQ)) = rewrite::application(ctx, Z3_get_app_arg(ctx, app, 0)) else {
+                    continue;
+                };
+                eq
+            }
+            decl_kind::DISTINCT if Z3_get_app_num_args(ctx, app) == 2 => app,
+            _ => continue,
+        };
+        let lhs = Z3_get_app_arg(ctx, comparison, 0);
+        let rhs = Z3_get_app_arg(ctx, comparison, 1);
+        let (input, constant) = if rewrite::is_bitvector_numeral(ctx, lhs) { (rhs, lhs) } else { (lhs, rhs) };
+        let Some(value) = rewrite::bitvector_numeral_u128(ctx, constant) else { continue };
+        let width = Z3_get_bv_sort_size(ctx, Z3_get_sort(ctx, constant));
+        let Some(size) = 1usize.checked_shl(width).filter(|&size| size <= terms.len()) else { continue };
+        let values = excluded.entry(input).or_default();
+        values.insert(value);
+        if values.len() == size {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // 小字段的结果本身就有完整上界，即使产生它的宽输入没有有限候选。
 fn narrow_width_bound(width: u32) -> Bound {
     matches!(width, 1 | 2).then(|| (0..1 << width).map(|value| bits64(value, width)).collect())

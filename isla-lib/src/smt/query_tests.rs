@@ -582,6 +582,179 @@ fn flat_query_choices(solver: &mut Solver<B64>, info: SourceLoc) -> ([Sym; 4], [
     (short, long)
 }
 
+#[cfg(has_bitwuzla)]
+#[test]
+fn bitwuzla_field_slice_reuses_only_matching_equalities_and_retracts_the_target() {
+    if !query::tests::backend_child(
+        "smt::query_tests::bitwuzla_field_slice_reuses_only_matching_equalities_and_retracts_the_target",
+    ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    let inputs: [Sym; 4] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+    let flag = solver.declare_const(Ty::Bool, info);
+    let before = bitwuzla::TEST_SESSIONS.get();
+    // 改变首次出现顺序会改变等值试片的配对，旧配对和新取值冲突。
+    for (order, positive, sessions) in [([0, 1, 2, 3], true, 1), ([0, 1, 2, 3], false, 1), ([0, 2, 1, 3], true, 2)] {
+        let [a, b, c, d] = order.map(|i| inputs[i]);
+        let pair = |x, y| Bvule(Box::new(Var(x)), Box::new(Var(y)));
+        let mut terms = vec![pair(a, b), pair(c, d)];
+        for (sym, value) in [(a, 1), (b, 2), (c, 1), (d, 2)] {
+            terms.push(Eq(Box::new(Extract(5, 2, Box::new(Var(sym)))), Box::new(smtlib::bits64(value, 4))));
+        }
+        terms.push(if positive { Var(flag) } else { Not(Box::new(Var(flag))) });
+        let targets: Vec<_> = terms.iter().map(|t| solver.translate_exp(t)).collect();
+        let roots: Vec<_> = targets.iter().map(|t| t.z3_ast).collect();
+        let result = solver.flat_query(&roots, 0, &[], None, info, query::FlatQueryMode::Complete).unwrap();
+        assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+        for term in terms {
+            assert_eq!(solver.cached_bool_value(&term).unwrap(), Some(true));
+        }
+        assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, sessions);
+    }
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
+fn bitwuzla_input_trial_releases_definitions_and_never_refutes_the_original() {
+    if !query::tests::backend_child(
+        "smt::query_tests::bitwuzla_input_trial_releases_definitions_and_never_refutes_the_original",
+    ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    for (stale, reject) in [(false, false), (true, false), (false, true)] {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let inputs: [Sym; 4] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+        let x = solver.declare_bitvector(8, info);
+        let y = solver.declare_bitvector(8, info);
+        let mut seed = vec![(x, ConstantValue::Bv64(8, 0)), (y, ConstantValue::Bv64(8, 1))];
+        solver.assert_eq(Var(y), Bvadd(Box::new(Var(x)), Box::new(smtlib::bits64(1, 8))));
+        for (i, &input) in inputs.iter().enumerate() {
+            solver.assert_eq(Extract(5, 2, Box::new(Var(input))), smtlib::bits64(i as u64, 4));
+            let value = if stale { 0 } else { (i as u64) << 2 };
+            seed.push((input, ConstantValue::Bv64(8, value)));
+        }
+        for pair in inputs.chunks_exact(2) {
+            solver.assert(Bvule(Box::new(Var(pair[0])), Box::new(Var(pair[1]))));
+        }
+        solver.remember_witness_inputs(&seed);
+        let new_x = Eq(Box::new(Var(x)), Box::new(smtlib::bits64(7, 8)));
+        let goal = solver.translate_exp(&new_x);
+        let original = if reject { goal.mk_not() } else { goal.clone() };
+        let result =
+            solver.flat_query(&[goal.z3_ast], 0, &[], Some(&original), info, query::FlatQueryMode::Complete).unwrap();
+        if stale || reject {
+            let Some(query::FlatQuery::Complete(q)) = result else {
+                panic!("加强试片失败后仍须保留完整查询")
+            };
+            assert!(!solver.has_stashed_model());
+            assert_eq!(q.check_lowered(SmtOperation::CheckSat, &[], info).unwrap(), Z3_L_TRUE);
+        } else {
+            assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+            assert_eq!(solver.cached_bool_value(&new_x).unwrap(), Some(true));
+            assert_eq!(Model::new(&solver).get_var(y).unwrap().unwrap_exp(), smtlib::bits64(8, 8));
+        }
+    }
+}
+
+#[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+#[test]
+fn bitwuzla_exhausted_field_trial_still_allows_the_proof() {
+    if !query::tests::backend_child("smt::query_tests::bitwuzla_exhausted_field_trial_still_allows_the_proof")
+        || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    let inputs: [Sym; 4] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+    for &input in &inputs {
+        solver.assert_eq(Extract(5, 2, Box::new(Var(input))), smtlib::bits64(3, 4));
+    }
+    for pair in inputs.chunks_exact(2) {
+        solver.assert(Bvule(Box::new(Var(pair[0])), Box::new(Var(pair[1]))));
+    }
+    // 占满整式竞速的额度，强制在同一线程上依次试取见证和反证。
+    let permits: Vec<_> = (0..query::HEAVY_QUERY_CAPACITY).map(|_| query::HEAVY_QUERIES.acquire().unwrap()).collect();
+    let flag = solver.declare_const(Ty::Bool, info);
+    let term = solver.translate_exp(&Var(flag));
+    let neg = term.mk_not();
+    let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(2), info);
+    let before = z3_timeout::path_smt_stats();
+    sat::TEST_WAIT_FOR_DEADLINE.set(true);
+    let result = z3_timeout::with_query_deadline(deadline, || {
+        solver.flat_query(&[term.z3_ast, neg.z3_ast], 0, &[], None, info, query::FlatQueryMode::Complete)
+    });
+    drop(permits);
+    assert!(!sat::TEST_WAIT_FOR_DEADLINE.get());
+    assert!(matches!(result, Ok(Some(query::FlatQuery::ProvenUnsat))));
+    assert_eq!(z3_timeout::path_smt_stats().timeouts, before.timeouts);
+    assert!(solver.bitwuzla_trial.is_none());
+}
+
+#[test]
+fn flat_query_rejects_exhausted_bitvector_domains_without_native_search() {
+    if !query::tests::backend_child(
+        "smt::query_tests::flat_query_rejects_exhausted_bitvector_domains_without_native_search",
+    ) {
+        return;
+    }
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    let x = solver.declare_bitvector(16, info);
+    let y = solver.declare_bitvector(16, info);
+    let guard = solver.declare_const(Ty::Bool, info);
+    for width in [1, 2, 3] {
+        let expr = |word| Extract(width + 1, 2, Box::new(Var(word)));
+        let exclude = |word, n| {
+            let field = Box::new(expr(word));
+            let value = Box::new(smtlib::bits64(n, width));
+            if n % 2 == 0 {
+                Not(Box::new(Eq(field, value)))
+            } else {
+                Neq(value, field)
+            }
+        };
+        let last = (1 << width) - 1;
+        let common = (0..last).map(|n| exclude(x, n)).reduce(|a, b| And(Box::new(a), Box::new(b))).unwrap();
+        let common = solver.translate_exp(&common);
+        for (final_term, dead) in [
+            (exclude(x, last), true),
+            (exclude(x, 0), false),
+            (exclude(y, last), false),
+            (Or(Box::new(Var(guard)), Box::new(exclude(x, last))), false),
+            (Not(Box::new(exclude(x, last))), false),
+        ] {
+            let final_term = solver.translate_exp(&final_term);
+            let before = z3_timeout::test_query_count();
+            let result = solver
+                .flat_query(&[common.z3_ast, final_term.z3_ast], 1, &[], None, info, query::FlatQueryMode::Complete)
+                .unwrap();
+            assert_eq!(z3_timeout::test_query_count(), before);
+            if dead {
+                assert!(matches!(result, Some(query::FlatQuery::ProvenUnsat)));
+            } else {
+                let Some(query::FlatQuery::Complete(q)) = result else {
+                    panic!("未穷尽取值时必须保留整式")
+                };
+                assert_eq!(q.check_lowered(SmtOperation::CheckSat, &[], info).unwrap(), Z3_L_TRUE);
+            }
+        }
+    }
+}
+
 #[test]
 fn field_slice_only_delivers_verified_models() {
     if !query::tests::backend_child("smt::query_tests::field_slice_only_delivers_verified_models") {
@@ -641,6 +814,52 @@ fn field_slice_only_delivers_verified_models() {
     }
 }
 
+#[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+#[test]
+fn bitwuzla_complete_search_checks_the_original_after_a_failed_field_slice() {
+    if !query::tests::backend_child(
+        "smt::query_tests::bitwuzla_complete_search_checks_the_original_after_a_failed_field_slice",
+    ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let info = SourceLoc::unknown();
+    z3_timeout::enable_native_check_count();
+    for reject in [false, true] {
+        let before = z3_timeout::native_check_count();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        // 用途相同的四个输入必须取互异的位域值。等值试片无解，整式却有解。
+        let inputs: [Sym; 4] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+        for (n, &input) in inputs.iter().enumerate() {
+            solver.assert(Eq(Box::new(Extract(5, 2, Box::new(Var(input)))), Box::new(smtlib::bits64(n as u64, 4))));
+        }
+        for pair in inputs.chunks_exact(2) {
+            solver.assert(Bvule(Box::new(Var(pair[0])), Box::new(Var(pair[1]))));
+        }
+        let original = Ast::mk_bool(&ctx, !reject);
+        let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(30), info);
+        let result = z3_timeout::with_query_deadline(deadline, || {
+            solver.flat_query(&[], 0, &[], Some(&original), info, query::FlatQueryMode::Complete)
+        })
+        .unwrap();
+        if reject {
+            assert!(matches!(result, Some(query::FlatQuery::Complete(_))));
+            assert!(!solver.has_stashed_model());
+        } else {
+            assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+            assert_eq!(Model::new(&solver).get_var(prefix).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+            assert_eq!(
+                solver.cached_bool_value(&Neq(Box::new(Var(inputs[0])), Box::new(Var(inputs[2])))).unwrap(),
+                Some(true)
+            );
+        }
+        assert_eq!(z3_timeout::native_check_count() - before, 2, "首个加强试片和并行整式各检查一次");
+        assert_eq!(query::HEAVY_QUERIES.active(), 0);
+    }
+}
+
 #[test]
 fn shared_field_choice_requires_a_complete_witness() {
     if !query::tests::backend_child("smt::query_tests::shared_field_choice_requires_a_complete_witness") {
@@ -660,6 +879,12 @@ fn shared_field_choice_requires_a_complete_witness() {
             let other = solver.declare_bitvector(8, info);
             solver.assert(field(input, n));
             solver.assert(Or(Box::new(choice.clone()), Box::new(Bvule(Box::new(Var(input)), Box::new(Var(other))))));
+        }
+        // 不含位域等式的独立析取不参与取值选择，数量超过候选子句也不应稀释覆盖率。
+        for _ in 0..6 {
+            let a = solver.declare_const(Ty::Bool, info);
+            let b = solver.declare_const(Ty::Bool, info);
+            solver.assert(Or(Box::new(Var(a)), Box::new(Var(b))));
         }
         if conflict {
             // 位域试片不能证明矛盾。两个等价守卫必须相异时，应先在原式上反证。
@@ -1476,6 +1701,40 @@ fn default_snapshot_interrupt_keeps_dump_and_restores_queries() {
         solver.rollback_transaction(tx);
         assert!(solver.check_sat_with(&Bool(false), info).is_unsat().unwrap());
     });
+}
+
+#[test]
+fn range_proof_lowers_large_active_guards_without_witness_locks() {
+    if !query::tests::backend_child("smt::query_tests::range_proof_lowers_large_active_guards_without_witness_locks") {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for native in [true, false] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        let value = solver.declare_bitvector(8, info);
+        let buffered = solver.declare_const(Ty::Bool, info);
+        let bound = |n| Bvule(Box::new(Var(value)), Box::new(smtlib::bits64(n, 8)));
+        let guard = large_active_guard(&mut solver, info, bound(31));
+        let tx = if native {
+            solver.start_transaction_with_guard(Some(guard))
+        } else {
+            let tx = solver.start_transaction();
+            solver.assert(guard);
+            tx
+        };
+        solver.assert(Var(buffered));
+        let overflow = Not(Box::new(bound(31)));
+        assert_eq!(solver.check_sat_with_for_range(&overflow, info), Unsat);
+        assert!(solver.region_query.is_none(), "大活动臂上的范围证明应直接降低整式");
+        assert_eq!(solver.check_sat_with_for_range(&bound(7), info), Sat);
+        assert_eq!(solver.cached_bool_value(&bound(7)).unwrap(), Some(true));
+        assert_eq!(solver.cached_bool_value(&Var(buffered)).unwrap(), Some(true));
+        assert_eq!(Model::new(&solver).get_var(prefix).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with_for_range(&overflow, info), Sat);
+    }
 }
 
 #[test]

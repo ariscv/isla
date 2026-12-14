@@ -7,7 +7,7 @@ pub(super) unsafe fn preprocess<'ctx>(
     ctx: &'ctx Context,
     fragment: &SatLoweringFragment<'_>,
     terms: &[Z3_ast],
-) -> Result<Ast<'ctx>, SmtError> {
+) -> Result<Option<Ast<'ctx>>, SmtError> {
     let z3 = ctx.z3_ctx;
     let narrowed = rewrite::narrow::lower_with_prefix(ctx, terms, std::iter::empty());
     let goal = sat::Goal::retain(z3, Z3_mk_goal(z3, false, false, false));
@@ -21,8 +21,10 @@ pub(super) unsafe fn preprocess<'ctx>(
         .into_iter()
         .take_while(|&name| name != c"bvarray2uf");
     let tactic = sat_pipeline(z3, fragment.ackermann_pairs, steps);
-    let result = z3_timeout::preprocess(ctx, terms, || sat::Applied::apply(z3, tactic.1, goal.1))?
-        .expect("等式预处理必须产生子目标");
+    let Some(result) = z3_timeout::preprocess(ctx, terms, || sat::Applied::apply(z3, tactic.1, goal.1))? else {
+        return Ok(None);
+    };
+    let result = result.expect("等式预处理必须产生子目标");
     assert_eq!(Z3_apply_result_get_num_subgoals(z3, result.1), 1);
     let normalized = Z3_apply_result_get_subgoal(z3, result.1, 0);
     assert_eq!(Z3_goal_precision(z3, normalized), GoalPrec::Precise);
@@ -38,7 +40,7 @@ pub(super) unsafe fn preprocess<'ctx>(
         }
         witness_shadow::owned_ast(ctx, Z3_mk_and(z3, assertions.len().try_into().unwrap(), assertions.as_ptr()))
     };
-    Ok(root)
+    Ok(Some(root))
 }
 
 struct Node {
@@ -135,7 +137,7 @@ fn assumption_core(
     probe: &QuerySolver<'_>,
     assumptions: &[Z3_ast],
     info: SourceLoc,
-) -> Result<ahash::AHashSet<Z3_ast>, SmtError> {
+) -> Result<Option<ahash::AHashSet<Z3_ast>>, SmtError> {
     let started = Instant::now();
     let z3 = probe.ctx.z3_ctx;
     z3_timeout::assumption_core(z3, probe.z3_solver, assumptions, info).map_err(|error| {
@@ -180,8 +182,8 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     let comparison_budget = original_comparisons.max(original.len());
     let mut comparisons = Vec::new();
     // 先在守卫影响位向量值处引入同宽自由值，再寻找外层判定中的共享守卫。
+    let mut cuts = Vec::new();
     for project in [true, false] {
-        let mut cuts = Vec::new();
         for i in 0..nodes.len() {
             if stopping() {
                 return Err(SmtError::ProgramStopped);
@@ -263,7 +265,10 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         return Ok(true);
     }
     let check_congruence = || -> Result<bool, SmtError> {
-        let Some(relaxed) = comparison_congruence(ctx, fragment, root, &original)? else {
+        if z3_timeout::probe_canceled() {
+            return Ok(false);
+        }
+        let Some(relaxed) = comparison_congruence(ctx, fragment, root, &original, |_| true)? else {
             return Ok(false);
         };
         Ok(query(relaxed.z3_ast)?.1 == Z3_L_FALSE)
@@ -272,6 +277,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         return check_congruence();
     }
     let check_visible = |reduced: &Ast<'ctx>| -> Result<bool, SmtError> {
+        if z3_timeout::probe_canceled() {
+            return Ok(false);
+        }
         let mut bindings = Vec::new();
         for &i in &comparisons {
             if stopping() {
@@ -283,7 +291,47 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             }
         }
         let relaxed = reduced.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
-        Ok(query(relaxed.z3_ast)?.1 == Z3_L_FALSE)
+        if relaxed.z3_ast == root.z3_ast {
+            return Ok(false);
+        }
+        if query(relaxed.z3_ast)?.1 == Z3_L_FALSE {
+            return Ok(true);
+        }
+        // 联合反证也可能需要跨层条件值。把同一批替换直接应用于投影前的整式，
+        // 只有投影后结构未变的比较会被放宽。每个新命题仍可取原比较的真值。
+        if !joint || !expensive || formula.z3_ast == root.z3_ast {
+            return Ok(false);
+        }
+        // 跨越条件值的比较在投影后改变了结构。恢复它们的原操作数，保留同一比较族中
+        // 可见侧的位向量语义。只有被替换的一侧需要引入新命题。
+        let independent: ahash::AHashSet<_> = bindings.iter().map(|(term, _)| term.z3_ast).collect();
+        let remaining: Vec<_> = original.iter().copied().filter(|(term, _)| !independent.contains(term)).collect();
+        let changed = hidden - (original.len() - remaining.len());
+        if changed > local_cost {
+            let hidden_terms: Vec<_> = bindings.iter().map(|(term, _)| term.z3_ast).collect();
+            let restore: Vec<_> = cuts.iter().map(|(term, atom)| (atom.clone(), term.clone())).collect();
+            let restored = owned(Z3_mk_and(z3, hidden_terms.len().try_into().unwrap(), hidden_terms.as_ptr()))
+                .substitute_bindings(&restore)
+                .ok_or(SmtError::ProgramStopped)?;
+            let hidden_terms: ahash::AHashSet<_> = flatten_connective(z3, &[restored.z3_ast], decl_kind::AND)
+                .ok_or(SmtError::ProgramStopped)?
+                .into_iter()
+                .collect();
+            if let Some(mixed) = comparison_congruence(ctx, fragment, root, &remaining, |t| hidden_terms.contains(&t))?
+            {
+                let mixed = mixed.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+                if query(mixed.z3_ast)?.1 == Z3_L_FALSE {
+                    return Ok(true);
+                }
+            }
+        }
+        let intact = root.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        if intact.z3_ast != root.z3_ast && intact.z3_ast != relaxed.z3_ast && query(intact.z3_ast)?.1 == Z3_L_FALSE {
+            return Ok(true);
+        }
+        // 不可见比较各自独立时会丢失相等操作数之间的关系。重新从原式出发，
+        // 尝试按比较族保留同余性，不带入取核时的任何假设。
+        check_congruence()
     };
     if expensive {
         // 可见守卫与局部前提复用同一比较时，先在布尔放宽式上寻找需要单独证明的守卫。
@@ -310,18 +358,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 guards.push(i);
             }
         }
-        if joint || hidden == 0 {
-            abstract_predicates(ctx, fragment, &nodes, &mut bindings)?;
-        } else {
-            // 守卫和非常量比较均被放宽。原式的每个模型都能用对应子式的值填充新变量。
-            for &i in &comparisons {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
-                let term = nodes[i].term;
-                bindings.push((owned(term), owned(fragment.fresh_const(z3, Z3_get_sort(z3, term))?)));
-            }
-        }
+        // 取核只依赖布尔结构。即使不可见比较很少，残留的数组读和位向量等式也可能
+        // 让原生求解器反复展开整条前缀。核内证明仍使用未放宽的局部前提。
+        abstract_predicates(ctx, fragment, &nodes, &mut bindings)?;
         let relaxed = formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
         // 只有提取假设核需要 Z3 的原生接口。核内各守卫的反证仍由所选后端执行。
         let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
@@ -333,7 +372,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
                 break;
             }
-            let core = assumption_core(&probe, &assumptions, info)?;
+            let Some(core) = assumption_core(&probe, &assumptions, info)? else {
+                return Ok(false);
+            };
             let required: Vec<_> = guards
                 .iter()
                 .copied()
@@ -362,6 +403,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             let mut shapes = ahash::AHashMap::new();
             let mut proven = ahash::AHashSet::new();
             for i in required {
+                if z3_timeout::probe_canceled() {
+                    return Ok(false);
+                }
                 if proved_guards.contains(&i) {
                     continue;
                 }
@@ -418,6 +462,11 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     if hidden == 0 {
         return Ok(false);
     }
+    // 即使逐项检查便宜，投影也可能切断决定守卫的条件值。不可见比较占多数时，
+    // 先在投影前的原式上放宽结构未变的比较，不要求局部前提能独立固定守卫。
+    if joint && formula.z3_ast != root.z3_ast && check_visible(root)? {
+        return Ok(true);
+    }
     let terms: Vec<_> = local.iter().map(|&i| nodes[i].term).collect();
     let premise = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
     let (base, res) = query(premise.z3_ast)?;
@@ -438,6 +487,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     }
     let mut bindings = Vec::new();
     while let Some(binding) = pending.pop() {
+        if z3_timeout::probe_canceled() {
+            return Ok(false);
+        }
         if stopping() {
             return Err(SmtError::ProgramStopped);
         }
@@ -715,7 +767,9 @@ unsafe fn paired_guards<'ctx, B: BV>(
     if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
         return Ok(false);
     }
-    let core = assumption_core(&probe, &assumptions, info)?;
+    let Some(core) = assumption_core(&probe, &assumptions, info)? else {
+        return Ok(false);
+    };
     drop(probe);
     let mut shapes = ahash::AHashMap::new();
     let mut proven = ahash::AHashSet::new();
@@ -752,6 +806,7 @@ unsafe fn comparison_congruence<'ctx>(
     fragment: &SatLoweringFragment<'_>,
     root: &Ast<'ctx>,
     comparisons: &[(Z3_ast, [Z3_ast; 2])],
+    relax: impl Fn(Z3_ast) -> bool,
 ) -> Result<Option<Ast<'ctx>>, SmtError> {
     let z3 = ctx.z3_ctx;
     let owned = |term| witness_shadow::owned_ast(ctx, term);
@@ -764,7 +819,7 @@ unsafe fn comparison_congruence<'ctx>(
             *uses.entry(*arg).or_insert(0usize) += 1;
         }
     }
-    let mut groups = ahash::AHashMap::<_, Vec<(Z3_ast, usize)>>::new();
+    let mut groups = ahash::AHashMap::<_, Vec<(Z3_ast, Ast<'ctx>, bool)>>::new();
     let mut bindings: Vec<(Ast<'ctx>, Ast<'ctx>)> = Vec::new();
     let mut clauses = Vec::new();
     let mut cost = 0usize;
@@ -781,24 +836,34 @@ unsafe fn comparison_congruence<'ctx>(
         }
         let varying = args[side];
         let group = groups.entry((side, fixed)).or_default();
-        let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, varying)) as usize;
-        // 用移去的比较位数限制同余子句的成对展开，只约束这次反证的试探开销。
-        saved = saved.saturating_add(width);
+        let replace = relax(term);
+        let atom = if replace {
+            let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, varying)) as usize;
+            saved = saved.saturating_add(width);
+            let fresh = owned(fragment.fresh_const(z3, Z3_mk_bool_sort(z3))?);
+            bindings.push((owned(term), fresh.clone()));
+            fresh
+        } else {
+            owned(term)
+        };
+        // 所有尝试配对都计入预算。保留的比较可能先出现，允许先扫描一遍比较表，
+        // 最终仍要求移去的比较位数大于整张表和配对次数。
         cost = cost.saturating_add(group.len());
-        if cost >= saved {
+        if cost >= saved.max(comparisons.len()) {
             return Ok(None);
         }
-        let atom = owned(fragment.fresh_const(z3, Z3_mk_bool_sort(z3))?);
-        for &(other, index) in group.iter() {
+        for (other, peer, replaced) in group.iter() {
             if stopping() {
                 return Err(SmtError::ProgramStopped);
             }
-            let equal = owned(varying).mk_eq(&owned(other));
-            let agree = atom.mk_eq(&bindings[index].1);
+            if !replace && !replaced {
+                continue;
+            }
+            let equal = owned(varying).mk_eq(&owned(*other));
+            let agree = atom.mk_eq(peer);
             clauses.push(equal.mk_not().mk_or(&agree));
         }
-        group.push((varying, bindings.len()));
-        bindings.push((owned(term), atom));
+        group.push((varying, atom, replace));
     }
     if clauses.is_empty() || saved <= comparisons.len() {
         return Ok(None);
@@ -807,4 +872,46 @@ unsafe fn comparison_congruence<'ctx>(
     terms.extend(clauses.iter().map(|a| a.z3_ast));
     let formula = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
     Ok(Some(formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?))
+}
+
+#[test]
+fn guard_cut_compares_hidden_predicates_with_visible_ones() {
+    if !super::tests::backend_child("smt::query::guard_cut::guard_cut_compares_hidden_predicates_with_visible_ones") {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    // x 为零，故可见的 x ≤ u 恒成立。只把 y ≤ u 替换成命题时，需用 x = y 把这个事实传给它。
+    // 两侧都替换成命题则可同时取假，无法反证。x 与 y 不同时不能传递这一事实。
+    for (relation, expected) in [("=", Z3_L_FALSE), ("distinct", Z3_L_TRUE)] {
+        let text = CString::new(format!(
+            "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+             (declare-const u (_ BitVec 8)) (declare-const v (_ BitVec 8))
+             (assert (and (= x #x00) ({relation} x y) (not (bvule y u))
+                 (or (bvule x u) (not (bvule x u))) (or (bvule x v) (bvule y v))))"
+        ))
+        .unwrap();
+        unsafe {
+            let root = super::tests::parse_assertion(&ctx, &text);
+            let solver = Solver::<B64>::new(&ctx);
+            let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+            let nodes = graph(ctx.z3_ctx, root.z3_ast).unwrap();
+            let comparisons: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.comparison)
+                .map(|n| (n.term, [nodes[n.args[0]].term, nodes[n.args[1]].term]))
+                .collect();
+            let hidden = comparisons[0].1[0];
+            let mixed = comparison_congruence(&ctx, &fragment, &root, &comparisons, |t| {
+                let (app, _) = rewrite::application(ctx.z3_ctx, t).unwrap();
+                Z3_get_app_arg(ctx.z3_ctx, app, 0) == hidden
+            })
+            .unwrap()
+            .unwrap();
+            let original = solver.query_from_assertions(&[root.z3_ast]);
+            assert_eq!(Z3_solver_check(ctx.z3_ctx, original.z3_solver), expected);
+            let q = QuerySolver::lowered(&ctx, 0, SMT_CONFIG.get().unwrap().backend, None);
+            Z3_solver_assert(ctx.z3_ctx, q.z3_solver, mixed.z3_ast);
+            assert_eq!(q.check_probe(SmtOperation::CheckSat, SourceLoc::unknown(), &[]).unwrap(), expected);
+        }
+    }
 }
