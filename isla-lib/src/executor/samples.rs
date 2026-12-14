@@ -219,6 +219,20 @@ fn sat<B: BV>(solver: &mut Solver<B>) -> Result<bool, ExecError> {
     solver.check_sat(SourceLoc::unknown()).is_sat()
 }
 
+fn conjunction(parts: impl IntoIterator<Item = Exp<Sym>>) -> Exp<Sym> {
+    fn combine(parts: &mut [Exp<Sym>]) -> Exp<Sym> {
+        match parts {
+            [] => Exp::Bool(true),
+            [only] => only.take(),
+            _ => {
+                let (left, right) = parts.split_at_mut(parts.len() / 2);
+                Exp::And(Box::new(combine(left)), Box::new(combine(right)))
+            }
+        }
+    }
+    combine(&mut parts.into_iter().collect::<Vec<_>>()).eval()
+}
+
 fn equal<B: BV>(
     left: &Val<B>,
     right: &Value,
@@ -626,7 +640,9 @@ impl<B: BV> SamplePath<B> {
         mut consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<JudgedSample>, ExecError> {
         assert_eq!(solver.transaction_depth(), 0, "judge 必须在路径结束后运行");
-        let tx = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
+        let timing = profile::Span::new("savepoint");
+        let tx = solver.start_transaction();
+        drop(timing);
         let outcome = (|| {
             let accepted = {
                 let timing = profile::Span::new("bind");
@@ -696,7 +712,7 @@ impl<B: BV> SamplePath<B> {
             return Ok(true);
         }
         assert_eq!(solver.transaction_depth(), 0, "见证复核必须在路径结束后运行");
-        let tx = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
+        let tx = solver.start_transaction();
         let outcome = (|| {
             for name in &sample.checks.nondeterministic_registers {
                 let (Some(reg), Some(value)) = (self.post.get(name), sample.post_registers.get(name)) else {
@@ -720,7 +736,9 @@ impl<B: BV> SamplePath<B> {
         nondeterministic: &mut BTreeSet<String>,
     ) -> Result<Option<bool>, ExecError> {
         assert_eq!(solver.transaction_depth(), 0, "成员检查必须在路径结束后运行");
-        let tx = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
+        let timing = profile::Span::new("savepoint");
+        let tx = solver.start_transaction();
+        drop(timing);
         let outcome = (|| {
             let timing = profile::Span::new("recheck_bind");
             let accepted = self.bind(solver, shared, sample)?;
@@ -797,21 +815,31 @@ impl<B: BV> SamplePath<B> {
                 });
                 checks.push((None, Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(covered))));
             }
+            if checks.iter().any(|(_, condition)| matches!(condition, Exp::Bool(false))) {
+                return Ok(Some(false));
+            }
+            checks.retain(|(_, condition)| !matches!(condition, Exp::Bool(true)));
             drop(timing);
-            for (register, condition) in checks {
-                if let Exp::Bool(known) = condition {
-                    if !known {
-                        return Ok(Some(false));
-                    }
-                    continue;
-                }
+            while !checks.is_empty() {
                 let timing = profile::Span::new("post_unique");
-                let different = solver.check_sat_with(&Exp::Not(Box::new(condition)), SourceLoc::unknown()).is_sat()?;
-                drop(timing);
-                if different {
-                    let Some(name) = register else { return Ok(Some(false)) };
-                    nondeterministic.insert(name.clone());
+                let same = conjunction(checks.iter().map(|(_, condition)| condition.clone()));
+                if !solver.check_sat_with(&Exp::Not(Box::new(same)), SourceLoc::unknown()).is_sat()? {
+                    break;
                 }
+                let mut counterexample = Model::new(solver);
+                let count = checks.len();
+                let mut remaining = Vec::new();
+                for (register, condition) in checks {
+                    if counterexample.concretize_guard(&condition)? {
+                        remaining.push((register, condition));
+                    } else {
+                        let Some(name) = register else { return Ok(Some(false)) };
+                        nondeterministic.insert(name.clone());
+                    }
+                }
+                assert!(remaining.len() < count, "后态反例必须违反至少一个待证条件");
+                checks = remaining;
+                drop(timing);
             }
             Ok(Some(true))
         })();
@@ -1434,6 +1462,69 @@ mod tests {
     }
 
     #[test]
+    fn samples_固定寄存器和写守卫仅需一次后态查询() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let loc = SourceLoc::unknown();
+        let input = solver.declare_bitvector(8, loc);
+        let written = solver.declare_const(crate::smt::smtlib::Ty::Bool, loc);
+        solver.assert(Exp::Var(written));
+        let path = SamplePath {
+            terminal: Terminal::Normal,
+            pre: BTreeMap::from([("input".into(), Val::Symbolic(input))]),
+            post: (0..32).map(|index| (format!("r{index}"), Val::Symbolic(input))).collect(),
+            result: Val::Symbolic(input),
+            memory: vec![],
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::from([("r0".into(), Exp::Var(written))]),
+        };
+        assert!(sat(&mut solver).unwrap());
+        let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        sample.pre_registers.insert("input".into(), json!({"bits":"00101010"}));
+        profile::reset();
+        let judged = path.judge(&mut solver, &shared, &sample, &[], 1, |_, _| Ok(())).unwrap().unwrap();
+        let timings = profile::take();
+        assert_eq!(timings["post_unique"].calls, 1);
+        assert!(judged.post_unique && judged.sample.checks.nondeterministic_registers.is_empty());
+        assert_eq!(judged.sample.post_registers.len(), 32);
+        assert!(judged.sample.post_registers.values().all(|value| value == &json!({"bits":"00101010"})));
+        assert_eq!(judged.sample.checks.written_registers, ["r0".into()].into());
+        assert_eq!(solver.transaction_depth(), 0);
+    }
+
+    #[test]
+    fn samples_互斥反例必须找全非确定寄存器() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let loc = SourceLoc::unknown();
+        let choice = solver.declare_bitvector(2, loc);
+        let path = SamplePath {
+            terminal: Terminal::Normal,
+            pre: BTreeMap::new(),
+            post: (0..4)
+                .map(|index| {
+                    let matches = Exp::Eq(Box::new(Exp::Var(choice)), Box::new(crate::smt::smtlib::bits64(index, 2)));
+                    (format!("r{index}"), Val::Symbolic(solver.define_const(matches, loc)))
+                })
+                .collect(),
+            result: Val::Unit,
+            memory: vec![],
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::new(),
+        };
+        assert!(sat(&mut solver).unwrap());
+        let sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        let judged = path.judge(&mut solver, &shared, &sample, &[], 1, |_, _| Ok(())).unwrap().unwrap();
+        assert_eq!(judged.sample.checks.nondeterministic_registers, ["r0", "r1", "r2", "r3"].map(String::from).into());
+        assert_eq!(path.check(&mut solver, &shared, &judged.sample).unwrap(), Some(true));
+        assert_eq!(solver.transaction_depth(), 0);
+    }
+
+    #[test]
     fn samples_judge_profile_separates_proofs_and_recheck() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
@@ -1466,6 +1557,7 @@ mod tests {
         assert_eq!(timings["concretize"].calls, 1);
         assert_eq!(timings["guard_unique"].calls, 1);
         assert_eq!(timings["post_prepare"].calls, 1);
+        assert_eq!(timings["savepoint"].calls, 2);
         assert_eq!(timings["rollback"].calls, 2);
         assert_eq!(solver.transaction_depth(), 0);
     }

@@ -118,6 +118,47 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
 }
 
 #[test]
+fn mutation_历史增量阻断不污染父本与其他目标类() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let loc = SourceLoc::unknown();
+    let payload = solver.declare_bitvector(3, loc);
+    let flag = solver.declare_const(Ty::Bool, loc);
+    let records = vec![super::tests::judge_record(0, flag)];
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("flag".into(), Val::Symbolic(flag)), ("data".into(), Val::Symbolic(payload))]),
+        post: BTreeMap::new(),
+        result: Val::Symbolic(payload),
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(sat(&mut solver).unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
+    parent.pre_registers.insert("data".into(), json!({"bits":"000"}));
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut seen = BTreeSet::new();
+    for round in 0..8 {
+        for target in ["0", "1"] {
+            parent.pre_registers.insert("flag".into(), json!({"bool":target == "1"}));
+            let changed = mutator.generate(&path, &mut solver, &shared, &parent, target, false, &mut || 0).unwrap();
+            assert_eq!(changed.is_none(), round == 7);
+            if let Some(changed) = changed {
+                let data = changed.sample.pre_registers["data"]["bits"].as_str().unwrap();
+                assert_ne!(data, "000");
+                assert!(seen.insert((target, data.to_owned())));
+                assert_eq!(path.check(&mut solver, &shared, &changed.sample).unwrap(), Some(true));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 14);
+    assert_eq!(solver.transaction_depth(), 0);
+}
+
+#[test]
 fn mutation_a_mutates_an_active_boolean_field() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
