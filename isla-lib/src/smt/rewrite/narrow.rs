@@ -344,6 +344,40 @@ impl<'ctx> Analysis<'ctx> {
         if kind == EQ && sort_kind_raw(z3, Z3_get_sort(z3, left)) != SortKind::BV as u32 {
             return None;
         }
+        if kind == EQ {
+            for (wide, extended) in [(left, right), (right, left)] {
+                let Some((product, MUL)) = application(z3, wide) else { continue };
+                let Shape::Extend { base, signed: true } = self.shape(z3, extended) else { continue };
+                let Some((low_product, MUL)) = application(z3, base) else { continue };
+                let half = bitvector_width(z3, base) / 2;
+                if half == 0 || Z3_get_app_num_args(z3, product) != 2 || Z3_get_app_num_args(z3, low_product) != 2 {
+                    continue;
+                }
+                let factors = [0, 1].map(|index| Z3_get_app_arg(z3, product, index));
+                let low = [0, 1].map(|index| Z3_get_app_arg(z3, low_product, index));
+                let matches_low = |factor, part| {
+                    if let Some((app, decl_kind::CONCAT | decl_kind::SIGN_EXT | decl_kind::ZERO_EXT)) =
+                        application(z3, factor)
+                    {
+                        if Z3_get_app_arg(z3, app, Z3_get_app_num_args(z3, app) - 1) == part {
+                            return true;
+                        }
+                    }
+                    extract_bitfield(z3, part) == Some((factor, 0, bitvector_width(z3, base) - 1))
+                };
+                if [low, [low[1], low[0]]]
+                    .into_iter()
+                    .any(|parts| matches_low(factors[0], parts[0]) && matches_low(factors[1], parts[1]))
+                {
+                    let extra = bitvector_width(z3, wide) - half;
+                    let [first, second] = factors.map(|factor| {
+                        let value = owned_ast(ctx, factor);
+                        value.mk_eq(&value.extract(half - 1, 0).sign_extend(extra))
+                    });
+                    return Some(first.mk_and(&second).mk_or(&owned_ast(ctx, node)));
+                }
+            }
+        }
         let left_shape = self.shape(z3, left);
         if matches!(left_shape, Shape::Opaque) {
             return None;
