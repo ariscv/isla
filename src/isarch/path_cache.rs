@@ -875,7 +875,10 @@ pub struct ExplorationSummary {
 
 impl ExplorationSummary {
     fn completeness(&self) -> &'static str {
-        if self.status != "finished" || self.errors != 0 || self.unfinished_paths != 0 {
+        if !matches!(self.status.as_str(), "finished" | "not-applicable")
+            || self.errors != 0
+            || self.unfinished_paths != 0
+        {
             "partial"
         } else {
             "complete"
@@ -1103,6 +1106,9 @@ fn load_inner<B: BV>(
     assert_eq!(manifest.current_ir_review, "未做当前 IR 复核", "缓存 IR 复核标注无效");
     let summary = restored_summary(&manifest.errors);
     assert_eq!(manifest.errors.status, summary.status(), "缓存摘要状态不一致");
+    if summary.status() == "not-applicable" {
+        assert!(manifest.path_signatures.is_empty(), "空编码域的缓存不得包含路径");
+    }
     assert_eq!(manifest.completeness, manifest.errors.completeness(), "缓存完整性与摘要不一致");
     if let Some((shared, clause)) = current {
         assert_eq!(manifest.clause, clause, "缓存 clause 不一致");
@@ -1331,7 +1337,7 @@ pub fn write_provenance<B>(output: &Path, manifest: Option<&Manifest<B>>, source
 pub struct Run<B: BV> {
     pub options: Options,
     pub clause: String,
-    pub summary: Value,
+    pub(super) summary: super::solve_summary::SolveSummary,
     pub loaded: Option<Loaded<B>>,
     pub started: Instant,
     pub stages: Stages,
@@ -1342,7 +1348,7 @@ impl<B: BV> Run<B> {
         Self {
             options: options.clone(),
             clause: clause.into(),
-            summary: Value::Null,
+            summary: Default::default(),
             loaded: None,
             started,
             stages: Stages::new(Some(output), started),
@@ -1351,11 +1357,13 @@ impl<B: BV> Run<B> {
 }
 pub(super) fn restored_summary(summary: &ExplorationSummary) -> super::solve_summary::SolveSummary {
     let field = |value: u64| value.try_into().expect("缓存执行摘要越界");
+    // 每份缓存只对应一个探索批次，空编码域也保留原有的适用性。
+    let inapplicable = summary.status == "not-applicable";
     super::solve_summary::SolveSummary {
         path_count: Default::default(),
         solver_path_drops: Default::default(),
-        applicable_batches: 1,
-        inapplicable_batches: 0,
+        applicable_batches: usize::from(!inapplicable),
+        inapplicable_batches: usize::from(inapplicable),
         uncertified: summary.uncertified,
         stop_reason: summary.stop_reason.clone(),
         sampled_paths: field(summary.sampled_paths),

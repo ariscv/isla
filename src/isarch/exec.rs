@@ -1741,7 +1741,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                     Err(error) => return Err(error),
                 }
             }
-            summary.stop_reason = isla_lib::executor::program_control::reason().map(str::to_owned);
+            if let Some(reason) = isla_lib::executor::program_control::reason() {
+                summary.stop_reason = Some(reason.into());
+            }
         }
         eprintln!("[PATH_COUNT] {}", summary.path_count.json(summary.stop_reason.is_some()));
         if samples.fuzz.is_none()
@@ -1757,7 +1759,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             );
         }
         let paths = std::mem::take(&mut loaded.paths);
-        cache.summary = summary.json();
+        cache.summary = summary.clone();
         cache.loaded = Some(loaded);
         let proceed = isla_lib::executor::program_control::reason().is_none();
         if let Some(session) = samples.fuzz.as_ref().filter(|_| proceed) {
@@ -2039,19 +2041,6 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         return Err(ExecError::Type("固定前态 nextPC 与单指令顺序地址不一致".into(), SourceLoc::command_line()));
     }
     let encoding_roots = entry_encodings.len();
-    if encoding_roots == 0 {
-        let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
-        if bound_enabled {
-            summary.path_count.enable_bound();
-        }
-        return Ok(BatchOutcome {
-            items: Vec::new(),
-            summary,
-            diagnostics: Vec::new(),
-            error: None,
-            encdec_guard_rejects: 0,
-        });
-    }
 
     let function = execution_function.expect("目标模型缺少执行入口");
     let mut path_limits = execution_options.clone();
@@ -2080,7 +2069,12 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         Arc::new(Mutex::new(SolveCollectorState::with_case_quota(case_quota)));
     {
         let mut state = result.lock().unwrap();
-        state.summary.applicable_batches = 1;
+        // 空编码域不启动执行任务，仍须走同一份探索摘要、缓存发布和 fuzz 收尾。
+        if encoding_roots == 0 {
+            state.summary.inapplicable_batches = 1;
+        } else {
+            state.summary.applicable_batches = 1;
+        }
         if bound_enabled {
             state.summary.path_count.enable_bound();
         }
@@ -3246,7 +3240,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         initial_frame.set_memory(memory);
     }
     let exploration_started = std::time::Instant::now();
-    let mut tasks = entries
+    let mut tasks: Vec<_> = entries
         .into_iter()
         .map(|entry| {
             let id = TaskId::fresh();
@@ -3255,12 +3249,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             entry.with_frame(frame, encoding_roots).task_with_checkpoint(id, &task_state, entry.checkpoint)
         })
         .collect();
-    loop {
+    while !tasks.is_empty() {
         isla_lib::executor::start_multi(num_threads, timeout, tasks, shared_state, result.clone(), collector);
         let next = std::mem::take(&mut *continuations.lock().expect("续执行队列锁已损坏"));
-        if next.is_empty() {
-            break;
-        }
         tasks = next
             .into_iter()
             .map(|(task_id, frame, checkpoint)| frame.task_with_checkpoint(task_id, &task_state, checkpoint))
@@ -3333,9 +3324,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     state.summary.encoding_filtered_paths = state.encdec_guard_rejects;
     state.summary.solver_path_drops = shared_state.execution_stats.solver_path_drops_since(drop_start);
     let invalid_exploration = state.summary.solver_path_drops.count > 0;
-    cache.summary = state.summary.json();
     let start_consumers = !invalid_exploration && isla_lib::executor::program_control::reason().is_none();
     if let Some(session) = samples.fuzz.as_ref().filter(|_| start_consumers) {
+        cache.summary = state.summary.clone();
         super::fuzz::run(
             session,
             resident_paths.into_inner().unwrap(),
@@ -3374,7 +3365,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             &facts,
             shared_state,
             target,
-            &cache.summary,
+            &state.summary.json(),
             &super::path_cache::current_source(),
             &mut timing,
             &cache.stages,
@@ -3382,7 +3373,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         if let Some(reason) = isla_lib::executor::program_control::reason() {
             state.summary.stop_reason = Some(reason.into());
         }
-    } else if let Some(checker) = samples.resident.as_ref().filter(|_| start_consumers) {
+    } else if let Some(checker) = samples.resident.as_ref().filter(|_| start_consumers && encoding_roots != 0) {
         super::resident::run(
             resident_paths.into_inner().unwrap(),
             checker,
