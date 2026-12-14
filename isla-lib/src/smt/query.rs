@@ -233,19 +233,30 @@ fn large_query_dag(ctx: Z3_context, roots: impl IntoIterator<Item = Z3_ast>) -> 
     false
 }
 
-unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Ast<'_>]) -> Result<(), SmtError> {
+#[derive(Debug)]
+enum ModelPreparationError {
+    ProbeCanceled,
+    Solver(SmtError),
+}
+
+unsafe fn complete_model_asts(ctx: &Context, model: Z3_model, asts: &[Ast<'_>]) -> Result<(), ModelPreparationError> {
     for ast in asts {
         completed_model_ast(ctx.z3_ctx, model, ast.z3_ast)?;
     }
     Ok(())
 }
 
-unsafe fn completed_model_ast(z3: Z3_context, model: Z3_model, ast: Z3_ast) -> Result<Z3_ast, SmtError> {
+unsafe fn completed_model_ast(z3: Z3_context, model: Z3_model, ast: Z3_ast) -> Result<Z3_ast, ModelPreparationError> {
     if stopping() {
-        return Err(SmtError::ProgramStopped);
+        return Err(ModelPreparationError::Solver(SmtError::ProgramStopped));
     }
     let mut evaluated = ptr::null_mut();
-    let success = z3_timeout::verify_model_eval(z3, model, ast, true, &mut evaluated)?;
+    let success =
+        z3_timeout::verify_model_eval(z3, model, ast, true, &mut evaluated).map_err(ModelPreparationError::Solver)?;
+    // 整式可在任一次模型求值期间结束。撤销整个试探副本，绝不读取中断调用的输出。
+    if z3_timeout::probe_canceled() {
+        return Err(ModelPreparationError::ProbeCanceled);
+    }
     assert!(success && !evaluated.is_null(), "补全求解模型必须得到具体值");
     Ok(evaluated)
 }
@@ -724,7 +735,7 @@ unsafe fn restore_enum_value(ctx: &Context, sort: Z3_sort, code: Z3_ast) -> Ast<
 }
 
 impl LoweredEnumModel<'_> {
-    unsafe fn restore(&self, ctx: &Context, model: Z3_model) -> Result<(), SmtError> {
+    unsafe fn restore(&self, ctx: &Context, model: Z3_model) -> Result<(), ModelPreparationError> {
         let z3 = ctx.z3_ctx;
         for (original, encoded) in &self.constants {
             let code = completed_model_ast(z3, model, encoded.z3_ast)?;
@@ -748,7 +759,7 @@ impl LoweredEnumModel<'_> {
         // Ackermann 化保持读的别名关系。以合法默认值和各已读单元构造原排序的数组解释。
         for LoweredArrayReads { original, reads } in self.arrays.values() {
             if stopping() {
-                return Err(SmtError::ProgramStopped);
+                return Err(ModelPreparationError::Solver(SmtError::ProgramStopped));
             }
             let sort = Z3_get_sort(z3, original.z3_ast);
             let domain = Z3_get_array_sort_domain(z3, sort);
@@ -782,10 +793,13 @@ struct SatLoweringModel<'ctx> {
 }
 
 impl SatLoweringModel<'_> {
-    unsafe fn prepare(&self, ctx: &Context, model: Z3_model) -> Result<(), SmtError> {
+    unsafe fn prepare(&self, ctx: &Context, model: Z3_model) -> Result<bool, SmtError> {
         // 原索引可依赖枚举等式或枚举数组读，必须在安装这些声明的解释后求值。
-        self.enums.restore(ctx, model)?;
-        complete_model_asts(ctx, model, &self.array_indices)
+        match self.enums.restore(ctx, model).and_then(|()| complete_model_asts(ctx, model, &self.array_indices)) {
+            Ok(()) => Ok(true),
+            Err(ModelPreparationError::ProbeCanceled) => Ok(false),
+            Err(ModelPreparationError::Solver(error)) => Err(error),
+        }
     }
 }
 
@@ -1098,7 +1112,7 @@ impl<'ctx> QuerySolver<'ctx> {
                 || self.model(),
                 |model| {
                     if let Some(sat_model) = &self.sat_model {
-                        unsafe { sat_model.prepare(self.ctx, model)? };
+                        assert!(unsafe { sat_model.prepare(self.ctx, model)? }, "完整查询的模型补全不能被试探取消");
                     }
                     Ok(true)
                 },
@@ -1386,7 +1400,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     &Sat,
                     || query.model(),
                     |model| unsafe {
-                        sat_model.prepare(query.ctx, model)?;
+                        if !sat_model.prepare(query.ctx, model)? {
+                            return Ok(false);
+                        }
                         let verified =
                             witness_shadow::verify_complete_query(query.ctx, model, &complete, original_target);
                         if stopping() {
@@ -2251,7 +2267,7 @@ pub(super) mod tests {
                 assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], SourceLoc::unknown()).unwrap(), expected);
                 if expected == Z3_L_TRUE {
                     let model = query.model();
-                    query.sat_model.as_ref().unwrap().prepare(&ctx, model).unwrap();
+                    assert!(query.sat_model.as_ref().unwrap().prepare(&ctx, model).unwrap());
                     assert!(witness_shadow::verify_complete_query(&ctx, model, &[root.z3_ast], None));
                 }
             }
@@ -2292,7 +2308,7 @@ pub(super) mod tests {
                     let result = q.check_lowered(SmtOperation::CheckSat, &[], info).unwrap();
                     if result == Z3_L_TRUE {
                         let model = q.model();
-                        q.sat_model.as_ref().unwrap().prepare(&ctx, model).unwrap();
+                        assert!(q.sat_model.as_ref().unwrap().prepare(&ctx, model).unwrap());
                         assert!(witness_shadow::verify_complete_query(&ctx, model, &roots, None));
                     } else {
                         assert_eq!(result, Z3_L_FALSE);
@@ -2631,7 +2647,7 @@ pub(super) mod tests {
                     #x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed))",
             );
             let native = solver.query_from_assertions(&[hard.z3_ast]);
-            for operation in ["预处理", "取核", "检查"] {
+            for operation in ["预处理", "取核", "检查", "补全模型"] {
                 assert_eq!(check(), Ok(Z3_L_FALSE));
                 let before = z3_timeout::path_smt_stats();
                 let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(4), info);
@@ -2651,6 +2667,13 @@ pub(super) mod tests {
                             match operation {
                                 "预处理" => assert!(guard_cut::preprocess(&ctx, &fragment, &terms)?.is_none()),
                                 "取核" => assert_eq!(core(), Ok(None)),
+                                "补全模型" => {
+                                    let model = Z3_mk_model(ctx.z3_ctx);
+                                    Z3_model_inc_ref(ctx.z3_ctx, model);
+                                    let prepared = complete_model_asts(&ctx, model, std::slice::from_ref(&root));
+                                    Z3_model_dec_ref(ctx.z3_ctx, model);
+                                    assert!(matches!(prepared, Err(ModelPreparationError::ProbeCanceled)));
+                                }
                                 "检查" => {
                                     z3_timeout::TEST_EXPECT_CHECK_CANCELED.set(true);
                                     assert_eq!(native.check_probe(SmtOperation::CheckSat, info, &[])?, Z3_L_UNDEF);
@@ -4032,7 +4055,7 @@ pub(super) mod tests {
             let result = program_control::stop_after_checks(3, || complete_model_asts(&ctx, model, &[first, second]));
             let count = Z3_model_get_num_consts(z3, model);
             Z3_model_dec_ref(z3, model);
-            assert_eq!(result, Err(SmtError::ProgramStopped));
+            assert!(matches!(result, Err(ModelPreparationError::Solver(SmtError::ProgramStopped))));
             assert_eq!(count, 1);
         }
     }
