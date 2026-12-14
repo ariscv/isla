@@ -239,7 +239,11 @@ impl Options {
                 _ => return Err("--executor 必须为 model 或 difftest".into()),
             },
         };
-        if options.corpus.is_none() && !matches.opt_present("path-cache-read") {
+        // 直接求解的 campaign 要等探索结束后才能确定是否需要初始 corpus。
+        if !matches!(options.mode, Mode::Campaign)
+            && options.corpus.is_none()
+            && !matches.opt_present("path-cache-read")
+        {
             return Err("没有 --fuzz-corpus 时需要 --path-cache-read 生成初始 corpus".into());
         }
         if options.difftest.is_some() && !matches!(options.mode, Mode::Campaign) {

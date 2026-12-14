@@ -243,16 +243,20 @@ pub fn run<B: BV>(
     execution_options: &isla_lib::executor::ExecutionOptions,
     witness_seed: Option<u64>,
 ) -> Result<(), String> {
-    assert!(!paths.is_empty(), "fuzz 没有完成路径");
     assert!(threads > 0);
-    paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     let options = &session.options;
+    if paths.is_empty() {
+        return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
+    }
+    paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     let output = &options.output;
     let mut generated_initial_corpus = None;
     let mut corpus = if options.corpus.is_some() {
         session.corpus.clone()
     } else {
-        assert!(cache.loaded.is_some(), "初始 corpus 只从缓存生成");
+        if cache.loaded.is_none() {
+            return Err("没有 --fuzz-corpus 时需要 --path-cache-read 生成初始 corpus".into());
+        }
         let started = Instant::now();
         let path = output.join("initial-corpus.jsonl");
         let temporary_path = output.join("initial-corpus.jsonl.tmp");
@@ -341,8 +345,17 @@ pub fn run<B: BV>(
         let generated = isla_lib::executor::samples::SampleChecker::load(&temporary_path, None)
             .expect("读取生成的初始 corpus 失败")
             .samples;
-        assert!(!generated.is_empty(), "缓存未生成任何 corpus entry");
         assert_eq!(generated.len(), exported, "初始 corpus 条目数必须与枚举导出数一致");
+        if generated.is_empty() {
+            std::fs::remove_file(&temporary_path).expect("删除空的初始 corpus 临时文件失败");
+            if enumerations.iter().any(|row| {
+                let result = &row["enumeration"];
+                !result["stop_reason"].is_null() || result["path_truncated"] != false
+            }) {
+                return Err("初始 corpus 枚举未正常完成".into());
+            }
+            return super::campaign::finish_empty(options, &cache.summary, "no-corpus", started.elapsed());
+        }
         generated_initial_corpus = Some((temporary_path, path, enumerations, stopped_by_class_limit, started));
         generated
     };
@@ -380,7 +393,7 @@ pub fn run<B: BV>(
                 &facts,
                 shared,
                 target,
-                &cache.summary,
+                &cache.summary.json(),
                 &source,
                 &mut cache_timing,
                 &cache.stages,
