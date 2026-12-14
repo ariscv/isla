@@ -15,13 +15,15 @@ use z3_sys::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_START_SEARCH: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
 }
 
 struct Session {
     tm: *mut Manager,
     options: *mut Options,
     solver: *mut ffi::Solver,
-    interrupt: Box<Interrupt>,
+    interrupt: Arc<Interrupt>,
     translated: Translation,
 }
 
@@ -50,7 +52,7 @@ thread_local! {
 }
 
 pub(super) fn exact_done() -> bool {
-    EXACT_DONE.with_borrow(|state| state.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)))
+    EXACT_DONE.with_borrow(|state| state.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)))
 }
 
 // 永久层只保留当前求解器中确实出现的公共断言，持有根节点以固定整张 DAG 的指针身份。
@@ -67,13 +69,18 @@ pub(super) struct Trial<'ctx> {
     pub cache: std::cell::Cell<Option<Prefix<'ctx>>>,
 }
 
-#[derive(Clone)]
 struct Interrupt {
     until: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Interrupt {
+    unsafe fn register(self, solver: *mut ffi::Solver) -> Arc<Self> {
+        let state = Arc::new(self);
+        bitwuzla_set_termination_callback(solver, Self::terminate, Arc::as_ptr(&state).cast_mut().cast());
+        state
+    }
+
     fn stopped(&self) -> bool {
         sat::interrupted(self.until) || self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
@@ -111,24 +118,23 @@ pub(super) unsafe fn check(
         .chain(assumptions.iter().copied());
     if let Some(trial) = &query.trial {
         let stable = trial.stable.iter().map(|term| term.z3_ast);
-        let Some((prefix, permanent)) =
-            Prefix::prepare(query, trial.cache.take(), stable, roots.collect(), interrupt.clone())
+        let Some((prefix, permanent)) = Prefix::prepare(query, trial.cache.take(), stable, roots.collect(), interrupt)
         else {
             return Z3_L_UNDEF;
         };
         let result = bitwuzla_check_sat(prefix.session.solver);
-        let answer = finish(query, &prefix.session, result, &interrupt);
+        let answer = finish(query, &prefix.session, result, &prefix.session.interrupt);
         if answer != Z3_L_UNDEF {
             trial.cache.set(prefix.retract(permanent));
         }
         return answer;
     }
-    let mut session = Session::new(seed, interrupt.clone());
+    let mut session = Session::new(seed, interrupt);
     if !session.assert_roots(z3, roots) {
         return Z3_L_UNDEF;
     }
     let result = bitwuzla_check_sat(session.solver);
-    finish(query, &session, result, &interrupt)
+    finish(query, &session, result, &session.interrupt)
 }
 
 pub(super) enum Outcome<T> {
@@ -161,15 +167,26 @@ pub(super) unsafe fn compete<'ctx, T>(
     let session = &mut prefix.session;
     let checks = program_control::checks_enabled();
     let search = Search(&mut session.solver);
+    #[cfg(test)]
+    let start_search = TEST_START_SEARCH.take();
     let (probe, result, finished) = std::thread::scope(|scope| {
         let done = Arc::new(AtomicBool::new(false));
         let signal = done.clone();
+        let interrupt_probe = z3_timeout::probe_interrupt();
         let worker = scope.spawn(move || {
             let _checks = program_control::CheckScope::enter(checks);
+            #[cfg(test)]
+            if let Some(start_search) = start_search {
+                start_search.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            }
             z3_timeout::count_native_check();
             let result = search.solve();
-            signal.store(true, Ordering::Relaxed);
-            (result, Instant::now())
+            let finished = Instant::now();
+            if matches!(result, BITWUZLA_SAT | BITWUZLA_UNSAT) && finished < until {
+                signal.store(true, Ordering::Release);
+                interrupt_probe();
+            }
+            (result, finished)
         });
         // 提前返回、异常展开和正常完成都必须在离开作用域之前撤销另一侧。
         struct Reset(Arc<AtomicBool>);
@@ -190,8 +207,14 @@ pub(super) unsafe fn compete<'ctx, T>(
     });
     // 归入发起查询的路径；只计至原生搜索结束，避免把等待另一侧的时间算入检查。
     z3_timeout::record_path_smt_call(SmtOperation::CheckSat, info, finished - start, finished >= until);
-    if let Some(answer) = probe? {
-        return Ok(Outcome::Probe(answer));
+    if program_control::stopping() {
+        return Err(SmtError::ProgramStopped);
+    }
+    match probe {
+        Ok(Some(answer)) => return Ok(Outcome::Probe(answer)),
+        Ok(None) => (),
+        Err(SmtError::Z3Timeout(_)) if finished < until && matches!(result, BITWUZLA_SAT | BITWUZLA_UNSAT) => (),
+        Err(error) => return Err(error),
     }
     // 已经 join，撤销标记只用于中止未完成的搜索。
     let answer = finish(query, session, result, &Interrupt { until: Some(until), cancel: None });
@@ -218,15 +241,12 @@ impl<'ctx> Prefix<'ctx> {
             .filter(|old| old.seed == query.seed && old.roots.iter().all(|term| base.contains(&term.z3_ast)))
         {
             Some(mut old) => {
-                *old.session.interrupt = interrupt.clone();
+                old.session.interrupt = interrupt.register(old.session.solver);
                 old
             }
-            None => Prefix {
-                session: Session::new(query.seed, interrupt.clone()),
-                roots: Vec::new(),
-                seed: query.seed,
-                retired: 0,
-            },
+            None => {
+                Prefix { session: Session::new(query.seed, interrupt), roots: Vec::new(), seed: query.seed, retired: 0 }
+            }
         };
         let session = &mut prefix.session;
         let known: ahash::AHashSet<_> = prefix.roots.iter().map(|term| term.z3_ast).collect();
@@ -266,19 +286,8 @@ impl Session {
         if let Some(seed) = seed {
             bitwuzla_set_option(options, BITWUZLA_OPT_SEED, u64::from(seed));
         }
-        let mut session = Session {
-            tm,
-            options,
-            solver: bitwuzla_new(tm, options),
-            interrupt: Box::new(interrupt),
-            translated: Translation::default(),
-        };
-        bitwuzla_set_termination_callback(
-            session.solver,
-            Interrupt::terminate,
-            ptr::from_mut(&mut *session.interrupt).cast(),
-        );
-        session
+        let solver = bitwuzla_new(tm, options);
+        Session { tm, options, solver, interrupt: interrupt.register(solver), translated: Translation::default() }
     }
 
     unsafe fn assert_roots(&mut self, z3: Z3_context, roots: impl Iterator<Item = Z3_ast>) -> bool {
@@ -350,6 +359,16 @@ unsafe fn finish(query: &sat::Lowering<'_>, session: &Session, result: u32, inte
     }
 }
 
+struct ModelTerm(Term);
+
+impl Drop for ModelTerm {
+    fn drop(&mut self) {
+        unsafe { bitwuzla_term_release(self.0) };
+        #[cfg(test)]
+        TEST_MODEL_RELEASES.set(TEST_MODEL_RELEASES.get() + 1);
+    }
+}
+
 impl Session {
     unsafe fn sort(&mut self, z3: Z3_context, sort: Z3_sort) -> Sort {
         if let Some(&value) = self.translated.sorts.get(&sort) {
@@ -375,11 +394,11 @@ impl Session {
     unsafe fn value<'ctx>(&self, ctx: &'ctx Context, node: Z3_ast) -> Ast<'ctx> {
         let z3 = ctx.z3_ctx;
         let sort = Z3_get_sort(z3, node);
-        let mut term = bitwuzla_get_value(self.solver, self.translated.terms[&node]);
-        let scalar = |sort, term| match Z3_get_sort_kind(z3, sort) {
-            SortKind::Bool => Ast::mk_bool(ctx, bitwuzla_term_value_get_bool(term)),
+        let mut term = ModelTerm(bitwuzla_get_value(self.solver, self.translated.terms[&node]));
+        let scalar = |sort, term: ModelTerm| match Z3_get_sort_kind(z3, sort) {
+            SortKind::Bool => Ast::mk_bool(ctx, bitwuzla_term_value_get_bool(term.0)),
             SortKind::BV => {
-                witness_shadow::owned_ast(ctx, Z3_mk_numeral(z3, bitwuzla_term_value_get_str_fmt(term, 10), sort))
+                witness_shadow::owned_ast(ctx, Z3_mk_numeral(z3, bitwuzla_term_value_get_str_fmt(term.0, 10), sort))
             }
             other => panic!("Bitwuzla 模型中意外的标量排序 {other:?}"),
         };
@@ -392,17 +411,17 @@ impl Session {
         let mut stores = Vec::new();
         let mut value = loop {
             let mut count = 0;
-            let children = bitwuzla_term_get_children(term, &mut count);
-            match bitwuzla_term_get_kind(term) {
+            let children = bitwuzla_term_get_children(term.0, &mut count);
+            match bitwuzla_term_get_kind(term.0) {
                 BITWUZLA_KIND_CONST_ARRAY => {
                     assert_eq!(count, 1);
-                    let default = scalar(range, *children);
+                    let default = scalar(range, ModelTerm(*children));
                     break witness_shadow::owned_ast(ctx, Z3_mk_const_array(z3, domain, default.z3_ast));
                 }
                 BITWUZLA_KIND_ARRAY_STORE => {
                     assert_eq!(count, 3);
-                    stores.push((*children.add(1), *children.add(2)));
-                    term = *children;
+                    stores.push((ModelTerm(*children.add(1)), ModelTerm(*children.add(2))));
+                    term = ModelTerm(*children);
                 }
                 other => panic!("Bitwuzla 数组解释中意外的算子 {other}"),
             }
@@ -567,6 +586,47 @@ impl Session {
         }
         op(target, args, &[])
     }
+}
+
+#[test]
+fn bitwuzla_prefix_isolates_callback_deadlines_and_cancellation() {
+    use super::{Config, Z3Backend};
+    use std::time::Duration;
+    let ctx = Context::new(Config::new());
+    let before = TEST_SESSIONS.get();
+    unsafe {
+        let root = super::query::tests::parse_assertion(
+            &ctx,
+            c"(declare-const memory (Array (_ BitVec 8) (_ BitVec 8)))
+            (declare-const x (_ BitVec 8))
+            (assert (and (= x #x12) (= memory (store ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x00) #x03 x))))",
+        );
+        let query = sat::Lowering::new(&ctx, None, Z3Backend::Bitwuzla, None);
+        let mut cache = None;
+        let mut previous = ptr::null_mut();
+        for seconds in [60, 30, 60, 30, 60, 30] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let until = Some(Instant::now() + Duration::from_secs(seconds));
+            let interrupt = Interrupt { until, cancel: Some(flag.clone()) };
+            let (prefix, permanent) =
+                Prefix::prepare(&query, cache.take(), [root.z3_ast].into_iter(), vec![root.z3_ast], interrupt).unwrap();
+            let state = bitwuzla_get_termination_callback_state(prefix.session.solver);
+            assert_ne!(previous, state);
+            assert_eq!((*state.cast::<Interrupt>()).until, until);
+            assert_eq!(Interrupt::terminate(state), 0);
+            let result = bitwuzla_check_sat(prefix.session.solver);
+            let released = TEST_MODEL_RELEASES.get();
+            assert_eq!(finish(&query, &prefix.session, result, &prefix.session.interrupt), Z3_L_TRUE);
+            assert_eq!(TEST_MODEL_RELEASES.get() - released, 6, "标量、数组、写入的三个子项和默认值均须释放");
+            let model = query.model.take().unwrap();
+            assert!(witness_shadow::verify_complete_query(&ctx, model.model, &[root.z3_ast], None));
+            flag.store(true, Ordering::Relaxed);
+            assert_eq!(Interrupt::terminate(state), 1);
+            previous = state;
+            cache = prefix.retract(permanent);
+        }
+    }
+    assert_eq!(TEST_SESSIONS.get() - before, 1);
 }
 
 #[test]

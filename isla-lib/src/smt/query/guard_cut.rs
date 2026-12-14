@@ -7,7 +7,7 @@ pub(super) unsafe fn preprocess<'ctx>(
     ctx: &'ctx Context,
     fragment: &SatLoweringFragment<'_>,
     terms: &[Z3_ast],
-) -> Result<Ast<'ctx>, SmtError> {
+) -> Result<Option<Ast<'ctx>>, SmtError> {
     let z3 = ctx.z3_ctx;
     let narrowed = rewrite::narrow::lower_with_prefix(ctx, terms, std::iter::empty());
     let goal = sat::Goal::retain(z3, Z3_mk_goal(z3, false, false, false));
@@ -21,8 +21,10 @@ pub(super) unsafe fn preprocess<'ctx>(
         .into_iter()
         .take_while(|&name| name != c"bvarray2uf");
     let tactic = sat_pipeline(z3, fragment.ackermann_pairs, steps);
-    let result = z3_timeout::preprocess(ctx, terms, || sat::Applied::apply(z3, tactic.1, goal.1))?
-        .expect("等式预处理必须产生子目标");
+    let Some(result) = z3_timeout::preprocess(ctx, terms, || sat::Applied::apply(z3, tactic.1, goal.1))? else {
+        return Ok(None);
+    };
+    let result = result.expect("等式预处理必须产生子目标");
     assert_eq!(Z3_apply_result_get_num_subgoals(z3, result.1), 1);
     let normalized = Z3_apply_result_get_subgoal(z3, result.1, 0);
     assert_eq!(Z3_goal_precision(z3, normalized), GoalPrec::Precise);
@@ -38,7 +40,7 @@ pub(super) unsafe fn preprocess<'ctx>(
         }
         witness_shadow::owned_ast(ctx, Z3_mk_and(z3, assertions.len().try_into().unwrap(), assertions.as_ptr()))
     };
-    Ok(root)
+    Ok(Some(root))
 }
 
 struct Node {
@@ -135,7 +137,7 @@ fn assumption_core(
     probe: &QuerySolver<'_>,
     assumptions: &[Z3_ast],
     info: SourceLoc,
-) -> Result<ahash::AHashSet<Z3_ast>, SmtError> {
+) -> Result<Option<ahash::AHashSet<Z3_ast>>, SmtError> {
     let started = Instant::now();
     let z3 = probe.ctx.z3_ctx;
     z3_timeout::assumption_core(z3, probe.z3_solver, assumptions, info).map_err(|error| {
@@ -263,6 +265,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         return Ok(true);
     }
     let check_congruence = || -> Result<bool, SmtError> {
+        if z3_timeout::probe_canceled() {
+            return Ok(false);
+        }
         let Some(relaxed) = comparison_congruence(ctx, fragment, root, &original, |_| true)? else {
             return Ok(false);
         };
@@ -272,6 +277,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         return check_congruence();
     }
     let check_visible = |reduced: &Ast<'ctx>| -> Result<bool, SmtError> {
+        if z3_timeout::probe_canceled() {
+            return Ok(false);
+        }
         let mut bindings = Vec::new();
         for &i in &comparisons {
             if stopping() {
@@ -364,7 +372,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
                 break;
             }
-            let core = assumption_core(&probe, &assumptions, info)?;
+            let Some(core) = assumption_core(&probe, &assumptions, info)? else {
+                return Ok(false);
+            };
             let required: Vec<_> = guards
                 .iter()
                 .copied()
@@ -393,6 +403,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             let mut shapes = ahash::AHashMap::new();
             let mut proven = ahash::AHashSet::new();
             for i in required {
+                if z3_timeout::probe_canceled() {
+                    return Ok(false);
+                }
                 if proved_guards.contains(&i) {
                     continue;
                 }
@@ -474,6 +487,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     }
     let mut bindings = Vec::new();
     while let Some(binding) = pending.pop() {
+        if z3_timeout::probe_canceled() {
+            return Ok(false);
+        }
         if stopping() {
             return Err(SmtError::ProgramStopped);
         }
@@ -751,7 +767,9 @@ unsafe fn paired_guards<'ctx, B: BV>(
     if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
         return Ok(false);
     }
-    let core = assumption_core(&probe, &assumptions, info)?;
+    let Some(core) = assumption_core(&probe, &assumptions, info)? else {
+        return Ok(false);
+    };
     drop(probe);
     let mut shapes = ahash::AHashMap::new();
     let mut proven = ahash::AHashSet::new();

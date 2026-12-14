@@ -158,7 +158,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         );
                         return Ok(Z3_L_FALSE);
                     }
-                    let core = z3_timeout::assumption_core(z3, z3_solver, &all, info)?;
+                    let core =
+                        z3_timeout::assumption_core(z3, z3_solver, &all, info)?.expect("温增量查询不参与整式竞速");
                     let before = lock_eqs.len();
                     lock_eqs.retain(|eq| !core.contains(&eq.z3_ast));
                     if lock_eqs.len() == before {

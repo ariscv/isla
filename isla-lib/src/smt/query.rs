@@ -1492,13 +1492,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                     }
                     // 反证只读取原始前提及枚举编码的界，不能复用加强试片中的附加等式。
-                    let original = unsafe {
+                    let Some(original) = (unsafe {
                         let terms: Vec<_> = complete
                             .iter()
                             .map(|&a| lowering.term(a))
                             .chain(lowering.bounds.iter().map(|a| a.z3_ast))
                             .collect();
                         guard_cut::preprocess(solver.ctx, &fragment, &terms)?
+                    }) else {
+                        return Ok(None);
                     };
                     #[cfg(has_bitwuzla)]
                     if bitwuzla::exact_done() {
@@ -2153,7 +2155,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(super) unsafe fn parse_assertion<'ctx>(ctx: &'ctx Context, input: &CStr) -> Ast<'ctx> {
+    pub(in crate::smt) unsafe fn parse_assertion<'ctx>(ctx: &'ctx Context, input: &CStr) -> Ast<'ctx> {
         let z3 = ctx.z3_ctx;
         // z3-sys 0.5 将 Z3_ast_vector 的返回类型声明成了 Z3_ast。
         let terms =
@@ -2365,7 +2367,7 @@ pub(super) mod tests {
                 };
                 let solver = Solver::<B64>::new(&ctx);
                 let (_, comparisons) = field_slice::equalities(&ctx, &roots).unwrap();
-                let root = guard_cut::preprocess(&ctx, &fragment, &roots).unwrap();
+                let root = guard_cut::preprocess(&ctx, &fragment, &roots).unwrap().unwrap();
                 assert!(guard_cut::proves_unsat(&solver, &fragment, &root, comparisons, SourceLoc::unknown()).unwrap());
                 eprintln!("UNSAT {backend:?} pairs={pairs} comparisons={comparisons}");
                 return;
@@ -2596,6 +2598,77 @@ pub(super) mod tests {
                     assert!(witness_shadow::verify_complete_query(&ctx, query.model(), &roots, None));
                 }
                 assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, sessions);
+            }
+        }
+    }
+
+    #[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+    #[test]
+    fn bitwuzla_exact_search_cancels_guard_calls_and_preserves_the_context() {
+        if !default_tactic_child(
+            "smt::query::tests::bitwuzla_exact_search_cancels_guard_calls_and_preserves_the_context",
+        ) {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let solver = Solver::<B64>::new(&ctx);
+        unsafe {
+            let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #x17))");
+            let terms = [root.z3_ast];
+            let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
+            let exact = lower_assertion(&solver, &root);
+            let core_query = solver.query_from_assertions(&terms);
+            let opposite = root.mk_not();
+            let assumptions = [opposite.z3_ast];
+            let check = || core_query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions);
+            let core = || z3_timeout::assumption_core(ctx.z3_ctx, core_query.z3_solver, &assumptions, info);
+            let hard = parse_assertion(
+                &ctx,
+                c"(declare-const a (_ BitVec 128)) (declare-const b (_ BitVec 128))
+                (assert (= (bvmul ((_ zero_extend 128) a) ((_ zero_extend 128) b))
+                    #x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed))",
+            );
+            let native = solver.query_from_assertions(&[hard.z3_ast]);
+            for operation in ["预处理", "取核", "检查"] {
+                assert_eq!(check(), Ok(Z3_L_FALSE));
+                let before = z3_timeout::path_smt_stats();
+                let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(4), info);
+                let (armed, start) = std::sync::mpsc::channel();
+                bitwuzla::TEST_START_SEARCH.set(Some(start));
+                z3_timeout::TEST_ON_ARM.set(Some(armed));
+                z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+                let result = z3_timeout::with_query_deadline(deadline, || {
+                    bitwuzla::compete(
+                        exact.lowering.as_ref().unwrap(),
+                        &mut None,
+                        &[],
+                        exact.z3_solver,
+                        deadline.until,
+                        info,
+                        || {
+                            match operation {
+                                "预处理" => assert!(guard_cut::preprocess(&ctx, &fragment, &terms)?.is_none()),
+                                "取核" => assert_eq!(core(), Ok(None)),
+                                "检查" => {
+                                    z3_timeout::TEST_EXPECT_CHECK_CANCELED.set(true);
+                                    assert_eq!(native.check_probe(SmtOperation::CheckSat, info, &[])?, Z3_L_UNDEF);
+                                    assert!(!z3_timeout::TEST_EXPECT_CHECK_CANCELED.get());
+                                }
+                                _ => unreachable!(),
+                            }
+                            Ok(None::<()>)
+                        },
+                    )
+                });
+                assert!(matches!(result, Ok(bitwuzla::Outcome::Exact(Z3_L_TRUE))), "{operation}不应覆盖整式结论");
+                assert!(deadline.started.elapsed() < Duration::from_secs(2));
+                assert_eq!(z3_timeout::path_smt_stats().timeouts, before.timeouts);
+                assert!(!z3_timeout::TEST_WAIT_FOR_WATCHDOG.get());
+                assert!(witness_shadow::verify_complete_query(&ctx, exact.model(), &terms, None));
+                assert_eq!(check(), Ok(Z3_L_FALSE));
+                assert_eq!(core().unwrap(), Some(ahash::AHashSet::from_iter(assumptions)));
             }
         }
     }
@@ -2906,7 +2979,7 @@ pub(super) mod tests {
         let assumptions = [a.z3_ast, b.z3_ast, c.z3_ast];
         assert_eq!(query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions), Ok(Z3_L_FALSE));
         let core = || z3_timeout::assumption_core(ctx.z3_ctx, query.z3_solver, &assumptions, info);
-        let expected = ahash::AHashSet::from_iter([a.z3_ast, b.z3_ast]);
+        let expected = Some(ahash::AHashSet::from_iter([a.z3_ast, b.z3_ast]));
         assert_eq!(core().unwrap(), expected);
         for checks in [0, 2] {
             program_control::stop_after_checks(checks, || assert_eq!(core(), Err(Z3TimeoutError::ProgramStopped)));
@@ -2966,7 +3039,7 @@ pub(super) mod tests {
             assert!(panic.downcast_ref::<String>().unwrap().starts_with(SMT_TIMEOUT_PANIC_PREFIX));
             // 初始策略和两个步骤各自构造的单步与组合策略都必须释放。
             assert_eq!(sat::TEST_RELEASES.take(), sat::Releases { goals: 1, tactics: 5, results: 0, solvers: 1 });
-            assert_eq!(run().unwrap().get_bool_value(), Some(false));
+            assert_eq!(run().unwrap().unwrap().get_bool_value(), Some(false));
             assert_eq!(sat::TEST_RELEASES.take(), sat::Releases { goals: 1, tactics: 5, results: 1, solvers: 0 });
         }
         let files: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|f| f.unwrap().path()).collect();
@@ -3110,7 +3183,7 @@ pub(super) mod tests {
                     assert!(matches!(run(), Err(SmtError::Z3Timeout(_))));
                 },
             );
-            assert_eq!(run().unwrap().get_bool_value(), Some(false));
+            assert_eq!(run().unwrap().unwrap().get_bool_value(), Some(false));
         }
     }
 

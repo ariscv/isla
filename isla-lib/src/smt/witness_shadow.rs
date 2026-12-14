@@ -1080,6 +1080,89 @@ mod tests {
     }
 
     #[test]
+    fn word_array_recomputes_scalars_and_rejects_conflicting_cross_word_bytes() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut declare = |ty| {
+            let symbol = solver.declare_const(ty, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(symbol))
+        };
+        let memory = declare(Ty::Array(Box::new(Ty::BitVec(61)), Box::new(Ty::BitVec(64))));
+        let input = declare(Ty::BitVec(8));
+        let sum = declare(Ty::BitVec(8));
+        let flag = declare(Ty::Bool);
+        let payload = declare(Ty::BitVec(64));
+        let bv = |width, value| Ast::mk_bv_u64(&ctx, width, value);
+        let index = bv(61, 0x1000_0000_0000_0200);
+        let next = index.mk_bvadd(&bv(61, 1));
+        let first = memory.mk_select(&index);
+        let second = memory.mk_select(&next);
+        let original = bv(64, 0x7766554433221100);
+        let target = input.extract(0, 0).mk_eq(&bv(1, 1));
+        let before = test_query_count();
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let base = owned_ast(&ctx, Z3_mk_const_array(z3, Z3_get_sort(z3, index.z3_ast), original.z3_ast));
+            for (big_endian, old, low, high) in [
+                (false, 0x11007766, 0xccdd554433221100, 0x776655443322aabb),
+                (true, 0x66770011, 0xbbaa554433221100, 0x776655443322ddcc),
+            ] {
+                let source = fixed_model(
+                    &ctx,
+                    &[
+                        (&memory, &base),
+                        (&input, &bv(8, 2)),
+                        (&sum, &bv(8, 3)),
+                        (&flag, &Ast::mk_bool(&ctx, false)),
+                        (&payload, &bv(64, old)),
+                    ],
+                );
+                let definitions = payload
+                    .mk_eq(&flag.ite(&bv(64, 0x12345678aabbccdd), &bv(64, old)))
+                    .mk_and(&flag.mk_eq(&sum.mk_eq(&bv(8, 4))))
+                    .mk_and(&sum.mk_eq(&input.mk_bvadd(&bv(8, 1))));
+                fn read<'ctx>(array: &Ast<'ctx>, index: &Ast<'ctx>, next: &Ast<'ctx>, big_endian: bool) -> Ast<'ctx> {
+                    let left = array.mk_select(index);
+                    let right = array.mk_select(next);
+                    if big_endian {
+                        left.extract(55, 48)
+                            .mk_concat(&left.extract(63, 56))
+                            .mk_concat(&right.extract(7, 0))
+                            .mk_concat(&right.extract(15, 8))
+                    } else {
+                        right.mk_concat(&left).extract(79, 48)
+                    }
+                }
+                let written = memory
+                    .mk_store(&index, &bv(16, 0x1122).mk_concat(&first.extract(47, 0)))
+                    .mk_store(&next, &second.extract(63, 16).mk_concat(&bv(16, 0x3344)));
+                let roundtrip = read(&written, &index, &next, big_endian)
+                    .mk_eq(&bv(32, if big_endian { 0x22114433 } else { 0x33441122 }));
+                let premises = roundtrip
+                    .mk_and(&read(&memory, &index, &next, big_endian).mk_eq(&payload.extract(31, 0)))
+                    .mk_and(&definitions);
+                let root = premises.mk_and(&target);
+                let repaired = repair_compound(&root, source.model, target.z3_ast, true).unwrap();
+                assert!(verify_complete_query(&ctx, repaired.model, &[root.z3_ast], Some(&target)));
+                let expected = first
+                    .mk_eq(&bv(64, low))
+                    .mk_and(&second.mk_eq(&bv(64, high)))
+                    .mk_and(&payload.mk_eq(&bv(64, 0x12345678aabbccdd)))
+                    .mk_and(&flag)
+                    .mk_and(&sum.mk_eq(&bv(8, 4)));
+                assert_eq!(evaluate_bool(&ctx, repaired.model, expected.z3_ast, false), Some(true));
+                let conflict = second.extract(7, 0).mk_eq(&bv(8, 0xff)).mk_and(&root);
+                assert!(repair_compound(&conflict, source.model, target.z3_ast, true).is_none());
+                let unchanged = premises.mk_and(&memory.mk_eq(&base)).mk_and(&input.mk_eq(&bv(8, 2)));
+                assert_eq!(evaluate_bool(&ctx, source.model, unchanged.z3_ast, false), Some(true));
+                assert_eq!(evaluate_bool(&ctx, source.model, root.z3_ast, false), Some(false));
+            }
+        }
+        assert_eq!(test_query_count(), before);
+    }
+
+    #[test]
     fn array_reads_retained_witness_preserves_source_and_existing_arrays() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
