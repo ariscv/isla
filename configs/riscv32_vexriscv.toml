@@ -55,6 +55,7 @@ name = "VexRiscv"
 executable = "vexriscv/src/test/cpp/regression/obj_dir/VVexRiscv"
 
 [platform.harness]
+menvcfg_reset_zero = true
 reserved = [0x80000000, 0x80010000]
 payload_addr = "0x80001000"
 

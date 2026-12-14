@@ -433,6 +433,37 @@ fn every_platform_matches_exact_rules_with_selected_policy() {
 }
 
 #[test]
+fn rv32_reset_zero_menvcfg_skips_only_unwritten_zero_state() {
+    for (name, pc) in [("vexriscv", 0x80001000), ("ibex", 0x00101000)] {
+        let platform = Platform::from_config(rv32_config(name), &Default::default()).unwrap();
+        let mut input = rv32_sample(pc);
+        input.pre_registers.insert("menvcfg".into(), json!({"struct":{"bits":{"bits":"0".repeat(64)}}}));
+        input.checks.preserved_registers.insert("menvcfg".into());
+        let case = platform.isa().generate_case(&input).unwrap();
+        let asm = platform.runner.emit_case(&case).unwrap().assembly;
+        assert!(!asm.contains("0x30a"), "{name}");
+
+        input.checks.preserved_registers.clear();
+        input.pre_registers.insert("menvcfg".into(), rv32_bits(1));
+        let case = platform.isa().generate_case(&input).unwrap();
+        assert_eq!(
+            platform.runner.emit_case(&case).err(),
+            Some(CaseGenerationError::UnobservableState("menvcfg".into()))
+        );
+
+        input.pre_registers.insert("$encoding".into(), rv32_bits(0x30a01073));
+        input.pre_registers.insert("menvcfg".into(), rv32_bits(0));
+        input.post_registers.insert("menvcfg".into(), rv32_bits(0));
+        input.checks.written_registers = ["menvcfg".into()].into();
+        let case = platform.isa().generate_case(&input).unwrap();
+        assert_eq!(
+            platform.runner.emit_case(&case).err(),
+            Some(CaseGenerationError::UnobservableState("menvcfg".into()))
+        );
+    }
+}
+
+#[test]
 fn rv32_preserved_architectural_csrs_and_synthetic_state() {
     let platform = Platform::from_config(rv32_config("ibex"), &Default::default()).unwrap();
     let mut sample = rv32_sample(0x101000);

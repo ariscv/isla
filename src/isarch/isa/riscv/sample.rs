@@ -597,8 +597,8 @@ pub(super) fn decode_trap(result: &Value, xlen: usize) -> Result<Option<(u64, Op
             let cause = exception_code(&trap["trap"])?;
             let info = &trap["excinfo"];
             let tval = match info["ctor"].as_str() {
-                Some("Some<bits>") => Some(bits(&info["value"], xlen)?),
-                Some("None<bits>") if info["value"] == serde_json::json!({"unit":true}) => Some(0),
+                Some("Some<b>" | "Some<bits>") => Some(bits(&info["value"], xlen)?),
+                Some("None<b>" | "None<bits>") if info["value"] == serde_json::json!({"unit":true}) => Some(0),
                 _ => return Err("Sail CTL_TRAP 的 excinfo 无效".into()),
             };
             (cause, tval)

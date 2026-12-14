@@ -50,6 +50,7 @@ name = "Ibex"
 executable = "ibex/build/lowrisc_ibex_ibex_simple_system_0/sim-verilator/Vibex_simple_system"
 
 [platform.harness]
+menvcfg_reset_zero = true
 reserved = [0x00100000, 0x00110000]
 payload_addr = "0x00101000"
 
