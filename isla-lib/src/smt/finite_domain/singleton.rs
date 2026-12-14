@@ -63,8 +63,7 @@ unsafe fn numeral_value(ctx: Z3_context, numeral: Z3_ast) -> BigUint {
     BigUint::parse_bytes(bits, 2).expect("位向量字面量必须是二进制整数")
 }
 
-/// 只有每个析取分支都限制同一个自由符号时，才得到完整的候选上界。
-unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32) -> Option<(Z3_ast, Domain)> {
+unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32, allow_expression: bool) -> Option<(Z3_ast, Domain)> {
     let mut pending = vec![(app, kind)];
     let mut seen = AHashSet::new();
     let mut symbol = None;
@@ -101,8 +100,8 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32) -> Option<(Z3_ast, Dom
                 }
             }
             let (term_app, term_kind) = application(ctx, term)?;
-            if term_kind != decl_kind::UNINTERPRETED
-                || Z3_get_app_num_args(ctx, term_app) != 0
+            if (!allow_expression && (term_kind != decl_kind::UNINTERPRETED || Z3_get_app_num_args(ctx, term_app) != 0))
+                || is_bitvector_numeral(ctx, term)
                 || symbol.is_some_and(|sym| sym != term)
             {
                 return None;
@@ -123,6 +122,52 @@ unsafe fn domain(ctx: Z3_context, app: Z3_app, kind: u32) -> Option<(Z3_ast, Dom
         candidates.push(Candidate { numeral, value: numeral_value(ctx, numeral) });
     }
     Some((symbol?, Domain { candidates, direct: kind == EQ }))
+}
+
+pub(in crate::smt) unsafe fn partition_shift<'ctx>(target: &Ast<'ctx>, assertions: &[Z3_ast]) -> Option<Ast<'ctx>> {
+    let ctx = target.ctx.z3_ctx;
+    let mut choices = Vec::new();
+    for term in query::flatten_connective(ctx, assertions, AND)? {
+        let Some((app, OR)) = application(ctx, term) else { continue };
+        if let Some(choice) = domain(ctx, app, OR, true) {
+            choices.push(choice);
+        }
+    }
+    if choices.is_empty() {
+        return None;
+    }
+    let mut visited = AHashSet::new();
+    let mut pending = vec![(target.z3_ast, false)];
+    while let Some((node, control)) = pending.pop() {
+        if stopping() {
+            return None;
+        }
+        if !visited.insert((node, control)) {
+            continue;
+        }
+        let Some((app, kind)) = application(ctx, node) else { continue };
+        let shift = matches!(kind, decl_kind::BSHL | decl_kind::BLSHR | decl_kind::BASHR);
+        for index in 0..Z3_get_app_num_args(ctx, app) {
+            pending.push((Z3_get_app_arg(ctx, app, index), control || (shift && index == 1)));
+        }
+    }
+    let (anchor, mut bound) = choices
+        .into_iter()
+        .filter(|(term, _)| visited.contains(&(*term, true)))
+        .min_by_key(|(_, bound)| bound.candidates.len())?;
+    bound.candidates.sort_unstable_by(|left, right| left.value.cmp(&right.value));
+    let anchor = owned_ast(target.ctx, anchor);
+    let mut cases = Vec::with_capacity(bound.candidates.len());
+    for candidate in bound.candidates {
+        if stopping() {
+            return None;
+        }
+        let value = owned_ast(target.ctx, candidate.numeral);
+        let guard = anchor.mk_eq(&value);
+        let body = target.substitute_and_simplify(&[(anchor.clone(), value)])?;
+        cases.push(guard.mk_and(&body));
+    }
+    cases.into_iter().reduce(|left, right| left.mk_or(&right))
 }
 
 unsafe fn extended_symbol(ctx: Z3_context, term: Z3_ast, domains: &AHashMap<Z3_ast, Domain>) -> (Z3_ast, bool) {
@@ -292,7 +337,7 @@ pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item 
         let facts = prefix_from(scanned).into_iter().chain(roots.iter().copied()).inspect(|_| scanned += 1);
         let scanned_all = query::visit_flattened_connective(ctx, facts, decl_kind::AND, &mut state.visited, |term| {
             if let Some((app, kind)) = application(ctx, term).filter(|(_, kind)| matches!(*kind, EQ | OR)) {
-                let bound = domain(ctx, app, kind);
+                let bound = domain(ctx, app, kind, false);
                 if stopping() {
                     return None;
                 }
@@ -494,7 +539,7 @@ pub(in crate::smt) fn boolean_proof_assumptions<'ctx>(
                 }
             }
             if matches!(kind, EQ | OR) {
-                let bound = domain(ctx, app, kind);
+                let bound = domain(ctx, app, kind, false);
                 if stopping() {
                     return SingletonOutcome::Stopped;
                 }
