@@ -1960,9 +1960,7 @@ fn run_special_primop<'ir, B: BV>(
         let arg = match arg {
             Val::Symbolic(sym) => match primop::proven_symbolic_i128(sym, solver, info)? {
                 Some(len) => Val::I64(i64::try_from(len).map_err(|_| ExecError::Overflow)?),
-                None => {
-                    return Err(ExecError::SymbolicLength("internal_vector_init", info, LengthRetry::Operands(&[0])))
-                }
+                None => return Err(ExecError::SymbolicLength("internal_vector_init", info, LengthRetry::VectorInit)),
             },
             value => value,
         };

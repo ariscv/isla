@@ -3169,7 +3169,7 @@ fn undefined_vector<B: BV>(
             Err(ExecError::Overflow)
         }
     } else {
-        Err(ExecError::SymbolicLength("undefined_vector", info, LengthRetry::Operands(&[0])))
+        Err(ExecError::SymbolicLength("undefined_vector", info, LengthRetry::VectorInit))
     }
 }
 
@@ -3806,8 +3806,7 @@ fn vector_init<B: BV>(len: Val<B>, init: Val<B>, solver: &mut Solver<B>, info: S
     panic_if_negative_concretized_nat("vector_init", &len);
     match len {
         Val::I128(n) => Ok(Val::Vector(vec![init; n as usize])),
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::Operands(&[0]))),
-        _ => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::Operands(&[0]))),
+        _ => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::VectorInit)),
     }
 }
 

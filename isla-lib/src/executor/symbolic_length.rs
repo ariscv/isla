@@ -274,7 +274,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
     // 向量元素及其余位向量数据仍然保留符号关系。
     let indices: &[usize] = match &retry {
         LengthRetry::Operands(indices) => indices,
-        LengthRetry::BitFill | LengthRetry::RegisterIndex { .. } => &[0],
+        LengthRetry::BitFill | LengthRetry::VectorInit | LengthRetry::RegisterIndex { .. } => &[0],
         LengthRetry::VectorAccess | LengthRetry::VectorUpdate | LengthRetry::Extend => &[1],
         LengthRetry::Slice => &[2],
         LengthRetry::MemoryAddress { index, .. } => std::slice::from_ref(index),
@@ -517,6 +517,9 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                     (deferred_consumer || solver.structural_bool(&safe) == Some(true)).then_some(0..=i128::from(max))
                 }
                 (LengthRetry::Slice, _, _) => Some(0..=i128::from(u32::MAX)),
+                (LengthRetry::VectorInit, _, _) => {
+                    Some(0..=(isize::MAX as i128) / (std::mem::size_of::<Val<B>>() as i128))
+                }
                 (LengthRetry::VectorAccess | LengthRetry::VectorUpdate, 1, [Val::OverlayVector(vector), ..]) => {
                     Some(0..=i128::try_from(vector.base.len()).unwrap() - 1)
                 }
