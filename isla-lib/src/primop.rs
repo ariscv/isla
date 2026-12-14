@@ -1036,8 +1036,6 @@ macro_rules! symbolic_compare {
 }
 
 fn max_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    let x = concretize_proven_i128(x, solver, info)?;
-    let y = concretize_proven_i128(y, solver, info)?;
     match (x, y) {
         (Val::I128(x), Val::I128(y)) => Ok(Val::I128(i128::max(x, y))),
         (Val::I128(x), Val::Symbolic(y)) => symbolic_compare!(Exp::Bvsgt, smt_i128(x), Exp::Var(y), solver),
@@ -1048,8 +1046,6 @@ fn max_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
 }
 
 fn min_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    let x = concretize_proven_i128(x, solver, info)?;
-    let y = concretize_proven_i128(y, solver, info)?;
     match (x, y) {
         (Val::I128(x), Val::I128(y)) => Ok(Val::I128(i128::min(x, y))),
         (Val::I128(x), Val::Symbolic(y)) => symbolic_compare!(Exp::Bvslt, smt_i128(x), Exp::Var(y), solver),
@@ -5880,12 +5876,37 @@ mod tests {
         // 查询入口还会求值已有模型上的新增条件；统计把这一次模型操作也计入calls。
         assert!(one_proof <= 6, "证明失败时用了 {} 次SMT操作", one_proof);
 
-        // max_int 会对两个参数各做一次具体化，逐 lane 调用时这里的常数就是路径预算的关键。
         crate::smt::reset_path_smt_stats();
         let _ = max_int(Val::Symbolic(vs1), Val::Symbolic(vs2), &mut solver, SourceLoc::unknown())?;
         let max_calls = crate::smt::path_smt_stats().calls;
         assert!(max_calls <= 12, "一次 max_int 用了 {} 次SMT操作", max_calls);
 
+        Ok(())
+    }
+
+    #[test]
+    fn signed_extrema_build_terms_without_probing_operands() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (left, right, low, high) in [(-9, 7, -9, 7), (3, -5, -5, 3), (-2, -2, -2, -2)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let first = solver.declare_const(Ty::BitVec(128), info);
+            let second = solver.declare_const(Ty::BitVec(128), info);
+            let before = crate::smt::test_query_count();
+            let minimum = min_int(Val::Symbolic(first), Val::Symbolic(second), &mut solver, info)?;
+            let maximum = max_int(Val::Symbolic(first), Val::Symbolic(second), &mut solver, info)?;
+            let lower = min_int(Val::I128(-12), maximum.clone(), &mut solver, info)?;
+            let upper = max_int(minimum.clone(), Val::I128(17), &mut solver, info)?;
+            assert_eq!(crate::smt::test_query_count() - before, 0);
+            solver.assert_eq(Exp::Var(first), smt_i128(left));
+            solver.assert_eq(Exp::Var(second), smt_i128(right));
+            assert_eq!(solver.check_sat(info), SmtResult::Sat);
+            for (result, expected) in [(minimum, low), (maximum, high), (lower, -12), (upper, 17)] {
+                let mismatch = Exp::Neq(Box::new(smt_value(&result, info)?), Box::new(smt_i128(expected)));
+                assert_eq!(solver.check_sat_with(&mismatch, info), SmtResult::Unsat);
+            }
+        }
         Ok(())
     }
 
