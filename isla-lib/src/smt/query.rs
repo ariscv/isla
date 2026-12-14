@@ -1762,6 +1762,39 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn large_obligation_groups_lower_the_complete_guarded_query() {
+        if !backend_child("smt::query::tests::large_obligation_groups_lower_the_complete_guarded_query") {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (blocked, expected) in [(true, Unsat), (false, Sat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let left = solver.declare_const(Ty::Bool, info);
+            let right = solver.declare_const(Ty::Bool, info);
+            let prefix = (0..160)
+                .map(|_| Exp::Var(solver.declare_const(Ty::Bool, info)))
+                .reduce(|earlier, fact| Exp::And(Box::new(earlier), Box::new(fact)))
+                .unwrap();
+            solver.assert(Exp::Not(Box::new(Exp::Var(left))));
+            if blocked {
+                solver.assert(Exp::Not(Box::new(Exp::Var(right))));
+            }
+            let alternatives = Exp::Or(Box::new(Exp::Var(left)), Box::new(Exp::Var(right)));
+            let goal = Exp::And(Box::new(prefix), Box::new(alternatives));
+            let target = solver.translate_exp(&goal);
+            let result = solver.check_sat_with_target(&goal, info, QueryPurpose::ExitObligationGroup, Some(target));
+            assert_eq!(result, expected);
+            assert_eq!(take_test_obligation_selectors().len(), 0);
+            if !blocked {
+                assert_eq!(solver.cached_bool_value(&Exp::Var(left)).unwrap(), Some(false));
+                assert_eq!(solver.cached_bool_value(&Exp::Var(right)).unwrap(), Some(true));
+                assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+            }
+        }
+    }
+
+    #[test]
     fn obligation_groups_deactivate_each_old_selector_and_preserve_the_sat_model() {
         configure_tastic(Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
