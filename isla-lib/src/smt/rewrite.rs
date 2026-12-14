@@ -643,7 +643,7 @@ unsafe fn data_equal<'ctx>(ctx: &'ctx Context, a: Z3_ast, b: Z3_ast) -> Ast<'ctx
 }
 
 // Datatype 等号的两侧若均为零元构造子，Z3 只检查构造子身份。
-unsafe fn is_enum_member_raw(z3: Z3_context, node: Z3_ast) -> bool {
+pub(super) unsafe fn is_enum_member_raw(z3: Z3_context, node: Z3_ast) -> bool {
     application(z3, node)
         .is_some_and(|(app, kind)| kind == decl_kind::DT_CONSTRUCTOR && Z3_get_app_num_args(z3, app) == 0)
 }
