@@ -1534,15 +1534,18 @@ fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {
     version >= MIN_Z3_VERSION
 }
 
+unsafe fn z3_call_canceled(ctx: Z3_context, code: ErrorCode) -> bool {
+    code == ErrorCode::Exception
+        && CStr::from_ptr(Z3_get_error_msg(ctx, code)) == c"canceled"
+        && (crate::executor::program_control::stopping() || z3_timeout::watchdog_canceled(ctx))
+}
+
 // 预期的取消交回原生调用边界，由它注销登记并清理 Context。
 unsafe extern "C" fn z3_error_handler(ctx: Z3_context, code: ErrorCode) {
-    let message = CStr::from_ptr(Z3_get_error_msg(ctx, code));
-    if code == ErrorCode::Exception
-        && message.to_bytes() == b"canceled"
-        && (crate::executor::program_control::stopping() || z3_timeout::watchdog_canceled(ctx))
-    {
+    if z3_call_canceled(ctx, code) {
         return;
     }
+    let message = CStr::from_ptr(Z3_get_error_msg(ctx, code));
     println!("Error: {}", message.to_string_lossy());
     std::process::exit(1);
 }

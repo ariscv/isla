@@ -403,7 +403,12 @@ impl Overlap {
 }
 
 /// 从保留低位的运算向下传播零后缀要求。位移量只需保留能索引结果的低位。
-unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool {
+pub(in crate::smt) unsafe fn structural_suffix_zero(
+    ctx: &Context,
+    term: Z3_ast,
+    bits: u32,
+    simplify_shift: bool,
+) -> bool {
     use decl_kind::*;
     let z3 = ctx.z3_ctx;
     let mut pending = vec![(term, bits)];
@@ -467,7 +472,7 @@ unsafe fn structural_suffix_zero(ctx: &Context, term: Z3_ast, bits: u32) -> bool
                 let Some(zeros) = literal_power(z3, factor) else { return false };
                 pending.push((value, bits.saturating_sub(zeros)));
             }
-            BSHL => {
+            BSHL if simplify_shift => {
                 let width = bitvector_width(z3, term);
                 let count_bits = (u32::BITS - (width - 1).leading_zeros()).max(1);
                 let mut count = owned_ast(ctx, arg(1)).extract(count_bits - 1, 0);
@@ -493,7 +498,7 @@ unsafe fn zero_suffix_condition<'ctx>(
     leaves: &[(Z3_app, u32)],
 ) -> Option<Ast<'ctx>> {
     let always = || Ast::mk_bool(ctx, true);
-    let structural = structural_suffix_zero(ctx, term, bits);
+    let structural = structural_suffix_zero(ctx, term, bits, true);
     if stopping() {
         return None;
     }

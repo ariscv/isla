@@ -1058,6 +1058,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
         let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
+        let predicate_refutation = batch_refutation && matches!(projection, Projection::Predicate);
         let batch_values = !skip_false && self.ctx.has_unbounded_rewriting();
         let ordinary = prefix.ordinary_assertion_count();
         let has_arm_guards = self.region_queries_deferred() && !self.transaction_conditions.is_empty();
@@ -1200,6 +1201,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut check = |value, stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>]| {
             #[cfg(test)]
             JOINT_CANDIDATE_VISITS.set(JOINT_CANDIDATE_VISITS.get() + 1);
+            if predicate_refutation {
+                subgraphs.begin_candidate(stack.len());
+            }
             let mut projected = HashMap::new();
             let mut anchors = Vec::new();
             let mut values = Vec::new();
@@ -1433,6 +1437,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             for &sym in inputs {
                                 changed |= match projected.get(&sym) {
                                     Some(value) => value.is_some(),
+                                    // 谓词反证已保留原生代入式，源定义只补充本组赋值能直接求出的常量。
+                                    // 在同一候选内共享未知残余，避免逐层翻译并反复化简整棵符号子图。
+                                    // 残余不能排除候选时仍交由出口认证。精确枚举保留逐层投影。
+                                    None if predicate_refutation => {
+                                        let (value, definitions) = ground::eval_candidate(
+                                            ground::CandidateNode::Symbol(sym),
+                                            |input| projected.get(&input),
+                                            |input| {
+                                                let definition = prefix.definition(input)?;
+                                                (affected.contains(&input)
+                                                    || matches!(
+                                                        definition,
+                                                        Exp::Bool(_) | Exp::Bits(_) | Exp::Bits64(_)
+                                                    ))
+                                                .then_some(definition)
+                                            },
+                                        );
+                                        projected.extend(definitions);
+                                        value.is_some()
+                                    }
                                     None => self
                                         .project_finite_definition_with_dependencies(
                                             sym,

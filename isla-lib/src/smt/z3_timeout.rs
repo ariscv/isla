@@ -40,6 +40,7 @@ thread_local! {
     pub(super) static TEST_ON_ARM: Cell<Option<std::sync::mpsc::Sender<()>>> = const { Cell::new(None) };
     pub(super) static TEST_AFTER_WATCHDOG: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     pub(super) static TEST_INTERRUPT_NEXT_MODEL_EVAL: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_AFTER_MODEL_EVAL: Cell<Option<Box<dyn FnOnce(bool)>>> = const { Cell::new(None) };
     pub(super) static TEST_EXPECT_MODEL_CANCELED: Cell<bool> = const { Cell::new(false) };
     pub(super) static TEST_EXPECT_CHECK_CANCELED: Cell<bool> = const { Cell::new(false) };
     static TEST_WATCHDOG_STARTS: Cell<usize> = const { Cell::new(0) };
@@ -863,6 +864,10 @@ pub(super) fn timeout_Z3_solver_check_assumptions(
 
 unsafe fn model_eval(context: Z3_context, model: Z3_model, ast: Z3_ast, completion: bool, result: &mut Z3_ast) -> bool {
     let evaluated = Z3_model_eval(context, model, ast, completion, result);
+    #[cfg(test)]
+    if let Some(after_eval) = TEST_AFTER_MODEL_EVAL.take() {
+        after_eval(evaluated);
+    }
     #[cfg(all(test, feature = "smt-thread-interrupt"))]
     if TEST_EXPECT_MODEL_CANCELED.replace(false) {
         assert!(!evaluated, "Z3 模型求值必须实际收到原生取消");
@@ -897,34 +902,46 @@ pub(super) fn timeout_Z3_model_eval(
     .map(|evaluated| evaluated.expect("直接模型求值不能参与整式竞速"))
 }
 
+pub(super) enum ModelEvalMode {
+    Verify { completion: bool },
+    RequireValue,
+}
+
 pub(super) unsafe fn verify_model_eval(
     context: Z3_context,
     model: Z3_model,
     ast: Z3_ast,
-    completion: bool,
-    result: &mut Z3_ast,
-) -> Result<bool, SmtError> {
+    mode: ModelEvalMode,
+) -> Result<Option<Z3_ast>, SmtError> {
+    let completion = match mode {
+        ModelEvalMode::Verify { completion } => completion,
+        ModelEvalMode::RequireValue => true,
+    };
+    let evaluate = || {
+        let mut result = std::ptr::null_mut();
+        if !model_eval(context, model, ast, completion, &mut result) {
+            // 注销时整式可能已完成，且清理中断会重置 Z3 错误。必须在调用槽内检查本次失败。
+            if matches!(mode, ModelEvalMode::RequireValue) {
+                assert!(
+                    super::z3_call_canceled(context, z3_sys::Z3_get_error_code(context)),
+                    "补全求解模型必须得到具体值"
+                );
+            }
+            return None;
+        }
+        assert!(!result.is_null(), "模型求值成功必须给出AST");
+        Some(result)
+    };
     let Some(deadline) = query_deadline() else {
-        return program_call(context, || model_eval(context, model, ast, completion, result))
-            .ok_or(SmtError::ProgramStopped);
+        return program_call(context, evaluate).ok_or(SmtError::ProgramStopped);
     };
     if let Some(error) = verification_error() {
         return Err(error);
     }
     let operation = SmtOperation::ModelEval;
     let source = deadline.source;
-    match timed_call(
-        context,
-        operation,
-        source,
-        Some(deadline),
-        None,
-        || None,
-        || model_eval(context, model, ast, completion, result),
-    )
-    .0
-    {
-        Ok(evaluated) => Ok(evaluated == Some(true)),
+    match timed_call(context, operation, source, Some(deadline), None, || None, evaluate).0 {
+        Ok(evaluated) => Ok(evaluated.flatten()),
         Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
         Err(Z3TimeoutError::Interrupted(limit)) => {
             #[cfg(feature = "smt-thread-interrupt")]

@@ -722,6 +722,30 @@ fn joint_enumeration_checks_first_rewrite_conflicts_before_source_substitution()
 }
 
 #[test]
+fn predicate_projection_shares_symbolic_residuals_without_retranslating_definitions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(128, info);
+    let other = solver.declare_bitvector(128, info);
+    solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+    let mut sum = other;
+    for _ in 0..32 {
+        sum = solver.define_bitvector(Bvadd(Box::new(Var(sum)), Box::new(Var(input))), info);
+    }
+    solver.assert(eq(sum, 64));
+    PROJECT_DEFINITION_TRANSLATIONS.set(0);
+    assert!(!solver.finite_domain_predicate_impossible(&eq(input, 2)));
+    assert_eq!(PROJECT_DEFINITION_TRANSLATIONS.get(), 0, "原生代入已保留整条符号残余");
+    // 合取仍须保留候选相关的矛盾，回滚后不得复用旧结论。
+    let arm = solver.start_transaction_with_guard(Some(Not(Box::new(eq(sum, 64)))));
+    assert!(solver.finite_domain_predicate_impossible(&eq(input, 2)));
+    solver.rollback_transaction(arm);
+    assert!(!solver.finite_domain_predicate_impossible(&eq(input, 2)));
+}
+
+#[test]
 fn boolean_refutation_skips_projection_setup_for_false_candidates() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
