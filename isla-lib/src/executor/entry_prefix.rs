@@ -199,7 +199,8 @@ impl<B: BV> Analysis<'_, '_, B> {
 
     fn walk(&mut self, function: Name, initial: State, return_alias: bool) -> Option<(usize, Value)> {
         let (_, _, body) = &self.shared.functions[&function];
-        let analyze_loops = self.task.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis);
+        let analyze_loops =
+            self.task.execution_options.as_ref().is_some_and(|limits| limits.path_merge.region_loop_analysis);
         let mut graph = analyze_loops.then(|| DiGraph::<(), ()>::with_capacity(body.len() + 1, body.len()));
         if let Some(graph) = &mut graph {
             for _ in 0..=body.len() {

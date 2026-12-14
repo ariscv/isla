@@ -510,11 +510,9 @@ pub fn try_initialize_architecture<'ir, B: BV>(
     mode: AssertionMode,
     use_model_register_init: bool,
 ) -> Result<Initialized<'ir, B>, String> {
-    if let Some(limits) = &isa_config.execution_limits {
-        let options = crate::config::RegionOptions::from_config(limits);
-        if options != crate::config::RegionOptions::default() {
-            options.configure();
-        }
+    let options = crate::config::RegionOptions::from_config(&isa_config.execution);
+    if options != crate::config::RegionOptions::default() {
+        options.configure();
     }
     let mut replaced = 0;
     for def in arch.iter_mut() {

@@ -240,15 +240,14 @@ fn panic_negative_nat_invariant(op: &str, value: i128) -> ! {
     )
 }
 
-// 这个 helper 故意只做一件事：
-// nat-like 参数在 concretize_proven_i128 之后如果已经落成负数常量，就立刻 fail-stop。
-// 还保持 symbolic 的情况继续走原调用点自己的 SymbolicLength / symbolic 分支。
-fn panic_if_negative_concretized_nat<B: BV>(op: &str, value: &Val<B>) {
-    match value {
-        Val::I64(value) if *value < 0 => panic_negative_nat_invariant(op, i128::from(*value)),
-        Val::I128(value) if *value < 0 => panic_negative_nat_invariant(op, *value),
-        _ => (),
-    }
+fn check_nat_domain<B: BV>(op: &str, value: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<(), ExecError> {
+    let negative = match value {
+        Val::I64(value) if *value < 0 => i128::from(*value),
+        Val::I128(value) if *value < 0 => *value,
+        _ => return Ok(()),
+    };
+    solver.check_domain_error_path(info)?;
+    panic_negative_nat_invariant(op, negative)
 }
 
 macro_rules! unary_primop_copy {
@@ -442,7 +441,8 @@ pub(crate) fn optimistic_assert<B: BV>(
         Val::Symbolic(v) if solver.is_bool(v) => {
             let condition = Exp::Var(v);
             let known = solver.structural_bool(&condition);
-            if known == Some(false) {
+            if known == Some(false) || (solver.region_queries_deferred() && solver.arm_error_guard_is_dead(&condition))
+            {
                 return Err(ExecError::SolverDroppedPath);
             }
             if known.is_none() && solver.validates_candidates() && !solver.region_queries_deferred() {
@@ -1059,7 +1059,7 @@ fn min_int<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
 
 fn pow2<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     let x = concretize_proven_i128(x, solver, info)?;
-    panic_if_negative_concretized_nat("pow2", &x);
+    check_nat_domain("pow2", &x, solver, info)?;
     match x {
         Val::I128(x) => Ok(Val::I128(1 << x)),
         Val::Symbolic(x) => solver.define_const(Exp::Bvshl(Box::new(smt_i128(1)), Box::new(Exp::Var(x))), info).into(),
@@ -1563,7 +1563,7 @@ fn zeros<B: BV>(len: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<
         return Ok(value);
     }
     let len = concretize_proven_i128(len, solver, info)?;
-    panic_if_negative_concretized_nat("zeros", &len);
+    check_nat_domain("zeros", &len, solver, info)?;
     match len {
         Val::I128(len) => {
             if len <= B::MAX_WIDTH as i128 {
@@ -1582,7 +1582,7 @@ fn ones<B: BV>(len: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<V
         return Ok(value);
     }
     let len = concretize_proven_i128(len, solver, info)?;
-    panic_if_negative_concretized_nat("ones", &len);
+    check_nat_domain("ones", &len, solver, info)?;
     match len {
         Val::I128(len) => {
             if len <= B::MAX_WIDTH as i128 {
@@ -1612,7 +1612,7 @@ macro_rules! extension {
             let mut bits = bits;
             sym_bits::concretize(&mut bits, solver, info)?;
             let len = concretize_proven_i128(len, solver, info)?;
-            panic_if_negative_concretized_nat("extension", &len);
+            check_nat_domain("extension", &len, solver, info)?;
             let len = match len {
                 Val::I128(len) => len,
                 Val::Symbolic(_) => return Err(ExecError::SymbolicLength("extension", info, LengthRetry::Extend)),
@@ -1702,7 +1702,7 @@ fn replicate_bits<B: BV>(
 ) -> Result<Val<B>, ExecError> {
     let bits = replace_mixed_bits(bits, solver, info)?;
     let times = concretize_proven_i128(times, solver, info)?;
-    panic_if_negative_concretized_nat("replicate_bits", &times);
+    check_nat_domain("replicate_bits", &times, solver, info)?;
 
     match (bits, times) {
         (Val::Bits(bits), Val::I128(times)) => match bits.replicate(times) {
@@ -1792,7 +1792,10 @@ fn mixed_bits_slice<B: BV>(
     if length == 0 {
         return Ok(Val::Bits(B::zeros(0)));
     }
-    assert!(from <= bits_length && length <= bits_length - from, "mixed_bits_slice out of bounds");
+    if from > bits_length || length > bits_length - from {
+        solver.check_domain_error_path(info)?;
+        panic!("mixed_bits_slice out of bounds");
+    }
     let mut remaining = bits_length;
     let mut new_segments = vec![];
     let to = from + length;
@@ -1879,7 +1882,13 @@ pub(crate) fn op_slice<B: BV>(
             Val::I64(from) => mixed_bits_slice(
                 segments,
                 bits_length,
-                u32::try_from(from).expect("op_slice MixedBits invalid index"),
+                match u32::try_from(from) {
+                    Ok(index) => index,
+                    Err(_) => {
+                        solver.check_domain_error_path(info)?;
+                        panic!("op_slice MixedBits invalid index")
+                    }
+                },
                 length,
                 solver,
                 info,
@@ -1901,7 +1910,7 @@ fn slice_internal<B: BV>(
         return Ok(value);
     }
     let length = concretize_proven_i128(length, solver, info)?;
-    panic_if_negative_concretized_nat("slice_internal", &length);
+    check_nat_domain("slice_internal", &length, solver, info)?;
     match length {
         Val::Symbolic(_) => Err(ExecError::SymbolicLength("slice_internal", info, LengthRetry::Slice)),
         Val::I128(length) => {
@@ -2021,7 +2030,10 @@ pub fn subrange_internal<B: BV>(
             )),
         },
         (Val::MixedBits(ref segments), Val::I128(high), Val::I128(low)) => {
-            assert!(high >= low, "subrange MixedBits invalid range");
+            if low < 0 || high < low || high >= i128::from(u32::MAX) {
+                solver.check_domain_error_path(info)?;
+                panic!("subrange MixedBits invalid range");
+            }
             let bits_length = segments_length(segments, solver, info)?;
             let length =
                 high.checked_sub(low).and_then(|width| width.checked_add(1)).expect("subrange MixedBits invalid width");
@@ -2042,7 +2054,7 @@ pub fn subrange_internal<B: BV>(
                     concretize_proven_i128(Val::Symbolic(width), solver, info)?
                 }
             };
-            panic_if_negative_concretized_nat("subrange_internal", &width);
+            check_nat_domain("subrange_internal", &width, solver, info)?;
 
             match width {
                 Val::I128(width) => {
@@ -2111,7 +2123,7 @@ fn sail_truncate_lsb<B: BV>(
         return Ok(value);
     }
     let len = concretize_proven_i128(len, solver, info)?;
-    panic_if_negative_concretized_nat("sail_truncateLSB", &len);
+    check_nat_domain("sail_truncateLSB", &len, solver, info)?;
     if let Val::I128(n) = &len {
         if matches!(&bits, Val::Bits(_) | Val::Symbolic(_) | Val::MixedBits(_)) {
             let source_len = length_bits(&bits, solver, info)?;
@@ -2137,8 +2149,11 @@ fn sail_truncate_lsb<B: BV>(
         }
         (Val::MixedBits(ref segments), Val::I128(len)) => {
             let bits_length = segments_length(segments, solver, info)?;
-            let len = u32::try_from(len).expect("sail_truncateLSB MixedBits invalid length");
-            assert!(len <= bits_length, "sail_truncateLSB MixedBits out of bounds");
+            if len > i128::from(bits_length) {
+                solver.check_domain_error_path(info)?;
+                panic!("sail_truncateLSB MixedBits out of bounds");
+            }
+            let len = u32::try_from(len).unwrap();
             mixed_bits_slice(segments, bits_length, bits_length - len, len, solver, info)
         }
         (_, Val::Symbolic(_)) => Err(ExecError::SymbolicLength("sail_truncateLSB", info, LengthRetry::Operands(&[1]))),
@@ -3159,7 +3174,7 @@ fn undefined_vector<B: BV>(
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
     let len = concretize_proven_i128(len, solver, info)?;
-    panic_if_negative_concretized_nat("undefined_vector", &len);
+    check_nat_domain("undefined_vector", &len, solver, info)?;
     if let Val::I128(len) = len {
         if let Ok(len) = usize::try_from(len) {
             Ok(Val::Vector(vec![elem; len]))
@@ -3188,7 +3203,7 @@ fn get_slice_int_internal<B: BV>(
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
     let length = concretize_proven_i128(length, solver, info)?;
-    panic_if_negative_concretized_nat("get_slice_int", &length);
+    check_nat_domain("get_slice_int", &length, solver, info)?;
     let (cap, dynamic_width) = match length {
         Val::I128(length) => {
             if let (Val::I128(n), Val::I128(from @ 0..=127)) = (&n, &from) {
@@ -3739,7 +3754,7 @@ fn prerr_bits<B: BV>(_message: Val<B>, _bits: Val<B>, _: &mut Solver<B>, _: Sour
 
 fn undefined_bitvector<B: BV>(sz: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     let sz = concretize_proven_i128(sz, solver, info)?;
-    panic_if_negative_concretized_nat("undefined_bitvector", &sz);
+    check_nat_domain("undefined_bitvector", &sz, solver, info)?;
     match sz {
         Val::I128(0) => Ok(Val::Bits(B::zeros(0))),
         Val::I128(sz) => solver.declare_bitvector(sz.try_into().map_err(|_| ExecError::Overflow)?, info).into(),
@@ -3824,7 +3839,7 @@ fn cons<B: BV>(x: Val<B>, xs: Val<B>, _: &mut Solver<B>, info: SourceLoc) -> Res
 
 fn vector_init<B: BV>(len: Val<B>, init: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     let len = concretize_proven_i128(len, solver, info)?;
-    panic_if_negative_concretized_nat("vector_init", &len);
+    check_nat_domain("vector_init", &len, solver, info)?;
     match len {
         Val::I128(n) => Ok(Val::Vector(vec![init; n as usize])),
         _ => Err(ExecError::SymbolicLength("vector_init", info, LengthRetry::VectorInit)),
@@ -3995,16 +4010,17 @@ pub fn expect_concrete_len<B: BV>(
     info: SourceLoc,
 ) -> Result<usize, ExecError> {
     let value = concretize_proven_i128(value, solver, info)?;
-    concrete_len(value, name, LengthRetry::Registered, info)
+    concrete_len(value, name, LengthRetry::Registered, solver, info)
 }
 
 fn concrete_len<B: BV>(
     value: Val<B>,
     name: &'static str,
     retry: LengthRetry,
+    solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<usize, ExecError> {
-    panic_if_negative_concretized_nat(name, &value);
+    check_nat_domain(name, &value, solver, info)?;
     match value {
         Val::I128(value) => usize::try_from(value).map_err(|_| ExecError::Overflow),
         Val::I64(value) => usize::try_from(value).map_err(|_| ExecError::Overflow),
@@ -4090,6 +4106,7 @@ fn isla_vector_access_or_default_internal<B: BV>(
         concretize_proven_i128(args[0].clone(), solver, info)?,
         "isla_vector_access_or_default",
         LengthRetry::Operands(&[0]),
+        solver,
         info,
     )?;
     let values = expect_vector_arg(args[1].clone(), "isla_vector_access_or_default vector", solver, info)?;
@@ -4268,7 +4285,7 @@ fn read_mem_byte_count<B: BV>(
             location: info,
         });
     }
-    let bytes = i128::try_from(concrete_len(value, operation, LengthRetry::Operands(&[]), info)?).unwrap();
+    let bytes = i128::try_from(concrete_len(value, operation, LengthRetry::Operands(&[]), solver, info)?).unwrap();
     if !(i128::from(minimum)..=i128::from(u32::MAX / 8)).contains(&bytes) {
         return Err(ExecError::Overflow);
     }
@@ -6078,6 +6095,32 @@ mod tests {
     }
 
     #[test]
+    fn deferred_dead_arm_prunes_negative_nat_operands() {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        solver.assert(Exp::Var(flag));
+        solver.with_deferred_region_queries(|solver| {
+            let tx = solver.start_transaction_with_guard(Some(Exp::Not(Box::new(Exp::Var(flag)))));
+            assert!(matches!(pow2(Val::I128(-1), solver, info), Err(ExecError::SolverDroppedPath)));
+            assert!(matches!(ones(Val::I64(-2), solver, info), Err(ExecError::SolverDroppedPath)));
+            solver.rollback_transaction(tx);
+            assert_eq!(pow2(Val::I128(3), solver, info).unwrap(), Val::I128(8));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "nat invariant violated in pow2")]
+    fn deferred_live_arm_preserves_negative_exponent_error() {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        solver.with_deferred_region_queries(|solver| {
+            pow2(Val::I128(-1), solver, SourceLoc::unknown()).unwrap();
+        });
+    }
+
+    #[test]
     #[should_panic(expected = "nat invariant violated in pow2")]
     fn pow2_panics_on_negative_proven_symbolic_exponent() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -7607,6 +7650,26 @@ mod no_smt_tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::smt::{configure_tastic, path_smt_stats, reset_path_smt_stats, Config, Context, Tactic};
+
+    #[test]
+    fn no_smt_only_prunes_structurally_dead_domain_errors() {
+        let mut cfg = Config::new();
+        cfg.solver_options.no_smt = true;
+        let context = Context::new(cfg);
+        let mut solver = Solver::<B64>::new(&context);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(smtlib::Ty::Bool, info);
+        reset_path_smt_stats();
+        solver.with_deferred_region_queries(|solver| {
+            let outer = solver.start_transaction_with_guard(Some(Exp::Var(flag)));
+            let inner = solver.start_transaction_with_guard(Some(Exp::Not(Box::new(Exp::Var(flag)))));
+            assert!(matches!(pow2(Val::I128(-1), solver, info), Err(ExecError::SolverDroppedPath)));
+            solver.rollback_transaction(inner);
+            assert!(matches!(pow2(Val::I128(-1), solver, info), Err(ExecError::Unproven(_))));
+            solver.rollback_transaction(outer);
+        });
+        assert_eq!(path_smt_stats().calls, 0);
+    }
 
     #[test]
     fn no_smt_preserves_symbolic_boolean_expression() {

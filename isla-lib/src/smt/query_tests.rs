@@ -1389,6 +1389,7 @@ fn default_snapshot_preserves_nested_conditions_and_cached_model() {
 #[test]
 fn default_count_scope_keeps_incremental_backend_and_restores_it() {
     in_default_process("default_count_scope_keeps_incremental_backend_and_restores_it", || {
+        crate::config::RegionOptions { witness_eval: false, ..Default::default() }.configure();
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
         floating_prefix(&mut solver);

@@ -47,30 +47,6 @@ mode merged {
         arm "(= path_n #b00)"
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
             fork choose-b01-descend at="descend:28" {
-                arm "(= path_n #b11)"
-                arm "(or (= path_n #b01) (= path_n #b10))" {
-                    fork choose-b01-descend at="descend:28" {
-                        arm "(= path_n #b01)"
-                        arm "(= path_n #b10)"
-                    }
-                }
-            }
-            join resume-b01-descend at="descend:28"
-        }
-    }
-    join descend-join-end at="descend:end"
-    leaf done at="prop:end" kind="normal" {
-        guard "true"
-        return "true"
-        reg out_value "(ite (= path_n #b00) #b00 (ite (= path_n #b01) #b01 (ite (= path_n #b10) #b10 #b11)))"
-    }
-}
-
-mode merged profile="long" {
-    fork choose-n-b00 at="descend:26" {
-        arm "(= path_n #b00)"
-        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-b01-descend at="descend:28" {
                 arm "(= path_n #b11)" {
                     fork choose-b01-descend at="descend:28" {
                         arm "false"

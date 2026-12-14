@@ -34,7 +34,7 @@ fn branch_only_bits_comparison_defers_through_the_region_entry() {
     let other_sym = solver.declare_const(smtlib::Ty::BitVec(1), info());
     frame.vars_mut().insert(input, UVal::Init(Val::Symbolic(sym)));
     frame.vars_mut().insert(other, UVal::Init(Val::Symbolic(other_sym)));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let shared = empty_shared_state();
     let queue = Worker::new_lifo();
     let before = crate::smt::test_query_count();
@@ -100,7 +100,7 @@ fn merged_constructor_branch_defers_to_region_exit() {
     );
     let payloads = [(some, Val::Bits(B64::new(0, 1))), (none, Val::Bits(B64::new(1, 1)))];
     frame.vars_mut().insert(value, UVal::Init(Val::SymbolicCtor(tag, payloads.into_iter().collect())));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let shared = empty_shared_state();
     let queue = Worker::new_lifo();
     let before = crate::smt::test_query_count();
@@ -271,8 +271,8 @@ fn zhost_io_fixture(zu) {
         false,
     )
     .shared_state;
-    let limits = ExecutionLimits::default().with_path_merging(true);
-    let state = TaskState::new().with_execution_limits(limits);
+    let limits = ExecutionOptions::default().with_path_merging(true);
+    let state = TaskState::new().with_execution_options(limits);
     let region = Arc::new(Region {
         branch_pc: 0,
         join: RegionPoint::FunctionExit,
@@ -361,9 +361,9 @@ fn deferred_recursion_requires_a_parent_that_can_split() {
     let context = Context::new(Config::new());
 
     for max_path_depth in [None, Some(10)] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.max_path_depth = max_path_depth;
-        let state = TaskState::new().with_execution_limits(limits);
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.limits.max_path_depth = max_path_depth;
+        let state = TaskState::new().with_execution_options(limits);
         let queue = Worker::new_lifo();
         let sink = SingleForkSink { queue: &queue };
         let mut solver = Solver::<B64>::new(&context);
@@ -494,7 +494,7 @@ fn deferred_rejected_width_arm_is_reclaimed() {
                     deferred_write_program(),
                     &shared,
                     3,
-                    ExecutionLimits::default().with_path_merging(merge),
+                    ExecutionOptions::default().with_path_merging(merge),
                     crate::memory::Memory::new(),
                     |frame, solver| deferred_write_inputs(frame, solver, widths),
                     false,
@@ -729,7 +729,7 @@ fn direct_reset_preflight_rechecks_shared_branch_on_each_path() {
         ),
         Instr::End,
     ];
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let queue = Worker::new_lifo();
     let sink = SingleForkSink { queue: &queue };
     // 同一缓存键按两种顺序访问，覆盖死臂通过和活臂拒绝之间的相互影响。
@@ -844,8 +844,8 @@ fn check_custom_read_merge(read_in_arms: bool) {
     assert_eq!(reader.take_read_count(), 2);
 
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_strategy = strategy;
         let merged = paths_with_state(program.clone(), &shared, 1, limits, memory.clone(), |_| ());
         assert_eq!(merged.len(), 1, "{strategy:?}");
         assert!(merged[0].records.iter().any(|record| record.outcome == RegionRecordOutcome::Merged));
@@ -960,8 +960,8 @@ fn explicit_exit_and_unfiltered_nonreturning_call_keep_their_terminal_frontier()
                     let guard = solver.declare_const(smtlib::Ty::Bool, info());
                     frame.vars_mut().insert(test_name(900 + index), UVal::Init(Val::Symbolic(guard)));
                 }
-                let limits = ExecutionLimits::default().with_path_merging(merge);
-                let state = TaskState::new().with_execution_limits(limits);
+                let limits = ExecutionOptions::default().with_path_merging(merge);
+                let state = TaskState::new().with_execution_options(limits);
                 let outcomes = Mutex::new((0, 0));
                 start_single(
                     frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -1018,8 +1018,8 @@ fn region_admission_rejects_reachable_nonrollback_callback() {
             ];
             let off = paths(program.clone(), &shared, 1, false);
             assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
-            let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_strategy = strategy;
+            let mut limits = ExecutionOptions::default().with_path_merging(true);
+            limits.path_merge.merge_strategy = strategy;
             let merged = paths_with_state(program, &shared, 1, limits, crate::memory::Memory::new(), |_| ());
             assert_eq!(equivalent_paths(&off, &merged, 1, true), (2, 2));
             assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -1088,7 +1088,7 @@ fn region_admission_force_and_adaptive_share_constant_information() {
             )
         };
         let preflight = |shared, candidate| {
-            validate_force_regions(shared, &policy_limits(shared, vec![(candidate, MergeMode::Force)]))
+            validate_force_regions(shared, &policy_limits(shared, vec![(candidate, MergeMode::Force)]).path_merge)
         };
         let (cold, candidate) = force_admission_model(false);
         let expected = admit_forced_region(&cold, candidate).unwrap();
@@ -1123,7 +1123,7 @@ fn region_admission_force_rejects_reachable_back_edge() {
     use crate::config::MergeMode;
     let (shared, candidate) = force_admission_model(true);
     let limits = policy_limits(&shared, vec![(candidate, MergeMode::Force)]);
-    let error = validate_force_regions(&shared, &limits).unwrap_err();
+    let error = validate_force_regions(&shared, &limits.path_merge).unwrap_err();
     let diagnostic: serde_json::Value = serde_json::from_str(&error).unwrap();
     assert_eq!(diagnostic["function"], "force_admission_candidate");
     assert_eq!(diagnostic["branch_pc"], 2);
@@ -1188,8 +1188,8 @@ fn memory_callback_in_continuation_uses_merged_address() {
     memory.set_client_info(Box::new(Reads(addresses.clone())));
     let shared = empty_shared_state();
     for (merge, strategy) in [(false, Recursive), (true, Recursive), (true, Flat)] {
-        let mut limits = ExecutionLimits::default().with_path_merging(merge);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(merge);
+        limits.path_merge.merge_strategy = strategy;
         let paths = paths_with_state(program.clone(), &shared, 1, limits, memory.clone(), |_| ());
         assert_eq!(paths.len(), if merge { 1 } else { 2 }, "{strategy:?}");
         assert_guarded_read_values(&paths, [B64::new(0x11, 8), B64::new(0x22, 8)]);

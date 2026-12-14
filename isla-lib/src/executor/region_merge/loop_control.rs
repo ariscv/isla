@@ -520,10 +520,10 @@ pub(super) fn slice_jobs<'a, 'ir: 'a, 'task, B: BV>(
     if range.is_empty() {
         return Vec::new();
     }
-    let Some(limits) = &state.execution_limits else { return Vec::new() };
+    let Some(limits) = &state.execution_options else { return Vec::new() };
     let execution = arm.region_execution.as_ref().unwrap();
     if state.reverse_region_ready
-        || !limits.can_schedule_slices()
+        || !limits.path_merge.can_schedule_slices()
         || execution.remote_cancel.is_some()
         || execution.mode != MergeMode::Adaptive
         || state.stopping()
@@ -1027,7 +1027,7 @@ pub(in crate::executor) fn abbreviate_back_edge<B: BV>(frame: &mut LocalFrame<B>
 }
 
 fn enabled<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) -> bool {
-    state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis)
+    state.execution_options.as_ref().is_some_and(|limits| limits.path_merge.region_loop_analysis)
         && can_fold_iterations(state, policy(frame, state, info))
         && !frame.execution_limit_state.has_sampled_branch()
         && !super::super::region_engine::prefix_resume::active(frame)
@@ -1423,7 +1423,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
 ) -> Result<Option<bool>, ExecError> {
-    if !state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis)
+    if !state.execution_options.as_ref().is_some_and(|limits| limits.path_merge.region_loop_analysis)
         || frame.pending_retry_operand.is_some()
     {
         return Ok(None);

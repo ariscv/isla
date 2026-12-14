@@ -113,7 +113,7 @@ fn deferred_branch_refutes_recomputed_and_disjoint_enum_guards() {
             assert_eq!(solver.check_sat_with_for_branch(&Var(other), info, true), Some(Unsat));
             assert_eq!(solver.check_sat_with_for_branch(&Not(Box::new(Var(repeated))), info, true), Some(Unsat));
             assert_eq!(solver.check_sat_with_for_branch(&Var(repeated), info, true), None);
-            assert_eq!(solver.check_sat_with_for_branch(&Not(Box::new(Var(flag))), info, true), None);
+            assert_eq!(solver.check_sat_with_for_branch(&Not(Box::new(Var(flag))), info, true), Some(Unsat));
             solver.rollback_transaction(arm);
             assert_eq!(solver.check_sat_with_for_branch(&Var(other), info, true), None);
             let arm = solver.start_transaction_with_guard(Some(Or(Box::new(Var(flag)), Box::new(Var(first)))));
@@ -313,6 +313,13 @@ fn local_second_arm_reuses_proven_complement_after_guarded_first_arm_commit() {
 
 #[test]
 fn region_arm_local_complement_requires_unchanged_bindings_and_parent_constraints() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::region_arm_local_complement_requires_unchanged_bindings_and_parent_constraints"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { witness_eval: false, ..Default::default() }.configure();
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();

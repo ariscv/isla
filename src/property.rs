@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use std::process::exit;
 
 use isla_lib::bitvector::b64::B64;
-use isla_lib::executor::{ExecutionLimits, LocalFrame, TaskState};
+use isla_lib::executor::{ExecutionOptions, LocalFrame, TaskState};
 use isla_lib::init::{initialize_architecture, Initialized};
 use isla_lib::ir::*;
 use isla_lib::zencode;
@@ -65,17 +65,19 @@ fn isla_main() -> i32 {
             return 3;
         }
     };
-    if matches.opt_present("path-merging") {
-        isa_config.execution_limits.get_or_insert_with(Default::default).path_merge.enabled = Some(true);
+    if let Err(error) = opts::apply_execution_files(&matches, &mut isa_config.execution) {
+        eprintln!("{error}");
+        return 3;
     }
-    if let Some(config) = &isa_config.execution_limits {
-        let options = isla_lib::config::RegionOptions::from_config(config);
-        if let Err(error) = options.validate() {
+    match opts::path_merge_cli(&matches) {
+        Ok(Some(enabled)) => isa_config.execution.path_merge.enabled = Some(enabled),
+        Ok(None) => {}
+        Err(error) => {
             eprintln!("{error}");
             return 3;
         }
-        options.configure();
     }
+    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions::from_config(&isa_config.execution));
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
     let assertion_mode =
@@ -88,15 +90,13 @@ fn isla_main() -> i32 {
 
     let function_id = shared_state.symtab.lookup(&property);
     let (args, ret_ty, instrs) = shared_state.functions.get(&function_id).unwrap();
-    let task_state = TaskState::new();
-    let task_state = match &isa_config.execution_limits {
-        Some(config) => {
-            let limits = ExecutionLimits::default().with_config(config, &shared_state.symtab);
-            let enabled = limits.path_merging;
-            task_state.with_execution_limits(limits.with_region_loop_analysis(enabled))
-        }
-        None => task_state,
-    };
+    if let Err(error) = shared_state.validate_merge_policy(&isa_config.execution.path_merge) {
+        eprintln!("{error}");
+        return 3;
+    }
+    let options = ExecutionOptions::from_config(&isa_config.execution, &shared_state.symtab);
+    let enabled = options.path_merge.path_merging;
+    let task_state = TaskState::new().with_execution_options(options.with_region_loop_analysis(enabled));
     let task_state = path_options.task_state(task_state);
     let mut frame = LocalFrame::new(function_id, args, ret_ty, None, instrs);
     frame.add_lets(&lets).add_regs(&regs);

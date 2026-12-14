@@ -593,7 +593,7 @@ impl CachedReject {
 pub(super) fn filtered_terminal_calls<B: BV>(
     shared: &SharedState<B>,
     summaries: &HashMap<Name, FunctionEffect>,
-    limits: &ExecutionLimits,
+    limits: &ExecutionOptions,
 ) -> HashSet<Name> {
     let constructors: HashSet<_> = shared
         .type_info

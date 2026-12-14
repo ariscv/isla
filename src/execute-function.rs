@@ -39,10 +39,9 @@ use std::time::Instant;
 
 use isla_lib::bitvector::b129::B129;
 use isla_lib::bitvector::BV;
-use isla_lib::config::ExecutionLimitsConfig;
 use isla_lib::error::ExecError;
 use isla_lib::executor;
-use isla_lib::executor::ExecutionLimits;
+use isla_lib::executor::ExecutionOptions;
 use isla_lib::executor::{reset_registers, LocalFrame, Run, StopAction, StopConditions, TaskId, TaskState};
 use isla_lib::init::{initialize_architecture, Initialized};
 use isla_lib::ir::*;
@@ -69,12 +68,6 @@ fn main() {
 fn isla_main() -> i32 {
     let mut opts = opts::common_opts();
     opts::add_path_merge_flags(&mut opts);
-    opts.optopt(
-        "",
-        "execution-limits-config",
-        "加载含 merge_policy 的独立执行限制 TOML；Force 合并失败立即以退出码 86 终止",
-        "<path>",
-    );
     opts.optflag("", "optimistic", "assume assertions succeed");
     opts.optflag("", "traces", "print execution traces for successful executions");
     opts.optflag("t", "tree", "combine traces into tree");
@@ -102,43 +95,19 @@ fn isla_main() -> i32 {
     let CommonOpts { num_threads, mut arch, mut symtab, type_info, mut isa_config, source_path: _, .. } =
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
 
-    if let Some(path) = matches.opt_str("execution-limits-config") {
-        isa_config.execution_limits = match ExecutionLimitsConfig::from_file(&path) {
-            Ok(config) => Some(config),
-            Err(error) => {
-                eprintln!("{}", error);
-                return 1;
-            }
-        };
+    if let Err(error) = opts::apply_execution_files(&matches, &mut isa_config.execution) {
+        eprintln!("{error}");
+        return 1;
     }
     match opts::path_merge_cli(&matches) {
-        Ok(Some(enabled)) => {
-            isa_config.execution_limits.get_or_insert_with(ExecutionLimitsConfig::default).path_merge.enabled =
-                Some(enabled);
-        }
+        Ok(Some(enabled)) => isa_config.execution.path_merge.enabled = Some(enabled),
         Ok(None) => {}
         Err(error) => {
             eprintln!("{error}");
             return 1;
         }
     }
-    if let Some(config) = &isa_config.execution_limits {
-        if config.strict {
-            let arch_path = matches.opt_str("arch").expect("必须指定 IR 文件");
-            let contents = match std::fs::read(&arch_path) {
-                Ok(contents) => contents,
-                Err(error) => {
-                    eprintln!("无法读取 IR：{}", error);
-                    return 1;
-                }
-            };
-            if let Err(error) = config.validate_ir_sha256(&format!("{:x}", Sha256::digest(&contents))) {
-                eprintln!("{}", error);
-                return 1;
-            }
-        }
-    }
-
+    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions::from_config(&isa_config.execution));
     let timeout: Option<u64> = match matches.opt_get("timeout") {
         Ok(timeout) => timeout,
         Err(e) => {
@@ -205,18 +174,16 @@ fn isla_main() -> i32 {
     let smt_ctx = smt::Context::new(smt_cfg);
     let mut solver = Solver::new(&smt_ctx);
 
-    let limits = ExecutionLimits::for_symbolic_dag(isa_config.execution_limits.as_ref(), &shared_state.symtab);
-    if let Some(config) = &isa_config.execution_limits {
-        if let Err(error) = shared_state.validate_merge_policy(config) {
-            eprintln!("{}", error);
-            return 1;
-        }
+    let limits = ExecutionOptions::for_symbolic_dag(&isa_config.execution, &shared_state.symtab);
+    if let Err(error) = shared_state.validate_merge_policy(&isa_config.execution.path_merge) {
+        eprintln!("{error}");
+        return 1;
     }
-    if let Err(error) = executor::validate_force_regions(&shared_state, &limits) {
+    if let Err(error) = executor::validate_force_regions(&shared_state, &limits.path_merge) {
         eprintln!("{}", error);
         return executor::FORCE_MERGE_EXIT_CODE;
     }
-    let task_state = Arc::new(TaskState::new().with_execution_limits(limits));
+    let task_state = Arc::new(TaskState::new().with_execution_options(limits));
 
     frame.add_lets(&lets).add_regs(&regs);
 

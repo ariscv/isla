@@ -64,9 +64,9 @@ fn diamond_case(
 ) -> (Vec<Observation>, serde_json::Value) {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.region_loop_analysis = body == Body::Loop;
-    let mut state = TaskState::new().with_execution_limits(limits);
+    let mut limits = ExecutionOptions::default().with_path_merging(true);
+    limits.path_merge.region_loop_analysis = body == Body::Loop;
+    let mut state = TaskState::new().with_execution_options(limits);
     state.arm_test_hook = hook;
     let ctx = Context::new(Config::new());
     let mut solver = Solver::new(&ctx);
@@ -455,12 +455,12 @@ fn deferred_sail_assertions_drop_the_root_exit() {
             (required[1], UVal::Init(Val::Symbolic(required_b))),
             (checked, UVal::Init(Val::Unit)),
         ]);
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
         if force {
-            limits = limits.with_config(&config, &shared.symtab);
-            assert_eq!(limits.merge_mode(function, info(), None), crate::config::MergeMode::Force);
+            limits = ExecutionOptions::from_config(&config, &shared.symtab).with_path_merging(true);
+            assert_eq!(limits.path_merge.merge_mode(function, info(), None), crate::config::MergeMode::Force);
         }
-        let mut state = TaskState::new().with_execution_limits(limits);
+        let mut state = TaskState::new().with_execution_options(limits);
         let imports = Arc::new(AtomicUsize::new(0));
         if workers > 1 {
             let observe = wait_for_arm_claim();
@@ -545,9 +545,9 @@ fn run_arm_effects(
     shared.registers.insert(test_name(EFFECT_REG), Ty::Bool);
     shared.registers.insert(test_name(UNINITIALIZED_REG), Ty::Bool);
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-    let limits = ExecutionLimits::default().with_path_merging(true);
+    let limits = ExecutionOptions::default().with_path_merging(true);
     let _ = merge_concrete_values;
-    let mut state = TaskState::new().with_execution_limits(limits);
+    let mut state = TaskState::new().with_execution_options(limits);
     state.arm_test_hook = hook;
     let ctx = Context::new(Config::new());
     let mut solver = Solver::new(&ctx);
@@ -1055,8 +1055,8 @@ fn effects155_visible_read_order_in_local_and_remote_continuation() {
             (unit, UVal::Init(Val::Unit)),
         ]);
         frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
-        let limits = ExecutionLimits::default().with_path_merging(true);
-        let mut state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true);
+        let mut state = TaskState::new().with_execution_options(limits);
         let imports = Arc::new(AtomicUsize::new(0));
         if parallel {
             let observe = wait_for_arm_claim();
@@ -1273,8 +1273,8 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
             frame.vars_mut().insert(slot, UVal::Init(val));
         }
         frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
-        let limits = ExecutionLimits::default().with_path_merging(true);
-        let mut state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true);
+        let mut state = TaskState::new().with_execution_options(limits);
         let imports = Arc::new(AtomicUsize::new(0));
         if workers > 1 {
             let observe_claim = wait_for_arm_claim();
@@ -1401,8 +1401,8 @@ fn region_arm_rejects_suspended_frame_before_clone() {
     let ctx = Context::new(Config::new());
     let mut solver = Solver::new(&ctx);
     let flag = solver.declare_const(smtlib::Ty::Bool, info());
-    let limits = ExecutionLimits::default().with_path_merging(true);
-    let state = TaskState::new().with_execution_limits(limits);
+    let limits = ExecutionOptions::default().with_path_merging(true);
+    let state = TaskState::new().with_execution_options(limits);
     let queue = Worker::new_lifo();
     let result = region_merge::try_region(
         flag,
@@ -1558,8 +1558,8 @@ fn check_deferred_indices(nested: bool, name: &str) {
             frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(n as u64, 8))));
         }
         frame.lets_mut().insert(refs, UVal::Init(Val::Vector(regs.into_iter().map(Val::Ref).collect())));
-        let limits = ExecutionLimits::default().with_path_merging(true);
-        let mut state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true);
+        let mut state = TaskState::new().with_execution_options(limits);
         let (tx, rx) = std::sync::mpsc::channel();
         let rx = Mutex::new(rx);
         let imported = Arc::new(AtomicUsize::new(0));
@@ -1719,6 +1719,7 @@ fn region_arm_nested_error_leaf_reuses_or_retries_register_initials() {
     )) {
         return;
     }
+    crate::config::RegionOptions { defer_exit_check: false, ..Default::default() }.configure();
     for overlap in [false, true] {
         let observe_claim = wait_for_arm_claim();
         let points = Arc::new(Mutex::new(Vec::new()));
@@ -1753,7 +1754,7 @@ fn region_arm_nested_loop_observes_cancellation_and_path_deadline() {
         kind: RegionKind::Reconvergent,
         local_variables: Default::default(),
     });
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let mode = crate::config::MergeMode::Adaptive;
     let mut outer = region_merge::prepare_region_base(&frame, &region, 1, mode, info());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1838,24 +1839,32 @@ fn region_arm_sequential_siblings_use_the_same_worker_at_t2() {
     check_sequential_siblings_reuse();
 }
 
+pub(super) fn wait_for_idle_arm_worker() -> impl Fn(&str) {
+    let (released, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    move |point| match point {
+        "worker_slot_released" => released.send(()).unwrap(),
+        "a_join" => wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).expect("远端臂未归还线程名额"),
+        _ => (),
+    }
+}
+
 fn check_sequential_siblings_reuse() {
     configure_tastic(Tactic::Qfaufbv);
-    let (claim, claimed) = std::sync::mpsc::channel();
-    let claimed = Mutex::new(claimed);
+    let wait_for_idle = wait_for_idle_arm_worker();
     let workers = Arc::new(Mutex::new(Vec::new()));
     let trace = Arc::clone(&workers);
     let imports = Arc::new(AtomicUsize::new(0));
     let imported = Arc::clone(&imports);
     let hook = Arc::new(move |point: &str| {
+        wait_for_idle(point);
         match point {
             "worker_claimed" => {
                 trace.lock().unwrap().push(std::thread::current().id());
-                claim.send(()).unwrap();
             }
             "imported" => {
                 imported.fetch_add(1, Ordering::Relaxed);
             }
-            "a_join" => claimed.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
             _ => (),
         }
         Ok(())
@@ -2007,8 +2016,8 @@ fn run_error_certification_fixture(
     let mut root = make_frame(vec![Instr::End]);
     let entry = checkpoint(&mut solver);
     let config = toml::from_str(execution_limits).unwrap();
-    let limits = ExecutionLimits::default().with_config(&config, &shared.symtab).with_path_merging(true);
-    let mut state = TaskState::new().with_execution_limits(limits);
+    let limits = ExecutionOptions::from_config(&config, &shared.symtab).with_path_merging(true);
+    let mut state = TaskState::new().with_execution_options(limits);
     let workers = Arc::new(Mutex::new(HashSet::new()));
     let used = workers.clone();
     let checked = Arc::new(Mutex::new(HashMap::<_, Vec<u32>>::new()));

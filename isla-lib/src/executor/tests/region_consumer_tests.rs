@@ -7,9 +7,9 @@ fn strategies() -> [MergeStrategy; 2] {
     [MergeStrategy::Recursive, MergeStrategy::Flat]
 }
 
-fn limits(strategy: MergeStrategy) -> ExecutionLimits {
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.merge_strategy = strategy;
+fn limits(strategy: MergeStrategy) -> ExecutionOptions {
+    let mut limits = ExecutionOptions::default().with_path_merging(true);
+    limits.path_merge.merge_strategy = strategy;
     limits
 }
 
@@ -157,7 +157,7 @@ fn region_consumer_known_domain_joins_native_widths() {
                 );
                 let mut frame = make_frame(code);
                 frame.vars_mut().insert(test_name(1800), UVal::Init(Val::Symbolic(sym)));
-                let state = TaskState::new().with_execution_limits(limits(strategy));
+                let state = TaskState::new().with_execution_options(limits(strategy));
                 let shared = empty_shared_state();
                 let queue = Worker::new_lifo();
                 let sink = SingleForkSink { queue: &queue };
@@ -255,7 +255,7 @@ fn region_consumer_drops_failed_assertions() {
             frame.vars_mut().insert(test_name(900 + i), UVal::Init(Val::Symbolic(sym)));
         }
         width_candidates(&mut frame);
-        let state = TaskState::new().with_execution_limits(limits(strategy));
+        let state = TaskState::new().with_execution_options(limits(strategy));
         let outcomes = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -1011,7 +1011,7 @@ fn overlay_vector_materializes_in_events_cache_and_return() {
         ],
         &shared,
         0,
-        ExecutionLimits::default().with_path_merging(false),
+        ExecutionOptions::default().with_path_merging(false),
         crate::memory::Memory::new(),
         |frame, solver| {
             let narrow = solver.declare_const(smtlib::Ty::BitVec(2), info());

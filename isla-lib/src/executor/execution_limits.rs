@@ -34,9 +34,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::config::{
-    ExecutionLimitsConfig, LimitBehaviorConfig, MergeMode, MergePolicySelectorConfig, PathMergeRegionConfig,
-};
+use crate::config::{ExecutionLimitsConfig, LimitBehaviorConfig, LimitRegionConfig};
 use crate::ir::{Name, Symtab};
 use crate::source_loc::{SourceLoc, SourceRegion, SourceRegionSpec};
 
@@ -68,21 +66,6 @@ pub struct RegionForkLimit {
     pub region: SourceRegion,
     pub max_forks_per_region: u32,
     pub sample_bias: Option<SampleBias>,
-}
-
-#[derive(Clone, Debug)]
-enum MergePolicySelector {
-    // 未解析的函数规则仍保留；执行前由配置的 validate_merge_policy 返回明确错误。
-    Function(Option<Name>),
-    Region(SourceRegion),
-}
-
-#[derive(Clone, Debug)]
-struct MergePolicy {
-    /// 保留 TOML 原始序号，未解析区域不能压缩后续规则的诊断/统计编号。
-    index: usize,
-    mode: MergeMode,
-    selector: MergePolicySelector,
 }
 
 #[derive(Clone, Debug)]
@@ -121,17 +104,6 @@ pub struct ExecutionLimits {
     pub call_context_depth: Option<usize>,
     /// 受限分支具体化时使用的可复现抽样 seed。
     pub branch_sampling_seed: u64,
-    pub path_merging: bool,
-    pub merge_strategy: crate::config::MergeStrategy,
-    /// 已选定的 Sail 异常构造子，在设置 have_exception 时过滤。
-    pub filter_model_exceptions: Arc<[String]>,
-    pub filter_match_failures: bool,
-    /// 启用断言死端过滤、重新声明槽位活跃性和含回边区域推演。
-    pub region_loop_analysis: bool,
-    pub merge_enumeration: crate::config::MergeEnumerationConfig,
-    /// 缓存即使暂不枚举，也必须保存纯计算定义来源。
-    pub collect_merge_definitions: bool,
-    merge_policy: Vec<MergePolicy>,
     /// 只有显式额度触限时才读取。省略策略沿用该额度的截断行为。
     pub on_limit_reached: Option<LimitBehavior>,
 }
@@ -151,43 +123,12 @@ impl Default for ExecutionLimits {
             region_fork_limits: Vec::new(),
             call_context_depth: None,
             branch_sampling_seed: 0x4953_4c41_5f4c_494d,
-            path_merging: false,
-            merge_strategy: Default::default(),
-            filter_model_exceptions: Arc::from([]),
-            filter_match_failures: false,
-            region_loop_analysis: false,
-            merge_enumeration: Default::default(),
-            collect_merge_definitions: false,
-            merge_policy: Vec::new(),
             on_limit_reached: None,
         }
     }
 }
 
 impl ExecutionLimits {
-    pub(super) fn uses_arm_workers(&self) -> bool {
-        (self.path_merging || self.merge_policy.iter().any(|rule| rule.mode == MergeMode::Adaptive))
-            && self.can_schedule_slices()
-    }
-
-    pub(super) fn can_schedule_slices(&self) -> bool {
-        // Force 的失败必须基于 A 提升初值后的真实前态。
-        !self.has_force_merge_policy()
-    }
-
-    /// 完整符号探索默认尝试区域合并；库的通用入口仍可独立选择。
-    pub fn for_symbolic_dag(config: Option<&ExecutionLimitsConfig>, symtab: &Symtab) -> Self {
-        let mut limits = Self::default().with_path_merging(true);
-        if let Some(config) = config {
-            limits = limits.with_config(config, symtab);
-            if config.path_merge.enabled == Some(false) {
-                limits.merge_policy.clear();
-            }
-        }
-        let enabled = limits.path_merging;
-        limits.with_region_loop_analysis(enabled)
-    }
-
     pub fn with_max_forks_per_branch(self, max_forks_per_branch: u32) -> Self {
         ExecutionLimits { max_forks_per_branch: Some(max_forks_per_branch), ..self }
     }
@@ -202,16 +143,6 @@ impl ExecutionLimits {
 
     pub fn with_max_path_depth(self, max_path_depth: u64) -> Self {
         ExecutionLimits { max_path_depth: Some(max_path_depth), ..self }
-    }
-
-    pub fn with_path_merging(mut self, enabled: bool) -> Self {
-        self.path_merging = enabled;
-        self
-    }
-
-    pub fn with_region_loop_analysis(mut self, enabled: bool) -> Self {
-        self.region_loop_analysis = enabled;
-        self
     }
 
     pub fn with_limit_behavior(self, on_limit_reached: LimitBehavior) -> Self {
@@ -269,15 +200,9 @@ impl ExecutionLimits {
     pub fn with_config(mut self, config: &ExecutionLimitsConfig, symtab: &Symtab) -> Self {
         self.on_path_timeout = config.on_path_timeout;
         if config.enabled == Some(false) {
-            return ExecutionLimits {
-                on_path_timeout: self.on_path_timeout,
-                filter_match_failures: config.filter_match_failures,
-                ..ExecutionLimits::default()
-            };
+            return ExecutionLimits { on_path_timeout: self.on_path_timeout, ..ExecutionLimits::default() };
         }
 
-        self.filter_model_exceptions = config.filter_model_exceptions.clone().into();
-        self.filter_match_failures = config.filter_match_failures;
         if let Some(value) = config.max_forks_per_branch {
             self = self.with_max_forks_per_branch(value);
         }
@@ -302,23 +227,17 @@ impl ExecutionLimits {
         if let Some(value) = config.branch_sampling_seed {
             self = self.with_branch_sampling_seed(value);
         }
-        if let Some(value) = config.path_merge.strategy {
-            self.merge_strategy = value;
-        }
-        if let Some(value) = config.path_merge.enabled {
-            self = self.with_path_merging(value);
-        }
         if let Some(value) = config.on_limit_reached {
             self = self.with_limit_behavior(match value {
                 LimitBehaviorConfig::Truncate => LimitBehavior::Truncate,
                 LimitBehaviorConfig::Concretize => LimitBehavior::Concretize,
             });
         }
-        if let Some(rules) = &config.path_merge.regions {
+        if let Some(rules) = &config.regions {
             let filters = rules
                 .iter()
                 .filter_map(|rule| match rule {
-                    PathMergeRegionConfig::LimitFilter(spec) => Some(spec.clone()),
+                    LimitRegionConfig::LimitFilter(spec) => Some(spec.clone()),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -330,7 +249,7 @@ impl ExecutionLimits {
             let branch_limits = rules
                 .iter()
                 .filter_map(|rule| match rule {
-                    PathMergeRegionConfig::BranchLimit(limit) => Some(limit),
+                    LimitRegionConfig::BranchLimit(limit) => Some(limit),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -343,7 +262,7 @@ impl ExecutionLimits {
             let fork_limits = rules
                 .iter()
                 .filter_map(|rule| match rule {
-                    PathMergeRegionConfig::ForkLimit(limit) => Some(limit),
+                    LimitRegionConfig::ForkLimit(limit) => Some(limit),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -360,67 +279,7 @@ impl ExecutionLimits {
                 }));
             }
         }
-        if let Some(enumeration) = &config.path_merge.enumeration {
-            self.merge_enumeration = enumeration.clone();
-        }
-        let rules = config.path_merge.policies();
-        if !rules.is_empty() {
-            self.merge_policy = rules
-                .iter()
-                .enumerate()
-                .filter_map(|(index, rule)| {
-                    let selector = match &rule.selector {
-                        MergePolicySelectorConfig::Function(function) => {
-                            MergePolicySelector::Function(symtab.get(function))
-                        }
-                        MergePolicySelectorConfig::Region(spec) => {
-                            MergePolicySelector::Region(spec.resolve(symtab.files())?)
-                        }
-                    };
-                    Some(MergePolicy { index, mode: rule.mode, selector })
-                })
-                .collect();
-        }
-
         self
-    }
-
-    pub(super) fn has_force_merge_policy(&self) -> bool {
-        self.merge_policy.iter().any(|rule| rule.mode == MergeMode::Force)
-    }
-
-    /// 返回分支点的配置策略：源码区域 > 当前函数 > 推演区域继承值 > 全局默认。
-    /// 多个区域命中时按行列坐标跨度选最小者；同跨度的交叉区域按起止坐标稳定排序。
-    /// 此查询只描述策略，不启用合并；执行前须调用配置的 validate_merge_policy。
-    pub fn merge_mode(&self, function: Name, location: SourceLoc, inherited: Option<MergeMode>) -> MergeMode {
-        self.merge_rule(function, location).map(|(_, mode)| mode).or(inherited).unwrap_or(if self.path_merging {
-            MergeMode::Adaptive
-        } else {
-            MergeMode::Off
-        })
-    }
-
-    /// 返回显式命中规则的序号及策略，供继承冲突和致命诊断读取。
-    pub fn merge_rule(&self, function: Name, location: SourceLoc) -> Option<(usize, MergeMode)> {
-        self.merge_policy
-            .iter()
-            .filter_map(|rule| {
-                let MergePolicySelector::Region(region) = rule.selector else { return None };
-                if !region.selects_ir_location(location) {
-                    return None;
-                }
-                let start = (u64::from(region.start().0) << 16) | u64::from(region.start().1);
-                let end = (u64::from(region.end().0) << 16) | u64::from(region.end().1);
-                Some(((end - start, region.start(), region.end()), (rule.index, rule.mode)))
-            })
-            .min_by_key(|entry| entry.0)
-            .map(|entry| entry.1)
-            .or_else(|| {
-                self.merge_policy.iter().find_map(|rule| match rule.selector {
-                    MergePolicySelector::Function(Some(name)) if name == function => Some((rule.index, rule.mode)),
-                    _ => None,
-                })
-            })
     }
 
     pub fn with_call_context_depth(self, call_context_depth: impl Into<Option<usize>>) -> Self {
@@ -516,15 +375,6 @@ impl ExecutionLimits {
             || self.max_fork_pct_per_branch.is_some()
             || !self.branch_region_limits.is_empty()
             || !self.region_fork_limits.is_empty()
-    }
-
-    pub(super) fn is_active(&self) -> bool {
-        self.has_control_flow_budget()
-            || !self.merge_policy.is_empty()
-            || self.path_merging
-            || !self.filter_model_exceptions.is_empty()
-            || self.filter_match_failures
-            || self.merge_enumeration.enabled
     }
 }
 
@@ -1092,77 +942,6 @@ mod tests {
     }
 
     #[test]
-    fn execution_limits_keeps_local_merge_policy_with_global_merging_off() {
-        use crate::bitvector::b64::B64;
-        use crate::config::{MergePolicyConfig, PathMergeConfig};
-        use crate::executor::TaskState;
-
-        let mut symtab = Symtab::new();
-        let function = symtab.intern("zf");
-        for mode in [MergeMode::Force, MergeMode::Adaptive, MergeMode::Off] {
-            let config = ExecutionLimitsConfig {
-                path_merge: PathMergeConfig {
-                    regions: Some(vec![PathMergeRegionConfig::MergePolicy(MergePolicyConfig {
-                        mode,
-                        selector: MergePolicySelectorConfig::Function("zf".to_string()),
-                    })]),
-                    ..Default::default()
-                },
-                ..ExecutionLimitsConfig::default()
-            };
-            let limits = ExecutionLimits::default().with_config(&config, &symtab);
-            assert!(!limits.path_merging);
-            assert_eq!(limits.uses_arm_workers(), mode == MergeMode::Adaptive);
-            let state = TaskState::<B64>::new().with_execution_limits(limits);
-            let limits = state.execution_limits.expect("全局 off 时也必须保留局部 merge_policy");
-            assert_eq!(limits.merge_mode(function, SourceLoc::unknown(), None), mode);
-        }
-    }
-
-    #[test]
-    fn path_merging_rule_indices_keep_toml_order_after_unmatched_region() {
-        use crate::config::{MergePolicyConfig, PathMergeConfig};
-        let mut symtab = Symtab::new();
-        let function = symtab.intern("zf");
-        let config = ExecutionLimitsConfig {
-            path_merge: PathMergeConfig {
-                regions: Some(
-                    vec![
-                        MergePolicyConfig {
-                            mode: MergeMode::Off,
-                            selector: MergePolicySelectorConfig::Region(SourceRegionSpec::new(
-                                "missing.sail",
-                                (1, 0),
-                                (2, 0),
-                            )),
-                        },
-                        MergePolicyConfig {
-                            mode: MergeMode::Force,
-                            selector: MergePolicySelectorConfig::Function("zf".into()),
-                        },
-                    ]
-                    .into_iter()
-                    .map(PathMergeRegionConfig::MergePolicy)
-                    .collect(),
-                ),
-                ..Default::default()
-            },
-            ..ExecutionLimitsConfig::default()
-        };
-        let limits = ExecutionLimits::default().with_config(&config, &symtab);
-        assert_eq!(limits.merge_rule(function, SourceLoc::unknown()), Some((1, MergeMode::Force)));
-    }
-
-    #[test]
-    fn filter_and_control_flow_limits_do_not_enable_arm_workers() {
-        let mut limits = ExecutionLimits::default().with_max_forks_per_path(5);
-        limits.filter_match_failures = true;
-        assert!(limits.is_active());
-        assert!(!limits.uses_arm_workers());
-        assert!(limits.with_path_merging(true).uses_arm_workers());
-    }
-
-    #[test]
     fn execution_limits_default_and_builder_use_path_semantics() {
         assert_eq!(ExecutionLimits::default().call_context_depth, None);
         assert_eq!(ExecutionLimits::default().with_call_context_depth(None).call_context_depth, None);
@@ -1186,14 +965,16 @@ mod tests {
 
     #[test]
     fn execution_limits_only_activate_when_a_limit_is_configured() {
-        assert!(!ExecutionLimits::default().is_active());
-        assert!(!ExecutionLimits::default().with_call_context_depth(2).is_active());
-        assert!(!ExecutionLimits::default().with_limit_region(SourceRegion::new(1, (10, 0), (11, 0))).is_active());
-        assert!(ExecutionLimits::default().with_max_forks_per_branch(1).is_active());
-        assert!(ExecutionLimits::default().with_max_forks_per_path(1).is_active());
-        assert!(ExecutionLimits::default().with_max_backjumps_per_loop(1).is_active());
-        assert!(ExecutionLimits::default().with_max_path_depth(1).is_active());
-        assert!(ExecutionLimits::default().with_max_fork_pct_per_branch(0.5).is_active());
+        assert!(!ExecutionLimits::default().has_control_flow_budget());
+        assert!(!ExecutionLimits::default().with_call_context_depth(2).has_control_flow_budget());
+        assert!(!ExecutionLimits::default()
+            .with_limit_region(SourceRegion::new(1, (10, 0), (11, 0)))
+            .has_control_flow_budget());
+        assert!(ExecutionLimits::default().with_max_forks_per_branch(1).has_control_flow_budget());
+        assert!(ExecutionLimits::default().with_max_forks_per_path(1).has_control_flow_budget());
+        assert!(ExecutionLimits::default().with_max_backjumps_per_loop(1).has_control_flow_budget());
+        assert!(ExecutionLimits::default().with_max_path_depth(1).has_control_flow_budget());
+        assert!(ExecutionLimits::default().with_max_fork_pct_per_branch(0.5).has_control_flow_budget());
     }
 
     #[test]
@@ -1236,14 +1017,11 @@ mod tests {
         let mut symtab = Symtab::new();
         symtab.set_files(vec!["configured.sail"]);
         let config = ExecutionLimitsConfig {
-            path_merge: crate::config::PathMergeConfig {
-                regions: Some(vec![PathMergeRegionConfig::LimitFilter(SourceRegionSpec::new(
-                    "configured.sail",
-                    (10, 0),
-                    (20, 0),
-                ))]),
-                ..Default::default()
-            },
+            regions: Some(vec![LimitRegionConfig::LimitFilter(SourceRegionSpec::new(
+                "configured.sail",
+                (10, 0),
+                (20, 0),
+            ))]),
             ..ExecutionLimitsConfig::default()
         };
         let limits = ExecutionLimits::default()

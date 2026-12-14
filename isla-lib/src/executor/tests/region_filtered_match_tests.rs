@@ -1,11 +1,14 @@
 use super::super::nested_merge_failure_tests::{strategies, Strategy};
 use super::*;
-use crate::config::{ExecutionLimitsConfig, RegionOptions};
+use crate::config::{ExecutionConfig, RegionOptions};
 use crate::memory::Memory;
 
-fn limits(shared: &SharedState<B64>, merge: bool, filter: bool) -> ExecutionLimits {
-    let config = ExecutionLimitsConfig { filter_match_failures: filter, ..Default::default() };
-    ExecutionLimits::default().with_config(&config, &shared.symtab).with_path_merging(merge)
+fn limits(shared: &SharedState<B64>, merge: bool, filter: bool) -> ExecutionOptions {
+    let config = ExecutionConfig {
+        execution_limits: crate::config::ExecutionLimitsConfig { filter_match_failures: filter, ..Default::default() },
+        ..Default::default()
+    };
+    ExecutionOptions::from_config(&config, &shared.symtab).with_path_merging(merge)
 }
 
 fn outcomes(
@@ -21,7 +24,7 @@ fn outcomes(
     frame.function_name = TOP_LEVEL_LET;
     let symbol = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(symbol)));
-    let state = TaskState::new().with_execution_limits(limits(shared, merge, filter));
+    let state = TaskState::new().with_execution_options(limits(shared, merge, filter));
     let output = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),

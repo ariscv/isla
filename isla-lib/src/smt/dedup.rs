@@ -181,7 +181,7 @@ impl<B: BV> Solver<'_, B> {
         }
         // 这里只回答可行性，不承诺交付模型。普通查询与最终取值仍用原接口。
         if skip_query {
-            if self.arm_refutes_enum_comparison(predicate) {
+            if self.arm_refutes_enum_comparison(predicate) || self.arm_error_guard_is_dead(predicate) {
                 return Some(Unsat);
             }
             if deferred {

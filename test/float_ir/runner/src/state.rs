@@ -64,7 +64,7 @@ fn empty_config() -> ISAConfig<B64> {
         symbolic_registers: Vec::new(),
         value_hints: Vec::new(),
         encoding_slices: Vec::new(),
-        execution_limits: None,
+        execution: Default::default(),
         initial_state: Vec::new(),
     }
 }

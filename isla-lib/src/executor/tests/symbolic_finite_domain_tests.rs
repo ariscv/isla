@@ -203,7 +203,7 @@ fn check_region_retry_and_rollback() {
     let guard = Formula::Var(condition);
 
     let shared = empty_shared_state();
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let frame = make_frame(vec![
         Instr::Jump(super::region_merge_tests::input(0), 2, info()),
         Instr::Goto(3),

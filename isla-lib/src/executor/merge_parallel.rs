@@ -55,7 +55,7 @@ pub(super) fn enumerate<B: BV>(
     guard_catalog: bool,
 ) -> Result<Value, ExecError> {
     use Formula::*;
-    let config = &state.execution_limits.as_ref().unwrap().merge_enumeration;
+    let config = &state.execution_options.as_ref().unwrap().path_merge.merge_enumeration;
     assert!(config.enumeration_threads > 0, "枚举线程数必须大于零");
     assert_eq!(solver.transaction_depth(), 0, "仅在路径结束后枚举");
     if guard_catalog {

@@ -538,7 +538,7 @@ fn isla_pack_vreg_packs_elements_little_endian_per_register() -> Result<(), Exec
 
 use isla_lib::config::ISAConfig;
 use isla_lib::executor::{
-    execute_ir_function_with_checkpoint_and_limits, execute_ir_function_with_limits, ExecutionLimits, Run, TaskState,
+    execute_ir_function_with_checkpoint_and_limits, execute_ir_function_with_limits, ExecutionOptions, Run, TaskState,
 };
 use isla_lib::ir::{
     Bindings, Def as IrDef, Exp as IrExp, IRTypeInfo, Instr, Loc, Name, Symtab, Ty as IrTy, UVal, RETURN,
@@ -570,7 +570,7 @@ fn run_all_with_bindings(
     branch: Name,
     body: Vec<Instr<Name, B64>>,
     ret_ty: IrTy<Name>,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     lets: Bindings<B64>,
 ) -> Vec<Val<B64>> {
     let mut symtab = Symtab::new();
@@ -618,7 +618,7 @@ fn run_all_with_bindings(
         },
         isla_lib::smt::checkpoint(&mut solver),
         None,
-        TaskState::new().with_execution_limits(limits),
+        TaskState::new().with_execution_options(limits),
     );
     let mut results = collected.into_inner().unwrap();
     results.sort_by_key(|(direction, _)| *direction);
@@ -673,7 +673,7 @@ fn read_vreg_retries_merged_vrid() {
                 Instr::End,
             ],
             IrTy::Vector(Box::new(IrTy::Bits(8))),
-            ExecutionLimits::default().with_path_merging(enabled),
+            ExecutionOptions::default().with_path_merging(enabled),
             HashMap::default(),
         );
         assert_eq!(results, vec![Val::Vector(vec![Val::Bits(B64::new(0x34, 8))]); 2]);
@@ -709,7 +709,7 @@ fn pack_vreg_symbolic_sew_preserves_legal_paths() {
                 Instr::End,
             ],
             IrTy::Vector(Box::new(IrTy::Bits(64))),
-            ExecutionLimits::default().with_path_merging(enabled),
+            ExecutionOptions::default().with_path_merging(enabled),
             lets,
         );
         assert_eq!(results, vec![Val::Vector(vec![Val::Bits(B64::zeros(64)); 8]); 2]);
@@ -743,7 +743,7 @@ fn read_vreg_symbolic_sew_preserves_legal_paths() {
                 Instr::End,
             ],
             IrTy::Vector(Box::new(IrTy::AnyBits)),
-            ExecutionLimits::default().with_path_merging(enabled),
+            ExecutionOptions::default().with_path_merging(enabled),
             HashMap::default(),
         );
         assert_eq!(
@@ -781,7 +781,7 @@ fn read_vreg_length_after_merge() {
                 Instr::End,
             ],
             IrTy::I128,
-            ExecutionLimits::default().with_path_merging(enabled),
+            ExecutionOptions::default().with_path_merging(enabled),
             HashMap::default(),
         );
         let mut lengths = Vec::new();
@@ -879,7 +879,7 @@ fn mask_width_after_merge() {
             },
             checkpoint.clone(),
             None,
-            TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled)),
+            TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled)),
         );
         let mut coverage = coverage.into_inner().unwrap();
         coverage.sort_unstable();

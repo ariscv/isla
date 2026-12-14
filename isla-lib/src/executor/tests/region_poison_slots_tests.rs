@@ -156,7 +156,7 @@ fn union_case(strategy: Strategy, nested: bool, checked: bool) -> (Vec<Path>, Ve
             true,
         )
     };
-    let (reference, reference_errors, _) = run(ExecutionLimits::default().with_path_merging(false));
+    let (reference, reference_errors, _) = run(ExecutionOptions::default().with_path_merging(false));
     let (merged, merged_errors, _) = run(strategy.limits());
     (
         reference,
@@ -277,7 +277,7 @@ fn region_merge_poison_slots_ptwalk_nested_ppn() {
         (paths, errors, rejections)
     };
 
-    let plain = ExecutionLimits::default().with_path_merging(false);
+    let plain = ExecutionOptions::default().with_path_merging(false);
     let (reference, 0, 0) = run(&dead, plain.clone()) else { panic!("未合并的覆盖夹具必须完整执行") };
     let (_, 1, 0) = run(&live, plain) else { panic!("可观察的未初始化 ppn 必须保留错误路径") };
     for strategy in strategies() {
@@ -378,7 +378,7 @@ fn dead_leaf_must_not_take_length_of_a_poison_element() {
         program,
         &shared,
         1,
-        ExecutionLimits::default().with_path_merging(true),
+        ExecutionOptions::default().with_path_merging(true),
         crate::memory::Memory::new(),
         |frame| {
             frame.vars_mut().insert(vector, UVal::Init(Val::Vector(vec![Val::Poison])));
@@ -414,7 +414,7 @@ fn dead_leaf_cannot_unwrap_a_missing_merged_payload() {
         program,
         &shared,
         2,
-        ExecutionLimits::default().with_path_merging(true),
+        ExecutionOptions::default().with_path_merging(true),
         crate::memory::Memory::new(),
         |frame, solver| {
             let ctor = |tag| Val::Ctor(tag, Box::new(Val::Unit));

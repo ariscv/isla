@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,7 +19,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PROPERTY = HERE.parent / "property"
 MODES = ("off", "recursive", "flat")
-PROFILES = ("default", "long")
 BITVECTORS = ("64", "129")
 THREAD_MATRIX = (1, 2, 4)
 REMOVED_PATH_MERGE_OPTIONS = {
@@ -121,7 +121,7 @@ def validate_exact_expectations(scene):
         "expect_local_rejections 须逐条登记内层拒绝的函数、PC 和原因")
     rejections = scene["expect_rejections"]
     required = {"reason", "count"}
-    optional = {"subreason", "function", "pc", "stage", "handling", "profile"}
+    optional = {"subreason", "function", "pc", "stage", "handling"}
     require(isinstance(rejections, list) and all(
         isinstance(row, dict) and required <= row.keys() <= required | optional
         and is_name(row["reason"]) and is_count(row["count"])
@@ -129,8 +129,8 @@ def validate_exact_expectations(scene):
         and (("function" in row) == ("pc" in row))
         and ("pc" not in row or is_count(row["pc"]))
         and (row["count"] == 0 or "pc" in row)
-        and ("profile" not in row or row["profile"] in PROFILES) for row in rejections),
-        "expect_rejections 须登记原因、次数和命中站点，可按子原因、阶段、处理方式及配置检查")
+        for row in rejections),
+        "expect_rejections 须登记原因、次数和命中站点，可按子原因、阶段、处理方式检查")
     root_rejections = scene["expect_root_rejections"]
     require(root_rejections is None or is_count(root_rejections), "expect_root_rejections 须为非负整数")
     prefix = scene["expect_prefix_rejection"]
@@ -184,9 +184,8 @@ def validate_join_probes(scene, domain):
     require(isinstance(probes, list), "join_probes 须为探针列表")
     names = set()
     for entry in probes:
-        require(isinstance(entry, dict) and {"probe", "off", "merged"} <= entry.keys()
-                and entry.keys() <= {"probe", "off", "merged", "long"} and is_name(entry["probe"]),
-                "join_probes 须登记函数名、off、merged，可另登记 long")
+        require(isinstance(entry, dict) and entry.keys() == {"probe", "off", "merged"} and is_name(entry["probe"]),
+                "join_probes 须登记函数名、off、merged")
         name = entry["probe"]
         require(name not in names, f"重复登记探针 {name}")
         names.add(name)
@@ -261,22 +260,20 @@ def validate_capability_xfails(scene, domain):
     by_cell = {}
     for marker in markers:
         require(isinstance(marker, dict) and {"mode", "checks"} <= marker.keys()
-                and marker.keys() <= {"mode", "checks", "profile", "bitvector"},
-                "capability_xfails 每项须登记 mode 和 checks，可指定 profile 与 bitvector")
+                and marker.keys() <= {"mode", "checks", "bitvector"},
+                "capability_xfails 每项须登记 mode 和 checks，可指定位宽")
         mode, checks = marker["mode"], marker["checks"]
         require(mode in MODES,
                 "无效的 capability_xfails 模式")
-        require("profile" not in marker or marker["profile"] in PROFILES, "无效的 capability_xfails 配置")
         width = marker.get("bitvector")
         require(width is None or (type(width) is int and str(width) in BITVECTORS),
                 "capability_xfails 的 bitvector 须为 64 或 129")
         require(isinstance(checks, dict) and checks,
                 "capability_xfails.checks 须选择实际执行的断言，并说明能力缺口")
-        for bitvector, profile in itertools.product((str(width),) if width is not None else BITVECTORS,
-                                                     (marker["profile"],) if "profile" in marker else PROFILES):
+        for bitvector in (str(width),) if width is not None else BITVECTORS:
             available = {f"join_probes.{entry['probe']}" for entry in scene["join_probes"]}
             require(checks.keys() <= available, "capability_xfails.checks 须选择该格实际执行的断言"
-                    f"（{bitvector}/{profile}/{mode}）{sorted(checks.keys() - available)}")
+                    f"（{bitvector}/{mode}）{sorted(checks.keys() - available)}")
             for check, spec in checks.items():
                 require(isinstance(spec, dict) and spec.keys() == {"groups", "reason"}
                         and isinstance(spec["reason"], str) and spec["reason"].strip(),
@@ -284,11 +281,11 @@ def validate_capability_xfails(scene, domain):
                 name = check.removeprefix("join_probes.")
                 validate_probe_groups(spec["groups"], domain, name, mode)
                 target = next(entry for entry in scene["join_probes"] if entry["probe"] == name)
-                expected = expected_probe_groups(scene, target, mode, profile)
+                expected = expected_probe_groups(scene, target, mode)
                 known = expand_probe_groups(spec["groups"], domain)
                 require(sorted(known) != sorted(expected) and probe_coverage(known) == probe_coverage(expected),
                         f"探针 {name} 登记的差距须只改变分组且保持逐输入次数")
-            cell = by_cell.setdefault((bitvector, profile, mode), {})
+            cell = by_cell.setdefault((bitvector, mode), {})
             require(not cell.keys() & checks.keys(), "同一场景格的能力断言不得重复 xfail")
             cell.update(checks)
     scene["capability_xfails"] = by_cell
@@ -610,8 +607,8 @@ def path_outcomes(path, scene, domain, seconds):
     return outcomes
 
 
-def expected_probe_groups(scene, entry, mode, profile):
-    key = "off" if mode == "off" else ("long" if profile == "long" and "long" in entry else "merged")
+def expected_probe_groups(scene, entry, mode):
+    key = "off" if mode == "off" else "merged"
     domain = sorted(set(input_domain(scene)) - set(map(tuple, scene["excluded_inputs"])))
     return expand_probe_groups(entry[key], domain)
 
@@ -624,7 +621,7 @@ def probe_coverage(groups):
     return Counter(itertools.chain.from_iterable(groups))
 
 
-def join_probe_differences(paths, scene, mode, seconds, *, profile="default", reachability=None, expected_failures=None):
+def join_probe_differences(paths, scene, mode, seconds, *, reachability=None, expected_failures=None):
     names = {entry["probe"] for entry in scene["join_probes"]}
     domain = input_domain(scene)
     occurrences = {}
@@ -690,7 +687,7 @@ def join_probe_differences(paths, scene, mode, seconds, *, profile="default", re
         name = entry["probe"]
         actual = groups[name]
         actual.sort()
-        expected = expected_probe_groups(scene, entry, mode, profile)
+        expected = expected_probe_groups(scene, entry, mode)
         check = f"join_probes.{name}"
         if actual != sorted(expected):
             differences[check] = f"探针 {name} 的输入划分期望 {expected}，实际 {actual}"
@@ -879,11 +876,9 @@ def rejects_as(row, reason):
     return reason_key(row.get("reason")) == reason_key(reason)
 
 
-def config_text(scene, profile, mode, *, threads=None):
+def config_text(scene, mode, *, threads=None):
     enabled = mode != "off"
     includes = [str(ROOT / "configs/plain.toml")]
-    if profile == "long":
-        includes.append(str(HERE / "long.toml"))
     options = {"enabled": enabled, "strategy": mode if enabled else "recursive"}
     diagnostics = {}
     if threads == 1:
@@ -892,8 +887,8 @@ def config_text(scene, profile, mode, *, threads=None):
         diagnostics["probe_query_timings"] = True
     options.update(scene["path_merge"])
     settings = [f"includes = {json.dumps(includes, ensure_ascii=False)}"]
-    for table, values in (("execution_limits.path_merge", options),
-                          ("execution_limits.path_merge.diagnostics", diagnostics),
+    for table, values in (("path_merge", options),
+                          ("path_merge.diagnostics", diagnostics),
                           ("const_primops", scene["const_primops"])):
         if values:
             settings.append(f"\n[{table}]")
@@ -920,11 +915,10 @@ def verify_local_rejections(rows, expected):
         f"内层区域拒绝期望 {expected}，实际 {actual}")
 
 
-def verify_rejections(rows, expectations, profile, *, mismatches=None, recover_truncated=False):
+def verify_rejections(rows, expectations, *, mismatches=None, recover_truncated=False):
     summaries = [row for row in rows if row.get("kind") == "merge_value_summary"]
     require(all(is_count(row.get("details_suppressed")) for row in summaries), "拒绝诊断的截断计数无效")
-    applicable = [(index, spec) for index, spec in enumerate(expectations, 1)
-                  if spec.get("profile", profile) == profile]
+    applicable = list(enumerate(expectations, 1))
     rejections = []
     for row in rows:
         kind = row.get("kind")
@@ -934,7 +928,7 @@ def verify_rejections(rows, expectations, profile, *, mismatches=None, recover_t
                 handling = row["outcome"] if kind == "merge_root_end" else kind
                 rejections.append((record, handling))
     if any(row["details_suppressed"] for row in summaries):
-        require(recover_truncated and all(spec["count"] == 0 and spec.keys() <= {"reason", "count", "profile"}
+        require(recover_truncated and all(spec["count"] == 0 and spec.keys() <= {"reason", "count"}
                                           for _, spec in applicable), "拒绝诊断被截断")
         final = [row.get("rejection_counts") for row in summaries if row.get("trigger") == "final"]
         require(len(final) == 1 and isinstance(final[0], dict)
@@ -1189,7 +1183,7 @@ def record_diagnostic(result, name, observe):
         result.errors.append(f"{name} {error}")
 
 
-def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False, expected_failures=None,
+def run_mode(scene, source, mode, binary, directory, seconds, *, reverse=False, expected_failures=None,
              capture_shape=False, threads=None):
     result = ModeResult(threads=threads)
     model = (directory.parent if threads is None else directory.parent.parent) / "model.ir"
@@ -1213,7 +1207,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     try:
         target.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
-        config.write_text(config_text(scene, profile, mode, threads=threads), encoding="utf-8")
+        config.write_text(config_text(scene, mode, threads=threads), encoding="utf-8")
         command = [str(binary), "-A", str(model), "-C", str(config)]
         detailed = (local_rejections is not None or prefix_rejection or root_rejection or rejection_specs
                     or root_rejection_count is not None or read_data_ite)
@@ -1263,14 +1257,14 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         verify_expected_outcomes(scene, result.observations[0])
         if scene["join_probes"]:
             actual, differences = join_probe_differences(
-                paths, scene, mode, seconds, profile=profile, reachability=reachability, expected_failures=expected_failures)
+                paths, scene, mode, seconds, reachability=reachability, expected_failures=expected_failures)
             result.diagnostics["join_probes"] = actual
             for entry in scene["join_probes"]:
                 probe = entry["probe"]
                 check = f"join_probes.{probe}"
                 if check not in differences:
                     continue
-                expected_groups = expected_probe_groups(scene, entry, mode, profile)
+                expected_groups = expected_probe_groups(scene, entry, mode)
                 if probe_coverage(expected_groups) == probe_coverage(actual[probe]):
                     result.capability_failures[check] = differences[check]
                 else:
@@ -1323,7 +1317,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             if rejection_specs:
                 mismatches = {}
                 record_diagnostic(result, "expect_rejections", lambda: verify_rejections(
-                    diagnostic_rows, rejection_specs, profile, mismatches=mismatches, recover_truncated=True))
+                    diagnostic_rows, rejection_specs, mismatches=mismatches, recover_truncated=True))
                 result.errors.extend(mismatches.values())
             if root_rejection_count is not None:
                 record_diagnostic(result, "expect_root_rejections",
@@ -1351,24 +1345,24 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     return result
 
 
-def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector="64", capture_shape=False,
+def run_modes(scene, source, binary, directory, seconds, *, bitvector="64", capture_shape=False,
                 threads=None):
     if threads is not None:
         directory /= f"T{threads}"
     directory.mkdir(parents=True, exist_ok=True)
     markers = scene["capability_xfails"] or {}
-    results = {mode: run_mode(scene, source, profile, mode, binary, directory, seconds,
-                              expected_failures=markers.get((bitvector, profile, mode)), capture_shape=capture_shape,
+    results = {mode: run_mode(scene, source, mode, binary, directory, seconds,
+                              expected_failures=markers.get((bitvector, mode)), capture_shape=capture_shape,
                               threads=threads)
                for mode in MODES}
     for mode, result in results.items():
-        result.expected_failures = markers.get((bitvector, profile, mode), {})
+        result.expected_failures = markers.get((bitvector, mode), {})
     off, recursive, flat = (results[mode] for mode in MODES)
     finite_capability = finite_merge_capability(scene)
     if scene["reverse_region_ready"]:
         for mode in ("recursive", "flat"):
             forward = results[mode]
-            reverse = run_mode(scene, source, profile, mode, binary, directory, seconds, reverse=True,
+            reverse = run_mode(scene, source, mode, binary, directory, seconds, reverse=True,
                                expected_failures=forward.expected_failures, threads=threads)
             forward.reverse_diagnostics = reverse.diagnostics
             forward.errors.extend(reverse.errors)
@@ -1430,18 +1424,17 @@ def run_scene(scene, source, binaries, plugin, directory, seconds, *, shape_chec
     records = []
     matrix = THREAD_MATRIX if scene["group"] == "parallel" or scene["thread_matrix"] else (None,)
     for width, binary in binaries.items():
-        for profile in PROFILES:
-            for threads in matrix:
-                if scene["status"] == "todo" or errors:
-                    results = {mode: ModeResult(status=status, errors=errors.copy(), threads=threads) for mode in MODES}
-                else:
-                    results = run_profile(scene, source, profile, binary, directory / f"B{width}-{profile}", seconds,
-                                          bitvector=width, capture_shape=shape_check, threads=threads)
-                    if threads == 1:
-                        baseline = results
-                    elif threads is not None:
-                        verify_thread_equivalence(baseline, results)
-                records.append((scene, f"B{width}", profile, results))
+        for threads in matrix:
+            if scene["status"] == "todo" or errors:
+                results = {mode: ModeResult(status=status, errors=errors.copy(), threads=threads) for mode in MODES}
+            else:
+                results = run_modes(scene, source, binary, directory / f"B{width}", seconds,
+                                    bitvector=width, capture_shape=shape_check, threads=threads)
+                if threads == 1:
+                    baseline = results
+                elif threads is not None:
+                    verify_thread_equivalence(baseline, results)
+            records.append((scene, f"B{width}", results))
     if shape_check and scene["status"] != "todo" and not errors:
         verify_shapes(scene, source, directory, records, seconds, bless)
     yield from records
@@ -1469,13 +1462,13 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
     target = source.with_suffix(".shape.kdl")
     allowed = tuple(dict.fromkeys((scene["observe"], *scene["registers"])))
     actual_source = source.read_text(encoding="utf-8")
-    all_results = {(width, profile, mode, result.threads): result for _, width, profile, results in records
+    all_results = {(width, mode, result.threads): result for _, width, results in records
                    for mode, result in results.items()}
 
     def fail(cell, message):
         result = all_results[cell]
-        thread = f"/T{cell[3]}" if cell[3] is not None else ""
-        result.errors.append(f"形状 {source.stem} {cell[0]}/{cell[1]}/{cell[2]}{thread} > {message}")
+        thread = f"/T{cell[2]}" if cell[2] is not None else ""
+        result.errors.append(f"形状 {source.stem} {cell[0]}/{cell[1]}{thread} > {message}")
         result.status = "FAIL"
 
     observe = allowed
@@ -1520,7 +1513,7 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
     comparison = Comparison(scene["inputs"], domain, seconds, replay, query, equivalence, output_dir=directory)
     generated = {}
     for key, cell in cells.items():
-        width, profile, mode, threads = key
+        width, mode, threads = key
         try:
             require(key not in malformed, malformed.get(key))
             result = all_results[key]
@@ -1533,14 +1526,13 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
                 require(mode == "off" or not scene["must_merge"] or normal_inputs <= 1 or joins,
                         f"必须合并但没有实际汇合，{scene['must_merge']}")
                 require(mode != "off" or not joins, "关闭合并时出现实际汇合")
-                key_mode = profile, mode
-                expected = generated.get(key_mode)
+                expected = generated.get(mode)
                 if expected is None:
                     expected = draft_tree(actual, comparison.guards, outcomes)
                 comparison.check(expected, actual, f"mode {mode} 的共用形状期望")
-                generated[key_mode] = expected
+                generated[mode] = expected
             else:
-                expected, context = select_mode(modes, profile, mode)
+                expected, context = select_mode(modes, mode)
                 comparison.check(expected, actual, context)
         except (CheckError, OSError, ValueError, KeyError) as error:
             fail(key, str(error))
@@ -1570,17 +1562,17 @@ def stale_capability_checks(result):
 
 
 def summary(records):
-    rows = ["| 场景 | 位向量 | 配置 | off | recursive | flat |",
+    rows = ["| 场景 | 位向量 | 线程 | off | recursive | flat |",
             "| --- | --- | --- | --- | --- | --- |"]
-    for scene, width, profile, results in records:
+    for scene, width, results in records:
         cells = [result.status for result in results.values()]
         threads = results[MODES[0]].threads
-        config = profile if threads is None else f"{profile} / T{threads}"
+        config = str(scene.get("threads", 2) if threads is None else threads)
         rows.append("| " + " | ".join([scene["id"], width, config, *cells]) + " |")
     stale = [
-        f"- XPASS {scene['id']} / {width} / {profile} / {mode}"
+        f"- XPASS {scene['id']} / {width} / {mode}"
         f"{f' / T{result.threads}' if result.threads is not None else ''} / {check}（{reason}）"
-        for scene, width, profile, results in records
+        for scene, width, results in records
         for mode, result in results.items()
         for check, reason in sorted(stale_capability_checks(result).items())
     ]
@@ -1591,7 +1583,7 @@ def summary(records):
 
 def details(records):
     shown_todos = set()
-    for scene, width, profile, results in records:
+    for scene, width, results in records:
         if scene["status"] == "todo" and scene["id"] not in shown_todos:
             shown_todos.add(scene["id"])
             yield f"{scene['id']} / TODO\n{scene['reason']}"
@@ -1606,14 +1598,14 @@ def details(records):
                 if scene["reason"] and result.status in ("FAIL", "XFAIL"):
                     messages += f"\n{scene['reason']}"
                 threads = f" / T{result.threads}" if result.threads is not None else ""
-                yield f"{scene['id']} / {width} / {profile} / {mode}{threads} / {result.status}\n{messages}{suffix}".rstrip()
+                yield f"{scene['id']} / {width} / {mode}{threads} / {result.status}\n{messages}{suffix}".rstrip()
 
 
 def write_results(directory, records):
     rows = []
-    for scene, width, profile, results in records:
+    for scene, width, results in records:
         for mode, result in results.items():
-            row = {"scenario": scene["id"], "bitvector": width, "profile": profile, "mode": mode,
+            row = {"scenario": scene["id"], "bitvector": width, "mode": mode,
                    "status": result.status, "diagnostics": result.diagnostics,
                    "reverse_diagnostics": result.reverse_diagnostics,
                    "errors": result.errors, "shape_differences": result.assertions}
@@ -1656,11 +1648,13 @@ def main():
     parser.add_argument("--markdown", type=Path, help="写出含 Sail 源码的 Markdown")
     parser.add_argument("--bless", nargs="+", help="生成指定场景的形状初稿及缺少的源码标签")
     parser.add_argument("--bitvector", choices=(*BITVECTORS, "both"), default="64")
+    parser.add_argument("--jobs", type=int, default=1, help="并行运行的独立场景数")
     parser.add_argument("--timeout", type=int, default=30, help="每条外部命令的墙钟外限，单位秒")
     args = parser.parse_args()
     try:
         selector = re.compile(args.path_merge_filter)
         require(args.timeout > 0, "--timeout 必须为正数")
+        require(args.jobs > 0, "--jobs 必须为正数")
         scenes = []
         names = set()
         for source in sorted(args.scenarios_dir.resolve().glob("*/*.sail")):
@@ -1689,9 +1683,14 @@ def main():
             binaries[width] = binary
         directory = args.output_dir.resolve()
         plugin = args.plugin.resolve()
-        records = [record for scene, source in scenes
-                   for record in run_scene(scene, source, binaries, plugin, directory / scene["id"], args.timeout,
-                                           shape_check=True, bless=bool(args.bless))]
+
+        def execute(entry):
+            scene, source = entry
+            return list(run_scene(scene, source, binaries, plugin, directory / scene["id"], args.timeout,
+                                  shape_check=True, bless=bool(args.bless)))
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            records = list(itertools.chain.from_iterable(pool.map(execute, scenes)))
         write_results(directory, records)
         table = summary(records)
         diagnostics = list(details(records))
@@ -1700,7 +1699,7 @@ def main():
             print("\n" + "\n\n".join(diagnostics))
         if args.markdown:
             write_report(args.markdown, scenes, table, diagnostics)
-        return int(any(result.status in ("FAIL", "XPASS") for _, _, _, results in records for result in results.values()))
+        return int(any(result.status in ("FAIL", "XPASS") for _, _, results in records for result in results.values()))
     except (CheckError, OSError, re.error) as error:
         print(error, file=sys.stderr)
         return 2

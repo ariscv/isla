@@ -332,7 +332,7 @@ fn configured_rvv_equivalent_to_legacy_rules() {
 
 #[test]
 fn pmp_initial_domain_preserves_only_supported_address_modes() {
-    use isla_lib::executor::{execute_ir_function_with_checkpoint_and_limits, ExecutionLimits, TaskState};
+    use isla_lib::executor::{execute_ir_function_with_checkpoint_and_limits, ExecutionOptions, TaskState};
     use isla_lib::ir::{ExitCause, Exp, Instr, Loc, RETURN};
     use isla_lib::smt::checkpoint;
 
@@ -427,7 +427,7 @@ fn pmp_initial_domain_preserves_only_supported_address_modes() {
             },
             initial,
             None,
-            TaskState::new().with_execution_limits(ExecutionLimits::default()).with_region_observations(false, true),
+            TaskState::new().with_execution_options(ExecutionOptions::default()).with_region_observations(false, true),
         );
         let mut results = results.into_inner().into_iter().collect::<Result<Vec<_>, _>>().unwrap();
         results.sort_unstable();

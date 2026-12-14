@@ -33,7 +33,7 @@ impl<B: BV> LocalFrame<'_, B> {
         consume: &mut impl FnMut(usize, usize, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<Value>, ExecError> {
         use Formula::*;
-        let Some(config) = state.execution_limits.as_ref().map(|limits| &limits.merge_enumeration) else {
+        let Some(config) = state.execution_options.as_ref().map(|limits| &limits.path_merge.merge_enumeration) else {
             return Ok(None);
         };
         if !config.enabled {

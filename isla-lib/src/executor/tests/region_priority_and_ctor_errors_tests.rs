@@ -81,7 +81,7 @@ fn 寄存器向量的合并写索引必须保留错误构造子解包路径() {
         for reg in [r0, r1] {
             frame.regs_mut().insert(reg, false, UVal::Init(Val::Ctor(a, Box::new(Val::Bits(B64::new(11, 8))))));
         }
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new((0, 0, false));
         start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, mut solver, out| {
             let mut actual = out.lock().unwrap();
@@ -140,7 +140,7 @@ fn 寄存器向量的合并索引必须保留错误构造子解包路径() {
         frame.lets_mut().insert(refs, UVal::Init(Val::Vector(vec![Val::Ref(r0), Val::Ref(r1)])));
         frame.regs_mut().insert(r0, false, UVal::Init(Val::Ctor(a, Box::new(Val::Bits(B64::new(11, 8))))));
         frame.regs_mut().insert(r1, false, UVal::Init(Val::Ctor(b, Box::new(Val::Bits(B64::new(22, 8))))));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new((0, 0, false));
         start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, mut solver, out| {
             let mut actual = out.lock().unwrap();
@@ -192,7 +192,7 @@ fn 检查符号构造子解包(through_field: bool) {
             value,
             UVal::Init(if through_field { Val::Struct(StructFields::from_iter([(field, ctor)])) } else { ctor }),
         );
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new((0, 0, false, 0));
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -297,7 +297,7 @@ fn 位向量访问也必须保留混合索引的越界路径() {
             Instr::End,
         ]);
         frame.lets_mut().insert(vector, UVal::Init(Val::Bits(B64::new(2, 2))));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new((0, 0));
         start_single(
             frame.task(TaskId::fresh(), &state),
@@ -407,7 +407,7 @@ fn 普通向量访问必须保留合并后索引的越界错误路径() {
             Instr::End,
         ]);
         frame.lets_mut().insert(vector, UVal::Init(Val::Vector(vec![Val::I128(10), Val::I128(20)])));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new((0, 0));
         start_single(frame.task(TaskId::fresh(), &state), &empty_shared_state(), &out, &|_, _, result, _, _, out| {
             let mut actual = out.lock().unwrap();

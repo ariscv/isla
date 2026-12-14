@@ -47,7 +47,7 @@ fn region_loop_round_review_dead_prefix_discards_register_read() {
             program.clone(),
             &shared,
             2,
-            ExecutionLimits::default().with_region_loop_analysis(true),
+            ExecutionOptions::default().with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 if initialized {
@@ -60,7 +60,7 @@ fn region_loop_round_review_dead_prefix_discards_register_read() {
             program,
             &shared,
             2,
-            ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 if initialized {

@@ -1,9 +1,9 @@
 //! 平铺队列的返回关系、覆盖和回退回归；配置在独立子进程冻结。
 use super::*;
 
-fn limits(merge: bool) -> ExecutionLimits {
-    let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
-    limits.merge_strategy = crate::config::MergeStrategy::Flat;
+fn limits(merge: bool) -> ExecutionOptions {
+    let mut limits = ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true);
+    limits.path_merge.merge_strategy = crate::config::MergeStrategy::Flat;
     limits
 }
 
@@ -467,7 +467,7 @@ fn flat_loop_path_timeout_restores_root() {
     ]);
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
-    let state = TaskState::new().with_execution_limits(limits(true));
+    let state = TaskState::new().with_execution_options(limits(true));
     let queue = Worker::new_lifo();
     let result = region_merge::try_region(
         condition,
@@ -573,9 +573,9 @@ fn check_sequential_diamonds_after_overwrite(through_call: bool, limit_backjumps
             use std::sync::atomic::Ordering::Relaxed;
             visits.store(0, Relaxed);
             let mut limits = limits(true);
-            limits.merge_strategy = strategy;
+            limits.path_merge.merge_strategy = strategy;
             if limit_backjumps {
-                limits = limits.with_max_backjumps_per_loop(1);
+                limits.limits = limits.limits.with_max_backjumps_per_loop(1);
             }
             let merged = paths_with_state_in_order(
                 program.clone(),

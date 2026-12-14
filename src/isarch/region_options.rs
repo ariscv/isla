@@ -1,6 +1,6 @@
 //! 区域合并、诊断和 Z3 内存回收的 CLI 配置。
 use isla_lib::config::path_merge::{PathMergeCli, PATH_MERGE_CLI};
-use isla_lib::config::{ExecutionLimitsConfig, RegionOptions};
+use isla_lib::config::{ExecutionConfig, RegionOptions};
 
 pub fn add_cli(opts: &mut getopts::Options) {
     crate::opts::add_path_merge_flags(opts);
@@ -16,10 +16,12 @@ pub fn add_cli(opts: &mut getopts::Options) {
     opts.optopt("", "on-path-timeout", "逐路径 --timeout 到限的处置，缺省 panic", "panic|dead");
 }
 
-pub fn apply_cli(matches: &getopts::Matches, limits: &mut ExecutionLimitsConfig) -> Result<(), String> {
+pub fn apply_cli(matches: &getopts::Matches, limits: &mut ExecutionConfig) -> Result<(), String> {
     let mut updated = limits.clone();
+    crate::opts::apply_execution_files(matches, &mut updated)?;
     if let Some(value) = matches.opt_str("on-path-timeout") {
-        updated.on_path_timeout = value.parse().map_err(|error| format!("--on-path-timeout {error}"))?;
+        updated.execution_limits.on_path_timeout =
+            value.parse().map_err(|error| format!("--on-path-timeout {error}"))?;
     }
     for option in PATH_MERGE_CLI {
         match option {
@@ -60,15 +62,43 @@ mod tests {
     use super::*;
     use isla_lib::config::MergeStrategy;
 
-    fn cli(config: &mut ExecutionLimitsConfig, args: &[&str]) -> Result<(), String> {
+    fn cli(config: &mut ExecutionConfig, args: &[&str]) -> Result<(), String> {
         let mut opts = getopts::Options::new();
         add_cli(&mut opts);
         apply_cli(&opts.parse(args).map_err(|e| e.to_string())?, config)
     }
 
     #[test]
+    fn separate_files_replace_only_their_own_tables_before_flags() {
+        let directory = std::env::temp_dir();
+        let path = directory.join(format!("merge-{}.toml", std::process::id()));
+        let budgets = directory.join(format!("budgets-{}.toml", std::process::id()));
+        std::fs::write(&path, "[path_merge]\nenabled=false\nstrategy='flat'").unwrap();
+        std::fs::write(&budgets, "[execution_limits]\nmax_path_depth=19").unwrap();
+        let mut config = ExecutionConfig::default();
+        cli(
+            &mut config,
+            &[
+                "--execution-limits-config",
+                budgets.to_str().unwrap(),
+                "--path-merge-config",
+                path.to_str().unwrap(),
+                "--path-merging",
+            ],
+        )
+        .unwrap();
+        assert_eq!(config.path_merge.enabled, Some(true));
+        assert_eq!(config.path_merge.strategy, Some(MergeStrategy::Flat));
+        assert_eq!(config.execution_limits.max_path_depth, Some(19));
+        assert!(cli(&mut config, &["--execution-limits-config", path.to_str().unwrap()]).is_err());
+        assert!(cli(&mut config, &["--path-merge-config", budgets.to_str().unwrap()]).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(budgets).unwrap();
+    }
+
+    #[test]
     fn path_merge_cli_defaults_preserve_toml_and_override() {
-        let mut limits = ExecutionLimitsConfig::default();
+        let mut limits = ExecutionConfig::default();
         cli(&mut limits, &[]).unwrap();
         assert!(limits.path_merge.strategy.is_none());
         cli(&mut limits, &["--merge-strategy=flat"]).unwrap();
@@ -88,9 +118,9 @@ mod tests {
     }
     #[test]
     fn path_merge_toml_and_cli_produce_the_same_execution_options() {
-        let expected: ExecutionLimitsConfig = toml::from_str(
+        let expected: ExecutionConfig = toml::from_str(
             r#"
-[solver]
+[execution_limits.solver]
 on_unknown = "dead"
 no_smt = true
 
@@ -103,7 +133,7 @@ query_dump_dir = "queries"
 "#,
         )
         .unwrap();
-        let mut actual = ExecutionLimitsConfig::default();
+        let mut actual = ExecutionConfig::default();
         let args = [
             "--solver-on-unknown=dead",
             "--no-smt",
@@ -153,12 +183,12 @@ query_dump_dir = "queries"
             ("skip-bool-proofs", ""),
             ("no-smt-keep-bool-proofs", ""),
         ] {
-            let mut limits = ExecutionLimitsConfig::default();
+            let mut limits = ExecutionConfig::default();
             match cli(&mut limits, &["--no-smt", &format!("--{flag}{value}")]) {
                 Ok(()) => accepted.push(flag),
                 Err(error) => {
                     assert_eq!(error, format!("Unrecognized option: '{flag}'"));
-                    assert_eq!(limits, ExecutionLimitsConfig::default());
+                    assert_eq!(limits, ExecutionConfig::default());
                 }
             }
         }
@@ -167,35 +197,34 @@ query_dump_dir = "queries"
 
     #[test]
     fn region_options_cli_rejects_removed_region_limits() {
-        let mut limits = ExecutionLimitsConfig::default();
+        let mut limits = ExecutionConfig::default();
         for flag in ["region-step-budget", "region-max-merge-depth"] {
             let error = cli(&mut limits, &[&format!("--{flag}=7")]).unwrap_err();
             assert_eq!(error, format!("Unrecognized option: '{flag}'"));
-            assert_eq!(limits, ExecutionLimitsConfig::default());
+            assert_eq!(limits, ExecutionConfig::default());
         }
     }
 
     #[test]
     fn removed_scalar_domain_persist_switch_rejects_toml_and_cli() {
-        let error = toml::from_str::<ExecutionLimitsConfig>("[path_merge]\nscalar_domain_persist=false").unwrap_err();
+        let error = toml::from_str::<ExecutionConfig>("[path_merge]\nscalar_domain_persist=false").unwrap_err();
         assert!(error.to_string().contains("unknown field `scalar_domain_persist`"));
-        let mut limits = ExecutionLimitsConfig::default();
+        let mut limits = ExecutionConfig::default();
         let error = cli(&mut limits, &["--scalar-domain-persist=false"]).unwrap_err();
         assert!(error.contains("scalar-domain-persist"));
     }
 
     #[test]
     fn region_options_cli_defaults_and_boolean_overrides() {
-        let mut limits = ExecutionLimitsConfig::default();
+        let mut limits = ExecutionConfig::default();
         cli(&mut limits, &[]).unwrap();
-        assert_eq!(limits, ExecutionLimitsConfig::default());
+        assert_eq!(limits, ExecutionConfig::default());
         for option in PATH_MERGE_CLI {
             let PathMergeCli::Value { flag, hint: "true|false", implicit_value: None, toml_key, .. } = option else {
                 continue;
             };
             let (section, key) = toml_key.rsplit_once('.').unwrap();
-            let config =
-                |value| -> ExecutionLimitsConfig { toml::from_str(&format!("[{section}]\n{key}={value}")).unwrap() };
+            let config = |value| -> ExecutionConfig { toml::from_str(&format!("[{section}]\n{key}={value}")).unwrap() };
             let mut limits = config(false);
             cli(&mut limits, &[&format!("--{flag}=true")]).unwrap();
             assert_eq!(limits, config(true), "{flag}");
@@ -215,18 +244,17 @@ query_dump_dir = "queries"
 
     #[test]
     fn region_options_cli_lazy_scope_preserves_and_overrides_toml() {
-        let value: toml::Value =
-            "[execution_limits.path_merge]\nlazy_z3_scope=true\ndefer_exit_check=true".parse().unwrap();
-        let mut limits: ExecutionLimitsConfig = value["execution_limits"].clone().try_into().unwrap();
+        let value: toml::Value = "[path_merge]\nlazy_z3_scope=true\ndefer_exit_check=true".parse().unwrap();
+        let mut limits: ExecutionConfig = value.try_into().unwrap();
         cli(&mut limits, &[]).unwrap();
         assert!(limits.path_merge.lazy_z3_scope);
         cli(&mut limits, &["--region-lazy-z3-scope=false"]).unwrap();
         assert!(!limits.path_merge.lazy_z3_scope);
         assert!(limits.path_merge.defer_exit_check, "CLI仅覆盖指定字段");
-        let mut enabled = ExecutionLimitsConfig::default();
+        let mut enabled = ExecutionConfig::default();
         cli(&mut enabled, &["--region-lazy-z3-scope=true"]).unwrap();
         assert!(enabled.path_merge.lazy_z3_scope);
-        assert!(!enabled.path_merge.defer_exit_check);
+        assert!(enabled.path_merge.defer_exit_check && enabled.path_merge.witness_eval);
         for value in ["1", "0", "TRUE", "", "yes"] {
             assert!(cli(&mut limits, &[&format!("--region-lazy-z3-scope={value}")]).is_err());
         }
@@ -234,7 +262,7 @@ query_dump_dir = "queries"
 
     #[test]
     fn region_options_cli_values_override_toml_and_validate() {
-        let mut limits = ExecutionLimitsConfig::default();
+        let mut limits = ExecutionConfig::default();
         cli(
             &mut limits,
             &[
@@ -260,7 +288,7 @@ query_dump_dir = "queries"
             "--query-dump-sites=a,,b",
             "--same-context-sites=a,b,c",
         ] {
-            assert!(cli(&mut ExecutionLimitsConfig::default(), &[value]).is_err(), "{value}");
+            assert!(cli(&mut ExecutionConfig::default(), &[value]).is_err(), "{value}");
         }
     }
 }
@@ -280,34 +308,34 @@ mod no_smt_port_tests {
     #[test]
     fn z3_failure_policy_uses_only_solver_table_and_cli() {
         use isla_lib::config::PathFailureAction;
-        let mut limits = ExecutionLimitsConfig::default();
-        assert_eq!(limits.solver.on_unknown, PathFailureAction::Panic);
-        let legacy = toml::from_str::<ExecutionLimitsConfig>("[solver]\non_unknown='error'").unwrap_err();
+        let mut limits = ExecutionConfig::default();
+        assert_eq!(limits.execution_limits.solver.on_unknown, PathFailureAction::Panic);
+        let legacy = toml::from_str::<ExecutionConfig>("[execution_limits.solver]\non_unknown='error'").unwrap_err();
         assert!(legacy.to_string().contains("panic"), "{legacy}");
         let legacy_cli = apply_cli(&parse(&["--solver-on-unknown=error"]), &mut limits).unwrap_err();
         assert!(legacy_cli.contains("panic"), "{legacy_cli}");
         assert!(apply_cli(&parse(&["--solver-on-unknown=ignore"]), &mut limits).is_err());
         apply_cli(&parse(&["--solver-on-unknown=dead"]), &mut limits).unwrap();
-        assert_eq!(limits.solver.on_unknown, PathFailureAction::Dead);
-        assert!(toml::from_str::<ExecutionLimitsConfig>("[path_merge]\non_unknown='error'").is_err());
-        assert!(toml::from_str::<ExecutionLimitsConfig>("[solver]\non_unknown='ignore'").is_err());
+        assert_eq!(limits.execution_limits.solver.on_unknown, PathFailureAction::Dead);
+        assert!(toml::from_str::<ExecutionConfig>("[path_merge]\non_unknown='error'").is_err());
+        assert!(toml::from_str::<ExecutionConfig>("[execution_limits.solver]\non_unknown='ignore'").is_err());
     }
 
     #[test]
     fn path_timeout_policy_uses_execution_limits_and_cli_override() {
         use isla_lib::config::PathFailureAction;
-        assert_eq!(ExecutionLimitsConfig::default().on_path_timeout, PathFailureAction::Panic);
-        let mut limits = toml::from_str::<ExecutionLimitsConfig>("on_path_timeout='dead'").unwrap();
-        assert_eq!(limits.on_path_timeout, PathFailureAction::Dead);
+        assert_eq!(ExecutionConfig::default().execution_limits.on_path_timeout, PathFailureAction::Panic);
+        let mut limits = toml::from_str::<ExecutionConfig>("[execution_limits]\non_path_timeout='dead'").unwrap();
+        assert_eq!(limits.execution_limits.on_path_timeout, PathFailureAction::Dead);
         apply_cli(&parse(&["--on-path-timeout=panic"]), &mut limits).unwrap();
-        assert_eq!(limits.on_path_timeout, PathFailureAction::Panic);
-        assert_eq!(limits.solver.on_unknown, PathFailureAction::Panic);
+        assert_eq!(limits.execution_limits.on_path_timeout, PathFailureAction::Panic);
+        assert_eq!(limits.execution_limits.solver.on_unknown, PathFailureAction::Panic);
         assert!(apply_cli(&parse(&["--on-path-timeout=ignore"]), &mut limits).is_err());
     }
 
     #[test]
     fn no_smt_cli_preserves_toml_and_supports_bare_and_false() {
-        let toml = toml::from_str::<ExecutionLimitsConfig>("[solver]\nno_smt=true").unwrap();
+        let toml = toml::from_str::<ExecutionConfig>("[execution_limits.solver]\nno_smt=true").unwrap();
         let mut limits = toml.clone();
         apply_cli(&parse(&[]), &mut limits).unwrap();
         assert_eq!(limits, toml);

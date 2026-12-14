@@ -76,7 +76,7 @@ fn loop_record_retention_counts_nested_early_returns() {
                 program.clone(),
                 &shared,
                 6,
-                ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+                ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
                 crate::memory::Memory::new(),
                 |frame| {
                     for (offset, slot) in [(0, choices_a), (1, choices_b)] {
@@ -105,10 +105,10 @@ fn loop_record_retention_counts_nested_early_returns() {
         let samples = region_merge::FOLD_SAMPLES.take().unwrap();
         assert_eq!(samples.len(), 2, "夹具必须压缩两个迭代边界");
         equivalent_scalar_paths(&ordinary, &merged, 6);
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_enumeration.enabled = true;
-        limits.merge_enumeration.mode = MergeEnumerationMode::Count;
-        let state = TaskState::new().with_execution_limits(limits);
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_enumeration.enabled = true;
+        limits.path_merge.merge_enumeration.mode = MergeEnumerationMode::Count;
+        let state = TaskState::new().with_execution_options(limits);
         let context = Context::new(Config::new());
         let mut classes = 0;
         for path in &merged {

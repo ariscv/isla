@@ -981,10 +981,10 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         checkpoint: Checkpoint<B>,
     ) -> Task<'ir, 'task, B> {
         let mut frame = freeze_frame(self);
-        cost::make_mut(&mut frame.local_state).enumerate_merges = state
-            .execution_limits
-            .as_ref()
-            .is_some_and(|limits| limits.merge_enumeration.enabled || limits.collect_merge_definitions);
+        cost::make_mut(&mut frame.local_state).enumerate_merges =
+            state.execution_options.as_ref().is_some_and(|limits| {
+                limits.path_merge.merge_enumeration.enabled || limits.path_merge.collect_merge_definitions
+            });
         Task {
             id: task_id,
             fraction: Fraction::one(),

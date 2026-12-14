@@ -16,6 +16,7 @@ isarch [全局选项] <子命令> [子命令参数]
 |------|------|
 | `-A/--arch <file>` | 架构 IR 文件路径（必需） |
 | `-C/--config <file>` | ISA 配置文件路径 |
+| `--path-merge-config <file>` | 用只含顶层 `[path_merge]` 的独立 TOML 整体替换主配置的同名表，执行限制不变。 |
 | `--execution-limits-config <file>` | 显式加载只有 `[execution_limits]` 的独立 TOML，整体替换 `-C` 的同名表。缺省使用主 ISA 配置。 |
 | `--z3-memory-budget <size>` | Z3 进程级内存回收水位，缺省 `0`。 |
 | `--z3-cache-idle-ms <ms>` | 远端臂缓存空闲回收延迟，缺省 `1000` 毫秒。 |
@@ -50,7 +51,7 @@ isarch -A rv64d.ir -C scenario.toml --path-cache-read cache/LOAD --path-cache-en
   --path-cache-recompute-facts --check-samples samples.jsonl --check-samples-limit 3 solve-state --clause LOAD
 ```
 
-`[run_control]` 管整场运行。`--timeout` 继续按单条路径的活动时间计时，`[execution_limits]` 管路径和区域的探索策略。
+`[run_control]` 管整场运行。`--timeout` 继续按单条路径的活动时间计时，`[execution_limits]` 管执行预算，`[path_merge]` 管路径合并策略。
 
 isarch 使用实际 IR 检查区域规则。旧 TOML 的 `ir_sha256` 仍可解析，IR 来源可查生成清单或求解摘要。
 
@@ -119,7 +120,7 @@ isarch -A <ir> -C <config> solve-state --clause=STORE
 `setup_pre_state` 已为 x1–x31 建立独立初态符号，x0 遵循模型的常零语义。
 无需额外声明某个通用寄存器，也不传固定通用寄存器的 `--prestate` 或附加地址掩码。
 `--instruction-bits` 仍供用户明确要求固定机器码时使用，通用探索脚本不依赖它。
-完整 DAG 入口 `solve-state` 缺省尝试自适应区域合并，并启用循环区域分析。`isla-execute-function` 同样采用该缺省。可用 `[execution_limits.path_merge] enabled = false` 或 `--no-path-merging` 关闭。CLI 显式选项覆盖 TOML，局部 `off` 和 `force` 在启用合并时继续生效。库的 `ExecutionLimits::default()` 关闭区域合并，显式启用时沿用本节各项合并缺省。
+完整 DAG 入口 `solve-state` 缺省尝试自适应区域合并，并启用循环区域分析。`isla-execute-function` 同样采用该缺省。可用 `[path_merge] enabled = false` 或 `--no-path-merging` 关闭。CLI 显式选项覆盖 TOML，局部 `off` 和 `force` 在启用合并时继续生效。库的 `ExecutionOptions::default()` 关闭区域合并，显式启用时沿用本节各项合并缺省。
 通用探索省略分支、路径、回跳、比例及局部额度即不限。只有在有限预算的对照实验中才需要 `branch_limit` 或 `fork_limit`。加载 workaround 时，其中显式设置的额度仍可生效。有限额度触发时，省略 `on_limit_reached` 沿用截断，显式 `concretize` 会保留一个可行方向或当前模型。报告里应记录截断与具体化导致的覆盖收缩。
 当符号下标引起算子重试拆分时，默认沿用求解模型的候选顺序。跨进程由完整语义判定对齐。
 
@@ -127,10 +128,10 @@ isarch -A <ir> -C <config> solve-state --clause=STORE
 
 `-T` 限制同时使用的活跃名额。等待子臂的线程阻塞后会让出名额，恢复请求优先于新普通任务。待办优先由空闲常驻线程接手，常驻线程全在执行栈内时用短命替补线程推进。替补在待办清空或达到 Z3 内存水位时退出。`-T 1` 在本线程推进区域臂。
 
-Z3 内存参数按 CLI、`--execution-limits-config`、`-C`、缺省值的次序生效：
+Z3 内存参数按 CLI、`--path-merge-config`、`-C`、缺省值的次序生效：
 
 ```toml
-[execution_limits.path_merge.memory]
+[path_merge.memory]
 budget_mb = 0
 cache_idle_ms = 1000
 cache_jobs = 128
@@ -366,13 +367,13 @@ gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/platform/runners/nemu_obser
 
 ## 分段合并候选与诊断配置
 
-主配置及 `--execution-limits-config` 文件均接受下列选项。功能字段放在 `[execution_limits.path_merge]`，只读诊断放在 `[execution_limits.path_merge.diagnostics]`。CLI 在加载配置后覆盖指定字段，布尔参数接受显式 `true` 或 `false`。
+主配置及 `--path-merge-config` 文件均接受下列选项。功能字段放在 `[path_merge]`，只读诊断放在 `[path_merge.diagnostics]`。CLI 在加载配置后覆盖指定字段，布尔参数接受显式 `true` 或 `false`。
 
 | TOML 字段 | CLI 参数 | 默认值 | 用途 |
 | --- | --- | --- | --- |
-| `path_merge.defer_exit_check` | `--region-defer-exit-check=true/false` | `false` | 延迟区域出口检查 |
-| `path_merge.lazy_z3_scope` | `--region-lazy-z3-scope=true/false` | `false` | 延迟 Z3 条件作用域，仅在 defer 推演内生效，可能增加内存占用 |
-| `path_merge.witness_eval` | `--region-witness-eval=true/false` | `false` | 完整前提见证求值 |
+| `path_merge.defer_exit_check` | `--region-defer-exit-check=true/false` | `true` | 延迟区域出口检查 |
+| `path_merge.lazy_z3_scope` | `--region-lazy-z3-scope=true/false` | `true` | 延迟 Z3 条件作用域，仅在 defer 推演内生效，可能增加内存占用 |
+| `path_merge.witness_eval` | `--region-witness-eval=true/false` | `true` | 完整前提见证求值 |
 | `path_merge.diagnostics.witness_shadow` | `--region-witness-shadow=true/false` | `false` | 见证影子诊断 |
 | `path_merge.diagnostics.witness_local_shadow` | `--region-witness-local-shadow=true/false` | `false` | 局部见证补全影子诊断 |
 | `path_merge.diagnostics.bool_proof_profile` | `--region-bool-proof-profile=true/false` | `false` | 可选布尔证明资源统计 |
@@ -387,10 +388,10 @@ gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/platform/runners/nemu_obser
 | `path_merge.diagnostics.obligation_dump_dir` | `--obligation-dump-dir=<path>` | 未配置 | 断言义务诊断目录 |
 
 ```toml
-[execution_limits.path_merge]
-defer_exit_check = true
-witness_eval = true
-[execution_limits.path_merge.diagnostics]
+[path_merge]
+enabled = true
+strategy = "recursive"
+[path_merge.diagnostics]
 progress = false
 ```
 
@@ -402,7 +403,9 @@ isarch -A model.ir -C scenario.toml -T 32 --path-merging \
 
 位置数组通过 CLI 以逗号分隔，传空串可清空，例如 `--query-dump-sites=`。非布尔开关值、空导出目录、未知 TOML 字段、超过两个配对位置或缺少必需导出目录均报错。位置名称沿用诊断原有格式，不增加模型或函数特判。
 
-配置在架构初始化前确定，执行期间按进程冻结；同一进程再次初始化架构时只能传入相同选项。诊断仍遵循已有条数／轮次限制。延迟 Z3 作用域也默认关闭，不再读取 `ISLA_REGION_LAZY_Z3_SCOPE`。仅设置 `lazy_z3_scope=true` 而未开启 `defer_exit_check` 时静默无效；只有在 defer 推演内省去临时 push/pop，离开 defer 后的实际查询仍包含完整活动条件。
+延迟检查期间，原语的定义域检查失败时先核验活动路径和臂守卫。不可满足时只剪去当前臂；可达时保留原错误，未判定不视为不可达。
+
+配置在架构初始化前确定，执行期间按进程冻结；同一进程再次初始化架构时只能传入相同选项。诊断仍遵循已有条数／轮次限制。延迟 Z3 作用域默认开启，不再读取 `ISLA_REGION_LAZY_Z3_SCOPE`。仅设置 `lazy_z3_scope=true` 而未开启 `defer_exit_check` 时静默无效；只有在 defer 推演内省去临时 push/pop，离开 defer 后的实际查询仍包含完整活动条件。
 
 开启可能增加内存占用。历史 STORE 两分钟探针峰值约 10.4 GiB，关闭侧约 8.9 GiB；PMP=2 的有限两输入 judge 峰值约 68.8 GiB，62 GiB 上限不足，须为该类验证选择更高的内存上限。这些测量仅针对特定输入与探索窗口，不代表任意规模的内存保证，也不签全域等价或完整 DAG。
 
@@ -414,11 +417,7 @@ isarch -A model.ir -C scenario.toml -T 32 --path-merging \
 ```toml
 [execution_limits.solver]
 no_smt = true
-[execution_limits.path_merge]
-defer_exit_check = true
-lazy_z3_scope = true
-witness_eval = true
-[execution_limits.path_merge.diagnostics]
+[path_merge.diagnostics]
 progress = true
 ```
 
@@ -462,7 +461,7 @@ Sail 的 `assert(cond, msg)` 添加 `cond` 约束并忽略消息。条件恒假�
 
 ## 投影枚举与样本输出
 
-在 `[execution_limits.path_merge.enumeration]` 设置 `enabled=true` 后开始枚举。每个守卫类的 `class_cap` 与每条完成路径的 `path_cap` 缺省均不限，可显式设置正整数。达到上限且仍有可行解时记录截断。`sample_stride` 缺省为 1，显式大于 1 时按步长选择输出，计数仍包含已枚举的解。
+在 `[path_merge.enumeration]` 设置 `enabled=true` 后开始枚举。每个守卫类的 `class_cap` 与每条完成路径的 `path_cap` 缺省均不限，可显式设置正整数。达到上限且仍有可行解时记录截断。`sample_stride` 缺省为 1，显式大于 1 时按步长选择输出，计数仍包含已枚举的解。
 
 `mode="samples"` 为每组可行的守卫赋值和被测位投影输出一份具体见证。关闭枚举时，样本后端为每条完成路径输出一个代表，旧 `gen` 为每个可编码分支输出一个代表。judge 依据原路径约束逐条检查输入。省略 `--check-samples-limit` 时读取到 EOF。
 
@@ -485,7 +484,7 @@ Sail 的 `assert(cond, msg)` 添加 `cond` 约束并忽略消息。条件恒假�
 进入延后推演时，可由结构范围直接证明的整数窄化不产生义务。其余范围及构造子标签义务在有 SMT 时由根区域出口检查，只有反例为 UNSAT 才能提交区域。无 SMT 模式沿用义务登记，生成未认证候选。
 ## 配置布局与迁移
 
-`execution_limits` 只保留非合并的全局限制、输出过滤、配额和 judge 参数。路径合并全局参数放 `execution_limits.path_merge`，枚举配置放其 `enumeration` 子表，省略类、路径及字节上限即不限。局部规则统一放 `regions` 数组。
+`execution_limits` 只保留非合并的全局限制、输出过滤、配额和 judge 参数。路径合并全局参数放 `path_merge`，枚举配置放其 `enumeration` 子表，省略类、路径及字节上限即不限。合并规则 `merge_policy` 放在 `[[path_merge.regions]]`；三种额度规则放在 `[[execution_limits.regions]]`。两张表各自使用 `strict` 和 `ir_sha256` 校验 IR。`execution_limits.enabled=false` 不关闭合并。
 
 区域诊断记录实际区域深度分布和最大值，调用深度另计。
 
@@ -501,9 +500,9 @@ Sail 的 `assert(cond, msg)` 添加 `cond` 约束并忽略消息。条件恒假�
 源码坐标是 `file`、`start_line`、`start_column`、`end_line`、`end_column`。旧筛选范围会先清除预置的两类局部预算，然后应用同一配置里的局部覆盖；未知文件仍匹配不到位置。规则数组不能为空。
 
 ```toml
-[execution_limits.path_merge]
+[path_merge]
 enabled = true
-[execution_limits.path_merge.diagnostics]
+[path_merge.diagnostics]
 progress = false
 ```
 
@@ -514,13 +513,13 @@ progress = false
 max_forks_per_branch = 7
 ```
 
-旧 `path_merging`、`region_options`、`regions`、`branch_region_limits`、`region_fork_limits`、`merge_policy`、`merge_enumeration` 顶层字段已删除，出现即报错并提示新位置。没有兼容别名。历史归档配置仅适用于其原二进制；复用时先迁移配置，再按语义重新验证输入。
+旧 `path_merging`、`region_options`、`branch_region_limits`、`region_fork_limits`、`merge_policy`、`merge_enumeration` 顶层字段已删除，出现即报错并提示新位置。没有兼容别名。历史归档配置仅适用于其原二进制；复用时先迁移配置，再按语义重新验证输入。
 
 
 ### 平铺合并实验策略
 
-在 `[execution_limits.path_merge]` 中，`strategy = "recursive" | "flat"` 选择就绪片段的栈或 FIFO 队列。缺省为 `recursive`。两者共用区域准入、汇合、循环和出口检查。CLI 使用 `--merge-strategy` 覆盖此字段。
+在 `[path_merge]` 中，`strategy = "recursive" | "flat"` 选择就绪片段的栈或 FIFO 队列。缺省为 `recursive`。两者共用区域准入、汇合、循环和出口检查。CLI 使用 `--merge-strategy` 覆盖此字段。
 
 区域臂读取本臂最新的寄存器和变量值。两种策略均按寄存器与字段合并前态读足迹。
 
-旧 `[execution_limits]` 下的策略字段和旧 `region_options` 配置位置报错。
+嵌在 `[execution_limits]` 下的路径合并表、旧策略字段和旧 `region_options` 配置位置报错。

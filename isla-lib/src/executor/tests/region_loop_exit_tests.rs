@@ -44,7 +44,7 @@ fn loop_early_return_shares_the_tail_of_each_iteration() {
             program.clone(),
             &shared,
             5,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let values = (900..904)
@@ -95,7 +95,7 @@ fn scan_certifies_the_whole_exit_instead_of_each_iteration() {
             program.clone(),
             &shared,
             8,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let values = (900..908)
@@ -117,7 +117,7 @@ fn scan_certifies_the_whole_exit_instead_of_each_iteration() {
     let checks = crate::smt::test_query_count() - before;
     assert_eq!(on.len(), 1);
     equivalent_scalar_paths(&off, &on, 8);
-    assert_eq!(checks, 2, "八轮扫描的完整执行和结果采集只需两次原生查询");
+    assert_eq!(checks, 1, "八轮扫描的完整执行和结果采集只需一次原生查询");
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn pure_early_return_keeps_the_loop_read_outside_its_guard() {
             program.clone(),
             &shared,
             2,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 frame.regs_mut().assign(reg, Val::Bool(true), &shared);
@@ -195,7 +195,7 @@ fn counted_scan_discards_a_read_before_a_contradictory_exit() {
             program.clone(),
             &shared,
             1,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 frame.vars_mut().insert(unit, UVal::Init(Val::Unit));
@@ -215,12 +215,12 @@ fn region_loop_exit_keeps_register_writes_across_rounds() {
     let mut shared = empty_shared_state();
     let register = shared.symtab.intern("zloop_exit_state");
     shared.registers.insert(register, Ty::I128);
-    let limits = ExecutionLimits::default();
+    let limits = ExecutionOptions::default();
     let off = scan_paths_with_limits(&shared, 8, Some(register), limits.clone());
     assert_eq!(off.len(), 9);
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
         let mut on_limits = limits.clone().with_path_merging(true);
-        on_limits.merge_strategy = strategy;
+        on_limits.path_merge.merge_strategy = strategy;
         let on = scan_paths_with_limits(&shared, 8, Some(register), on_limits);
         assert_eq!(on.len(), 1, "同一循环的各轮返回必须到达同一出口");
         equivalent_scalar_paths(&off, &on, 8);
@@ -242,8 +242,8 @@ fn region_loop_exit_merges_early_returns_and_memory_reads() {
     let program = early_return_program(a, b, pick_a, pick_b);
     let memory = early_return_memory();
     let run = |merge, strategy| {
-        let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true);
+        limits.path_merge.merge_strategy = strategy;
         segment_paths(program.clone(), &shared, 4, limits, memory.clone(), |frame| {
             let input_value = |index: u32| match frame.vars()[&test_name(900 + index)] {
                 UVal::Init(ref value) => value.clone(),
@@ -406,8 +406,8 @@ fn region_loop_exit_nested_merges_returns_and_preserves_memory_events() {
             inner = name;
         }
         let run = |merge, strategy, fail| {
-            let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
-            limits.merge_strategy = strategy;
+            let mut limits = ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true);
+            limits.path_merge.merge_strategy = strategy;
             let program = wrapper(inner, Exp::Id(inputs[0]), 0, fail);
             segment_paths_with_solver(
                 program,
@@ -524,7 +524,7 @@ fn region_loop_exit_skips_shared_binding_tables() {
                 scan_program(round, choices, hit, 16, None),
                 &shared,
                 16,
-                ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+                ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
                 crate::memory::Memory::new(),
                 |frame| {
                     let values = (0..16)
@@ -595,8 +595,8 @@ fn region_loop_exit_keeps_original_members_until_exact_partition() {
             Instr::End,
         ];
         let run = |merge, strategy| {
-            let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
-            limits.merge_strategy = strategy;
+            let mut limits = ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true);
+            limits.path_merge.merge_strategy = strategy;
             segment_paths(program.clone(), &shared, 3, limits, crate::memory::Memory::new(), |frame| {
                 let inputs = (0..3)
                     .map(|i| match &frame.vars()[&test_name(900 + i)] {

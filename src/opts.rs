@@ -93,8 +93,27 @@ pub fn add_path_merge_flags(opts: &mut Options) {
     else {
         unreachable!("路径合并启用参数必须是一对开关")
     };
+    opts.optopt("", "path-merge-config", "用独立 TOML 整体替换 -C 的 [path_merge]，具体命令行参数优先", "<path>");
+    opts.optopt("", "execution-limits-config", "用独立 TOML 整体替换 -C 的 [execution_limits]", "<path>");
     opts.optflag("", enable, help);
     opts.optflag("", disable, disable_help);
+}
+
+pub fn apply_execution_files(matches: &Matches, config: &mut isla_lib::config::ExecutionConfig) -> Result<(), String> {
+    if let Some(path) = matches.opt_str("execution-limits-config") {
+        config.execution_limits = isla_lib::config::ExecutionLimitsConfig::from_file(path)?;
+    }
+    if let Some(path) = matches.opt_str("path-merge-config") {
+        config.path_merge = isla_lib::config::PathMergeConfig::from_file(path)?;
+    }
+    if config.execution_limits.strict || config.path_merge.strict {
+        let path = matches.opt_str("arch").expect("必须指定 IR 文件");
+        let contents = std::fs::read(path).map_err(|error| format!("无法读取 IR：{error}"))?;
+        let digest = format!("{:x}", Sha256::digest(&contents));
+        config.execution_limits.validate_ir_sha256(&digest)?;
+        config.path_merge.validate_ir_sha256(&digest)?;
+    }
+    Ok(())
 }
 
 pub fn path_merge_cli(matches: &getopts::Matches) -> Result<Option<bool>, &'static str> {

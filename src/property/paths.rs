@@ -24,7 +24,7 @@ use serde::Serialize;
 mod control_trace;
 
 pub fn add_options(opts: &mut getopts::Options) {
-    opts.optflag("", "path-merging", "启用区域路径合并，策略从 -C 读取");
+    crate::opts::add_path_merge_flags(opts);
     opts.optopt("", "expect-paths", "要求可满足的完成路径数恰好为指定值", "<N>");
     opts.optflag("", "print-paths", "打印完成路径数、守卫与返回值");
     opts.optopt("", "dump-paths", "将完成路径的守卫、返回值和合并记录数写入 JSON", "<文件>");
@@ -729,7 +729,7 @@ fn collect_path<'ir, B: BV>(
 mod tests {
     use super::*;
     use isla_lib::bitvector::b64::B64;
-    use isla_lib::executor::ExecutionLimits;
+    use isla_lib::executor::ExecutionOptions;
     use isla_lib::ir::{Def, Exp, IRTypeInfo, Instr, Loc, Symtab, Ty, RETURN};
 
     fn check_diamond_path_events(enabled: bool) {
@@ -768,7 +768,7 @@ mod tests {
             Vec::new(),
         );
         let (args, ret, instructions) = &shared.functions[&prop];
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let mut frame = LocalFrame::new(prop, args, ret, None, instructions);
         frame.enable_control_observation();
         let collected = PathResults {
