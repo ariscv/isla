@@ -70,12 +70,8 @@ impl<B: BV> Solver<'_, B> {
                 .filter_map(|part| {
                     let (app, kind) = rewrite::application(z3, part)?;
                     let inner = if kind == decl_kind::NOT { Z3_get_app_arg(z3, app, 0) } else { part };
-                    let (inner_app, inner_kind) = rewrite::application(z3, inner)?;
-                    let compound = [decl_kind::AND, decl_kind::OR, decl_kind::ITE];
-                    // 续接分支可用已发布的位向量不等式反证对应的等式。
-                    let bitvector_equality = inner_kind == decl_kind::EQ
-                        && Z3_get_sort_kind(z3, Z3_get_sort(z3, Z3_get_app_arg(z3, inner_app, 0))) == SortKind::BV;
-                    if !compound.contains(&inner_kind) && !bitvector_equality {
+                    let (_, inner_kind) = rewrite::application(z3, inner)?;
+                    if !matches!(inner_kind, decl_kind::AND | decl_kind::OR | decl_kind::ITE | decl_kind::EQ) {
                         return None;
                     }
                     let inner = witness_shadow::owned_ast(self.ctx, inner);
