@@ -618,6 +618,53 @@ fn bitwuzla_field_slice_reuses_only_matching_equalities_and_retracts_the_target(
     }
 }
 
+#[cfg(has_bitwuzla)]
+#[test]
+fn bitwuzla_input_trial_releases_definitions_and_never_refutes_the_original() {
+    if !query::tests::backend_child(
+        "smt::query_tests::bitwuzla_input_trial_releases_definitions_and_never_refutes_the_original",
+    ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    for (stale, reject) in [(false, false), (true, false), (false, true)] {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        flat_query_prefix(&mut solver, info);
+        let inputs: [Sym; 4] = std::array::from_fn(|_| solver.declare_bitvector(8, info));
+        let x = solver.declare_bitvector(8, info);
+        let y = solver.declare_bitvector(8, info);
+        let mut seed = vec![(x, ConstantValue::Bv64(8, 0)), (y, ConstantValue::Bv64(8, 1))];
+        solver.assert_eq(Var(y), Bvadd(Box::new(Var(x)), Box::new(smtlib::bits64(1, 8))));
+        for (i, &input) in inputs.iter().enumerate() {
+            solver.assert_eq(Extract(5, 2, Box::new(Var(input))), smtlib::bits64(i as u64, 4));
+            let value = if stale { 0 } else { (i as u64) << 2 };
+            seed.push((input, ConstantValue::Bv64(8, value)));
+        }
+        for pair in inputs.chunks_exact(2) {
+            solver.assert(Bvule(Box::new(Var(pair[0])), Box::new(Var(pair[1]))));
+        }
+        solver.remember_witness_inputs(&seed);
+        let new_x = Eq(Box::new(Var(x)), Box::new(smtlib::bits64(7, 8)));
+        let goal = solver.translate_exp(&new_x);
+        let original = if reject { goal.mk_not() } else { goal.clone() };
+        let result =
+            solver.flat_query(&[goal.z3_ast], 0, &[], Some(&original), info, query::FlatQueryMode::Complete).unwrap();
+        if stale || reject {
+            let Some(query::FlatQuery::Complete(q)) = result else {
+                panic!("加强试片失败后仍须保留完整查询")
+            };
+            assert!(!solver.has_stashed_model());
+            assert_eq!(q.check_lowered(SmtOperation::CheckSat, &[], info).unwrap(), Z3_L_TRUE);
+        } else {
+            assert!(matches!(result, Some(query::FlatQuery::VerifiedSat)));
+            assert_eq!(solver.cached_bool_value(&new_x).unwrap(), Some(true));
+            assert_eq!(Model::new(&solver).get_var(y).unwrap().unwrap_exp(), smtlib::bits64(8, 8));
+        }
+    }
+}
+
 #[test]
 fn field_slice_only_delivers_verified_models() {
     if !query::tests::backend_child("smt::query_tests::field_slice_only_delivers_verified_models") {

@@ -1442,6 +1442,30 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     if bitwuzla::exact_done() {
                         return Ok(None);
                     }
+                    // 相同用途的输入未必能取相同值。若已有见证能固定更多独立输入，
+                    // 允许保留各自的旧值，重新求解当前目标和所有依赖定义。
+                    #[cfg(has_bitwuzla)]
+                    if config.backend == Z3Backend::Bitwuzla && path_len < assumptions.len() {
+                        let mut targets = assumptions[path_len..].to_vec();
+                        targets.extend(original_target.map(|term| term.z3_ast));
+                        let locks = solver.input_witness_locks(&complete, &targets)?;
+                        if locks.len() > fields.len() && !bitwuzla::exact_done() {
+                            let query =
+                                unsafe { solver.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
+                            for eq in locks {
+                                if stopping() {
+                                    return Err(SmtError::ProgramStopped);
+                                }
+                                unsafe { Z3_solver_assert(ctx, query.z3_solver, eq.z3_ast) };
+                            }
+                            if verified_slice(solver, &query)? {
+                                return Ok(Some(FlatQuery::VerifiedSat));
+                            }
+                        }
+                        if bitwuzla::exact_done() {
+                            return Ok(None);
+                        }
+                    }
                     // 反证只读取原始前提及枚举编码的界，不能复用加强试片中的附加等式。
                     let original = unsafe {
                         let terms: Vec<_> = complete
