@@ -799,6 +799,14 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         self.remaining = budget;
     }
 
+    // 新候选的替换对和首个结果都放不下时，释放旧表以恢复本组断言间的共享。
+    // 只在候选边界换表。依赖索引仍借用原断言，上一组交付的结果各自持有引用。
+    pub(super) fn begin_candidate(&mut self, inputs: usize) {
+        if self.remaining <= inputs {
+            *self = Self::new(self.asts.ctx);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn retained_ast_count(&self) -> usize {
         self.asts.retained_count()

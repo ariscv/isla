@@ -1721,6 +1721,31 @@ fn subgraph_substitution_borrows_proof_roots_and_shared_children() {
 }
 
 #[test]
+fn predicate_candidates_share_subgraphs_after_the_previous_table_fills() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let anchor = solver.translate_exp(&Var(symbol));
+    let sum = anchor.mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 1));
+    let roots = [8, 9].map(|n| sum.mk_eq(&Ast::mk_bv_u64(&ctx, 8, n)));
+    let mut inputs = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+    let mut cache = rewrites::SubgraphRewrites::new(&ctx);
+    cache.set_remaining_budget(3);
+    let first = Ast::mk_bv_u64(&ctx, 8, 7);
+    let (previous, _) = cache.substitute(&roots[0], &[(anchor.z3_ast, first.z3_ast)], &mut inputs, true).unwrap();
+    let second = Ast::mk_bv_u64(&ctx, 8, 8);
+    let replacements = [(anchor.z3_ast, second.z3_ast)];
+    cache.begin_candidate(replacements.len());
+    SUBGRAPH_REBUILDS.set(0);
+    for root in &roots {
+        let (actual, _) = cache.substitute(root, &replacements, &mut inputs, true).unwrap();
+        assert_eq!(actual.z3_ast, root.substitute(&anchor, &second).unwrap().z3_ast);
+    }
+    assert_eq!(previous.z3_ast, roots[0].substitute(&anchor, &first).unwrap().z3_ast);
+    assert_eq!(SUBGRAPH_REBUILDS.get(), 3, "两个新根只需重建一次共享加法");
+}
+
+#[test]
 fn subgraph_substitution_returns_an_owned_ast_after_indexes_drop() {
     for budget in [None, Some(2)] {
         let ctx = Context::new(native_config());
