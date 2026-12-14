@@ -32,16 +32,16 @@ pub(super) fn pause_pc<'ir, B: BV>(
     {
         return None;
     }
-    let limits = state.execution_limits.as_ref().unwrap();
+    let limits = state.execution_options.as_ref().unwrap();
     // Force 点的出口是其策略的一部分，不在穿越暂停点时把它展开为普通片段。
     if region.nodes.iter().any(|pc| {
         matches!(frame.instrs[*pc], Instr::Jump(_, _, info)
-            if limits.merge_mode(frame.function_name, info, Some(mode)) == MergeMode::Force)
+            if limits.path_merge.merge_mode(frame.function_name, info, Some(mode)) == MergeMode::Force)
     }) {
         return None;
     }
     let summaries = shared.effect_summaries();
-    with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |regions| {
+    with_function_regions(frame, shared, summaries, limits.path_merge.region_loop_analysis, |regions| {
         regions
             .normal_continuation(frame.pc, limits.filter_model_exceptions.is_empty() && !limits.filter_match_failures)
     })
@@ -59,7 +59,7 @@ pub(super) fn crosses_pause<'ir, B: BV>(
         return false;
     }
     let summaries = shared.effect_summaries();
-    let loops = state.execution_limits.as_ref().unwrap().region_loop_analysis;
+    let loops = state.execution_options.as_ref().unwrap().path_merge.region_loop_analysis;
     region(frame, shared, summaries, loops).is_ok_and(|child| child.nodes.contains(&pause.pc))
 }
 

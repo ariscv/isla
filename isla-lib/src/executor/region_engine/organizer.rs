@@ -30,7 +30,7 @@ pub(in crate::executor) enum ReadyFragments<T> {
 
 impl<T> ReadyFragments<T> {
     pub(in crate::executor) fn new<B>(state: &TaskState<B>) -> Self {
-        match state.execution_limits.as_ref().map(|limits| limits.merge_strategy).unwrap_or_default() {
+        match state.execution_options.as_ref().map(|limits| limits.path_merge.merge_strategy).unwrap_or_default() {
             MergeStrategy::Recursive => Self::Stack(Vec::new(), state.reverse_region_ready),
             MergeStrategy::Flat => Self::Queue(VecDeque::new(), state.reverse_region_ready),
         }
@@ -99,14 +99,14 @@ impl<T> ReadyFragments<T> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
-    use crate::executor::ExecutionLimits;
+    use crate::executor::ExecutionOptions;
 
     #[test]
     fn organizers_choose_distinct_next_fragments_when_both_are_ready() {
         for (strategy, expected) in [(MergeStrategy::Recursive, 3), (MergeStrategy::Flat, 2)] {
-            let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_strategy = strategy;
-            let state = TaskState::<B64>::new().with_execution_limits(limits);
+            let mut limits = ExecutionOptions::default().with_path_merging(true);
+            limits.path_merge.merge_strategy = strategy;
+            let state = TaskState::<B64>::new().with_execution_options(limits);
             let mut ready = ReadyFragments::new(&state);
             ready.extend([1, 2].into_iter());
             assert_eq!(ready.pop(), Some(1));

@@ -15,8 +15,8 @@ pub(super) fn publish<'ir, 'task, B: BV>(
     }
     let prepared = prepare(&errors, solver);
     let parallel = scheduler.and_then(|scheduler| {
-        let limits = errors[0].state.execution_limits.as_ref()?;
-        (count > 1 && limits.can_schedule_slices()).then_some(())?;
+        let limits = errors[0].state.execution_options.as_ref()?;
+        (count > 1 && limits.path_merge.can_schedule_slices()).then_some(())?;
         let config = solver.arm_error_worker_config()?;
         let slots: Vec<_> = (1..count).map_while(|_| scheduler.threads.reserve()).collect();
         (!slots.is_empty()).then_some((slots, config))

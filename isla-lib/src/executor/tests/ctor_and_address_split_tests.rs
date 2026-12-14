@@ -28,7 +28,7 @@ fn 构造子合并后必须保留错误标签解包的失败路径() {
                 Instr::Copy(Loc::Id(RETURN), Exp::Unwrap(tag_a, Box::new(Exp::Id(value))), info()),
                 Instr::End,
             ],
-            ExecutionLimits::default().with_path_merging(enabled),
+            ExecutionOptions::default().with_path_merging(enabled),
             shared,
             RegisterBindings::new(),
             lets,
@@ -67,7 +67,7 @@ fn 重复寄存器引用的符号写索引必须保留全部写入() {
         ]);
         frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(17, 8))));
         frame.lets_mut().insert(refs, UVal::Init(Val::Vector(vec![Val::Ref(reg), Val::Ref(reg)])));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new(Vec::new());
         start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, mut solver, out| {
             let Ok((Run::Finished(_), frame)) = result else { panic!("合法寄存器写入必须完成") };
@@ -271,7 +271,9 @@ fn 宽位单态化必须保留与窄候选相关的全部模型() {
         let mut frame = LocalFrame::new(test_name(25), &[], &Ty::Unit, None, Box::leak(instrs.into_boxed_slice()));
         frame.vars_mut().insert(x, UVal::Init(Val::Symbolic(source)));
         frame.vars_mut().insert(y, UVal::Init(Val::Symbolic(extended)));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(3));
+        let state = TaskState::new().with_execution_options(
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(3)),
+        );
         let out = Arc::new(Mutex::new(BTreeSet::new()));
         let task = frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver));
         drop(frame);

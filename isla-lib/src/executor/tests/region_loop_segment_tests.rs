@@ -5,7 +5,7 @@ pub(super) fn segment_paths(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
     inputs: usize,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>),
 ) -> Vec<Path> {
@@ -16,7 +16,7 @@ pub(super) fn segment_paths_with_solver(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
     inputs: usize,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>, &mut Solver<B64>),
     observe: impl Fn(&LocalFrame<'static, B64>, &mut Path) + Sync + 'static,
@@ -35,7 +35,7 @@ pub(super) fn segment_paths_with_solver(
         frame.vars_mut().insert(test_name(900 + index as u32), UVal::Init(Val::Symbolic(symbol)));
     }
     configure(&mut frame, &mut solver);
-    let state = TaskState::new().with_execution_limits(limits);
+    let state = TaskState::new().with_execution_options(limits);
     let output = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -121,14 +121,14 @@ pub(super) fn scan_program(
     code
 }
 fn scan_paths(shared: &SharedState<'static, B64>, n: usize, merge: bool, reg: Option<Name>) -> Vec<Path> {
-    scan_paths_with_limits(shared, n, reg, ExecutionLimits::default().with_path_merging(merge))
+    scan_paths_with_limits(shared, n, reg, ExecutionOptions::default().with_path_merging(merge))
 }
 
 pub(super) fn scan_paths_with_limits(
     shared: &SharedState<'static, B64>,
     n: usize,
     reg: Option<Name>,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
 ) -> Vec<Path> {
     let counter = test_name(1800);
     let choices = test_name(1801);
@@ -289,7 +289,7 @@ fn loop_can_skip_the_update_and_still_exit_normally() {
         Instr::End,
     ];
     let execute = |merge| {
-        let limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
+        let limits = ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(merge);
         segment_paths_with_solver(
             program.clone(),
             &shared,
@@ -374,7 +374,7 @@ fn finite_controls_match_unfolding_through_aliases_and_register_selection() {
     // 寄存器组由初始化器通过已有全局引用向量提供。
     shared.register_banks.insert(bank, 2);
     let execute = |merge| {
-        let limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
+        let limits = ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(merge);
         segment_paths_with_solver(
             program.clone(),
             &shared,
@@ -503,7 +503,7 @@ fn scalar_produced_loop_and_strided_recursion_match_unfolding() {
         Instr::End,
     ];
     let execute = |merge| {
-        let limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
+        let limits = ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(merge);
         segment_paths_with_solver(
             program.clone(),
             &shared,
@@ -574,7 +574,7 @@ fn loop_segment_multiple_real_ends_use_virtual_exit_body() {
             program.clone(),
             &shared,
             n,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -602,8 +602,8 @@ fn loop_segment_register_state_and_continue_guard_are_exact() {
     shared.registers.insert(reg, Ty::I128);
     let off = scan_paths(&shared, 8, false, Some(reg));
     let counts = [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat].map(|strategy| {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_strategy = strategy;
         let on = scan_paths_with_limits(&shared, 8, Some(reg), limits);
         equivalent_scalar_paths(&off, &on, 8);
         equivalent_register_paths(&off, &on, 8);
@@ -630,7 +630,7 @@ fn loop_early_return_keeps_read_only_register_guard() {
             program.clone(),
             &shared,
             n + 1,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -676,7 +676,7 @@ fn loop_incompatible_exits_preserve_disjoint_guards() {
             program.clone(),
             &shared,
             n,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -767,7 +767,7 @@ fn loop_segment_discards_dead_preexisting_locals_at_function_exit_body() {
             program.clone(),
             &shared,
             n,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -894,7 +894,7 @@ fn check_loop_history_behind_shared_prefix() {
             scan_program(counter, choices, choice, n, None),
             &shared,
             n,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -962,7 +962,7 @@ fn loop_iteration_frontiers_nested_call_preserves_complete_relation_body() {
             program.clone(),
             &shared,
             n + 1,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -993,7 +993,7 @@ fn loop_iteration_frontiers_merge_concrete_tail() {
             scan_program(counter, choices, choice, n, None),
             &shared,
             1,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |frame| {
                 let UVal::Init(value) = frame.vars()[&test_name(900)].clone() else { unreachable!() };

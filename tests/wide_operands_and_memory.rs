@@ -158,7 +158,7 @@ fn seq_wrapped_access_must_not_touch_excluded_byte() {
 #[test]
 fn seq_constrained_diamond_must_preserve_values() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    use isla_lib::executor::{start_single, ExecutionLimits, RegionRecordOutcome, Run, TaskId, TaskState};
+    use isla_lib::executor::{start_single, ExecutionOptions, RegionRecordOutcome, Run, TaskId, TaskState};
     use isla_lib::ir::{regions::RegionPoint, Exp as IRExp, IRTypeInfo, Loc, SharedState, Symtab, UVal, RETURN};
     use std::{collections::HashSet, sync::Mutex};
     let defs = &[];
@@ -216,7 +216,7 @@ fn seq_constrained_diamond_must_preserve_values() {
             ));
         }
         install_seq_memory(frame.memory_mut(), 64, &mut solver);
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new((0, Vec::new(), [0; 2]));
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, isla_lib::smt::checkpoint(&mut solver)),
@@ -375,7 +375,7 @@ impl isla_lib::memory::CustomRegion<B64> for DiamondWriteDevice {
 #[test]
 fn seq_custom_diamond_write_must_reach_device() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    use isla_lib::executor::{start_single, ExecutionLimits, Run, TaskId, TaskState};
+    use isla_lib::executor::{start_single, ExecutionOptions, Run, TaskId, TaskState};
     use isla_lib::ir::{Exp as IRExp, IRTypeInfo, Loc, SharedState, Symtab, RETURN};
     use std::{collections::HashSet, sync::Mutex};
     let defs = &[];
@@ -424,7 +424,7 @@ fn seq_custom_diamond_write_must_reach_device() {
         let mut frame = LocalFrame::new(function, &[], &Ty::Bits(8), None, &instrs);
         frame.memory_mut().add_region(Region::Custom(0x1000..0x1002, Box::new(DiamondWriteDevice { value: 0 })));
         install_seq_memory(frame.memory_mut(), 64, &mut solver);
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, isla_lib::smt::checkpoint(&mut solver)),

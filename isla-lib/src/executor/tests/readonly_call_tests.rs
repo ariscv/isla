@@ -525,7 +525,7 @@ fn memo_reexecutes_a_remote_arm_that_reads_an_untraced_register() {
     let mut solver = Solver::<B64>::new(&ctx);
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
     let mut regs = RegisterBindings::new();
-    let mut state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let mut state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let (claimed, ready) = std::sync::mpsc::channel();
     let ready = Mutex::new(ready);
     let imported = Arc::new(AtomicUsize::new(0));

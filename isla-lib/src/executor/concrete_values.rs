@@ -219,8 +219,8 @@ pub(super) fn retry<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         SpeculativeRejectReason::RetryOperand,
         RejectionDetail::RetryOperand(RetryOperandKind::GuardedValue),
     )?;
-    let decision = match state.execution_limits.as_ref() {
-        Some(limits) => ExecutionLimitHandler::new(limits).on_monomorphize_fork_at(
+    let decision = match state.execution_options.as_ref() {
+        Some(limits) => ExecutionLimitHandler::new(&limits.limits).on_monomorphize_fork_at(
             cost::make_mut(&mut frame.execution_limit_state),
             frame.function_name,
             frame.pc,

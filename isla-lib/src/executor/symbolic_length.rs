@@ -877,8 +877,8 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         SpeculativeRejectReason::RetryOperand,
         RejectionDetail::RetryOperand(operand),
     )?;
-    let decision = match task_state.execution_limits.as_ref() {
-        Some(limits) => ExecutionLimitHandler::new(limits).on_monomorphize_fork_at(
+    let decision = match task_state.execution_options.as_ref() {
+        Some(limits) => ExecutionLimitHandler::new(&limits.limits).on_monomorphize_fork_at(
             Arc::make_mut(&mut frame.execution_limit_state),
             frame.function_name,
             frame.pc,
@@ -951,6 +951,11 @@ mod tests {
 
     #[test]
     fn enumeration_counts_checks_across_savepoint_rollback() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::enumeration_counts_checks_across_savepoint_rollback"))
+        {
+            return;
+        }
+        crate::config::RegionOptions { witness_eval: false, ..Default::default() }.configure();
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         crate::smt::reset_path_smt_stats();
         let context = Context::new(Config::new());

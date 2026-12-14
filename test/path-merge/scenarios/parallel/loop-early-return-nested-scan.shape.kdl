@@ -281,142 +281,6 @@ mode merged {
                 arm "(or (= in_mode #b10) (= in_mode #b11))" {
                     fork choose-partial at="scan_loop:52" {
                         arm "(= in_mode #b10)" {
-                            fork choose-perm-b1 at="scan_loop:51" {
-                                arm "(= in_perm #b0)"
-                                arm "(= in_perm #b1)"
-                            }
-                            join scan-loop-join-end at="scan_loop:end"
-                            ret scan-loop-ret-2 at="scan_loop:#2"
-                        }
-                        arm "(= in_mode #b11)" {
-                            ret scan-loop-ret-1 at="scan_loop:#1"
-                        }
-                    }
-                }
-            }
-        }
-        group "(and (= in_outer #b1) (= in_mode #b10))" "(and (= in_outer #b1) (= in_mode #b11))"
-    }
-    fork choose-matches at="scan_loop:50" {
-        arm "(= in_mode #b10)" {
-            fork choose-perm-b1 at="scan_loop:51" {
-                arm "(= in_perm #b0)"
-                arm "(= in_perm #b1)"
-            }
-            join scan-loop-join-end at="scan_loop:end"
-            ret scan-loop-ret-2 at="scan_loop:#2"
-        }
-        arm "(= in_mode #b11)" {
-            fork choose-perm-b1-2 at="scan_loop:55" {
-                arm "(= in_perm #b0)"
-                arm "(= in_perm #b1)"
-            }
-        }
-    }
-    join scan-loop-join-end at="scan_loop:end" {
-        group "(and (= in_outer #b0) (= in_mode #b00))" "(and (= in_outer #b0) (= in_mode #b01))" "(and (= in_outer #b0) (= in_mode #b10))" "(and (= in_outer #b0) (= in_mode #b11))"
-        group "(and (= in_outer #b1) (= in_mode #b00))" "(and (= in_outer #b1) (= in_mode #b01))" "(and (= in_outer #b1) (= in_mode #b10))" "(and (= in_outer #b1) (and (= in_mode #b11) (= in_perm #b0)))" "(and (= in_outer #b1) (and (= in_mode #b11) (= in_perm #b1)))"
-    }
-    join resume-probe-after-scan-v at="prop:63"
-    leaf done at="prop:end" kind="normal" {
-        guard "true"
-        return "true"
-        reg out_r "(ite (and (= in_mode #b00) (= in_perm #b0)) #xf0 (ite (and (= in_outer #b0) (and (= in_mode #b00) (= in_perm #b1))) #x10 (ite (and (= in_mode #b01) (= in_perm #b0)) #xf1 (ite (or (and (= in_outer #b0) (and (= in_mode #b01) (= in_perm #b1))) (and (= in_outer #b1) (and (= in_mode #b00) (= in_perm #b1)))) #x11 (ite (and (= in_mode #b10) (= in_perm #b0)) #xf2 (ite (or (and (= in_outer #b0) (and (= in_mode #b10) (= in_perm #b1))) (and (= in_outer #b1) (and (= in_mode #b01) (= in_perm #b1)))) #x12 (ite (and (= in_outer #b0) (= in_mode #b11)) #xe0 (ite (and (= in_outer #b1) (and (= in_mode #b10) (= in_perm #b1))) #x13 (ite (and (= in_outer #b1) (and (= in_mode #b11) (= in_perm #b0))) #xff #x01)))))))))"
-    }
-}
-
-mode merged profile="long" {
-    fork choose-v-outer at="prop:62" {
-        arm "(= in_outer #b0)" {
-            fork choose-mode-i at="scan_entry:44" {
-                arm "(= in_mode #b11)"
-                arm "(or (= in_mode #b00) (= in_mode #b01) (= in_mode #b10))"
-            }
-        }
-        arm "(= in_outer #b1)" {
-            fork choose-mode-i at="scan_entry:44" {
-                arm "(= in_mode #b11)"
-                arm "(or (= in_mode #b00) (= in_mode #b01) (= in_mode #b10))"
-            }
-        }
-    }
-    join resume-mode-i at="scan_entry:44" {
-        group "(and (= in_outer #b0) (= in_mode #b11))" "(and (= in_outer #b0) (or (= in_mode #b00) (= in_mode #b01) (= in_mode #b10)))"
-        group "(and (= in_outer #b1) (= in_mode #b11))" "(and (= in_outer #b1) (or (= in_mode #b00) (= in_mode #b01) (= in_mode #b10)))" {
-            fork choose-matches at="scan_loop:50" {
-                arm "(= in_mode #b00)" {
-                    fork choose-perm-b1 at="scan_loop:51" {
-                        arm "(= in_perm #b0)"
-                        arm "(= in_perm #b1)"
-                    }
-                    join scan-loop-join-end at="scan_loop:end"
-                    ret scan-loop-ret-2 at="scan_loop:#2"
-                }
-                arm "(or (= in_mode #b01) (= in_mode #b10) (= in_mode #b11))" {
-                    fork choose-mode-i at="scan_entry:44" {
-                        arm "(= in_mode #b11)"
-                        arm "(or (= in_mode #b01) (= in_mode #b10))"
-                    }
-                }
-            }
-        }
-    }
-    join resume-mode-i at="scan_entry:44" {
-        group "(= in_outer #b0)" {
-            fork choose-matches at="scan_loop:50" {
-                arm "(= in_mode #b00)" {
-                    fork choose-perm-b1 at="scan_loop:51" {
-                        arm "(= in_perm #b0)"
-                        arm "(= in_perm #b1)"
-                    }
-                    join scan-loop-join-end at="scan_loop:end"
-                    ret scan-loop-ret-2 at="scan_loop:#2"
-                }
-                arm "(or (= in_mode #b01) (= in_mode #b10) (= in_mode #b11))" {
-                    fork choose-mode-i at="scan_entry:44" {
-                        arm "(= in_mode #b11)"
-                        arm "(or (= in_mode #b01) (= in_mode #b10))"
-                    }
-                }
-            }
-        }
-        group "(and (= in_outer #b1) (= in_mode #b11))" "(and (= in_outer #b1) (or (= in_mode #b01) (= in_mode #b10)))"
-    }
-    join resume-mode-i at="scan_entry:44" {
-        group "(= in_outer #b1)" {
-            fork choose-matches at="scan_loop:50" {
-                arm "(= in_mode #b01)" {
-                    fork choose-perm-b1 at="scan_loop:51" {
-                        arm "(= in_perm #b0)"
-                        arm "(= in_perm #b1)"
-                    }
-                    join scan-loop-join-end at="scan_loop:end"
-                    ret scan-loop-ret-2 at="scan_loop:#2"
-                }
-                arm "(or (= in_mode #b10) (= in_mode #b11))" {
-                    fork choose-mode-i at="scan_entry:44" {
-                        arm "(= in_mode #b10)"
-                        arm "(= in_mode #b11)"
-                    }
-                }
-            }
-        }
-        group "(and (= in_outer #b0) (= in_mode #b11))" "(and (= in_outer #b0) (or (= in_mode #b01) (= in_mode #b10)))"
-    }
-    join resume-mode-i at="scan_entry:44" {
-        group "(= in_outer #b0)" {
-            fork choose-matches at="scan_loop:50" {
-                arm "(= in_mode #b01)" {
-                    fork choose-perm-b1 at="scan_loop:51" {
-                        arm "(= in_perm #b0)"
-                        arm "(= in_perm #b1)"
-                    }
-                    join scan-loop-join-end at="scan_loop:end"
-                    ret scan-loop-ret-2 at="scan_loop:#2"
-                }
-                arm "(or (= in_mode #b10) (= in_mode #b11))" {
-                    fork choose-partial at="scan_loop:52" {
-                        arm "(= in_mode #b10)" {
                             fork choose-mode-i at="scan_entry:44" {
                                 arm "false"
                                 arm "true"
@@ -433,22 +297,12 @@ mode merged profile="long" {
     }
     join resume-mode-i at="scan_entry:44" {
         group "(= in_outer #b0)" "false" {
-            fork choose-matches at="scan_loop:50" {
-                arm "false" {
-                    fork choose-perm-b1-2 at="scan_loop:55" {
-                        arm "false"
-                        arm "false"
-                    }
-                }
-                arm "true" {
-                    fork choose-perm-b1 at="scan_loop:51" {
-                        arm "(= in_perm #b0)"
-                        arm "(= in_perm #b1)"
-                    }
-                    join scan-loop-join-end at="scan_loop:end"
-                    ret scan-loop-ret-2 at="scan_loop:#2"
-                }
+            fork choose-perm-b1 at="scan_loop:51" {
+                arm "(= in_perm #b0)"
+                arm "(= in_perm #b1)"
             }
+            join scan-loop-join-end at="scan_loop:end"
+            ret scan-loop-ret-2 at="scan_loop:#2"
         }
         group "(= in_outer #b1)" {
             fork choose-matches at="scan_loop:50" {
@@ -470,7 +324,7 @@ mode merged profile="long" {
         }
     }
     join scan-loop-join-end at="scan_loop:end" {
-        group "(and (= in_outer #b0) (= in_mode #b00))" "(and (= in_outer #b0) (= in_mode #b01))" "(and (= in_outer #b0) (= in_mode #b10))" "(and (= in_outer #b0) (= in_mode #b11))" "false" "false"
+        group "(and (= in_outer #b0) (= in_mode #b00))" "(and (= in_outer #b0) (= in_mode #b01))" "(and (= in_outer #b0) (= in_mode #b10))" "(and (= in_outer #b0) (= in_mode #b11))"
         group "(and (= in_outer #b1) (= in_mode #b00))" "(and (= in_outer #b1) (= in_mode #b01))" "(and (= in_outer #b1) (= in_mode #b10))" "(and (= in_outer #b1) (and (= in_mode #b11) (= in_perm #b0)))" "(and (= in_outer #b1) (and (= in_mode #b11) (= in_perm #b1)))"
     }
     join resume-probe-after-scan-v at="prop:63"

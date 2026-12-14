@@ -240,7 +240,7 @@ pub fn run<B: BV>(
     threads: usize,
     exploration_seconds: f64,
     mut cache: crate::isarch::path_cache::Run<B>,
-    execution_limits: &isla_lib::executor::ExecutionLimits,
+    execution_options: &isla_lib::executor::ExecutionOptions,
     witness_seed: Option<u64>,
 ) -> Result<(), String> {
     assert!(!paths.is_empty(), "fuzz 没有完成路径");
@@ -266,15 +266,16 @@ pub fn run<B: BV>(
                 format: isla_lib::config::SampleOutputFormat::V1Jsonl,
                 path: temporary_path.clone(),
             }]);
-        let mut limits = execution_limits.clone();
-        limits.merge_enumeration.enabled = true;
-        limits.merge_enumeration.mode = isla_lib::config::MergeEnumerationMode::Samples;
-        limits.merge_enumeration.class_cap = Some(1);
-        limits.merge_enumeration.bounded_class_dfs = true;
-        limits.merge_enumeration.path_cap = None;
-        limits.merge_enumeration.sample_stride = 1;
-        limits.merge_enumeration.enumeration_threads = limits.merge_enumeration.enumeration_threads.min(threads);
-        limits.merge_enumeration.max_output_bytes = None;
+        let mut limits = execution_options.clone();
+        limits.path_merge.merge_enumeration.enabled = true;
+        limits.path_merge.merge_enumeration.mode = isla_lib::config::MergeEnumerationMode::Samples;
+        limits.path_merge.merge_enumeration.class_cap = Some(1);
+        limits.path_merge.merge_enumeration.bounded_class_dfs = true;
+        limits.path_merge.merge_enumeration.path_cap = None;
+        limits.path_merge.merge_enumeration.sample_stride = 1;
+        limits.path_merge.merge_enumeration.enumeration_threads =
+            limits.path_merge.merge_enumeration.enumeration_threads.min(threads);
+        limits.path_merge.merge_enumeration.max_output_bytes = None;
         let context = Context::new(Config::new());
         let mut enumerations = Vec::new();
         let mut exported = 0;
@@ -295,7 +296,7 @@ pub fn run<B: BV>(
                     break;
                 }
                 let remaining_paths = remaining_tier_paths(position, normal_count, ordered.len());
-                limits.merge_enumeration.path_cap = Some(per_path_class_limit(remaining, remaining_paths));
+                limits.path_merge.merge_enumeration.path_cap = Some(per_path_class_limit(remaining, remaining_paths));
             }
             let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
             let enumeration = match crate::isarch::samples::export_cached_path(

@@ -113,9 +113,9 @@ def config(scene):
         text += "\n[const_primops]\n" + "".join(
             f"{json.dumps(k)} = {json.dumps(v)}\n" for k, v in scene["const_primops"].items())
     options = dict(scene.get("path_merge", {}))
-    text += "\n[execution_limits.path_merge]\n" + "".join(
+    text += "\n[path_merge]\n" + "".join(
         f"{k} = {json.dumps(v)}\n" for k, v in options.items())
-    return text + '\n[execution_limits.path_merge.enumeration]\nenabled = true\nmode = "bound"\n'
+    return text + '\n[path_merge.enumeration]\nenabled = true\nmode = "bound"\n'
 
 
 def command(argv, cwd, seconds, log):
@@ -215,18 +215,21 @@ def check_pmp(case, args):
             raise Unsupported("缺少冻结的 RISC-V 输入，请通过 --frozen 指定目录")
         base = (frozen / "load.toml").read_text(encoding="utf-8")
         if args.frozen is None:
-            # 内置冻结输入中的合并表属于历史版本。模型和诊断继续使用原配置。
-            model_config, region_config = base.split("\n[execution_limits.path_merge]\n", 1)
-            diagnostics = "[execution_limits.path_merge.diagnostics]"
-            _, diagnostic_config = region_config.split(diagnostics, 1)
-            long_profile = (ROOT / "test/path-merge/long.toml").read_text(encoding="utf-8")
-            base = f"{model_config}\n\n{long_profile}{diagnostics}{diagnostic_config}"
+            model_config, archived = base.split("\n[execution_limits.", 1)
+            if archived.count("\n[") != 1 or "\n[execution_limits." not in archived:
+                raise ValueError("内置冻结输入末尾必须恰有两张归档表")
+            base = model_config + """
+[path_merge.diagnostics]
+progress = true
+probe_round_cost = true
+probe_query_timings = true
+"""
         constraints = ["= ((_ extract 17 17) mstatus.bits) #b0", "= ((_ extract 2 0) x1) #b000"]
         constraints.extend(f"= ((_ extract 4 3) pmpcfg_n[{index}].bits) #b00" for index in range(entries, 16))
         text = base.replace('sys_pmp_count = "64 : %i64"', 'sys_pmp_count = "16 : %i64"')
         text = text.replace('allowed = ["Machine", "Supervisor", "User"]', 'allowed = ["Machine"]')
         text = text.replace("initial = [\n", "initial = [\n" + "".join(f"    {json.dumps(c)},\n" for c in constraints), 1)
-        text += ('\n[execution_limits.path_merge.enumeration]\nenabled = true\nmode = "count"\n'
+        text += ('\n[path_merge.enumeration]\nenabled = true\nmode = "count"\n'
                  'class_cap = 1\n')
         timeout = max(300, args.timeout)
         output = run(directory, args, (frozen / "rv64d.ir").resolve(), text, "LOAD", timeout + 30,

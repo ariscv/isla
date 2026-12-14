@@ -86,7 +86,9 @@ fn 宽位单态化必须完整枚举候选并维持检查点约束() {
             let mut frame =
                 LocalFrame::new(test_name(25), &[], &Ty::AnyBits, None, Box::leak(instrs.into_boxed_slice()));
             frame.vars_mut().insert(x, UVal::Init(Val::Symbolic(source)));
-            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(2));
+            let state = TaskState::new().with_execution_options(
+                ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(2)),
+            );
             let out = Mutex::new(Vec::new());
             start_single(
                 frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -162,7 +164,7 @@ fn 菱形长度边界与循环后继不能丢失可行路径() {
                 Instr::End,
             ]);
             let frame = make_frame(instrs);
-            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+            let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
             let out = Mutex::new(Vec::new());
             start_single(
                 frame.task(TaskId::fresh(), &state),
@@ -248,7 +250,7 @@ fn 高位非零的宽地址不能因合并改变内存分派() {
                     frame.memory_mut().add_concrete_region(0x1000..0x1002, HashMap::from([(0x1000, 1), (0x1001, 2)]));
                 }
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),
@@ -326,7 +328,7 @@ fn 合并写事件必须与普通赋值的过滤规则一致() {
                 Instr::End,
             ]);
             frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(false)));
-            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+            let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
             let out = Mutex::new(Vec::new());
             start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
                 assert!(matches!(result, Ok((Run::Finished(_), _))));
@@ -390,7 +392,7 @@ fn 符号访存长度拆分必须覆盖每一个合法地址() {
             ]);
             frame.memory_mut().add_symbolic_code_region(0..8);
             frame.memory_mut().add_excluded_region(8..16);
-            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+            let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
             let out = Mutex::new((BTreeSet::new(), Vec::new()));
             start_single(
                 frame.task(TaskId::fresh(), &state),

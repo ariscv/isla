@@ -291,11 +291,12 @@ impl<B: BV> AccessLog<B> {
         accessor: Vec<Accessor>,
         value: &Val<B>,
         traced: bool,
+        selection: Option<smtlib::Exp<Sym>>,
         solver: &mut Solver<B>,
     ) -> Result<(), ExecError> {
         let cost_scope = cost::Scope::enter(cost::Category::StateMerge);
         let _ = &cost_scope;
-        let footprint = self.read_footprint(reg, &accessor, None);
+        let footprint = self.read_footprint(reg, &accessor, selection.as_ref());
         if footprint.is_none() && !traced {
             return Ok(());
         }
@@ -304,7 +305,12 @@ impl<B: BV> AccessLog<B> {
         if traced {
             crate::primop_util::materialize_overlays(&mut observed, solver, self.location)?;
             let occurrence = self.read_occurrences.next(reg, &accessor);
-            solver.add_region_register_read(Event::ReadReg(reg, accessor.clone(), observed.clone()), occurrence);
+            let event = Event::ReadReg(reg, accessor.clone(), observed.clone());
+            if selection.is_some() {
+                solver.replay_region_register_read(event, selection, occurrence);
+            } else {
+                solver.add_region_register_read(event, occurrence);
+            }
         }
         if let Some(guard) = footprint {
             self.initial_registers.entry(reg).or_insert_with(|| value.clone());
@@ -465,13 +471,13 @@ pub(super) fn feasible<B: BV>(
 }
 
 /// 两侧查询共用同一内层拒绝处理。None 表示已把两个片段交回父组织者。
-pub(super) fn branch_feasibility<B: BV>(
+pub(super) fn branch_feasibility<'ir, B: BV>(
     condition: Sym,
     target: usize,
     consumes_comparison: bool,
-    frame: &mut LocalFrame<B>,
+    frame: &mut LocalFrame<'ir, B>,
     state: &TaskState<B>,
-    shared: &SharedState<B>,
+    shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Option<(bool, bool)>, ExecError> {
@@ -480,7 +486,15 @@ pub(super) fn branch_feasibility<B: BV>(
     let no = smtlib::Exp::Not(Box::new(yes.clone()));
     // 在查询任一侧前记住完整前缀见证的极性，另一侧的查询可能替换该见证。
     let witnessed = if consumes_comparison { solver.cached_bool_value(&yes)? } else { None };
-    let tracks_policy_forks = state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks);
+    let tracks_policy_forks =
+        state.execution_options.as_ref().is_some_and(|options| options.limits.tracks_policy_forks());
+    let check_loop_progress = solver.region_queries_deferred()
+        && frame.region_execution.as_ref().is_some_and(|execution| {
+            execution.region.has_back_edge
+                && execution.entry_depth == frame.backtrace.len()
+                && execution.region.branch_pc == frame.pc
+                && !loop_control::bounded_scan(frame, &execution.region, shared, solver)
+        });
     let mut sides = [false; 2];
     for (side, (polarity, guard)) in sides.iter_mut().zip([(true, &yes), (false, &no)]) {
         if witnessed == Some(polarity) {
@@ -490,7 +504,7 @@ pub(super) fn branch_feasibility<B: BV>(
         if consumes_comparison && witnessed.is_none() && solver.refutes_comparison_guard(guard) {
             continue;
         }
-        let feasible = if tracks_policy_forks && frame.region_execution.is_some() {
+        let feasible = if check_loop_progress || (tracks_policy_forks && frame.region_execution.is_some()) {
             solver.with_region_resume_queries(|solver| feasible(frame, solver, guard, info, shared))
         } else {
             feasible(frame, solver, guard, info, shared)
@@ -549,7 +563,7 @@ pub(super) fn record_read<B: BV>(
     let cost_scope = cost::Scope::enter(cost::Category::StateMerge);
     let _ = &cost_scope;
     match &mut state.speculative_access {
-        Some(log) => log.record_read(reg, accessor, value, true, solver),
+        Some(log) => log.record_read(reg, accessor, value, true, None, solver),
         None => {
             solver.add_event(Event::ReadReg(reg, accessor, value.clone()));
             Ok(())
@@ -572,9 +586,9 @@ pub(super) fn record_write<B: BV>(state: &mut LocalState<B>, id: Name, register:
 pub(super) fn policy<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) -> MergeMode {
     let inherited = frame.region_execution.as_ref().map(|region| region.mode);
     let mode = state
-        .execution_limits
+        .execution_options
         .as_ref()
-        .map_or(MergeMode::Off, |limits| limits.merge_mode(frame.function_name, info, inherited));
+        .map_or(MergeMode::Off, |limits| limits.path_merge.merge_mode(frame.function_name, info, inherited));
     if frame.region_replay.is_some() && mode == MergeMode::Adaptive {
         MergeMode::Off
     } else {
@@ -654,7 +668,7 @@ pub(super) fn preflight<B: BV>(
     let summaries = shared.effect_summaries();
     if let Instr::Call(_, _, callee, _, _) = &frame.instrs[frame.pc] {
         if summaries.get(callee).is_some_and(|summary| summary.non_returning) {
-            let limits = state.execution_limits.as_ref().unwrap();
+            let limits = state.execution_options.as_ref().unwrap();
             // 只有所有终止路径都到达已配置过滤的出口，才允许推演执行这个调用。
             if (limits.filter_model_exceptions.is_empty() && !limits.filter_match_failures)
                 || !state
@@ -780,7 +794,7 @@ fn unrestricted_adaptive<B: BV>(state: &TaskState<B>, mode: MergeMode) -> bool {
     if mode != MergeMode::Adaptive {
         return false;
     }
-    state.execution_limits.as_ref().is_some_and(|limits| !limits.has_control_flow_budget())
+    state.execution_options.as_ref().is_some_and(|limits| !limits.limits.has_control_flow_budget())
 }
 
 /// 用父组织者运行普通分支时，不能绕过使用普通 fork 计数的配置。
@@ -801,9 +815,9 @@ pub(super) fn comparison_consumer<'ir, B: BV>(
     info: SourceLoc,
 ) -> Option<usize> {
     let Loc::Id(name) = loc else { return None };
-    let limits = state.execution_limits.as_ref()?;
+    let limits = state.execution_options.as_ref()?;
     if state.pc_limit.is_some()
-        || limits.has_control_flow_budget()
+        || limits.limits.has_control_flow_budget()
         || frame.region_replay.is_some()
         || (frame.speculation_mode != SpeculationMode::Off && frame.region_execution.is_none())
         || frame.execution_limit_state.has_sampled_branch()
@@ -815,7 +829,7 @@ pub(super) fn comparison_consumer<'ir, B: BV>(
         return None;
     }
     let summaries = shared.effect_summaries();
-    with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
+    with_function_regions(frame, shared, summaries, limits.path_merge.region_loop_analysis, |analysis| {
         analysis.comparison_consumer(frame.pc, |slot| {
             frame.vars().get(&slot).map(|value| match value {
                 UVal::Init(Val::Bool(_)) | UVal::Uninit(Ty::Bool) => true,
@@ -861,9 +875,9 @@ pub(super) fn comparison_jump<'ir, B: BV>(
     {
         return None;
     }
-    let limits = state.execution_limits.as_ref().expect("区域准入须有执行配置");
+    let limits = state.execution_options.as_ref().expect("区域准入须有执行配置");
     let summaries = shared.effect_summaries();
-    let region = with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
+    let region = with_function_regions(frame, shared, summaries, limits.path_merge.region_loop_analysis, |analysis| {
         (analysis.comparison_jump(frame.pc, *name) == Some(jump)).then(|| analysis.region(jump).ok()).flatten()
     })?;
     if region.has_back_edge || region.kind != RegionKind::Reconvergent {
@@ -934,9 +948,9 @@ pub(super) fn defer_region_branch<'ir, B: BV>(
     {
         return false;
     }
-    let limits = state.execution_limits.as_ref().expect("区域准入须有执行配置");
+    let limits = state.execution_options.as_ref().expect("区域准入须有执行配置");
     let summaries = shared.effect_summaries();
-    region(frame, shared, summaries, limits.region_loop_analysis).is_ok_and(|region| {
+    region(frame, shared, summaries, limits.path_merge.region_loop_analysis).is_ok_and(|region| {
         !region.has_back_edge
             && region.kind == RegionKind::Reconvergent
             && (frame.region_execution.is_none()
@@ -1183,14 +1197,14 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
     shared.execution_stats.merge_attempt();
     let diagnostics_active = diagnostics_attempt.is_some();
     let rule = state
-        .execution_limits
+        .execution_options
         .as_ref()
         .and_then(|limits| {
-            limits.merge_rule(frame.function_name, info).or_else(|| {
+            limits.path_merge.merge_rule(frame.function_name, info).or_else(|| {
                 frame
                     .region_execution
                     .as_ref()
-                    .and_then(|execution| limits.merge_rule(execution.origin.0, execution.origin.2))
+                    .and_then(|execution| limits.path_merge.merge_rule(execution.origin.0, execution.origin.2))
             })
         })
         .map(|(rule, _)| rule);
@@ -1228,8 +1242,8 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     frame,
                     shared,
                     summaries,
-                    state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis),
-                    mode == MergeMode::Adaptive && state.execution_limits.is_some(),
+                    state.execution_options.as_ref().is_some_and(|limits| limits.path_merge.region_loop_analysis),
+                    mode == MergeMode::Adaptive && state.execution_options.is_some(),
                 )
                 .and_then(|(region, cache_hit)| {
                     use super::stats::merge_scan::Kind;
@@ -1244,8 +1258,10 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                                 return None;
                             }
                             cacheable = false;
-                            let loops =
-                                state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis);
+                            let loops = state
+                                .execution_options
+                                .as_ref()
+                                .is_some_and(|limits| limits.path_merge.region_loop_analysis);
                             with_function_regions(frame, shared, summaries, loops, |analysis| {
                                 analysis.reachable_with_arguments(&region, facts)
                             })
@@ -1769,8 +1785,8 @@ pub(super) fn merge_same_pc<'ir, B: BV>(
         return Ok(arrivals);
     }
     let join = RegionPoint::Instruction(first.pc);
-    let limits = state.execution_limits.as_ref().unwrap();
-    let local_variables = if limits.region_loop_analysis {
+    let limits = state.execution_options.as_ref().unwrap();
+    let local_variables = if limits.path_merge.region_loop_analysis {
         let unknown_slots: std::collections::BTreeSet<_> = arrivals
             .iter()
             .flat_map(|arm| arm.vars().keys().copied())
@@ -1888,9 +1904,9 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             && state.pc_limit.is_none()
             && execution.mode == MergeMode::Adaptive)
             .then(|| {
-                let limits = state.execution_limits.as_ref().unwrap();
+                let limits = state.execution_options.as_ref().unwrap();
                 let summaries = shared.effect_summaries();
-                with_function_regions(arm, shared, summaries, limits.region_loop_analysis, |analysis| {
+                with_function_regions(arm, shared, summaries, limits.path_merge.region_loop_analysis, |analysis| {
                     WaveOrder::new(&execution.region, analysis.cfg())
                 })
             })
@@ -2165,7 +2181,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         && mode == MergeMode::Adaptive
         && solver.validates_candidates()
         && state.pc_limit.is_none()
-        && state.execution_limits.is_some()
+        && state.execution_options.is_some()
         && !state.interrupts.is_empty()
         && frame.region_execution.as_ref().is_none_or(|parent| parent.ordinary_effect_exits);
     base.region_execution.as_mut().unwrap().ordinary_effect_exits = ordinary_effect_exits;
@@ -2476,18 +2492,18 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 }
 
 /// 执行前只校验显式 Force 命中的结构；调用方负责配置名称、源码范围和哈希校验。
-pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &ExecutionLimits) -> Result<(), String> {
-    if !limits.has_force_merge_policy() {
+pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, options: &PathMergeOptions) -> Result<(), String> {
+    if !options.has_force_merge_policy() {
         return Ok(());
     }
     for (function, (_, _, body)) in &shared.functions {
         for (pc, instr) in body.iter().enumerate() {
             if let Instr::Jump(_, _, info) = instr {
-                if limits.merge_mode(*function, *info, None) == MergeMode::Force {
+                if options.merge_mode(*function, *info, None) == MergeMode::Force {
                     let mut cache = shared.function_regions.lock().unwrap();
-                    let regions = cache.entry((*function, limits.region_loop_analysis)).or_insert_with(|| {
+                    let regions = cache.entry((*function, options.region_loop_analysis)).or_insert_with(|| {
                         let summaries = shared.effect_summaries();
-                        function_regions(body, shared, summaries, limits.region_loop_analysis)
+                        function_regions(body, shared, summaries, options.region_loop_analysis)
                     });
                     match regions.region(pc) {
                         Ok(_) | Err(RegionRejection::ExceptionCheck) => (),
@@ -2513,7 +2529,7 @@ pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &Execution
                                 location: *info,
                             };
                             let diagnostic = speculation::force_diagnostic(
-                                limits.merge_rule(*function, *info).map(|(rule, _)| rule),
+                                options.merge_rule(*function, *info).map(|(rule, _)| rule),
                                 &zencode::decode(shared.symtab.to_str(*function)),
                                 pc,
                                 *info,

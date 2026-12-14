@@ -171,7 +171,7 @@ fn fp_from_integer_preserves_target_format() {
 #[test]
 fn shadowed_generator_end_to_end_preserves_paths() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    use isla_lib::executor::{start_multi, ExecutionLimits, Run, TaskId, TaskState};
+    use isla_lib::executor::{start_multi, ExecutionOptions, Run, TaskId, TaskState};
     use isla_lib::ir::{Exp as IrExp, Loc, SharedState, Symtab, UVal, RETURN};
     use isla_lib::smt::checkpoint;
     use std::sync::Mutex;
@@ -206,7 +206,7 @@ fn shadowed_generator_end_to_end_preserves_paths() {
                 Arc::new(|s| s.define_bitvector(bits64(0x4242, 16), info())),
             ));
             install_seq_memory(frame.memory_mut(), 64, &mut s);
-            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merge));
+            let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(merge));
             let out = Arc::new(Mutex::new((false, false, vec![])));
             let collector: &isla_lib::executor::Collector<'_, B64, Mutex<(bool, bool, Vec<String>)>> =
                 Box::leak(Box::new(
@@ -265,7 +265,7 @@ fn shadowed_generator_end_to_end_preserves_paths() {
 #[test]
 fn diamond_extremes_preserve_values_and_register_dependencies() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    use isla_lib::executor::{start_single, ExecutionLimits, Run, TaskId, TaskState};
+    use isla_lib::executor::{start_single, ExecutionOptions, Run, TaskId, TaskState};
     use isla_lib::ir::{Exp as IrExp, Loc, SharedState, Symtab, UVal, RETURN};
     use isla_lib::smt::Event;
     use std::sync::Mutex;
@@ -304,7 +304,8 @@ fn diamond_extremes_preserve_values_and_register_dependencies() {
                 let mut frame = LocalFrame::new(function, &[], &Ty::AnyBits, None, &instrs);
                 frame.regs_mut().insert(reg, false, UVal::Uninit(&data_ty));
                 frame.regs_mut().insert(flag, false, UVal::Uninit(&Ty::Bool));
-                let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merge));
+                let state =
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(merge));
                 let out = Mutex::new((0, 0));
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, mut s, out| {
                     let Ok((Run::Finished(v), f)) = result else { panic!("菱形必须完成") };

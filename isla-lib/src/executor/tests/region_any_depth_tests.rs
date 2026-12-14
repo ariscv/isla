@@ -38,12 +38,12 @@ fn nested_diamonds(depth: usize, mut after_child: impl FnMut(usize) -> Program) 
     program
 }
 
-fn paths(program: &Program, shared: &SharedState<'static, B64>, inputs: usize, limits: ExecutionLimits) -> Vec<Path> {
+fn paths(program: &Program, shared: &SharedState<'static, B64>, inputs: usize, limits: ExecutionOptions) -> Vec<Path> {
     paths_with_state(program.clone(), shared, inputs, limits, crate::memory::Memory::new(), |_| ())
 }
 
 fn plain_paths(program: &Program, inputs: usize) -> Vec<Path> {
-    paths(program, &empty_shared_state(), inputs, ExecutionLimits::default().with_path_merging(false))
+    paths(program, &empty_shared_state(), inputs, ExecutionOptions::default().with_path_merging(false))
 }
 
 fn run_in_partial_commit_process(test: &str, options: RegionOptions, run: impl FnOnce()) {
@@ -82,7 +82,7 @@ fn assert_record(paths: &[Path], function: Name, pc: usize, root: bool) {
 
 #[test]
 fn native_query_failures_keep_complementary_branches_and_original_reasons() {
-    let options = RegionOptions { ..Default::default() };
+    let options = RegionOptions { defer_exit_check: false, witness_eval: false, ..Default::default() };
     run_in_partial_commit_process(
         concat!(module_path!(), "::native_query_failures_keep_complementary_branches_and_original_reasons"),
         options,
@@ -117,7 +117,7 @@ fn native_query_failures_keep_complementary_branches_and_original_reasons() {
 
 #[test]
 fn any_depth_single_failure_stays_local() {
-    let options = RegionOptions::default();
+    let options = RegionOptions { defer_exit_check: false, witness_eval: false, ..Default::default() };
     run_in_partial_commit_process(concat!(module_path!(), "::any_depth_single_failure_stays_local"), options, || {
         use crate::smt::test_queries::with_observed_branches;
         for depth in 2..=5 {
@@ -445,7 +445,7 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
                 reverse,
             )
         };
-        let plain = run(ExecutionLimits::default().with_path_merging(false), false);
+        let plain = run(ExecutionOptions::default().with_path_merging(false), false);
         for strategy in strategies() {
             for reverse in [false, true] {
                 let limits = strategy.limits();
@@ -505,9 +505,9 @@ fn terminating_pure_callee_certifies_the_join_in_a_parent_arm() {
         call(select, vec![input(1), input(2)]),
         Instr::End,
     ];
-    let off = paths(&program, &shared, 3, ExecutionLimits::default().with_path_merging(false));
+    let off = paths(&program, &shared, 3, ExecutionOptions::default().with_path_merging(false));
     let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || {
-        paths(&program, &shared, 3, ExecutionLimits::default().with_path_merging(true))
+        paths(&program, &shared, 3, ExecutionOptions::default().with_path_merging(true))
     });
     equivalent_paths(&off, &on, 3, false);
     assert_eq!(on.len(), 1);
@@ -543,9 +543,9 @@ fn enum_leaf_certifies_the_join_before_the_caller_tests_the_tag() {
         copy_return(Exp::Call(Op::Eq, vec![Exp::Id(tag), Exp::Id(right)])),
         Instr::End,
     ];
-    let off = paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(false));
+    let off = paths(&program, &shared, 2, ExecutionOptions::default().with_path_merging(false));
     let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || {
-        paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(true))
+        paths(&program, &shared, 2, ExecutionOptions::default().with_path_merging(true))
     });
     assert_eq!(off.len(), 3);
     assert_eq!(on.len(), 1);
@@ -589,9 +589,9 @@ fn decreasing_scan_certifies_nested_branches_at_return() {
         ),
     );
     let program = vec![call(scan, vec![bits(2), input(0), input(1)]), Instr::End];
-    let off = paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(false));
+    let off = paths(&program, &shared, 2, ExecutionOptions::default().with_path_merging(false));
     let (on, observed) = crate::smt::test_queries::with_observed_branches(None, || {
-        paths(&program, &shared, 2, ExecutionLimits::default().with_path_merging(true))
+        paths(&program, &shared, 2, ExecutionOptions::default().with_path_merging(true))
     });
     equivalent_paths(&off, &on, 2, false);
     assert_eq!(on.len(), 1);
@@ -771,7 +771,7 @@ fn dead_leaf_paths(dead: impl FnOnce(Name) -> Program) -> (Vec<Path>, Vec<Path>)
             program.clone(),
             &shared,
             1,
-            ExecutionLimits::default().with_path_merging(merge),
+            ExecutionOptions::default().with_path_merging(merge),
             crate::memory::Memory::new(),
             |frame| frame.regs_mut().assign(reg, Val::Bool(false), &shared),
         )

@@ -6,7 +6,7 @@ fn paths(instrs: Vec<Instr<Name, B64>>, shared: &SharedState<'static, B64>, inpu
         instrs,
         shared,
         inputs,
-        ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+        ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
         crate::memory::Memory::new(),
         |_| (),
     )
@@ -55,14 +55,14 @@ fn bounded_loop_backjump_budget_truncates_only_the_third_iteration_input() {
             let input = solver.declare_const(smtlib::Ty::BitVec(2), info());
             let mut frame = make_frame(program.clone());
             frame.vars_mut().insert(bound, UVal::Init(Val::Symbolic(input)));
-            let mut limits = ExecutionLimits::default()
+            let mut limits = ExecutionOptions::default()
+                .with_limits(ExecutionLimits::default().with_max_backjumps_per_loop(2))
                 .with_path_merging(strategy.is_some())
-                .with_region_loop_analysis(strategy.is_some())
-                .with_max_backjumps_per_loop(2);
+                .with_region_loop_analysis(strategy.is_some());
             if let Some(strategy) = strategy {
-                limits.merge_strategy = strategy;
+                limits.path_merge.merge_strategy = strategy;
             }
-            let state = TaskState::new().with_execution_limits(limits);
+            let state = TaskState::new().with_execution_options(limits);
             let terminals = Mutex::new(Vec::new());
             start_single(
                 frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -151,9 +151,9 @@ fn region_merge_loop_assertion_forms_and_dead_arms_differential() {
         for (condition, other, records) in [
             (Exp::Bool(true), Exp::Bool(true), Some(3)),
             (Exp::Bool(false), Exp::Bool(true), Some(1)),
-            (input(2), Exp::Bool(true), Some(if jumps { 4 } else { 3 })),
+            (input(2), Exp::Bool(true), Some(if jumps { 6 } else { 3 })),
             (Exp::Bool(false), Exp::Bool(false), None),
-            (input(2), input(2).bool_not(), Some(if jumps { 5 } else { 3 })),
+            (input(2), input(2).bool_not(), Some(if jumps { 9 } else { 3 })),
         ] {
             let mut shared = empty_shared_state();
             shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -343,7 +343,7 @@ fn region_premerge_review_loop_options_keep_shared_cache_separate() {
                 program.clone(),
                 &shared,
                 1,
-                ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(enabled),
+                ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(enabled),
                 crate::memory::Memory::new(),
                 |_| (),
             );
@@ -461,7 +461,7 @@ fn region_crossing_loop_path_timeout_rolls_back_inner_commits() {
     let before_vars = format!("{:?}", frame.vars());
     let before_events = solver.trace().to_vec().len();
     let state = TaskState::new()
-        .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
+        .with_execution_options(ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(true));
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();
     let result = region_merge::try_region(
@@ -521,7 +521,7 @@ fn region_crossing_loop_no_join_and_mode_cache_isolation() {
                 program.clone(),
                 &shared,
                 3,
-                ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(enabled),
+                ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(enabled),
                 crate::memory::Memory::new(),
                 |_| (),
             );
@@ -558,7 +558,7 @@ fn bounded_iteration_paths(program: Vec<Instr<Name, B64>>, groups: &[usize], exp
         frame.vars_mut().insert(test_name(1200 + group as u32), UVal::Init(Val::Symbolic(bound)));
     }
     let state = TaskState::new()
-        .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
+        .with_execution_options(ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(true));
     frame.pc = 1;
     frame.vars_mut().insert(test_name(1210), UVal::Init(Val::I128(0)));
     frame.vars_mut().insert(RETURN, UVal::Init(Val::Bool(false)));

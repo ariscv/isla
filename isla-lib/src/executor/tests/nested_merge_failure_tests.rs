@@ -18,14 +18,14 @@ pub(super) fn strategies() -> impl IntoIterator<Item = Strategy> {
 }
 
 impl Strategy {
-    pub(super) fn limits(self) -> ExecutionLimits {
-        self.apply(ExecutionLimits::default())
+    pub(super) fn limits(self) -> ExecutionOptions {
+        self.apply(ExecutionOptions::default())
     }
 
-    pub(super) fn apply(self, mut limits: ExecutionLimits) -> ExecutionLimits {
-        limits.path_merging = true;
+    pub(super) fn apply(self, mut limits: ExecutionOptions) -> ExecutionOptions {
+        limits.path_merge.path_merging = true;
         if let Self::Flat = self {
-            limits.merge_strategy = crate::config::MergeStrategy::Flat;
+            limits.path_merge.merge_strategy = crate::config::MergeStrategy::Flat;
         }
         limits
     }
@@ -89,7 +89,7 @@ pub(super) fn observe(
 ) -> Observation {
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let run = |code, limits| paths_with_state(code, &shared, inputs, limits, crate::memory::Memory::new(), |_| ());
-    let forked = run(program.clone(), ExecutionLimits::default().with_path_merging(false));
+    let forked = run(program.clone(), ExecutionOptions::default().with_path_merging(false));
     let merged = run(program, strategy.limits());
     let paths = equivalent_paths(&forked, &merged, inputs, true);
     Observation {
@@ -482,6 +482,7 @@ fn partial_commit_unknown_z3_keeps_outer_merge() {
         );
         return;
     }
+    RegionOptions { defer_exit_check: false, witness_eval: false, ..Default::default() }.configure();
     for strategy in strategies() {
         let program = vec![
             Instr::Jump(input(0), 3, info()),
@@ -497,7 +498,7 @@ fn partial_commit_unknown_z3_keeps_outer_merge() {
             program.clone(),
             &empty_shared_state(),
             2,
-            ExecutionLimits::default().with_path_merging(false),
+            ExecutionOptions::default().with_path_merging(false),
             crate::memory::Memory::new(),
             |_| (),
         );

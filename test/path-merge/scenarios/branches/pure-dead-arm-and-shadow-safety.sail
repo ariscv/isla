@@ -24,7 +24,7 @@ register out_value : bits(8)
 function probe_join_safe() -> unit = ()
 
 function guarded(x : bits(2), exponent : int) -> bool =
-  if x[1] == bitzero then pow2(exponent) == 1 else true
+  if x == 0b00 then pow2(exponent) == 1 else true
 
 // Sail 禁止在寄存器声明后绑定同名局部变量。先声明读取接口，保留两种 R 的作用域。
 // 局部变量在 IR 中会改名，形参 R 和全局寄存器则都保留为 zR。

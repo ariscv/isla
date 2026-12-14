@@ -62,6 +62,7 @@ pub(crate) mod concrete_values;
 mod control_observation;
 mod entry_prefix;
 mod execution_limits;
+mod execution_options;
 mod frame;
 mod merge_history;
 mod merge_record;
@@ -92,6 +93,7 @@ pub use entry_prefix::entry_prefix;
 use execution_limits::ExecutionLimitPathState;
 use execution_limits::{BranchSample, ExecutionLimitDecision, ExecutionLimitHandler, ExecutionLimitReason};
 pub use execution_limits::{ExecutionLimits, LimitBehavior, SampleBias};
+pub use execution_options::{ExecutionOptions, PathMergeOptions};
 pub use frame::{
     backtrace_string, freeze_frame, unfreeze_frame, Backtrace, EntryResume, Frame, LocalFrame, LocalState,
 };
@@ -209,7 +211,7 @@ fn get_id_and_initialize<'state, 'ir, B: BV>(
                             solver.record_memo_untraced_read(id, accessor, None);
                         }
                         match &mut local_state.speculative_access {
-                            Some(access) => access.record_read(id, accessor.to_vec(), value, traced, solver)?,
+                            Some(access) => access.record_read(id, accessor.to_vec(), value, traced, None, solver)?,
                             None if traced => {
                                 solver.add_event(Event::ReadReg(id, accessor.to_vec(), value.clone()));
                             }
@@ -462,8 +464,9 @@ fn read_register_from_vector<'ir, B: BV>(
             .unwrap()
             .clone();
             stats::call_census::read(local_state.call_instance, regs[0], &chain, &shared_state.symtab);
+            let selected = |slot: usize| Eq(Box::new(Var(i)), Box::new(Bits64(B64::new(slot as u64, rib))));
             if let Some(access) = &mut local_state.speculative_access {
-                access.record_read(regs[0], Vec::new(), &chain, true, solver)?;
+                access.record_read(regs[0], Vec::new(), &chain, true, Some(selected(0)), solver)?;
             }
             // 全域同宽的位向量可按下标位共用守卫。延迟寄存器仍按实际读取顺序处理。
             let width = |value: &Val<B>| match value {
@@ -493,15 +496,14 @@ fn read_register_from_vector<'ir, B: BV>(
                 .clone();
                 stats::call_census::read(local_state.call_instance, *reg, &value, &shared_state.symtab);
                 if let Some(access) = &mut local_state.speculative_access {
-                    access.record_read(*reg, Vec::new(), &value, true, solver)?;
+                    access.record_read(*reg, Vec::new(), &value, true, Some(selected(j + 1)), solver)?;
                 }
                 reg_values.push(value.clone());
                 if balanced {
                     continue;
                 }
-                let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
-                    solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new((j + 1) as u64, rib)))), info)
-                });
+                let choice = solver
+                    .with_def_attrs(DefAttrs::uninteresting(), |solver| solver.define_const(selected(j + 1), info));
                 chain = match solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
                     build_vector_ite(choice, &value, &chain, solver, info)
                 }) {
@@ -1334,8 +1336,8 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     solver: &mut Solver<B>,
 ) -> Result<(Run<B>, LocalFrame<'ir, B>), (ExecError, LocalFrame<'ir, B>)> {
     task_state.force_regions_validated.get_or_init(|| {
-        if let Some(limits) = &task_state.execution_limits {
-            if let Err(diagnostic) = validate_force_regions(shared_state, limits) {
+        if let Some(limits) = &task_state.execution_options {
+            if let Err(diagnostic) = validate_force_regions(shared_state, &limits.path_merge) {
                 eprintln!("{}", diagnostic);
                 std::process::exit(FORCE_MERGE_EXIT_CODE);
             }
@@ -1803,9 +1805,9 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
         let mut solver = restore_task_solver(&ctx, task.checkpoint, task.fork_cond);
         let arms = task
             .state
-            .execution_limits
+            .execution_options
             .as_ref()
-            .is_some_and(ExecutionLimits::uses_arm_workers)
+            .is_some_and(|options| options.path_merge.uses_arm_workers())
             .then(|| Arc::new(region_arm::ArmQueue::new()));
         let fork_sink =
             MultiForkSink { runtime: Arc::clone(&self), scope, arms, state: task.state, stop: task.stop_conditions };
@@ -2536,7 +2538,7 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     if let Some(guard) = frame.pending_join_branch.take() {
         region_merge::specialize::branch(frame, solver, &guard, true);
     }
-    if frame.local_state.concrete_choices.is_none() && task_state.execution_limits.is_some() {
+    if frame.local_state.concrete_choices.is_none() && task_state.execution_options.is_some() {
         cost::make_mut(&mut frame.local_state).concrete_choices = Some(HashMap::new());
     }
     let cost_scope = cost::Scope::enter(cost::Category::Interpreter);
@@ -2769,10 +2771,12 @@ fn run_loop_inner<'ir, 'task, B: BV>(
     solver: &mut Solver<B>,
     instruction: &mut Option<Box<region_merge::prefix_commit::Instruction<'ir, 'task, B>>>,
 ) -> Result<Run<B>, ExecError> {
-    let limit_handler = task_state.execution_limits.as_ref().map(ExecutionLimitHandler::new);
+    let limit_handler =
+        task_state.execution_options.as_ref().map(|options| ExecutionLimitHandler::new(&options.limits));
     let mut comparison_jump = None;
     let mut comparison_consumer = None;
-    let tracks_policy_forks = task_state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks);
+    let tracks_policy_forks =
+        task_state.execution_options.as_ref().is_some_and(|options| options.limits.tracks_policy_forks());
 
     'main_loop: loop {
         region_engine::prefix_resume::next_instruction(frame, solver);
@@ -2869,7 +2873,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
         // 被调函数的循环参数拆分可能从当前调用进入更深的恢复点。
         let call_region = frame.has_shared_entries()
             && matches!(&frame.instrs[frame.pc], Instr::Call(_, _, _, args, _) if !args.is_empty())
-            && task_state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis)
+            && task_state.execution_options.as_ref().is_some_and(|limits| limits.path_merge.region_loop_analysis)
             && region_merge::policy(frame, task_state, stats::instr_source_loc(&frame.instrs[frame.pc]).unwrap())
                 != crate::config::MergeMode::Off
             && frame.entry_boundaries().any(|(_, pc)| pc == frame.pc);
@@ -3357,7 +3361,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 // 在异常状态生效时结束本路径，区域和普通执行都不执行后续传播。
                 if matches!(loc, Loc::Id(HAVE_EXCEPTION)) {
                     if let Some(limits) =
-                        task_state.execution_limits.as_ref().filter(|l| !l.filter_model_exceptions.is_empty())
+                        task_state.execution_options.as_ref().filter(|l| !l.filter_model_exceptions.is_empty())
                     {
                         if model_exception::discard_throw(frame, &limits.filter_model_exceptions, shared_state)? {
                             return Ok(Run::Dead);
@@ -3405,7 +3409,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     solver,
                     if merge_record::enabled() { primop::unary_effect(*f) } else { None },
                     |solver, frame| {
-                        if task_state.execution_limits.is_some() {
+                        if task_state.execution_options.is_some() {
                             match primop::cycle_primitive(*f) {
                                 Some(primop::CyclePrimitive::Tick) => {
                                     let cycles = &mut cost::make_mut(&mut frame.local_state).cycles;
@@ -4014,9 +4018,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         let memo = if stop_conditions.is_none()
                             && frame.function_assumptions.is_empty()
                             && !task_state
-                                .execution_limits
+                                .execution_options
                                 .as_ref()
-                                .is_some_and(ExecutionLimits::has_control_flow_budget)
+                                .is_some_and(|options| options.limits.has_control_flow_budget())
                             && !frame.local_state.should_probe(shared_state, f)
                             && !stats::loop_observations::enabled()
                             && !stats::call_census::enabled()
@@ -4498,7 +4502,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
 
             Instr::Exit(cause, info) => {
                 if matches!(cause, ExitCause::MatchFailure)
-                    && task_state.execution_limits.as_ref().is_some_and(|limits| limits.filter_match_failures)
+                    && task_state.execution_options.as_ref().is_some_and(|limits| limits.filter_match_failures)
                 {
                     return Ok(Run::Dead);
                 }
@@ -4716,9 +4720,9 @@ pub fn start_multi<'ir, 'collector, B: BV, R>(
 
     let runtime = thread::scope(|scope| {
         let use_pool = num_threads > 1
-            && tasks
-                .iter()
-                .any(|task| task.state.execution_limits.as_ref().is_some_and(ExecutionLimits::uses_arm_workers));
+            && tasks.iter().any(|task| {
+                task.state.execution_options.as_ref().is_some_and(|options| options.path_merge.uses_arm_workers())
+            });
         let runtime = Arc::new(MultiRuntime::new(num_threads, timeout, use_pool, shared_state, collected, collector));
         if use_pool {
             for tid in 0..num_threads {
@@ -5258,7 +5262,7 @@ mod tests {
                 ]);
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(false)));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
                     assert!(matches!(result, Ok((Run::Finished(_), _))));
@@ -5403,7 +5407,7 @@ mod tests {
                     LocalFrame::new(test_name(25), &[], &Ty::Unit, None, Box::leak(instrs.into_boxed_slice()));
                 frame.memory_mut().add_concrete_region(0x1000..0x1002, HashMap::from([(0x1000, 1), (0x1001, 2)]));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
                     let merged = solver.trace().to_vec().iter().any(|event| matches!(event, Event::Merge(..)));
@@ -5457,7 +5461,7 @@ mod tests {
                 ]);
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(true),
+                    ExecutionOptions::default().with_path_merging(true),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -5684,7 +5688,7 @@ mod tests {
                 ]);
                 frame.memory_mut().add_excluded_region(8..16);
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),
@@ -5727,7 +5731,9 @@ mod tests {
             ]);
             frame.vars_mut().insert(address_name, UVal::Init(Val::Symbolic(address)));
             frame.memory_mut().add_excluded_region(2..4);
-            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(1));
+            let state = TaskState::new().with_execution_options(
+                ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(1)),
+            );
             let out = Mutex::new(Vec::new());
             start_single(
                 frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -5781,8 +5787,9 @@ mod tests {
                     let index = if tagged { 1 } else { 2 };
                     let mut operands = vec![Val::Unit; index + 1];
                     operands[index] = Val::Symbolic(address);
-                    let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(1));
+                    let state = TaskState::new().with_execution_options(
+                        ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(1)),
+                    );
                     let queue = Worker::new_lifo();
                     let mut fraction = Fraction::one();
                     assert!(symbolic_length::retry_symbolic_length(
@@ -5899,7 +5906,7 @@ mod tests {
                 ]);
                 frame.memory_mut().add_concrete_region(0..256, HashMap::from([(1, 42), (2, 42)]));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),
@@ -5960,7 +5967,7 @@ mod tests {
                         frame.memory_mut().add_symbolic_code_region(0..8);
                     }
                     let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                     let out = Mutex::new(Vec::new());
                     start_single(
                         frame.task(TaskId::fresh(), &state),
@@ -6015,7 +6022,7 @@ mod tests {
                     ]);
                     frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
                     let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                     let out = Mutex::new(Vec::new());
                     start_single(
                         frame.task(TaskId::fresh(), &state),
@@ -6076,8 +6083,9 @@ mod tests {
                     let index = if tagged { 1 } else { 2 };
                     let mut operands = vec![Val::Unit; index + 1];
                     operands[index] = Val::Symbolic(address);
-                    let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(1));
+                    let state = TaskState::new().with_execution_options(
+                        ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(1)),
+                    );
                     let queue = Worker::new_lifo();
                     let mut fraction = Fraction::one();
                     assert!(symbolic_length::retry_symbolic_length(
@@ -6183,9 +6191,9 @@ mod tests {
                     Instr::End,
                 ]);
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
-                let limits = ExecutionLimits::default().with_path_merging(enabled);
+                let limits = ExecutionOptions::default().with_path_merging(enabled);
                 // 同一输入连续读取同一寄存器两次，访问迹保留两次。
-                let state = TaskState::new().with_execution_limits(limits);
+                let state = TaskState::new().with_execution_options(limits);
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
                     assert!(matches!(result, Ok((Run::Finished(_), _))));
@@ -6222,7 +6230,7 @@ mod tests {
                 ]);
                 frame.regs_mut().insert(reg, false, UVal::Uninit(&Ty::Bits(8)));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
                     assert!(matches!(result, Ok((Run::Finished(_), _))));
@@ -6269,8 +6277,10 @@ mod tests {
                         Instr::End,
                     ]);
                     frame.memory_mut().add_excluded_region(0..1);
-                    let state = TaskState::new().with_execution_limits(
-                        ExecutionLimits::default().with_path_merging(enabled).with_max_forks_per_path(1),
+                    let state = TaskState::new().with_execution_options(
+                        ExecutionOptions::default()
+                            .with_limits(ExecutionLimits::default().with_max_forks_per_path(1))
+                            .with_path_merging(enabled),
                     );
                     let out = Mutex::new(Vec::new());
                     start_single(
@@ -6362,8 +6372,10 @@ mod tests {
                                 Arc::new(|solver| solver.define_bitvector(smtlib::bits64(42, 8), info())),
                             ));
                         }
-                        let state = TaskState::new().with_execution_limits(
-                            ExecutionLimits::default().with_path_merging(enabled).with_max_forks_per_path(1),
+                        let state = TaskState::new().with_execution_options(
+                            ExecutionOptions::default()
+                                .with_limits(ExecutionLimits::default().with_max_forks_per_path(1))
+                                .with_path_merging(enabled),
                         );
                         let out = Mutex::new(Vec::new());
                         start_single(
@@ -6539,7 +6551,7 @@ mod tests {
                     .lets_mut()
                     .insert(lists, UVal::Init(Val::Vector(vec![Val::List(vec![]), Val::List(vec![Val::Unit])])));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
                     assert!(matches!(result, Ok((Run::Finished(_), _))));
@@ -6607,8 +6619,10 @@ mod tests {
                             for reg in regs {
                                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B129::new(42, 8))));
                             }
-                            let state = TaskState::new().with_execution_limits(
-                                ExecutionLimits::default().with_path_merging(enabled).with_max_forks_per_path(1),
+                            let state = TaskState::new().with_execution_options(
+                                ExecutionOptions::default()
+                                    .with_limits(ExecutionLimits::default().with_max_forks_per_path(1))
+                                    .with_path_merging(enabled),
                             );
                             let out = Mutex::new(Vec::new());
                             start_single(
@@ -6696,8 +6710,10 @@ mod tests {
                         ];
                         let mut frame = make_frame(instrs);
                         frame.memory_mut().add_concrete_region(0..1, HashMap::from_iter([(0, 42)]));
-                        let state = TaskState::new().with_execution_limits(
-                            ExecutionLimits::default().with_path_merging(enabled).with_max_forks_per_path(1),
+                        let state = TaskState::new().with_execution_options(
+                            ExecutionOptions::default()
+                                .with_limits(ExecutionLimits::default().with_max_forks_per_path(1))
+                                .with_path_merging(enabled),
                         );
                         let out = Mutex::new(Vec::new());
                         start_single(
@@ -6974,8 +6990,8 @@ mod tests {
                             B129::ones(width)
                         };
                         frame.lets_mut().insert(right, UVal::Init(Val::Bits(overflow)));
-                        let state =
-                            TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merge));
+                        let state = TaskState::new()
+                            .with_execution_options(ExecutionOptions::default().with_path_merging(merge));
                         let out = Mutex::new(Vec::new());
                         start_single(
                             frame.task(TaskId::fresh(), &state),
@@ -7148,8 +7164,11 @@ mod tests {
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
             }
             frame.lets_mut().insert(refs, UVal::Init(Val::Vector(regs.into_iter().map(Val::Ref).collect())));
-            let state = TaskState::new()
-                .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_max_forks_per_path(32));
+            let state = TaskState::new().with_execution_options(
+                ExecutionOptions::default()
+                    .with_limits(ExecutionLimits::default().with_max_forks_per_path(32))
+                    .with_path_merging(true),
+            );
             let out = Mutex::new(Vec::new());
             start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, _, out| {
                 out.lock()
@@ -7205,8 +7224,11 @@ mod tests {
             shared: SharedState<'static, B>,
             merge: bool,
         ) -> Vec<Result<Val<B>, ExecError>> {
-            let state = TaskState::new()
-                .with_execution_limits(ExecutionLimits::default().with_path_merging(merge).with_max_forks_per_path(32));
+            let state = TaskState::new().with_execution_options(
+                ExecutionOptions::default()
+                    .with_limits(ExecutionLimits::default().with_max_forks_per_path(32))
+                    .with_path_merging(merge),
+            );
             let out = Mutex::new(Vec::new());
             start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, mut solver, out| {
                 let result = match result {
@@ -7717,9 +7739,9 @@ mod tests {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
-            let state = TaskState::new().with_execution_limits(
+            let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_limits(
                 ExecutionLimits::default().with_max_forks_per_path(0).with_limit_behavior(LimitBehavior::Concretize),
-            );
+            ));
             let shared = SharedState::<B129>::empty(Symtab::new());
             let queue = Worker::new_lifo();
             let result = run_loop(
@@ -7762,7 +7784,7 @@ mod tests {
                 frame.lets_mut().insert(test_name(1912), UVal::Init(Val::Bits(B129::new(1, 128))));
                 frame.lets_mut().insert(test_name(1913), UVal::Init(Val::Bits(B129::new(2, 128))));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let shared = SharedState::<B129>::empty(Symtab::new());
                 let values = Mutex::new(Vec::new());
                 eprintln!("AnyBits 菱形复现，合并={enabled}");
@@ -8053,7 +8075,7 @@ mod tests {
                         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -8111,7 +8133,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                 );
                 eprintln!(
@@ -8181,7 +8203,7 @@ mod tests {
                         Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["zeros"], Exp::Id(length), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                 );
                 eprintln!(
@@ -8286,7 +8308,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     shared,
                     regs,
                     lets,
@@ -8320,7 +8342,7 @@ mod tests {
                 frame.lets_mut().insert(test_name(642), UVal::Init(Val::Bits(B129::new(1, 128))));
                 frame.lets_mut().insert(test_name(643), UVal::Init(Val::Bits(B129::new(2, 128))));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let shared = SharedState::<B129>::empty(Symtab::new());
                 let values = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &values, &|_, _, result, _, _, values| {
@@ -8370,7 +8392,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -8451,7 +8473,7 @@ mod tests {
                 ]);
                 frame.memory_mut().add_region(crate::memory::Region::SymbolicCode(0x1000..0x2000));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let shared = empty_shared_state();
                 let outcomes = Mutex::new(Vec::new());
                 start_single(
@@ -8499,7 +8521,7 @@ mod tests {
                     frame.memory_mut().add_region(crate::memory::Region::SymbolicCode(0x3000..0x4000));
                     frame.memory_mut().add_zero_region(0x4000..0x4004);
                     let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                     let shared = empty_shared_state();
                     let results = Mutex::new(Vec::new());
                     start_single(
@@ -8545,7 +8567,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     &empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -8649,7 +8671,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                 );
                 for outcome in outcomes {
@@ -8695,7 +8717,7 @@ mod tests {
                     );
                     let shared = empty_shared_state();
                     let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                     let outcomes = Mutex::new(Vec::new());
                     start_single(
                         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -8734,7 +8756,7 @@ mod tests {
                     Instr::End,
                 ]);
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let shared = empty_shared_state();
                 let queue = TraceResultQueue::new();
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &queue, &trace_result_collector);
@@ -8795,7 +8817,7 @@ mod tests {
                 ]);
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::zeros(8))));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let values = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),
@@ -8860,7 +8882,7 @@ mod tests {
                     frame.memory_mut().add_concrete_region(0x1000..0x1002, HashMap::from([(0x1000, 1), (0x1001, 2)]));
                     let shared = empty_shared_state();
                     let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                     let results = Mutex::new(Vec::new());
                     start_single(
                         frame.task(TaskId::fresh(), &state),
@@ -8906,7 +8928,7 @@ mod tests {
                 frame.memory_mut().add_region(crate::memory::Region::Excluded(0x1001..0x1002));
                 let shared = empty_shared_state();
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
                     let value = match result {
@@ -9019,7 +9041,7 @@ mod tests {
                 frame.memory_mut().add_concrete_region(0x1000..0x1002, HashMap::from([(0x1000, 1), (0x1001, 2)]));
                 let shared = empty_shared_state();
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
                     let value = match result {
@@ -9058,7 +9080,7 @@ mod tests {
                             ),
                             Instr::End,
                         ],
-                        ExecutionLimits::default().with_path_merging(enabled),
+                        ExecutionOptions::default().with_path_merging(enabled),
                         empty_shared_state(),
                     );
                     for result in &results {
@@ -9119,7 +9141,7 @@ mod tests {
                 frame.regs_mut().assign(r0, Val::I128(1), &shared);
                 frame.regs_mut().forget_last_reads();
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),
@@ -9166,7 +9188,7 @@ mod tests {
                 frame.memory_mut().add_region(crate::memory::Region::Excluded(0x1001..0x1002));
                 let shared = empty_shared_state();
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
                     let value = match result {
@@ -9203,7 +9225,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                 );
                 for result in &results {
@@ -9295,7 +9317,7 @@ mod tests {
                     .memory_mut()
                     .add_region(crate::memory::Region::Custom(0x1000..0x1002, Box::new(AuditDevice { value: 0 })));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let shared = empty_shared_state();
                 let collected = Mutex::new(Vec::new());
                 start_single(
@@ -9341,7 +9363,7 @@ mod tests {
                 frame.memory_mut().add_concrete_region(0x1000..0x1002, HashMap::from([(0x1000, 1), (0x1001, 2)]));
                 let shared = empty_shared_state();
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
                     let outcome = match result {
@@ -9388,7 +9410,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     shared,
                     regs,
                     lets,
@@ -9448,7 +9470,7 @@ mod tests {
                 frame.lets_mut().insert(left, UVal::Init(Val::Bits(B129::new(1, 129))));
                 frame.lets_mut().insert(right, UVal::Init(Val::Bits(B129::new(2, 129))));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),
@@ -9707,7 +9729,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -9782,7 +9804,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     shared,
                     regs,
                     lets,
@@ -9827,7 +9849,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -9871,7 +9893,7 @@ mod tests {
                 frame.lets_mut().insert(left, UVal::Init(Val::Bits(B129::new(1, 129))));
                 frame.lets_mut().insert(right, UVal::Init(Val::Bits(B129::new(2, 129))));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),
@@ -9935,7 +9957,9 @@ mod tests {
                     program.clone(),
                     &shared,
                     1,
-                    ExecutionLimits::default().with_path_merging(merge).with_max_path_depth(4),
+                    ExecutionOptions::default()
+                        .with_limits(ExecutionLimits::default().with_max_path_depth(4))
+                        .with_path_merging(merge),
                     crate::memory::Memory::new(),
                     |frame| {
                         frame.add_lets(&lets);
@@ -10019,7 +10043,7 @@ mod tests {
                         Instr::Copy(Loc::Id(RETURN), Exp::Id(integer), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(true),
+                    ExecutionOptions::default().with_path_merging(true),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -10068,7 +10092,7 @@ mod tests {
                             ),
                             Instr::End,
                         ],
-                        ExecutionLimits::default().with_path_merging(enabled),
+                        ExecutionOptions::default().with_path_merging(enabled),
                         &empty_shared_state(),
                         RegisterBindings::new(),
                         HashMap::default(),
@@ -10108,7 +10132,7 @@ mod tests {
                     Instr::Copy(Loc::Id(reg), Exp::Id(data), info()),
                 ];
                 let mut task_state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 if observer == "pc_limit" {
                     task_state = task_state.with_pc_limit(reg, 1);
                     instrs.push(Instr::Call(
@@ -10176,7 +10200,7 @@ mod tests {
                             Instr::Copy(Loc::Id(RETURN), Exp::Id(integer), info()),
                             Instr::End,
                         ],
-                        ExecutionLimits::default().with_path_merging(enabled),
+                        ExecutionOptions::default().with_path_merging(enabled),
                         empty_shared_state(),
                         RegisterBindings::new(),
                         HashMap::default(),
@@ -10226,7 +10250,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -10276,7 +10300,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -10324,7 +10348,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -10417,7 +10441,7 @@ mod tests {
                     ),
                     Instr::End,
                 ],
-                ExecutionLimits::default().with_path_merging(enabled),
+                ExecutionOptions::default().with_path_merging(enabled),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -10450,7 +10474,9 @@ mod tests {
                     Instr::End,
                 ]);
                 let state = TaskState::new()
-                    .with_execution_limits(ExecutionLimits::default().with_max_path_depth(1))
+                    .with_execution_options(
+                        ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_path_depth(1)),
+                    )
                     .with_zero_announce_exit(op == INSTR_ANNOUNCE);
                 let count = AtomicUsize::new(0);
                 start_single(
@@ -10519,7 +10545,7 @@ mod tests {
                     ),
                     Instr::End,
                 ],
-                ExecutionLimits::default().with_path_merging(true),
+                ExecutionOptions::default().with_path_merging(true),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -10566,7 +10592,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(true),
+                    ExecutionOptions::default().with_path_merging(true),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -10656,7 +10682,7 @@ mod tests {
                         Instr::End,
                     ]);
                     let mut state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merge));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(merge));
                     if let Some(sentinel) = sentinel {
                         state = state.with_zero_announce_exit(sentinel);
                     }
@@ -10705,7 +10731,7 @@ mod tests {
                         Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -10759,7 +10785,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     shared,
                     RegisterBindings::new(),
                     lets,
@@ -10798,7 +10824,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -10876,7 +10902,7 @@ mod tests {
                 frame.regs_mut().insert(pc, false, UVal::Init(Val::Bits(B64::new(0, 64))));
                 let task_state = TaskState::new()
                     .with_pc_limit(pc, 1)
-                    .with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    .with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let results = std::sync::Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &task_state),
@@ -10950,7 +10976,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -10989,7 +11015,7 @@ mod tests {
                         Instr::PrimopUnary(Loc::Id(RETURN), unary[name], Exp::Id(data), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(true),
+                    ExecutionOptions::default().with_path_merging(true),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -11227,7 +11253,7 @@ mod tests {
                         Instr::PrimopUnary(Loc::Id(RETURN), narrow, Exp::Id(integer), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -11687,7 +11713,7 @@ mod tests {
                         Instr::PrimopBinary(Loc::Id(RETURN), access, Exp::Id(vector), Exp::Id(index), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     shared,
                     RegisterBindings::new(),
                     lets,
@@ -11817,7 +11843,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -12068,7 +12094,7 @@ mod tests {
                 let shared = empty_shared_state();
                 let cond = test_name(200);
                 let task_state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let frame = make_frame(vec![
                     Instr::Decl(cond, Ty::Bool, info()),
                     Instr::Jump(Exp::Id(cond), 4, info()),
@@ -12106,7 +12132,7 @@ mod tests {
                         Instr::PrimopUnary(Loc::Id(RETURN), undefined, Exp::Id(length), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -12246,7 +12272,7 @@ mod tests {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     shared,
                     RegisterBindings::new(),
                     lets,
@@ -12339,7 +12365,7 @@ mod tests {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -12481,7 +12507,8 @@ mod tests {
             ]);
             frame.regs_mut().insert(a, false, UVal::Init(Val::Bits(B64::new(0, 8))));
             frame.regs_mut().insert(b, false, UVal::Init(Val::Bits(B64::new(0, 8))));
-            let task_state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+            let task_state =
+                TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
             let queue = Worker::new_lifo();
             queue.push(frame.task(TaskId::from_usize(0), &task_state));
             let mut written = Vec::new();
@@ -13555,7 +13582,7 @@ fn zcaller(za, zb) {
             default_sizeof: 0,
             zero_announce_exit: false,
             memory_regions: None,
-            execution_limits: None,
+            execution: Default::default(),
             initial_state: Vec::new(),
         }
     }
@@ -14051,9 +14078,10 @@ fn zcaller(za, zb) {
             assert!(frame.vars_mut().insert(flag, UVal::Init(Val::Symbolic(condition))).is_none());
         }
         shared.function_regions.lock().unwrap().clear();
-        let limits =
-            handler.map_or_else(ExecutionLimits::default, |handler| handler.config.clone()).with_path_merging(true);
-        let mut state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default()
+            .with_limits(handler.map_or_else(ExecutionLimits::default, |handler| handler.config.clone()))
+            .with_path_merging(true);
+        let mut state = TaskState::new().with_execution_options(limits);
         state.pc_limit = limited_pc.map(|pc| (pc, usize::MAX));
         let queue = Worker::new_lifo();
         let sink = SingleForkSink { queue: &queue };
@@ -14089,8 +14117,8 @@ fn zcaller(za, zb) {
         })
     }
 
-    fn retry_test_limits(path_merging: bool) -> ExecutionLimits {
-        ExecutionLimits::default().with_path_merging(path_merging)
+    fn retry_test_limits(path_merging: bool) -> ExecutionOptions {
+        ExecutionOptions::default().with_path_merging(path_merging)
     }
 
     fn make_frame_with_bindings<'ir>(
@@ -14107,7 +14135,7 @@ fn zcaller(za, zb) {
 
     fn run_all_with_bindings<'ir>(
         instrs: Vec<Instr<Name, B64>>,
-        limits: ExecutionLimits,
+        limits: ExecutionOptions,
         shared_state: SharedState<'ir, B64>,
         regs: RegisterBindings<'ir, B64>,
         lets: Bindings<'ir, B64>,
@@ -14117,7 +14145,7 @@ fn zcaller(za, zb) {
 
     fn run_all_with_shared_bindings<'ir>(
         instrs: Vec<Instr<Name, B64>>,
-        limits: ExecutionLimits,
+        limits: ExecutionOptions,
         shared_state: &SharedState<'ir, B64>,
         regs: RegisterBindings<'ir, B64>,
         lets: Bindings<'ir, B64>,
@@ -14210,14 +14238,14 @@ fn zcaller(za, zb) {
 
     fn run_all_observed<'ir, T>(
         instrs: Vec<Instr<Name, B64>>,
-        limits: ExecutionLimits,
+        limits: ExecutionOptions,
         shared_state: &SharedState<'ir, B64>,
         regs: RegisterBindings<'ir, B64>,
         lets: Bindings<'ir, B64>,
         mut observe: impl FnMut(Result<Run<B64>, ExecError>, &mut Solver<B64>) -> T,
     ) -> Vec<T> {
         let frame = make_frame_with_bindings(instrs, &regs, &lets);
-        let task_state = TaskState::new().with_execution_limits(limits);
+        let task_state = TaskState::new().with_execution_options(limits);
         let queue = Worker::new_lifo();
         queue.push(frame.task(TaskId::from_usize(0), &task_state));
         let mut results = Vec::new();
@@ -14271,7 +14299,7 @@ fn zcaller(za, zb) {
             crate::smt::test_queries::with_results(results, || {
                 run_all_with_shared_bindings(
                     program.clone(),
-                    ExecutionLimits::default(),
+                    ExecutionOptions::default(),
                     &shared,
                     RegisterBindings::new(),
                     Bindings::default(),
@@ -14310,7 +14338,7 @@ fn zcaller(za, zb) {
             crate::smt::test_queries::with_results([Some(z3_sys::Z3_L_UNDEF)], || {
                 run_all_with_shared_bindings(
                     program,
-                    ExecutionLimits::default(),
+                    ExecutionOptions::default(),
                     &shared,
                     RegisterBindings::new(),
                     Bindings::default(),
@@ -14408,7 +14436,7 @@ fn zcaller(za, zb) {
                 Instr::Copy(Loc::Id(RETURN), Exp::Id(y), info()),
                 Instr::End,
             ],
-            ExecutionLimits::default(),
+            ExecutionOptions::default(),
             empty_shared_state(),
         );
         println!("append monomorphize 终态数: {}", results.len());
@@ -14874,13 +14902,14 @@ fn zcaller(za, zb) {
                 }
                 if reason == SymbolicJump {
                     // 即使允许普通区域交付多组，显式推演也必须在分叉前拒绝。
-                    state = state.with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+                    state = state.with_execution_options(ExecutionOptions::default().with_path_merging(true));
                 }
                 if matches!(reason, LimitSampling | LimitTruncation) {
-                    let mut limits = ExecutionLimits::default().with_max_path_depth(0);
-                    limits.on_limit_reached =
+                    let mut limits =
+                        ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_path_depth(0));
+                    limits.limits.on_limit_reached =
                         Some(if reason == LimitSampling { LimitBehavior::Concretize } else { LimitBehavior::Truncate });
-                    state = state.with_execution_limits(limits);
+                    state = state.with_execution_options(limits);
                 }
                 state.speculation_stats = SpeculationStats::new(true);
                 let sink = CountingSink::default();
@@ -15022,7 +15051,7 @@ fn zcaller(za, zb) {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default(),
+                    ExecutionOptions::default(),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -15035,12 +15064,12 @@ fn zcaller(za, zb) {
         fn speculation_rejects_concrete_loop_truncation_and_call_limits() {
             for call in [false, true] {
                 let mut limits = if call {
-                    ExecutionLimits::default().with_max_path_depth(0)
+                    ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_path_depth(0))
                 } else {
-                    ExecutionLimits::default().with_max_backjumps_per_loop(0)
+                    ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_backjumps_per_loop(0))
                 };
-                limits.on_limit_reached = Some(LimitBehavior::Concretize);
-                let state = TaskState::new().with_execution_limits(limits);
+                limits.limits.on_limit_reached = Some(LimitBehavior::Concretize);
+                let state = TaskState::new().with_execution_options(limits);
                 let instr = if call {
                     Instr::Call(Loc::Id(RETURN), false, INTERNAL_VECTOR_INIT, vec![Exp::I64(1)], info())
                 } else {
@@ -15088,7 +15117,7 @@ fn zcaller(za, zb) {
                     frame.vars_mut().insert(input, UVal::Init(Val::Symbolic(sym)));
                     frame.set_speculation_mode(SpeculationMode::On);
                     let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
                     let sink = CountingSink::default();
                     let mut fraction = Fraction::one();
                     let before = format!("{:?}", solver.trace());
@@ -15168,10 +15197,10 @@ fn zcaller(za, zb) {
         }
     }
 
-    fn run_with_limits(instrs: Vec<Instr<Name, B64>>, limits: ExecutionLimits) -> Result<Run<B64>, ExecError> {
+    fn run_with_limits(instrs: Vec<Instr<Name, B64>>, limits: ExecutionOptions) -> Result<Run<B64>, ExecError> {
         let shared_state = empty_shared_state();
         let mut frame = make_frame(instrs);
-        let task_state = TaskState::new().with_execution_limits(limits);
+        let task_state = TaskState::new().with_execution_options(limits);
         let queue = Worker::new_lifo();
         let mut task_fraction = Fraction::one();
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -15275,7 +15304,7 @@ fn zcaller(za, zb) {
             }
             let results = run_all_observed(
                 program,
-                ExecutionLimits::default().with_path_merging(true),
+                ExecutionOptions::default().with_path_merging(true),
                 &empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -15296,11 +15325,11 @@ fn zcaller(za, zb) {
 
     fn run_all_with_shared_state<'ir>(
         instrs: Vec<Instr<Name, B64>>,
-        limits: ExecutionLimits,
+        limits: ExecutionOptions,
         shared_state: SharedState<'ir, B64>,
     ) -> Vec<Result<Run<B64>, ExecError>> {
         let frame = make_frame(instrs);
-        let task_state = TaskState::new().with_execution_limits(limits);
+        let task_state = TaskState::new().with_execution_options(limits);
         let queue = Worker::new_lifo();
         queue.push(frame.task(TaskId::from_usize(0), &task_state));
         let mut results = Vec::new();
@@ -15373,7 +15402,8 @@ fn zcaller(za, zb) {
     #[test]
     fn branch_limit_truncate_reports_error_after_max_forks() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let limits = ExecutionLimits::default().with_max_forks_per_branch(2).with_call_context_depth(0);
+        let limits = ExecutionOptions::default()
+            .with_limits(ExecutionLimits::default().with_max_forks_per_branch(2).with_call_context_depth(0));
         let (instrs, shared_state) = repeated_call_fork_program(5);
         let results = run_all_with_shared_state(instrs, limits, shared_state);
 
@@ -15393,10 +15423,12 @@ fn zcaller(za, zb) {
     #[test]
     fn branch_limit_concretize_finishes_without_error() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let limits = ExecutionLimits::default()
-            .with_max_forks_per_branch(2)
-            .with_call_context_depth(0)
-            .with_limit_behavior(LimitBehavior::Concretize);
+        let limits = ExecutionOptions::default().with_limits(
+            ExecutionLimits::default()
+                .with_max_forks_per_branch(2)
+                .with_call_context_depth(0)
+                .with_limit_behavior(LimitBehavior::Concretize),
+        );
         let (instrs, shared_state) = repeated_call_fork_program(5);
         let results = run_all_with_shared_state(instrs, limits, shared_state);
 
@@ -15453,8 +15485,9 @@ fn zcaller(za, zb) {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let shared_state = empty_shared_state();
         let var = test_name(100);
-        let task_state =
-            TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_branch(1));
+        let task_state = TaskState::new().with_execution_options(
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_branch(1)),
+        );
 
         for _ in 0..2 {
             let mut frame =
@@ -15534,9 +15567,9 @@ fn zcaller(za, zb) {
             Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
             Instr::End,
         ]);
-        let task_state = TaskState::new().with_execution_limits(
+        let task_state = TaskState::new().with_execution_options(ExecutionOptions::default().with_limits(
             ExecutionLimits::default().with_max_forks_per_path(0).with_limit_behavior(LimitBehavior::Concretize),
-        );
+        ));
         let child_fork_counts = std::sync::Mutex::new(Vec::new());
         let fork_sink = ForkCountCaptureSink { child_fork_counts: &child_fork_counts };
         let mut task_fraction = Fraction::one();
@@ -15577,7 +15610,9 @@ fn zcaller(za, zb) {
             Instr::Monomorphize(var, Ty::Bool, info()),
             Instr::End,
         ]);
-        let task_state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(0));
+        let task_state = TaskState::new().with_execution_options(
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(0)),
+        );
         let child_fork_counts = std::sync::Mutex::new(Vec::new());
         let fork_sink = ForkCountCaptureSink { child_fork_counts: &child_fork_counts };
         let mut task_fraction = Fraction::one();
@@ -15614,7 +15649,7 @@ fn zcaller(za, zb) {
                 Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
                 Instr::End,
             ],
-            ExecutionLimits::default(),
+            ExecutionOptions::default(),
             empty_shared_state(),
         );
 
@@ -15634,10 +15669,12 @@ fn zcaller(za, zb) {
                 Instr::Copy(Loc::Id(RETURN), Exp::Unit, selected),
                 Instr::End,
             ],
-            ExecutionLimits::default()
-                .with_max_forks_per_branch(0)
-                .with_limit_region(SourceRegion::from_source_loc(selected))
-                .with_limit_behavior(LimitBehavior::Concretize),
+            ExecutionOptions::default().with_limits(
+                ExecutionLimits::default()
+                    .with_max_forks_per_branch(0)
+                    .with_limit_region(SourceRegion::from_source_loc(selected))
+                    .with_limit_behavior(LimitBehavior::Concretize),
+            ),
             empty_shared_state(),
         );
 
@@ -15658,10 +15695,12 @@ fn zcaller(za, zb) {
                 Instr::Copy(Loc::Id(RETURN), Exp::Unit, outside),
                 Instr::End,
             ],
-            ExecutionLimits::default()
-                .with_max_forks_per_branch(0)
-                .with_limit_region(SourceRegion::from_source_loc(selected))
-                .with_limit_behavior(LimitBehavior::Concretize),
+            ExecutionOptions::default().with_limits(
+                ExecutionLimits::default()
+                    .with_max_forks_per_branch(0)
+                    .with_limit_region(SourceRegion::from_source_loc(selected))
+                    .with_limit_behavior(LimitBehavior::Concretize),
+            ),
             empty_shared_state(),
         );
 
@@ -15680,7 +15719,7 @@ fn zcaller(za, zb) {
                 Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
                 Instr::End,
             ],
-            ExecutionLimits::default().with_max_forks_per_path(1),
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(1)),
             empty_shared_state(),
         );
 
@@ -15705,7 +15744,9 @@ fn zcaller(za, zb) {
         );
         let ret_ty: &'static Ty<Name> = Box::leak(Box::new(Ty::Bits(2)));
         let frame = LocalFrame::new(test_name(25), &[], ret_ty, None, instrs);
-        let task_state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(3));
+        let task_state = TaskState::new().with_execution_options(
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(3)),
+        );
         let queue = Worker::new_lifo();
         queue.push(frame.task(TaskId::from_usize(0), &task_state));
         let mut models = Vec::new();
@@ -15755,9 +15796,9 @@ fn zcaller(za, zb) {
         let var = test_name(100);
         let mut frame =
             make_frame(vec![Instr::Decl(var, Ty::Bool, info()), Instr::Jump(Exp::Id(var), 2, info()), Instr::End]);
-        let task_state = TaskState::new().with_execution_limits(
+        let task_state = TaskState::new().with_execution_options(ExecutionOptions::default().with_limits(
             ExecutionLimits::default().with_max_path_depth(0).with_limit_behavior(LimitBehavior::Concretize),
-        );
+        ));
         let queue = Worker::new_lifo();
         let mut task_fraction = Fraction::one();
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -15792,7 +15833,9 @@ fn zcaller(za, zb) {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let shared_state = empty_shared_state();
         let mut frame = make_frame(vec![Instr::Goto(0)]);
-        let task_state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_path_depth(0));
+        let task_state = TaskState::new().with_execution_options(
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_path_depth(0)),
+        );
         let queue = Worker::new_lifo();
         let mut task_fraction = Fraction::one();
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -15823,7 +15866,7 @@ fn zcaller(za, zb) {
     #[test]
     fn depth_limit_reports_error_after_max_steps() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let limits = ExecutionLimits::default().with_max_path_depth(2);
+        let limits = ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_path_depth(2));
         let result = run_with_limits(vec![Instr::Goto(1), Instr::Goto(2), Instr::Goto(3), Instr::End], limits);
 
         match result {
@@ -15835,7 +15878,7 @@ fn zcaller(za, zb) {
     #[test]
     fn loop_limit_reports_error_after_max_backjumps() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let limits = ExecutionLimits::default().with_max_backjumps_per_loop(2);
+        let limits = ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_backjumps_per_loop(2));
         let result = run_with_limits(vec![Instr::Goto(0)], limits);
 
         match result {
@@ -15854,14 +15897,16 @@ fn zcaller(za, zb) {
         let info = info();
         let seed = (0..1024)
             .find(|seed| {
-                let task_state = TaskState::<B64>::new().with_execution_limits(
-                    ExecutionLimits::default()
-                        .with_max_backjumps_per_loop(0)
-                        .with_branch_sampling_seed(*seed)
-                        .with_limit_behavior(LimitBehavior::Concretize),
+                let task_state = TaskState::<B64>::new().with_execution_options(
+                    ExecutionOptions::default().with_limits(
+                        ExecutionLimits::default()
+                            .with_max_backjumps_per_loop(0)
+                            .with_branch_sampling_seed(*seed)
+                            .with_limit_behavior(LimitBehavior::Concretize),
+                    ),
                 );
                 let handler = ExecutionLimitHandler::new(
-                    task_state.execution_limits.as_ref().expect("configured limits must be active"),
+                    &task_state.execution_options.as_ref().expect("configured limits must be active").limits,
                 );
                 let mut path = ExecutionLimitPathState::default();
                 matches!(
@@ -15877,10 +15922,12 @@ fn zcaller(za, zb) {
                 )
             })
             .expect("必须能找到首轮选择回边的 sampling seed");
-        let limits = ExecutionLimits::default()
-            .with_max_backjumps_per_loop(0)
-            .with_branch_sampling_seed(seed)
-            .with_limit_behavior(LimitBehavior::Concretize);
+        let limits = ExecutionOptions::default().with_limits(
+            ExecutionLimits::default()
+                .with_max_backjumps_per_loop(0)
+                .with_branch_sampling_seed(seed)
+                .with_limit_behavior(LimitBehavior::Concretize),
+        );
         let result = run_with_limits(
             vec![Instr::Decl(var, Ty::Bool, info), Instr::Jump(Exp::Id(var), 1, info), Instr::End],
             limits,
@@ -15899,7 +15946,8 @@ fn zcaller(za, zb) {
     fn path_fork_limit_truncates_serial_if_else_chain() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let (instrs, shared_state) = repeated_call_fork_program(5);
-        let limits = ExecutionLimits::default().with_max_forks_per_branch(100).with_max_forks_per_path(2);
+        let limits = ExecutionOptions::default()
+            .with_limits(ExecutionLimits::default().with_max_forks_per_branch(100).with_max_forks_per_path(2));
         let results = run_all_with_shared_state(instrs, limits, shared_state);
 
         let branch_limit = results.into_iter().find_map(|result| match result {
@@ -15919,10 +15967,12 @@ fn zcaller(za, zb) {
     fn path_fork_limit_concretize_finishes_serial_if_else_chain() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let (instrs, shared_state) = repeated_call_fork_program(5);
-        let limits = ExecutionLimits::default()
-            .with_max_forks_per_branch(100)
-            .with_max_forks_per_path(2)
-            .with_limit_behavior(LimitBehavior::Concretize);
+        let limits = ExecutionOptions::default().with_limits(
+            ExecutionLimits::default()
+                .with_max_forks_per_branch(100)
+                .with_max_forks_per_path(2)
+                .with_limit_behavior(LimitBehavior::Concretize),
+        );
         let results = run_all_with_shared_state(instrs, limits, shared_state);
 
         assert!(results.iter().any(|result| matches!(result, Ok(Run::Finished(Val::Unit)))));
@@ -15934,7 +15984,8 @@ fn zcaller(za, zb) {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let (instrs, shared_state, regs, lets) = real_zrx_program();
         let zrx = shared_state.symtab.lookup("zrX");
-        let limits = ExecutionLimits::default().with_max_forks_per_branch(100).with_max_forks_per_path(5);
+        let limits = ExecutionOptions::default()
+            .with_limits(ExecutionLimits::default().with_max_forks_per_branch(100).with_max_forks_per_path(5));
         let results = run_all_with_bindings(instrs, limits, shared_state, regs, lets);
 
         let branch_limit = results.into_iter().find_map(|result| match result {
@@ -15954,7 +16005,7 @@ fn zcaller(za, zb) {
     fn real_ir_per_branch_cannot_detect_serial_chain() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let (instrs, shared_state, regs, lets) = real_zrx_program();
-        let limits = ExecutionLimits::default().with_max_forks_per_branch(2);
+        let limits = ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_branch(2));
         let results = run_all_with_bindings(instrs, limits, shared_state, regs, lets);
 
         assert!(results.iter().any(|result| matches!(result, Ok(Run::Finished(Val::Bits(_))))));
@@ -15965,10 +16016,12 @@ fn zcaller(za, zb) {
     fn real_ir_concretize_continues_register_read() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let (instrs, shared_state, regs, lets) = real_zrx_program();
-        let limits = ExecutionLimits::default()
-            .with_max_forks_per_branch(100)
-            .with_max_forks_per_path(5)
-            .with_limit_behavior(LimitBehavior::Concretize);
+        let limits = ExecutionOptions::default().with_limits(
+            ExecutionLimits::default()
+                .with_max_forks_per_branch(100)
+                .with_max_forks_per_path(5)
+                .with_limit_behavior(LimitBehavior::Concretize),
+        );
         let results = run_all_with_bindings(instrs, limits, shared_state, regs, lets);
 
         assert!(results.iter().any(|result| matches!(result, Ok(Run::Finished(Val::Bits(_))))));
@@ -16097,8 +16150,10 @@ fn zsteptest(zu) {
 }
 "#;
         let (shared_state, regs, lets) = shared_state_and_bindings_from_ir(STEPT_IR);
-        let limits = ExecutionLimits::default().with_max_path_depth(1).with_limit_behavior(LimitBehavior::Concretize);
-        let task_state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_limits(
+            ExecutionLimits::default().with_max_path_depth(1).with_limit_behavior(LimitBehavior::Concretize),
+        );
+        let task_state = TaskState::new().with_execution_options(limits);
         let collected: Arc<std::sync::Mutex<u32>> = Arc::new(std::sync::Mutex::new(0));
 
         execute_ir_function_with_checkpoint_multi_thread(
@@ -16136,14 +16191,17 @@ fn zsteptest(zu) {
 }
 "#;
         let (shared_state, regs, lets) = shared_state_and_bindings_from_ir(STEPT_IR);
-        let limits = ExecutionLimits::default().with_config(
-            &crate::config::ExecutionLimitsConfig {
-                on_path_timeout: crate::config::PathFailureAction::Dead,
+        let limits = ExecutionOptions::from_config(
+            &crate::config::ExecutionConfig {
+                execution_limits: crate::config::ExecutionLimitsConfig {
+                    on_path_timeout: crate::config::PathFailureAction::Dead,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             &shared_state.symtab,
         );
-        let task_state = TaskState::new().with_execution_limits(limits);
+        let task_state = TaskState::new().with_execution_options(limits);
         let collected: Arc<std::sync::Mutex<u32>> = Arc::new(std::sync::Mutex::new(0));
 
         execute_ir_function_with_checkpoint_multi_thread(
@@ -16390,14 +16448,17 @@ fn zmemreadfork(zu) {
     fn start_single_timeout_none_is_unlimited() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let shared_state = empty_shared_state();
-        let limits = ExecutionLimits::default().with_config(
-            &crate::config::ExecutionLimitsConfig {
-                on_path_timeout: crate::config::PathFailureAction::Dead,
+        let limits = ExecutionOptions::from_config(
+            &crate::config::ExecutionConfig {
+                execution_limits: crate::config::ExecutionLimitsConfig {
+                    on_path_timeout: crate::config::PathFailureAction::Dead,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             &shared_state.symtab,
         );
-        let task_state = TaskState::new().with_execution_limits(limits);
+        let task_state = TaskState::new().with_execution_options(limits);
         let timeout_hits = std::sync::Mutex::new(0);
         let finished_hits = std::sync::Mutex::new(0);
 
@@ -16597,9 +16658,9 @@ fn zmemreadfork(zu) {
         let instrs: &'static [Instr<Name, B64>] = Box::leak(worker_invariant_limit_program().into_boxed_slice());
         let ret_ty: &'static Ty<Name> = Box::leak(Box::new(Ty::Bool));
         let frame = LocalFrame::new(test_name(25), &[], ret_ty, None, instrs);
-        let task_state = TaskState::new().with_execution_limits(
+        let task_state = TaskState::new().with_execution_options(ExecutionOptions::default().with_limits(
             ExecutionLimits::default().with_max_forks_per_branch(1).with_limit_behavior(LimitBehavior::Truncate),
-        );
+        ));
         let task = frame.task_with_checkpoint(TaskId::from_usize(0), &task_state, Checkpoint::new());
         let collected: Arc<std::sync::Mutex<Vec<(String, u64)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
@@ -16654,9 +16715,9 @@ fn zmemreadfork(zu) {
         let instrs: &'static [Instr<Name, B64>] = Box::leak(worker_invariant_sampling_program().into_boxed_slice());
         let ret_ty: &'static Ty<Name> = Box::leak(Box::new(Ty::I64));
         let frame = LocalFrame::new(test_name(25), &[], ret_ty, None, instrs);
-        let task_state = TaskState::new().with_execution_limits(
+        let task_state = TaskState::new().with_execution_options(ExecutionOptions::default().with_limits(
             ExecutionLimits::default().with_max_forks_per_path(1).with_limit_behavior(LimitBehavior::Concretize),
-        );
+        ));
         let task = frame.task_with_checkpoint(TaskId::from_usize(0), &task_state, Checkpoint::new());
         let collected: Arc<std::sync::Mutex<Vec<(i64, u64)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
@@ -17135,7 +17196,7 @@ fn zmemreadfork(zu) {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -17170,7 +17231,7 @@ fn zmemreadfork(zu) {
                         Instr::Copy(Loc::Id(RETURN), Exp::Call(Op::Eq, vec![Exp::Id(x), Exp::Id(x)]), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     shared,
                     RegisterBindings::new(),
                     lets,
@@ -17202,7 +17263,7 @@ fn zmemreadfork(zu) {
                         Instr::PrimopBinary(Loc::Id(RETURN), pow, Exp::Id(n), Exp::I128(2), info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    ExecutionOptions::default().with_path_merging(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -17296,7 +17357,7 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_path_merging(enabled),
+                ExecutionOptions::default().with_path_merging(enabled),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -17332,7 +17393,7 @@ fn zmemreadfork(zu) {
             instrs.push(Instr::End);
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_max_forks_per_path(3),
+                ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(3)),
                 shared,
                 RegisterBindings::new(),
                 lets,
@@ -17379,7 +17440,7 @@ fn zmemreadfork(zu) {
             };
             let results = run_all_observed(
                 vec![consume, Instr::End],
-                ExecutionLimits::default().with_max_forks_per_path(3),
+                ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(3)),
                 &shared,
                 RegisterBindings::new(),
                 lets,
@@ -17427,7 +17488,7 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_path_merging(enabled),
+                ExecutionOptions::default().with_path_merging(enabled),
                 shared,
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -17808,7 +17869,7 @@ fn zmemreadfork(zu) {
             lets.insert(cc, UVal::Init(Val::Ctor(tag, Box::new(Val::I128(16)))));
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_path_merging(enabled),
+                ExecutionOptions::default().with_path_merging(enabled),
                 shared,
                 RegisterBindings::new(),
                 lets,
@@ -17924,7 +17985,7 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_path_merging(enabled),
+                ExecutionOptions::default().with_path_merging(enabled),
                 shared,
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -18008,7 +18069,7 @@ fn zmemreadfork(zu) {
         ]);
         frame.vars_mut().insert(flag, UVal::Init(Val::Symbolic(cond)));
         frame.regs_mut().insert(reg, true, UVal::Init(Val::Bits(B64::zeros(8))));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
         let output = Mutex::new(0);
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -18055,7 +18116,9 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_max_path_depth(1).with_path_merging(enabled),
+                ExecutionOptions::default()
+                    .with_limits(ExecutionLimits::default().with_max_path_depth(1))
+                    .with_path_merging(enabled),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -18088,7 +18151,7 @@ fn zmemreadfork(zu) {
             let stats = shared.execution_stats.clone();
             let results = run_all_with_bindings(
                 instrs.clone(),
-                ExecutionLimits::default().with_path_merging(enabled),
+                ExecutionOptions::default().with_path_merging(enabled),
                 shared,
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -18132,7 +18195,7 @@ fn zmemreadfork(zu) {
         let stats = shared.execution_stats.clone();
         let results = run_all_with_bindings(
             instrs,
-            ExecutionLimits::default().with_path_merging(true),
+            ExecutionOptions::default().with_path_merging(true),
             shared,
             RegisterBindings::new(),
             HashMap::default(),
@@ -18165,7 +18228,7 @@ fn zmemreadfork(zu) {
         ];
         let results = run_all_with_bindings(
             instrs,
-            ExecutionLimits::default().with_path_merging(true),
+            ExecutionOptions::default().with_path_merging(true),
             empty_shared_state(),
             RegisterBindings::new(),
             HashMap::default(),
@@ -18208,7 +18271,7 @@ fn zmemreadfork(zu) {
             Instr::End,
         ];
 
-        let limits_merge = ExecutionLimits::default().with_path_merging(true);
+        let limits_merge = ExecutionOptions::default().with_path_merging(true);
         let results_merge = run_all_with_bindings(
             instrs,
             limits_merge,
@@ -18238,7 +18301,7 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_path_merging(enabled),
+                ExecutionOptions::default().with_path_merging(enabled),
                 shared,
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -18265,7 +18328,9 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_max_path_depth(2).with_path_merging(enabled),
+                ExecutionOptions::default()
+                    .with_limits(ExecutionLimits::default().with_max_path_depth(2))
+                    .with_path_merging(enabled),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -18294,7 +18359,7 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_path_merging(enabled),
+                ExecutionOptions::default().with_path_merging(enabled),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -18487,7 +18552,9 @@ fn zmemreadfork(zu) {
                 Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
                 Instr::End,
             ];
-            let limits = ExecutionLimits::default().with_path_merging(enabled).with_max_backjumps_per_loop(1);
+            let limits = ExecutionOptions::default()
+                .with_limits(ExecutionLimits::default().with_max_backjumps_per_loop(1))
+                .with_path_merging(enabled);
             let results = run_all_with_bindings(
                 instrs,
                 limits,

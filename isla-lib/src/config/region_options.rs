@@ -11,7 +11,7 @@ static DEFAULT_OPTIONS: OnceLock<RegionOptions> = OnceLock::new();
 
 impl Default for RegionOptions {
     fn default() -> Self {
-        Self::from_config(&super::ExecutionLimitsConfig::default())
+        Self::from_config(&super::ExecutionConfig::default())
     }
 }
 

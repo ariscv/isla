@@ -44,7 +44,7 @@ pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     } else {
         if grouped
             && frame.region_arrivals.len() > 1
-            && !state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks)
+            && !state.execution_options.as_ref().is_some_and(|options| options.limits.tracks_policy_forks())
         {
             prepare_group_signatures(frame, entry_signatures);
         }
@@ -131,7 +131,7 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         group.region_arm = None;
         let fork = (count > 1).then(|| {
             let limits = cost::make_mut(&mut group.execution_limit_state);
-            let id = if state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks) {
+            let id = if state.execution_options.as_ref().is_some_and(|options| options.limits.tracks_policy_forks()) {
                 limits.record_trace_fork()
             } else {
                 let id = limits.record_fork();

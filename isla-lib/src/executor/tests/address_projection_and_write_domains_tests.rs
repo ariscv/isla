@@ -69,7 +69,7 @@ fn 唯一低位投影不得改变宽地址写事件() {
                     frame.lets_mut().insert(right, UVal::Init(Val::Bits(low.set_slice(width - 1, B129::BIT_ONE))));
                     frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::default());
                     let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                     let out = Mutex::new(Vec::new());
                     start_single(
                         frame.task(TaskId::fresh(), &state),
@@ -206,8 +206,10 @@ fn 单态化必须保留有符号整数极值与布尔完整候选域() {
             Instr::End,
         ]);
         frame.vars_mut().insert(id, UVal::Init(Val::Symbolic(source)));
-        let state = TaskState::new()
-            .with_execution_limits(ExecutionLimits::default().with_max_forks_per_path((choices.len() - 1) as u32));
+        let state = TaskState::new().with_execution_options(
+            ExecutionOptions::default()
+                .with_limits(ExecutionLimits::default().with_max_forks_per_path((choices.len() - 1) as u32)),
+        );
         let out = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -327,7 +329,7 @@ fn 混合特殊寄存器读取与普通写入不得改变轨迹() {
             ]);
             frame.regs_mut().insert(source, false, UVal::Init(Val::Bits(B64::new(17, 8))));
             frame.regs_mut().insert(dest, false, UVal::Init(Val::Bits(B64::new(0, 8))));
-            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+            let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
             let out = Mutex::new(Vec::new());
             start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, mut solver, out| {
                 let Ok((Run::Finished(_), frame)) = result else { panic!("混合寄存器读写必须完成") };
@@ -393,7 +395,7 @@ fn 交叉跳转与连续菱形必须逐输入保持结果和路径覆盖() {
                 let frame = make_frame(instrs.clone());
                 let out = Mutex::new(BTreeSet::new());
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 start_single(
                     frame.task(TaskId::fresh(), &state),
                     &empty_shared_state(),

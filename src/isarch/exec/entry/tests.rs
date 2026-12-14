@@ -1,6 +1,6 @@
 use super::*;
 use isla_lib::bitvector::b64::B64;
-use isla_lib::executor::{start_multi, ExecutionLimits, Run, TaskId, TaskState};
+use isla_lib::executor::{start_multi, ExecutionOptions, Run, TaskId, TaskState};
 use isla_lib::ir::{Def, IRTypeInfo, Symtab, Ty, UVal, RETURN};
 use isla_lib::ir::{Exp as IrExp, Instr, Loc, Op};
 use isla_lib::primop::variadic_primops;
@@ -577,7 +577,7 @@ fn finite_fields_resume_inside_a_callee_at_the_first_consumption() {
                 (8, checkpoint(&mut solver))
             })
             .collect();
-        let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let task = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
         let shared_entries = plan(encodings.clone(), &base, root, &args, &shared, &task);
         if early {
             assert_eq!(shared_entries.iter().map(Entry::members).collect::<Vec<_>>(), [&[0], &[1], &[2], &[3]]);
@@ -917,7 +917,7 @@ fn a_single_entry_boundary_reuses_the_merged_prefix() {
             (1, checkpoint(&mut solver))
         })
         .collect();
-    let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let task = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let planned = plan(encodings.clone(), &base, root, &args, &shared, &task);
     assert_eq!(planned.len(), 1);
     assert_eq!(
@@ -1019,7 +1019,7 @@ fn a_region_with_two_entry_boundaries_keeps_the_original_joins_and_signatures() 
             (1, checkpoint(&mut solver))
         })
         .collect();
-    let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let task = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let planned = plan(encodings.clone(), &base, root, &args, &shared, &task);
     assert_eq!(planned.len(), 1);
     assert_eq!(planned[0].group.as_ref().unwrap().resume_at.iter().map(|point| point.pc).collect::<Vec<_>>(), [2, 4]);
@@ -1085,7 +1085,7 @@ fn frozen_rv64_entry_groups() {
     let types = IRTypeInfo::new(&arch);
     let mut frozen_config: toml::Value = std::fs::read_to_string(frozen.join("load.toml")).unwrap().parse().unwrap();
     // 冻结配置早于统一区域事务，测试副本移除已废止的局部提交选项。
-    frozen_config["execution_limits"]["path_merge"].as_table_mut().unwrap().remove("partial_commit_state_effect");
+    frozen_config["execution_options"]["path_merge"].as_table_mut().unwrap().remove("partial_commit_state_effect");
     let file = std::env::temp_dir().join(format!("isla-frozen-rv64-entry-{}.toml", std::process::id()));
     std::fs::write(&file, frozen_config.to_string()).unwrap();
     let loaded = crate::model_config::load::<B129>(&mut Sha256::new(), &file, None, &symtab, &types, &arch);
@@ -1100,10 +1100,8 @@ fn frozen_rv64_entry_groups() {
     let Initialized { regs, lets, shared_state } =
         initialize_architecture(&mut arch, symtab, types, &config, AssertionMode::Optimistic, true);
     let execute = target.execution_function(&shared_state.symtab).expect("目标模型缺少执行入口");
-    let task = TaskState::new().with_execution_limits(ExecutionLimits::for_symbolic_dag(
-        config.execution_limits.as_ref(),
-        &shared_state.symtab,
-    ));
+    let task = TaskState::new()
+        .with_execution_options(ExecutionOptions::for_symbolic_dag(&config.execution, &shared_state.symtab));
     for (name, raw, expected) in
         [("zAMO", 164, 41), ("zLOAD", 7, 4), ("zLOADRES", 8, 2), ("zSTORECON", 8, 2), ("zSTORE", 4, 4)]
     {

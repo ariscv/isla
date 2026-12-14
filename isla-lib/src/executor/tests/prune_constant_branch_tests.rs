@@ -72,7 +72,7 @@ fn run_case(defer: bool, no_smt: bool) {
         frame.function_name = TOP_LEVEL_LET;
         frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(input_sym)));
         frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(condition)));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(defer));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(defer));
         let output = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -152,8 +152,8 @@ fn store_admission_uses_current_readonly_boolean_argument() {
     ];
     let template = make_frame(body);
     shared.functions.insert(function, (vec![(reservation, &Ty::Bool), (gate, &Ty::Bool)], &Ty::Bool, template.instrs));
-    let limits = ExecutionLimits::default().with_path_merging(true);
-    let state = TaskState::new().with_execution_limits(limits);
+    let limits = ExecutionOptions::default().with_path_merging(true);
+    let state = TaskState::new().with_execution_options(limits);
     let queue = Worker::new_lifo();
     let sink = SingleForkSink { queue: &queue };
     let context = Context::new(Config::new());

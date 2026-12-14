@@ -137,8 +137,14 @@ pub(super) fn input_manifest() -> Value {
     let mut inputs = BTreeMap::new();
     for (index, arg) in args.iter().enumerate() {
         let (name, path) = match arg.split_once('=') {
-            Some((name @ ("--arch" | "--config" | "--execution-limits-config"), path)) => (name, path),
-            _ if matches!(arg.as_str(), "-A" | "--arch" | "-C" | "--config" | "--execution-limits-config") => {
+            Some((name @ ("--arch" | "--config" | "--execution-limits-config" | "--path-merge-config"), path)) => {
+                (name, path)
+            }
+            _ if matches!(
+                arg.as_str(),
+                "-A" | "--arch" | "-C" | "--config" | "--execution-limits-config" | "--path-merge-config"
+            ) =>
+            {
                 (arg.as_str(), args.get(index + 1).expect("已解析选项必须具有参数").as_str())
             }
             _ => continue,

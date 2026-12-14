@@ -25,7 +25,7 @@ fn run_guard(
 ) -> Vec<Result<Run<B64>, ExecError>> {
     run_all_with_shared_bindings(
         program,
-        ExecutionLimits::default().with_path_merging(merge),
+        ExecutionOptions::default().with_path_merging(merge),
         shared,
         RegisterBindings::new(),
         Bindings::default(),
@@ -165,7 +165,7 @@ fn compound_comparison_guard_preserves_short_circuit_and_exception() {
                 instructions.clone(),
                 &shared,
                 0,
-                ExecutionLimits::default().with_path_merging(merge),
+                ExecutionOptions::default().with_path_merging(merge),
                 crate::memory::Memory::new(),
                 |frame, solver| {
                     let symbol = solver.declare_bitvector(3, info());

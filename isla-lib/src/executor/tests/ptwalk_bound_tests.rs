@@ -68,7 +68,7 @@ fn check_walk(defer: bool) {
         program,
         &shared,
         1,
-        ExecutionLimits::default().with_path_merging(true),
+        ExecutionOptions::default().with_path_merging(true),
         crate::memory::Memory::new(),
         |frame, solver| {
             let sv_width = solver.declare_const(smtlib::Ty::BitVec(64), info());
@@ -205,7 +205,7 @@ fn zwalk(zlevel) {
                 prog.clone(),
                 &shared,
                 0,
-                ExecutionLimits::default().with_path_merging(true),
+                ExecutionOptions::default().with_path_merging(true),
                 crate::memory::Memory::new(),
                 |frame, solver| {
                     let (sv39, sv48, wide_level) = superpage_level(solver, decrements);
@@ -407,7 +407,7 @@ fn zmask(zok, zshift) {
             program,
             &shared,
             0,
-            ExecutionLimits::default().with_path_merging(true),
+            ExecutionOptions::default().with_path_merging(true),
             crate::memory::Memory::new(),
             |frame, solver| {
                 let (choices, ok, payload) = merged_length(solver);

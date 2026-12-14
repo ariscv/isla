@@ -346,6 +346,8 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                             // 先发布父线程的恢复请求，归还名额时才能优先唤醒它。
                             drop(finish);
                             next = self.finish_job(scope, false, reuse);
+                            #[cfg(test)]
+                            region_arm::observe(arm.state, "worker_slot_released").expect("名额归还观察点不可失败");
                             if resident && !failed && !recycle {
                                 next = queue.take_with_cache(tid, Some(memory));
                             }

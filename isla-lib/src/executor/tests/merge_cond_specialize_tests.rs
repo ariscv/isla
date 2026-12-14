@@ -176,7 +176,7 @@ fn run_after_ram_and_register_join(reuse_condition: bool) {
     ];
     let mut memory = Memory::new();
     memory.add_symbolic_region(0x1000..0x1008);
-    let limits = ExecutionLimits::default().with_path_merging(true);
+    let limits = ExecutionOptions::default().with_path_merging(true);
     let (paths, _, _) = paths_with_solver_state(
         program,
         &shared,

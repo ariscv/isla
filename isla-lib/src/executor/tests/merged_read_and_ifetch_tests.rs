@@ -27,7 +27,7 @@ fn 合并后的普通读必须保留符号区域名称() {
             } else {
                 frame.memory_mut().add_symbolic_region(0x1000..0x2000);
             }
-            let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+            let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
             let out = Mutex::new(Vec::new());
             start_single(
                 frame.task(TaskId::fresh(), &state),
@@ -102,7 +102,7 @@ fn 合并索引经向量选出构造子后必须保留错误解包路径() {
                 Instr::Copy(Loc::Id(RETURN), Exp::Unwrap(tag_a, Box::new(Exp::Id(selected))), info()),
                 Instr::End,
             ],
-            ExecutionLimits::default().with_path_merging(enabled),
+            ExecutionOptions::default().with_path_merging(enabled),
             shared,
             RegisterBindings::new(),
             bindings,
@@ -228,7 +228,7 @@ fn 边界菱形和回边必须保持单态化候选与特殊寄存器事件() {
                 let mut frame = make_frame(instrs);
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::zeros(8))));
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Arc::new(Mutex::new(BTreeSet::new()));
                 let task = frame.task(TaskId::fresh(), &state);
                 drop(frame);
@@ -313,7 +313,9 @@ fn 相关符号长度与超宽取指地址必须保留合法组合和完整轨�
         frame.vars_mut().insert(n, UVal::Init(Val::Symbolic(length)));
         frame.memory_mut().add_symbolic_code_region(0..32);
         frame.memory_mut().add_excluded_region(8..16);
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(4));
+        let state = TaskState::new().with_execution_options(
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(4)),
+        );
         let out = Arc::new(Mutex::new(BTreeSet::new()));
         let task = frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver));
         drop(frame);

@@ -43,6 +43,19 @@ impl<B: BV> Solver<'_, B> {
         self.validates_candidates().then(|| self.check_sat(info))
     }
 
+    pub(crate) fn check_domain_error_path(&mut self, info: SourceLoc) -> Result<(), crate::error::ExecError> {
+        use crate::error::ExecError;
+        if self.arm_error_guard_is_dead(&Exp::Bool(true)) {
+            return Err(ExecError::SolverDroppedPath);
+        }
+        let result = self.with_region_resume_queries(|solver| solver.check_candidate_sat(info));
+        match result {
+            Some(result) if result.is_unsat()? => Err(ExecError::SolverDroppedPath),
+            Some(_) => Ok(()),
+            None => Err(ExecError::Unproven(self.no_smt_cannot_continue("primop_domain", info))),
+        }
+    }
+
     pub(crate) fn check_region_exit(
         &mut self,
         info: SourceLoc,
