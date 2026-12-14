@@ -550,7 +550,7 @@ pub(super) fn update_subrange<B: BV>(
         // 长度可能超过目标时，单独约束长度，防止差值下溢放行错误的位置。
         binary(Exp::And, fits, in_bounds)
     };
-    check_vector_range(in_bounds, "vector_update", solver, info)?;
+    check_range(in_bounds, ExecError::OutOfBounds("vector_update"), solver, info)?;
 
     let shift = |data| smt_shift(data, target.cap, index.clone(), 128, Exp::Bvshl, zero(target.cap));
     let mask = shift(low_mask(target.cap, update.len.clone()));

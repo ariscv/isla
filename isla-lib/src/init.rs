@@ -62,8 +62,58 @@ use crate::ir::*;
 use crate::log;
 use crate::primop;
 use crate::register::RegisterBindings;
-use crate::smt::{Context, EnumMember};
+use crate::smt::{Context, EnumMember, Solver};
+use crate::source_loc::SourceLoc;
 use crate::zencode;
+
+// SMT 中的整数和同宽位向量共用一种表示。按声明递归恢复整数，不能直接导出模型位串。
+fn concretize_let<B: BV>(
+    value: &mut Val<B>,
+    ty: &Ty<Name>,
+    types: Typedefs,
+    solver: &mut Solver<B>,
+) -> Result<(), crate::error::ExecError> {
+    let info = SourceLoc::unknown();
+    match (&mut *value, ty) {
+        (Val::Struct(fields), Ty::Struct(name)) => {
+            for (field, child) in fields {
+                concretize_let(child, &types.structs[name][field], types, solver)?;
+            }
+        }
+        (Val::Vector(items), Ty::Vector(inner) | Ty::FixedVector(_, inner)) | (Val::List(items), Ty::List(inner)) => {
+            for item in items {
+                concretize_let(item, inner, types, solver)?;
+            }
+        }
+        (Val::Ctor(tag, payload), Ty::Union(name)) => {
+            let (_, inner) = types.unions[name].iter().find(|(id, _)| id == tag).unwrap();
+            concretize_let(payload, inner, types, solver)?;
+        }
+        (Val::SymbolicCtor(tag, fields), Ty::Union(_)) => {
+            if let Some(id) = primop::proven_symbolic_i128(*tag, solver, info)? {
+                let name = Name::from_u32(id as u32);
+                *value = Val::Ctor(name, Box::new(fields.remove(&name).unwrap()));
+                concretize_let(value, ty, types, solver)?;
+            }
+        }
+        (Val::Guarded(guard, pair), _) => {
+            if let Val::Bool(selected) = primop::concretize_unique_scalar(Val::Symbolic(*guard), solver, info)? {
+                *value = if selected { pair.0.clone() } else { pair.1.clone() };
+                concretize_let(value, ty, types, solver)?;
+            }
+        }
+        (Val::Symbolic(sym), Ty::I64 | Ty::I128) => {
+            if let Some(n) = primop::proven_symbolic_i128(*sym, solver, info)? {
+                *value = if *ty == Ty::I64 { Val::I64(n.try_into().unwrap()) } else { Val::I128(n) };
+            }
+        }
+        (scalar, _) if scalar.is_symbolic() => {
+            *scalar = primop::concretize_unique_scalar(scalar.clone(), solver, info)?;
+        }
+        _ => (),
+    }
+    Ok(())
+}
 
 fn initialize_letbinding<'ir, B: BV>(
     context: &OnceCell<Context>,
@@ -73,7 +123,7 @@ fn initialize_letbinding<'ir, B: BV>(
     const_primops: &HashMap<String, (Reset<B>, crate::primop::Effect)>,
     registers: &Mutex<RegisterBindings<'ir, B>>,
     letbindings: &Mutex<Bindings<'ir, B>>,
-) {
+) -> Result<(), String> {
     let vars: Vec<_> = bindings.iter().map(|(id, ty)| (*id, ty)).collect();
     let configured_resets: HashMap<_, _> = bindings
         .iter()
@@ -82,6 +132,13 @@ fn initialize_letbinding<'ir, B: BV>(
             const_primops.get(&symbol).map(|(reset, _)| (*id, reset.clone()))
         })
         .collect();
+    // 直接声明的 undefined 没有要跨求解器保存的约束或别名。沿用首次读取时声明的语义。
+    if let ([(id, ty)], [Instr::Copy(Loc::Id(dst), Exp::Undefined(src), _), Instr::End]) = (bindings, setup) {
+        if id == dst && ty == src && configured_resets.is_empty() {
+            letbindings.lock().unwrap().insert(*id, UVal::Uninit(ty));
+            return Ok(());
+        }
+    }
     let task_state = TaskState::new();
     let task = {
         let regs = registers.lock().unwrap();
@@ -92,16 +149,18 @@ fn initialize_letbinding<'ir, B: BV>(
             .task(TaskId::fresh(), &task_state)
     };
 
+    let exports = Mutex::new(Ok(Bindings::default()));
     start_initializer(
         task,
         context,
         shared_state,
-        &letbindings,
-        &move |_tid, _task_id, result, shared_state, mut solver, letbindings| match result {
+        &exports,
+        &move |_tid, _task_id, result, shared_state, mut solver, exports| match result {
             Ok((_, frame)) => {
-                let mut state = letbindings.lock().unwrap();
+                let mut output = exports.lock().unwrap();
+                let Ok(state) = &mut *output else { return };
                 for (id, ty) in bindings.iter() {
-                    if let Some(reset) = configured_resets.get(id) {
+                    let mut binding = if let Some(reset) = configured_resets.get(id) {
                         let value =
                             reset(frame.memory(), shared_state.typedefs(), &mut solver).unwrap_or_else(|error| {
                                 panic!(
@@ -117,27 +176,43 @@ fn initialize_letbinding<'ir, B: BV>(
                                 error
                             )
                         });
-                        state.insert(*id, UVal::Init(value));
+                        UVal::Init(value)
                     } else if let Some(value) = frame.vars().get(id) {
-                        let mut binding = value.clone();
-                        if let UVal::Init(value) = &mut binding {
-                            crate::primop_util::materialize_overlays(
-                                value,
-                                &mut solver,
-                                crate::source_loc::SourceLoc::unknown(),
-                            )
-                            .expect("顶层初始化值中的向量必须能展开");
-                        }
-                        state.insert(*id, binding);
+                        value.clone()
                     } else {
                         let symbol = zencode::decode(shared_state.symtab.to_str(*id));
-                        log!(log::VERBOSE, &format!("No value for symbol {}", symbol))
+                        log!(log::VERBOSE, &format!("No value for symbol {}", symbol));
+                        continue;
+                    };
+                    if let UVal::Init(value) = &mut binding {
+                        let info = SourceLoc::unknown();
+                        crate::primop_util::materialize_overlays(value, &mut solver, info)
+                            .expect("顶层初始化值中的向量必须能展开");
+                        let name = || zencode::decode(shared_state.symtab.to_str(*id));
+                        let unique = if value.is_symbolic() {
+                            let result = primop::sym_bits::concretize(value, &mut solver, info)
+                                .and_then(|()| concretize_let(value, ty, shared_state.typedefs(), &mut solver));
+                            if let Err(error) = result {
+                                *output = Err(format!("顶层 let {} 具体化失败：{error}", name()));
+                                return;
+                            }
+                            value.is_concrete()
+                        } else {
+                            true
+                        };
+                        if !unique || matches!(state.get(id), Some(UVal::Init(prev)) if prev != value) {
+                            *output = Err(format!("顶层 let {} 无法确定唯一具体值", name()));
+                            return;
+                        }
                     }
+                    state.insert(*id, binding);
                 }
             }
             Err((err, _)) => log!(log::VERBOSE, &format!("Failed to evaluate letbinding: {:?}", err)),
         },
     );
+    letbindings.lock().unwrap().extend(exports.into_inner().unwrap()?);
+    Ok(())
 }
 
 fn initialize_register<'ir, B: BV>(
@@ -482,9 +557,15 @@ pub fn try_initialize_architecture<'ir, B: BV>(
 
     for def in arch.iter() {
         match def {
-            Def::Let(bindings, setup) => {
-                initialize_letbinding(&context, bindings, setup, &shared_state, &isa_config.const_primops, &regs, &lets)
-            }
+            Def::Let(bindings, setup) => initialize_letbinding(
+                &context,
+                bindings,
+                setup,
+                &shared_state,
+                &isa_config.const_primops,
+                &regs,
+                &lets,
+            )?,
             Def::Register(id, ty, setup) => initialize_register(
                 &context,
                 id,
@@ -847,6 +928,74 @@ fn zmultiply(zlow, za, zb) {
         assert_eq!(crate::smt::REPLAY_SOLVERS.get() - solvers, 4);
     }
 
+    #[test]
+    fn signed_extrema_initializers_export_only_concrete_values() {
+        let model = r#"
+            register zPC : %i64
+            struct zbox { zfield: %i }
+            val zassume = "assume" : (%bool) -> %unit
+            val zmax = "max_int" : (%i, %i) -> %i
+            let (zanswer: %i, zboxed: %struct zbox) {
+                zx : %i;
+                zu : %unit;
+                zu = $zassume(@eq(zx, 42 : %i128));
+                zanswer = $zmax(zx, 0 : %i128);
+                zboxed = struct zbox { zfield = zanswer };
+                end;
+            }
+            let (zreadback: %i) {
+                jump @eq(zanswer, 7 : %i128) goto 3;
+                zreadback = zboxed.zfield;
+                end;
+                zreadback = 7 : %i128;
+                end;
+            }
+            val zread : (%unit) -> %i
+            fn zread(zarg) { return = zreadback; end; }
+        "#;
+        let before = crate::smt::REPLAY_SOLVERS.get();
+        assert_eq!(run_configured_bits(model, "", "zread", &[Val::Unit]), Val::I128(42));
+        // 两个初始化器和一次读取各运行一次，不能为等于 7 的分支创建任务。
+        assert_eq!(crate::smt::REPLAY_SOLVERS.get() - before, 3);
+    }
+
+    #[test]
+    fn undefined_let_is_declared_in_the_reading_solver() {
+        let model = r#"
+            register zPC : %i64
+            val zassume = "assume" : (%bool) -> %unit
+            let (zfree: %i) { zfree = undefined : %i; end; }
+            let (zanswer: %i) {
+                zu : %unit;
+                zu = $zassume(@eq(zfree, 42 : %i128));
+                zanswer = zfree;
+                end;
+            }
+            val zread : (%unit) -> %i
+            fn zread(zarg) { return = zanswer; end; }
+        "#;
+        assert_eq!(run_configured_bits(model, "", "zread", &[Val::Unit]), Val::I128(42));
+    }
+
+    #[test]
+    fn signed_extrema_initializers_reject_non_unique_results() {
+        let error = initialize_demo_lanes(
+            8,
+            "zarg",
+            "true",
+            r#"
+            val zmax = "max_int" : (%i, %i) -> %i
+            let (zanswer: %i) {
+                zx : %i;
+                zanswer = $zmax(zx, 0 : %i128);
+                end;
+            }
+        "#,
+        )
+        .unwrap_err();
+        assert!(error.contains("answer") && error.contains("唯一"), "{error}");
+    }
+
     fn run_configured_bits(model: &str, replacement: &str, function: &str, args: &[Val<B64>]) -> Val<B64> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
@@ -934,7 +1083,8 @@ stride = "16"
             &const_primops,
             &registers,
             &letbindings,
-        );
+        )
+        .unwrap();
 
         let state = letbindings.into_inner().unwrap();
         match state.get(&id) {
