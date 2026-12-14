@@ -683,6 +683,15 @@ pub(in crate::isarch::fuzz) fn prepare(
     for &(name, number) in CSR_REGISTERS {
         match name {
             "satp" | "mtvec" | "mstatus" | "sstatus" | "misa" | "mie" | "sie" | "medeleg" | "mideleg" => continue,
+            "menvcfg" if sys.replay.menvcfg_reset_zero => {
+                if sys.menvcfg != 0
+                    || writes_register(name)
+                    || writes_csr(number) && matches!(case.expected, ExpectedOutcome::Retired { .. })
+                {
+                    return Err(unobservable(name));
+                }
+                continue;
+            }
             _ => (),
         }
         if !has_s && number >> 8 == 1
@@ -706,21 +715,20 @@ pub(in crate::isarch::fuzz) fn prepare(
             }
         }
         if let Some(value) = sys.csrs.get(name) {
-            if name == "menvcfg" && sys.replay.menvcfg_reset_zero {
-                if *value != 0 {
-                    return Err(unobservable(name));
-                }
-            } else {
-                loaded_csrs.insert(name);
-                writeln!(init, "    li t0, {value:#x}\n    csrw {number:#x}, t0").unwrap();
-                if preserved(name) || rv32 && name == "mepc" {
-                    writeln!(init, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
-                }
+            loaded_csrs.insert(name);
+            writeln!(init, "    li t0, {value:#x}\n    csrw {number:#x}, t0").unwrap();
+            if preserved(name) || rv32 && name == "mepc" {
+                writeln!(init, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
             }
         }
     }
     if has_s {
-        writeln!(init, "    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0", sys.satp).unwrap();
+        writeln!(
+            init,
+            "    li t0, {:#x}\n    csrw satp, t0\n    csrr t1, satp\n    bne t1, t0, fail_init\n    sfence.vma x0, x0",
+            sys.satp
+        )
+        .unwrap();
     }
     // 样本按 8 字节保存内存，在 RV32 上拆成两个小端字逐一装载、校验。
     let write_memory = |data: &mut String, address: u64, value: u64| {

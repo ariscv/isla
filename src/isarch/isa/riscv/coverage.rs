@@ -54,6 +54,40 @@ fn integer_bucket(value: u64, width: usize) -> &'static str {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn ecall_decodes_ctl_trap_and_records_semantic_coverage() {
+    use serde_json::json;
+    for xlen in [32, 64] {
+        for (privilege, exception, cause, bucket) in [
+            ("User", "E_U_EnvCall", 8, "cause:8"),
+            ("Supervisor", "E_S_EnvCall", 9, "cause:9"),
+            ("Machine", "E_M_EnvCall", 11, "cause:11"),
+        ] {
+            let prefix = format!("tuple#%enum zPrivilege_%union zctl_result_%bv{xlen}");
+            let sample: Sample = serde_json::from_value(json!({
+                "schema_version":1,"sample_id":0,"mode":"merge","path_signature":0,"truncated":false,
+                "pre_registers":{"cur_privilege":{"enum":privilege},"$encoding":{"bits":"00000000000000000000000001110011"}},
+                "post_registers":{},"isa_state":{},"pre_memory":[],"post_memory":[],"ret_val":"",
+                "result":{"ctor":"Trap","value":{"struct":{
+                    (format!("{prefix}0")):{"enum":privilege},
+                    (format!("{prefix}1")):{"ctor":"CTL_TRAP","value":{"struct":{
+                        "excinfo":{"ctor":"None<b>","value":{"unit":true}},
+                        "ext":{"ctor":"None<u>","value":{"unit":true}},
+                        "trap":{"ctor":exception,"value":{"unit":true}}
+                    }}},
+                    (format!("{prefix}2")):{"bits":format!("{:0xlen$b}",0x80001000u64)}
+                }}}
+            })).unwrap();
+            assert_eq!(decode_trap(&sample.result, xlen).unwrap(), Some((cause, Some(0))));
+            let coverage = extract(&sample, None, xlen);
+            assert!(coverage.buckets.contains("outcome:Trap"));
+            assert!(coverage.buckets.contains(bucket));
+            assert!(coverage.buckets.contains(&format!("privilege:{privilege}")));
+        }
+    }
+}
+
 fn semantic_coverage(
     sample: &Sample,
     xlen: usize,

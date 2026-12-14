@@ -119,6 +119,25 @@ fn csr_sample(word: u32, instruction: &str, privilege: &str, rd: u64) -> Sample 
 }
 
 #[test]
+fn boom_bare_satp_asid_is_checked_before_payload() {
+    let platform = Platform::from_config(config("boom"), &Default::default()).unwrap();
+    let mut input = csr_sample(0x00101073, "csrrw x0, fflags, x0", "User", 0);
+    input.pre_registers.insert("mstatus".into(), json!({"bits":format!("{:064b}",0xa00002000u64)}));
+    input.pre_registers.insert("satp".into(), json!({"bits":format!("{:064b}",0xb60000000000u64)}));
+    input.checks.written_registers = ["fcsr".into()].into();
+    input.post_registers.insert("fcsr".into(), json!({"bits":"00000000"}));
+    input.checks.preserved_registers.insert("satp".into());
+    let case = platform.isa().generate_case(&input).unwrap();
+    let asm = platform.runner.emit_case(&case).unwrap().assembly;
+    let init = asm.split_once("payload_ins:").unwrap().0;
+    assert!(init.contains(
+        "li t0, 0xb60000000000\n    csrw satp, t0\n    csrr t1, satp\n    bne t1, t0, fail_init\n    sfence.vma x0, x0"
+    ));
+    let checks = asm.split_once("check_result:").unwrap().1;
+    assert!(checks.contains("csrr t1, 0x180\n    li t2, 0xb60000000000\n    bne t1, t2, fail_csr"));
+}
+
+#[test]
 fn preserved_sie_requires_both_loaded_machine_csrs() {
     let platform = Platform::from_config(config("xiangshan"), &Default::default()).unwrap();
     for (mut sample, mie, mideleg, loaded) in [
