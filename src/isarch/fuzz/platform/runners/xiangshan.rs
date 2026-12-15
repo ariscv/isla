@@ -31,6 +31,7 @@ pub struct XiangShanRunner {
     host: EmuHost,
     settings: HostSettings,
     entry_mode: EntryMode,
+    vlen_bits: Option<u32>,
     files: Value,
     dut_name: String,
     ref_name: String,
@@ -72,11 +73,23 @@ impl XiangShanRunner {
         if max_cycles == 0 || timeout == 0 {
             return Err("香山周期上限与超时秒数必须大于零".into());
         }
+        let vlen_bits = match config.harness.get("vlen_bits") {
+            Some(value) => {
+                let bits = value
+                    .as_integer()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v >= 128 && v.is_power_of_two())
+                    .ok_or("香山 [platform.harness].vlen_bits 必须为至少 128 的二次幂")?;
+                Some(bits)
+            }
+            None => None,
+        };
         let settings = HostSettings { observer, max_cycles, timeout };
         Ok(Self {
             host: overrides.host.clone().unwrap_or(EmuHost::Local),
             settings,
             entry_mode,
+            vlen_bits,
             files: json!({"emu": config.dut.executable, "nemu": config.reference.executable}),
             dut_name: config.dut.name.clone(),
             ref_name: config.reference.name.clone(),
@@ -111,7 +124,7 @@ mod tests {
         config.harness["timeout_seconds"] = 701.into();
         let config = Arc::new(config);
         let runner = XiangShanRunner::new(config.clone(), &CliOverrides::default()).unwrap();
-        assert_eq!((runner.settings.max_cycles, runner.settings.timeout), (240_000, 701));
+        assert_eq!((runner.settings.max_cycles, runner.settings.timeout, runner.vlen_bits), (240_000, 701, Some(128)));
         let overrides = CliOverrides { max_cycles: Some(321_000), timeout: Some(900), ..CliOverrides::default() };
         let runner = XiangShanRunner::new(config, &overrides).unwrap();
         assert_eq!((runner.settings.max_cycles, runner.settings.timeout), (321_000, 900));
@@ -139,7 +152,7 @@ impl PlatformRunner for XiangShanRunner {
     }
 
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
-        let harness = riscv::prepare(case, self.entry_mode, None, true)?;
+        let harness = riscv::prepare(case, self.entry_mode, self.vlen_bits, true)?;
         let mut exits = String::from(
             "checked_exit:\n    la t0, snapshot\n    ld t1, 264(t0)\n    li t2, 0x367\n    bne t1, t2, fail_witness\ngood_trap:\n    li a0, 0\ngood_trap_ins:\n    .4byte 0x0005006b\n",
         );
