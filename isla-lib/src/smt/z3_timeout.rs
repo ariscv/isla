@@ -1002,7 +1002,9 @@ pub(super) unsafe fn verify_model_eval(
     }
     let operation = SmtOperation::ModelEval;
     let source = deadline.source;
-    match timed_call(context, operation, source, Some(deadline), None, || None, evaluate).0 {
+    // 分区候选的求解模型补全和验真也属于局部试探。到期只放弃候选。
+    let local = PROBE_DEADLINE.get().map(|limit| (limit, None));
+    match timed_call(context, operation, source, Some(deadline), local, || None, evaluate).0 {
         Ok(evaluated) => Ok(evaluated.flatten()),
         Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
         Err(Z3TimeoutError::Interrupted(limit)) => {
