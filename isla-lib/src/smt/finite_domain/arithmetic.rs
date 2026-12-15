@@ -14,6 +14,7 @@ const SCALAR_PROOF_DEPTH: usize = 128;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static JOINT_INITIAL_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
     pub(super) static JOINT_RESIDUALS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     pub(super) static JOINT_SOURCE_REBUILDS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_ORDINARY_VISITS: Cell<usize> = const { Cell::new(0) };
@@ -1197,13 +1198,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut last_inputs = Vec::new();
         let mut candidate_dependencies = None;
         let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
+        #[cfg(test)]
+        if let Some(budget) = JOINT_INITIAL_BUDGET.take() {
+            subgraphs.set_remaining_budget(budget);
+        }
         let mut globally_excluded = false;
         let mut check = |value, stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>]| {
             #[cfg(test)]
             JOINT_CANDIDATE_VISITS.set(JOINT_CANDIDATE_VISITS.get() + 1);
-            if predicate_refutation {
-                subgraphs.begin_candidate(stack.len());
-            }
+            // 三种投影都在候选内共享重建结果。上一组已填满时，在新绑定建立前释放旧表。
+            subgraphs.begin_candidate(stack.len());
             let mut projected = HashMap::new();
             let mut anchors = Vec::new();
             let mut values = Vec::new();

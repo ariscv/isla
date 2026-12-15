@@ -690,6 +690,41 @@ fn joint_enumeration_excludes_independent_false_before_visiting_candidates() {
 }
 
 #[test]
+fn joint_enumeration_shares_rewrites_after_a_full_candidate() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let run = |budget| {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let input = solver.declare_bitvector(128, info);
+        let free = solver.declare_bitvector(128, info);
+        solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+        let sum = Bvadd(Box::new(Var(input)), Box::new(Var(free)));
+        for bound in [7, 8] {
+            solver.assert(Bvult(Box::new(sum.clone()), Box::new(integer(bound))));
+        }
+        let prefix = PathConditions::new(&solver).unwrap();
+        arithmetic::JOINT_INITIAL_BUDGET.set(budget);
+        SUBGRAPH_REBUILDS.set(0);
+        let mut values = Vec::new();
+        solver
+            .combined_values(&prefix, &Var(input), |mut value, certified| {
+                assert!(!certified);
+                values.push(value.finite_bits().unwrap());
+                true
+            })
+            .unwrap();
+        assert_eq!(values.len(), 2);
+        assert!(values.contains(&integer(1)) && values.contains(&integer(2)));
+        SUBGRAPH_REBUILDS.get()
+    };
+    let full = run(None);
+    assert!(full > 0);
+    // 两个候选的依赖相同，首个候选恰好用完一组替换对和节点额度。
+    assert_eq!(run(Some(1 + full / 2)), full, "换候选后仍应只重建一次共享加法");
+}
+
+#[test]
 fn joint_enumeration_checks_first_rewrite_conflicts_before_source_substitution() {
     configure_tastic(Tactic::Qfaufbv);
     for conflicting_literals in [true, false] {
