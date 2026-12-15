@@ -958,30 +958,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         let mut answer = self.projected_finite_domain(prefix, sym);
-        if matches!(answer, FiniteDomain::Unknown) {
-            if let Some(range) = unique_range {
-                if stopping() {
-                    return FiniteDomain::Unknown;
-                }
-                if let Some(domain) =
-                    self.combined_unique_scalar(prefix, sym, |v| scalar::signed(v).is_none_or(|v| range.contains(&v)))
-                {
-                    if self.validates_candidates() && self.decls.contains_key(&sym) && !stopping() {
-                        prefix.index.domains.borrow_mut().insert(unique_key, domain.clone());
-                    }
-                    return domain;
-                }
-            }
-            if stopping() {
-                return FiniteDomain::Unknown;
-            }
-            answer = self.combined_finite_domain(prefix, sym);
+        let mut unique_only = false;
+        if matches!(answer, FiniteDomain::Unknown) && !stopping() {
+            (answer, unique_only) = self.combined_finite_domain(prefix, sym, unique_range);
         }
         if stopping() {
             return FiniteDomain::Unknown;
         }
-        if self.decls.contains_key(&sym) {
-            prefix.index.domains.borrow_mut().insert(key, answer.clone());
+        if self.decls.contains_key(&sym) && (!unique_only || self.validates_candidates()) {
+            prefix.index.domains.borrow_mut().insert(if unique_only { unique_key } else { key }, answer.clone());
         }
         answer
     }
@@ -1120,33 +1105,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         best
-    }
-
-    fn combined_finite_domain(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> FiniteDomain {
-        let mut exact = true;
-        let mut values = Vec::new();
-        let mut seen = HashMap::new();
-        if self
-            .combined_values(prefix, &Exp::Var(sym), |mut value, certified| {
-                exact &= certified;
-                let Some(constant) = required_constant(value.finite_bits(), "有限域表达式必须为位向量常量")
-                else {
-                    return false;
-                };
-                if seen.insert(value.z3_ast, value).is_none() {
-                    values.push(constant);
-                }
-                true
-            })
-            .is_none()
-        {
-            return FiniteDomain::Unknown;
-        }
-        if exact {
-            FiniteDomain::Known(values)
-        } else {
-            FiniteDomain::Bounded(values)
-        }
     }
 
     /// 原生化简可能把锚点改写到不再是目标的子表达式。沿原定义逐层代入已知值。

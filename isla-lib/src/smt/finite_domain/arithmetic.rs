@@ -172,10 +172,12 @@ struct ScalarCombination {
     output: usize,
 }
 
+type Excluded = HashSet<Vec<(usize, usize)>>;
+
 enum Projection<'a, 'ctx> {
-    Values(&'a mut dyn FnMut(Ast<'ctx>, bool) -> bool),
+    Values(&'a mut dyn FnMut(Ast<'ctx>, bool) -> bool, &'a Excluded),
     Predicate,
-    Scalar { combinations: &'a [ScalarCombination], selected: &'a mut usize },
+    Scalar { combinations: &'a [ScalarCombination], selected: &'a mut usize, excluded: &'a mut Excluded },
 }
 
 impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
@@ -896,51 +898,107 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.definition_upper(prefix, sym, count, false)
     }
 
-    /// 优先反证不同于首选值的组合。单值上界的可行性仍由消费方认证。
+    /// 反证与随后的完整枚举使用同一张选择图。同一组输入若已与局部前提矛盾，
+    /// 加上其余前提也无解。未被排除的组合仍须按原顺序完整验证。
+    pub(super) fn combined_finite_domain(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        sym: Sym,
+        unique_range: Option<&RangeInclusive<i128>>,
+    ) -> (FiniteDomain, bool) {
+        self.with_choice_graph(prefix, |graph| {
+            let Some(root) = graph.build(&Exp::Var(sym)) else { return (FiniteDomain::Unknown, false) };
+            let mut excluded = Excluded::new();
+            if let Some(range) = unique_range {
+                if let Some(domain) = self.refute_scalar_alternatives(graph, &root, &mut excluded, |v| {
+                    scalar::signed(v).is_none_or(|v| range.contains(&v))
+                }) {
+                    return (domain, true);
+                }
+            }
+            #[cfg(test)]
+            COMBINED_VALUES_CALLS.set(COMBINED_VALUES_CALLS.get() + 1);
+            let mut exact = true;
+            let mut values = Vec::new();
+            let mut seen = HashMap::new();
+            let mut accept = |mut value: Ast<'ctx>, certified| {
+                exact &= certified;
+                let Some(constant) = required_constant(value.finite_bits(), "有限域表达式必须为位向量常量")
+                else {
+                    return false;
+                };
+                if seen.insert(value.z3_ast, value).is_none() {
+                    values.push(constant);
+                }
+                true
+            };
+            let projection = Projection::Values(&mut accept, &excluded);
+            let domain = if self.project_combinations(graph, &root, projection) != Some(true) {
+                FiniteDomain::Unknown
+            } else if exact {
+                FiniteDomain::Known(values)
+            } else {
+                FiniteDomain::Bounded(values)
+            };
+            (domain, false)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn combined_unique_scalar(
         &self,
         prefix: &PathConditions<'_, B>,
         sym: Sym,
         in_range: impl Fn(&Formula) -> bool,
     ) -> Option<FiniteDomain> {
-        // 反证异值只证明取值。普通路径检查前缀可行性，延迟区域在出口剪除空域。
+        self.with_choice_graph(prefix, |graph| {
+            let root = graph.build(&Exp::Var(sym))?;
+            self.refute_scalar_alternatives(graph, &root, &mut Excluded::new(), in_range)
+        })
+    }
+
+    /// 优先反证不同于首选值的组合。单值上界的可行性仍由消费方认证。
+    fn refute_scalar_alternatives(
+        &self,
+        graph: &Graph<'_, '_, 'ctx, B>,
+        root: &Expression,
+        excluded: &mut Excluded,
+        in_range: impl Fn(&Formula) -> bool,
+    ) -> Option<FiniteDomain> {
         // 关闭 SMT 时无法认证空域，缺少可行性证明仍沿用原值域判定。
         if !self.validates_candidates() && !self.knowledge.sat {
             return None;
         }
-        self.with_choice_graph(prefix, |graph| {
-            let root = graph.build(&Exp::Var(sym))?;
-            let mut seen = HashMap::<_, (_, usize)>::new();
-            let mut outputs: Vec<(_, usize)> = Vec::new();
-            let mut combinations = Vec::new();
-            graph.visit_upper(&root, |ast, value, stack| {
-                if !in_range(&value) {
-                    return;
-                }
-                let (_, output) = seen.entry(ast.z3_ast).or_insert_with(|| {
-                    let output = outputs.len();
-                    outputs.push((value, 0));
-                    (ast, output)
-                });
-                outputs[*output].1 += 1;
-                combinations.push(ScalarCombination { stack: stack.to_vec(), output: *output });
-            })?;
-            if stopping() {
+        let mut seen = HashMap::<_, (_, usize)>::new();
+        let mut outputs: Vec<(_, usize)> = Vec::new();
+        let mut combinations = Vec::new();
+        graph.visit_upper(root, |ast, value, stack| {
+            if !in_range(&value) {
+                return;
+            }
+            let (_, output) = seen.entry(ast.z3_ast).or_insert_with(|| {
+                let output = outputs.len();
+                outputs.push((value, 0));
+                (ast, output)
+            });
+            outputs[*output].1 += 1;
+            combinations.push(ScalarCombination { stack: stack.to_vec(), output: *output });
+        })?;
+        if stopping() {
+            return None;
+        }
+        let Some((mut selected, _)) =
+            outputs.iter().enumerate().max_by_key(|(index, (_, count))| (*count, std::cmp::Reverse(*index)))
+        else {
+            return Some(FiniteDomain::Known(Vec::new()));
+        };
+        if outputs.len() > 1 {
+            let projection = Projection::Scalar { combinations: &combinations, selected: &mut selected, excluded };
+            if self.project_combinations(graph, root, projection) != Some(true) {
                 return None;
             }
-            let Some((mut selected, _)) =
-                outputs.iter().enumerate().max_by_key(|(index, (_, count))| (*count, std::cmp::Reverse(*index)))
-            else {
-                return Some(FiniteDomain::Known(Vec::new()));
-            };
-            if outputs.len() > 1 {
-                let projection = Projection::Scalar { combinations: &combinations, selected: &mut selected };
-                if self.project_combinations(graph, &root, projection) != Some(true) {
-                    return None;
-                }
-            }
-            (!stopping()).then(|| FiniteDomain::Bounded(vec![outputs.swap_remove(selected).0]))
-        })
+        }
+        (!stopping()).then(|| FiniteDomain::Bounded(vec![outputs.swap_remove(selected).0]))
     }
 
     /// 只依赖完整字段取值的容量证明；停止、中途求值失败和未遍历的组合均无结果。
@@ -1017,7 +1075,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         exp: &Formula,
         mut accept: impl FnMut(Ast<'ctx>, bool) -> bool,
     ) -> Option<()> {
-        self.visit_combined_values(prefix, exp, Projection::Values(&mut accept)).map(|_| ())
+        self.visit_combined_values(prefix, exp, Projection::Values(&mut accept, &Excluded::new())).map(|_| ())
     }
 
     pub(in crate::smt) fn finite_domain_predicate_impossible(&self, exp: &Formula) -> bool {
@@ -1063,7 +1121,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         projection: Projection<'_, 'ctx>,
     ) -> Option<bool> {
         let prefix = graph.prefix;
-        let skip_false = !matches!(projection, Projection::Values(_));
+        let skip_false = !matches!(projection, Projection::Values(..));
         if stopping() || graph.state.inputs.is_empty() {
             return None;
         }
@@ -1583,7 +1641,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             true
         };
         let completed = match projection {
-            Projection::Values(accept) => graph.visit(root, None, |value, stack, assignments, _| {
+            Projection::Values(accept, excluded) => graph.visit(root, None, |value, stack, assignments, _| {
+                if excluded.contains(stack) {
+                    return true;
+                }
                 let mut survivor = None;
                 check(stack, assignments, &mut survivor) && survivor.is_none_or(|exact| accept(value, exact))
             }),
@@ -1593,7 +1654,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 value.get_bool_value().or_else(|| value.clone().structural_bool()) == Some(false)
                     || (check(stack, assignments, &mut survivor) && survivor.is_none())
             }),
-            Projection::Scalar { combinations, selected } => {
+            Projection::Scalar { combinations, selected, excluded } => {
                 let mut assignments = vec![None; graph.state.inputs.len()];
                 // 先检查异值。若有一个异值未能排除，再回查首选值的全部组合。
                 // 只有一个输出幸存时，才能省去该输出其余组合的验证。
@@ -1620,6 +1681,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             return false;
                         }
                         *selected = combination.output;
+                    } else {
+                        excluded.insert(combination.stack.clone());
                     }
                     true
                 })
