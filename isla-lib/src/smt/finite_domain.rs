@@ -30,6 +30,14 @@ pub(crate) enum FiniteDomain {
     Unknown,
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct DomainKey {
+    sym: Sym,
+    has_model: bool,
+    deferred: bool,
+    unique_only: bool,
+}
+
 // 仅当前重试臂拥有，在保存点结束时随臂丢弃。
 pub(super) struct OperandBound {
     sym: Sym,
@@ -922,15 +930,32 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.finite_domain_for(&prefix, sym, None)
     }
 
+    fn domain_key(&self, sym: Sym) -> DomainKey {
+        DomainKey {
+            sym,
+            has_model: self.has_stashed_model(),
+            deferred: self.region_queries_deferred(),
+            unique_only: false,
+        }
+    }
+
     fn finite_domain_for(
         &self,
         prefix: &PathConditions<'_, B>,
         sym: Sym,
         unique_range: Option<&RangeInclusive<i128>>,
     ) -> FiniteDomain {
-        let key = (sym, self.has_stashed_model(), self.region_queries_deferred());
+        let key = self.domain_key(sym);
         if let Some(answer) = prefix.index.domains.borrow().get(&key) {
             return answer.clone();
+        }
+        // 异值反证只给唯一值消费方提供上界。它与完整域共用前缀失效规则，
+        // 关闭 SMT 时仍须在调用当下确认前缀可行性。
+        let unique_key = DomainKey { unique_only: true, ..key };
+        if unique_range.is_some() && self.validates_candidates() {
+            if let Some(answer) = prefix.index.domains.borrow().get(&unique_key) {
+                return answer.clone();
+            }
         }
         let mut answer = self.projected_finite_domain(prefix, sym);
         if matches!(answer, FiniteDomain::Unknown) {
@@ -941,7 +966,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if let Some(domain) =
                     self.combined_unique_scalar(prefix, sym, |v| scalar::signed(v).is_none_or(|v| range.contains(&v)))
                 {
-                    // 仅用于唯一值消费方，完整域查询不复用这条上界。
+                    if self.validates_candidates() && self.decls.contains_key(&sym) && !stopping() {
+                        prefix.index.domains.borrow_mut().insert(unique_key, domain.clone());
+                    }
                     return domain;
                 }
             }

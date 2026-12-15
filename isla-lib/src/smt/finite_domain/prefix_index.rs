@@ -172,7 +172,7 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     bool_symbols: Vec<(Position, Sym)>,
     pub(super) projection: RefCell<ProjectionCache>,
     pub(super) rewrites: rewrites::ScopedRewriteCache<'ctx>,
-    pub(super) domains: RefCell<HashMap<(Sym, bool, bool), FiniteDomain>>,
+    pub(super) domains: RefCell<HashMap<DomainKey, FiniteDomain>>,
     pub(super) asts: ProjectionAsts<'ctx>,
     pub(super) ordinary_asts: ProjectionAsts<'ctx>,
     pub(super) branch: RefCell<Option<BranchCandidates>>,
@@ -1036,7 +1036,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 .map(|v| v.capacity() * size_of::<Exp<Sym>>() + v.iter().map(exp_heap_bytes).sum::<usize>())
                 .sum::<usize>()
             + self.rewrites.heap_bytes()
-            + map_bytes::<(Sym, bool, bool), FiniteDomain>(self.domains.borrow().capacity())
+            + map_bytes::<DomainKey, FiniteDomain>(self.domains.borrow().capacity())
             + self
                 .domains
                 .borrow()

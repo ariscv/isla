@@ -2231,7 +2231,14 @@ fn scalar_unique_width_arm_rollback_keeps_both_values() {
         AST_SIMPLIFY_CALLS.set(0);
         assert_eq!(s.combined_unique_scalar(&prefix, width, |_| true), Some(FiniteDomain::Bounded(vec![selected])));
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同值组合无需原生化简");
+        arithmetic::JOINT_CANDIDATE_VISITS.set(0);
         assert_eq!(crate::primop::proven_symbolic_i128(width, s, loc).unwrap(), Some(6));
+        let visits = arithmetic::JOINT_CANDIDATE_VISITS.get();
+        assert!(visits > 0);
+        // 同一前缀内，载荷和包含它的复合值可以分别读取相同长度。
+        assert_eq!(crate::primop::proven_symbolic_i128(width, s, loc).unwrap(), Some(6));
+        assert_eq!(arithmetic::JOINT_CANDIDATE_VISITS.get(), visits, "同一长度只反证一次");
+        assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8)]));
         s.rollback_transaction(arm);
         assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8), bits64(14, 8)]));
     });
