@@ -3945,6 +3945,22 @@ fn region_exit_sat_lowering_keeps_ineligible_queries_native() {
 }
 
 #[test]
+fn entry_small_target_lowers_the_large_published_prefix() {
+    in_default_process("entry_small_target_lowers_the_large_published_prefix", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        let input = solver.declare_bitvector(16, info);
+        let target = entry_eq(Var(input), Var(prefix));
+        assert_eq!(entry_check(&mut solver, &target, info), Sat);
+        assert_eq!(Model::new(&solver).get_var(input).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+        solver.assert(Neq(Box::new(Var(input)), Box::new(smtlib::bits64(513, 16))));
+        assert_eq!(entry_check(&mut solver, &target, info), Unsat);
+    });
+}
+
+#[test]
 fn entry_sat_lowering_restores_both_polarities_and_enum_model() {
     in_default_process("entry_sat_lowering_restores_both_polarities_and_enum_model", || {
         let ctx = Context::new(Config::new());

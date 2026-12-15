@@ -177,9 +177,9 @@ impl QueryPurpose<'_> {
         match self {
             Self::General | Self::BranchFeasibility => Some(FlatQueryMode::AllowSlices),
             Self::BooleanProof if snapshot_requested => Some(FlatQueryMode::AllowSlices),
-            // 范围反例的代价也来自已发布前缀和目标本身。由 flat_query 按完整 DAG
+            // 范围反例和入口分支的代价也来自已发布前缀和目标本身。由 flat_query 按完整 DAG
             // 判断规模和可降低性，避免在大前缀上逐轮释放旧见证的赋值锁。
-            Self::RangeProof => Some(FlatQueryMode::Complete),
+            Self::RangeProof | Self::EntryBranchFeasibility(_) => Some(FlatQueryMode::Complete),
             Self::BooleanProof
                 if solver.transaction_depth() > 0
                     && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
