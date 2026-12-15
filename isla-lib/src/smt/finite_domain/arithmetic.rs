@@ -1041,6 +1041,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let excluded = graph.visit(&root, None, |mut value, _, _, _| value.structural_bool() == Some(false));
                 return (!stopping()).then_some(excluded);
             }
+            if matches!(projection, Projection::Predicate) {
+                // 相邻的谓词和标量可共用选择输入。只调整本次局部选择图，完整枚举保持原序。
+                let previous = prefix.index.last_assignment.borrow();
+                for input in &mut graph.state.inputs {
+                    let Some(sym) = input.symbol.or(input.guard_symbol) else { continue };
+                    let Some(preferred) = previous.get(&sym) else { continue };
+                    if let Some(index) = input.choices.iter().position(|value| value == preferred) {
+                        input.choices[..=index].rotate_right(1);
+                    }
+                }
+            }
             self.project_combinations(graph, &root, projection)
         })
     }
@@ -1201,6 +1212,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             subgraphs.set_remaining_budget(budget);
         }
         let mut globally_excluded = false;
+        let mut saved_assignment = false;
         let mut check = |stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>], survivor: &mut Option<bool>| {
             #[cfg(test)]
             JOINT_CANDIDATE_VISITS.set(JOINT_CANDIDATE_VISITS.get() + 1);
@@ -1555,6 +1567,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 反证只需判断整体能否为假。合取共享守卫后再化简，每个共享子图只处理一次。
             if possible && residual.structural_bool() != Some(false) {
                 *survivor = Some(exact || reuse_witness);
+                // 只记本轮第一个未排除组合的输入常量，不缓存其可行性或原生节点。
+                if !saved_assignment && !stopping() {
+                    let mut previous = prefix.index.last_assignment.borrow_mut();
+                    previous.clear();
+                    for &(index, next) in stack {
+                        let input = &graph.state.inputs[index];
+                        if let Some(sym) = input.symbol.or(input.guard_symbol) {
+                            previous.insert(sym, input.choices[next - 1].clone());
+                        }
+                    }
+                    saved_assignment = true;
+                }
             }
             true
         };

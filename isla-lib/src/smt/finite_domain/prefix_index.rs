@@ -173,6 +173,8 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) projection: RefCell<ProjectionCache>,
     pub(super) rewrites: rewrites::ScopedRewriteCache<'ctx>,
     pub(super) domains: RefCell<HashMap<DomainKey, FiniteDomain>>,
+    // 仅用于排列谓词反证的候选。守卫变化后仍要逐项检查当前前缀。
+    pub(super) last_assignment: RefCell<HashMap<Sym, Exp<Sym>>>,
     pub(super) asts: ProjectionAsts<'ctx>,
     pub(super) ordinary_asts: ProjectionAsts<'ctx>,
     pub(super) branch: RefCell<Option<BranchCandidates>>,
@@ -588,6 +590,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             asts: ProjectionAsts::new(ctx),
             ordinary_asts: ProjectionAsts::new(ctx),
             domains: Default::default(),
+            last_assignment: Default::default(),
             rewrites: rewrites::ScopedRewriteCache::new(ctx),
             branch: RefCell::default(),
         }
@@ -863,6 +866,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 
     pub(in crate::smt) fn invalidate_candidates(&mut self) {
+        self.last_assignment.get_mut().clear();
         self.definitions.get_mut().clear();
         self.symbol_upper_bounds.get_mut().clear();
         *self.arm_facts.get_mut() = ArmFacts::default();
@@ -1036,6 +1040,8 @@ impl<'ctx> PrefixIndex<'ctx> {
                 .map(|v| v.capacity() * size_of::<Exp<Sym>>() + v.iter().map(exp_heap_bytes).sum::<usize>())
                 .sum::<usize>()
             + self.rewrites.heap_bytes()
+            + map_bytes::<Sym, Exp<Sym>>(self.last_assignment.borrow().capacity())
+            + self.last_assignment.borrow().values().map(exp_heap_bytes).sum::<usize>()
             + map_bytes::<DomainKey, FiniteDomain>(self.domains.borrow().capacity())
             + self
                 .domains

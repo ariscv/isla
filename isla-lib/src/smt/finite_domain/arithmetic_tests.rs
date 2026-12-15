@@ -690,6 +690,46 @@ fn joint_enumeration_excludes_independent_false_before_visiting_candidates() {
 }
 
 #[test]
+fn joint_predicate_rechecks_previous_assignment_before_other_choices() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let first = solver.declare_const(Ty::Bool, info);
+    let second = solver.declare_const(Ty::Bool, info);
+    let choose = |flag, yes, no| Ite(Box::new(Var(flag)), Box::new(integer(yes)), Box::new(no));
+    let size = solver.define_bitvector(choose(first, 1, choose(second, 2, integer(3))), info);
+    let all = Bvule(Box::new(Var(size)), Box::new(integer(3)));
+    let arm = solver.start_transaction_with_guard(Some(Not(Box::new(Or(Box::new(Var(first)), Box::new(Var(second)))))));
+    let prefix = PathConditions::new(&solver).unwrap();
+    let mut observed = Vec::new();
+    solver
+        .combined_values(&prefix, &Var(size), |mut value, _| {
+            observed.push(value.finite_bits().unwrap());
+            true
+        })
+        .unwrap();
+    assert_eq!(observed, vec![integer(3)]);
+    JOINT_CANDIDATE_VISITS.set(0);
+    assert!(!solver.finite_domain_predicate_impossible(&all));
+    assert_eq!(JOINT_CANDIDATE_VISITS.get(), 1, "优先检查上次未被排除的组合");
+    solver.rollback_transaction(arm);
+    let other = solver.start_transaction_with_guard(Some(Var(first)));
+    assert!(solver.finite_domain_predicate_impossible(&eq(size, 3)));
+    assert!(!solver.finite_domain_predicate_impossible(&all));
+    solver.rollback_transaction(other);
+    let prefix = PathConditions::new(&solver).unwrap();
+    observed.clear();
+    solver
+        .combined_values(&prefix, &Var(size), |mut value, _| {
+            observed.push(value.finite_bits().unwrap());
+            true
+        })
+        .unwrap();
+    assert_eq!(observed, vec![integer(1), integer(2), integer(3)], "完整枚举的顺序不变");
+}
+
+#[test]
 fn joint_enumeration_shares_rewrites_after_a_full_candidate() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
