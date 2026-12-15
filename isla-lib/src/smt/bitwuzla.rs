@@ -172,34 +172,61 @@ pub(super) unsafe fn compete<'ctx, T>(
     let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
     let roots: Vec<_> =
         (0..Z3_ast_vector_size(z3, assertions.1)).map(|i| Z3_ast_vector_get(z3, assertions.1, i)).collect();
-    let Some((mut prefix, permanent)) = Prefix::prepare(query, cache.take(), stable.iter().copied(), roots, interrupt)
+    let Some((mut prefix, permanent)) =
+        Prefix::prepare(query, cache.take(), stable.iter().copied(), roots.clone(), interrupt)
     else {
         return Ok(Outcome::Exact(Z3_L_UNDEF));
     };
-    let session = &mut prefix.session;
+    // 增量作用域会把公共断言和目标分开预处理。大查询借用空闲额度，另用独立会话
+    // 一次断言原式的完整合取。两者使用相同的截止时间，均不得加入试片等式。
+    // 只有作用域两侧都贡献了子图时，整式预处理才有机会利用额外的跨层关系。
+    let nodes = prefix.session.translated.terms.len();
+    let permit = (nodes >= super::query::MIN_DAG_NODES && (1..nodes).contains(&permanent.terms.len()))
+        .then(|| super::query::HEAVY_QUERIES.try_acquire())
+        .flatten();
+    let mut whole = None;
+    if permit.is_some() {
+        let conjunction =
+            witness_shadow::owned_ast(query.ctx, Z3_mk_and(z3, roots.len().try_into().unwrap(), roots.as_ptr()));
+        let mut session = Session::new(query.seed, Interrupt { until: Some(until), cancel: Some(cancel.clone()) });
+        if !session.assert_roots(z3, std::iter::once(conjunction.z3_ast)) {
+            return Ok(Outcome::Exact(Z3_L_UNDEF));
+        }
+        whole = Some((session, conjunction));
+    }
     let checks = program_control::checks_enabled();
-    let search = Search(&mut session.solver);
+    let searches = std::iter::once(Search(&mut prefix.session.solver))
+        .chain(whole.as_mut().map(|(session, _)| Search(&mut session.solver)));
     #[cfg(test)]
-    let start_search = TEST_START_SEARCH.take();
-    let (probe, result, finished) = std::thread::scope(|scope| {
+    let mut start_search = TEST_START_SEARCH.take();
+    let (probe, (winner, result, finished)) = std::thread::scope(|scope| {
         let done = Arc::new(AtomicBool::new(false));
-        let signal = done.clone();
-        let interrupt_probe = z3_timeout::probe_interrupt();
-        let worker = scope.spawn(move || {
-            let _checks = program_control::CheckScope::enter(checks);
+        let mut workers = Vec::new();
+        for (index, search) in searches.enumerate() {
+            let signal = done.clone();
+            let stop_peer = cancel.clone();
+            let interrupt_probe = z3_timeout::probe_interrupt();
             #[cfg(test)]
-            if let Some(start_search) = start_search {
-                start_search.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            }
-            z3_timeout::count_native_check();
-            let result = search.solve();
-            let finished = Instant::now();
-            if matches!(result, BITWUZLA_SAT | BITWUZLA_UNSAT) && finished < until {
-                signal.store(true, Ordering::Release);
-                interrupt_probe();
-            }
-            (result, finished)
-        });
+            let start_search = start_search.take();
+            workers.push(scope.spawn(move || {
+                let _checks = program_control::CheckScope::enter(checks);
+                #[cfg(test)]
+                if let Some(start_search) = start_search {
+                    start_search.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                }
+                z3_timeout::count_native_check();
+                let result = search.solve();
+                let finished = Instant::now();
+                if matches!(result, BITWUZLA_SAT | BITWUZLA_UNSAT)
+                    && finished < until
+                    && !signal.swap(true, Ordering::AcqRel)
+                {
+                    stop_peer.store(true, Ordering::Release);
+                    interrupt_probe();
+                }
+                (index, result, finished)
+            }));
+        }
         // 提前返回、异常展开和正常完成都必须在离开作用域之前撤销另一侧。
         struct Reset(Arc<AtomicBool>);
         impl Drop for Reset {
@@ -214,11 +241,18 @@ pub(super) unsafe fn compete<'ctx, T>(
         if !matches!(probe, Ok(None)) {
             reset.0.store(true, Ordering::Relaxed);
         }
-        let (result, finished) = worker.join().expect("Bitwuzla 整式查询线程异常退出");
-        (probe, result, finished)
+        // 取消的会话可能先返回 UNKNOWN。只从实际得到结论的会话恢复模型。
+        let winner = workers
+            .into_iter()
+            .map(|worker| {
+                let answer @ (_, _, finished) = worker.join().expect("Bitwuzla 整式查询线程异常退出");
+                z3_timeout::record_path_smt_call(SmtOperation::CheckSat, info, finished - start, finished >= until);
+                answer
+            })
+            .min_by_key(|&(_, result, finished)| (result == BITWUZLA_UNKNOWN, finished))
+            .unwrap();
+        (probe, winner)
     });
-    // 归入发起查询的路径；只计至原生搜索结束，避免把等待另一侧的时间算入检查。
-    z3_timeout::record_path_smt_call(SmtOperation::CheckSat, info, finished - start, finished >= until);
     if program_control::stopping() {
         return Err(SmtError::ProgramStopped);
     }
@@ -229,8 +263,9 @@ pub(super) unsafe fn compete<'ctx, T>(
         Err(error) => return Err(error),
     }
     // 已经 join，撤销标记只用于中止未完成的搜索。
+    let session = if winner == 0 { &prefix.session } else { &whole.as_ref().unwrap().0 };
     let answer = finish(query, session, result, &Interrupt { until: Some(until), cancel: None });
-    if answer != Z3_L_UNDEF {
+    if winner == 0 && answer != Z3_L_UNDEF {
         *cache = prefix.retract(permanent);
     }
     Ok(Outcome::Exact(answer))

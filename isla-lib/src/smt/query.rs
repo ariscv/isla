@@ -2566,6 +2566,65 @@ pub(super) mod tests {
 
     #[cfg(has_bitwuzla)]
     #[test]
+    fn bitwuzla_whole_query_can_finish_before_incremental_search() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_whole_query_can_finish_before_incremental_search") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let premises: Vec<_> = (0..MIN_DAG_NODES)
+            .map(|i| {
+                let input = solver.declare_bitvector(32, info);
+                solver.translate_exp(&Exp::Eq(Box::new(Exp::Var(input)), Box::new(smtlib::bits64(i as u64, 32))))
+            })
+            .collect();
+        let both = premises[0].mk_and(&premises[1]);
+        let opposite = both.mk_not();
+        let stable: Vec<_> = premises.iter().map(|a| a.z3_ast).collect();
+        let mut prefix = None;
+        for (goal, expected) in [(&both, Z3_L_TRUE), (&opposite, Z3_L_FALSE)] {
+            let mut roots = stable.clone();
+            roots.push(goal.z3_ast);
+            unsafe {
+                let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+                for &root in &roots {
+                    Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root);
+                }
+                let (release, start) = std::sync::mpsc::channel();
+                bitwuzla::TEST_START_SEARCH.set(Some(start));
+                let until = Instant::now() + Duration::from_secs(30);
+                let answer = bitwuzla::compete(
+                    query.lowering.as_ref().unwrap(),
+                    &mut prefix,
+                    &stable,
+                    query.z3_solver,
+                    until,
+                    info,
+                    || {
+                        let started = Instant::now();
+                        while !bitwuzla::exact_done() && started.elapsed() < Duration::from_secs(2) {
+                            std::thread::yield_now();
+                        }
+                        let independent = bitwuzla::exact_done();
+                        release.send(()).unwrap();
+                        assert!(independent, "独立整式应能在增量检查启动前交付结论");
+                        Ok(None::<()>)
+                    },
+                )
+                .unwrap();
+                assert!(matches!(answer, bitwuzla::Outcome::Exact(actual) if actual == expected));
+                if expected == Z3_L_TRUE {
+                    assert!(witness_shadow::verify_complete_query(&ctx, query.model(), &roots, None));
+                }
+                assert!(!bitwuzla::exact_done());
+            }
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
     fn bitwuzla_incremental_search_retracts_goals_and_replaced_premises() {
         if !default_tactic_child("smt::query::tests::bitwuzla_incremental_search_retracts_goals_and_replaced_premises")
         {
