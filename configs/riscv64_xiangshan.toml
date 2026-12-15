@@ -31,6 +31,7 @@ reserved = ["0x80000000", "0x80100000"]
 payload_addr = "0x80001000"
 leaf_ppn_bits = 36
 pmp_address_bits = 46
+vlen_bits = 128
 # Smdbltrp 在陷入 M 态时置 mstatus.MDT[42]。
 m_trap_mstatus_set_mask = "0x0000040000000000"
 max_cycles = 100000
