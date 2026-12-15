@@ -272,6 +272,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
         region_merge_records: frame.region_merge_records.clone(),
         region_arrivals: Vec::new(),
         region_arm: None,
+        retry_remainder: None,
         arm_error: frame.arm_error.clone(),
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_join_branch: frame.pending_join_branch.clone(),
@@ -314,6 +315,8 @@ pub struct LocalFrame<'ir, B> {
     /// 未能汇合的已到达片段，仅在活动区域的挂起边界上传递。
     pub(super) region_arrivals: Vec<LocalFrame<'ir, B>>,
     pub(super) region_arm: Option<crate::smt::LogicalArm>,
+    /// 仅随本地挂起的互补片段移动，复制帧或恢复检查点时不继承。
+    pub(super) retry_remainder: Option<Box<(Sym, super::SourceLoc, Vec<smtlib::Exp<Sym>>)>>,
     pub(super) region_merge_records: super::MergeHistory<B>,
     pub(super) arm_error: Option<(ExecError, bool)>,
     pub(super) arm_error_memory_guards: Option<Arc<ArmErrorMemoryGuards>>,
@@ -378,6 +381,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
             region_execution: self.region_execution.clone(),
             region_arrivals: Vec::new(),
             region_arm: self.region_arm,
+            retry_remainder: None,
             region_merge_records: self.region_merge_records.clone(),
             arm_error: self.arm_error.clone(),
             arm_error_memory_guards: self.arm_error_memory_guards.clone(),
@@ -869,6 +873,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             region_execution: None,
             region_arrivals: Vec::new(),
             region_arm: None,
+            retry_remainder: None,
             prefix_resume: None,
             region_replay: None,
             region_merge_records: super::MergeHistory::default(),

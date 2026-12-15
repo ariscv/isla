@@ -1077,7 +1077,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn projected_finite_domain(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> FiniteDomain {
         #[cfg(test)]
         if self.region_queries_deferred()
-            && matches!(self.transaction_conditions.last(), Some(Exp::Eq(a, b) | Exp::Neq(a, b)) if **a == Exp::Var(sym) && constant(b).is_some())
+            && self.transaction_conditions.last().is_some_and(|guard| {
+                // 嵌套片段把当前拆分条件接到祖先守卫之后。
+                let tail = if let Exp::And(_, tail) = guard { tail.as_ref() } else { guard };
+                matches!(tail, Exp::Eq(a, b) | Exp::Neq(a, b) if **a == Exp::Var(sym) && constant(b).is_some())
+            })
         {
             SPLIT_RECOMPUTATIONS.set(SPLIT_RECOMPUTATIONS.get() + 1);
         }
