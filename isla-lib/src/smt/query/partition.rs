@@ -1,5 +1,6 @@
 use super::*;
 use decl_kind::{AND, BADD, BMUL, BNUM, EQ, ITE, OR, ULEQ};
+use z3_timeout::continue_probe;
 
 pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     solver: &Solver<'ctx, B>,
@@ -7,98 +8,125 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     root: &Ast<'ctx>,
     info: SourceLoc,
 ) -> Result<bool, SmtError> {
-    if bitwuzla::exact_done() || !root.rewrite_kind(AND) {
+    let _budget = z3_timeout::ProbeBudget::half_remaining();
+    if !continue_probe()? || !root.rewrite_kind(AND) {
         return Ok(false);
     }
     let ctx = solver.ctx;
     let z3 = ctx.z3_ctx;
     let owned = |term| witness_shadow::owned_ast(ctx, term);
-    let nodes = guard_cut::graph(z3, root.z3_ast)?;
+    let Some(nodes) = guard_cut::graph(z3, root.z3_ast)? else { return Ok(false) };
     let mut domains = ahash::AHashMap::new();
-    for &index in &nodes.last().unwrap().args {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
+    'clauses: for &index in &nodes.last().unwrap().args {
+        if !continue_probe()? {
+            return Ok(false);
         }
         let clause = &nodes[index];
-        if clause.kind != OR || !(2..=8).contains(&clause.args.len()) {
+        if clause.kind != OR || clause.args.len() < 2 {
             continue;
         }
         let first = &nodes[clause.args[0]];
-        if clause.args.iter().all(|&arm| {
-            let atom = &nodes[arm];
-            atom.kind == EQ && nodes[atom.args[1]].kind == BNUM && atom.args[0] == first.args[0]
-        }) {
-            for &arm in &clause.args {
-                domains.insert(arm, index);
+        for &arm in &clause.args {
+            if !continue_probe()? {
+                return Ok(false);
             }
+            let atom = &nodes[arm];
+            if atom.kind != EQ || nodes[atom.args[1]].kind != BNUM || atom.args[0] != first.args[0] {
+                continue 'clauses;
+            }
+        }
+        for &arm in &clause.args {
+            if !continue_probe()? {
+                return Ok(false);
+            }
+            domains.insert(arm, index);
         }
     }
     if domains.is_empty() {
         return Ok(false);
     }
     let mut uses = vec![0usize; nodes.len()];
-    let mut candidates = Vec::new();
     for node in &nodes {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
+        if !continue_probe()? {
+            return Ok(false);
         }
         for &arg in &node.args {
+            if !continue_probe()? {
+                return Ok(false);
+            }
             uses[arg] += 1;
+        }
+    }
+    let mut best: Option<(usize, usize, usize, usize)> = None;
+    for node in &nodes {
+        if !continue_probe()? {
+            return Ok(false);
         }
         if node.kind == ITE {
             let guard = &nodes[node.args[0]];
             if guard.kind == OR && guard.args.len() == 2 {
                 for side in [0, 1] {
                     if let Some(&domain) = domains.get(&guard.args[side]) {
-                        candidates.push((domain, guard.args[side], guard.args[1 - side]));
+                        let choice = guard.args[side];
+                        let peer = guard.args[1 - side];
+                        let score = uses[choice] + uses[peer];
+                        if best.is_none_or(|(previous, ..)| score >= previous) {
+                            best = Some((score, domain, choice, peer));
+                        }
                     }
                 }
             }
         }
     }
-    let Some((domain, choice, peer)) = candidates.into_iter().max_by_key(|&(_, arm, other)| uses[arm] + uses[other])
-    else {
-        return Ok(false);
-    };
-    let until = z3_timeout::query_deadline().map(|deadline| {
-        let now = Instant::now();
-        now + deadline.until.saturating_duration_since(now) / 2
-    });
+    let Some((_, domain, choice, peer)) = best else { return Ok(false) };
     let peer = owned(nodes[peer].term);
     let field = nodes[nodes[choice].args[0]].term;
     let arms = &nodes[domain].args;
     let cases = [Some(choice), None].into_iter().chain(arms.iter().copied().filter(|&arm| arm != choice).map(Some));
     for case in cases {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
-        if bitwuzla::exact_done() || until.is_some_and(|limit| Instant::now() >= limit) {
+        if !continue_probe()? {
             return Ok(false);
         }
-        let mut branch = root.clone();
-        if let Some(arm) = case {
+        let mut branch = if let Some(arm) = case {
             let value = nodes[nodes[arm].args[1]].term;
-            branch = root.substitute_many(&[field], &[value]).ok_or(SmtError::ProgramStopped)?;
-            if !branch.simplify_native() {
+            let replaced = root.substitute_many(&[field], &[value]);
+            if !continue_probe()? {
+                return Ok(false);
+            }
+            let mut branch = replaced.ok_or(SmtError::ProgramStopped)?;
+            let simplified = branch.simplify_native();
+            if !continue_probe()? {
+                return Ok(false);
+            }
+            if !simplified {
                 return Err(SmtError::ProgramStopped);
             }
-            branch = branch.mk_and(&owned(nodes[arm].term));
-        }
+            branch.mk_and(&owned(nodes[arm].term))
+        } else {
+            root.clone()
+        };
         if case != Some(choice) {
+            if !continue_probe()? {
+                return Ok(false);
+            }
             let truth = Ast::mk_bool(ctx, case.is_none());
-            branch = branch
-                .substitute_many(&[peer.z3_ast], &[truth.z3_ast])
-                .ok_or(SmtError::ProgramStopped)?
-                .mk_and(&peer.mk_eq(&truth));
+            let replaced = branch.substitute_many(&[peer.z3_ast], &[truth.z3_ast]);
+            if !continue_probe()? {
+                return Ok(false);
+            }
+            branch = replaced.ok_or(SmtError::ProgramStopped)?.mk_and(&peer.mk_eq(&truth));
         }
-        let graph = guard_cut::graph(z3, branch.z3_ast)?;
+        let Some(graph) = guard_cut::graph(z3, branch.z3_ast)? else { return Ok(false) };
         let mut heights = vec![0usize; graph.len()];
         let mut counts = vec![0usize; graph.len()];
         for (index, node) in graph.iter().enumerate() {
-            if stopping() {
-                return Err(SmtError::ProgramStopped);
+            if !continue_probe()? {
+                return Ok(false);
             }
             for &arg in &node.args {
+                if !continue_probe()? {
+                    return Ok(false);
+                }
                 heights[index] = heights[index].max(heights[arg] + 1);
                 if node.kind == ULEQ {
                     counts[arg] += 1;
@@ -110,10 +138,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         let mut rewritten: Vec<Ast<'ctx>> = Vec::with_capacity(graph.len());
         let mut args = Vec::new();
         for node in &graph {
-            if stopping() {
-                return Err(SmtError::ProgramStopped);
-            }
-            if bitwuzla::exact_done() {
+            if !continue_probe()? {
                 return Ok(false);
             }
             if node.comparison {
@@ -123,6 +148,9 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 if heights[bound] < heights[varying] && counts[bound] > 1 && matches!(graph[bound].kind, BADD | BMUL) {
                     let width = rewrite::bitvector_width(z3, graph[bound].term);
                     let bits = *alignment.entry(bound).or_insert_with(|| bitwuzla::alignment(ctx, graph[bound].term));
+                    if !continue_probe()? {
+                        return Ok(false);
+                    }
                     if bits > 0 && bits < width {
                         let key = bitwuzla::comparison_key(&rewritten[varying], width, bits, side);
                         let table = match tables.entry((bound, side)) {
@@ -138,9 +166,17 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                     }
                 }
             }
-            let term = if node.args.iter().any(|&child| rewritten[child].z3_ast != graph[child].term) {
-                args.clear();
-                args.extend(node.args.iter().map(|&child| rewritten[child].z3_ast));
+            args.clear();
+            let mut changed = false;
+            for &child in &node.args {
+                if !continue_probe()? {
+                    return Ok(false);
+                }
+                let term = rewritten[child].z3_ast;
+                changed |= term != graph[child].term;
+                args.push(term);
+            }
+            let term = if changed {
                 Z3_update_term(z3, node.term, args.len().try_into().unwrap(), args.as_ptr())
             } else {
                 node.term
@@ -153,18 +189,17 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         let Some(formula) = guard_cut::preprocess(ctx, fragment, &[rewritten.last().unwrap().z3_ast])? else {
             return Ok(false);
         };
-        let probe = QuerySolver::lowered(ctx, fragment.ackermann_pairs, Z3Backend::Bitwuzla, solver.seed.value());
-        Z3_solver_assert(z3, probe.z3_solver, formula.z3_ast);
-        if let Some(limit) = until {
-            let remaining = limit.saturating_duration_since(Instant::now()).as_millis();
-            if remaining == 0 {
-                return Ok(false);
-            }
-            probe.set_timeout_ms(remaining.min(u128::from(u32::MAX)) as u32);
+        if !continue_probe()? {
+            return Ok(false);
         }
-        if probe.check_probe(SmtOperation::CheckSat, info, &[])? != Z3_L_FALSE {
+        let probe = QuerySolver::lowered(ctx, fragment.ackermann_pairs, Z3Backend::Bitwuzla, solver.seed.value());
+        if !continue_probe()? {
+            return Ok(false);
+        }
+        Z3_solver_assert(z3, probe.z3_solver, formula.z3_ast);
+        if !continue_probe()? || probe.check_probe(SmtOperation::CheckSat, info, &[])? != Z3_L_FALSE {
             return Ok(false);
         }
     }
-    Ok(true)
+    continue_probe()
 }

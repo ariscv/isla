@@ -685,7 +685,7 @@ impl DependencyIndex {
         let mut pending_children = Vec::new();
         let mut completed: Vec<Option<NonZeroUsize>> = Vec::new();
         while let Some(step) = pending.pop() {
-            if stopping() {
+            if z3_timeout::substitution_stopped() {
                 return None;
             }
             let (entry, ast, mask, children_start, num_args) = match step {
@@ -733,7 +733,14 @@ impl DependencyIndex {
                             match ast_children(z3, node) {
                                 AstChildren::Application(app, arity) => {
                                     let start = pending_children.len();
-                                    pending_children.extend((0..arity).map(|i| subgraph_argument(z3, app, i)));
+                                    // 只有分区需要在宽析取内部轮询局部预算，其他查询保留逐节点检查。
+                                    let partition = z3_timeout::partition_active();
+                                    for i in 0..arity {
+                                        if partition && z3_timeout::rewrite_stopped() {
+                                            return None;
+                                        }
+                                        pending_children.push(subgraph_argument(z3, app, i));
+                                    }
                                     pending.push(Step::Merge(node, arity, mask));
                                     pending.extend(pending_children[start..].iter().copied().map(Step::Visit));
                                     continue;
@@ -964,7 +971,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         let mut pending = vec![Step::Visit(root_index)];
         let mut args = RewriteArguments::default();
         while let Some(step) = pending.pop() {
-            if stopping() {
+            if z3_timeout::substitution_stopped() {
                 return None;
             }
             let (index, table, result, owned) = match step {

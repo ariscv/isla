@@ -1295,6 +1295,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assertions: &[Z3_ast],
         arm: Option<Z3_ast>,
     ) -> Result<QuerySolver<'ctx>, SmtError> {
+        Ok(self.build_sat_lowering_probe(fragment, lowering, assertions, arm)?.expect("独立查询不能被竞速取消"))
+    }
+
+    unsafe fn build_sat_lowering_probe(
+        &self,
+        fragment: &SatLoweringFragment<'_>,
+        lowering: &EnumLowering<'ctx>,
+        assertions: &[Z3_ast],
+        arm: Option<Z3_ast>,
+    ) -> Result<Option<QuerySolver<'ctx>>, SmtError> {
+        if !z3_timeout::continue_probe()? {
+            return Ok(None);
+        }
         let config = SMT_CONFIG.get().unwrap();
         let lowered;
         let assertions = if fragment.enums.is_empty() && fragment.expanded_reads.is_empty() {
@@ -1302,14 +1315,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             let mut terms = Vec::with_capacity(assertions.len() + lowering.bounds.len());
             for &assertion in assertions {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
+                if !z3_timeout::continue_probe()? {
+                    return Ok(None);
                 }
                 terms.push(lowering.term(assertion));
             }
             for bound in &lowering.bounds {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
+                if !z3_timeout::continue_probe()? {
+                    return Ok(None);
                 }
                 terms.push(bound.z3_ast);
             }
@@ -1319,15 +1332,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let query = QuerySolver::lowered(self.ctx, fragment.ackermann_pairs, config.backend, self.seed.value());
         let z3_solver = query.z3_solver;
         // 试片的析取臂单独装入，保留原先与合取前提各自进行位宽收窄的边界。
-        if let Some(arm) = arm {
-            if !rewrite::narrow::assert_all(self.ctx, z3_solver, &[lowering.term(arm)]) {
-                return Err(SmtError::ProgramStopped);
-            }
+        let installed = arm.is_none_or(|arm| rewrite::narrow::assert_all(self.ctx, z3_solver, &[lowering.term(arm)]))
+            && rewrite::narrow::assert_all(self.ctx, z3_solver, assertions);
+        if !z3_timeout::continue_probe()? {
+            return Ok(None);
         }
-        if !rewrite::narrow::assert_all(self.ctx, z3_solver, assertions) || stopping() {
+        if !installed {
             return Err(SmtError::ProgramStopped);
         }
-        Ok(query)
+        Ok(Some(query))
     }
 
     /// 为大前缀首查准备无作用域求解器。加强式须核验原式见证，放宽式只交付不可满足结论。
@@ -1444,6 +1457,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     } else {
                         None
                     };
+                    if !z3_timeout::continue_probe()? {
+                        return Ok(None);
+                    }
                     // 见证搜索和守卫反证共用一个线程。平分剩余时间，见证提前结束时
                     // 全部余量仍留给反证；独立整式搜索始终保留原截止时间。
                     let witness_until = z3_timeout::query_deadline()
@@ -1453,6 +1469,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             now + deadline.until.saturating_duration_since(now) / 2
                         });
                     let try_witness = |solver: &mut Self, query: &QuerySolver<'ctx>| {
+                        if !z3_timeout::continue_probe()? {
+                            return Ok(false);
+                        }
                         if let Some(until) = witness_until {
                             let remaining = until.saturating_duration_since(Instant::now()).as_millis();
                             if remaining == 0 {
@@ -1462,8 +1481,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                         verified_slice(solver, query)
                     };
-                    let query = unsafe { solver.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
+                    let Some(query) =
+                        (unsafe { solver.build_sat_lowering_probe(&fragment, &lowering, &complete, None)? })
+                    else {
+                        return Ok(None);
+                    };
                     for eq in &fields {
+                        if !z3_timeout::continue_probe()? {
+                            return Ok(None);
+                        }
                         unsafe { Z3_solver_assert(ctx, query.z3_solver, eq.z3_ast) };
                     }
                     #[cfg(has_bitwuzla)]
@@ -1471,12 +1497,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         let mut query = query;
                         if config.backend == Z3Backend::Bitwuzla {
                             // 相等关系只在此试片内固定。下次使用时仍须核对实际降低后的断言集。
+                            if !z3_timeout::continue_probe()? {
+                                return Ok(None);
+                            }
                             let (ordered, stable_len) = solver.region_query_complete(assumptions, Some(path_len));
-                            let stable = ordered[..stable_len]
-                                .iter()
-                                .map(|&term| unsafe { witness_shadow::owned_ast(solver.ctx, term) })
-                                .chain(fields.iter().cloned())
-                                .collect();
+                            let mut stable = Vec::with_capacity(stable_len + fields.len());
+                            for term in ordered[..stable_len].iter().copied().chain(fields.iter().map(|eq| eq.z3_ast)) {
+                                if !z3_timeout::continue_probe()? {
+                                    return Ok(None);
+                                }
+                                stable.push(unsafe { witness_shadow::owned_ast(solver.ctx, term) });
+                            }
                             query.lowering.as_mut().unwrap().trial =
                                 Some(bitwuzla::Trial { stable, cache: Cell::new(solver.bitwuzla_trial.take()) });
                         }
@@ -1506,11 +1537,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         targets.extend(original_target.map(|term| term.z3_ast));
                         let locks = solver.input_witness_locks(&complete, &targets)?;
                         if locks.len() > fields.len() && !bitwuzla::exact_done() {
-                            let query =
-                                unsafe { solver.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
+                            let Some(query) =
+                                (unsafe { solver.build_sat_lowering_probe(&fragment, &lowering, &complete, None)? })
+                            else {
+                                return Ok(None);
+                            };
                             for eq in locks {
-                                if stopping() {
-                                    return Err(SmtError::ProgramStopped);
+                                if !z3_timeout::continue_probe()? {
+                                    return Ok(None);
                                 }
                                 unsafe { Z3_solver_assert(ctx, query.z3_solver, eq.z3_ast) };
                             }
@@ -1544,8 +1578,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         return Ok(None);
                     }
                     if let Some(choice) = unsafe { field_slice::shared_choice(&original)? } {
-                        let query =
-                            unsafe { solver.build_sat_lowering_query(&fragment, &lowering, &complete, Some(choice))? };
+                        let Some(query) = (unsafe {
+                            solver.build_sat_lowering_probe(&fragment, &lowering, &complete, Some(choice))?
+                        }) else {
+                            return Ok(None);
+                        };
                         if verified_slice(solver, &query)? {
                             return Ok(Some(FlatQuery::VerifiedSat));
                         }
@@ -1595,7 +1632,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                         let query = {
                             let _setup = WorkTimer::start(WorkKind::QuerySetup);
-                            unsafe { solver.build_sat_lowering_query(&fragment, &lowering, &conjuncts, Some(arm))? }
+                            let Some(query) = (unsafe {
+                                solver.build_sat_lowering_probe(&fragment, &lowering, &conjuncts, Some(arm))?
+                            }) else {
+                                return Ok(None);
+                            };
+                            query
                         };
                         query.set_timeout_ms(remaining.min(u128::from(global_timeout_ms.min(SLICE_TIMEOUT_MS))) as u32);
                         if verified_slice(solver, &query)? {
@@ -2388,6 +2430,134 @@ pub(super) mod tests {
                     "{condition}"
                 );
             }
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    fn partition_formula<'ctx>(ctx: &'ctx Context, size: usize, winner: &str) -> Ast<'ctx> {
+        // limit 为 4 的倍数，两次比较不可能同时成立。保留自由布尔量，
+        // 让每个分区都实际经过比较表和求解器，避免常量折叠掩盖漏查。
+        let arms = (0..size).map(|i| format!("(= tag #x{i:x})")).collect::<Vec<_>>().join(" ");
+        let input = CString::new(format!(
+            "(declare-const tag (_ BitVec 4)) (declare-const peer Bool)
+             (declare-const bound (_ BitVec 8)) (declare-const word (_ BitVec 8))
+             (define-fun high () (_ BitVec 6) ((_ extract 5 0) word))
+             (declare-const flag Bool) (declare-const x Bool) (declare-const y Bool)
+             (define-fun limit () (_ BitVec 8) (bvmul #x04 bound))
+             (assert (and (or {arms})
+                          (ite (or peer (= tag #x0)) x y)
+                          (or {winner} flag)
+                          (or (not flag) (and (bvule limit (concat high #b00))
+                                              (not (bvule limit (concat high #b01)))))))"
+        ))
+        .unwrap();
+        unsafe { parse_assertion(ctx, &input) }
+    }
+
+    #[cfg(has_bitwuzla)]
+    fn check_partition_winner(winner: &str, probes: u64) {
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        let root = partition_formula(&ctx, 9, winner);
+        let info = SourceLoc::unknown();
+        unsafe {
+            let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+            assert_eq!(lower_assertion(&solver, &root).check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+            z3_timeout::enable_native_check_count();
+            assert_eq!(partition::proves_unsat(&solver, &fragment, &root, info), Ok(false));
+            assert_eq!(z3_timeout::native_check_count(), probes);
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn partition_only_last_arm_is_sat() {
+        if default_tactic_child("smt::query::tests::partition_only_last_arm_is_sat") {
+            check_partition_winner("(and (= tag #x8) (not peer))", 10);
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn partition_only_true_peer_is_sat() {
+        if default_tactic_child("smt::query::tests::partition_only_true_peer_is_sat") {
+            check_partition_winner("(and (= tag #x1) peer)", 2);
+        }
+    }
+
+    #[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+    fn interrupt_partition(exact_wins: bool) {
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        let root = partition_formula(&ctx, 3, "(and (= tag #x2) (not peer))");
+        let terms = [root.z3_ast];
+        let info = SourceLoc::unknown();
+        unsafe {
+            let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
+            let exact = lower_assertion(&solver, &root);
+            let lowering = EnumLowering::new(&ctx, &terms, &fragment).unwrap();
+            let before = z3_timeout::path_smt_stats();
+            let (release, start) = std::sync::mpsc::channel();
+            bitwuzla::TEST_START_SEARCH.set(Some(start));
+            z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+            // 未启用整场检查时也须逐节点代入。首次原生化简登记后，
+            // 或立即放行整式，或等分区局部限时到期再放行整式。
+            assert!(!program_control::checks_enabled());
+            sat::TEST_RELEASES.set(Default::default());
+            let mut release = Some(release);
+            if exact_wins {
+                z3_timeout::TEST_ON_ARM.set(release.take());
+            }
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(2), info);
+            let calls = AST_SIMPLIFY_CALLS.get();
+            let result = z3_timeout::with_query_deadline(deadline, || {
+                bitwuzla::compete(
+                    exact.lowering.as_ref().unwrap(),
+                    &mut None,
+                    &[],
+                    exact.z3_solver,
+                    deadline.until,
+                    info,
+                    || {
+                        let proof = partition::proves_unsat(&solver, &fragment, &root, info);
+                        let canceled = bitwuzla::exact_done();
+                        if canceled {
+                            assert!(solver.build_sat_lowering_probe(&fragment, &lowering, &terms, None)?.is_none());
+                        }
+                        if let Some(release) = release {
+                            release.send(()).unwrap();
+                        }
+                        assert_eq!(proof, Ok(false));
+                        assert_eq!(canceled, exact_wins);
+                        Ok(None::<()>)
+                    },
+                )
+            });
+            assert!(!z3_timeout::TEST_WAIT_FOR_WATCHDOG.get());
+            assert_eq!(AST_SIMPLIFY_CALLS.get() - calls, 1);
+            assert_eq!(sat::TEST_RELEASES.take().goals, 0, "取消后不能再进入策略预处理");
+            assert!(matches!(result, Ok(bitwuzla::Outcome::Exact(Z3_L_TRUE))));
+            assert!(deadline.started.elapsed() < if exact_wins { deadline.limit / 2 } else { deadline.limit });
+            assert_eq!(z3_timeout::path_smt_stats().timeouts, before.timeouts);
+            assert!(witness_shadow::verify_complete_query(&ctx, exact.model(), &terms, None));
+        }
+    }
+
+    #[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+    #[test]
+    fn partition_cancellation_preserves_exact_result() {
+        if default_tactic_child("smt::query::tests::partition_cancellation_preserves_exact_result") {
+            interrupt_partition(true);
+        }
+    }
+
+    #[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+    #[test]
+    fn partition_local_timeout_preserves_exact_result() {
+        if default_tactic_child("smt::query::tests::partition_local_timeout_preserves_exact_result") {
+            interrupt_partition(false);
         }
     }
 

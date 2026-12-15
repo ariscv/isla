@@ -649,7 +649,7 @@ impl<'ctx> Ast<'ctx> {
         let z3 = self.ctx.z3_ctx;
         // Z3 5.4 的 expr_safe_replace 不检查取消。逐节点代入可及时停止，量词仍由 Z3 处理绑定。
         unsafe {
-            checks_enabled()
+            (checks_enabled() || z3_timeout::partition_active())
                 && Z3_is_app(z3, self.z3_ast)
                 && Z3_get_app_num_args(z3, projection::ast_as_app_unchecked(z3, self.z3_ast)) > 0
         }

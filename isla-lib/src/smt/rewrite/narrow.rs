@@ -1,11 +1,12 @@
 //! 在有符号整数区间内证明位向量算术的结果位宽，再用模运算重建低位。
 use super::{
-    application, bitvector_width, extract_bitfield, sign_extension_base, sort_kind_raw, stopping, Ast, Context, Sort,
-    SortKind, Z3_app, Z3_ast, Z3_context, Z3_dec_ref, Z3_get_app_arg, Z3_get_app_num_args, Z3_get_numeral_string,
+    application, bitvector_width, extract_bitfield, sign_extension_base, sort_kind_raw, Ast, Context, Sort, SortKind,
+    Z3_app, Z3_ast, Z3_context, Z3_dec_ref, Z3_get_app_arg, Z3_get_app_num_args, Z3_get_numeral_string,
     Z3_get_numeral_uint64, Z3_get_sort, Z3_inc_ref, Z3_is_app,
 };
 use crate::smt::finite_domain::singleton::{self, DivisorDomains};
 use crate::smt::witness_shadow::owned_ast;
+use crate::smt::z3_timeout::rewrite_stopped as stopping;
 use ahash::AHashMap;
 use num_bigint::{BigInt, Sign};
 use std::ffi::{CStr, CString};

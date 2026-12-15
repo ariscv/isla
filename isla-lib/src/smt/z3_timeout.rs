@@ -176,6 +176,16 @@ fn registered_program_call<T>(context: Z3_context, interrupted: &Cell<bool>, cal
 
 pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Option<T> {
     let clear = ClearCancellation::new(context);
+    if let Some(local) = PROBE_DEADLINE.get() {
+        // 代入与化简已有整场中断登记，在同一边界加上试探限时，避免嵌套登记。
+        return registered_program_call(context, &clear.program, || {
+            match watchdog::call_until(context, local.until, local.limit, &clear.query, SmtOperation::CheckSat, call) {
+                Ok(value) => value,
+                Err(Z3TimeoutError::Interrupted(_)) => None,
+                Err(Z3TimeoutError::ProgramStopped) => unreachable!(),
+            }
+        })?;
+    }
     registered_program_call(context, &clear.program, call)
 }
 
@@ -467,12 +477,61 @@ impl QueryDeadline {
 }
 
 thread_local! {
+    static PROBE_DEADLINE: Cell<Option<QueryDeadline>> = const { Cell::new(None) };
     static QUERY_DEADLINE: Cell<Option<QueryDeadline>> = const { Cell::new(None) };
     static VERIFICATION_ERROR: RefCell<Option<SmtError>> = const { RefCell::new(None) };
 }
 
 pub(super) fn query_deadline() -> Option<QueryDeadline> {
     QUERY_DEADLINE.get()
+}
+
+// 只在当前线程的分区试探内生效。整式仍使用原截止时间。
+#[cfg(has_bitwuzla)]
+pub(super) struct ProbeBudget;
+
+#[cfg(has_bitwuzla)]
+impl ProbeBudget {
+    pub(super) fn half_remaining() -> Self {
+        let local = query_deadline().map(|outer| {
+            let now = Instant::now();
+            QueryDeadline::new(now, outer.until.saturating_duration_since(now) / 2, outer.source)
+        });
+        assert!(PROBE_DEADLINE.replace(local).is_none());
+        Self
+    }
+}
+
+#[cfg(has_bitwuzla)]
+impl Drop for ProbeBudget {
+    fn drop(&mut self) {
+        PROBE_DEADLINE.set(None);
+    }
+}
+
+pub(super) fn continue_probe() -> Result<bool, SmtError> {
+    if crate::executor::program_control::stopping() {
+        return Err(SmtError::ProgramStopped);
+    }
+    Ok(!probe_canceled() && PROBE_DEADLINE.get().is_none_or(|limit| Instant::now() < limit.until))
+}
+
+// 逐节点改写以 None 表示中止，调用方在提交改写结果前区分整场停止与试探取消。
+pub(super) fn rewrite_stopped() -> bool {
+    !matches!(continue_probe(), Ok(true))
+}
+
+pub(super) fn partition_active() -> bool {
+    PROBE_DEADLINE.get().is_some()
+}
+
+// 分区以外的代入调用方仍将 None 解释为整场停止。
+pub(super) fn substitution_stopped() -> bool {
+    if partition_active() {
+        rewrite_stopped()
+    } else {
+        crate::executor::program_control::stopping()
+    }
 }
 
 pub(super) fn verification_error() -> Option<SmtError> {
@@ -590,8 +649,11 @@ fn checked_solver_call(
         .and_then(|query| {
             let global = super::z3_global_timeout_ms();
             let global = (global != u32::MAX).then(|| Duration::from_millis(global.into()));
-            let limit =
-                [global, query.ctx.config.native_timeout, query.probe_timeout.get()].into_iter().flatten().min();
+            let remaining = PROBE_DEADLINE.get().map(|local| local.until.saturating_duration_since(started));
+            let limit = [global, query.ctx.config.native_timeout, query.probe_timeout.get(), remaining]
+                .into_iter()
+                .flatten()
+                .min();
             query.timeout.set(limit);
             limit
         })
@@ -716,13 +778,13 @@ pub(super) fn preprocess<T>(
         operation,
         source,
         Some(deadline),
-        None,
+        PROBE_DEADLINE.get().map(|local| (local, None)),
         || Some((terms.len().try_into().unwrap(), 0)),
-        apply,
+        || Some(apply()),
     )
     .0
     {
-        Ok(result) => Ok(result),
+        Ok(result) => Ok(result.flatten()),
         Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
         Err(Z3TimeoutError::Interrupted(limit)) => {
             #[cfg(feature = "smt-thread-interrupt")]

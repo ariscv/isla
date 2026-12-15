@@ -409,6 +409,7 @@ pub(in crate::smt) unsafe fn structural_suffix_zero(
     bits: u32,
     simplify_shift: bool,
 ) -> bool {
+    use crate::smt::z3_timeout::rewrite_stopped as stopping;
     use decl_kind::*;
     let z3 = ctx.z3_ctx;
     let mut pending = vec![(term, bits)];
