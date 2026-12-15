@@ -191,6 +191,43 @@ fn shared_overlay_substitute_reuses_indexed_subgraph_with_zero_shared_growth() {
 }
 
 #[test]
+fn shared_overlay_reuses_raw_terms_even_when_their_truth_was_folded() {
+    use crate::executor::program_control::CheckScope;
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [x, y] = std::array::from_fn(|_| {
+        let sym = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        solver.translate_exp(&Var(sym))
+    });
+    let on = Ast::mk_bool(&ctx, true);
+    let off = Ast::mk_bool(&ctx, false);
+    let left = x.mk_not();
+    let right = x.mk_or(&y);
+    let root = left.mk_and(&right);
+    let from = [x.z3_ast, y.z3_ast];
+    let mut deps = rewrites::InputDependencies::new(from.into_iter().enumerate());
+    let mut shared = rewrites::SubgraphRewrites::new(&ctx);
+    let scope = CheckScope::enter(true);
+    let pairs = [(x.z3_ast, off.z3_ast), (y.z3_ast, on.z3_ast)];
+    assert_eq!(shared.substitute(&left, &pairs[..1], &mut deps, true).unwrap().1, Some(true));
+    assert_eq!(shared.substitute(&right, &pairs, &mut deps, true).unwrap().1, Some(true));
+    // 同一组代入项还可有不折叠的其它节点，不能只查询先找到的表。
+    shared.substitute(&x.mk_and(&y), &pairs, &mut deps, false).unwrap();
+    let retained = shared.retained_ast_count();
+    for (value, rebuilds) in [(&off, 1), (&on, 3)] {
+        let to = [value.z3_ast, on.z3_ast];
+        let expected = root.substitute_many(&from, &to).unwrap();
+        let replacements = [(from[0], to[0]), (from[1], to[1])];
+        SUBGRAPH_REBUILDS.set(0);
+        let actual = root.substitute_many_with_shared(&from, &to, &replacements, &deps, &shared).unwrap();
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        assert_eq!(SUBGRAPH_REBUILDS.get(), rebuilds);
+        assert_eq!(shared.retained_ast_count(), retained);
+    }
+    drop(scope);
+}
+
+#[test]
 fn ast_as_app_unchecked_matches_z3_to_app_for_apps() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);

@@ -841,8 +841,10 @@ impl<'ctx> SubgraphRewrites<'ctx> {
             Visit(usize),
             Rebuild(usize),
         }
-        let table_indices = &self.by_fold[0];
-        let full_table = table_indices.get(replacements).copied();
+        // 布尔折叠只额外记录真值，两类表的 raw 都是未化简的代入式。
+        // 同一组替换在两张表中可以覆盖不同子图，须按节点查找。
+        let lookup = |pairs: &[Replacement]| self.by_fold.each_ref().map(|table| table.get(pairs).copied());
+        let full_tables = lookup(replacements);
         let mut groups = ahash::AHashMap::new();
         // 每个临时改写结果由本次调用拥有。共享节点的 Cell 全程保持原状。
         let mut results: ahash::AHashMap<usize, (Z3_ast, Option<Ast<'ctx>>)> = ahash::AHashMap::new();
@@ -863,17 +865,17 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                         results.insert(index, (to, None));
                         continue;
                     }
-                    if index < offset && !table_indices.is_empty() {
+                    if index < offset && !self.tables.is_empty() {
                         let mask = node.mask & active;
-                        let table = if mask == active {
-                            full_table
+                        let tables = if mask == active {
+                            full_tables
                         } else {
                             *groups.entry(mask).or_insert_with(|| {
                                 let relevant = shared_deps.replacements_for_mask(replacements, mask);
-                                table_indices.get(&relevant).copied()
+                                lookup(&relevant)
                             })
                         };
-                        if let Some(cached) = table.and_then(|i| self.tables[i].get(&node.ast)) {
+                        if let Some(cached) = tables.into_iter().flatten().find_map(|i| self.tables[i].get(&node.ast)) {
                             results.insert(index, (cached.raw, None));
                             continue;
                         }
