@@ -48,6 +48,9 @@ derive_bit = { bit = 63, groups = [[14, 13]] }
 initial = [
     "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b01) (= ((_ extract 12 11) mstatus.bits) #b11)",
     "or (= ((_ extract 63 60) satp) #x0) (= ((_ extract 63 60) satp) #x8)",
+    # EPC 最低位硬连线为零，保留半字对齐的返回地址。
+    "= ((_ extract 0 0) mepc) #b0",
+    "= ((_ extract 0 0) sepc) #b0",
     # pmpaddr 仅实现低 30 位，配置保留位恒零，写权限要求读权限。
     "= (bvand pmpaddr_n[0] #xffffffffc0000000) #x0000000000000000",
     "and (= ((_ extract 6 5) pmpcfg_n[0].bits) #b00) (not (= ((_ extract 1 0) pmpcfg_n[0].bits) #b10))",

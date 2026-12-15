@@ -59,6 +59,11 @@ initial = [
     "= ((_ extract 36 36) mstatus.bits) ((_ extract 37 37) mstatus.bits)",
     "= ((_ extract 6 6) mstatus.bits) ((_ extract 37 37) mstatus.bits)",
 ]
+initial_extra = [
+    # 两个 CVA6 配置共用 EPC 最低位的硬连线规则。
+    "= ((_ extract 0 0) mepc) #b0",
+    "= ((_ extract 0 0) sepc) #b0",
+]
 
 [const_primops]
 # CSR 地址空间覆盖 64 项，其中仅 0..7 实现，G=1 对应 8 字节粒度。

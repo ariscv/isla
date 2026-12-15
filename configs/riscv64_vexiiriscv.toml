@@ -59,9 +59,12 @@ pin_mask = "0x7ffffffffff00000"
 pin_value = "0x0000000000000000"
 
 [constraints]
-# PrivilegedPlugin 只允许向 MPP 写入 U、S 或 M，排除保留编码。
 initial = [
+    # PrivilegedPlugin 只允许向 MPP 写入 U、S 或 M，排除保留编码。
     "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b01) (= ((_ extract 12 11) mstatus.bits) #b11)",
+    # EPC 最低位硬连线为零。
+    "= ((_ extract 0 0) mepc) #b0",
+    "= ((_ extract 0 0) sepc) #b0",
 ]
 
 [const_primops]

@@ -1216,6 +1216,38 @@ mod tests {
     use crate::smt::{Config, Context};
 
     #[test]
+    fn sail_exception_sample_rejects_only_the_selected_poison_arm() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let guard = solver.declare_const(crate::smt::smtlib::Ty::Bool, SourceLoc::unknown());
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        let terminal = Terminal::SailException { throw_location: "fixture:1".into() };
+        let path = SamplePath {
+            terminal: terminal.clone(),
+            pre: BTreeMap::new(),
+            post: BTreeMap::from([("x".into(), Val::Guarded(guard, Box::new((Val::Poison, Val::Bool(true)))))]),
+            result: Val::Bool(false),
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+            register_write_guards: BTreeMap::from([("x".into(), Exp::Bool(true))]),
+        };
+        let checkpoint = crate::smt::checkpoint(&mut solver);
+        solver.assert(Exp::Not(Box::new(Exp::Var(guard))));
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), crate::smt::SmtResult::Sat);
+        let sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        assert_eq!(sample.terminal, terminal);
+        assert_eq!(sample.post_registers, BTreeMap::from([("x".into(), json!({"bool": true}))]));
+
+        let mut solver = Solver::from_checkpoint(&context, checkpoint);
+        solver.assert(Exp::Var(guard));
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), crate::smt::SmtResult::Sat);
+        assert!(matches!(path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None),
+            Err(ExecError::Type(reason, _)) if reason == "样本包含活动的 Poison"
+        ));
+    }
+
+    #[test]
     fn arm_error_leaf_judge_ignores_unsat_and_never_accepts_sat() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
