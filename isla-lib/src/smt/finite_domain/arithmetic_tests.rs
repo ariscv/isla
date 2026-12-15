@@ -730,6 +730,25 @@ fn joint_predicate_rechecks_previous_assignment_before_other_choices() {
 }
 
 #[test]
+fn joint_predicate_does_not_reorder_a_whole_subtree_from_a_partial_assignment() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let [first, second, third] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+    let choose = |flag, yes, no| Ite(Box::new(Var(flag)), Box::new(integer(yes)), Box::new(no));
+    let previous = solver.define_bitvector(choose(first, 1, integer(2)), info);
+    let size = solver.define_bitvector(choose(first, 1, choose(second, 2, choose(third, 3, integer(4)))), info);
+    let arm = solver.start_transaction_with_guard(Some(Var(second)));
+    // 首次查询留下 first=false，下一次还需要 second，且 second=false 的子树与守卫矛盾。
+    assert!(!solver.finite_domain_predicate_impossible(&eq(previous, 2)));
+    JOINT_CANDIDATE_VISITS.set(0);
+    assert!(!solver.finite_domain_predicate_impossible(&Neq(Box::new(Var(size)), Box::new(integer(2)))));
+    assert_eq!(JOINT_CANDIDATE_VISITS.get(), 1, "部分赋值不应把矛盾子树移到可行组合之前");
+    solver.rollback_transaction(arm);
+}
+
+#[test]
 fn joint_enumeration_shares_rewrites_after_a_full_candidate() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

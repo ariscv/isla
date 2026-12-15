@@ -1099,17 +1099,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let excluded = graph.visit(&root, None, |mut value, _, _, _| value.structural_bool() == Some(false));
                 return (!stopping()).then_some(excluded);
             }
-            if matches!(projection, Projection::Predicate) {
-                // 相邻的谓词和标量可共用选择输入。只调整本次局部选择图，完整枚举保持原序。
-                let previous = prefix.index.last_assignment.borrow();
-                for input in &mut graph.state.inputs {
-                    let Some(sym) = input.symbol.or(input.guard_symbol) else { continue };
-                    let Some(preferred) = previous.get(&sym) else { continue };
-                    if let Some(index) = input.choices.iter().position(|value| value == preferred) {
-                        input.choices[..=index].rotate_right(1);
-                    }
-                }
-            }
             self.project_combinations(graph, &root, projection)
         })
     }
@@ -1648,12 +1637,52 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let mut survivor = None;
                 check(stack, assignments, &mut survivor) && survivor.is_none_or(|exact| accept(value, exact))
             }),
-            Projection::Predicate => graph.visit(root, None, |value, stack, assignments, _| {
-                // 此组合已无法满足目标，路径约束只会继续缩小可行域。
-                let mut survivor = None;
-                value.get_bool_value().or_else(|| value.clone().structural_bool()) == Some(false)
-                    || (check(stack, assignments, &mut survivor) && survivor.is_none())
-            }),
+            Projection::Predicate => {
+                let mut refute = |mut value: Ast<'ctx>, stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>]| {
+                    // 此组合已无法满足目标，路径约束只会继续缩小可行域。
+                    let mut survivor = None;
+                    value.get_bool_value().or_else(|| value.structural_bool()) == Some(false)
+                        || (check(stack, assignments, &mut survivor) && survivor.is_none())
+                };
+                // 只先试上次赋值能完整确定的一条路径。缺少活动输入时保持原序，
+                // 避免将一整个未知子树排到其它选择之前。未访问的值臂无需提供输入。
+                let mut tried = Vec::new();
+                if !prefix.index.last_assignment.borrow().is_empty() {
+                    let mut assignments = vec![None; graph.state.inputs.len()];
+                    let mut evaluated = Evaluation::new(graph.state.node_count, root, None);
+                    loop {
+                        if stopping() {
+                            return None;
+                        }
+                        match evaluated.resume(self.ctx, &assignments, 0) {
+                            Err(EvaluationPending::Stopped) => return None,
+                            Err(EvaluationPending::Input(index)) => {
+                                let input = &graph.state.inputs[index];
+                                let previous = prefix.index.last_assignment.borrow();
+                                let choice =
+                                    input.symbol.or(input.guard_symbol).and_then(|sym| previous.get(&sym)).and_then(
+                                        |value| input.choices.iter().position(|candidate| candidate == value),
+                                    );
+                                let Some(choice) = choice else {
+                                    tried.clear();
+                                    break;
+                                };
+                                assignments[index] = Some(self.translate_exp(&input.choices[choice]));
+                                tried.push((index, choice + 1));
+                            }
+                            Ok(()) => {
+                                if !refute(evaluated.get(root).unwrap().clone(), &tried, &assignments) {
+                                    return (!stopping()).then_some(false);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                graph.visit(root, None, |value, stack, assignments, _| {
+                    (!tried.is_empty() && stack == tried) || refute(value, stack, assignments)
+                })
+            }
             Projection::Scalar { combinations, selected, excluded } => {
                 let mut assignments = vec![None; graph.state.inputs.len()];
                 // 先检查异值。若有一个异值未能排除，再回查首选值的全部组合。
