@@ -38,8 +38,8 @@ max_cycles = 100000
 timeout_seconds = 120
 
 [platform.harness.csr_init]
-# 被测指令访问 misa 时要求与平台的硬连线值一致。
-misa = "0x800000000034112f"
+# 被测指令访问 misa 时要求与平台的硬连线值一致（香山实机 emu 与 NEMU 均置 H 位 bit 7）。
+misa = "0x80000000003411af"
 medeleg = 0
 
 [platform.harness.paging]
