@@ -502,6 +502,13 @@ impl ProbeBudget {
         Self
     }
 
+    #[cfg(test)]
+    pub(super) fn expire_for_test() {
+        let mut deadline = PROBE_DEADLINE.get().unwrap();
+        deadline.until = deadline.started;
+        PROBE_DEADLINE.set(Some(deadline));
+    }
+
     // 仅在上一组已完整反证、且局部求解器给出另一组取值时调用。
     // 当前组到期或整式先完成后，不得重新开启试探。
     pub(super) fn next_group(now: Instant) -> Result<bool, SmtError> {
