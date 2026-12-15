@@ -4,7 +4,7 @@ use crate::executor::program_control;
 use crate::smt::prefix_range::structural_suffix_zero;
 
 // 不在原生检查槽内嵌套调用 Z3 化简。只使用结构本身已能证明的对齐位数。
-unsafe fn alignment(ctx: &Context, term: Z3_ast) -> u32 {
+pub(in crate::smt) unsafe fn alignment(ctx: &Context, term: Z3_ast) -> u32 {
     if !structural_suffix_zero(ctx, term, 1, false) {
         return 0;
     }
@@ -19,6 +19,15 @@ unsafe fn alignment(ctx: &Context, term: Z3_ast) -> u32 {
         }
     }
     low
+}
+
+pub(in crate::smt) fn comparison_key<'ctx>(value: &Ast<'ctx>, width: u32, bits: u32, side: usize) -> Ast<'ctx> {
+    let mut key = value.zero_extend(1);
+    if side == 1 {
+        let mask = Ast::mk_bv_u64(value.ctx, bits, 0).mk_bvnot().zero_extend(width + 1 - bits);
+        key = key.mk_bvadd(&mask);
+    }
+    key.extract(width, bits)
 }
 
 // 对齐边界 b = k · 2^n。b ≤ x 只依赖 floor(x / 2^n)，x ≤ b 只依赖
@@ -69,14 +78,7 @@ unsafe fn prepare(ctx: &Context, exact: &Session, proof: &mut Session, roots: &[
             if proof.interrupt.stopped() {
                 return false;
             }
-            let value = owned(varying);
-            let key = if side == 0 {
-                value.zero_extend(1).extract(width, bits)
-            } else {
-                // 先加宽一位，避免最大值向上取整时回绕为零。
-                let mask = Ast::mk_bv_u64(ctx, bits, 0).mk_bvnot().zero_extend(width + 1 - bits);
-                value.zero_extend(1).mk_bvadd(&mask).extract(width, bits)
-            };
+            let key = comparison_key(&owned(varying), width, bits, side);
             let atom = owned(term);
             for (other, peer) in &peers {
                 if proof.interrupt.stopped() {

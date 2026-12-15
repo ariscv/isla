@@ -1,5 +1,6 @@
 //! 从合取前提证明共享守卫的真值。每次切断依赖只放宽公式，只有不可满足结论可交付。
 use super::*;
+use z3_timeout::continue_probe;
 
 /// 复用整式降低中消去等式之前的步骤，展开同一守卫在不同断言中的临时别名。
 /// 到自由数组转换为函数之前为止，结果仍在原有的布尔、位向量和数组片段中。
@@ -9,13 +10,22 @@ pub(super) unsafe fn preprocess<'ctx>(
     terms: &[Z3_ast],
 ) -> Result<Option<Ast<'ctx>>, SmtError> {
     let z3 = ctx.z3_ctx;
+    if !continue_probe()? {
+        return Ok(None);
+    }
     let narrowed = rewrite::narrow::lower_with_prefix(ctx, terms, std::iter::empty());
+    if !continue_probe()? {
+        return Ok(None);
+    }
     let goal = sat::Goal::retain(z3, Z3_mk_goal(z3, false, false, false));
     for (i, &term) in terms.iter().enumerate() {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
+        if !continue_probe()? {
+            return Ok(None);
         }
         Z3_goal_assert(z3, goal.1, narrowed.as_ref().map_or(term, |v| v[i].z3_ast));
+    }
+    if !continue_probe()? {
+        return Ok(None);
     }
     let steps = sat_lowering_tactic_names(SMT_CONFIG.get().unwrap().backend)
         .into_iter()
@@ -24,6 +34,9 @@ pub(super) unsafe fn preprocess<'ctx>(
     let Some(result) = z3_timeout::preprocess(ctx, terms, || sat::Applied::apply(z3, tactic.1, goal.1))? else {
         return Ok(None);
     };
+    if !continue_probe()? {
+        return Ok(None);
+    }
     let result = result.expect("等式预处理必须产生子目标");
     assert_eq!(Z3_apply_result_get_num_subgoals(z3, result.1), 1);
     let normalized = Z3_apply_result_get_subgoal(z3, result.1, 0);
@@ -33,8 +46,8 @@ pub(super) unsafe fn preprocess<'ctx>(
     } else {
         let mut assertions = Vec::new();
         for i in 0..Z3_goal_size(z3, normalized) {
-            if stopping() {
-                return Err(SmtError::ProgramStopped);
+            if !continue_probe()? {
+                return Ok(None);
             }
             assertions.push(Z3_goal_formula(z3, normalized, i));
         }
@@ -43,25 +56,25 @@ pub(super) unsafe fn preprocess<'ctx>(
     Ok(Some(root))
 }
 
-struct Node {
-    term: Z3_ast,
-    kind: u32,
-    args: Vec<usize>,
+pub(super) struct Node {
+    pub(super) term: Z3_ast,
+    pub(super) kind: u32,
+    pub(super) args: Vec<usize>,
     positive: bool,
     negative: bool,
-    comparison: bool,
+    pub(super) comparison: bool,
     below_guard: bool,
     guard: bool,
 }
 
 /// 子节点排在使用者之前。所有裸节点均由调用方持有的根保活。
-unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Vec<Node>, SmtError> {
+pub(super) unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Option<Vec<Node>>, SmtError> {
     let mut indices = ahash::AHashMap::new();
     let mut nodes: Vec<Node> = Vec::new();
     let mut pending = vec![(root, false)];
     while let Some((term, ready)) = pending.pop() {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
+        if !continue_probe()? {
+            return Ok(None);
         }
         if indices.contains_key(&term) {
             continue;
@@ -71,8 +84,8 @@ unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Vec<Node>, SmtError> {
         if !ready && arity > 0 {
             pending.push((term, true));
             for i in (0..arity).rev() {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
+                if !continue_probe()? {
+                    return Ok(None);
                 }
                 pending.push((Z3_get_app_arg(z3, app, i), false));
             }
@@ -80,6 +93,9 @@ unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Vec<Node>, SmtError> {
         }
         let mut args = Vec::with_capacity(arity as usize);
         for i in 0..arity {
+            if !continue_probe()? {
+                return Ok(None);
+            }
             let child: usize = indices[&Z3_get_app_arg(z3, app, i)];
             nodes[child].positive |= kind == decl_kind::AND;
             nodes[child].negative |= kind == decl_kind::NOT;
@@ -99,7 +115,7 @@ unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Vec<Node>, SmtError> {
             guard: false,
         });
     }
-    Ok(nodes)
+    Ok(Some(nodes))
 }
 
 // 从给定的根反向标记可见符号，再向上计算哪些表达式只使用了这些符号。
@@ -171,7 +187,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         return Ok(true);
     }
     let mut formula = root.clone();
-    let mut nodes = graph(z3, formula.z3_ast)?;
+    let Some(mut nodes) = graph(z3, formula.z3_ast)? else { return Ok(false) };
     // 消去等式可能引入比较，也可能消去整片比较。分别在原式与预处理后的
     // 整式上计数，取较大者作为工作量基准。投影与守卫标记都会改变后续计数。
     let original: Vec<_> = nodes
@@ -217,7 +233,8 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
             }
             comparisons.clear();
             formula = formula.substitute_bindings(&cuts).ok_or(SmtError::ProgramStopped)?;
-            nodes = graph(z3, formula.z3_ast)?;
+            let Some(projected) = graph(z3, formula.z3_ast)? else { return Ok(false) };
+            nodes = projected;
         }
     }
     let top = nodes.last().unwrap();
@@ -894,7 +911,7 @@ fn guard_cut_compares_hidden_predicates_with_visible_ones() {
             let root = super::tests::parse_assertion(&ctx, &text);
             let solver = Solver::<B64>::new(&ctx);
             let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
-            let nodes = graph(ctx.z3_ctx, root.z3_ast).unwrap();
+            let nodes = graph(ctx.z3_ctx, root.z3_ast).unwrap().unwrap();
             let comparisons: Vec<_> = nodes
                 .iter()
                 .filter(|n| n.comparison)

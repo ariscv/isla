@@ -289,6 +289,7 @@ pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item 
     state: &mut DivisorDomains,
     prefix_from: impl FnOnce(usize) -> I,
 ) -> Option<Vec<Ast<'ctx>>> {
+    use z3_timeout::rewrite_stopped as stopping;
     if roots.is_empty()
         || !context.has_unbounded_rewriting()
         || context.config.proof

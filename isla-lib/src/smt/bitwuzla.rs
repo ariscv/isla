@@ -1,5 +1,6 @@
 //! 在共享 DAG 上直译。直译和模型恢复只在持有 Z3 上下文的线程执行。
 mod aligned;
+pub(super) use aligned::{alignment, comparison_key};
 mod ffi;
 use self::ffi::*;
 use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
