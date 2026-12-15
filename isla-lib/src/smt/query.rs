@@ -1,6 +1,8 @@
 //! 查询资源边界：事务内复用完整约束前缀，事务外保留既有策略及显式增量范围。
 mod field_slice;
 mod guard_cut;
+#[cfg(has_bitwuzla)]
+mod partition;
 
 use super::*;
 use crate::executor::program_control::{self, stopping, StopListener};
@@ -1421,8 +1423,27 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             };
             // 相同位域的自由输入先试取相等的值。附加等式仅存在于独立试片内。
             let (fields, comparisons) = unsafe { field_slice::equalities(self.ctx, &complete)? };
-            let try_proofs = |solver: &mut Self| -> Result<Option<FlatQuery<'ctx>>, SmtError> {
+            let try_proofs = |solver: &mut Self, parallel: bool| -> Result<Option<FlatQuery<'ctx>>, SmtError> {
                 if !fields.is_empty() {
+                    let normalize = |solver: &Self| unsafe {
+                        let terms: Vec<_> = complete
+                            .iter()
+                            .map(|&term| lowering.term(term))
+                            .chain(lowering.bounds.iter().map(|term| term.z3_ast))
+                            .collect();
+                        guard_cut::preprocess(solver.ctx, &fragment, &terms)
+                    };
+                    let prepared = if parallel && comparisons.saturating_mul(comparisons) >= fragment.nodes {
+                        let Some(original) = normalize(solver)? else { return Ok(None) };
+                        #[cfg(has_bitwuzla)]
+                        if unsafe { partition::proves_unsat(solver, &fragment, &original, info)? } {
+                            solver.record_check_result(&Unsat, solver.z3_solver);
+                            return Ok(Some(FlatQuery::ProvenUnsat));
+                        }
+                        Some(original)
+                    } else {
+                        None
+                    };
                     // 见证搜索和守卫反证共用一个线程。平分剩余时间，见证提前结束时
                     // 全部余量仍留给反证；独立整式搜索始终保留原截止时间。
                     let witness_until = z3_timeout::query_deadline()
@@ -1502,14 +1523,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                     }
                     // 反证只读取原始前提及枚举编码的界，不能复用加强试片中的附加等式。
-                    let Some(original) = (unsafe {
-                        let terms: Vec<_> = complete
-                            .iter()
-                            .map(|&a| lowering.term(a))
-                            .chain(lowering.bounds.iter().map(|a| a.z3_ast))
-                            .collect();
-                        guard_cut::preprocess(solver.ctx, &fragment, &terms)?
-                    }) else {
+                    let original = if let Some(original) = prepared {
+                        original
+                    } else if let Some(original) = normalize(solver)? {
+                        original
+                    } else {
                         return Ok(None);
                     };
                     #[cfg(has_bitwuzla)]
@@ -1608,7 +1626,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         query.z3_solver,
                         deadline.until,
                         info,
-                        || try_proofs(self),
+                        || try_proofs(self, true),
                     )?
                 };
                 self.bitwuzla_prefix = prefix;
@@ -1639,11 +1657,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                     bitwuzla::Outcome::Exact(other) => panic!("Bitwuzla 整式检查意外结束 {other}"),
                 }
-            } else if let Some(answer) = try_proofs(self)? {
+            } else if let Some(answer) = try_proofs(self, false)? {
                 return Ok(Some(answer));
             }
             #[cfg(not(has_bitwuzla))]
-            if let Some(answer) = try_proofs(self)? {
+            if let Some(answer) = try_proofs(self, false)? {
                 return Ok(Some(answer));
             }
         }
@@ -2324,6 +2342,86 @@ pub(super) mod tests {
     #[ignore = "需要通过 ISLA_UNSAT_SMT2 指定一份可由守卫反证的 SMT-LIB2 导出"]
     fn replay_guard_cut_dump() {
         replay_dump(true);
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn partition_checks_every_case_and_only_refutes() {
+        if !default_tactic_child("smt::query::tests::partition_checks_every_case_and_only_refutes") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        for (index, (condition, expected)) in [
+            ("(and (bvule limit (bvadd word #x01)) (not (bvule limit (bvadd word #x03))))", false),
+            ("(and (bvule limit (bvadd word #x01)) (not (bvule limit (bvadd word #x03))) (bvule word #x10))", false),
+            ("(and (bvule limit (concat high #b00)) (not (bvule limit (concat high #b01))))", true),
+            ("(and (bvule (concat high #b01) limit) (not (bvule (concat high #b11) limit)))", true),
+            ("(and (bvule (concat high #b00) limit) (not (bvule (concat high #b01) limit)))", false),
+            ("(and (= high #b111111) (not (bvule (concat high #b11) limit)) (bvule (concat (bvxor high high) #b00) limit))", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selector = if index == 0 || index == 5 {
+                "(bvule (ite (or gate (= tag #b00)) (bvadd word #x01) (bvadd word #x02)) word)"
+            } else {
+                "(bvule (ite (or gate (= tag #b00)) word (bvadd word #x01)) #x10)"
+            };
+            let input = CString::new(format!(
+                "(declare-const tag (_ BitVec 2)) (declare-const gate Bool)
+                (declare-const bound (_ BitVec 8)) (declare-const source (_ BitVec 8)) (declare-const mask (_ BitVec 8))
+                (define-fun word () (_ BitVec 8) (bvxor source mask))
+                (define-fun high () (_ BitVec 6) ((_ extract 5 0) word))
+                (define-fun limit () (_ BitVec 8) (bvmul #x04 bound))
+                (assert (and (or (= tag #b00) (= tag #b10) (= tag #b11))
+                    {selector} {condition}))"
+            ))
+            .unwrap();
+            unsafe {
+                let root = parse_assertion(&ctx, &input);
+                let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                assert_eq!(
+                    partition::proves_unsat(&solver, &fragment, &root, SourceLoc::unknown()).unwrap(),
+                    expected,
+                    "{condition}"
+                );
+            }
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    #[ignore = "需要通过 ISLA_UNSAT_SMT2 指定一份分区反证导出"]
+    fn replay_partition_dump() {
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        let input = CString::new(std::fs::read(std::env::var_os("ISLA_UNSAT_SMT2").unwrap()).unwrap()).unwrap();
+        unsafe {
+            let root = parse_assertion(&ctx, &input);
+            let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+            let normalized = guard_cut::preprocess(&ctx, &fragment, &[root.z3_ast]).unwrap().unwrap();
+            assert!(partition::proves_unsat(&solver, &fragment, &normalized, SourceLoc::unknown()).unwrap());
+        }
+    }
+
+    #[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+    #[test]
+    #[ignore = "需要通过 ISLA_UNSAT_SMT2 指定一份完整查询导出"]
+    fn replay_partition_race() {
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let input = CString::new(std::fs::read(std::env::var_os("ISLA_UNSAT_SMT2").unwrap()).unwrap()).unwrap();
+        let root = unsafe { parse_assertion(&ctx, &input) };
+        let info = SourceLoc::unknown();
+        let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(300), info);
+        z3_timeout::with_query_deadline(deadline, || {
+            let answer = solver.flat_query(&[root.z3_ast], 0, &[], None, info, FlatQueryMode::AllowSlices).unwrap();
+            assert!(matches!(answer, Some(FlatQuery::ProvenUnsat)));
+        });
     }
 
     fn replay_dump(guard_proof: bool) {

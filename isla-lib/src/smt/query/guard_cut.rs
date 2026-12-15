@@ -43,19 +43,19 @@ pub(super) unsafe fn preprocess<'ctx>(
     Ok(Some(root))
 }
 
-struct Node {
-    term: Z3_ast,
-    kind: u32,
-    args: Vec<usize>,
+pub(super) struct Node {
+    pub(super) term: Z3_ast,
+    pub(super) kind: u32,
+    pub(super) args: Vec<usize>,
     positive: bool,
     negative: bool,
-    comparison: bool,
+    pub(super) comparison: bool,
     below_guard: bool,
     guard: bool,
 }
 
 /// 子节点排在使用者之前。所有裸节点均由调用方持有的根保活。
-unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Vec<Node>, SmtError> {
+pub(super) unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Vec<Node>, SmtError> {
     let mut indices = ahash::AHashMap::new();
     let mut nodes: Vec<Node> = Vec::new();
     let mut pending = vec![(root, false)];
