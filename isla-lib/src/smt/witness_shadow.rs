@@ -1799,26 +1799,36 @@ mod tests {
         let ctx = Context::new(Config::new());
         unsafe {
             let z3 = ctx.z3_ctx;
-            let source = fixed_model(&ctx, &[]);
             let bv = |value| Ast::mk_bv_u64(&ctx, 8, value);
             let default = bv(0x7f);
             let entry = bv(0x12);
             let index = bv(3);
             let sort = Z3_get_sort(z3, default.z3_ast);
+            let first = owned_ast(&ctx, Z3_mk_fresh_const(z3, ptr::null(), sort));
+            let second = owned_ast(&ctx, Z3_mk_fresh_const(z3, ptr::null(), sort));
+            let source = fixed_model(&ctx, &[(&first, &index), (&second, &entry)]);
             let decl = Z3_mk_fresh_func_decl(z3, c"array_reads_function".as_ptr(), 1, &sort, sort);
-            let interp = Z3_add_func_interp(z3, source.model, decl, default.z3_ast);
-            Z3_func_interp_inc_ref(z3, interp);
-            let args = Z3_mk_ast_vector(z3);
-            Z3_ast_vector_inc_ref(z3, args);
-            Z3_ast_vector_push(z3, args, index.z3_ast);
-            Z3_func_interp_add_entry(z3, interp, args, entry.z3_ast);
-            Z3_ast_vector_dec_ref(z3, args);
-            Z3_func_interp_dec_ref(z3, interp);
+            Z3_add_func_interp(z3, source.model, decl, default.z3_ast);
+            sat::add_entry(z3, source.model, decl, std::slice::from_ref(&index), &entry);
+            sat::add_entry(z3, source.model, decl, &[bv(5)], &bv(0x34));
 
+            for cancel_at in [1, 2, 3, 4, 5, 6, 7, 8] {
+                let mut checks = 0;
+                let canceled = copy_model_while(&ctx, source.model, || {
+                    checks += 1;
+                    checks != cancel_at
+                });
+                assert!(canceled.is_none());
+                assert_eq!(checks, cancel_at);
+            }
             let copied = copy_model(&ctx, source.model);
             let apply = |arg: &Ast<'_>| owned_ast(&ctx, Z3_mk_app(z3, decl, 1, &arg.z3_ast));
-            let expected = apply(&index).mk_eq(&entry).mk_and(&apply(&bv(4)).mk_eq(&default));
+            let expected = apply(&index)
+                .mk_eq(&entry)
+                .mk_and(&apply(&bv(5)).mk_eq(&bv(0x34)))
+                .mk_and(&apply(&bv(4)).mk_eq(&default));
             drop(source);
+            assert_eq!(Z3_model_get_num_consts(z3, copied.model), 2);
             assert_eq!(Z3_model_get_num_funcs(z3, copied.model), 1);
             assert_eq!(evaluate_bool(&ctx, copied.model, expected.z3_ast, false), Some(true));
         }
@@ -3076,41 +3086,66 @@ impl Drop for ModelCopy<'_> {
     }
 }
 unsafe fn copy_model(ctx: &Context, source: Z3_model) -> ModelCopy<'_> {
+    copy_model_while(ctx, source, || true).unwrap()
+}
+
+unsafe fn copy_model_while(
+    ctx: &Context,
+    source: Z3_model,
+    mut proceed: impl FnMut() -> bool,
+) -> Option<ModelCopy<'_>> {
     // Z3_mk_model 会使 Z3_solver_get_model 返回的借用句柄失效。
     let retained = ModelCopy::retain(ctx, source);
     let source = retained.model;
     let z3 = ctx.z3_ctx;
-    let model = Z3_mk_model(z3);
-    Z3_model_inc_ref(z3, model);
+    let copy = ModelCopy::retain(ctx, Z3_mk_model(z3));
+    let model = copy.model;
     for i in 0..Z3_model_get_num_consts(z3, source) {
+        if !proceed() {
+            return None;
+        }
         let decl = Z3_model_get_const_decl(z3, source, i);
         let value = Z3_model_get_const_interp(z3, source, decl);
         assert!(!value.is_null(), "已枚举的模型常量必须有解释");
         Z3_add_const_interp(z3, model, decl, value);
     }
     for i in 0..Z3_model_get_num_funcs(z3, source) {
+        if !proceed() {
+            return None;
+        }
         let decl = Z3_model_get_func_decl(z3, source, i);
         let from = Z3_model_get_func_interp(z3, source, decl);
         assert!(!from.is_null(), "已枚举的模型函数必须有解释");
         Z3_func_interp_inc_ref(z3, from);
         let to = Z3_add_func_interp(z3, model, decl, Z3_func_interp_get_else(z3, from));
         Z3_func_interp_inc_ref(z3, to);
-        for j in 0..Z3_func_interp_get_num_entries(z3, from) {
-            let entry = Z3_func_interp_get_entry(z3, from, j);
-            Z3_func_entry_inc_ref(z3, entry);
-            let args = Z3_mk_ast_vector(z3);
-            Z3_ast_vector_inc_ref(z3, args);
-            for arg in 0..Z3_func_entry_get_num_args(z3, entry) {
-                Z3_ast_vector_push(z3, args, Z3_func_entry_get_arg(z3, entry, arg));
+        let complete = (0..Z3_func_interp_get_num_entries(z3, from)).all(|index| {
+            if !proceed() {
+                return false;
             }
-            Z3_func_interp_add_entry(z3, to, args, Z3_func_entry_get_value(z3, entry));
-            Z3_ast_vector_dec_ref(z3, args);
+            let entry = Z3_func_interp_get_entry(z3, from, index);
+            Z3_func_entry_inc_ref(z3, entry);
+            let args = sat::AstVector::retain(z3, Z3_mk_ast_vector(z3));
+            let ready = (0..Z3_func_entry_get_num_args(z3, entry)).all(|arg| {
+                if !proceed() {
+                    return false;
+                }
+                Z3_ast_vector_push(z3, args.1, Z3_func_entry_get_arg(z3, entry, arg));
+                true
+            });
+            if ready {
+                Z3_func_interp_add_entry(z3, to, args.1, Z3_func_entry_get_value(z3, entry));
+            }
             Z3_func_entry_dec_ref(z3, entry);
-        }
+            ready
+        });
         Z3_func_interp_dec_ref(z3, to);
         Z3_func_interp_dec_ref(z3, from);
+        if !complete {
+            return None;
+        }
     }
-    ModelCopy { ctx, model }
+    proceed().then_some(copy)
 }
 pub(super) fn verify_query_formulas(ctx: &Context, query: Z3_solver, formulas: &[Ast<'_>]) -> Vec<bool> {
     unsafe {
@@ -3133,7 +3168,9 @@ pub(super) fn verify_complete_query(
     original_target: Option<&Ast<'_>>,
 ) -> bool {
     unsafe {
-        let model = copy_model(ctx, model);
+        let Some(model) = copy_model_while(ctx, model, || !z3_timeout::rewrite_stopped()) else {
+            return false;
+        };
         terms
             .iter()
             .copied()

@@ -1,6 +1,6 @@
 //! 在共享 DAG 上直译。直译和模型恢复只在持有 Z3 上下文的线程执行。
 mod aligned;
-pub(super) use aligned::{alignment, comparison_key};
+pub(super) use aligned::alignment;
 mod ffi;
 use self::ffi::*;
 use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
@@ -19,6 +19,7 @@ thread_local! {
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TEST_START_SEARCH: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_AFTER_PROBE: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
 }
 
 struct Session {
@@ -212,6 +213,10 @@ pub(super) unsafe fn compete<'ctx, T>(
         let reset = Reset(cancel);
         assert!(EXACT_DONE.replace(Some(done)).is_none());
         let probe = run();
+        #[cfg(test)]
+        if let Some(release) = TEST_AFTER_PROBE.take() {
+            release.send(()).unwrap();
+        }
         if !matches!(probe, Ok(None)) {
             reset.0.store(true, Ordering::Relaxed);
         }
