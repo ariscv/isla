@@ -2675,6 +2675,7 @@ pub(super) mod tests {
                         let _budget = z3_timeout::ProbeBudget::half_remaining();
                         let proof = partition::solve(&solver, &fragment, &root, info);
                         let canceled = bitwuzla::exact_done();
+                        assert_eq!(z3_timeout::ProbeBudget::next_group(Instant::now()), Ok(false));
                         if canceled {
                             assert!(solver.build_sat_lowering_probe(&fragment, &lowering, &terms, None)?.is_none());
                         }

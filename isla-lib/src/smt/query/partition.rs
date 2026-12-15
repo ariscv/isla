@@ -101,6 +101,7 @@ pub(super) unsafe fn solve<'ctx, B: BV>(
             controls.push((term, name));
         }
     }
+    let mut first_group = true;
     loop {
         if !continue_probe()? {
             return Ok(Outcome::Unknown);
@@ -111,6 +112,11 @@ pub(super) unsafe fn solve<'ctx, B: BV>(
             Z3_L_TRUE => (),
             _ => unreachable!(),
         }
+        // 同一组的所有守卫分支共用一个局部截止时间。下一组仅使用当时剩余时间的一半。
+        if !first_group && !z3_timeout::ProbeBudget::next_group(Instant::now())? {
+            return Ok(Outcome::Unknown);
+        }
+        first_group = false;
         let mut bindings = Vec::new();
         let mut guard = Ast::mk_bool(ctx, true);
         for (term, name) in &controls {

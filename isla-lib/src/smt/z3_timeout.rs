@@ -492,13 +492,26 @@ pub(super) struct ProbeBudget;
 
 #[cfg(has_bitwuzla)]
 impl ProbeBudget {
+    fn deadline(now: Instant) -> Option<QueryDeadline> {
+        query_deadline()
+            .map(|outer| QueryDeadline::new(now, outer.until.saturating_duration_since(now) / 2, outer.source))
+    }
+
     pub(super) fn half_remaining() -> Self {
-        let local = query_deadline().map(|outer| {
-            let now = Instant::now();
-            QueryDeadline::new(now, outer.until.saturating_duration_since(now) / 2, outer.source)
-        });
-        assert!(PROBE_DEADLINE.replace(local).is_none());
+        assert!(PROBE_DEADLINE.replace(Self::deadline(Instant::now())).is_none());
         Self
+    }
+
+    // 仅在上一组已完整反证、且局部求解器给出另一组取值时调用。
+    // 当前组到期或整式先完成后，不得重新开启试探。
+    pub(super) fn next_group(now: Instant) -> Result<bool, SmtError> {
+        if !continue_probe_at(|| now)? {
+            return Ok(false);
+        }
+        if partition_active() {
+            PROBE_DEADLINE.set(Self::deadline(now));
+        }
+        Ok(true)
     }
 }
 
@@ -510,10 +523,14 @@ impl Drop for ProbeBudget {
 }
 
 pub(super) fn continue_probe() -> Result<bool, SmtError> {
+    continue_probe_at(Instant::now)
+}
+
+fn continue_probe_at(now: impl FnOnce() -> Instant) -> Result<bool, SmtError> {
     if crate::executor::program_control::stopping() {
         return Err(SmtError::ProgramStopped);
     }
-    Ok(!probe_canceled() && PROBE_DEADLINE.get().is_none_or(|limit| Instant::now() < limit.until))
+    Ok(!probe_canceled() && PROBE_DEADLINE.get().is_none_or(|limit| now() < limit.until))
 }
 
 // 逐节点改写以 None 表示中止，调用方在提交改写结果前区分整场停止与试探取消。
@@ -1107,6 +1124,26 @@ mod tests {
         let source = SourceLoc::unknown();
         let deadline = QueryDeadline::new(Instant::now(), duration, source);
         timed_call(context, SmtOperation::CheckSat, source, Some(deadline), None, || None, call).0.map(Option::unwrap)
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn partition_next_group_shares_remaining_time_without_reviving_expired_work() {
+        let start = Instant::now();
+        let outer = QueryDeadline::new(start, Duration::from_secs(60), SourceLoc::unknown());
+        with_query_deadline(outer, || {
+            let _budget = ProbeBudget::half_remaining();
+            let next = start + Duration::from_secs(20);
+            assert_eq!(ProbeBudget::next_group(next), Ok(true));
+            let local = PROBE_DEADLINE.get().unwrap();
+            assert_eq!(local.started, next);
+            assert_eq!(local.limit, Duration::from_secs(20));
+            assert_eq!(local.until, start + Duration::from_secs(40));
+            assert_eq!(ProbeBudget::next_group(local.until), Ok(false));
+            assert_eq!(PROBE_DEADLINE.get().unwrap().until, local.until);
+            assert_eq!(query_deadline().unwrap().until, outer.until);
+        });
+        assert!(PROBE_DEADLINE.get().is_none());
     }
 
     #[test]
