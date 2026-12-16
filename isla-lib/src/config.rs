@@ -31,7 +31,7 @@
 //! architecture.
 
 use num_bigint::BigUint;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -1323,10 +1323,7 @@ pub mod region_options;
 pub use region_options::RegionOptions;
 pub mod path_merge;
 pub use path_merge::PathFailureAction as SolverOnUnknown;
-pub use path_merge::{
-    PathFailureAction, PathMergeConfig, PathMergeDiagnostics, PathMergeMemoryConfig, PathMergeRegionConfig,
-    SolverConfig,
-};
+pub use path_merge::{PathFailureAction, PathMergeConfig, PathMergeDiagnostics, PathMergeMemoryConfig, SolverConfig};
 
 /// 路径合并执行策略；递归是兼容默认值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1349,10 +1346,26 @@ impl std::str::FromStr for MergeStrategy {
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct ExecutionConfig {
+    pub execution_limits: ExecutionLimitsConfig,
+    pub path_merge: PathMergeConfig,
+}
+
+impl ExecutionConfig {
+    fn from_root(root: &Value) -> Result<Self, String> {
+        Ok(Self {
+            execution_limits: get_execution_limits_config(root)?.unwrap_or_default(),
+            path_merge: get_path_merge_config(root)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ExecutionLimitsConfig {
     pub on_path_timeout: PathFailureAction,
     pub solver: SolverConfig,
-    pub path_merge: PathMergeConfig,
+    pub regions: Option<Vec<LimitRegionConfig>>,
     /// resident judge 同时恢复的路径上限，默认使用线程数。
     pub judge_resident_batch_size: Option<usize>,
     pub strict: bool,
@@ -1464,6 +1477,49 @@ pub enum MergePolicySelectorConfig {
     /// 保存经现有 zencode 工具编码后的 IR 函数名。
     Function(String),
     Region(SourceRegionSpec),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitRegionConfig {
+    LimitFilter(SourceRegionSpec),
+    BranchLimit(BranchRegionLimitConfig),
+    ForkLimit(RegionForkLimitConfig),
+}
+
+impl<'de> Deserialize<'de> for LimitRegionConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        parse_region(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn parse_region(value: &Value) -> Result<LimitRegionConfig, String> {
+    let root = "execution_limits.regions";
+    let table = value.as_table().ok_or_else(|| format!("{root} 项必须是 TOML table"))?;
+    let coordinates = ["file", "start_line", "start_column", "end_line", "end_column"];
+    let mut allowed = vec!["kind"];
+    let kind = table.get("kind").and_then(Value::as_str).ok_or_else(|| format!("{root}.kind 是必填字符串"))?;
+    allowed.extend(coordinates);
+    match kind {
+        "limit_filter" => {}
+        "branch_limit" => allowed.push("max_forks_per_branch"),
+        "fork_limit" => allowed.extend(["max_forks_per_region", "sample_bias", "sample_bias_direction"]),
+        _ => return Err(format!("{root}.kind 必须是 limit_filter、branch_limit 或 fork_limit")),
+    }
+    allowed_table_keys(table, root, &allowed)?;
+    Ok(match kind {
+        "limit_filter" => LimitRegionConfig::LimitFilter(source_region_spec(table, root)?),
+        "branch_limit" => LimitRegionConfig::BranchLimit(BranchRegionLimitConfig {
+            max_forks_per_branch: required_u32(table, "max_forks_per_branch", root)?,
+            region: source_region_spec(table, root)?,
+        }),
+        "fork_limit" => LimitRegionConfig::ForkLimit(RegionForkLimitConfig {
+            max_forks_per_region: required_u32(table, "max_forks_per_region", root)?,
+            sample_bias: sample_bias(table, root)?,
+            region: source_region_spec(table, root)?,
+        }),
+        _ => unreachable!("kind 已校验"),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1589,6 +1645,23 @@ impl ExecutionLimitsConfig {
         get_execution_limits_config(&value)?.ok_or_else(|| format!("{}: 缺少 [execution_limits] 配置", path.display()))
     }
 
+    pub fn validate_ir_sha256(&self, actual: &str) -> Result<(), String> {
+        validate_ir_sha256(self.strict, self.ir_sha256.as_deref(), actual)
+    }
+}
+
+impl PathMergeConfig {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let contents = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let value = contents.parse::<Value>().map_err(|error| format!("{}: {error}", path.display()))?;
+        allowed_keys(&value, "路径合并配置", &["path_merge"])?;
+        if value.get("path_merge").is_none() {
+            return Err(format!("{}: 缺少 [path_merge] 配置", path.display()));
+        }
+        get_path_merge_config(&value)
+    }
+
     /// 在 IR 加载后、执行前调用。`functions` 只能包含 IR 中实际定义的函数，
     /// `branch_locations` 由调用方提供实际分支位置，不能用全部指令位置代替。
     /// strict 启用源码区域匹配检查。需要比较 IR 哈希的调用方可单独调用 validate_ir_sha256。
@@ -1599,17 +1672,17 @@ impl ExecutionLimitsConfig {
         functions: &HashSet<Name>,
         branch_locations: &[crate::source_loc::SourceLoc],
     ) -> Result<(), String> {
-        let rules = self.path_merge.policies();
+        let rules = self.policies();
         if rules.is_empty() {
             return Ok(());
         };
-        validate_merge_policy_conflicts(&rules)?;
+        validate_merge_policy_conflicts(rules)?;
         for (index, rule) in rules.iter().enumerate() {
             match &rule.selector {
                 MergePolicySelectorConfig::Function(function) => {
                     if !symtab.get(function).map_or(false, |name| functions.contains(&name)) {
                         return Err(format!(
-                            "execution_limits.path_merge.regions[{}] 的函数 {} 不存在于 IR 函数集合中",
+                            "path_merge.regions[{}] 的函数 {} 不存在于 IR 函数集合中",
                             index,
                             zencode::decode(function)
                         ));
@@ -1623,7 +1696,7 @@ impl ExecutionLimitsConfig {
                         })
                     {
                         return Err(format!(
-                            "execution_limits.path_merge.regions[{}] 的源码区域 {:?} 未匹配任何 IR 分支（strict=true）",
+                            "path_merge.regions[{}] 的源码区域 {:?} 未匹配任何 IR 分支（strict=true）",
                             index, spec
                         ));
                     }
@@ -1634,15 +1707,19 @@ impl ExecutionLimitsConfig {
     }
 
     pub fn validate_ir_sha256(&self, actual: &str) -> Result<(), String> {
-        if !self.strict {
-            return Ok(());
-        }
-        let expected = self.ir_sha256.as_deref().expect("strict execution limits config 必须包含 ir_sha256");
-        if expected.eq_ignore_ascii_case(actual) {
-            Ok(())
-        } else {
-            Err(format!("IR SHA-256 不匹配：期望 {}，实际 {}", expected, actual))
-        }
+        validate_ir_sha256(self.strict, self.ir_sha256.as_deref(), actual)
+    }
+}
+
+fn validate_ir_sha256(strict: bool, expected: Option<&str>, actual: &str) -> Result<(), String> {
+    if !strict {
+        return Ok(());
+    }
+    let expected = expected.expect("严格配置必须包含 ir_sha256");
+    if expected.eq_ignore_ascii_case(actual) {
+        Ok(())
+    } else {
+        Err(format!("IR SHA-256 不匹配：期望 {}，实际 {}", expected, actual))
     }
 }
 
@@ -1651,7 +1728,7 @@ fn validate_merge_policy_conflicts(rules: &[MergePolicyConfig]) -> Result<(), St
         for (previous_index, previous) in rules[..index].iter().enumerate() {
             if previous.selector == rule.selector && previous.mode != rule.mode {
                 return Err(format!(
-                    "execution_limits.path_merge.regions[{}] 与 [{}] 的同一选择器 {:?} 存在 mode 冲突：{:?} / {:?}",
+                    "path_merge.regions[{}] 与 [{}] 的同一选择器 {:?} 存在 mode 冲突：{:?} / {:?}",
                     previous_index, index, rule.selector, previous.mode, rule.mode
                 ));
             }
@@ -1660,31 +1737,38 @@ fn validate_merge_policy_conflicts(rules: &[MergePolicyConfig]) -> Result<(), St
     Ok(())
 }
 
-/// TOML 与 CLI 共用的校验；None 表示不设步数上限。
+fn get_path_merge_config(root: &Value) -> Result<PathMergeConfig, String> {
+    let Some(value) = root.get("path_merge") else { return Ok(PathMergeConfig::default()) };
+    let table = value.as_table().ok_or("[path_merge] 必须是 TOML table")?;
+    if value.get("ordered_events").and_then(Value::as_bool) == Some(true) {
+        panic!("isarch 不支持严格事件顺序（ordered_events），该配置已移除");
+    }
+    let mut config: PathMergeConfig = value.clone().try_into().map_err(|error| format!("path_merge: {error}"))?;
+    config.ir_sha256 = optional_sha256(table, "ir_sha256", "path_merge")?;
+    if config.strict && config.ir_sha256.is_none() {
+        return Err("path_merge.strict=true 时必须配置 path_merge.ir_sha256".into());
+    }
+    config.validate()?;
+    let execution = ExecutionConfig { path_merge: config, ..Default::default() };
+    RegionOptions::from_config(&execution).validate()?;
+    Ok(execution.path_merge)
+}
 
 fn get_execution_limits_config(config: &Value) -> Result<Option<ExecutionLimitsConfig>, String> {
     let Some(value) = config.get("execution_limits") else { return Ok(None) };
     let Some(table) = value.as_table() else { return Err("[execution_limits] 必须是 TOML table".to_string()) };
     let removed_key = "ordered_events";
-    if [Some(value), value.get("path_merge")]
-        .into_iter()
-        .flatten()
-        .any(|config| config.get(removed_key).and_then(Value::as_bool) == Some(true))
-    {
+    if value.get(removed_key).and_then(Value::as_bool) == Some(true) {
         panic!("isarch 不支持严格事件顺序（{removed_key}），该配置已移除");
     }
     // 只给迁移指引，不读取旧值，也不建立兼容别名。
     for (old, new) in [
-        ("path_merging", "execution_limits.path_merge.enabled"),
-        (
-            "region_options",
-            "execution_limits.path_merge / execution_limits.path_merge.diagnostics / execution_limits.solver",
-        ),
-        ("regions", "execution_limits.path_merge.regions (kind=limit_filter)"),
-        ("branch_region_limits", "execution_limits.path_merge.regions (kind=branch_limit)"),
-        ("region_fork_limits", "execution_limits.path_merge.regions (kind=fork_limit)"),
-        ("merge_policy", "execution_limits.path_merge.regions (kind=merge_policy)"),
-        ("merge_enumeration", "execution_limits.path_merge.enumeration"),
+        ("path_merging", "path_merge.enabled"),
+        ("region_options", "path_merge / path_merge.diagnostics / execution_limits.solver"),
+        ("branch_region_limits", "execution_limits.regions (kind=branch_limit)"),
+        ("region_fork_limits", "execution_limits.regions (kind=fork_limit)"),
+        ("merge_policy", "path_merge.regions (kind=merge_policy)"),
+        ("merge_enumeration", "path_merge.enumeration"),
     ] {
         if table.contains_key(old) {
             return Err(format!("execution_limits.{old} 已删除；请迁移到 {new}"));
@@ -1712,8 +1796,9 @@ fn get_execution_limits_config(config: &Value) -> Result<Option<ExecutionLimitsC
             return Err("execution_limits.filter_model_exceptions 必须包含非空构造子名称，且不得有首尾空格".into());
         }
     }
-    config.path_merge.validate()?;
-    RegionOptions::from_config(&config).validate()?;
+    if config.regions.as_ref().is_some_and(Vec::is_empty) {
+        return Err("execution_limits.regions 不能为空".into());
+    }
     Ok(Some(config))
 }
 
@@ -1721,7 +1806,7 @@ fn parse_merge_enumeration(table: &toml::value::Table) -> Result<Option<MergeEnu
     table
         .get("enumeration")
         .map(|value| {
-            let root = "execution_limits.path_merge.enumeration";
+            let root = "path_merge.enumeration";
             let sub = value.as_table().ok_or_else(|| format!("{root} 必须是 TOML table"))?;
             allowed_table_keys(
                 sub,
@@ -1975,7 +2060,7 @@ pub struct ISAConfig<B> {
     /// P2 编码维度预分片：`[[encoding_slices]]` 声明（见 EncodingSliceConfig）
     pub encoding_slices: Vec<EncodingSliceConfig>,
     /// solve-state 的 execution-limit TOML 覆盖；未配置时由调用方使用代码默认值。
-    pub execution_limits: Option<ExecutionLimitsConfig>,
+    pub execution: ExecutionConfig,
     pub initial_state: Vec<InitialRegisterConfig>,
 }
 
@@ -2066,7 +2151,7 @@ impl<B: BV> ISAConfig<B> {
             symbolic_registers,
             value_hints,
             encoding_slices,
-            execution_limits: get_execution_limits_config(&config)?,
+            execution: ExecutionConfig::from_root(&config)?,
             initial_state,
         })
     }
@@ -2306,16 +2391,27 @@ r0 = "0x0000000000000000"
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn merge_config(text: &str) -> Result<ExecutionLimitsConfig, String> {
-        get_execution_limits_config(&text.parse::<Value>().unwrap()).map(Option::unwrap)
+    fn merge_config(text: &str) -> Result<ExecutionConfig, String> {
+        ExecutionConfig::from_root(&text.parse::<Value>().unwrap())
+    }
+
+    #[test]
+    fn path_merge_is_independent_of_disabled_limits() {
+        let root: Value = "[execution_limits]\nenabled=false\n[path_merge]\nenabled=true".parse().unwrap();
+        assert_eq!(get_execution_limits_config(&root).unwrap().unwrap().enabled, Some(false));
+        let merge = get_path_merge_config(&root).unwrap();
+        assert_eq!(merge.enabled, Some(true));
+        assert!(merge.defer_exit_check && merge.lazy_z3_scope && merge.witness_eval);
+        let nested: Value = "[execution_limits.path_merge]\nenabled=true".parse().unwrap();
+        assert!(get_execution_limits_config(&nested).unwrap_err().contains("unknown field `path_merge`"));
     }
 
     #[test]
     fn path_merge_keeps_defaults_for_execution_and_solver_options() {
-        let limits = merge_config("[execution_limits.path_merge]").unwrap();
+        let limits = merge_config("[path_merge]").unwrap();
         let region = RegionOptions::from_config(&limits);
         assert_eq!(region, RegionOptions::default());
-        assert!(!region.defer_exit_check && !region.lazy_z3_scope && !region.witness_eval);
+        assert!(region.defer_exit_check && region.lazy_z3_scope && region.witness_eval);
         assert_eq!(crate::smt::SolverOptions::from_config(&limits), crate::smt::SolverOptions::default());
     }
 
@@ -2363,7 +2459,8 @@ r0 = "0x0000000000000000"
             for key in fields {
                 for value in values {
                     let config = if section == "solver" { "no_smt=true\n" } else { "" };
-                    let input = format!("[execution_limits.{section}]\n{config}{key}={value}");
+                    let table = if section == "solver" { "execution_limits.solver" } else { section };
+                    let input = format!("[{table}]\n{config}{key}={value}");
                     match merge_config(&input) {
                         Ok(_) => accepted.push(format!("{section}.{key}={value}")),
                         Err(error) => {
@@ -2381,14 +2478,10 @@ r0 = "0x0000000000000000"
     fn path_merge_legacy_options_are_rejected_without_reading_their_values() {
         for (section, key, diagnostic) in [
             ("execution_limits", "region_options", "execution_limits.region_options 已删除"),
-            ("execution_limits.path_merge", "scalar_domain_persist", "unknown field `scalar_domain_persist`"),
-            ("execution_limits.path_merge", "incremental_choice_dag", "unknown field `incremental_choice_dag`"),
-            ("execution_limits.path_merge", "coi_query_slicing", "unknown field `coi_query_slicing`"),
-            (
-                "execution_limits.path_merge",
-                "partial_commit_solver_unknown",
-                "unknown field `partial_commit_solver_unknown`",
-            ),
+            ("path_merge", "scalar_domain_persist", "unknown field `scalar_domain_persist`"),
+            ("path_merge", "incremental_choice_dag", "unknown field `incremental_choice_dag`"),
+            ("path_merge", "coi_query_slicing", "unknown field `coi_query_slicing`"),
+            ("path_merge", "partial_commit_solver_unknown", "unknown field `partial_commit_solver_unknown`"),
         ] {
             for value in ["true", "false"] {
                 let error = merge_config(&format!("[{section}]\n{key} = {value}")).unwrap_err();
@@ -2400,39 +2493,36 @@ r0 = "0x0000000000000000"
     #[test]
     fn path_merge_rejects_removed_sym_bits_option() {
         for value in ["true", "false"] {
-            let error = merge_config(&format!("[execution_limits.path_merge]\nsym_bits = {value}")).unwrap_err();
+            let error = merge_config(&format!("[path_merge]\nsym_bits = {value}")).unwrap_err();
             assert!(error.contains("unknown field `sym_bits`"), "{error}");
         }
     }
 
     #[test]
     fn config_layout_new_sections_preserve_runtime_defaults_and_local_semantics() {
-        use crate::executor::ExecutionLimits;
+        use crate::executor::ExecutionOptions;
         let mut symtab = Symtab::new();
         symtab.set_files(vec!["model.sail"]);
-        let defaults = merge_config(
-            "[execution_limits.path_merge]\n[execution_limits.solver]\n[execution_limits.path_merge.diagnostics]",
-        )
-        .unwrap();
-        assert_eq!(defaults, ExecutionLimitsConfig::default());
-        let limits = ExecutionLimits::default().with_config(&defaults, &symtab);
-        assert!(!limits.path_merging);
+        let defaults = merge_config("[path_merge]\n[execution_limits.solver]\n[path_merge.diagnostics]").unwrap();
+        assert_eq!(defaults, ExecutionConfig::default());
+        let limits = ExecutionOptions::from_config(&defaults, &symtab);
+        assert!(!limits.path_merge.path_merging);
         let config = merge_config(
             r#"
-[execution_limits.path_merge]
+[path_merge]
 enabled = true
 defer_exit_check = true
 [execution_limits.solver]
-[execution_limits.path_merge.diagnostics]
+[path_merge.diagnostics]
 progress = true
-[[execution_limits.path_merge.regions]]
+[[execution_limits.regions]]
 kind = "limit_filter"
 file = "model.sail"
 start_line = 1
 start_column = 0
 end_line = 9
 end_column = 0
-[[execution_limits.path_merge.regions]]
+[[execution_limits.regions]]
 kind = "branch_limit"
 max_forks_per_branch = 3
 file = "model.sail"
@@ -2443,28 +2533,27 @@ end_column = 0
 "#,
         )
         .unwrap();
-        let limits = ExecutionLimits::default().with_config(&config, &symtab);
-        assert!(limits.path_merging);
-        assert_eq!(limits.regions.as_ref().unwrap().len(), 1);
-        assert_eq!(limits.branch_region_limits[0].1, 3);
+        let limits = ExecutionOptions::from_config(&config, &symtab);
+        assert!(limits.path_merge.path_merging);
+        assert_eq!(limits.limits.regions.as_ref().unwrap().len(), 1);
+        assert_eq!(limits.limits.branch_region_limits[0].1, 3);
     }
 
     #[test]
     fn config_layout_removed_fields_report_new_locations() {
         for (old, new) in [
-            ("path_merging=true", "execution_limits.path_merge.enabled"),
-            ("region_options={}", "execution_limits.path_merge"),
-            ("regions=[]", "execution_limits.path_merge.regions"),
-            ("branch_region_limits=[]", "execution_limits.path_merge.regions"),
-            ("region_fork_limits=[]", "execution_limits.path_merge.regions"),
-            ("merge_policy=[]", "execution_limits.path_merge.regions"),
-            ("merge_enumeration={}", "execution_limits.path_merge.enumeration"),
+            ("path_merging=true", "path_merge.enabled"),
+            ("region_options={}", "path_merge"),
+            ("branch_region_limits=[]", "execution_limits.regions"),
+            ("region_fork_limits=[]", "execution_limits.regions"),
+            ("merge_policy=[]", "path_merge.regions"),
+            ("merge_enumeration={}", "path_merge.enumeration"),
         ] {
             let error = merge_config(&format!("[execution_limits]\n{old}")).unwrap_err();
             assert!(error.contains(new), "{old}: {error}");
         }
-        for section in ["solver", "path_merge", "path_merge.diagnostics"] {
-            assert!(merge_config(&format!("[execution_limits.{section}]\nunknown=true")).is_err());
+        for section in ["execution_limits.solver", "path_merge", "path_merge.diagnostics"] {
+            assert!(merge_config(&format!("[{section}]\nunknown=true")).is_err());
         }
     }
 
@@ -2483,12 +2572,7 @@ end_column = 0
 
     #[test]
     fn no_smt_solver_config_rejects_misplaced_field() {
-        for section in [
-            "execution_limits.region_options",
-            "execution_limits",
-            "execution_limits.path_merge",
-            "execution_limits.path_merge.diagnostics",
-        ] {
+        for section in ["execution_limits.region_options", "execution_limits", "path_merge", "path_merge.diagnostics"] {
             let error = merge_config(&format!("[{section}]\nno_smt=true")).unwrap_err();
             assert!(
                 error.contains(if section.ends_with("region_options") { "execution_limits.solver" } else { "no_smt" }),
@@ -2499,11 +2583,12 @@ end_column = 0
 
     #[test]
     fn resident_batch_size_toml_requires_positive_integer() {
-        assert_eq!(merge_config("[execution_limits]").unwrap().judge_resident_batch_size, None);
+        assert_eq!(merge_config("[execution_limits]").unwrap().execution_limits.judge_resident_batch_size, None);
         for size in [1, 2, 32] {
             assert_eq!(
                 merge_config(&format!("[execution_limits]\njudge_resident_batch_size={size}"))
                     .unwrap()
+                    .execution_limits
                     .judge_resident_batch_size,
                 Some(size)
             );
@@ -2524,7 +2609,7 @@ end_column = 0
             "skip_independent_predicate_substitution",
         ] {
             for value in [true, false] {
-                let error = merge_config(&format!("[execution_limits.path_merge]\n{field}={value}")).unwrap_err();
+                let error = merge_config(&format!("[path_merge]\n{field}={value}")).unwrap_err();
                 assert!(error.contains("unknown field") && error.contains(field), "{field}: {error}");
             }
         }
@@ -2532,15 +2617,15 @@ end_column = 0
 
     #[test]
     fn region_options_lazy_scope_toml_defaults_and_dependency() {
-        let defaults = merge_config("[execution_limits.path_merge]\n").unwrap().path_merge;
-        assert!(!defaults.lazy_z3_scope);
-        let enabled = merge_config("[execution_limits.path_merge]\nlazy_z3_scope=true").unwrap().path_merge;
+        let defaults = merge_config("[path_merge]\n").unwrap().path_merge;
+        assert!(defaults.lazy_z3_scope);
+        let enabled = merge_config("[path_merge]\nlazy_z3_scope=true\ndefer_exit_check=false").unwrap().path_merge;
         assert!(enabled.lazy_z3_scope);
         assert!(!enabled.defer_exit_check, "不依赖 defer 的配置校验；作用域创建时才决定是否生效");
-        let disabled = merge_config("[execution_limits.path_merge]\nlazy_z3_scope=false").unwrap().path_merge;
-        assert_eq!(disabled, defaults);
+        let disabled = merge_config("[path_merge]\nlazy_z3_scope=false").unwrap().path_merge;
+        assert!(!disabled.lazy_z3_scope);
         for value in ["1", "'true'", "[]"] {
-            assert!(merge_config(&format!("[execution_limits.path_merge]\nlazy_z3_scope={value}")).is_err());
+            assert!(merge_config(&format!("[path_merge]\nlazy_z3_scope={value}")).is_err());
         }
     }
 
@@ -2554,7 +2639,7 @@ end_column = 0
             ("path_merge.diagnostics", "query_dump_sites=['f@1']"),
             ("path_merge.regions", "mode='off'"),
         ] {
-            assert!(merge_config(&format!("[execution_limits.{section}]\n{fields}")).is_err(), "{section}: {fields}");
+            assert!(merge_config(&format!("[{section}]\n{fields}")).is_err(), "{section}: {fields}");
         }
     }
 
@@ -2564,11 +2649,11 @@ end_column = 0
             r#"
 [execution_limits.solver]
 no_smt = true
-[execution_limits.path_merge]
+[path_merge]
 defer_exit_check = true
 lazy_z3_scope = true
 witness_eval = true
-[execution_limits.path_merge.diagnostics]
+[path_merge.diagnostics]
 witness_shadow = true
 witness_local_shadow = true
 bool_proof_profile = true
@@ -2615,13 +2700,17 @@ obligation_dump_dir = "obligations"
         )
         .is_ok());
         assert_eq!(
-            merge_config("[execution_limits]\nfilter_model_exceptions=[]").unwrap().filter_model_exceptions,
+            merge_config("[execution_limits]\nfilter_model_exceptions=[]")
+                .unwrap()
+                .execution_limits
+                .filter_model_exceptions,
             Vec::<String>::new()
         );
-        assert!(merge_config("[execution_limits]").unwrap().filter_model_exceptions.is_empty());
+        assert!(merge_config("[execution_limits]").unwrap().execution_limits.filter_model_exceptions.is_empty());
         assert_eq!(
             merge_config("[execution_limits]\nfilter_model_exceptions=['Custom_error']")
                 .unwrap()
+                .execution_limits
                 .filter_model_exceptions,
             vec!["Custom_error"]
         );
@@ -2633,21 +2722,21 @@ obligation_dump_dir = "obligations"
     #[test]
     #[should_panic(expected = "isarch 不支持严格事件顺序")]
     fn execution_limits_rejects_strict_event_order_at_read_time() {
-        let _ = merge_config(concat!("[execution_limits.path_merge]\nordered_", "events=true"));
+        let _ = merge_config(concat!("[path_merge]\nordered_", "events=true"));
     }
 
     #[test]
-    fn execution_limits_flat_strategy() {
-        let config = merge_config("[execution_limits.path_merge]\nstrategy='flat'").unwrap();
+    fn path_merge_flat_strategy() {
+        let config = merge_config("[path_merge]\nstrategy='flat'").unwrap();
         assert_eq!(config.path_merge.strategy, Some(MergeStrategy::Flat));
         let defaults = merge_config("[execution_limits]").unwrap();
         assert!(defaults.path_merge.strategy.is_none());
         for body in [
             "[execution_limits]\nmerge_strategy='flat'",
-            "[execution_limits.path_merge]\nmerge_strategy='flat'",
-            "[execution_limits.path_merge]\nstrategy='bad'",
-            concat!("[execution_limits.path_merge]\nordered_", "events=false"),
-            concat!("[execution_limits.path_merge]\nordered_", "events=1"),
+            "[path_merge]\nmerge_strategy='flat'",
+            "[path_merge]\nstrategy='bad'",
+            concat!("[path_merge]\nordered_", "events=false"),
+            concat!("[path_merge]\nordered_", "events=1"),
             "[execution_limits.region_options]\nmerge_strategy='flat'",
         ] {
             assert!(merge_config(body).is_err(), "{body}");
@@ -2656,9 +2745,19 @@ obligation_dump_dir = "obligations"
 
     #[test]
     fn match_failure_filter_defaults_off_and_requires_a_boolean() {
-        assert!(!merge_config("[execution_limits]").unwrap().filter_match_failures);
-        assert!(!merge_config("[execution_limits]\nfilter_match_failures=false").unwrap().filter_match_failures);
-        assert!(merge_config("[execution_limits]\nfilter_match_failures=true").unwrap().filter_match_failures);
+        assert!(!merge_config("[execution_limits]").unwrap().execution_limits.filter_match_failures);
+        assert!(
+            !merge_config("[execution_limits]\nfilter_match_failures=false")
+                .unwrap()
+                .execution_limits
+                .filter_match_failures
+        );
+        assert!(
+            merge_config("[execution_limits]\nfilter_match_failures=true")
+                .unwrap()
+                .execution_limits
+                .filter_match_failures
+        );
         assert!(merge_config("[execution_limits]\nfilter_match_failures=1").is_err());
     }
 
@@ -2666,36 +2765,33 @@ obligation_dump_dir = "obligations"
     fn execution_limits_reject_removed_region_limits() {
         for key in ["max_fragments", "step_budget", "max_merge_depth"] {
             for value in [-1, 8] {
-                let error = merge_config(&format!("[execution_limits.path_merge]\n{key} = {value}")).unwrap_err();
+                let error = merge_config(&format!("[path_merge]\n{key} = {value}")).unwrap_err();
                 assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
             }
         }
         for key in ["min_arm_instructions", "arm_cost_ratio_percent", "min_error_leaves"] {
-            let error = merge_config(&format!("[execution_limits.path_merge.parallel]\n{key} = 1")).unwrap_err();
+            let error = merge_config(&format!("[path_merge.parallel]\n{key} = 1")).unwrap_err();
             assert!(error.contains("unknown field `parallel`"), "{error}");
         }
     }
 
     #[test]
-    fn execution_limits_merge_enumeration_sample_stride() {
-        let config = merge_config("[execution_limits.path_merge.enumeration]\nsample_stride = 7");
+    fn path_merge_enumeration_sample_stride() {
+        let config = merge_config("[path_merge.enumeration]\nsample_stride = 7");
         assert!(config.is_ok(), "正整数 stride 必须可解析：{config:?}");
         assert_eq!(config.unwrap().path_merge.enumeration.unwrap().sample_stride, 7);
         assert_eq!(MergeEnumerationConfig::default().sample_stride, 1);
         for value in ["0", "-1", "true", "1.5", "\"7\""] {
-            assert!(
-                merge_config(&format!("[execution_limits.path_merge.enumeration]\nsample_stride = {value}")).is_err()
-            );
+            assert!(merge_config(&format!("[path_merge.enumeration]\nsample_stride = {value}")).is_err());
         }
     }
 
     #[test]
-    fn execution_limits_merge_enumeration_threads() {
-        let config = merge_config("[execution_limits.path_merge.enumeration]\nenumeration_threads = 3").unwrap();
+    fn path_merge_enumeration_threads() {
+        let config = merge_config("[path_merge.enumeration]\nenumeration_threads = 3").unwrap();
         assert_eq!(config.path_merge.enumeration.unwrap().enumeration_threads, 3);
         for value in ["0", "-1", "true", "\"4\""] {
-            assert!(merge_config(&format!("[execution_limits.path_merge.enumeration]\nenumeration_threads = {value}"))
-                .is_err());
+            assert!(merge_config(&format!("[path_merge.enumeration]\nenumeration_threads = {value}")).is_err());
         }
         assert_eq!(
             MergeEnumerationConfig::default().enumeration_threads,
@@ -2705,7 +2801,7 @@ obligation_dump_dir = "obligations"
 
     #[test]
     fn execution_limits_predict_不生成样本且至少200次独立探测() {
-        let text="[execution_limits.path_merge.enumeration]\nenabled=true\nmode='predict'\npredict_probes=256\npredict_seed=7\npredict_domain_cap=256";
+        let text="[path_merge.enumeration]\nenabled=true\nmode='predict'\npredict_probes=256\npredict_seed=7\npredict_domain_cap=256";
         let config = merge_config(text).unwrap().path_merge.enumeration.unwrap();
         assert_eq!(config.mode, MergeEnumerationMode::Predict);
         assert_eq!(config.predict_probes, Some(256));
@@ -2720,9 +2816,9 @@ obligation_dump_dir = "obligations"
     #[test]
     fn execution_limits_终值查询仅在显式配置时有独立时限() {
         let table = "[execution_limits.solver]";
-        assert_eq!(merge_config(table).unwrap().solver.model_timeout_ms, None);
+        assert_eq!(merge_config(table).unwrap().execution_limits.solver.model_timeout_ms, None);
         let explicit = merge_config(&format!("{table}\nmodel_timeout_ms=5000")).unwrap();
-        assert_eq!(explicit.solver.model_timeout_ms.unwrap().get(), 5000);
+        assert_eq!(explicit.execution_limits.solver.model_timeout_ms.unwrap().get(), 5000);
         for invalid in ["0", "-1", "1.5", "true"] {
             assert!(merge_config(&format!("{table}\nmodel_timeout_ms={invalid}")).is_err());
         }
@@ -2730,7 +2826,7 @@ obligation_dump_dir = "obligations"
 
     #[test]
     fn execution_limits_单二进制省略配置时无枚举和字节上限() {
-        let text = "[execution_limits.path_merge.enumeration]\nenabled=true\n[[execution_limits.path_merge.enumeration.outputs]]\nformat='binary'\npath='samples.bin'";
+        let text = "[path_merge.enumeration]\nenabled=true\n[[path_merge.enumeration.outputs]]\nformat='binary'\npath='samples.bin'";
         let config = merge_config(text).unwrap().path_merge.enumeration.unwrap();
         assert_eq!(config.max_output_bytes, None);
         assert_eq!(config.class_cap, None);
@@ -2739,24 +2835,24 @@ obligation_dump_dir = "obligations"
     }
 
     #[test]
-    fn execution_limits_output_budget_必须为正且只用二进制() {
-        let text = "[execution_limits.path_merge.enumeration]\nenabled=true\nmax_output_bytes=25000000000\n[[execution_limits.path_merge.enumeration.outputs]]\nformat='binary'\npath='samples.bin'";
+    fn path_merge_output_budget_必须为正且只用二进制() {
+        let text = "[path_merge.enumeration]\nenabled=true\nmax_output_bytes=25000000000\n[[path_merge.enumeration.outputs]]\nformat='binary'\npath='samples.bin'";
         assert_eq!(merge_config(text).unwrap().path_merge.enumeration.unwrap().max_output_bytes, Some(25_000_000_000));
         assert!(merge_config(&text.replace("25000000000", "0")).is_err());
         assert!(merge_config(&text.replace("'binary'", "'v1_jsonl'")).is_err());
     }
 
     #[test]
-    fn execution_limits_merge_enumeration_output_backends() {
+    fn path_merge_enumeration_output_backends() {
         let config = merge_config(
             r#"
-            [[execution_limits.path_merge.enumeration.outputs]]
+            [[path_merge.enumeration.outputs]]
             format = "v1_jsonl"
             path = "samples.jsonl"
-            [[execution_limits.path_merge.enumeration.outputs]]
+            [[path_merge.enumeration.outputs]]
             format = "compact_jsonl"
             path = "compact.jsonl"
-            [[execution_limits.path_merge.enumeration.outputs]]
+            [[path_merge.enumeration.outputs]]
             format = "binary"
             path = "samples.bin"
         "#,
@@ -2769,59 +2865,54 @@ obligation_dump_dir = "obligations"
             "format='binary'\npath=''",
             "format='binary'\npath='a'\nextra=1",
         ] {
-            assert!(merge_config(&format!("[[execution_limits.path_merge.enumeration.outputs]]\n{fields}")).is_err());
+            assert!(merge_config(&format!("[[path_merge.enumeration.outputs]]\n{fields}")).is_err());
         }
     }
 
     #[test]
-    fn execution_limits_merge_enumeration_count_mode() {
+    fn path_merge_enumeration_count_mode() {
         for mode in ["count", "samples"] {
-            assert!(merge_config(&format!(
-                "[execution_limits.path_merge.enumeration]\nmode = \"{mode}\"\nenabled = true"
-            ))
-            .is_ok());
+            assert!(merge_config(&format!("[path_merge.enumeration]\nmode = \"{mode}\"\nenabled = true")).is_ok());
         }
         for mode in ["\"unknown\"", "1", "true"] {
-            assert!(merge_config(&format!("[execution_limits.path_merge.enumeration]\nmode = {mode}")).is_err());
+            assert!(merge_config(&format!("[path_merge.enumeration]\nmode = {mode}")).is_err());
         }
     }
 
     #[test]
-    fn execution_limits_merge_enumeration_bound_mode() {
-        let table = "[execution_limits.path_merge.enumeration]\nmode = 'bound'\nenabled = true";
+    fn path_merge_enumeration_bound_mode() {
+        let table = "[path_merge.enumeration]\nmode = 'bound'\nenabled = true";
         let config = merge_config(table).unwrap().path_merge.enumeration.unwrap();
         assert_eq!(config.mode, MergeEnumerationMode::Bound);
     }
 
     #[test]
-    fn execution_limits_merge_enumeration_table() {
-        let config =
-            merge_config("[execution_limits.path_merge.enumeration]\nenabled = true\nclass_cap = 7\npath_cap = 11")
-                .unwrap();
+    fn path_merge_enumeration_table() {
+        let config = merge_config("[path_merge.enumeration]\nenabled = true\nclass_cap = 7\npath_cap = 11").unwrap();
         assert_eq!(
             config.path_merge.enumeration.unwrap(),
             MergeEnumerationConfig { enabled: true, class_cap: Some(7), path_cap: Some(11), ..Default::default() }
         );
         assert_eq!(
-            merge_config("[execution_limits.path_merge.enumeration]").unwrap().path_merge.enumeration.unwrap(),
+            merge_config("[path_merge.enumeration]").unwrap().path_merge.enumeration.unwrap(),
             MergeEnumerationConfig::default()
         );
         assert!(merge_config("[execution_limits]").unwrap().path_merge.enumeration.is_none());
         for fields in ["enabled = 1", "class_cap = 0", "path_cap = -1", "unknown = true"] {
-            assert!(merge_config(&format!("[execution_limits.path_merge.enumeration]\n{fields}")).is_err());
+            assert!(merge_config(&format!("[path_merge.enumeration]\n{fields}")).is_err());
         }
     }
 
     #[test]
-    fn execution_limits_merge_policy_parses_modes_and_selectors() {
+    fn path_merge_policy_parses_modes_and_selectors() {
         for (text, mode) in [("force", MergeMode::Force), ("adaptive", MergeMode::Adaptive), ("off", MergeMode::Off)] {
             let config = merge_config(&format!(
                 r#"
-                [[execution_limits.path_merge.regions]]
+                [[path_merge.regions]]
 kind = "merge_policy"
                 function = "pte_is_invalid"
                 mode = "{text}"
-                [[execution_limits.path_merge.regions]]
+                [[path_merge.regions]]
 kind = "merge_policy"
                 mode = "{text}"
                 file = "model.sail"
@@ -2843,7 +2934,7 @@ kind = "merge_policy"
     }
 
     #[test]
-    fn execution_limits_merge_policy_rejects_invalid_rules_and_conflicts() {
+    fn path_merge_policy_rejects_invalid_rules_and_conflicts() {
         for fields in [
             "mode = 'invalid'\nfunction = 'f'",
             "mode = 'off'",
@@ -2857,18 +2948,17 @@ kind = "merge_policy"
             "mode = 'off'\nfile = 'model.sail'\nstart_line = 3\nstart_column = 0\nend_line = 2\nend_column = 0",
         ] {
             assert!(
-                merge_config(&format!("[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\n{fields}"))
-                    .is_err(),
+                merge_config(&format!("[[path_merge.regions]]\nkind = \"merge_policy\"\n{fields}")).is_err(),
                 "{fields}"
             );
         }
         for value in ["[]", "true", "['off']"] {
-            assert!(merge_config(&format!("[execution_limits.path_merge]\nregions = {value}")).is_err());
+            assert!(merge_config(&format!("[path_merge]\nregions = {value}")).is_err());
         }
         for selector in
             ["function = 'f'", "file = 'model.sail'\nstart_line = 10\nstart_column = 0\nend_line = 20\nend_column = 0"]
         {
-            let text = format!("[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'force'\n{selector}\n[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'off'\n{selector}");
+            let text = format!("[[path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'force'\n{selector}\n[[path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'off'\n{selector}");
             let error = merge_config(&text).unwrap_err();
             assert!(error.contains("冲突") && error.contains("path_merge.regions"), "{error}");
             assert!(merge_config(&text.replace("mode = 'off'", "mode = 'force'")).is_ok());
@@ -2876,29 +2966,32 @@ kind = "merge_policy"
     }
 
     #[test]
-    fn execution_limits_merge_policy_defaults_priority_and_path_merging() {
-        use crate::executor::ExecutionLimits;
+    fn path_merge_policy_defaults_priority_and_path_merging() {
+        use crate::executor::ExecutionOptions;
         use crate::source_loc::SourceLoc;
         let mut symtab = Symtab::new();
         symtab.set_files(vec!["model.sail"]);
         let f = symtab.intern("zf");
         let g = symtab.intern("zg");
         let unknown = SourceLoc::unknown();
-        let defaults = ExecutionLimits::default();
-        assert_eq!(defaults.merge_mode(f, unknown, None), MergeMode::Off);
-        assert_eq!(defaults.clone().with_path_merging(true).merge_mode(f, unknown, None), MergeMode::Adaptive);
-        assert_eq!(defaults.merge_mode(f, unknown, Some(MergeMode::Force)), MergeMode::Force);
+        let defaults = ExecutionOptions::default();
+        assert_eq!(defaults.path_merge.merge_mode(f, unknown, None), MergeMode::Off);
+        assert_eq!(
+            defaults.clone().with_path_merging(true).path_merge.merge_mode(f, unknown, None),
+            MergeMode::Adaptive
+        );
+        assert_eq!(defaults.path_merge.merge_mode(f, unknown, Some(MergeMode::Force)), MergeMode::Force);
         let config = merge_config(
             r#"
             [execution_limits]
 
-[execution_limits.path_merge]
+[path_merge]
             enabled = true
-            [[execution_limits.path_merge.regions]]
+            [[path_merge.regions]]
 kind = "merge_policy"
             mode = "off"
             function = "f"
-            [[execution_limits.path_merge.regions]]
+            [[path_merge.regions]]
 kind = "merge_policy"
             mode = "force"
             file = "model.sail"
@@ -2906,7 +2999,7 @@ kind = "merge_policy"
             start_column = 0
             end_line = 30
             end_column = 0
-            [[execution_limits.path_merge.regions]]
+            [[path_merge.regions]]
 kind = "merge_policy"
             mode = "adaptive"
             file = "model.sail"
@@ -2917,37 +3010,44 @@ kind = "merge_policy"
         "#,
         )
         .unwrap();
-        let limits = defaults.with_config(&config, &symtab);
-        assert!(limits.path_merging);
-        assert_eq!(limits.merge_mode(g, unknown, None), MergeMode::Adaptive);
-        assert_eq!(limits.merge_mode(f, unknown, Some(MergeMode::Force)), MergeMode::Off);
-        assert_eq!(limits.merge_mode(g, unknown, Some(MergeMode::Off)), MergeMode::Off);
-        assert_eq!(limits.merge_mode(f, SourceLoc::new(0, 12, 0, 12, 1), Some(MergeMode::Off)), MergeMode::Force);
-        assert_eq!(limits.merge_mode(f, SourceLoc::new(0, 15, 3, 15, 4), Some(MergeMode::Force)), MergeMode::Adaptive);
+        let limits = ExecutionOptions::from_config(&config, &symtab);
+        assert!(limits.path_merge.path_merging);
+        assert_eq!(limits.path_merge.merge_mode(g, unknown, None), MergeMode::Adaptive);
+        assert_eq!(limits.path_merge.merge_mode(f, unknown, Some(MergeMode::Force)), MergeMode::Off);
+        assert_eq!(limits.path_merge.merge_mode(g, unknown, Some(MergeMode::Off)), MergeMode::Off);
+        assert_eq!(
+            limits.path_merge.merge_mode(f, SourceLoc::new(0, 12, 0, 12, 1), Some(MergeMode::Off)),
+            MergeMode::Force
+        );
+        assert_eq!(
+            limits.path_merge.merge_mode(f, SourceLoc::new(0, 15, 3, 15, 4), Some(MergeMode::Force)),
+            MergeMode::Adaptive
+        );
         let mut reversed = config.clone();
         reversed.path_merge.regions.as_mut().unwrap().reverse();
-        let reversed = ExecutionLimits::default().with_config(&reversed, &symtab);
-        assert_eq!(reversed.merge_mode(f, SourceLoc::new(0, 15, 3, 15, 4), None), MergeMode::Adaptive);
+        let reversed = ExecutionOptions::from_config(&reversed, &symtab);
+        assert_eq!(reversed.path_merge.merge_mode(f, SourceLoc::new(0, 15, 3, 15, 4), None), MergeMode::Adaptive);
         for enabled in [true, false] {
-            let config =
-                merge_config(&format!("[execution_limits]\n\n[execution_limits.path_merge]\nenabled = {enabled}"))
-                    .unwrap();
-            let limits = ExecutionLimits::default().with_path_merging(!enabled).with_config(&config, &symtab);
-            assert_eq!(limits.path_merging, enabled);
-            assert_eq!(limits.merge_mode(g, unknown, None), if enabled { MergeMode::Adaptive } else { MergeMode::Off });
+            let config = merge_config(&format!("[execution_limits]\n\n[path_merge]\nenabled = {enabled}")).unwrap();
+            let limits = ExecutionOptions::from_config(&config, &symtab);
+            assert_eq!(limits.path_merge.path_merging, enabled);
+            assert_eq!(
+                limits.path_merge.merge_mode(g, unknown, None),
+                if enabled { MergeMode::Adaptive } else { MergeMode::Off }
+            );
         }
     }
 
     #[test]
-    fn execution_limits_merge_policy_columns_crossing_and_unknown_files() {
-        use crate::executor::ExecutionLimits;
+    fn path_merge_policy_columns_crossing_and_unknown_files() {
+        use crate::executor::ExecutionOptions;
         use crate::source_loc::SourceLoc;
         let mut symtab = Symtab::new();
         symtab.set_files(vec!["model.sail"]);
         let function = symtab.intern("zf");
         let config = merge_config(
             r#"
-            [[execution_limits.path_merge.regions]]
+            [[path_merge.regions]]
 kind = "merge_policy"
             mode = "force"
             file = "model.sail"
@@ -2955,7 +3055,7 @@ kind = "merge_policy"
             start_column = 0
             end_line = 10
             end_column = 40
-            [[execution_limits.path_merge.regions]]
+            [[path_merge.regions]]
 kind = "merge_policy"
             mode = "off"
             file = "model.sail"
@@ -2963,7 +3063,7 @@ kind = "merge_policy"
             start_column = 10
             end_line = 10
             end_column = 20
-            [[execution_limits.path_merge.regions]]
+            [[path_merge.regions]]
 kind = "merge_policy"
             mode = "adaptive"
             file = "model.sail"
@@ -2971,7 +3071,7 @@ kind = "merge_policy"
             start_column = 15
             end_line = 10
             end_column = 25
-            [[execution_limits.path_merge.regions]]
+            [[path_merge.regions]]
 kind = "merge_policy"
             mode = "off"
             file = "missing.sail"
@@ -2982,59 +3082,65 @@ kind = "merge_policy"
         "#,
         )
         .unwrap();
-        assert!(config.validate_merge_policy(&symtab, &HashSet::from([function]), &[]).is_ok());
-        let limits = ExecutionLimits::default().with_config(&config, &symtab);
-        assert_eq!(limits.merge_mode(function, SourceLoc::new(0, 10, 9, 10, 10), None), MergeMode::Force);
-        assert_eq!(limits.merge_mode(function, SourceLoc::new(0, 10, 12, 10, 13), None), MergeMode::Off);
-        assert_eq!(limits.merge_mode(function, SourceLoc::new(0, 10, 20, 10, 21), None), MergeMode::Adaptive);
-        assert_eq!(limits.merge_mode(function, SourceLoc::new(0, 10, 40, 10, 41), None), MergeMode::Off);
+        assert!(config.path_merge.validate_merge_policy(&symtab, &HashSet::from([function]), &[]).is_ok());
+        let limits = ExecutionOptions::from_config(&config, &symtab);
+        assert_eq!(limits.path_merge.merge_mode(function, SourceLoc::new(0, 10, 9, 10, 10), None), MergeMode::Force);
+        assert_eq!(limits.path_merge.merge_mode(function, SourceLoc::new(0, 10, 12, 10, 13), None), MergeMode::Off);
+        assert_eq!(
+            limits.path_merge.merge_mode(function, SourceLoc::new(0, 10, 20, 10, 21), None),
+            MergeMode::Adaptive
+        );
+        assert_eq!(limits.path_merge.merge_mode(function, SourceLoc::new(0, 10, 40, 10, 41), None), MergeMode::Off);
         let mut reversed = config.clone();
         reversed.path_merge.regions.as_mut().unwrap().reverse();
-        let reversed = ExecutionLimits::default().with_config(&reversed, &symtab);
+        let reversed = ExecutionOptions::from_config(&reversed, &symtab);
         let overlap = SourceLoc::new(0, 10, 17, 10, 18);
-        assert_eq!(limits.merge_mode(function, overlap, None), reversed.merge_mode(function, overlap, None));
+        assert_eq!(
+            limits.path_merge.merge_mode(function, overlap, None),
+            reversed.path_merge.merge_mode(function, overlap, None)
+        );
     }
 
     #[test]
-    fn execution_limits_merge_policy_validates_ir_functions_and_strict_regions() {
+    fn path_merge_policy_validates_ir_functions_and_strict_regions() {
         use crate::source_loc::SourceLoc;
         let mut symtab = Symtab::new();
         symtab.set_files(vec!["model.sail"]);
         let f = symtab.intern("zf");
-        let config = merge_config(
-            "[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'force'\nfunction = 'f'",
-        )
-        .unwrap();
+        let config =
+            merge_config("[[path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'force'\nfunction = 'f'").unwrap();
         let functions = HashSet::from([f]);
-        assert!(config.validate_merge_policy(&symtab, &functions, &[]).is_ok());
-        let error = config.validate_merge_policy(&symtab, &HashSet::new(), &[]).unwrap_err();
+        assert!(config.path_merge.validate_merge_policy(&symtab, &functions, &[]).is_ok());
+        let error = config.path_merge.validate_merge_policy(&symtab, &HashSet::new(), &[]).unwrap_err();
         assert!(error.contains("函数") && error.contains("f"), "{error}");
-        let missing = merge_config(
-            "[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'off'\nfunction = 'missing'",
-        )
-        .unwrap();
-        assert!(missing.validate_merge_policy(&symtab, &functions, &[]).unwrap_err().contains("missing"));
-        let region = "[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'off'\nfile = 'model.sail'\nstart_line = 10\nstart_column = 0\nend_line = 20\nend_column = 0";
-        let config = merge_config(region).unwrap();
-        assert!(config.validate_merge_policy(&symtab, &functions, &[]).is_ok());
-        let strict =
-            merge_config(&format!("[execution_limits]\nstrict = true\nir_sha256 = '{}'\n{region}", "a".repeat(64)))
+        let missing =
+            merge_config("[[path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'off'\nfunction = 'missing'")
                 .unwrap();
-        assert!(strict.validate_ir_sha256(&"a".repeat(64)).is_ok());
-        assert!(strict.validate_ir_sha256(&"b".repeat(64)).is_err());
-        let error = strict.validate_merge_policy(&symtab, &functions, &[]).unwrap_err();
+        assert!(missing.path_merge.validate_merge_policy(&symtab, &functions, &[]).unwrap_err().contains("missing"));
+        let region = "[[path_merge.regions]]\nkind = \"merge_policy\"\nmode = 'off'\nfile = 'model.sail'\nstart_line = 10\nstart_column = 0\nend_line = 20\nend_column = 0";
+        let config = merge_config(region).unwrap();
+        assert!(config.path_merge.validate_merge_policy(&symtab, &functions, &[]).is_ok());
+        let strict =
+            merge_config(&format!("[path_merge]\nstrict = true\nir_sha256 = '{}'\n{region}", "a".repeat(64))).unwrap();
+        assert!(strict.path_merge.validate_ir_sha256(&"a".repeat(64)).is_ok());
+        assert!(strict.path_merge.validate_ir_sha256(&"b".repeat(64)).is_err());
+        let error = strict.path_merge.validate_merge_policy(&symtab, &functions, &[]).unwrap_err();
         assert!(error.contains("strict") && error.contains("分支"), "{error}");
-        assert!(strict.validate_merge_policy(&symtab, &functions, &[SourceLoc::new(0, 12, 0, 12, 1)]).is_ok());
         assert!(strict
+            .path_merge
+            .validate_merge_policy(&symtab, &functions, &[SourceLoc::new(0, 12, 0, 12, 1)])
+            .is_ok());
+        assert!(strict
+            .path_merge
             .validate_merge_policy(&symtab, &functions, &[SourceLoc::unknown(), SourceLoc::new(0, 20, 0, 20, 1)])
             .is_err());
         let missing_file = merge_config(&format!(
-            "[execution_limits]\nstrict = true\nir_sha256 = '{}'\n{}",
+            "[path_merge]\nstrict = true\nir_sha256 = '{}'\n{}",
             "a".repeat(64),
             region.replace("model.sail", "missing.sail")
         ))
         .unwrap();
-        assert!(missing_file.validate_merge_policy(&symtab, &functions, &[]).is_err());
+        assert!(missing_file.path_merge.validate_merge_policy(&symtab, &functions, &[]).is_err());
     }
 
     #[test]
@@ -3048,7 +3154,7 @@ kind = "merge_policy"
             branch_sampling_seed = 99
             on_limit_reached = "truncate"
 
-            [[execution_limits.path_merge.regions]]
+            [[execution_limits.regions]]
 kind = "limit_filter"
             file = "extensions/V/vext_arith_insts.sail"
             start_line = 186
@@ -3067,8 +3173,8 @@ kind = "limit_filter"
         assert_eq!(config.branch_sampling_seed, Some(99));
         assert_eq!(config.on_limit_reached, Some(LimitBehaviorConfig::Truncate));
         assert_eq!(
-            match &config.path_merge.regions.as_ref().unwrap()[0] {
-                PathMergeRegionConfig::LimitFilter(spec) => spec.clone(),
+            match &config.regions.as_ref().unwrap()[0] {
+                LimitRegionConfig::LimitFilter(spec) => spec.clone(),
                 _ => panic!("必须是范围筛选"),
             },
             SourceRegionSpec::new("extensions/V/vext_arith_insts.sail", (186, 6), (192, 7))
@@ -3083,7 +3189,7 @@ kind = "limit_filter"
             max_backjumps_per_loop = 16
             on_limit_reached = "concretize"
 
-            [[execution_limits.path_merge.regions]]
+            [[execution_limits.regions]]
 kind = "limit_filter"
             file = "extensions/V/vext_arith_insts.sail"
             start_line = 186
@@ -3091,7 +3197,7 @@ kind = "limit_filter"
             end_line = 192
             end_column = 7
 
-            [[execution_limits.path_merge.regions]]
+            [[execution_limits.regions]]
 kind = "limit_filter"
             file = "sys/vmem_utils.sail"
             start_line = 146
@@ -3107,10 +3213,10 @@ kind = "limit_filter"
         assert_eq!(config.max_backjumps_per_loop, Some(16));
         assert_eq!(config.on_limit_reached, Some(LimitBehaviorConfig::Concretize));
         assert_eq!(
-            config.path_merge.regions.as_ref().map(|rules| rules
+            config.regions.as_ref().map(|rules| rules
                 .iter()
                 .filter_map(|rule| match rule {
-                    PathMergeRegionConfig::LimitFilter(spec) => Some(spec.clone()),
+                    LimitRegionConfig::LimitFilter(spec) => Some(spec.clone()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()),
@@ -3128,7 +3234,7 @@ kind = "limit_filter"
             max_forks_per_branch = 2
             on_limit_reached = "concretize"
 
-            [[execution_limits.path_merge.regions]]
+            [[execution_limits.regions]]
 kind = "branch_limit"
             max_forks_per_branch = 1
             file = "extensions/V/vext_control.sail"
@@ -3137,7 +3243,7 @@ kind = "branch_limit"
             end_line = 35
             end_column = 3
 
-            [[execution_limits.path_merge.regions]]
+            [[execution_limits.regions]]
 kind = "branch_limit"
             max_forks_per_branch = 1
             file = "extensions/V/vext_utils_insts.sail"
@@ -3151,10 +3257,10 @@ kind = "branch_limit"
         let config = get_execution_limits_config(&value).unwrap().unwrap();
 
         assert_eq!(
-            config.path_merge.regions.as_ref().map(|rules| rules
+            config.regions.as_ref().map(|rules| rules
                 .iter()
                 .filter_map(|rule| match rule {
-                    PathMergeRegionConfig::BranchLimit(limit) => Some(limit.clone()),
+                    LimitRegionConfig::BranchLimit(limit) => Some(limit.clone()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()),
@@ -3178,7 +3284,7 @@ kind = "branch_limit"
             max_forks_per_branch = 1
             on_limit_reached = "concretize"
 
-            [[execution_limits.path_merge.regions]]
+            [[execution_limits.regions]]
 kind = "fork_limit"
             max_forks_per_region = 1
             file = "extensions/V/vext_control.sail"
@@ -3192,10 +3298,10 @@ kind = "fork_limit"
         let config = get_execution_limits_config(&value).unwrap().unwrap();
 
         assert_eq!(
-            config.path_merge.regions.as_ref().map(|rules| rules
+            config.regions.as_ref().map(|rules| rules
                 .iter()
                 .filter_map(|rule| match rule {
-                    PathMergeRegionConfig::ForkLimit(limit) => Some(limit.clone()),
+                    LimitRegionConfig::ForkLimit(limit) => Some(limit.clone()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()),
@@ -3209,9 +3315,9 @@ kind = "fork_limit"
 
     #[test]
     fn execution_limits_config_rejects_empty_region_fork_limits() {
-        let value = "[execution_limits.path_merge]\nregions = []".parse::<Value>().unwrap();
+        let value = "[execution_limits]\nregions = []".parse::<Value>().unwrap();
         let error = get_execution_limits_config(&value).unwrap_err();
-        assert!(error.contains("execution_limits.path_merge.regions 不能为空"), "{}", error);
+        assert!(error.contains("execution_limits.regions 不能为空"), "{}", error);
     }
 
     #[test]
@@ -3294,7 +3400,7 @@ kind = "fork_limit"
 
     #[test]
     fn execution_limits_config_rejects_empty_region_override() {
-        let value = "[execution_limits.path_merge]\nregions = []".parse::<Value>().unwrap();
+        let value = "[execution_limits]\nregions = []".parse::<Value>().unwrap();
         let error = get_execution_limits_config(&value).unwrap_err();
 
         assert!(error.contains("regions 不能为空"));

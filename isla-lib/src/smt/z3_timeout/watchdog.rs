@@ -19,6 +19,14 @@ struct State {
     wake_at: Option<Instant>,
 }
 
+impl State {
+    fn interrupt(&mut self) {
+        let Call::Armed { interrupt, .. } = std::mem::replace(&mut self.call, Call::Idle) else { unreachable!() };
+        interrupt.interrupt();
+        self.call = Call::Interrupted(interrupt);
+    }
+}
+
 struct Slot {
     state: Mutex<State>,
     changed: Condvar,
@@ -31,6 +39,18 @@ struct Watchdog {
 
 thread_local! {
     static WATCHDOG: Watchdog = Watchdog::new();
+}
+
+#[cfg(has_bitwuzla)]
+pub(in crate::smt) fn probe_interrupt() -> impl FnOnce() + Send {
+    let slot = WATCHDOG.with(|watchdog| watchdog.slot.clone());
+    move || {
+        let mut state = slot.state.lock().unwrap();
+        if matches!(state.call, Call::Armed { .. }) {
+            state.interrupt();
+            slot.changed.notify_all();
+        }
+    }
 }
 
 impl Watchdog {
@@ -47,15 +67,10 @@ impl Watchdog {
                 loop {
                     match &state.call {
                         Call::Shutdown => break,
-                        Call::Armed { deadline, interrupt } => {
+                        Call::Armed { deadline, .. } => {
                             let now = Instant::now();
                             if now >= *deadline {
-                                interrupt.interrupt();
-                                let Call::Armed { interrupt, .. } = std::mem::replace(&mut state.call, Call::Idle)
-                                else {
-                                    unreachable!()
-                                };
-                                state.call = Call::Interrupted(interrupt);
+                                state.interrupt();
                                 #[cfg(test)]
                                 shared.changed.notify_all();
                             } else {
@@ -139,12 +154,15 @@ pub(super) fn call_until<T>(
     canceled: &Cell<bool>,
     operation: super::SmtOperation,
     call: impl FnOnce() -> T,
-) -> Result<T, Z3TimeoutError> {
+) -> Result<Option<T>, Z3TimeoutError> {
     WATCHDOG.with(|watchdog| {
         let slot = &watchdog.slot;
         {
             let mut state = slot.state.lock().unwrap();
             assert!(matches!(state.call, Call::Idle), "同一线程只能登记一个 SMT 调用");
+            if super::probe_canceled() {
+                return Ok(None);
+            }
             if Instant::now() >= deadline {
                 return Err(Z3TimeoutError::Interrupted(limit));
             }
@@ -157,6 +175,10 @@ pub(super) fn call_until<T>(
         let expired = Cell::new(false);
         assert!(!CALL_ARMED.replace(true));
         let guard = ActiveCall { slot, canceled, expired: &expired };
+        #[cfg(test)]
+        if let Some(armed) = super::TEST_ON_ARM.take() {
+            armed.send(()).unwrap();
+        }
         #[cfg(test)]
         if super::TEST_WAIT_FOR_WATCHDOG.replace(false)
             || (operation == super::SmtOperation::ModelEval && super::TEST_INTERRUPT_NEXT_MODEL_EVAL.replace(false))
@@ -176,10 +198,12 @@ pub(super) fn call_until<T>(
         let _ = operation;
         let result = call();
         drop(guard);
-        if expired.get() {
+        if super::probe_canceled() {
+            Ok(None)
+        } else if expired.get() {
             Err(Z3TimeoutError::Interrupted(limit))
         } else {
-            Ok(result)
+            Ok(Some(result))
         }
     })
 }
@@ -224,7 +248,7 @@ mod tests {
                     super::super::SmtOperation::CheckSat,
                     || 11
                 ),
-                Ok(11)
+                Ok(Some(11))
             );
             WATCHDOG.with(|watchdog| {
                 assert!(matches!(watchdog.slot.state.lock().unwrap().call, Call::Idle));

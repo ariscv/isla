@@ -1,11 +1,12 @@
 //! 在有符号整数区间内证明位向量算术的结果位宽，再用模运算重建低位。
 use super::{
-    application, bitvector_width, extract_bitfield, sign_extension_base, sort_kind_raw, stopping, Ast, Context, Sort,
-    SortKind, Z3_app, Z3_ast, Z3_context, Z3_dec_ref, Z3_get_app_arg, Z3_get_app_num_args, Z3_get_numeral_string,
+    application, bitvector_width, extract_bitfield, sign_extension_base, sort_kind_raw, Ast, Context, Sort, SortKind,
+    Z3_app, Z3_ast, Z3_context, Z3_dec_ref, Z3_get_app_arg, Z3_get_app_num_args, Z3_get_numeral_string,
     Z3_get_numeral_uint64, Z3_get_sort, Z3_inc_ref, Z3_is_app,
 };
 use crate::smt::finite_domain::singleton::{self, DivisorDomains};
 use crate::smt::witness_shadow::owned_ast;
+use crate::smt::z3_timeout::rewrite_stopped as stopping;
 use ahash::AHashMap;
 use num_bigint::{BigInt, Sign};
 use std::ffi::{CStr, CString};
@@ -343,6 +344,40 @@ impl<'ctx> Analysis<'ctx> {
         let [left, right] = [0, 1].map(|i| Z3_get_app_arg(z3, app, i));
         if kind == EQ && sort_kind_raw(z3, Z3_get_sort(z3, left)) != SortKind::BV as u32 {
             return None;
+        }
+        if kind == EQ {
+            for (wide, extended) in [(left, right), (right, left)] {
+                let Some((product, MUL)) = application(z3, wide) else { continue };
+                let Shape::Extend { base, signed: true } = self.shape(z3, extended) else { continue };
+                let Some((low_product, MUL)) = application(z3, base) else { continue };
+                let half = bitvector_width(z3, base) / 2;
+                if half == 0 || Z3_get_app_num_args(z3, product) != 2 || Z3_get_app_num_args(z3, low_product) != 2 {
+                    continue;
+                }
+                let factors = [0, 1].map(|index| Z3_get_app_arg(z3, product, index));
+                let low = [0, 1].map(|index| Z3_get_app_arg(z3, low_product, index));
+                let matches_low = |factor, part| {
+                    if let Some((app, decl_kind::CONCAT | decl_kind::SIGN_EXT | decl_kind::ZERO_EXT)) =
+                        application(z3, factor)
+                    {
+                        if Z3_get_app_arg(z3, app, Z3_get_app_num_args(z3, app) - 1) == part {
+                            return true;
+                        }
+                    }
+                    extract_bitfield(z3, part) == Some((factor, 0, bitvector_width(z3, base) - 1))
+                };
+                if [low, [low[1], low[0]]]
+                    .into_iter()
+                    .any(|parts| matches_low(factors[0], parts[0]) && matches_low(factors[1], parts[1]))
+                {
+                    let extra = bitvector_width(z3, wide) - half;
+                    let [first, second] = factors.map(|factor| {
+                        let value = owned_ast(ctx, factor);
+                        value.mk_eq(&value.extract(half - 1, 0).sign_extend(extra))
+                    });
+                    return Some(first.mk_and(&second).mk_or(&owned_ast(ctx, node)));
+                }
+            }
         }
         let left_shape = self.shape(z3, left);
         if matches!(left_shape, Shape::Opaque) {

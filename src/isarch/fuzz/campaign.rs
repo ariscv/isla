@@ -683,6 +683,45 @@ fn budget_warning(budget: Option<usize>, initial_corpus_len: usize) -> Option<St
     ))
 }
 
+fn write_stop(options: &Options, timing: &Value) {
+    let mut manifest = options.difftest.as_ref().map_or_else(|| json!({"schema_version":1}), Selection::manifest);
+    manifest["stages"] = timing["stages"].clone();
+    super::io::write_json(&options.output.join("run-manifest.json"), &manifest);
+    super::io::write_json(&options.output.join("campaign-stop.json"), timing);
+    eprintln!("[FUZZ_CAMPAIGN_STOP] {timing}");
+}
+
+pub(super) fn finish_empty(
+    options: &Options,
+    summary: &crate::isarch::solve_summary::SolveSummary,
+    reason: &str,
+    initial_solve: Duration,
+) -> Result<(), String> {
+    // status 同时检查程序中止、未完成路径、求解器丢路径和其他不完整状态。
+    if !matches!(summary.status(), "finished" | "not-applicable")
+        || summary.execution_timeouts != 0
+        || summary.smt_timeouts != 0
+    {
+        return Err(format!("探索未正常完成，不能按 {reason} 结束 fuzz：{}", summary.json()));
+    }
+    if let Some(stop) = program_control::reason() {
+        return Err(format!("fuzz 因 {stop} 停止"));
+    }
+    let mut stages = timing::Stages::default();
+    stages.initial_corpus_solve.total = initial_solve;
+    write_stop(
+        options,
+        &json!({
+            "campaign_seconds":0.0,"producers":0,"prepared_capacity":0,"stages":stages.snapshot(),
+            "generate_seconds":0.0,"fast_seconds":0.0,"hardware_seconds":0.0,"certify_seconds":0.0,
+            "solver_attempts":0,"duplicate_candidates":0,"exhausted_requests":0,"certified":0,"corpus_added":0,
+            "completed_samples":0,"stalled":0,"consecutive_invalid":0,"attempts":0,"rounds":0,"mutants":0,
+            "cancelled":false,"stop_reason":reason,"stop_signal":null,"panic":null
+        }),
+    );
+    Ok(())
+}
+
 pub(super) fn run<B: BV>(
     options: &Options,
     history: (Option<&Path>, bool),
@@ -1200,9 +1239,6 @@ pub(super) fn run<B: BV>(
     writer.stages.mutate = preparation.mutate;
     writer.stages.certify = preparation.certify;
     let stages = writer.finish(options, &selection, &initial_coverage, &state);
-    let mut manifest = options.difftest.as_ref().map_or_else(|| json!({"schema_version":1}), Selection::manifest);
-    manifest["stages"] = stages.clone();
-    super::io::write_json(&options.output.join("run-manifest.json"), &manifest);
     let panic_message = panic.as_ref().map(|payload| {
         payload
             .downcast_ref::<String>()
@@ -1221,8 +1257,7 @@ pub(super) fn run<B: BV>(
         "attempts":writer.attempts,"rounds":state.rounds.completed,"mutants":writer.attempts,
         "cancelled":cancelled.is_some(),"stop_reason":stop_reason,"stop_signal":stop_signal,"panic":panic_message
     });
-    super::io::write_json(&options.output.join("campaign-stop.json"), &timing);
-    eprintln!("[FUZZ_CAMPAIGN_STOP] {timing}");
+    write_stop(options, &timing);
     if let Some(payload) = panic {
         std::panic::resume_unwind(payload);
     }

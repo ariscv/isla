@@ -485,7 +485,9 @@ pin_value = "0x0000000a00000000"
 通用符号探索使用 `solve-state --clause=LOAD` 或 `--clause=STORE`，不传 `--instruction-bits`，
 也不固定通用寄存器的 `--prestate`。指令的寄存器索引、立即数等字段由原生接口建立符号变量；
 `setup_pre_state` 已将 x1–x31 的初值全量符号化，无需额外声明某个通用寄存器。
-`solve-state`（含 DAG 导出）和 `isla-execute-function` 缺省尝试自适应区域合并，并启用循环区域分析。用 `[execution_limits.path_merge] enabled = false` 或 `--no-path-merging` 显式关闭。通用探索省略分支、路径、回跳、比例及局部额度即不限。加载 workaround 时，其中显式设置的额度仍可生效。显式有限预算触发的截断或具体化会缩小探索范围。
+路径合并由顶层 `[path_merge]` 管理。`--path-merge-config`（Make 变量 `PATH_MERGE_CONFIG`）只替换这张表；`--execution-limits-config`（`EXECUTION_LIMITS_CONFIG`）只替换 `[execution_limits]`。两者可同时使用，显式命令行开关最后生效。原来嵌在执行限制中的路径合并表会报错。
+
+`solve-state`（含 DAG 导出）和 `isla-execute-function` 缺省尝试自适应区域合并，并启用循环区域分析。用 `[path_merge] enabled = false` 或 `--no-path-merging` 显式关闭。通用探索省略分支、路径、回跳、比例及局部额度即不限。加载 workaround 时，其中显式设置的额度仍可生效。显式有限预算触发的截断或具体化会缩小探索范围。
 设置 `--smt-timeout 20s` 后，单次 SMT 操作到限会先导出完整公式与统计，再终止进程。用法见 [SMT 超时导出](specs/isarch-cli.md#smt-超时导出)。
 当符号下标引起算子重试拆分时，沿用求解器原生无偏的模型候选顺序，严禁强加任何确定性重试偏好；跨进程由判定阶段的标准语义识别。完整语法及边界见 [CLI 规范](specs/isarch-cli.md)。
 
@@ -839,15 +841,15 @@ Cargo 构建脚本同时设置链接搜索路径和运行时 RUNPATH；直接检
 
 ### 分段合并的可选配置
 
-分段去重线的候选及诊断使用 `[execution_limits.path_merge]` 的功能字段、其 `diagnostics` 子表或对应 CLI 参数。下例的两个开关缺省关闭。布尔参数使用 `=true`／`=false`，CLI 覆盖 TOML。例如：
+分段去重线的候选及诊断使用 `[path_merge]` 的功能字段、其 `diagnostics` 子表或对应 CLI 参数。启用路径合并时，延迟出口检查、延迟 Z3 条件作用域、完整前提见证求值均缺省开启。布尔参数使用 `=true`／`=false`，CLI 覆盖 TOML。例如：
 
 ```toml
-[execution_limits.path_merge]
-defer_exit_check = true
-witness_eval = true
+[path_merge]
+enabled = true
+strategy = "recursive"
 ```
 
-运行时加 `--region-progress=true` 可打开进度诊断，加 `--region-defer-exit-check=false` 可覆盖上述候选配置。完整字段、导出目录约束与 CLI 对照见 [isarch CLI](specs/isarch-cli.md#分段合并候选与诊断配置)。原分支新增的功能／诊断环境变量已移除。
+运行时加 `--region-progress=true` 可打开进度诊断，加 `--region-defer-exit-check=false` 可在调试时切换到即时出口检查。完整字段、导出目录约束与 CLI 对照见 [isarch CLI](specs/isarch-cli.md#分段合并候选与诊断配置)。原分支新增的功能／诊断环境变量已移除。
 
 区域合并用守卫保留不同的具体字符串和机器整数。字符串相等比较直接生成符号布尔值，需要具体操作数的指令按守卫重试。
 
@@ -863,13 +865,13 @@ witness_eval = true
 
 执行器在应用分支限制前从表达式结构与有限域前缀识别 Jump 的恒值条件。能判定时只执行可达侧。启用执行统计时，`folded_true_conditions` 和 `folded_false_conditions` 记录包括回滚尝试在内的折叠次数。
 
-`--z3-memory-budget=32G` 为进程中的 Z3 分配设置回收水位。低于水位时保留常驻线程的热回放缓存，达到水位后按空闲时间、臂数和阻塞状态回收缓存。缺省水位为 `0`，沿用定期回收。可在 `[execution_limits.path_merge.memory]` 中设置水位及回收间隔，命令行参数优先。[参数说明](specs/isarch-cli.md)
+`--z3-memory-budget=32G` 为进程中的 Z3 分配设置回收水位。低于水位时保留常驻线程的热回放缓存，达到水位后按空闲时间、臂数和阻塞状态回收缓存。缺省水位为 `0`，沿用定期回收。可在 `[path_merge.memory]` 中设置水位及回收间隔，命令行参数优先。[参数说明](specs/isarch-cli.md)
 
 等待子臂的线程在阻塞时让出一个活跃名额。若已有待办且常驻线程均在执行栈内，短命替补线程立即接手待办。等待者醒来后优先于新普通任务取得名额。
 
 区域事务统一交付符号状态和带守卫的事件。宿主打印与任意配置回调在事务外执行。执行器在实际到达宿主调用时检查这一边界，未实现的 extern 也在实际到达时报错。
 
-延迟 Z3 作用域使用 `lazy_z3_scope = true` 或 `--region-lazy-z3-scope=true`，默认关闭；只有同时启用 `defer_exit_check` 且正在 defer 推演内才生效，未启用 defer 时静默无效。它延迟临时条件的 Z3 push/pop，实际查询仍使用完整条件，不再读取 `ISLA_REGION_LAZY_Z3_SCOPE`。开启后可能占用更多内存：历史 STORE 两分钟探针峰值约 10.4 GiB（关闭侧约 8.9 GiB），PMP=2 的有限 judge 曾达约 68.8 GiB，62 GiB 上限不足；这些是特定窗口的测量，不是内存上界。
+延迟 Z3 作用域使用 `lazy_z3_scope = true` 或 `--region-lazy-z3-scope=true`，默认开启；只有同时启用 `defer_exit_check` 且正在 defer 推演内才生效，未启用 defer 时静默无效。它延迟临时条件的 Z3 push/pop，实际查询仍使用完整条件，不再读取 `ISLA_REGION_LAZY_Z3_SCOPE`。开启后可能占用更多内存：历史 STORE 两分钟探针峰值约 10.4 GiB（关闭侧约 8.9 GiB），PMP=2 的有限 judge 曾达约 68.8 GiB，62 GiB 上限不足；这些是特定窗口的测量，不是内存上界。
 
 `--merge-diagnostics=summary|detail` 输出每次区域尝试的累计深度分布与最大深度，调用深度另计。
 
@@ -886,10 +888,10 @@ witness_eval = true
 
 ### 平铺合并实验策略
 
-在 `[execution_limits.path_merge]` 中，`strategy = "recursive" | "flat"` 选择就绪片段的栈或 FIFO 队列。缺省为 `recursive`。两者共用区域准入、汇合、循环和出口检查。CLI 使用 `--merge-strategy` 覆盖此字段。
+在 `[path_merge]` 中，`strategy = "recursive" | "flat"` 选择就绪片段的栈或 FIFO 队列。缺省为 `recursive`。两者共用区域准入、汇合、循环和出口检查。CLI 使用 `--merge-strategy` 覆盖此字段。
 
 区域臂读取本臂最新的寄存器和变量值。两种策略均按寄存器与字段合并前态读足迹。
 
-旧 `[execution_limits]` 下的策略字段和旧 `region_options` 配置位置报错。
+嵌在 `[execution_limits]` 下的路径合并表、旧策略字段和旧 `region_options` 配置位置报错。
 
 SMT 使用三条通用等价改写 `data-ite-eq`、`mask-and` 和 `sign-bound`。加 `--memory-stats` 可查看进程累计命中次数。

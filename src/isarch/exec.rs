@@ -4,7 +4,7 @@ use super::solve_summary::SolveSummary;
 use super::target::{validate_fixed_prestate_value, InstructionCodec, Target};
 use super::{get_all_clause_names, list_instructions, try_encode_instruction, try_get_assembly_name};
 use isla_lib::bitvector::BV;
-use isla_lib::config::{ExecutionLimitsConfig, MergeEnumerationMode};
+use isla_lib::config::{ExecutionConfig, MergeEnumerationMode};
 use isla_lib::error::IslaError;
 use isla_lib::error::{ExecError, SmtError, Z3Timeout};
 use isla_lib::executor::program_control;
@@ -12,7 +12,7 @@ use isla_lib::executor::stats::solver_failures::{handle_solver_path_failure, is_
 use isla_lib::executor::{
     backtrace_string, execute_ir_function_with_limits, LocalFrame, Run, ScopedCollector, SpeculativeRejectReason,
 };
-use isla_lib::executor::{ExecutionLimits, MergeEnumeration, TaskId, TaskState};
+use isla_lib::executor::{ExecutionOptions, MergeEnumeration, TaskId, TaskState};
 use isla_lib::fmtval::FmtVal;
 use isla_lib::ir::*;
 use isla_lib::ir_lexer::new_ir_lexer;
@@ -248,7 +248,7 @@ pub(crate) fn encdec_guard_roundtrip_ok<B: BV>(
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
-    execution_limits: &ExecutionLimits,
+    execution_options: &ExecutionOptions,
 ) -> Result<bool, ExecError> {
     let bits_len = match encdec_bits {
         Val::Bits(bits) => bits.len(),
@@ -310,7 +310,7 @@ pub(crate) fn encdec_guard_roundtrip_ok<B: BV>(
                     .expect("回环译码收集器 mutex poisoned")
                     .push(Err(ExecError::Unreachable("译码回环未完成".to_string()))),
             },
-            TaskState::new().with_execution_limits(execution_limits.clone()).for_validation(),
+            TaskState::new().with_execution_options(execution_options.clone()).for_validation(),
         );
     }
     let mut decoded = None;
@@ -1248,8 +1248,8 @@ fn apply_case_quota(cases: Vec<CollectedCase>, quota: &CaseQuota) -> Vec<Collect
     kept
 }
 
-fn solve_execution_limits(symtab: &Symtab, config: Option<&ExecutionLimitsConfig>) -> ExecutionLimits {
-    ExecutionLimits::for_symbolic_dag(config, symtab)
+fn solve_execution_options(symtab: &Symtab, config: &ExecutionConfig) -> ExecutionOptions {
+    ExecutionOptions::for_symbolic_dag(config, symtab)
 }
 
 /// 基于用户指定的 itrace 基路径和 clause 名，生成每个 clause 独立的输出文件路径。
@@ -1280,34 +1280,31 @@ pub fn solve_state_main<'ir, B: BV>(
     ir_file_path: Option<PathBuf>,
     num_threads: usize,
     timeout: Option<u64>,
-    execution_limits_config: Option<&ExecutionLimitsConfig>,
+    execution_config: &ExecutionConfig,
     fixed_inputs: &FixedSolveInputs<B>,
     value_hints: &[isla_lib::config::ValueHintConfig],
     memory_regions: Option<&[isla_lib::config::MemoryRegionConfig]>,
     encoding_slices: &[isla_lib::config::EncodingSliceConfig],
     sample_options: &super::samples::SampleOptions,
 ) -> bool {
-    let model_timeout = execution_limits_config
-        .and_then(|config| config.solver.model_timeout_ms)
-        .map(|value| Duration::from_millis(value.get()));
+    let model_timeout =
+        execution_config.execution_limits.solver.model_timeout_ms.map(|value| Duration::from_millis(value.get()));
     #[cfg(not(feature = "smt-thread-interrupt"))]
     if model_timeout.is_some() {
         eprintln!("execution_limits.solver.model_timeout_ms 需要使用 --features smt-thread-interrupt 构建 isarch");
         return false;
     }
 
-    let samples = match super::samples::SampleSession::new(
-        sample_options,
-        execution_limits_config.and_then(|limits| limits.path_merge.enumeration.as_ref()),
-    ) {
-        Ok(samples) => samples,
-        Err(error) => {
-            eprintln!("样本配置错误：{error}");
-            return false;
-        }
-    };
+    let samples =
+        match super::samples::SampleSession::new(sample_options, execution_config.path_merge.enumeration.as_ref()) {
+            Ok(samples) => samples,
+            Err(error) => {
+                eprintln!("样本配置错误：{error}");
+                return false;
+            }
+        };
     let trace_path = trace_options.output.clone();
-    let case_quota = execution_limits_config.and_then(|cfg| cfg.case_quota.as_ref().map(CaseQuota::from_config));
+    let case_quota = execution_config.execution_limits.case_quota.as_ref().map(CaseQuota::from_config);
     let mut clause_set: HashSet<String> = HashSet::new();
     let mut success = true;
     let mut sample_paths_complete = true;
@@ -1386,9 +1383,9 @@ pub fn solve_state_main<'ir, B: BV>(
         assert!(!samples.path_cache.enabled() || num_clauses == 1, "缓存一次只能保存或恢复一个 clause");
     }
     log!(log::SYM_EXEC, &format!("solve_state: 共 {} 个 clause 待执行", num_clauses));
-    let mut execution_limits = solve_execution_limits(&shared_state.symtab, execution_limits_config);
+    let mut execution_options = solve_execution_options(&shared_state.symtab, execution_config);
     // 样本入口已经决定 CLI 与 TOML 的优先级，执行器及终态过滤使用同一份有效配置。
-    execution_limits.filter_model_exceptions = samples.filter_model_exceptions.clone().into();
+    execution_options.filter_model_exceptions = samples.filter_model_exceptions.clone().into();
 
     if multi_cache_fuzz {
         let session = samples.fuzz.as_ref().unwrap();
@@ -1469,7 +1466,7 @@ pub fn solve_state_main<'ir, B: BV>(
         master.path_signatures = paths.iter().map(|p| p.signature).collect();
         master.facts = facts;
         eprintln!("[PATH_COUNT] {}", total_summary.path_count.json(false));
-        cache.summary = total_summary.json();
+        cache.summary = total_summary;
         cache.loaded = Some(master);
         drop(stats_reporter);
         return match super::fuzz::run(
@@ -1480,7 +1477,7 @@ pub fn solve_state_main<'ir, B: BV>(
             num_threads,
             0.0,
             cache,
-            &execution_limits,
+            &execution_options,
             samples.witness_randomization_seed,
         ) {
             Ok(()) => true,
@@ -1639,7 +1636,7 @@ pub fn solve_state_main<'ir, B: BV>(
                 num_threads,
                 batch_timeout,
                 model_timeout,
-                &execution_limits,
+                &execution_options,
                 case_quota.clone(),
                 &batch_inputs,
                 batch_label,
@@ -1777,11 +1774,11 @@ impl BatchOutcome {
     }
 }
 
-fn can_share_entries(limits: &ExecutionLimits, has_case_budget: bool) -> bool {
+fn can_share_entries(limits: &ExecutionOptions, has_case_budget: bool) -> bool {
     // 旧的有限配额按路径签名选样；各原路径也各自扣除控制流预算。
     !has_case_budget
-        && !limits.has_control_flow_budget()
-        && limits.on_limit_reached != Some(isla_lib::executor::LimitBehavior::Concretize)
+        && !limits.limits.has_control_flow_budget()
+        && limits.limits.on_limit_reached != Some(isla_lib::executor::LimitBehavior::Concretize)
 }
 
 pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
@@ -1794,7 +1791,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     num_threads: usize,
     timeout: Option<u64>,
     model_timeout: Option<Duration>,
-    execution_limits: &ExecutionLimits,
+    execution_options: &ExecutionOptions,
     case_quota: Option<CaseQuota>,
     fixed_inputs: &FixedSolveInputs<B>,
     hint_label: Option<&str>,
@@ -1805,7 +1802,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     use isla_lib::smt::checkpoint;
 
     let drop_start = shared_state.execution_stats.solver_path_drop_count();
-    let enumeration = &execution_limits.merge_enumeration;
+    let enumeration = &execution_options.path_merge.merge_enumeration;
     let bound_enabled = enumeration.enabled && enumeration.mode == MergeEnumerationMode::Bound;
     let mut cache = super::path_cache::Run::new(
         &samples.path_cache,
@@ -1850,7 +1847,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                     Err(error) => return Err(error),
                 }
             }
-            summary.stop_reason = isla_lib::executor::program_control::reason().map(str::to_owned);
+            if let Some(reason) = isla_lib::executor::program_control::reason() {
+                summary.stop_reason = Some(reason.into());
+            }
         }
         eprintln!("[PATH_COUNT] {}", summary.path_count.json(summary.stop_reason.is_some()));
         if samples.fuzz.is_none()
@@ -1866,7 +1865,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             );
         }
         let paths = std::mem::take(&mut loaded.paths);
-        cache.summary = summary.json();
+        cache.summary = summary.clone();
         cache.loaded = Some(loaded);
         let proceed = isla_lib::executor::program_control::reason().is_none();
         if let Some(session) = samples.fuzz.as_ref().filter(|_| proceed) {
@@ -1878,7 +1877,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                 num_threads,
                 0.0,
                 cache,
-                execution_limits,
+                execution_options,
                 samples.witness_randomization_seed,
             )
             .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
@@ -1909,7 +1908,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                     &mut solver,
                     shared_state,
                     target,
-                    execution_limits,
+                    execution_options,
                     samples.writer.as_ref(),
                     samples.checker.as_ref(),
                     samples.witness_randomization_seed,
@@ -2148,24 +2147,11 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         return Err(ExecError::Type("固定前态 nextPC 与单指令顺序地址不一致".into(), SourceLoc::command_line()));
     }
     let encoding_roots = entry_encodings.len();
-    if encoding_roots == 0 {
-        let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
-        if bound_enabled {
-            summary.path_count.enable_bound();
-        }
-        return Ok(BatchOutcome {
-            items: Vec::new(),
-            summary,
-            diagnostics: Vec::new(),
-            error: None,
-            encdec_guard_rejects: 0,
-        });
-    }
 
     let function = execution_function.expect("目标模型缺少执行入口");
-    let mut path_limits = execution_limits.clone();
-    path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
-    let task_state = TaskState::new().with_execution_limits(path_limits).with_program_control();
+    let mut path_limits = execution_options.clone();
+    path_limits.path_merge.collect_merge_definitions |= samples.path_cache.write.is_some();
+    let task_state = TaskState::new().with_execution_options(path_limits).with_program_control();
 
     let root_encodings: Arc<[Val<B>]> = entry_encodings.iter().map(|encoding| encoding.value.clone()).collect();
     let root_widths: Vec<_> = entry_encodings.iter().map(|encoding| encoding.width).collect();
@@ -2177,7 +2163,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         .collect();
     let entry_checkpoints = entry_encodings.into_iter().map(|encoding| (encoding.width, encoding.checkpoint)).collect();
     let entries = if fixed_inputs.instruction.is_none()
-        && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
+        && can_share_entries(execution_options, case_quota.is_some() || case_limit.is_some())
     {
         entry::plan(entry_checkpoints, &cp, function, &fun_args, shared_state, &task_state)
     } else {
@@ -2189,7 +2175,12 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         Arc::new(Mutex::new(SolveCollectorState::with_case_quota(case_quota)));
     {
         let mut state = result.lock().unwrap();
-        state.summary.applicable_batches = 1;
+        // 空编码域不启动执行任务，仍须走同一份探索摘要、缓存发布和 fuzz 收尾。
+        if encoding_roots == 0 {
+            state.summary.inapplicable_batches = 1;
+        } else {
+            state.summary.applicable_batches = 1;
+        }
         if bound_enabled {
             state.summary.path_count.enable_bound();
         }
@@ -2561,7 +2552,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             }
                             let output_path =
                                 samples.writer.as_ref().map(|writer| writer.start_path(frame.path_signature()));
-                            let mode = if execution_limits.path_merging || !frame.region_merge_records().is_empty() {
+                            let mode = if execution_options.path_merge.path_merging
+                                || !frame.region_merge_records().is_empty()
+                            {
                                 "merge"
                             } else {
                                 "fork"
@@ -2811,7 +2804,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     Some(deadline) if deadline.is_zero() => {
                                         let (_, limit, elapsed) = path_remaining.expect("终值专用时限必须为正数");
                                         isla_lib::executor::enforce_path_timeout(
-                                            execution_limits.on_path_timeout,
+                                            execution_options.limits.on_path_timeout,
                                             limit,
                                             elapsed,
                                             "terminal_model",
@@ -2986,7 +2979,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                                                     shared_state,
                                                                     &concrete_regs,
                                                                     lets,
-                                                                    execution_limits,
+                                                                    execution_options,
                                                                 ) {
                                                                     Ok(true) => (),
                                                                     Ok(false) => {
@@ -3353,7 +3346,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         initial_frame.set_memory(memory);
     }
     let exploration_started = std::time::Instant::now();
-    let mut tasks = entries
+    let mut tasks: Vec<_> = entries
         .into_iter()
         .map(|entry| {
             let id = TaskId::fresh();
@@ -3362,12 +3355,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             entry.with_frame(frame, encoding_roots).task_with_checkpoint(id, &task_state, entry.checkpoint)
         })
         .collect();
-    loop {
+    while !tasks.is_empty() {
         isla_lib::executor::start_multi(num_threads, timeout, tasks, shared_state, result.clone(), collector);
         let next = std::mem::take(&mut *continuations.lock().expect("续执行队列锁已损坏"));
-        if next.is_empty() {
-            break;
-        }
         tasks = next
             .into_iter()
             .map(|(task_id, frame, checkpoint)| frame.task_with_checkpoint(task_id, &task_state, checkpoint))
@@ -3440,9 +3430,9 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     state.summary.encoding_filtered_paths = state.encdec_guard_rejects;
     state.summary.solver_path_drops = shared_state.execution_stats.solver_path_drops_since(drop_start);
     let invalid_exploration = state.summary.solver_path_drops.count > 0;
-    cache.summary = state.summary.json();
     let start_consumers = !invalid_exploration && isla_lib::executor::program_control::reason().is_none();
     if let Some(session) = samples.fuzz.as_ref().filter(|_| start_consumers) {
+        cache.summary = state.summary.clone();
         super::fuzz::run(
             session,
             resident_paths.into_inner().unwrap(),
@@ -3451,7 +3441,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             num_threads,
             exploration_seconds,
             cache,
-            execution_limits,
+            execution_options,
             samples.witness_randomization_seed,
         )
         .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
@@ -3481,7 +3471,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
             &facts,
             shared_state,
             target,
-            &cache.summary,
+            &state.summary.json(),
             &super::path_cache::current_source(),
             &mut timing,
             &cache.stages,
@@ -3489,7 +3479,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         if let Some(reason) = isla_lib::executor::program_control::reason() {
             state.summary.stop_reason = Some(reason.into());
         }
-    } else if let Some(checker) = samples.resident.as_ref().filter(|_| start_consumers) {
+    } else if let Some(checker) = samples.resident.as_ref().filter(|_| start_consumers && encoding_roots != 0) {
         super::resident::run(
             resident_paths.into_inner().unwrap(),
             checker,
@@ -3646,11 +3636,11 @@ mod tests {
         } else {
             path
         };
-        let mut limits = ExecutionLimits::default();
-        limits.merge_enumeration.enabled = true;
-        limits.merge_enumeration.class_cap = Some(1);
-        limits.merge_enumeration.enumeration_threads = 1;
-        let state = TaskState::new().with_execution_limits(limits.clone());
+        let mut limits = ExecutionOptions::default();
+        limits.path_merge.merge_enumeration.enabled = true;
+        limits.path_merge.merge_enumeration.class_cap = Some(1);
+        limits.path_merge.merge_enumeration.enumeration_threads = 1;
+        let state = TaskState::new().with_execution_options(limits.clone());
         let mut frame = LocalFrame::new(TOP_LEVEL_LET, &[], &Ty::Unit, None, &[]);
         frame.restore_merge_history((records.clone().into(), ranges.clone()));
         let expected = Mutex::new(Vec::new());
@@ -3768,7 +3758,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let samples = SampleSession::new(&options, Some(&limits.merge_enumeration)).unwrap();
+        let samples = SampleSession::new(&options, Some(&limits.path_merge.merge_enumeration)).unwrap();
         // SharedState 没有 execute 函数；若误入探索，此处必然失败。
         let result = run_symbolic_execute_with_target(
             &mut target,
@@ -3800,14 +3790,14 @@ mod tests {
         let mut target = RV64::default();
         let mut normal_limits = limits.clone();
         let normal = root.join("normal.jsonl");
-        normal_limits.merge_enumeration.outputs =
+        normal_limits.path_merge.merge_enumeration.outputs =
             vec![SampleOutputConfig { format: SampleOutputFormat::V1Jsonl, path: normal.clone() }];
         let options = SampleOptions {
             path_cache: options.path_cache.clone(),
             check: Some(output.join("initial-corpus.jsonl")),
             ..Default::default()
         };
-        let samples = SampleSession::new(&options, Some(&normal_limits.merge_enumeration)).unwrap();
+        let samples = SampleSession::new(&options, Some(&normal_limits.path_merge.merge_enumeration)).unwrap();
         run_symbolic_execute_with_target(
             &mut target,
             clause,
@@ -4014,22 +4004,22 @@ mod tests {
         assert_eq!(regs.get_last_if_initialized(x6_name), None, "原表保持 Uninit");
     }
 
-    /// 构造一个内联的 `ExecutionLimitsConfig`，用来测 `solve_execution_limits` 这个函数本身的
+    /// 构造一个内联的 `ExecutionLimitsConfig`，用来测 `solve_execution_options` 这个函数本身的
     /// 行为（region 解析、文件名匹配、偏置/预算传递）。不读任何真实配置文件 / IR / Sail 源码，
     /// 测试使用固定的执行限制配置。
-    fn inline_config(max_forks_per_branch: u32, region_limits: Vec<RegionForkLimitConfig>) -> ExecutionLimitsConfig {
-        ExecutionLimitsConfig {
-            max_forks_per_branch: Some(max_forks_per_branch),
-            on_limit_reached: Some(LimitBehaviorConfig::Concretize),
-            path_merge: isla_lib::config::PathMergeConfig {
+    fn inline_config(max_forks_per_branch: u32, region_limits: Vec<RegionForkLimitConfig>) -> ExecutionConfig {
+        ExecutionConfig {
+            execution_limits: isla_lib::config::ExecutionLimitsConfig {
+                max_forks_per_branch: Some(max_forks_per_branch),
+                on_limit_reached: Some(LimitBehaviorConfig::Concretize),
                 regions: if region_limits.is_empty() {
                     None
                 } else {
-                    Some(region_limits.into_iter().map(isla_lib::config::PathMergeRegionConfig::ForkLimit).collect())
+                    Some(region_limits.into_iter().map(isla_lib::config::LimitRegionConfig::ForkLimit).collect())
                 },
                 ..Default::default()
             },
-            ..ExecutionLimitsConfig::default()
+            ..Default::default()
         }
     }
 
@@ -4952,23 +4942,15 @@ mod tests {
                 .then(|| Mutex::new(ProgramControl::install())),
             terminal_query_start,
         };
-        let mut limits = ExecutionLimits::default();
+        let mut limits = ExecutionOptions::default();
         if matches!(mode, EncodingFixture::MergeExecuteAs) {
-            limits.path_merging = true;
-            limits.merge_enumeration.enabled = true;
-            limits.merge_enumeration.class_cap = Some(1);
+            limits.path_merge.path_merging = true;
+            limits.path_merge.merge_enumeration.enabled = true;
+            limits.path_merge.merge_enumeration.class_cap = Some(1);
         }
         if matches!(mode, EncodingFixture::FilteredModelExceptionArm) {
-            limits = limits
-                .with_config(
-                    &isla_lib::config::ExecutionLimitsConfig {
-                        filter_model_exceptions: filters.iter().map(|name| name.to_string()).collect(),
-                        ..Default::default()
-                    },
-                    &shared.symtab,
-                )
-                .with_path_merging(true)
-                .with_region_loop_analysis(true);
+            limits.filter_model_exceptions = filters.iter().map(|name| name.to_string()).collect::<Vec<_>>().into();
+            limits = limits.with_path_merging(true).with_region_loop_analysis(true);
         }
         let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "output/terminal-collector-{}-{}-{store}-{}",
@@ -5512,7 +5494,7 @@ mod tests {
                 1,
                 None,
                 None,
-                &ExecutionLimits::default(),
+                &ExecutionOptions::default(),
                 None,
                 &FixedSolveInputs::default(),
                 None,
@@ -5655,7 +5637,7 @@ mod tests {
                 1,
                 None,
                 None,
-                &ExecutionLimits::default(),
+                &ExecutionOptions::default(),
                 None,
                 &FixedSolveInputs::default(),
                 None,
@@ -5777,9 +5759,9 @@ mod tests {
                 shared_state.trace.write_branch_sites(&shared_state);
             }
             let mut target = super::super::target::RV64::<B64>::default();
-            let mut limits = ExecutionLimits::default();
-            limits.max_forks_per_branch = (mode == "sampled").then_some(0);
-            limits.on_limit_reached = Some(LimitBehavior::Concretize);
+            let mut limits = ExecutionOptions::default();
+            limits.limits.max_forks_per_branch = (mode == "sampled").then_some(0);
+            limits.limits.on_limit_reached = Some(LimitBehavior::Concretize);
             let outcome = run_symbolic_execute_with_target(
                 &mut target,
                 &clause,
@@ -5967,21 +5949,20 @@ mod tests {
     }
 
     #[test]
-    fn solve_execution_limits_enables_loop_analysis_only_with_path_merging() {
+    fn solve_execution_options_enables_loop_analysis_only_with_path_merging() {
         let symtab = Symtab::new();
-        assert!(!ExecutionLimits::default().with_path_merging(true).region_loop_analysis);
-        assert!(solve_execution_limits(&symtab, None).region_loop_analysis);
+        assert!(!ExecutionOptions::default().with_path_merging(true).path_merge.region_loop_analysis);
+        assert!(solve_execution_options(&symtab, &ExecutionConfig::default()).path_merge.region_loop_analysis);
         for enabled in [false, true] {
-            let config =
-                toml::from_str::<ExecutionLimitsConfig>(&format!("[path_merge]\nenabled = {enabled}")).unwrap();
-            let limits = solve_execution_limits(&symtab, Some(&config));
-            assert_eq!(limits.region_loop_analysis, enabled);
-            assert_eq!(limits.path_merging, enabled);
+            let config = toml::from_str::<ExecutionConfig>(&format!("[path_merge]\nenabled = {enabled}")).unwrap();
+            let limits = solve_execution_options(&symtab, &config);
+            assert_eq!(limits.path_merge.region_loop_analysis, enabled);
+            assert_eq!(limits.path_merge.path_merging, enabled);
         }
     }
 
     #[test]
-    fn solve_execution_limits_passes_through_inline_region_limits() {
+    fn solve_execution_options_passes_through_inline_region_limits() {
         let symtab = vext_symtab();
         let config = inline_config(
             1,
@@ -5998,16 +5979,17 @@ mod tests {
                 },
             ],
         );
-        let limits = solve_execution_limits(&symtab, Some(&config));
+        let limits = solve_execution_options(&symtab, &config);
 
-        assert_eq!(limits.max_forks_per_branch, Some(1));
-        assert_eq!(limits.on_limit_reached, Some(LimitBehavior::Concretize));
+        assert_eq!(limits.limits.max_forks_per_branch, Some(1));
+        assert_eq!(limits.limits.on_limit_reached, Some(LimitBehavior::Concretize));
         // 不配 `regions`：per-scope 预算必须全局生效，否则选不中没有 Sail 源码位置的分支点。
-        assert_eq!(limits.regions, None);
-        assert!(limits.branch_region_limits.is_empty());
-        assert_eq!(limits.region_fork_limits.len(), 2);
+        assert_eq!(limits.limits.regions, None);
+        assert!(limits.limits.branch_region_limits.is_empty());
+        assert_eq!(limits.limits.region_fork_limits.len(), 2);
         // 解析出的 region 坐标 + 偏置都按配置原样传递。
         let biased = limits
+            .limits
             .region_fork_limits
             .iter()
             .find(|limit| limit.sample_bias.is_some())
@@ -6019,21 +6001,25 @@ mod tests {
     /// `regions` 过滤器不开启时，没有 Sail 源码位置（`SourceLoc::unknown`）的分支点也必须
     /// 受 per-scope 预算约束——这是 `bool_bit_forwards` 那类 IR 内部编号 jump 能被压住的前提。
     #[test]
-    fn solve_execution_limits_keeps_branch_budget_when_regions_filter_is_absent() {
+    fn solve_execution_options_keeps_branch_budget_when_regions_filter_is_absent() {
         let symtab = vext_symtab();
         let config = inline_config(1, Vec::new());
-        let limits = solve_execution_limits(&symtab, Some(&config));
+        let limits = solve_execution_options(&symtab, &config);
 
-        assert_eq!(limits.max_forks_per_branch, Some(1));
-        assert!(limits.regions.is_none());
+        assert_eq!(limits.limits.max_forks_per_branch, Some(1));
+        assert!(limits.limits.regions.is_none());
         // 不应该因为某条 region 配置选不中 unknown 位置就 panic。
-        assert!(limits.region_fork_limits.iter().all(|limit| !limit.region.selects_ir_location(SourceLoc::unknown())));
+        assert!(limits
+            .limits
+            .region_fork_limits
+            .iter()
+            .all(|limit| !limit.region.selects_ir_location(SourceLoc::unknown())));
     }
 
     /// `region_fork_limits` 解析时按文件名匹配到运行时 file 编号；坐标在配置给的范围内才命中。
     /// 这条测试用一个内联配置覆盖"命中、不命中、文件不存在"三种情况。
     #[test]
-    fn solve_execution_limits_region_fork_limits_match_by_source_location() {
+    fn solve_execution_options_region_fork_limits_match_by_source_location() {
         let symtab = vext_symtab();
         let config = inline_config(
             1,
@@ -6051,9 +6037,9 @@ mod tests {
                 },
             ],
         );
-        let limits = solve_execution_limits(&symtab, Some(&config));
+        let limits = solve_execution_options(&symtab, &config);
         let budgeted =
-            |location| limits.region_fork_limits.iter().any(|limit| limit.region.selects_ir_location(location));
+            |location| limits.limits.region_fork_limits.iter().any(|limit| limit.region.selects_ir_location(location));
 
         // 文件名能匹配、坐标在区间内 => 命中。
         assert!(budgeted(SourceLoc::new(0, 181, 6, 187, 7)));
@@ -6064,70 +6050,76 @@ mod tests {
         // 别的文件 => 不命中。
         assert!(!budgeted(SourceLoc::new(1, 181, 6, 187, 7)));
         // 配置里那条不存在的文件应该被滤掉，不进 region_fork_limits。
-        assert_eq!(limits.region_fork_limits.len(), 1);
+        assert_eq!(limits.limits.region_fork_limits.len(), 1);
     }
 
     #[test]
-    fn solve_execution_limits_uses_only_the_supplied_toml_config() {
+    fn solve_execution_options_uses_only_the_supplied_toml_config() {
         let mut symtab = Symtab::new();
         symtab.set_files(vec![
             "extensions/V/vext_arith_insts.sail",
             "extensions/V/vext_utils_insts.sail",
             "extensions/V/vext_control.sail",
         ]);
-        let config = ExecutionLimitsConfig {
-            max_forks_per_branch: Some(7),
-            max_forks_per_path: Some(11),
-            call_context_depth: Some(3),
-            on_limit_reached: Some(LimitBehaviorConfig::Truncate),
-            ..ExecutionLimitsConfig::default()
+        let config = ExecutionConfig {
+            execution_limits: isla_lib::config::ExecutionLimitsConfig {
+                max_forks_per_branch: Some(7),
+                max_forks_per_path: Some(11),
+                call_context_depth: Some(3),
+                on_limit_reached: Some(LimitBehaviorConfig::Truncate),
+                ..Default::default()
+            },
+            ..Default::default()
         };
 
-        let limits = solve_execution_limits(&symtab, Some(&config));
+        let limits = solve_execution_options(&symtab, &config);
 
-        assert_eq!(limits.max_forks_per_branch, Some(7));
-        assert_eq!(limits.max_forks_per_path, Some(11));
-        assert_eq!(limits.call_context_depth, Some(3));
-        assert_eq!(limits.on_limit_reached, Some(LimitBehavior::Truncate));
-        assert!(limits.regions.is_none());
-        assert!(limits.branch_region_limits.is_empty());
+        assert_eq!(limits.limits.max_forks_per_branch, Some(7));
+        assert_eq!(limits.limits.max_forks_per_path, Some(11));
+        assert_eq!(limits.limits.call_context_depth, Some(3));
+        assert_eq!(limits.limits.on_limit_reached, Some(LimitBehavior::Truncate));
+        assert!(limits.limits.regions.is_none());
+        assert!(limits.limits.branch_region_limits.is_empty());
     }
 
     #[test]
-    fn solve_execution_limits_can_be_disabled_by_toml() {
+    fn solve_execution_options_can_be_disabled_by_toml() {
         let symtab = Symtab::new();
-        let config = ExecutionLimitsConfig { enabled: Some(false), ..ExecutionLimitsConfig::default() };
+        let config = ExecutionConfig {
+            execution_limits: isla_lib::config::ExecutionLimitsConfig { enabled: Some(false), ..Default::default() },
+            ..Default::default()
+        };
 
-        let limits = solve_execution_limits(&symtab, Some(&config));
+        let limits = solve_execution_options(&symtab, &config);
 
-        assert_eq!(limits.max_forks_per_branch, None);
-        assert_eq!(limits.max_forks_per_path, None);
-        assert!(limits.regions.is_none());
+        assert_eq!(limits.limits.max_forks_per_branch, None);
+        assert_eq!(limits.limits.max_forks_per_path, None);
+        assert!(limits.limits.regions.is_none());
     }
 
     #[test]
-    fn solve_execution_limits_without_toml_has_adaptive_merge_and_no_budgets() {
+    fn solve_execution_options_without_toml_has_adaptive_merge_and_no_budgets() {
         let symtab = Symtab::new();
-        let limits = solve_execution_limits(&symtab, None);
+        let limits = solve_execution_options(&symtab, &ExecutionConfig::default());
 
-        assert!(limits.path_merging);
+        assert!(limits.path_merge.path_merging);
         assert_eq!(
-            limits.merge_mode(Name::from_u32(0), SourceLoc::unknown(), None),
+            limits.path_merge.merge_mode(Name::from_u32(0), SourceLoc::unknown(), None),
             isla_lib::config::MergeMode::Adaptive
         );
 
-        assert_eq!(limits.max_forks_per_branch, None);
-        assert_eq!(limits.max_forks_per_path, None);
-        assert_eq!(limits.max_backjumps_per_loop, None);
-        assert_eq!(limits.max_path_depth, None);
-        assert_eq!(limits.regions, None);
-        assert!(limits.branch_region_limits.is_empty());
+        assert_eq!(limits.limits.max_forks_per_branch, None);
+        assert_eq!(limits.limits.max_forks_per_path, None);
+        assert_eq!(limits.limits.max_backjumps_per_loop, None);
+        assert_eq!(limits.limits.max_path_depth, None);
+        assert_eq!(limits.limits.regions, None);
+        assert!(limits.limits.branch_region_limits.is_empty());
     }
 
     /// region 预算配置里的文件名在 symtab 中找不到时，那条 region 整体落空、不 panic；
     /// per-scope 预算不受影响。
     #[test]
-    fn solve_execution_limits_drops_region_limits_whose_file_is_unknown() {
+    fn solve_execution_options_drops_region_limits_whose_file_is_unknown() {
         let mut symtab = Symtab::new();
         symtab.set_files(vec!["core/types.sail"]);
         let config = inline_config(
@@ -6138,37 +6130,37 @@ mod tests {
                 region: SourceRegionSpec::new("extensions/V/vext_arith_insts.sail", (181, 6), (187, 7)),
             }],
         );
-        let limits = solve_execution_limits(&symtab, Some(&config));
+        let limits = solve_execution_options(&symtab, &config);
 
         // per-scope 预算照常生效。
-        assert_eq!(limits.max_forks_per_branch, Some(7));
+        assert_eq!(limits.limits.max_forks_per_branch, Some(7));
         // region 预算因文件名解析不到而落空。
-        assert!(limits.region_fork_limits.is_empty());
+        assert!(limits.limits.region_fork_limits.is_empty());
     }
 
     #[test]
-    fn solve_execution_limits_missing_configured_region_keeps_path_limits_only() {
+    fn solve_execution_options_missing_configured_region_keeps_path_limits_only() {
         let mut symtab = Symtab::new();
         symtab.set_files(vec!["core/types.sail"]);
-        let config = ExecutionLimitsConfig {
-            max_forks_per_branch: Some(7),
-            max_forks_per_path: Some(11),
-            path_merge: isla_lib::config::PathMergeConfig {
-                regions: Some(vec![isla_lib::config::PathMergeRegionConfig::LimitFilter(SourceRegionSpec::new(
+        let config = ExecutionConfig {
+            execution_limits: isla_lib::config::ExecutionLimitsConfig {
+                max_forks_per_branch: Some(7),
+                max_forks_per_path: Some(11),
+                regions: Some(vec![isla_lib::config::LimitRegionConfig::LimitFilter(SourceRegionSpec::new(
                     "extensions/V/vext_arith_insts.sail",
                     (186, 6),
                     (192, 7),
                 ))]),
                 ..Default::default()
             },
-            ..ExecutionLimitsConfig::default()
+            ..Default::default()
         };
 
-        let limits = solve_execution_limits(&symtab, Some(&config));
+        let limits = solve_execution_options(&symtab, &config);
 
-        assert_eq!(limits.max_forks_per_branch, Some(7));
-        assert_eq!(limits.max_forks_per_path, Some(11));
-        assert_eq!(limits.regions, Some(Vec::new()));
+        assert_eq!(limits.limits.max_forks_per_branch, Some(7));
+        assert_eq!(limits.limits.max_forks_per_path, Some(11));
+        assert_eq!(limits.limits.regions, Some(Vec::new()));
     }
 
     #[test]
@@ -6645,11 +6637,19 @@ mod tests {
 
     #[test]
     fn finite_budgets_preserve_encoding_roots() {
-        let limits = ExecutionLimits::default();
+        let limits = ExecutionOptions::default();
         assert!(can_share_entries(&limits, false));
         assert!(!can_share_entries(&limits, true));
-        assert!(!can_share_entries(&limits.clone().with_max_forks_per_path(1), false));
-        assert!(!can_share_entries(&limits.with_limit_behavior(LimitBehavior::Concretize), false));
+        assert!(!can_share_entries(
+            &limits.clone().with_limits(isla_lib::executor::ExecutionLimits::default().with_max_forks_per_path(1)),
+            false
+        ));
+        assert!(!can_share_entries(
+            &limits.with_limits(
+                isla_lib::executor::ExecutionLimits::default().with_limit_behavior(LimitBehavior::Concretize)
+            ),
+            false
+        ));
     }
 
     #[test]
@@ -6764,7 +6764,7 @@ mod tests {
         let load = shared.symtab.lookup("zLOAD");
         let bits = Val::Bits(B129::new(0x0000b103, 32));
         for merge in [false, true] {
-            let limits = ExecutionLimits::default().with_path_merging(merge);
+            let limits = ExecutionOptions::default().with_path_merging(merge);
             assert!(encdec_guard_roundtrip_ok(INSTRUCTION_CODECS, load, &bits, &shared, &decode_regs, &lets, &limits)
                 .unwrap());
         }
@@ -6792,7 +6792,7 @@ mod tests {
         shared.functions.insert(decode, (args.clone(), *ret_ty, body));
         for merge in [false, true] {
             shared.execution_stats.reset();
-            let limits = ExecutionLimits::default().with_path_merging(merge);
+            let limits = ExecutionOptions::default().with_path_merging(merge);
             assert!(encdec_guard_roundtrip_ok(INSTRUCTION_CODECS, illegal, &bits, &shared, &gate_regs, &lets, &limits)
                 .unwrap());
             assert_eq!(shared.execution_stats.fork_json(&shared.symtab)["total"], usize::from(!merge));
@@ -6817,7 +6817,7 @@ mod tests {
                 &shared_state,
                 &regs,
                 &lets,
-                &ExecutionLimits::default()
+                &ExecutionOptions::default()
             )
             .unwrap(),
             "ldu 编码（funct3=111）应被 encdec 守卫回环拒绝"
@@ -6840,7 +6840,7 @@ mod tests {
                 &shared_state,
                 &regs,
                 &lets,
-                &ExecutionLimits::default()
+                &ExecutionOptions::default()
             )
             .unwrap(),
             "amoswap.q 编码（无 16 字节 swap）应被回环拒绝"
@@ -6855,7 +6855,7 @@ mod tests {
                 &shared_state,
                 &regs,
                 &lets,
-                &ExecutionLimits::default()
+                &ExecutionOptions::default()
             )
             .unwrap(),
             "Zabha amoswap.h 编码应译回 zAMO 并通过回环"
@@ -6879,7 +6879,7 @@ mod tests {
                 &shared_state,
                 &regs,
                 &lets,
-                &ExecutionLimits::default()
+                &ExecutionOptions::default()
             )
             .unwrap(),
             "vse8.v 编码应译回 zVSSEGTYPE 并通过回环"
@@ -6893,7 +6893,7 @@ mod tests {
                 &shared_state,
                 &regs,
                 &lets,
-                &ExecutionLimits::default()
+                &ExecutionOptions::default()
             )
             .unwrap(),
             "向量 store 编码对 zLOAD 构造子应拒绝"
@@ -6915,7 +6915,7 @@ mod tests {
                 &shared_state,
                 &regs,
                 &lets,
-                &ExecutionLimits::default()
+                &ExecutionOptions::default()
             )
             .unwrap(),
             "合法 lb 编码应通过 encdec 守卫回环"
@@ -6937,7 +6937,7 @@ mod tests {
                 &shared_state,
                 &regs,
                 &lets,
-                &ExecutionLimits::default()
+                &ExecutionOptions::default()
             )
             .unwrap(),
             "c.nop 编码应译回 zC_NOP 并通过回环"
@@ -6951,7 +6951,7 @@ mod tests {
                 &shared_state,
                 &regs,
                 &lets,
-                &ExecutionLimits::default()
+                &ExecutionOptions::default()
             )
             .unwrap(),
             "编码译回的构造子与原指令不一致时应拒绝"
@@ -6970,7 +6970,7 @@ mod tests {
             &shared_state,
             &regs,
             &lets,
-            &ExecutionLimits::default(),
+            &ExecutionOptions::default(),
         )
         .expect_err("非位向量编码必须报错");
         assert!(err.to_string().contains("非位向量"), "实际: {}", err);

@@ -265,7 +265,7 @@ fn loop_back_edge_abbreviates_historical_register_read_guards() {
             solver.defer_assertion(smtlib::Exp::Not(Box::new(choice(Var(alias)))), info);
             assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Unsat));
             // 后续读取按同样的原始寄存器和字段位置扩充条件。
-            reads.record_read(register, Vec::new(), &Val::Bool(true), false, solver).unwrap();
+            reads.record_read(register, Vec::new(), &Val::Bool(true), false, None, solver).unwrap();
             assert_eq!(reads.read_guards[0], Or(Box::new(Var(alias)), Box::new(reads.guard.clone().unwrap())));
             alias
         });
@@ -709,8 +709,8 @@ fn check_loop_slice_results(cases: impl IntoIterator<Item = (usize, usize, bool,
         let mut solver = Solver::new(&ctx);
         let bits = if width == 2 { 1 } else { 2 };
         let input = solver.declare_bitvector(bits, loc);
-        let limits = ExecutionLimits::default().with_path_merging(true);
-        let mut state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true);
+        let mut state = TaskState::new().with_execution_options(limits);
         let gate = (Mutex::new(std::collections::HashSet::<String>::new()), std::sync::Condvar::new());
         let imports = Arc::new(Mutex::new(Vec::new()));
         let claims = Arc::new(Mutex::new(Vec::new()));

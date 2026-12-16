@@ -49,8 +49,8 @@ fn region_exception_catch_resumes_each_call_with_its_own_return_slot() {
     shared.functions.insert(TOP_LEVEL_LET, (Vec::new(), &Ty::Bool, Box::leak(program.clone().into_boxed_slice())));
     let off = paths(program.clone(), &shared, 1, false);
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_strategy = strategy;
         let on = paths_with_state(program.clone(), &shared, 1, limits, crate::memory::Memory::new(), |_| ());
         assert_eq!((off.len(), on.len()), (2, 1));
         assert!(on[0].exception.is_none());
@@ -156,8 +156,8 @@ fn region_exception_catch_in_descendant_call_returns_to_the_parent_region() {
     let plain = paths(program.clone(), &shared, 2, false);
     assert_eq!(plain.len(), 3);
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_strategy = strategy;
         let merged = paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |_| ());
         assert_eq!(equivalent_paths(&plain, &merged, 2, true), (3, 1));
         assert!(merged[0].exception.is_none());
@@ -189,8 +189,8 @@ fn region_exception_catch_does_not_execute_nodes_outside_the_parent_region() {
     let plain = paths(program.clone(), &shared, 2, false);
     assert_eq!(plain.len(), 3);
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_strategy = strategy;
         let merged = paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |_| ());
         equivalent_paths(&plain, &merged, 2, true);
         assert!(merged.iter().all(|path| path.exception.is_none()));

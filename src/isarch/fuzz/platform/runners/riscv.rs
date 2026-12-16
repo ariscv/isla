@@ -909,6 +909,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     if let Some(vector) = &sys.vector {
         let bytes = vector.vlen_bits / 8;
+        writeln!(data, ".balign {bytes}").unwrap();
         writeln!(init, "    li t0, 0x600\n    csrs mstatus, t0\n    csrr t1, vlenb\n    li t0, {bytes}\n    bne t1, t0, fail_init\n    csrw vstart, zero\n    .4byte 0x0002f057").unwrap();
         for (&index, value) in &vector.vregs {
             writeln!(data, "initial_v{index}:").unwrap();

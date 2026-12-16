@@ -36,6 +36,21 @@ pub(super) fn is_string<B>(val: &Val<B>) -> bool {
     }
 }
 
+pub(super) fn concretize<B: BV>(value: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+    if matches!(value, Val::String(_)) || !is_string(&value) {
+        return Ok(value);
+    }
+    if let Val::FormattedString(fmt, sym, width @ 1..=128, None) = value {
+        // 延后查询的区域仍可通过有限域证明唯一值。保留原位宽和补码格式。
+        if let Some(n) = proven_symbolic_i128(sym, solver, info)? {
+            let Exp::Bits(ref bits) = smt_i128::<Sym>(n) else { unreachable!() };
+            return Ok(Val::String(render(fmt, &bits[..width as usize])));
+        }
+        return Ok(value);
+    }
+    concretize_unique_scalar(value, solver, info)
+}
+
 pub(super) fn format<B: BV>(
     value: Val<B>,
     fmt: TextFormat,

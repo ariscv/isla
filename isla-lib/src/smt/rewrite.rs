@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer};
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(super) mod choice;
 pub(super) mod narrow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,6 +593,37 @@ unsafe fn matches_concat_sign(ctx: &Context, base: Z3_ast, top: u32, prefix: Z3_
 
 /// 调用方须在整个遍历期间保活 `ctx` 中的两个操作数。
 unsafe fn data_equal<'ctx>(ctx: &'ctx Context, a: Z3_ast, b: Z3_ast) -> Ast<'ctx> {
+    let z3 = ctx.z3_ctx;
+    distribute_equality(
+        ctx,
+        a,
+        b,
+        &mut ahash::AHashMap::new(),
+        || false,
+        |left, right| {
+            if ctx.has_unbounded_rewriting() && is_enum_member_raw(z3, left) && is_enum_member_raw(z3, right) {
+                Ast::mk_bool(ctx, left == right)
+            } else {
+                let mut eq = witness_shadow::owned_ast(ctx, Z3_mk_eq(z3, left, right));
+                eq.simplify_small();
+                eq
+            }
+        },
+        |guard, yes, no| witness_shadow::owned_ast(ctx, Z3_mk_ite(z3, guard, yes.z3_ast, no.z3_ast)),
+    )
+    .expect("数据相等改写不能中断")
+}
+
+/// 调用方在记忆表的整个生命周期内保活两个操作数及其后代。
+unsafe fn distribute_equality<'ctx>(
+    ctx: &'ctx Context,
+    a: Z3_ast,
+    b: Z3_ast,
+    memo: &mut ahash::AHashMap<(Z3_ast, Z3_ast), Ast<'ctx>>,
+    stopped: impl Fn() -> bool,
+    leaf: impl Fn(Z3_ast, Z3_ast) -> Ast<'ctx>,
+    join: impl Fn(Z3_ast, &Ast<'ctx>, &Ast<'ctx>) -> Ast<'ctx>,
+) -> Option<Ast<'ctx>> {
     type Key = (Z3_ast, Z3_ast);
     enum Step {
         Visit(Z3_ast, Z3_ast),
@@ -600,19 +632,22 @@ unsafe fn data_equal<'ctx>(ctx: &'ctx Context, a: Z3_ast, b: Z3_ast) -> Ast<'ctx
     let z3 = ctx.z3_ctx;
     let ite = |node| application(z3, node).and_then(|(app, kind)| (kind == decl_kind::ITE).then_some(app));
     let root = (a, b);
-    let mut memo: HashMap<Key, Ast<'ctx>> = HashMap::new();
     let mut pending = vec![Step::Visit(a, b)];
     while let Some(step) = pending.pop() {
+        if stopped() {
+            return None;
+        }
         match step {
             Step::Join(key, guard, yes, no) => {
-                let raw = Z3_mk_ite(z3, guard, memo[&yes].z3_ast, memo[&no].z3_ast);
-                memo.insert(key, witness_shadow::owned_ast(ctx, raw));
+                memo.insert(key, join(guard, &memo[&yes], &memo[&no]));
             }
             Step::Visit(left, right) => {
                 let key = (left, right);
                 if memo.contains_key(&key) {
                     continue;
                 }
+                #[cfg(test)]
+                choice::CHOICE_COMPARISONS.set(choice::CHOICE_COMPARISONS.get() + 1);
                 let (guard, yes, no) = if let Some(app) = ite(left) {
                     let [guard, yes, no] = [0, 1, 2].map(|i| Z3_get_app_arg(z3, app, i));
                     (guard, (yes, right), (no, right))
@@ -620,17 +655,7 @@ unsafe fn data_equal<'ctx>(ctx: &'ctx Context, a: Z3_ast, b: Z3_ast) -> Ast<'ctx
                     let [guard, yes, no] = [0, 1, 2].map(|i| Z3_get_app_arg(z3, app, i));
                     (guard, (left, yes), (left, no))
                 } else {
-                    let value = if ctx.has_unbounded_rewriting()
-                        && is_enum_member_raw(z3, left)
-                        && is_enum_member_raw(z3, right)
-                    {
-                        Ast::mk_bool(ctx, left == right)
-                    } else {
-                        let mut eq = witness_shadow::owned_ast(ctx, Z3_mk_eq(z3, left, right));
-                        eq.simplify_small();
-                        eq
-                    };
-                    memo.insert(key, value);
+                    memo.insert(key, leaf(left, right));
                     continue;
                 };
                 pending.push(Step::Join(key, guard, yes, no));
@@ -639,11 +664,11 @@ unsafe fn data_equal<'ctx>(ctx: &'ctx Context, a: Z3_ast, b: Z3_ast) -> Ast<'ctx
             }
         }
     }
-    memo.remove(&root).expect("根节点必须已在 memo 中")
+    Some(memo[&root].clone())
 }
 
 // Datatype 等号的两侧若均为零元构造子，Z3 只检查构造子身份。
-unsafe fn is_enum_member_raw(z3: Z3_context, node: Z3_ast) -> bool {
+pub(super) unsafe fn is_enum_member_raw(z3: Z3_context, node: Z3_ast) -> bool {
     application(z3, node)
         .is_some_and(|(app, kind)| kind == decl_kind::DT_CONSTRUCTOR && Z3_get_app_num_args(z3, app) == 0)
 }

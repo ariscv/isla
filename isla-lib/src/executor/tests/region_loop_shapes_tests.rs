@@ -105,7 +105,7 @@ fn compare(shape: Shape) {
                 program.clone(),
                 &shared,
                 inputs,
-                ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+                ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
                 crate::memory::Memory::new(),
                 |frame, solver| {
                     let values = (0..n)

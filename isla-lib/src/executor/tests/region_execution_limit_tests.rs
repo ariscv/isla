@@ -18,11 +18,12 @@ fn region_fork_exhaustion_is_checked_before_merge_attempt() {
             let mut frame = make_frame(program.clone());
             let condition = solver.declare_const(smtlib::Ty::Bool, info());
             frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
-            let limits = ExecutionLimits::default()
-                .with_path_merging(merge)
-                .with_max_forks_per_path(0)
-                .with_limit_behavior(behavior.clone());
-            let task_state = TaskState::new().with_execution_limits(limits);
+            let limits = ExecutionOptions::default()
+                .with_limits(
+                    ExecutionLimits::default().with_max_forks_per_path(0).with_limit_behavior(behavior.clone()),
+                )
+                .with_path_merging(merge);
+            let task_state = TaskState::new().with_execution_options(limits);
             let result = Mutex::new(Vec::new());
             start_single(
                 frame.task_with_checkpoint(TaskId::fresh(), &task_state, checkpoint(&mut solver)),
@@ -98,16 +99,17 @@ fn region_nested_limit_uses_each_members_prefix_and_sampling_signature() {
                     frame.vars_mut().insert(test_name(900 + index as u32), UVal::Init(Val::Symbolic(symbol)));
                     symbol
                 });
-                let mut limits = ExecutionLimits::default()
-                    .with_path_merging(merge)
-                    .with_max_path_depth(32)
-                    .with_limit_behavior(behavior.clone());
-                limits = if use_percentage {
-                    limits.with_max_fork_pct_per_branch(0.4)
+                let mut limits = ExecutionOptions::default()
+                    .with_limits(
+                        ExecutionLimits::default().with_max_path_depth(32).with_limit_behavior(behavior.clone()),
+                    )
+                    .with_path_merging(merge);
+                limits.limits = if use_percentage {
+                    limits.limits.with_max_fork_pct_per_branch(0.4)
                 } else {
-                    limits.with_max_forks_per_path(2)
+                    limits.limits.with_max_forks_per_path(2)
                 };
-                let state = TaskState::new().with_execution_limits(limits);
+                let state = TaskState::new().with_execution_options(limits);
                 let output = Mutex::new(Vec::new());
                 start_single(
                     frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -186,7 +188,7 @@ fn continuation_contract_sequential_delivers_register_write() {
         Instr::End,
     ];
     let run = |merge| {
-        let limits = ExecutionLimits::default().with_path_merging(merge);
+        let limits = ExecutionOptions::default().with_path_merging(merge);
         paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
             frame.vars_mut().extend([
                 (value, UVal::Init(Val::Vector(vec![Val::Bool(true)]))),
@@ -237,8 +239,8 @@ fn continuation_contract_sequential_keeps_visible_writes_in_order() {
         Instr::End,
     ];
     let run = |merge, strategy| {
-        let mut limits = ExecutionLimits::default().with_path_merging(merge);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(merge);
+        limits.path_merge.merge_strategy = strategy;
         paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
             frame.vars_mut().insert(result, UVal::Init(Val::Bool(false)));
             for reg in [a, b] {
@@ -306,7 +308,7 @@ fn continuation_contract_sequential_keeps_call_and_return_together() {
         copy(RETURN, Exp::Id(result)),
         Instr::End,
     ];
-    let limits = ExecutionLimits::default().with_path_merging(true);
+    let limits = ExecutionOptions::default().with_path_merging(true);
     for no_smt in [false, true] {
         let paths = with_solver_options(SolverOptions { no_smt, ..Default::default() }, || {
             paths_with_state(program.clone(), &shared, 2, limits.clone(), crate::memory::Memory::new(), |frame| {
@@ -362,18 +364,24 @@ fn unreachable_limits_preserve_sequential_branch_groups() {
     let high = 1_000_000;
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
         for mut limits in [
-            ExecutionLimits::default(),
-            ExecutionLimits::default().with_max_forks_per_path(high),
-            ExecutionLimits::default().with_max_forks_per_branch(high),
-            ExecutionLimits::default().with_branch_region_limit(region, high),
-            ExecutionLimits::default().with_region_fork_limit(region, high),
-            ExecutionLimits::default().with_max_fork_pct_per_branch(0.25),
-            ExecutionLimits::default().with_max_fork_pct_per_branch(0.0).with_max_fork_pct_check_delay(high),
-            ExecutionLimits::default().with_max_forks_per_path(2),
-            ExecutionLimits::default().with_max_path_depth(u64::from(high)),
-            ExecutionLimits::default().with_max_backjumps_per_loop(high).with_limit_behavior(LimitBehavior::Concretize),
+            ExecutionOptions::default(),
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(high)),
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_branch(high)),
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_branch_region_limit(region, high)),
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_region_fork_limit(region, high)),
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_fork_pct_per_branch(0.25)),
+            ExecutionOptions::default().with_limits(
+                ExecutionLimits::default().with_max_fork_pct_per_branch(0.0).with_max_fork_pct_check_delay(high),
+            ),
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(2)),
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_path_depth(u64::from(high))),
+            ExecutionOptions::default().with_limits(
+                ExecutionLimits::default()
+                    .with_max_backjumps_per_loop(high)
+                    .with_limit_behavior(LimitBehavior::Concretize),
+            ),
         ] {
-            limits.merge_strategy = strategy;
+            limits.path_merge.merge_strategy = strategy;
             let groups = paths_with_state(
                 program.clone(),
                 &shared,

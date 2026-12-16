@@ -62,11 +62,11 @@ fn guarded_string_consumer(in_caller: bool, strategy: Option<crate::config::Merg
     let mut solver = Solver::new(&context);
     let selector = solver.declare_const(smtlib::Ty::Bool, info);
     let frame = LocalFrame::new(root, &[(input, &Ty::Bool)], &Ty::Bool, Some(&[Val::Symbolic(selector)]), root_body);
-    let mut limits = ExecutionLimits::default().with_path_merging(strategy.is_some());
+    let mut limits = ExecutionOptions::default().with_path_merging(strategy.is_some());
     if let Some(strategy) = strategy {
-        limits.merge_strategy = strategy;
+        limits.path_merge.merge_strategy = strategy;
     }
-    let state = TaskState::new().with_execution_limits(limits);
+    let state = TaskState::new().with_execution_options(limits);
     let observed = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),

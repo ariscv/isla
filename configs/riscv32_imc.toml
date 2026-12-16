@@ -22,6 +22,12 @@ s2_page_size = "4096"
 [registers.defaults]
 satp = "0x00000000"
 
+[constraints]
+initial = [
+    # mepc[0] 硬连线为零。IALIGN=16 时仍支持半字对齐的返回地址。
+    "= ((_ extract 0 0) mepc) #b0",
+]
+
 [const_primops]
 sys_pmp_count = "0 : %i64"
 sys_pmp_usable_count = "0 : %i64"

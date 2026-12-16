@@ -22,6 +22,17 @@ cur_privilege = { allowed = ["Machine", "User"] }
 pin_mask = "0xffffffff"
 pin_value = "0x40101104"
 
+[symbolic_registers.mstatus]
+# Ibex 仅实现 MIE、MPIE、MPP、MPRV 和 TW，其他位读零。
+pin_mask = "0xffffffffffdde777"
+pin_value = "0x0000000000000000"
+
+[constraints]
+initial_extra = [
+    # MPP 只接受 U（00）和 M（11）。
+    "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b11)",
+]
+
 [const_primops]
 plat_enable_misaligned_access = true
 

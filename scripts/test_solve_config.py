@@ -27,14 +27,19 @@ class SolveConfigTest(unittest.TestCase):
                 self.assertIn("-C ./configs/riscv64_difftest.toml", output)
                 self.assertIn(f"solve-state --clause={clause}", output)
                 self.assertNotIn("--execution-limits-config", output)
+                self.assertNotIn("--path-merge-config", output)
 
     def test_solve_accepts_explicit_standalone_config(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             override = Path(directory) / "limits.toml"
-            override.write_text("[execution_limits.path_merge]\nenabled = true\n")
+            override.write_text("[execution_limits]\nmax_path_depth = 7\n")
+            merge = Path(directory) / "merge.toml"
+            merge.write_text("[path_merge]\nstrategy = 'flat'\n")
             output = self.dry_run("VVTYPE", f"EXECUTION_LIMITS_CONFIG={override}",
+                                  f"PATH_MERGE_CONFIG={merge}",
                                   "SOLVE_CONFIG=./configs/riscv64_difftest_mem.toml")
             self.assertIn(f"--execution-limits-config {override}", output)
+            self.assertIn(f"--path-merge-config {merge}", output)
             self.assertIn("-C ./configs/riscv64_difftest_mem.toml", output)
 
 

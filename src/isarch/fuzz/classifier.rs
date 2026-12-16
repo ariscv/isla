@@ -268,19 +268,23 @@ pub fn run<B: BV>(
     threads: usize,
     exploration_seconds: f64,
     mut cache: crate::isarch::path_cache::Run<B>,
-    execution_limits: &isla_lib::executor::ExecutionLimits,
+    execution_options: &isla_lib::executor::ExecutionOptions,
     witness_seed: Option<u64>,
 ) -> Result<(), String> {
-    assert!(!paths.is_empty(), "fuzz 没有完成路径");
     assert!(threads > 0);
-    paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     let options = &session.options;
+    if paths.is_empty() {
+        return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
+    }
+    paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     let output = &options.output;
     let mut generated_initial_corpus = None;
     let mut corpus = if options.corpus.is_some() {
         session.corpus.clone()
     } else {
-        assert!(cache.loaded.is_some(), "初始 corpus 只从缓存生成");
+        if cache.loaded.is_none() {
+            return Err("没有 --fuzz-corpus 时需要 --path-cache-read 生成初始 corpus".into());
+        }
         let started = Instant::now();
         let path = output.join("initial-corpus.jsonl");
         let temporary_path = output.join("initial-corpus.jsonl.tmp");
@@ -294,15 +298,16 @@ pub fn run<B: BV>(
                 format: isla_lib::config::SampleOutputFormat::V1Jsonl,
                 path: temporary_path.clone(),
             }]);
-        let mut limits = execution_limits.clone();
-        limits.merge_enumeration.enabled = true;
-        limits.merge_enumeration.mode = isla_lib::config::MergeEnumerationMode::Samples;
-        limits.merge_enumeration.class_cap = Some(1);
-        limits.merge_enumeration.bounded_class_dfs = true;
-        limits.merge_enumeration.path_cap = None;
-        limits.merge_enumeration.sample_stride = 1;
-        limits.merge_enumeration.enumeration_threads = limits.merge_enumeration.enumeration_threads.min(threads);
-        limits.merge_enumeration.max_output_bytes = None;
+        let mut limits = execution_options.clone();
+        limits.path_merge.merge_enumeration.enabled = true;
+        limits.path_merge.merge_enumeration.mode = isla_lib::config::MergeEnumerationMode::Samples;
+        limits.path_merge.merge_enumeration.class_cap = Some(1);
+        limits.path_merge.merge_enumeration.bounded_class_dfs = true;
+        limits.path_merge.merge_enumeration.path_cap = None;
+        limits.path_merge.merge_enumeration.sample_stride = 1;
+        limits.path_merge.merge_enumeration.enumeration_threads =
+            limits.path_merge.merge_enumeration.enumeration_threads.min(threads);
+        limits.path_merge.merge_enumeration.max_output_bytes = None;
         let context = Context::new(Config::new());
         let mut enumerations = Vec::new();
         let mut exported = 0;
@@ -335,7 +340,7 @@ pub fn run<B: BV>(
                         break;
                     }
                     let remaining_paths = remaining_tier_paths(position, normal_count, ordered.len());
-                    limits.merge_enumeration.path_cap = Some(per_path_class_limit(remaining, remaining_paths));
+                    limits.path_merge.merge_enumeration.path_cap = Some(per_path_class_limit(remaining, remaining_paths));
                 }
                 let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
                 let enumeration = match crate::isarch::samples::export_cached_path(
@@ -382,8 +387,17 @@ pub fn run<B: BV>(
         let generated = isla_lib::executor::samples::SampleChecker::load(&temporary_path, None)
             .expect("读取生成的初始 corpus 失败")
             .samples;
-        assert!(!generated.is_empty(), "缓存未生成任何 corpus entry");
         assert_eq!(generated.len(), exported, "初始 corpus 条目数必须与枚举导出数一致");
+        if generated.is_empty() {
+            std::fs::remove_file(&temporary_path).expect("删除空的初始 corpus 临时文件失败");
+            if enumerations.iter().any(|row| {
+                let result = &row["enumeration"];
+                !result["stop_reason"].is_null() || result["path_truncated"] != false
+            }) {
+                return Err("初始 corpus 枚举未正常完成".into());
+            }
+            return super::campaign::finish_empty(options, &cache.summary, "no-corpus", started.elapsed());
+        }
         generated_initial_corpus = Some((temporary_path, path, enumerations, stopped_by_class_limit, started));
         generated
     };
@@ -421,7 +435,7 @@ pub fn run<B: BV>(
                 &facts,
                 shared,
                 target,
-                &cache.summary,
+                &cache.summary.json(),
                 &source,
                 &mut cache_timing,
                 &cache.stages,

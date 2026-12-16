@@ -20,21 +20,22 @@ fn unknown_z3_panics_for_one_or_both_branch_sides() {
     let source = SourceLoc::new(0, 7, 3, 7, 9);
     let flag = test_name(100);
     let program = vec![Instr::Decl(flag, Ty::Bool, info()), Instr::Jump(Exp::Id(flag), 2, source), Instr::End];
-    for queries in [
-        vec![Some(z3_sys::Z3_L_UNDEF)],
-        vec![None, Some(z3_sys::Z3_L_UNDEF)],
-        vec![Some(z3_sys::Z3_L_UNDEF), Some(z3_sys::Z3_L_UNDEF)],
-    ] {
+    for side in [Some(0), Some(1), None] {
         let message = panic_message(|| {
-            crate::smt::test_queries::with_results(queries, || {
+            let run = || {
                 run_all_with_shared_bindings(
                     program.clone(),
-                    ExecutionLimits::default(),
+                    ExecutionOptions::default(),
                     &shared,
                     RegisterBindings::new(),
                     Bindings::default(),
                 );
-            });
+            };
+            if let Some(index) = side {
+                crate::smt::test_queries::with_observed_branches(Some(index), run);
+            } else {
+                crate::smt::test_queries::with_unknown_purposes(&["branch_feasibility", "branch_feasibility"], run);
+            }
         });
         for detail in [
             "pc=1",

@@ -499,14 +499,14 @@ pub(super) fn force_failure<B: crate::bitvector::BV>(
     error: &crate::error::ExecError,
 ) -> ! {
     let rule = state
-        .execution_limits
+        .execution_options
         .as_ref()
         .and_then(|limits| {
-            limits.merge_rule(frame.function_name, location).or_else(|| {
+            limits.path_merge.merge_rule(frame.function_name, location).or_else(|| {
                 frame
                     .region_execution
                     .as_ref()
-                    .and_then(|execution| limits.merge_rule(execution.origin.0, execution.origin.2))
+                    .and_then(|execution| limits.path_merge.merge_rule(execution.origin.0, execution.origin.2))
             })
         })
         .map(|(index, _)| index);
@@ -519,9 +519,9 @@ pub(super) fn force_failure<B: crate::bitvector::BV>(
         let execution = frame.region_execution.as_ref().expect("Off 冲突必须发生在 Force 推演中");
         let (function, pc, location) = execution.origin;
         let rule = state
-            .execution_limits
+            .execution_options
             .as_ref()
-            .and_then(|limits| limits.merge_rule(function, location))
+            .and_then(|limits| limits.path_merge.merge_rule(function, location))
             .map(|(index, _)| index);
         shared.execution_stats.merge_rejected(function, pc, error);
         shared.execution_stats.merge_finished(false);

@@ -64,6 +64,7 @@ struct FastEvaluator<'m> {
     z3: Z3_context,
     model: Z3_model,
     memo: &'m mut AHashMap<Z3_ast, EvalVal>,
+    definitions: Option<&'m AHashMap<Z3_func_decl, Option<Z3_ast>>>,
     aborted: bool,
 }
 
@@ -71,7 +72,7 @@ impl<'m> FastEvaluator<'m> {
     unsafe fn new(ctx: &Context, model: Z3_model, memo: &'m mut AHashMap<Z3_ast, EvalVal>) -> Self {
         let z3 = ctx.z3_ctx;
         memo.clear();
-        Self { z3, model, memo, aborted: false }
+        Self { z3, model, memo, definitions: None, aborted: false }
     }
 
     /// 递归惰性求值（按 `stacker::maybe_grow` 防止深层 DAG 栈溢出），`ITE`/`AND`/`OR`/`IMPLIES` 仅求值活动分支。
@@ -116,6 +117,11 @@ impl<'m> FastEvaluator<'m> {
             decl_kind::DT_CONSTRUCTOR if arity == 0 => EvalVal::Enum(Z3_get_app_decl(z3, app)),
             decl_kind::UNINTERPRETED if arity == 0 => {
                 let decl = Z3_get_app_decl(z3, app);
+                if let Some(&Some(expr)) = self.definitions.and_then(|defs| defs.get(&decl)) {
+                    // 临时占位使循环依赖保持未知。外层 eval 只在右式返回后记入实际试值。
+                    self.memo.insert(node, EvalVal::Unknown);
+                    return self.eval(expr);
+                }
                 let interp = Z3_model_get_const_interp(z3, self.model, decl);
                 if interp.is_null() {
                     EvalVal::Unknown
@@ -527,13 +533,69 @@ pub(super) unsafe fn eval_bv_fast<'ctx>(ctx: &'ctx Context, model: Z3_model, ast
     }) else {
         return None;
     };
+    Some(bv_literal(ctx, width, val))
+}
+
+unsafe fn bv_literal(ctx: &Context, width: u32, val: u128) -> Ast<'_> {
     if width <= 64 {
-        Some(Ast::mk_bv_u64(ctx, width, val as u64))
+        Ast::mk_bv_u64(ctx, width, val as u64)
     } else {
         let decimal = CString::new(val.to_string()).unwrap();
         let sort = Sort::bitvec(ctx, width);
-        Some(owned_ast(ctx, Z3_mk_numeral(ctx.z3_ctx, decimal.as_ptr(), sort.z3_sort)))
+        owned_ast(ctx, Z3_mk_numeral(ctx.z3_ctx, decimal.as_ptr(), sort.z3_sort))
     }
+}
+
+/// 同一份候选下按依赖惰性重算标量，避免反复扫描逆序定义链。仅完整原式验真可以交付。
+pub(super) unsafe fn recompute_witness<'ctx>(
+    root: &Ast<'ctx>,
+    source: Z3_model,
+    premises: &[Z3_ast],
+) -> Option<ModelCopy<'ctx>> {
+    let ctx = root.ctx;
+    let z3 = ctx.z3_ctx;
+    let mut definitions = AHashMap::new();
+    for &term in premises {
+        if program_control::stopping() {
+            return None;
+        }
+        if let Some((decl, expr)) = scalar_definition(ctx, term) {
+            // 多条等式可能约束同一个输入，不从中任选一条作为定义。
+            definitions.entry(decl).and_modify(|binding| *binding = None).or_insert(Some(expr));
+        }
+    }
+    if definitions.is_empty() {
+        return None;
+    }
+    let candidate = EVAL_MEMO.with(|cell| {
+        let mut memo = cell.borrow_mut();
+        let mut evaluator = FastEvaluator::new(ctx, source, &mut memo);
+        evaluator.definitions = Some(&definitions);
+        if evaluator.eval(root.z3_ast) == EvalVal::Bool(false) {
+            return None;
+        }
+        let mut candidate = None;
+        for (&decl, expr) in &definitions {
+            if program_control::stopping() {
+                return None;
+            }
+            let Some(expr) = *expr else { continue };
+            let value = evaluator.eval(expr);
+            let old = Z3_model_get_const_interp(z3, source, decl);
+            if !old.is_null() && parse_constant_z3(z3, old) == value {
+                continue;
+            }
+            let concrete = match value {
+                EvalVal::Bool(b) => Ast::mk_bool(ctx, b),
+                EvalVal::Bv { width, val } => bv_literal(ctx, width, val),
+                _ => continue,
+            };
+            let trial = candidate.get_or_insert_with(|| copy_model(ctx, source));
+            Z3_add_const_interp(z3, trial.model, decl, concrete.z3_ast);
+        }
+        candidate
+    })?;
+    verify_or_complete_array_reads(ctx, candidate, root.z3_ast)
 }
 
 #[cfg(test)]

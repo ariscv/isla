@@ -205,7 +205,7 @@ pub fn export_cached_path<B: BV>(
     solver: &mut Solver<B>,
     shared: &SharedState<B>,
     target: &dyn Target<B>,
-    limits: &isla_lib::executor::ExecutionLimits,
+    limits: &isla_lib::executor::ExecutionOptions,
     writer: Option<&SampleOutputs>,
     checker: Option<&SampleChecker>,
     witness_seed: Option<u64>,
@@ -223,7 +223,7 @@ pub fn export_cached_path<B: BV>(
         writer.finish_class(output_path, Some(class), metadata);
         Ok(())
     };
-    let state = TaskState::new().with_execution_limits(limits.clone());
+    let state = TaskState::new().with_execution_options(limits.clone());
     let enumeration = MergeEnumeration {
         records: &path.records,
         pure_definitions: &path.pure_definitions,

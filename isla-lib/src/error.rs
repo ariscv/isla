@@ -322,6 +322,7 @@ pub enum LengthRetry {
     Slice,
     Extend,
     Subrange { range_checked: bool },
+    VectorInit,
     VectorAccess,
     VectorUpdate,
     RegisterIndex { registers: usize },

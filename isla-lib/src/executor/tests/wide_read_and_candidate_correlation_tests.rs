@@ -190,7 +190,9 @@ fn 连续单态化必须保留宽位候选域与相关性() {
         let mut frame = LocalFrame::new(test_name(25), &[], &Ty::Unit, None, Box::leak(instrs.into_boxed_slice()));
         frame.vars_mut().insert(x, UVal::Init(Val::Symbolic(source)));
         frame.vars_mut().insert(y, UVal::Init(Val::Symbolic(inverse)));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_max_forks_per_path(2));
+        let state = TaskState::new().with_execution_options(
+            ExecutionOptions::default().with_limits(ExecutionLimits::default().with_max_forks_per_path(2)),
+        );
         let out = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -274,7 +276,7 @@ fn 宽地址读取的唯一低位投影不得替换事件地址() {
                 frame.memory_mut().add_symbolic_code_region(0x1000..0x1001);
                 frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::default());
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),

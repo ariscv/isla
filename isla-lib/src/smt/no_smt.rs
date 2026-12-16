@@ -43,6 +43,19 @@ impl<B: BV> Solver<'_, B> {
         self.validates_candidates().then(|| self.check_sat(info))
     }
 
+    pub(crate) fn check_domain_error_path(&mut self, info: SourceLoc) -> Result<(), crate::error::ExecError> {
+        use crate::error::ExecError;
+        if self.arm_error_guard_is_dead(&Exp::Bool(true)) {
+            return Err(ExecError::SolverDroppedPath);
+        }
+        let result = self.with_region_resume_queries(|solver| solver.check_candidate_sat(info));
+        match result {
+            Some(result) if result.is_unsat()? => Err(ExecError::SolverDroppedPath),
+            Some(_) => Ok(()),
+            None => Err(ExecError::Unproven(self.no_smt_cannot_continue("primop_domain", info))),
+        }
+    }
+
     pub(crate) fn check_region_exit(
         &mut self,
         info: SourceLoc,
@@ -362,7 +375,7 @@ impl<'ctx> Ast<'ctx> {
         if let Some(value) = self.structural_bool_fast() {
             return Some(Some(value));
         }
-        self.simplify().then(|| self.simplified_bool())
+        self.simplify_structural().then(|| self.simplified_bool())
     }
 
     pub(super) fn structural_bool_fast(&mut self) -> Option<bool> {
@@ -692,6 +705,162 @@ unsafe fn structural_comparison(ctx: &Context, ast: Z3_ast) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    // 每层的两个输出共享上一层的选择，同一合取比较各层的输出。
+    // 每条等式单独遍历值臂会重复扫描所有更浅的层。
+    fn shared_choice_predicate<'ctx>(ctx: &'ctx Context, depth: usize) -> Ast<'ctx> {
+        let mut solver = Solver::<B64>::new(ctx);
+        let mut guard = || {
+            let sym = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(sym))
+        };
+        let [zero, one, two, three] = [0, 1, 2, 3].map(|v| Ast::mk_bv_u64(ctx, 129, v));
+        let mut a = guard().ite(&one, &two);
+        let mut b = guard().ite(&two, &three);
+        let mut predicate = Ast::mk_bool(ctx, true);
+        for _ in 0..depth {
+            let next = guard().ite(&a, &b);
+            b = guard().ite(&b, &guard().ite(&a, &three));
+            a = next;
+            predicate = predicate.mk_and(&a.mk_eq(&zero).mk_not()).mk_and(&b.mk_eq(&zero).mk_not());
+        }
+        predicate
+    }
+
+    #[test]
+    fn structural_bool_folds_shared_choice_equalities_once() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut predicate = shared_choice_predicate(&ctx, 4096);
+        AST_SIMPLIFY_CALLS.set(0);
+        assert_eq!(predicate.structural_bool(), Some(true));
+        assert_eq!(predicate.get_bool_value(), Some(true));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 12_293);
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 0);
+    }
+
+    #[test]
+    fn structural_bool_rejects_choice_unequal_to_itself_plus_zero() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let p = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let [a, b] = std::array::from_fn(|_| {
+            let sym = solver.declare_bitvector(8, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(sym))
+        });
+        let v = solver.translate_exp(&Exp::Var(p)).ite(&a, &b);
+        let mut impossible = v.mk_eq(&v.mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 0))).mk_not();
+        assert_eq!(impossible.structural_bool(), Some(false));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 0);
+    }
+
+    #[test]
+    fn structural_bool_skips_shared_choice_for_symbolic_targets() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut choice = Ast::mk_bv_u64(&ctx, 8, 0);
+        for i in 1..=16 {
+            let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            choice = solver.translate_exp(&Exp::Var(guard)).ite(&Ast::mk_bv_u64(&ctx, 8, i), &choice);
+        }
+        let mut predicate = Ast::mk_bool(&ctx, true);
+        for _ in 0..8 {
+            let target = solver.declare_bitvector(8, SourceLoc::unknown());
+            predicate = predicate.mk_and(&choice.mk_eq(&solver.translate_exp(&Exp::Var(target))));
+        }
+        assert_eq!(predicate.structural_bool(), None);
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 0);
+    }
+
+    #[test]
+    fn structural_bool_distinguishes_choice_targets() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let [one, two, three] = [1, 2, 3].map(|v| Ast::mk_bv_u64(&ctx, 8, v));
+        let choice = solver.translate_exp(&Exp::Var(guard)).ite(&one, &two);
+        let mut both = choice.mk_eq(&one).mk_and(&two.mk_eq(&choice));
+        assert_eq!(both.structural_bool(), Some(false));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 6);
+
+        let distinct = Ast::mk_distinct(&ctx, [three.z3_ast, choice.z3_ast].into_iter());
+        assert_eq!(distinct.clone().structural_bool(), Some(true));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 3);
+
+        let mut same_target = distinct.mk_and(&choice.mk_eq(&one.mk_bvadd(&two)).mk_not());
+        assert_eq!(same_target.structural_bool(), Some(true));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 3);
+    }
+
+    #[test]
+    fn interrupted_choice_fold_keeps_input_out_of_cache() {
+        use crate::executor::program_control::{interrupted, stop_after_checks};
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut predicate = shared_choice_predicate(&ctx, 64);
+        let original = predicate.z3_ast;
+        let result = stop_after_checks(8, || (predicate.structural_bool(), interrupted()));
+        assert_eq!(result, (None, true));
+        assert_eq!(predicate.z3_ast, original);
+        assert!(predicate.cached_structural_bool().is_none());
+        assert_eq!(predicate.structural_bool(), Some(true));
+    }
+
+    #[test]
+    fn structural_bool_keeps_symbolic_choice_guards_and_leaf_equalities() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let [a, b] = std::array::from_fn(|_| {
+            let sym = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(sym))
+        });
+        let x = solver.declare_bitvector(8, SourceLoc::unknown());
+        let x = solver.translate_exp(&Exp::Var(x));
+        let [one, two, three] = [1, 2, 3].map(|v| Ast::mk_bv_u64(&ctx, 8, v));
+        let choice = a.ite(&one, &b.ite(&two, &x));
+        let y = solver.declare_bitvector(8, SourceLoc::unknown());
+        let symbolic = a.ite(&x, &solver.translate_exp(&Exp::Var(y)));
+        let unknown = three.mk_eq(&choice);
+        let expected = a.mk_not().mk_and(&b.mk_not()).mk_and(&x.mk_eq(&three));
+        let mut residual = unknown.clone();
+        assert_eq!(residual.structural_bool(), None);
+        rewrite_tests::equivalent(&ctx, &residual, &expected);
+        for mut impossible in [
+            unknown.mk_and(&choice.mk_eq(&three).mk_not()),
+            symbolic.mk_eq(&three).mk_and(&symbolic.mk_eq(&one.mk_bvadd(&two)).mk_not()),
+            a.ite(&one, &two).mk_eq(&one).mk_and(&a.mk_not()),
+            three.mk_eq(&b.ite(&one, &two)).mk_or(&choice.mk_eq(&choice).mk_not()),
+        ] {
+            assert_eq!(impossible.structural_bool(), Some(false));
+            assert_eq!(impossible.get_bool_value(), Some(false));
+        }
+    }
+
+    #[test]
+    #[ignore = "对照原生化简与结构判定的耗时"]
+    fn benchmark_shared_choice_equalities() {
+        configure_tastic(Tactic::Qfaufbv);
+        for depth in [512, 1024, 2048, 4096, 8192] {
+            let ctx = Context::new(Config::new());
+            let mut predicate = shared_choice_predicate(&ctx, depth);
+            let mut native = predicate.clone();
+            AST_SIMPLIFY_CALLS.set(0);
+            let start = std::time::Instant::now();
+            assert_eq!(native.reference_structural_bool(), Some(true));
+            let baseline = start.elapsed();
+            assert_eq!(AST_SIMPLIFY_CALLS.get(), 1);
+            let start = std::time::Instant::now();
+            assert_eq!(predicate.structural_bool(), Some(true));
+            let elapsed = start.elapsed();
+            assert_eq!(predicate.z3_ast, native.z3_ast);
+            assert_eq!(AST_SIMPLIFY_CALLS.get(), 1);
+            eprintln!("层数 {depth}，原生 {baseline:?}，结构判定 {elapsed:?}");
+        }
+    }
 
     #[test]
     fn structural_bool_cache_evicts_only_the_first_inserted_key_and_releases_references() {

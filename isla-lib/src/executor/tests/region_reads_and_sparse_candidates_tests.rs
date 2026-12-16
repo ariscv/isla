@@ -32,7 +32,7 @@ fn 普通读跨符号区域必须逐地址保留区域名称() {
                     frame.memory_mut().add_symbolic_code_region(0x2000..0x2001);
                 }
                 let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                    TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
                 let out = Mutex::new(Vec::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),
@@ -84,7 +84,7 @@ fn relaxed寄存器不同构造子历史必须可读且保留标签候选() {
         frame.regs_mut().insert(reg, true, UVal::Init(Val::Ctor(a, Box::new(Val::Bits(B64::new(11, 8))))));
         frame.regs_mut().assign(reg, Val::Ctor(b, Box::new(Val::Bits(B64::new(22, 8)))), &shared);
         frame.regs_mut().forget_last_reads();
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -163,8 +163,10 @@ fn 宽位单态化必须保持稀疏候选及相关补码值域() {
             let mut frame = LocalFrame::new(test_name(25), &[], &Ty::Unit, None, Box::leak(instrs.into_boxed_slice()));
             frame.vars_mut().insert(x, UVal::Init(Val::Symbolic(source)));
             frame.vars_mut().insert(y, UVal::Init(Val::Symbolic(inverse)));
-            let state = TaskState::new()
-                .with_execution_limits(ExecutionLimits::default().with_max_forks_per_path((choices.len() - 1) as u32));
+            let state = TaskState::new().with_execution_options(
+                ExecutionOptions::default()
+                    .with_limits(ExecutionLimits::default().with_max_forks_per_path((choices.len() - 1) as u32)),
+            );
             let out = Arc::new(Mutex::new(Vec::new()));
             let task = frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver));
             drop(frame);
@@ -370,8 +372,8 @@ fn 极端菱形回边必须保留逐输入寄存器后态和读取次数() {
                 let mut frame = make_frame(instrs);
                 frame.regs_mut().insert(source, false, UVal::Init(Val::Bits(B64::zeros(8))));
                 frame.regs_mut().insert(dest, false, UVal::Init(Val::Bits(B64::zeros(8))));
-                let limits = ExecutionLimits::default().with_path_merging(enabled);
-                let state = TaskState::new().with_execution_limits(limits);
+                let limits = ExecutionOptions::default().with_path_merging(enabled);
+                let state = TaskState::new().with_execution_options(limits);
                 let out = Mutex::new(BTreeSet::new());
                 start_single(
                     frame.task(TaskId::fresh(), &state),

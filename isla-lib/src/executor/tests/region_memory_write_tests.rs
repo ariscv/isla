@@ -131,6 +131,13 @@ fn assert_memory_events(
 
 #[test]
 fn idle_join_dispatch_preserves_guards_values_and_ordered_memory() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::idle_join_dispatch_preserves_guards_values_and_ordered_memory"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: false, ..Default::default() }.configure();
     use crate::config::MergeMode;
     use smtlib::Exp::{Not, Var};
 
@@ -187,7 +194,12 @@ fn idle_join_dispatch_preserves_guards_values_and_ordered_memory() {
             crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
         }
         let limits = super::region_merge_tests::policy_limits(&shared, vec![(function, mode)]);
-        let state = TaskState::new().with_execution_limits(limits);
+        let mut state = TaskState::new().with_execution_options(limits);
+        let wait_for_idle = super::region_arm_runtime_tests::wait_for_idle_arm_worker();
+        state.arm_test_hook = Some(Arc::new(move |point| {
+            wait_for_idle(point);
+            Ok(())
+        }));
         let collected = Arc::new(Mutex::new((0, [0; 2])));
         start_multi(
             threads,
@@ -281,11 +293,11 @@ fn region_memory_write_projections_match_forks() {
             frame.vars_mut().insert(dst, UVal::Init(Val::Bool(false)));
             frame.memory_mut().add_concrete_region(BASE..BASE + 3, HashMap::new());
             crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
-            let mut limits = ExecutionLimits::default().with_path_merging(strategy.is_some());
+            let mut limits = ExecutionOptions::default().with_path_merging(strategy.is_some());
             if let Some(strategy) = strategy {
-                limits.merge_strategy = strategy;
+                limits.path_merge.merge_strategy = strategy;
             }
-            let state = TaskState::new().with_execution_limits(limits);
+            let state = TaskState::new().with_execution_options(limits);
             let shared = empty_shared_state();
             let queue = Worker::new_lifo();
             queue.push(frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)));
@@ -439,7 +451,7 @@ fn 独占数据写保留前缀和逐输入访存顺序() {
         frame.regs_mut().insert(status, false, UVal::Init(Val::Bits(B64::zeros(8))));
         frame.memory_mut().add_concrete_region(BASE..BASE + 2, HashMap::from([(BASE, 0x11), (BASE + 1, 0xB2)]));
         crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
         let output = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -523,7 +535,7 @@ fn 独占数据写报告可达的访存错误() {
     frame.memory_mut().add_concrete_region(BASE..BASE + 1, HashMap::from([(BASE, 0x11)]));
     frame.memory_mut().add_excluded_region(BASE + 8..BASE + 9);
     crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, true);
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let outcomes = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -622,7 +634,7 @@ fn loop_exits_deliver_tagged_and_conditional_writes_before_read() {
     frame.memory_mut().add_excluded_region(BASE + 8..BASE + 9);
     crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
     let state = TaskState::new()
-        .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
+        .with_execution_options(ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(true));
     let output = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -736,8 +748,8 @@ fn 独占数据写由另一工作线程导入事件及数组版本() {
             WriteOpts::default(),
         )
         .unwrap();
-    let limits = ExecutionLimits::default().with_path_merging(true);
-    let mut state = TaskState::new().with_execution_limits(limits);
+    let limits = ExecutionOptions::default().with_path_merging(true);
+    let mut state = TaskState::new().with_execution_options(limits);
     let imports = require_remote_write_import(&mut state);
     let shared = empty_shared_state();
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -874,8 +886,8 @@ fn local_and_remote_arms_deliver_fresh_symbols_and_ordered_events() {
             (result, UVal::Init(Val::Bool(false))),
             (unit, UVal::Init(Val::Unit)),
         ]);
-        let limits = ExecutionLimits::default().with_path_merging(true);
-        let mut state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true);
+        let mut state = TaskState::new().with_execution_options(limits);
         let (claim, claimed) = std::sync::mpsc::channel();
         let claimed = Mutex::new(claimed);
         let imports = Arc::new(AtomicUsize::new(0));
@@ -1048,8 +1060,8 @@ fn 自定义设备的两个槽位随远端写入臂导入() {
         (exclusive, UVal::Init(Val::Bool(false))),
     ]);
     add_symbolic_device(&mut frame, &mut solver);
-    let limits = ExecutionLimits::default().with_path_merging(true);
-    let mut state = TaskState::new().with_execution_limits(limits);
+    let limits = ExecutionOptions::default().with_path_merging(true);
+    let mut state = TaskState::new().with_execution_options(limits);
     let imports = require_remote_write_import(&mut state);
     let output = Arc::new(Mutex::new(Vec::new()));
     start_multi(
@@ -1256,7 +1268,8 @@ fn memory_join_and_rollback(tags: bool) {
                     Box::new(CountingDevice(attempts.clone())),
                 ));
             }
-            let mut state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+            let mut state =
+                TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
             state.speculation_stats = speculation::SpeculationStats::new(true);
             try_write_fixture(cond, 4, rollback, &mut frame, &state, &empty_shared_state(), &mut solver);
             assert_eq!(attempts.load(Ordering::Relaxed), 0);
@@ -1404,7 +1417,8 @@ fn region_toml_reset_joins_and_rolls_back() {
                 frame.regs_mut().assign(reg, Val::Bool(false), &shared);
             }
             let attempts = Arc::new(AtomicUsize::new(0));
-            let mut state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+            let mut state =
+                TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
             if rollback {
                 let attempts = attempts.clone();
                 let reset: crate::ir::Reset<B64> = Arc::new(move |_, _, _| {
@@ -1551,7 +1565,7 @@ fn effects155_no_smt_excluded_writes_report_ordered_events() {
         if sequential {
             crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
         }
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
         let outcomes = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -1692,7 +1706,7 @@ fn region_memory_write_barriers_roll_back_before_device_write() {
     let guard_id = test_name(2911);
     let concrete = |n| Exp::Bits(B64::new(n, 64));
     for exclusive in [false, true] {
-        let mut state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let mut state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
         state.speculation_stats = speculation::SpeculationStats::new(true);
         let attempts = Arc::new(AtomicUsize::new(0));
         let mut solver = Solver::<B64>::new(&context);

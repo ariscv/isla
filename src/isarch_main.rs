@@ -41,7 +41,6 @@ use std::time::Duration;
 
 use isla_lib::bitvector::b129::B129;
 use isla_lib::bitvector::BV;
-use isla_lib::config::ExecutionLimitsConfig;
 use isla_lib::init::{try_initialize_architecture, InitArchWithConfig};
 use isla_lib::ir::{set_global_shared_state, AssertionMode, Bindings, SharedState};
 use isla_lib::log;
@@ -515,12 +514,6 @@ fn isla_main() -> i32 {
     opts.optopt("", "program-timeout", "solve-state 或 fuzz campaign 整场墙钟限时，0 表示不限", "<duration>");
     opts.optopt("", "timeout", "超时时间，默认秒；支持 s/m/h 后缀", "<n[s|m|h]>");
     add_smt_timeout_options(&mut opts);
-    opts.optopt(
-        "",
-        "execution-limits-config",
-        "用独立 TOML 整体替换 -C 的 execution_limits。缺省使用 -C 的设置。Force 合并失败时退出码为 86",
-        "<path>",
-    );
     opts.optmulti("", "clause", "指定要符号执行的clause名", "<name>");
     opts.optmulti("", "extension", "指定扩展名（如 i, m, c）", "<ext>");
     opts.optmulti("", "instruction-name", "指定指令汇编名称", "<name>");
@@ -663,18 +656,6 @@ fn isla_main() -> i32 {
         eprintln!("--program-timeout 只适用于 solve-state 和 fuzz campaign");
         return 1;
     }
-    let execution_limits_override = if let Some(path) = matches.opt_str("execution-limits-config") {
-        match ExecutionLimitsConfig::from_file(&path) {
-            Ok(config) => Some(config),
-            Err(error) => {
-                eprintln!("{}", error);
-                return 1;
-            }
-        }
-    } else {
-        None
-    };
-
     isla_lib::smt::configure_z3_timeout(smt_timeout);
     #[cfg(feature = "smt-thread-interrupt")]
     isla_lib::smt::configure_smt_timeout_dump(timeout_dump);
@@ -718,28 +699,20 @@ fn isla_main() -> i32 {
         isa_config.trace_functions.extend(symtab.all_names());
     }
 
-    // 独立文件整体覆盖平台执行配置，随后 CLI 覆盖指定字段（包括 Z3 内存水位）。
-    let limits = execution_limits_override.or(isa_config.execution_limits.take());
-    let had_limits = limits.is_some();
-    let mut limits = limits.unwrap_or_default();
-    limits.filter_match_failures |= matches.opt_present("filter-match-failures");
-    if let Err(error) = isarch::region_options::apply_cli(&matches, &mut limits) {
+    if let Err(error) = isarch::region_options::apply_cli(&matches, &mut isa_config.execution) {
         eprintln!("{error}");
         return 1;
     }
-    let solver_region_options = isla_lib::config::RegionOptions::from_config(&limits);
+    isa_config.execution.execution_limits.filter_match_failures |= matches.opt_present("filter-match-failures");
+    let solver_region_options = isla_lib::config::RegionOptions::from_config(&isa_config.execution);
     if let Err(error) = isarch::region_options::validate_no_smt_mode(&matches, &solver_region_options) {
         eprintln!("{error}");
         return 1;
     }
-    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions::from_config(&limits));
+    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions::from_config(&isa_config.execution));
     if solver_region_options.no_smt {
         eprintln!("未认证候选构造，no_smt=true");
     }
-    if had_limits || limits != ExecutionLimitsConfig::default() {
-        isa_config.execution_limits = Some(limits);
-    }
-
     let assertion_mode = AssertionMode::Optimistic;
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
@@ -794,17 +767,18 @@ fn isla_main() -> i32 {
     let lets = &iarch.lets;
     let shared_state = &&iarch.shared_state;
 
-    if let Some(config) = &isa_config.execution_limits {
-        if let Err(error) = shared_state.validate_merge_policy(config) {
+    {
+        let config = &isa_config.execution;
+        if let Err(error) = shared_state.validate_merge_policy(&config.path_merge) {
             eprintln!("{}", error);
             return 1;
         }
         let limits = if matches!(subcommand, Subcommand::SolveState { .. }) {
-            isla_lib::executor::ExecutionLimits::for_symbolic_dag(Some(config), &shared_state.symtab)
+            isla_lib::executor::ExecutionOptions::for_symbolic_dag(config, &shared_state.symtab)
         } else {
-            isla_lib::executor::ExecutionLimits::default().with_config(config, &shared_state.symtab)
+            isla_lib::executor::ExecutionOptions::from_config(config, &shared_state.symtab)
         };
-        if let Err(error) = isla_lib::executor::validate_force_regions(shared_state, &limits) {
+        if let Err(error) = isla_lib::executor::validate_force_regions(shared_state, &limits.path_merge) {
             eprintln!("{}", error);
             return isla_lib::executor::FORCE_MERGE_EXIT_CODE;
         }
@@ -892,11 +866,7 @@ fn isla_main() -> i32 {
                 filter_model_exceptions: if matches.opt_present("filter-model-exception") {
                     matches.opt_strs("filter-model-exception")
                 } else {
-                    isa_config
-                        .execution_limits
-                        .as_ref()
-                        .map(|config| config.filter_model_exceptions.clone())
-                        .unwrap_or_default()
+                    isa_config.execution.execution_limits.filter_model_exceptions.clone()
                 },
                 path_cache: isarch::path_cache::Options::parse(&matches),
                 fuzz: fuzz_options,
@@ -922,7 +892,7 @@ fn isla_main() -> i32 {
                             return 1;
                         }
                     },
-                    None => isa_config.execution_limits.as_ref().and_then(|config| config.judge_resident_batch_size),
+                    None => isa_config.execution.execution_limits.judge_resident_batch_size,
                 },
             };
             if let Err(error) = sample_options.validate() {
@@ -958,7 +928,7 @@ fn isla_main() -> i32 {
                         arch_path.clone(),
                         num_threads,
                         timeout,
-                        isa_config.execution_limits.as_ref(),
+                        &isa_config.execution,
                         &fixed_inputs,
                         &value_hints,
                         isa_config.memory_regions.as_deref(),
@@ -989,7 +959,7 @@ fn isla_main() -> i32 {
                         arch_path.clone(),
                         num_threads,
                         timeout,
-                        isa_config.execution_limits.as_ref(),
+                        &isa_config.execution,
                         &fixed_inputs,
                         &value_hints,
                         isa_config.memory_regions.as_deref(),
@@ -1097,10 +1067,10 @@ mod tests {
                 "未匹配任何 IR 分支",
             ),
         ] {
-            let text = format!("[execution_limits]\nstrict = true\nir_sha256 = \"{}\"\n[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = \"adaptive\"\n{}", "0".repeat(64), rule);
+            let text = format!("[path_merge]\nstrict = true\nir_sha256 = \"{}\"\n[[path_merge.regions]]\nkind = \"merge_policy\"\nmode = \"adaptive\"\n{}", "0".repeat(64), rule);
             let path = std::env::temp_dir().join(format!("loaded-region-policy-{}.toml", std::process::id()));
             std::fs::write(&path, text).unwrap();
-            let config = ExecutionLimitsConfig::from_file(&path).unwrap();
+            let config = isla_lib::config::PathMergeConfig::from_file(&path).unwrap();
             std::fs::remove_file(path).unwrap();
             let error = shared.validate_merge_policy(&config).unwrap_err();
             assert!(error.contains(expected), "{error}");

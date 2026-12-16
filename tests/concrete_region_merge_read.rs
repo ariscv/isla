@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use isla::isarch::memory_model::install_seq_memory;
 use isla_lib::bitvector::{b64::B64, BV};
-use isla_lib::executor::{start_single, ExecutionLimits, LocalFrame, Run, TaskId, TaskState};
+use isla_lib::executor::{start_single, ExecutionOptions, LocalFrame, Run, TaskId, TaskState};
 use isla_lib::ir::{Exp, IRTypeInfo, Instr, Loc, SharedState, Symtab, Ty, RETURN};
 use isla_lib::primop;
 use isla_lib::primop_util::smt_value;
@@ -52,7 +52,7 @@ fn 自约束内存的具体区域读不能因菱形合流变为任意值() {
         let mut frame = LocalFrame::new(function, &[], &Ty::Bits(8), None, &instrs);
         frame.memory_mut().add_zero_region(0x2000000..0x20c0000);
         install_seq_memory(frame.memory_mut(), 64, &mut solver);
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new((0, false, 0, Vec::new()));
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),

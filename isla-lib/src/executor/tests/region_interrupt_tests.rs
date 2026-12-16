@@ -50,9 +50,9 @@ fn model_interrupt_resumes_only_the_triggered_member() {
                 frame.vars_mut().insert(announce_result, UVal::Init(Val::Unit));
                 frame.regs_mut().insert(trigger, false, UVal::Init(Val::Symbolic(code)));
                 frame.regs_mut().insert(destination, false, UVal::Init(Val::Bool(false)));
-                let mut limits = ExecutionLimits::default().with_path_merging(merge);
-                limits.merge_strategy = strategy;
-                let mut task = TaskState::new().with_execution_limits(limits).with_zero_announce_exit(!interrupt);
+                let mut limits = ExecutionOptions::default().with_path_merging(merge);
+                limits.path_merge.merge_strategy = strategy;
+                let mut task = TaskState::new().with_execution_options(limits).with_zero_announce_exit(!interrupt);
                 reset_calls.store(0, Ordering::Relaxed);
                 if interrupt {
                     let calls = reset_calls.clone();

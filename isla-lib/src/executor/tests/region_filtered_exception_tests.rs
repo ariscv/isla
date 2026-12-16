@@ -1,6 +1,6 @@
 use super::super::nested_merge_failure_tests::{strategies, Strategy};
 use super::*;
-use crate::config::{ExecutionLimitsConfig, RegionOptions};
+use crate::config::{ExecutionConfig, RegionOptions};
 use crate::memory::Memory;
 
 type Program = Vec<Instr<Name, B64>>;
@@ -73,13 +73,15 @@ impl Fixture {
         Self { shared, program, inputs: if nested { 2 } else { 1 }, register }
     }
 
-    fn limits(&self, merge: bool, names: &[&str]) -> ExecutionLimits {
-        let config = ExecutionLimitsConfig {
-            filter_model_exceptions: names.iter().map(|name| name.to_string()).collect(),
+    fn limits(&self, merge: bool, names: &[&str]) -> ExecutionOptions {
+        let config = ExecutionConfig {
+            execution_limits: crate::config::ExecutionLimitsConfig {
+                filter_model_exceptions: names.iter().map(|name| name.to_string()).collect(),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        ExecutionLimits::default()
-            .with_config(&config, &self.shared.symtab)
+        ExecutionOptions::from_config(&config, &self.shared.symtab)
             .with_path_merging(merge)
             .with_region_loop_analysis(true)
     }
@@ -117,7 +119,7 @@ fn region_filtered_exception_stops_plain_and_nested_calls_at_throw() {
     let mut frame = make_frame(fixture.program.clone());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Bool(true)));
     frame.regs_mut().insert(fixture.register, false, UVal::Init(Val::Bool(false)));
-    let state = TaskState::new().with_execution_limits(fixture.limits(false, &[FILTERED]));
+    let state = TaskState::new().with_execution_options(fixture.limits(false, &[FILTERED]));
     let output = Mutex::new(None);
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -298,7 +300,7 @@ fn region_filtered_exception_deferred_and_immediate() {
     let actual: Vec<_> = std::env::args().skip(1).collect();
     if actual.starts_with(&args.map(str::to_owned)) {
         let deferred = actual.contains(&"--include-ignored".to_string());
-        RegionOptions { defer_exit_check: deferred, ..Default::default() }.configure();
+        RegionOptions { defer_exit_check: deferred, witness_eval: false, ..Default::default() }.configure();
         stats::merge_diagnostics::configure("detail").unwrap();
         check_query_counts(false, deferred);
         check_query_counts(true, deferred);

@@ -38,7 +38,7 @@ use crate::ir::{Loc, Name, Reset, SharedState};
 use crate::smt::{smtlib, Checkpoint, Event};
 use crate::zencode;
 
-use super::execution_limits::ExecutionLimits;
+use super::ExecutionOptions;
 use super::SpeculationStats;
 
 static TASK_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -100,7 +100,7 @@ pub struct TaskState<B> {
     // of times. Note that this is the architectural PC, not the isla
     // IR program counter in the frame.
     pub(super) pc_limit: Option<(Name, usize)>,
-    pub(super) execution_limits: Option<ExecutionLimits>,
+    pub(super) execution_options: Option<ExecutionOptions>,
     pub(super) on_path_timeout: crate::config::PathFailureAction,
     // Exit if we ever announce an instruction with all bits set to zero
     pub(super) zero_announce_exit: bool,
@@ -138,7 +138,7 @@ impl<B> TaskState<B> {
             speculation_stats: SpeculationStats::default(),
             reset_registers: HashMap::new(),
             pc_limit: None,
-            execution_limits: None,
+            execution_options: None,
             on_path_timeout: Default::default(),
             zero_announce_exit: false,
             interrupts: Vec::new(),
@@ -168,10 +168,10 @@ impl<B> TaskState<B> {
         TaskState { pc_limit: Some((pc, limit)), ..self }
     }
 
-    pub fn with_execution_limits(self, limits: ExecutionLimits) -> Self {
-        let on_path_timeout = limits.on_path_timeout;
-        let execution_limits = limits.is_active().then_some(limits);
-        TaskState { execution_limits, on_path_timeout, ..self }
+    pub fn with_execution_options(self, limits: ExecutionOptions) -> Self {
+        let on_path_timeout = limits.limits.on_path_timeout;
+        let execution_options = limits.is_active().then_some(limits);
+        TaskState { execution_options, on_path_timeout, ..self }
     }
 
     pub fn with_zero_announce_exit(self, b: bool) -> Self {
@@ -318,11 +318,17 @@ mod tests {
 
     #[test]
     fn task_state_only_installs_active_execution_limits() {
-        assert!(TaskState::<B64>::new().execution_limits.is_none());
-        assert!(TaskState::<B64>::new().with_execution_limits(ExecutionLimits::default()).execution_limits.is_none());
+        assert!(TaskState::<B64>::new().execution_options.is_none());
         assert!(TaskState::<B64>::new()
-            .with_execution_limits(ExecutionLimits::default().with_max_forks_per_branch(1))
-            .execution_limits
+            .with_execution_options(ExecutionOptions::default())
+            .execution_options
+            .is_none());
+        assert!(TaskState::<B64>::new()
+            .with_execution_options(
+                ExecutionOptions::default()
+                    .with_limits(crate::executor::ExecutionLimits::default().with_max_forks_per_branch(1))
+            )
+            .execution_options
             .is_some());
     }
 }
