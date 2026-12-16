@@ -326,8 +326,11 @@ impl<'ctx> Prefix<'ctx> {
         interrupt: Interrupt,
     ) -> Option<(Self, Translation)> {
         let z3 = query.ctx.z3_ctx;
-        // 只以实际入求解器的断言为准。被收窄或重新编码的项即使来源相同也不跨次复用。
-        let mut base: ahash::AHashSet<_> = stable.collect();
+        // 逻辑前缀保留原比较。只查已有的无前提改写，且必须与实际提交的断言完全相同。
+        let mut base: ahash::AHashSet<_> = {
+            let lowered = query.ctx.lowered_terms.borrow();
+            stable.map(|term| lowered.submitted(term)).collect()
+        };
         let current: ahash::AHashSet<_> = roots.iter().copied().collect();
         base.retain(|term| current.contains(term));
         let mut prefix = match cache
@@ -432,7 +435,7 @@ impl Session {
                 if let Some(dag) = &mut self.replay {
                     dag.steps.push((node, op, dag.args.len()));
                 }
-                if kind == decl_kind::ULEQ {
+                if matches!(kind, decl_kind::ULEQ | decl_kind::ULT) {
                     self.translated.bounds.push(node);
                 }
                 self.translated.terms.insert(node, term);

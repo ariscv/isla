@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) mod choice;
 pub(super) mod narrow;
+mod range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BvRewrite(u8);
@@ -110,6 +111,31 @@ pub(super) unsafe fn application(ctx: Z3_context, node: Z3_ast) -> Option<(Z3_ap
 
 pub(super) unsafe fn is_bitvector_numeral(ctx: Z3_context, node: Z3_ast) -> bool {
     application(ctx, node).is_some_and(|(_, kind)| kind == decl_kind::BNUM)
+}
+
+pub(super) unsafe fn is_zero(ctx: Z3_context, ast: Z3_ast) -> bool {
+    let mut number = 0;
+    is_bitvector_numeral(ctx, ast) && Z3_get_numeral_uint64(ctx, ast, &mut number) && number == 0
+}
+
+pub(super) unsafe fn literal_power(ctx: Z3_context, node: Z3_ast) -> Option<u32> {
+    if stopping() || !is_bitvector_numeral(ctx, node) {
+        return None;
+    }
+    let mut number = 0u64;
+    if Z3_get_numeral_uint64(ctx, node, &mut number) {
+        return number.is_power_of_two().then(|| number.trailing_zeros());
+    }
+    if stopping() {
+        return None;
+    }
+    let text = Z3_get_numeral_binary_string(ctx, node);
+    if stopping() {
+        return None;
+    }
+    let binary = CStr::from_ptr(text).to_bytes();
+    let power = binary[0] == b'1' && binary[1..].iter().all(|&bit| !stopping() && bit == b'0');
+    (power && !stopping()).then(|| u32::try_from(binary.len() - 1).unwrap())
 }
 
 pub(super) unsafe fn bitvector_numeral_u128(z3: Z3_context, ast: Z3_ast) -> Option<u128> {
