@@ -892,6 +892,31 @@ fn joint_refutation_uses_the_current_compound_guard_after_rebinding() {
 }
 
 #[test]
+fn joint_refutation_does_not_retain_candidate_conjunctions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(128, info);
+    let flag = solver.declare_const(Ty::Bool, info);
+    solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+    solver.assert(Var(flag));
+    let atom = solver.translate_exp(&Var(flag));
+    let conjunction = Ast::mk_bool(&context, true).mk_and(&atom);
+    assert!(conjunction.cached_structural_bool().is_none());
+    arithmetic::JOINT_RESIDUALS.set(Some(Vec::new()));
+    assert!(!solver.finite_domain_predicate_impossible(&eq(input, 2)));
+    let rows = arithmetic::JOINT_RESIDUALS.take().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].starts_with("(and true "));
+    assert!(conjunction.cached_structural_bool().is_none(), "候选合取不应留在上下文中");
+    let arm = solver.start_transaction_with_guard(Some(Not(Box::new(Var(flag)))));
+    assert!(solver.finite_domain_predicate_impossible(&eq(input, 2)));
+    solver.rollback_transaction(arm);
+    assert!(!solver.finite_domain_predicate_impossible(&eq(input, 2)));
+}
+
+#[test]
 fn boolean_refutation_keeps_joint_residual_check() {
     configure_tastic(Tactic::Qfaufbv);
     let config = Config::new();

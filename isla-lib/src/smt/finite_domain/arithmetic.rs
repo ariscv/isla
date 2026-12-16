@@ -1611,8 +1611,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             #[cfg(test)]
             record_joint_residual(&residual);
-            // 反证只需判断整体能否为假。合取共享守卫后再化简，每个共享子图只处理一次。
-            if possible && residual.structural_bool() != Some(false) {
+            if !possible {
+                return true;
+            }
+            // 反证只消费本组的真值。把整份临时合取写进上下文会同时保活所有代入项和化简结果。
+            // 单条守卫仍复用原有缓存，完整枚举保持原有的残余检查。
+            let truth = if batch_refutation {
+                let Some(truth) = residual.structural_bool_uncached() else { return false };
+                truth
+            } else {
+                residual.structural_bool()
+            };
+            if truth != Some(false) {
                 *survivor = Some(exact || reuse_witness);
                 // 只记本轮第一个未排除组合的输入常量，不缓存其可行性或原生节点。
                 if !saved_assignment && !stopping() {
