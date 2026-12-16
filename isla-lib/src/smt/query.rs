@@ -154,6 +154,16 @@ pub(super) enum QueryPurpose<'a> {
 }
 
 impl QueryPurpose<'_> {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::General | Self::EntryBranchFeasibility(_) | Self::PrefixGroupFeasibility => "general",
+            Self::ExitObligationGroup => "exit_obligations",
+            Self::RangeProof => "range_proof",
+            Self::BooleanProof => "boolean_proof",
+            Self::BranchFeasibility => "branch_feasibility",
+        }
+    }
+
     pub(super) fn requests_snapshot<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
         match self {
             Self::General

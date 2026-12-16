@@ -4847,6 +4847,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         purpose: query::QueryPurpose<'_>,
         target: Option<Ast<'ctx>>,
     ) -> SmtResult {
+        // 逻辑限时还覆盖原生检查之前的证明和返回后的收尾，超时导出时仍需保留用途。
+        let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback(purpose.label());
         self.run_logical_query(
             info,
             SmtOperation::CheckSatAssuming,
@@ -4864,44 +4866,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         target: Option<Ast<'ctx>>,
         started: Instant,
     ) -> SmtResult {
-        let label = match purpose {
-            query::QueryPurpose::General
-            | query::QueryPurpose::EntryBranchFeasibility(_)
-            | query::QueryPurpose::PrefixGroupFeasibility => "general",
-            query::QueryPurpose::ExitObligationGroup => "exit_obligations",
-            query::QueryPurpose::RangeProof => "range_proof",
-            query::QueryPurpose::BooleanProof => "boolean_proof",
-            query::QueryPurpose::BranchFeasibility => "branch_feasibility",
-        };
         if self.no_smt() {
             return Error(self.no_smt_cannot_continue("mandatory_query", info));
         }
-        if self.deferred_region_queries
-            && (!self.ordinary_region_resume_queries || matches!(purpose, query::QueryPurpose::BooleanProof))
-        {
-            if matches!(purpose, query::QueryPurpose::BooleanProof) {
-                // 重算同一条件可以产生新符号。惰性作用域保存进入臂时的原生表达式，
-                // 两者互为否定时可直接判死，出口仍负责认证当前路径。
-                let mut guards = self.transaction_condition_scopes.iter().rev().flatten().peekable();
-                if guards.peek().is_some() {
-                    let opposite = self.translate_exp(exp).mk_not();
-                    if guards.any(|guard| unsafe { Z3_is_eq_ast(self.ctx.z3_ctx, guard.z3_ast, opposite.z3_ast) }) {
-                        return Unsat;
-                    }
-                }
-                // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
-                if self
-                    .finite_domain_bool(exp)
-                    .map_or_else(|| self.finite_domain_predicate_impossible(exp), |truth| !truth)
-                {
-                    return Unsat;
-                }
-            } else {
-                self.note_deferred_mandatory_query(label, info, true);
-            }
-            return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: label });
+        let deferred_boolean = self.deferred_region_queries && matches!(purpose, query::QueryPurpose::BooleanProof);
+        let deferred = || Unproven(SmtError::DeferredQuery { source_loc: info, purpose: purpose.label() });
+        if self.deferred_region_queries && !self.ordinary_region_resume_queries && !deferred_boolean {
+            self.note_deferred_mandatory_query(purpose.label(), info, true);
+            return deferred();
         }
-        let query_scope = crate::executor::stats::region_progress::QueryScope::fallback(label);
+        // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
+        let finite_proof = |solver: &Self| {
+            if solver
+                .finite_domain_bool(exp)
+                .map_or_else(|| solver.finite_domain_predicate_impossible(exp), |truth| !truth)
+            {
+                Unsat
+            } else {
+                deferred()
+            }
+        };
         #[cfg(test)]
         if let Some(reason) = test_queries::take_unknown_reason(info) {
             return Error(z3_query_error(info, Duration::ZERO, None, reason.into(), false));
@@ -4916,6 +4900,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             matches!(purpose, query::QueryPurpose::ExitObligationGroup).then(|| target.as_ref().unwrap().clone());
         // 目标化简可能把旋转比较拆成高位等式和低位比较；同时保留化简前的目标供见证试值与扁平查询核验。
         let original_target = target.unwrap_or_else(|| self.translate_exp(exp));
+        if deferred_boolean {
+            // 惰性作用域保留进入臂时的原生表达式。重算条件与活动守卫互斥时直接判死。
+            let mut guards = self.transaction_condition_scopes.iter().rev().flatten().peekable();
+            if guards.peek().is_some() {
+                let opposite = original_target.mk_not();
+                if guards.any(|guard| unsafe { Z3_is_eq_ast(self.ctx.z3_ctx, guard.z3_ast, opposite.z3_ast) }) {
+                    return Unsat;
+                }
+            }
+            // 复杂目标的联合有限域投影可能展开大量输入组合。Bitwuzla 按已有快照条件
+            // 选择复杂目标，再由 flat_query 判断完整前提的规模和可降低性。
+            if SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+                || !purpose.requests_snapshot(self, &original_target)
+            {
+                return finite_proof(self);
+            }
+        }
         let mut ast = original_target.clone();
         if !ast.simplify() {
             return SmtResult::Error(SmtError::ProgramStopped);
@@ -4935,7 +4936,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         // 投影恒真时仍须核验投影前的构造子条件。
         if let Some(value) = ast.get_bool_value().filter(|&value| !value || original_condition.is_none()) {
-            let result = if value {
+            let result = if value && deferred_boolean {
+                deferred()
+            } else if value {
                 self.check_sat_for_exit(info, false, None, unsimplified_target)
             } else {
                 self.last_check_sat = false;
@@ -5140,7 +5143,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             assumptions.swap_remove(assumptions.len() - 2);
         }
 
-        let snapshot_requested = purpose.requests_snapshot(self, &ast);
+        let snapshot_requested = deferred_boolean || purpose.requests_snapshot(self, &ast);
         let flat_mode = purpose.flat_query_mode(self, snapshot_requested, &assumptions[..pending.len()]);
         let flat_query = if let Some(mode) = flat_mode {
             match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info, mode) {
@@ -5161,6 +5164,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             None
         };
         let flat = flat_query.is_some();
+        // 延迟区域只提前执行可降低的整式，不在主求解器上发起增量检查。
+        if deferred_boolean && !flat {
+            return finite_proof(self);
+        }
         let prefix_search = if fresh_prefix_solver {
             let deadline = z3_timeout::query_deadline();
             match query::HEAVY_QUERIES.acquire_until(deadline.map(|deadline| deadline.until)) {
@@ -5340,7 +5347,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.performance_info.assign_cost(exp);
         drop(query);
         drop(prefix_search);
-        drop(query_scope);
         result
     }
 
