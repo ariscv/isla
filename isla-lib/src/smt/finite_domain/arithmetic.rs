@@ -1753,6 +1753,28 @@ fn visit_test_input(solver: &mut Solver<'_, crate::bitvector::b64::B64>, choices
 
 #[cfg(test)]
 #[test]
+fn scalar_refutation_compares_projected_input_with_choice_arms() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::new(&ctx);
+    let input = visit_test_input(&mut solver, &[1, 2]);
+    let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let other = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let choose = |g, yes, no| Ite(Box::new(Var(g)), Box::new(yes), Box::new(no));
+    solver.with_deferred_region_queries(|s| {
+        for (last, expected) in [(4, Some(FiniteDomain::Bounded(vec![bits64(1, 8)]))), (2, None)] {
+            let choice = choose(guard, bits64(1, 8), choose(other, bits64(3, 8), bits64(last, 8)));
+            let arm = s.start_transaction_with_guard(Some(Eq(Box::new(choice), Box::new(Var(input)))));
+            let prefix = PathConditions::new(s).unwrap();
+            assert_eq!(s.combined_unique_scalar(&prefix, input, |_| true), expected);
+            s.rollback_transaction(arm);
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn choice_visit_reuses_shared_outer_values() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

@@ -454,7 +454,7 @@ unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> {
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FoldOp {
+pub(in crate::smt) enum FoldOp {
     Unknown,
     Not,
     And,
@@ -468,7 +468,11 @@ impl FoldOp {
     pub(super) unsafe fn classify(z3: Z3_context, app: Z3_app) -> Self {
         #[cfg(test)]
         FOLD_OP_CLASSIFICATIONS.set(FOLD_OP_CLASSIFICATIONS.get() + 1);
-        match rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app)) {
+        Self::from_kind(rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app)))
+    }
+
+    pub(in crate::smt) fn from_kind(kind: u32) -> Self {
+        match kind {
             decl_kind::NOT => Self::Not,
             decl_kind::AND => Self::And,
             decl_kind::OR => Self::Or,
@@ -480,7 +484,7 @@ impl FoldOp {
 }
 
 // 只折叠 Z3 化简器直接消去的常量布尔运算。未判定时保留原始代入式。
-pub(super) unsafe fn fold_bool(
+pub(in crate::smt) unsafe fn fold_bool(
     z3: Z3_context,
     kind: FoldOp,
     count: u32,

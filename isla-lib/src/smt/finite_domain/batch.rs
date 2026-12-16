@@ -128,7 +128,7 @@ fn simplify_group<'a, 'ctx: 'a>(
         let wrapper = Z3_mk_app(z3, decl, arity, args.as_ptr());
         Z3_inc_ref(z3, wrapper);
         let mut batch = Ast { ctx, z3_ast: wrapper };
-        if !batch.simplify_native() || stopping() {
+        if !batch.simplify_structural() || stopping() {
             return None;
         }
         let app = Z3_to_app(z3, batch.z3_ast);
