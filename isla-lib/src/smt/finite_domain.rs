@@ -9,7 +9,7 @@ mod bound_index;
 pub(super) mod ground;
 mod guard_conflict;
 mod prefix_index;
-mod projection;
+pub(super) mod projection;
 mod rewrites;
 mod scalar;
 pub(super) mod singleton;
