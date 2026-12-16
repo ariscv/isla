@@ -1,0 +1,48 @@
+# Ara VLEN=128 配置（与 frozen rv64d.ir 的 VLEN=128 对齐，支持向量与标量联合 difftest）。
+includes = ["riscv64_ara.toml"]
+
+[platform.dut]
+name = "Ara"
+executable = "hardware/build-v128/verilator/Vara_tb_verilator"
+
+[platform.harness]
+vlen_bits = 128
+
+[constraints]
+initial = [
+    # EPC 与 PC 最低位硬连线为零（IALIGN>=16）。
+    "= ((_ extract 0 0) mepc) #b0",
+    "= ((_ extract 0 0) sepc) #b0",
+    "= ((_ extract 0 0) PC) #b0",
+    # MPP 为 U/S/M，排除保留编码 2'b10。
+    "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b01) (= ((_ extract 12 11) mstatus.bits) #b11)",
+    # RVV 1.0 架构可达 (vtype, vl) 域（VLEN=128、ELEN=64）：
+    # 普通域 SEW<=LMUL*64、vl<=LMUL*128/SEW，vta/vma 自由；vill 域仅 vill=1 且其余位与 vl 均为 0。
+    """or
+      (and (bvule vtype.bits #x00000000000000ff) (or
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000000) (bvule vl #x0000000000000010))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000001) (bvule vl #x0000000000000020))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000002) (bvule vl #x0000000000000040))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000003) (bvule vl #x0000000000000080))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000005) (bvule vl #x0000000000000002))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000006) (bvule vl #x0000000000000004))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000007) (bvule vl #x0000000000000008))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000008) (bvule vl #x0000000000000008))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000009) (bvule vl #x0000000000000010))
+        (and (= (bvand vtype.bits #x000000000000003f) #x000000000000000a) (bvule vl #x0000000000000020))
+        (and (= (bvand vtype.bits #x000000000000003f) #x000000000000000b) (bvule vl #x0000000000000040))
+        (and (= (bvand vtype.bits #x000000000000003f) #x000000000000000e) (bvule vl #x0000000000000002))
+        (and (= (bvand vtype.bits #x000000000000003f) #x000000000000000f) (bvule vl #x0000000000000004))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000010) (bvule vl #x0000000000000004))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000011) (bvule vl #x0000000000000008))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000012) (bvule vl #x0000000000000010))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000013) (bvule vl #x0000000000000020))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000017) (bvule vl #x0000000000000002))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000018) (bvule vl #x0000000000000002))
+        (and (= (bvand vtype.bits #x000000000000003f) #x0000000000000019) (bvule vl #x0000000000000004))
+        (and (= (bvand vtype.bits #x000000000000003f) #x000000000000001a) (bvule vl #x0000000000000008))
+        (and (= (bvand vtype.bits #x000000000000003f) #x000000000000001b) (bvule vl #x0000000000000010))))
+      (and (= vtype.bits #x8000000000000000) (= vl #x0000000000000000))""",
+    # VLEN=128 (vlen_exp=7)，vstart 仅保留低 7 位（0..127，允许 vstart>=vl）。
+    "bvule vstart #x000000000000007f",
+]
