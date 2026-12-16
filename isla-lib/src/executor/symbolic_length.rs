@@ -792,7 +792,7 @@ fn cache_retry_operand<B: BV>(frame: &mut LocalFrame<'_, B>, operands: &[Val<B>]
 fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     operand: RetryOperandKind,
     consumer: Option<(usize, super::PathTimeout)>,
-    mut split: Option<Vec<smtlib::Exp<crate::smt::Sym>>>,
+    split: Option<Vec<smtlib::Exp<crate::smt::Sym>>>,
     sym: crate::smt::Sym,
     equal: smtlib::Exp<crate::smt::Sym>,
     remainder: smtlib::Exp<crate::smt::Sym>,
@@ -812,7 +812,7 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         cache_retry_operand(frame, operands);
         let retry = super::concrete_values::ConsumerRetry::Operand {
             guards: [equal.clone(), remainder.clone()],
-            split: split.take().map(|values| (sym, values)),
+            split: split.as_deref().map(|values| (sym, values)),
         };
         match super::concrete_values::retry_region(
             retry, info, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver,

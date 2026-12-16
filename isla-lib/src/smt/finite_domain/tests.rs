@@ -2233,11 +2233,10 @@ fn scalar_unique_width_arm_rollback_keeps_both_values() {
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同值组合无需原生化简");
         arithmetic::JOINT_CANDIDATE_VISITS.set(0);
         assert_eq!(crate::primop::proven_symbolic_i128(width, s, loc).unwrap(), Some(6));
-        let visits = arithmetic::JOINT_CANDIDATE_VISITS.get();
-        assert!(visits > 0);
+        assert_eq!(arithmetic::JOINT_CANDIDATE_VISITS.get(), 1);
         // 同一前缀内，载荷和包含它的复合值可以分别读取相同长度。
         assert_eq!(crate::primop::proven_symbolic_i128(width, s, loc).unwrap(), Some(6));
-        assert_eq!(arithmetic::JOINT_CANDIDATE_VISITS.get(), visits, "同一长度只反证一次");
+        assert_eq!(arithmetic::JOINT_CANDIDATE_VISITS.get(), 1, "同一长度只反证一次");
         assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8)]));
         s.rollback_transaction(arm);
         assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8), bits64(14, 8)]));
@@ -2304,7 +2303,7 @@ fn scalar_width_enumeration_keeps_refuted_combinations_out() {
         arithmetic::JOINT_CANDIDATE_VISITS.set(0);
         let domain = s.finite_domain_for(&prefix, width, Some(&(i128::MIN..=i128::MAX)));
         let visits = arithmetic::JOINT_CANDIDATE_VISITS.get();
-        assert_eq!(domain, s.combined_finite_domain(&prefix, width, None).0);
+        assert_eq!(domain, FiniteDomain::Known(vec![bits64(6, 8), bits64(14, 8)]));
         assert_eq!(visits, 6, "四组反证后，完整枚举只需重新验证未排除的两组");
         s.rollback_transaction(arm);
         assert_eq!(

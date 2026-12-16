@@ -3090,16 +3090,42 @@ pub(super) mod tests {
         if !default_tactic_child("smt::query::tests::bitwuzla_whole_query_can_finish_before_incremental_search") {
             return;
         }
+        check_bitwuzla_race(0);
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_incremental_search_cancels_whole_translation() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_incremental_search_cancels_whole_translation") {
+            return;
+        }
+        check_bitwuzla_race(1);
+    }
+
+    #[cfg(has_bitwuzla)]
+    fn check_bitwuzla_race(blocked: usize) {
         configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        z3_timeout::enable_native_check_count();
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
         let info = SourceLoc::unknown();
-        let premises: Vec<_> = (0..MIN_DAG_NODES)
+        let mut premises: Vec<_> = (0..MIN_DAG_NODES)
             .map(|i| {
                 let input = solver.declare_bitvector(32, info);
                 solver.translate_exp(&Exp::Eq(Box::new(Exp::Var(input)), Box::new(smtlib::bits64(i as u64, 32))))
             })
             .collect();
+        // 整式线程还要独立重建数组、函数、带索引的算子和超过 64 位的字面量。
+        premises.push(unsafe {
+            parse_assertion(
+                &ctx,
+                c"(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+                  (declare-fun f ((_ BitVec 8)) (_ BitVec 128))
+                  (assert (and (= a ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x12))
+                    (= (f (select a #x03)) #x123456789abcdef0123456789abcdef0)
+                    (= ((_ extract 15 8) (f #x12)) #xde)))",
+            )
+        });
         let both = premises[0].mk_and(&premises[1]);
         let opposite = both.mk_not();
         let stable: Vec<_> = premises.iter().map(|a| a.z3_ast).collect();
@@ -3113,7 +3139,9 @@ pub(super) mod tests {
                     Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root);
                 }
                 let (release, start) = std::sync::mpsc::channel();
-                bitwuzla::TEST_START_SEARCH.set(Some(start));
+                let (notify, done) = std::sync::mpsc::channel();
+                bitwuzla::TEST_RACE.set(Some((blocked, notify, start)));
+                let checks = z3_timeout::native_check_count();
                 let until = Instant::now() + Duration::from_secs(30);
                 let answer = bitwuzla::compete(
                     query.lowering.as_ref().unwrap(),
@@ -3123,18 +3151,19 @@ pub(super) mod tests {
                     until,
                     info,
                     || {
-                        let started = Instant::now();
-                        while !bitwuzla::exact_done() && started.elapsed() < Duration::from_secs(2) {
-                            std::thread::yield_now();
-                        }
-                        let independent = bitwuzla::exact_done();
+                        done.recv().unwrap();
+                        assert!(bitwuzla::exact_done());
                         release.send(()).unwrap();
-                        assert!(independent, "独立整式应能在增量检查启动前交付结论");
                         Ok(None::<()>)
                     },
                 )
                 .unwrap();
                 assert!(matches!(answer, bitwuzla::Outcome::Exact(actual) if actual == expected));
+                assert_eq!(z3_timeout::path_smt_stats().timeouts, 0);
+                if blocked == 1 {
+                    assert_eq!(z3_timeout::native_check_count() - checks, 1, "已取消的整式不得开始搜索");
+                    assert!(prefix.is_some());
+                }
                 if expected == Z3_L_TRUE {
                     assert!(witness_shadow::verify_complete_query(&ctx, query.model(), &roots, None));
                 }

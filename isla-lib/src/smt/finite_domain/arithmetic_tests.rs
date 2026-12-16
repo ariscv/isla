@@ -773,14 +773,12 @@ fn joint_enumeration_shares_rewrites_after_a_full_candidate() {
                 true
             })
             .unwrap();
-        assert_eq!(values.len(), 2);
-        assert!(values.contains(&integer(1)) && values.contains(&integer(2)));
+        assert_eq!(values, vec![integer(1), integer(2)]);
         SUBGRAPH_REBUILDS.get()
     };
-    let full = run(None);
-    assert!(full > 0);
+    assert_eq!(run(None), 6);
     // 两个候选的依赖相同，首个候选恰好用完一组替换对和节点额度。
-    assert_eq!(run(Some(1 + full / 2)), full, "换候选后仍应只重建一次共享加法");
+    assert_eq!(run(Some(4)), 6, "换候选后仍应只重建一次共享加法");
 }
 
 #[test]

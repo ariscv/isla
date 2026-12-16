@@ -97,7 +97,7 @@ fn resolve_value<B: BV>(
     }
 }
 
-pub(super) enum ConsumerRetry {
+pub(super) enum ConsumerRetry<'a> {
     Choice(Sym),
     LoopControl {
         guard: smtlib::Exp<Sym>,
@@ -106,13 +106,13 @@ pub(super) enum ConsumerRetry {
     Operand {
         guards: [smtlib::Exp<Sym>; 2],
         // 等值臂只取首项，互补臂保留其余值。其他类型的谓词拆分没有这个上界。
-        split: Option<(Sym, Vec<smtlib::Exp<Sym>>)>,
+        split: Option<(Sym, &'a [smtlib::Exp<Sym>])>,
     },
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn retry_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
-    retry: ConsumerRetry,
+    retry: ConsumerRetry<'_>,
     info: SourceLoc,
     tid: usize,
     task_id: TaskId,
