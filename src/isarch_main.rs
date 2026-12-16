@@ -687,7 +687,7 @@ fn isla_main() -> i32 {
 
     if let Some(control) = &mut control {
         match program_timeout(matches.opt_str("program-timeout"), merged_config.get("run_control")) {
-            Ok(limit) => control.set_timeout(program_started, limit),
+            Ok(limit) => control.set_cpu_timeout(program_started, limit, num_threads),
             Err(error) => {
                 eprintln!("{error}");
                 return 1;

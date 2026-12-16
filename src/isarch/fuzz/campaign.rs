@@ -507,7 +507,7 @@ struct Submission {
 enum Scheduled {
     Control(Sample, Value, (usize, usize)),
     Mutation { job: Job, parent_entry: (usize, usize), target_index: usize },
-    Shadow { job: Job, slots: FlushSlots, parent_entry: (usize, usize), identity: ClassIdentity },
+    Shadow { job: Job, slots: FlushSlots, novelty_credit: usize, parent_entry: (usize, usize), identity: ClassIdentity },
 }
 
 struct CampaignStopGuard<'a> {
@@ -778,6 +778,11 @@ pub(super) fn run<B: BV>(
         let classes = &classes;
         let targets_by_path = &targets_by_path;
         let paths_by_key = &paths_by_key;
+        let shadow_growth = options
+            .difftest
+            .as_ref()
+            .map(|d| super::shadow::ShadowGrowthConfig::from_harness(&d.platform.config().harness))
+            .unwrap_or_default();
         let shadow_catalog = &shadow_catalog;
         let selection = &selection;
         let schedule = &schedule;
@@ -867,12 +872,24 @@ pub(super) fn run<B: BV>(
                                     if let Some(entry) = entry {
                                         let can_shadow = state.shadow_eligible(parent, entry, shadow_enabled);
                                         let has_smt_target = targets.iter().any(|target| available(entry, *target));
-                                        let pick_shadow =
-                                            can_shadow && (!has_smt_target || rng.next_u64() % 3 == 0);
+                                        let entry_ref = &state.entries[parent][entry];
+                                        let shadow_boosted = entry_ref.sample.shadow.is_some()
+                                            || entry_ref.children_novel_buckets > 0
+                                            || entry_ref.children_new_disagreements > 0;
+                                        let pick_shadow = can_shadow
+                                            && (!has_smt_target
+                                                || if shadow_boosted {
+                                                    rng.next_u64() % 3 != 0
+                                                } else {
+                                                    rng.next_u64() % 3 == 0
+                                                });
                                         if pick_shadow {
                                             let item = &mut state.entries[parent][entry];
                                             item.selections += 1;
                                             let slots = item.flush_slots.expect("可调度阴影算子必须具备冲刷槽位");
+                                            let novelty_credit = item.children_novel_buckets
+                                                + item.children_new_disagreements
+                                                + usize::from(item.sample.shadow.is_some());
                                             let sample = &item.sample;
                                             let record = json!({"sample_id":attempt,"operator":"S","form":"shadow_within_class",
                                                 "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
@@ -884,6 +901,7 @@ pub(super) fn run<B: BV>(
                                                 Scheduled::Shadow {
                                                     job,
                                                     slots,
+                                                    novelty_credit,
                                                     parent_entry: (parent, entry),
                                                     identity: base.clone(),
                                                 },
@@ -946,13 +964,15 @@ pub(super) fn run<B: BV>(
                             state = schedule.changed.wait(state).unwrap();
                         }
                     };
-                    if let Scheduled::Shadow { mut job, slots, parent_entry, identity } = scheduled {
+                    if let Scheduled::Shadow { mut job, slots, novelty_credit, parent_entry, identity } = scheduled {
                         let generate_started = Instant::now();
                         let mut claimed = None;
                         for _ in 0..4 {
-                            let Some(spec) = shadow_catalog.synthesize(
+                            let Some((mut candidate, spec, rematerialized)) = shadow_catalog.synthesize_or_grow(
                                 &job.parent,
                                 slots,
+                                novelty_credit,
+                                shadow_growth,
                                 &mut job.rng,
                                 paths,
                                 &context,
@@ -960,15 +980,14 @@ pub(super) fn run<B: BV>(
                             ) else {
                                 break;
                             };
-                            let mut candidate = job.parent.clone();
                             candidate.shadow = Some(spec.clone());
                             if schedule.claim_candidate(&candidate, identity.path_signature) {
-                                claimed = Some((candidate, spec));
+                                claimed = Some((candidate, spec, rematerialized));
                                 break;
                             }
                         }
                         preparation.mutate.record(generate_started.elapsed());
-                        let Some((mut candidate, spec)) = claimed else {
+                        let Some((mut candidate, spec, rematerialized)) = claimed else {
                             {
                                 let mut state = schedule.state.lock().unwrap();
                                 let (p_idx, e_idx) = parent_entry;
@@ -987,28 +1006,45 @@ pub(super) fn run<B: BV>(
                             let mut state = schedule.state.lock().unwrap();
                             state.entries[parent_entry.0][parent_entry.1].shadow_failures = 0;
                         }
-                        let class_id = directory.classes.get(&identity).map(|(id, _)| *id);
-                        candidate.class_id = class_id;
-                        job.record["changes"] = json!([{"shadow_topology": spec.topology, "fallthrough": spec.fallthrough.len(), "untaken_target": spec.untaken_target.len()}]);
-                        job.record["actual_identity"] = json!(&identity);
+                        let (actual_identity, row) = if rematerialized {
+                            let certify_started = Instant::now();
+                            let judged = until_program_stop(classify(&mut solvers, &candidate, true), "早陷入重求解认证失败");
+                            preparation.certify.record(certify_started.elapsed());
+                            let Some(Some(mut row)) = judged else {
+                                preparation.duplicates += 1;
+                                continue;
+                            };
+                            let actual_identity = directory.identity(&options.scenario, &row);
+                            let class_id = directory.classes.get(&actual_identity).map(|(id, _)| *id);
+                            candidate.class_id = class_id;
+                            row["sample"]["class_id"] = json!(class_id);
+                            super::io::canonical_coordinates(&mut row);
+                            (actual_identity, row)
+                        } else {
+                            let class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+                            candidate.class_id = class_id;
+                            let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
+                                schema_version: 1,
+                                sample_id: candidate.sample_id,
+                                path_signature: identity.path_signature,
+                                guard_order: Vec::new(),
+                                guard_vector: identity.guard_vector.clone(),
+                                guard_assignment: BTreeMap::new(),
+                                guard_unique: true,
+                                post_unique: true,
+                                sample: candidate.clone(),
+                            })
+                            .unwrap();
+                            row["clause_id"] = json!(identity.clause_id);
+                            super::io::canonical_coordinates(&mut row);
+                            (identity.clone(), row)
+                        };
+                        job.record["changes"] = json!([{"shadow_topology": spec.topology, "fallthrough": spec.fallthrough.len(), "untaken_target": spec.untaken_target.len(), "rematerialized_dst": rematerialized}]);
+                        job.record["actual_identity"] = json!(&actual_identity);
                         job.record["actual_certified"] = json!(true);
-                        let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
-                            schema_version: 1,
-                            sample_id: candidate.sample_id,
-                            path_signature: identity.path_signature,
-                            guard_order: Vec::new(),
-                            guard_vector: identity.guard_vector.clone(),
-                            guard_assignment: BTreeMap::new(),
-                            guard_unique: true,
-                            post_unique: true,
-                            sample: candidate.clone(),
-                        })
-                        .unwrap();
-                        row["clause_id"] = json!(identity.clause_id);
-                        super::io::canonical_coordinates(&mut row);
                         let extraction_started = Instant::now();
                         let feature = selection.enabled("model_semantic").then(|| {
-                            super::feedback::extract(&candidate, &identity, isa.expect("模型覆盖需要指令集实现"))
+                            super::feedback::extract(&candidate, &actual_identity, isa.expect("模型覆盖需要指令集实现"))
                         });
                         let extraction = extraction_started.elapsed();
                         let input = Prepared {

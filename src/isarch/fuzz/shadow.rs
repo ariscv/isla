@@ -73,6 +73,44 @@ pub struct ClauseIoSignature {
     pub implicit_srcs: BTreeSet<String>,
     pub implicit_dsts: BTreeSet<String>,
     pub imm_leaves: Vec<(Sym, u32)>,
+    pub all_inst_leaves: Vec<(Vec<FieldStep>, Sym, Ty)>,
+}
+
+/// 阴影前导间距与依赖链长度的可配置自动生长参数，避免写死固定拍数窗口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowGrowthConfig {
+    pub initial_max_len: usize,
+    pub max_len: usize,
+    pub initial_max_prefix: usize,
+    pub max_prefix: usize,
+}
+
+impl Default for ShadowGrowthConfig {
+    fn default() -> Self {
+        Self { initial_max_len: 6, max_len: 24, initial_max_prefix: 4, max_prefix: 16 }
+    }
+}
+
+impl ShadowGrowthConfig {
+    pub fn from_harness(harness: &toml::Value) -> Self {
+        let mut cfg = Self::default();
+        let Some(table) = harness.get("shadow").and_then(toml::Value::as_table) else {
+            return cfg;
+        };
+        if let Some(v) = table.get("initial_max_len").and_then(toml::Value::as_integer) {
+            cfg.initial_max_len = usize::try_from(v).unwrap_or(cfg.initial_max_len).max(2);
+        }
+        if let Some(v) = table.get("max_len").and_then(toml::Value::as_integer) {
+            cfg.max_len = usize::try_from(v).unwrap_or(cfg.max_len).max(cfg.initial_max_len);
+        }
+        if let Some(v) = table.get("initial_max_prefix").and_then(toml::Value::as_integer) {
+            cfg.initial_max_prefix = usize::try_from(v).unwrap_or(cfg.initial_max_prefix);
+        }
+        if let Some(v) = table.get("max_prefix").and_then(toml::Value::as_integer) {
+            cfg.max_prefix = usize::try_from(v).unwrap_or(cfg.max_prefix).max(cfg.initial_max_prefix);
+        }
+        cfg
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +156,7 @@ pub fn classify_register(name: &str) -> Option<(RegBank, u8)> {
     (idx < 32 && rest == idx.to_string()).then_some((bank, idx))
 }
 
-pub fn extract_json_bits<'a>(root: &'a Value, path: &[FieldStep]) -> Option<&'a str> {
+fn extract_json_node<'a>(root: &'a Value, path: &[FieldStep]) -> Option<&'a Value> {
     let mut current = root;
     for step in path {
         match step {
@@ -137,7 +175,44 @@ pub fn extract_json_bits<'a>(root: &'a Value, path: &[FieldStep]) -> Option<&'a 
             }
         }
     }
-    current.get("bits")?.as_str()
+    Some(current)
+}
+
+fn set_json_bits(root: &mut Value, path: &[FieldStep], new_bits: &str) -> bool {
+    let mut current = root;
+    for step in path {
+        match step {
+            FieldStep::Ctor(name) => {
+                if current.get("ctor").and_then(Value::as_str) != Some(name.as_str()) {
+                    return false;
+                }
+                let Some(next) = current.get_mut("value") else { return false };
+                current = next;
+            }
+            FieldStep::Struct(field) => {
+                let Some(next) = current.get_mut("struct").and_then(|s| s.get_mut(field)) else { return false };
+                current = next;
+            }
+            FieldStep::Seq(index) => {
+                let key = if current.get("vector").is_some() { "vector" } else { "list" };
+                let Some(seq) = current.get_mut(key).and_then(Value::as_array_mut) else {
+                    return false;
+                };
+                let Some(next) = seq.get_mut(*index) else { return false };
+                current = next;
+            }
+        }
+    }
+    if let Some(obj) = current.as_object_mut() {
+        obj.insert("bits".into(), Value::String(new_bits.to_owned()));
+        true
+    } else {
+        false
+    }
+}
+
+pub fn extract_json_bits<'a>(root: &'a Value, path: &[FieldStep]) -> Option<&'a str> {
+    extract_json_node(root, path)?.get("bits")?.as_str()
 }
 
 fn parse_msb_bits(bits: &str) -> u64 {
@@ -159,20 +234,24 @@ fn collect_instruction_leaves<B: BV>(
     prefix: &mut Vec<FieldStep>,
     reg_leaves: &mut Vec<InstructionLeaf>,
     imm_leaves: &mut Vec<(Sym, u32)>,
+    all_leaves: &mut Vec<(Vec<FieldStep>, Sym, Ty)>,
 ) {
     match val {
         Val::Symbolic(sym) => {
-            if let Some(Ty::BitVec(width)) = types.get(sym) {
-                if matches!(*width, 3 | 5) {
-                    reg_leaves.push(InstructionLeaf { field_path: prefix.clone(), sym: *sym, width: *width });
-                } else if (4..=32).contains(width) {
-                    imm_leaves.push((*sym, *width));
+            if let Some(ty) = types.get(sym) {
+                all_leaves.push((prefix.clone(), *sym, ty.clone()));
+                if let Ty::BitVec(width) = ty {
+                    if matches!(*width, 3 | 5) {
+                        reg_leaves.push(InstructionLeaf { field_path: prefix.clone(), sym: *sym, width: *width });
+                    } else if (4..=32).contains(width) {
+                        imm_leaves.push((*sym, *width));
+                    }
                 }
             }
         }
         Val::Ctor(name, inner) => {
             prefix.push(FieldStep::Ctor(decode_name(*name)));
-            collect_instruction_leaves(inner, types, decode_name, prefix, reg_leaves, imm_leaves);
+            collect_instruction_leaves(inner, types, decode_name, prefix, reg_leaves, imm_leaves, all_leaves);
             prefix.pop();
         }
         Val::Struct(fields) => {
@@ -180,14 +259,14 @@ fn collect_instruction_leaves<B: BV>(
             sorted.sort_by_key(|(name, _)| **name);
             for (name, field) in sorted {
                 prefix.push(FieldStep::Struct(decode_name(*name)));
-                collect_instruction_leaves(field, types, decode_name, prefix, reg_leaves, imm_leaves);
+                collect_instruction_leaves(field, types, decode_name, prefix, reg_leaves, imm_leaves, all_leaves);
                 prefix.pop();
             }
         }
         Val::Vector(items) | Val::List(items) => {
             for (index, item) in items.iter().enumerate() {
                 prefix.push(FieldStep::Seq(index));
-                collect_instruction_leaves(item, types, decode_name, prefix, reg_leaves, imm_leaves);
+                collect_instruction_leaves(item, types, decode_name, prefix, reg_leaves, imm_leaves, all_leaves);
                 prefix.pop();
             }
         }
@@ -285,13 +364,43 @@ fn const_bits_vec(exp: &Exp<Sym>) -> Option<Vec<bool>> {
     }
 }
 
-fn sign_extend_u64(val: u64, width: u32) -> i64 {
-    assert!(width > 0 && width <= 64);
-    let shift = 64 - width;
-    ((val << shift) as i64) >> shift
+fn const_bits_u128(exp: &Exp<Sym>) -> Option<(u128, u32)> {
+    match exp {
+        Exp::Bits64(bv) => Some((u128::from(bv.lower_u64()), bv.len())),
+        Exp::Bits(bits) if !bits.is_empty() && bits.len() <= 128 => {
+            let mut val = 0u128;
+            for (i, &bit) in bits.iter().enumerate() {
+                if bit {
+                    val |= 1u128 << i;
+                }
+            }
+            Some((val, bits.len() as u32))
+        }
+        _ => None,
+    }
 }
 
-/// 在 `Exp::eval()` 基础上补齐具体常量间的关系运算折叠（`Eq`/`Neq`/`Bv*lt` 等）。
+fn u128_to_exp(val: u128, width: u32) -> Exp<Sym> {
+    let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let masked = val & mask;
+    if width <= 64 {
+        Exp::Bits64(B64::new(masked as u64, width))
+    } else {
+        let mut bits = Vec::with_capacity(width as usize);
+        for i in 0..width {
+            bits.push(((masked >> i) & 1) != 0);
+        }
+        Exp::Bits(bits)
+    }
+}
+
+fn sign_extend_u128(val: u128, width: u32) -> i128 {
+    assert!(width > 0 && width <= 128);
+    let shift = 128 - width;
+    ((val << shift) as i128) >> shift
+}
+
+/// 在 `Exp::eval()` 基础上补齐 128-bit 位向量算术（如 Sail `%i` 寄存器索引运算）与具体常量间的关系运算折叠。
 fn fold_comparisons(mut exp: Exp<Sym>) -> Exp<Sym> {
     exp = exp.eval();
     exp.modify(&mut |node| {
@@ -309,6 +418,41 @@ fn fold_comparisons(mut exp: Exp<Sym>) -> Exp<Sym> {
             _ => None,
         };
         let folded = match node {
+            Bvneg(a) => const_bits_u128(a).map(|(x, w)| u128_to_exp(x.wrapping_neg(), w)),
+            Bvadd(a, b) => match (const_bits_u128(a), const_bits_u128(b)) {
+                (Some((x, wx)), Some((y, wy))) if wx == wy => Some(u128_to_exp(x.wrapping_add(y), wx)),
+                _ => None,
+            },
+            Bvsub(a, b) => match (const_bits_u128(a), const_bits_u128(b)) {
+                (Some((x, wx)), Some((y, wy))) if wx == wy => Some(u128_to_exp(x.wrapping_sub(y), wx)),
+                _ => None,
+            },
+            Bvand(a, b) => match (const_bits_u128(a), const_bits_u128(b)) {
+                (Some((x, wx)), Some((y, wy))) if wx == wy => Some(u128_to_exp(x & y, wx)),
+                _ => None,
+            },
+            Bvor(a, b) => match (const_bits_u128(a), const_bits_u128(b)) {
+                (Some((x, wx)), Some((y, wy))) if wx == wy => Some(u128_to_exp(x | y, wx)),
+                _ => None,
+            },
+            Bvxor(a, b) => match (const_bits_u128(a), const_bits_u128(b)) {
+                (Some((x, wx)), Some((y, wy))) if wx == wy => Some(u128_to_exp(x ^ y, wx)),
+                _ => None,
+            },
+            Bvlshr(a, b) => match (const_bits_u128(a), const_bits_u128(b)) {
+                (Some((x, wx)), Some((y, wy))) if wx == wy => {
+                    let v = if y >= u128::from(wx) { 0 } else { x >> (y as u32) };
+                    Some(u128_to_exp(v, wx))
+                }
+                _ => None,
+            },
+            Bvshl(a, b) => match (const_bits_u128(a), const_bits_u128(b)) {
+                (Some((x, wx)), Some((y, wy))) if wx == wy => {
+                    let v = if y >= u128::from(wx) { 0 } else { x << (y as u32) };
+                    Some(u128_to_exp(v, wx))
+                }
+                _ => None,
+            },
             Eq(a, b) | Neq(a, b) => {
                 let eq = match (a.as_ref(), b.as_ref()) {
                     (Bits64(x), Bits64(y)) => Some(x == y),
@@ -328,12 +472,10 @@ fn fold_comparisons(mut exp: Exp<Sym>) -> Exp<Sym> {
             | Bvslt(a, b)
             | Bvsle(a, b)
             | Bvsgt(a, b)
-            | Bvsge(a, b) => match (a.as_ref(), b.as_ref()) {
-                (Bits64(x), Bits64(y)) if x.len() == y.len() && x.len() > 0 => {
-                    let xu = x.lower_u64();
-                    let yu = y.lower_u64();
-                    let xs = sign_extend_u64(xu, x.len());
-                    let ys = sign_extend_u64(yu, y.len());
+            | Bvsge(a, b) => match (const_bits_u128(a), const_bits_u128(b)) {
+                (Some((xu, wx)), Some((yu, wy))) if wx == wy && wx > 0 => {
+                    let xs = sign_extend_u128(xu, wx);
+                    let ys = sign_extend_u128(yu, wy);
                     Some(Bool(match cmp_op.unwrap() {
                         0 => xu < yu,
                         1 => xu <= yu,
@@ -550,9 +692,18 @@ fn analyze_single_path<B: BV>(
 
     let mut reg_leaves = Vec::new();
     let mut imm_leaves = Vec::new();
+    let mut all_inst_leaves = Vec::new();
     if let Some(inst) = inst_val {
         let mut prefix = Vec::new();
-        collect_instruction_leaves(inst, &types, &decode_name, &mut prefix, &mut reg_leaves, &mut imm_leaves);
+        collect_instruction_leaves(
+            inst,
+            &types,
+            &decode_name,
+            &mut prefix,
+            &mut reg_leaves,
+            &mut imm_leaves,
+            &mut all_inst_leaves,
+        );
     }
 
     let mut pure_reg_syms: HashSet<Sym> = reg_leaves.iter().map(|leaf| leaf.sym).collect();
@@ -952,6 +1103,7 @@ fn analyze_single_path<B: BV>(
         implicit_srcs,
         implicit_dsts,
         imm_leaves,
+        all_inst_leaves,
     }
 }
 
@@ -1033,7 +1185,16 @@ pub fn analyze_paths<B: BV>(paths: &[ResidentPath<B>], shared: &SharedState<B>) 
         }
         let mut reg_leaves = Vec::new();
         let mut unused_imm = Vec::new();
-        collect_instruction_leaves(inst, &types, &decode_name, &mut Vec::new(), &mut reg_leaves, &mut unused_imm);
+        let mut unused_all = Vec::new();
+        collect_instruction_leaves(
+            inst,
+            &types,
+            &decode_name,
+            &mut Vec::new(),
+            &mut reg_leaves,
+            &mut unused_imm,
+            &mut unused_all,
+        );
 
         if sig.dsts.is_empty() {
             if let Some(donors) = donor_dsts.get(&key) {
@@ -1117,31 +1278,32 @@ impl<B: BV> ShadowCatalog<B> {
         let signatures = analyze_paths(paths, shared);
         let mut by_key = BTreeMap::new();
         let mut candidate_nodes = Vec::new();
-        let mut is_candidate = vec![false; signatures.len()];
+        let mut needs_encoding = vec![false; signatures.len()];
         for (index, sig) in signatures.iter().enumerate() {
             by_key.insert((sig.clause_id.clone(), sig.path_signature), index);
-            if sig.is_normal_terminal && sig.can_retire && matches!(sig.encoding_bits, Some(16 | 32)) {
-                candidate_nodes.push(index);
-                is_candidate[index] = true;
+            if sig.is_normal_terminal && matches!(sig.encoding_bits, Some(16 | 32)) {
+                needs_encoding[index] = true;
+                if sig.can_retire {
+                    candidate_nodes.push(index);
+                }
             }
         }
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(paths.len().max(1));
-        let encoding_checkpoints = if workers <= 1 || candidate_nodes.is_empty() {
-            paths
-                .iter()
-                .enumerate()
-                .map(|(idx, p)| {
-                    is_candidate[idx]
-                        .then(|| {
-                            p.path.pre.get("$instruction").map(|inst| p.checkpoint.with_instruction_assertions(inst))
-                        })
-                        .flatten()
-                })
-                .collect()
+        let encoding_scope = |p: &ResidentPath<B>| -> Option<Checkpoint<B>> {
+            let inst = p.path.pre.get("$instruction")?;
+            let scope_val = match p.path.pre.get("$encoding") {
+                Some(enc) => Val::List(vec![inst.clone(), enc.clone()]),
+                None => inst.clone(),
+            };
+            Some(p.checkpoint.with_instruction_assertions(&scope_val))
+        };
+        let encoding_checkpoints = if workers <= 1 || !needs_encoding.iter().any(|&v| v) {
+            paths.iter().enumerate().map(|(idx, p)| needs_encoding[idx].then(|| encoding_scope(p)).flatten()).collect()
         } else {
             let chunk_size = paths.len().div_ceil(workers);
             std::thread::scope(|scope| {
-                let is_cand_ref = &is_candidate;
+                let needs_enc_ref = &needs_encoding;
+                let encoding_scope_ref = &encoding_scope;
                 let handles: Vec<_> = paths
                     .chunks(chunk_size)
                     .enumerate()
@@ -1152,14 +1314,7 @@ impl<B: BV> ShadowCatalog<B> {
                                 .iter()
                                 .enumerate()
                                 .map(|(offset, p)| {
-                                    is_cand_ref[base + offset]
-                                        .then(|| {
-                                            p.path
-                                                .pre
-                                                .get("$instruction")
-                                                .map(|inst| p.checkpoint.with_instruction_assertions(inst))
-                                        })
-                                        .flatten()
+                                    needs_enc_ref[base + offset].then(|| encoding_scope_ref(p)).flatten()
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -1177,6 +1332,23 @@ impl<B: BV> ShadowCatalog<B> {
             with_dst,
             with_src
         );
+        if std::env::var_os("ISARCH_DEBUG_SHADOW").is_some() {
+            for sig in &signatures {
+                let dsts: Vec<_> = sig.dsts.iter().map(|d| (&d.field_path, d.bank, d.domain.len())).collect();
+                let srcs: Vec<_> = sig.srcs.iter().map(|s| (&s.field_path, s.bank, s.domain.len())).collect();
+                eprintln!(
+                    "[SHADOW_SIG] clause={} ctor={:?} sig={} retire={} dsts={:?} srcs={:?} imp_dst={:?} imp_src={:?}",
+                    sig.clause_id,
+                    sig.ctor_name,
+                    sig.path_signature,
+                    sig.can_retire,
+                    dsts,
+                    srcs,
+                    sig.implicit_dsts,
+                    sig.implicit_srcs
+                );
+            }
+        }
         Self { signatures, by_key, candidate_nodes, encoding_checkpoints, encoding_cache: Mutex::new(HashMap::new()) }
     }
 
@@ -1521,22 +1693,131 @@ impl<B: BV> ShadowCatalog<B> {
         None
     }
 
-    /// 针对具备冲刷槽位的父样本合成 2～6 条原生数据冒险阴影指令。
-    pub fn synthesize<'ctx>(
+    /// 对早陷入路径（`!can_retire` 且存在继承的语法目的寄存器槽位），若当前 `dst == x0`，
+    /// 通过父路径的纯编码隔离求解器将其原生重求解为合法非 `x0` 寄存器并同步 `$instruction` / `$encoding`。
+    /// 由于早陷入路径不读取也不写回目的寄存器，该操作严格保持原架构等价类与前后态不变，
+    /// 同时激活处理器对目的寄存器的物理寄存器分配、重命名与操作数缓存取消路径。
+    fn rematerialize_early_trap_dst<'ctx>(
         &self,
-        parent: &Sample,
-        slots: FlushSlots,
+        candidate: &mut Sample,
         rng: &mut impl RngCore,
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
         shadow_solvers: &mut [Option<Solver<'ctx, B>>],
-    ) -> Option<ShadowSpec> {
+    ) -> bool {
+        let Some(sig) = self.signature_for(&candidate.clause_id, candidate.path_signature) else {
+            return false;
+        };
+        let sample_wrote_arch_reg = candidate.checks.written_registers.iter().any(|r| classify_register(r).is_some());
+        if (sig.can_retire && candidate.ret_val.contains("Retire_Success")) || sample_wrote_arch_reg {
+            return false;
+        }
+        let Some(dst_role) = sig.dsts.first() else {
+            return false;
+        };
+        if dst_role.bank != RegBank::Gpr || sig.srcs.iter().any(|s| s.sym == dst_role.sym) {
+            return false;
+        }
+        let Some(inst_json) = candidate.pre_registers.get("$instruction") else {
+            return false;
+        };
+        let Some(cur_bits) = extract_json_bits(inst_json, &dst_role.field_path) else {
+            return false;
+        };
+        if dst_role.reverse_domain.get(cur_bits).map(String::as_str) != Some("x0") {
+            return false;
+        }
+        let non_zero: Vec<(&String, &String)> =
+            dst_role.domain.iter().filter(|(reg, _)| reg.as_str() != "x0").collect();
+        if non_zero.is_empty() {
+            return false;
+        }
+        let (_, new_bits) = non_zero[(rng.next_u64() as usize) % non_zero.len()];
+        let mut exprs = Vec::with_capacity(sig.all_inst_leaves.len());
+        for (field_path, sym, ty) in &sig.all_inst_leaves {
+            if *sym == dst_role.sym {
+                exprs.push(Exp::Eq(
+                    Box::new(Exp::Var(*sym)),
+                    Box::new(Exp::Bits64(B64::new(parse_msb_bits(new_bits), dst_role.width))),
+                ));
+                continue;
+            }
+            let Some(node) = extract_json_node(inst_json, field_path) else {
+                return false;
+            };
+            match ty {
+                Ty::BitVec(w) => {
+                    let Some(bits) = node.get("bits").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    if bits.len() != *w as usize || *w == 0 || *w > 64 {
+                        return false;
+                    }
+                    exprs.push(Exp::Eq(
+                        Box::new(Exp::Var(*sym)),
+                        Box::new(Exp::Bits64(B64::new(parse_msb_bits(bits), *w))),
+                    ));
+                }
+                Ty::Bool => {
+                    let Some(flag) = node.get("bool").and_then(Value::as_bool) else {
+                        return false;
+                    };
+                    exprs.push(Exp::Eq(Box::new(Exp::Var(*sym)), Box::new(Exp::Bool(flag))));
+                }
+                _ => return false,
+            }
+        }
+        let resident = &paths[sig.path_index];
+        let solver = shadow_solvers[sig.path_index].get_or_insert_with(|| {
+            let ckpt = self.encoding_checkpoints[sig.path_index].clone().unwrap_or_else(|| resident.checkpoint.clone());
+            Solver::from_checkpoint(context, ckpt)
+        });
+        assert_eq!(solver.transaction_depth(), 0, "早陷入目的寄存器重求解必须在顶层事务外发起");
+        let tx = solver.start_transaction();
+        for e in exprs {
+            solver.assert(e);
+        }
+        let new_enc = if solver.check_sat(SourceLoc::unknown()).is_sat().ok() == Some(true) {
+            extract_encoding_bytes(&resident.path, solver)
+        } else {
+            None
+        };
+        solver.rollback_transaction(tx);
+        let Some(enc_bytes) = new_enc else {
+            return false;
+        };
+        let enc_bits = match enc_bytes.len() {
+            2 => format!("{:016b}", u16::from_le_bytes([enc_bytes[0], enc_bytes[1]])),
+            4 => format!("{:032b}", u32::from_le_bytes([enc_bytes[0], enc_bytes[1], enc_bytes[2], enc_bytes[3]])),
+            _ => return false,
+        };
+        if let Some(inst_mut) = candidate.pre_registers.get_mut("$instruction") {
+            if set_json_bits(inst_mut, &dst_role.field_path, new_bits) {
+                candidate.pre_registers.insert("$encoding".into(), serde_json::json!({"bits": enc_bits}));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 针对具备冲刷槽位的父样本合成或基于已有高价值阴影做自动生长，返回更新后的候选样本、阴影规格及是否重求解了主指令。
+    pub fn synthesize_or_grow<'ctx>(
+        &self,
+        parent: &Sample,
+        slots: FlushSlots,
+        novelty_credit: usize,
+        config: ShadowGrowthConfig,
+        rng: &mut impl RngCore,
+        paths: &[ResidentPath<B>],
+        context: &'ctx Context,
+        shadow_solvers: &mut [Option<Solver<'ctx, B>>],
+    ) -> Option<(Sample, ShadowSpec, bool)> {
         if self.candidate_nodes.is_empty() {
             return None;
         }
-        let io = self.extract_main_io(parent);
-        let topology = HazardTopology::ALL[(rng.next_u64() as usize) % HazardTopology::ALL.len()];
-        let prefix_spacing = (rng.next_u64() % 4) as usize; // 0..=3 条独立前导拉开微架构周期相位
+        let mut candidate = parent.clone();
+        let rematerialized = self.rematerialize_early_trap_dst(&mut candidate, rng, paths, context, shadow_solvers);
+        let io = self.extract_main_io(&candidate);
 
         let (anchor_bank, anchor_reg) = io
             .dsts
@@ -1547,10 +1828,115 @@ impl<B: BV> ShadowCatalog<B> {
             .or_else(|| io.preserved.first().cloned())
             .unwrap_or_else(|| (RegBank::Gpr, format!("x{}", (rng.next_u64() % 31) + 1)));
 
-        let mut sequence = Vec::with_capacity(6);
+        let max_len = (config.initial_max_len + novelty_credit.saturating_mul(2)).min(config.max_len).max(2);
+        let max_prefix = (config.initial_max_prefix + novelty_credit.saturating_mul(2)).min(config.max_prefix);
 
-        // 可选独立前导节点：不覆写 anchor_reg，用于在 ROB / IssueQueue / RegCache 中制造 0..=3 拍发射延迟。
+        // 若父本已带阴影且未触达上限，优先按 2/3 概率在原阴影上做反馈驱动的增量生长（加前导间距 / 延长依赖链 / 追加多源节点）。
+        if let Some(prev) = parent.shadow.as_ref() {
+            let base_seq = if slots.fallthrough && !prev.fallthrough.is_empty() {
+                prev.fallthrough.clone()
+            } else if slots.untaken_target && !prev.untaken_target.is_empty() {
+                prev.untaken_target.clone()
+            } else {
+                Vec::new()
+            };
+            if !base_seq.is_empty() && base_seq.len() < config.max_len && rng.next_u64() % 3 != 0 {
+                let mut grown = base_seq;
+                let grow_cap = (grown.len() + 2 + ((rng.next_u64() & 1) as usize)).min(config.max_len);
+                match rng.next_u64() % 3 {
+                    0 => {
+                        // 前置 1..=2 条独立非覆写前导指令，拉大发射/取消相位窗口。
+                        let add = 1 + ((rng.next_u64() & 1) as usize);
+                        let mut prefix = Vec::with_capacity(add);
+                        for _ in 0..add {
+                            if grown.len() + prefix.len() >= grow_cap {
+                                break;
+                            }
+                            if let Some((bytes, _)) = self.pick_and_materialize(
+                                &io,
+                                &[],
+                                None,
+                                &[anchor_reg.as_str()],
+                                anchor_bank,
+                                false,
+                                rng,
+                                paths,
+                                context,
+                                shadow_solvers,
+                            ) {
+                                prefix.push(bytes);
+                            }
+                        }
+                        if !prefix.is_empty() {
+                            prefix.extend(grown);
+                            grown = prefix;
+                        }
+                    }
+                    1 => {
+                        // 末尾追加 1..=2 级消费 anchor_reg 的链式 RAW 节点。
+                        let mut current = anchor_reg.clone();
+                        let add = 1 + ((rng.next_u64() & 1) as usize);
+                        for _ in 0..add {
+                            if grown.len() >= grow_cap {
+                                break;
+                            }
+                            if let Some((bytes, next_dst)) = self.pick_and_materialize(
+                                &io,
+                                &[Some(current.as_str())],
+                                None,
+                                &[current.as_str()],
+                                anchor_bank,
+                                false,
+                                rng,
+                                paths,
+                                context,
+                                shadow_solvers,
+                            ) {
+                                grown.push(bytes);
+                                if let Some(next) = next_dst.filter(|r| r != "x0") {
+                                    current = next;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // 末尾追加双源菱形或访存/控制压力节点。
+                        if let Some((bytes, _)) = self.pick_and_materialize(
+                            &io,
+                            &[Some(anchor_reg.as_str()), None],
+                            None,
+                            &[anchor_reg.as_str()],
+                            anchor_bank,
+                            rng.next_u64() & 1 == 0,
+                            rng,
+                            paths,
+                            context,
+                            shadow_solvers,
+                        ) {
+                            grown.push(bytes);
+                        }
+                    }
+                }
+                grown.truncate(config.max_len);
+                let spec = ShadowSpec {
+                    topology: prev.topology.clone(),
+                    fallthrough: if slots.fallthrough { grown.clone() } else { Vec::new() },
+                    untaken_target: if slots.untaken_target { grown } else { Vec::new() },
+                };
+                return Some((candidate, spec, rematerialized));
+            }
+        }
+
+        let topology = HazardTopology::ALL[(rng.next_u64() as usize) % HazardTopology::ALL.len()];
+        let prefix_spacing = if max_prefix == 0 { 0 } else { (rng.next_u64() as usize) % (max_prefix + 1) };
+
+        let mut sequence = Vec::with_capacity(max_len);
+
+        // 可选独立前导节点：不覆写 anchor_reg，动态拉开 ROB / IssueQueue / RegCache 发射延迟相位。
         for _ in 0..prefix_spacing {
+            if sequence.len() + 2 >= max_len {
+                break;
+            }
             if let Some((bytes, _)) = self.pick_and_materialize(
                 &io,
                 &[],
@@ -1569,8 +1955,10 @@ impl<B: BV> ShadowCatalog<B> {
 
         match topology {
             HazardTopology::LinearRaw => {
-                // I1(anchor -> r1) -> I2(r1 -> r2) [-> I3(r2 -> r3)]
-                let depth = 2 + ((rng.next_u64() & 1) as usize);
+                // I1(anchor -> r1) -> I2(r1 -> r2) -> ...（随剩余配额与反馈自动加深）
+                let remaining = max_len.saturating_sub(sequence.len()).max(2);
+                let depth_span = remaining.min(6).saturating_sub(1).max(1);
+                let depth = 2 + ((rng.next_u64() as usize) % depth_span);
                 let mut current = anchor_reg.clone();
                 for _ in 0..depth {
                     if let Some((bytes, next_dst)) = self.pick_and_materialize(
@@ -1593,7 +1981,7 @@ impl<B: BV> ShadowCatalog<B> {
                 }
             }
             HazardTopology::DiamondRaw => {
-                // I1(anchor -> r1)，随后 I2 同时消费 (anchor, r1)（或反向 (r1, anchor)）卡多级唤醒与操作数缓存老化窗口。
+                // I1(anchor -> r1)，随后 I2 同时消费 (anchor, r1)（或反向 (r1, anchor)）并按需接尾随消费链。
                 let first = self.pick_and_materialize(
                     &io,
                     &[Some(anchor_reg.as_str())],
@@ -1631,9 +2019,13 @@ impl<B: BV> ShadowCatalog<B> {
                     shadow_solvers,
                 ) {
                     sequence.push(bytes);
-                    if rng.next_u64() & 1 == 0 {
-                        let tail = dst2.filter(|r| r != "x0").unwrap_or_else(|| mid_reg.clone());
-                        if let Some((b3, _)) = self.pick_and_materialize(
+                    let extra_tails = 1 + ((rng.next_u64() & 1) as usize);
+                    let mut tail = dst2.filter(|r| r != "x0").unwrap_or_else(|| mid_reg.clone());
+                    for _ in 0..extra_tails {
+                        if sequence.len() >= max_len {
+                            break;
+                        }
+                        if let Some((b3, next_dst)) = self.pick_and_materialize(
                             &io,
                             &[Some(tail.as_str())],
                             None,
@@ -1646,6 +2038,9 @@ impl<B: BV> ShadowCatalog<B> {
                             shadow_solvers,
                         ) {
                             sequence.push(b3);
+                            if let Some(next) = next_dst.filter(|r| r != "x0") {
+                                tail = next;
+                            }
                         }
                     }
                 } else {
@@ -1672,7 +2067,7 @@ impl<B: BV> ShadowCatalog<B> {
                 // 覆写主指令目的寄存器及 check_result 受检保持寄存器，专门检验重命名表/PRF 冲刷回滚完整性。
                 let mut targets = vec![(anchor_bank, anchor_reg.clone())];
                 if !io.preserved.is_empty() {
-                    let count = 1 + ((rng.next_u64() % 2) as usize);
+                    let count = 1 + ((rng.next_u64() % 3) as usize);
                     for _ in 0..count {
                         let pick = &io.preserved[(rng.next_u64() as usize) % io.preserved.len()];
                         if !targets.contains(pick) {
@@ -1681,6 +2076,9 @@ impl<B: BV> ShadowCatalog<B> {
                     }
                 }
                 for (bank, target_reg) in &targets {
+                    if sequence.len() >= max_len {
+                        break;
+                    }
                     if let Some((bytes, _)) = self.pick_and_materialize(
                         &io,
                         &[],
@@ -1761,15 +2159,31 @@ impl<B: BV> ShadowCatalog<B> {
             }
         }
 
-        sequence.truncate(6);
+        sequence.truncate(max_len);
         if sequence.is_empty() {
             return None;
         }
-        Some(ShadowSpec {
+        let spec = ShadowSpec {
             topology: topology.as_str().to_owned(),
             fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
             untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
-        })
+        };
+        Some((candidate, spec, rematerialized))
+    }
+
+    /// 兼容入口：以默认自动生长配置为具备冲刷槽位的父样本合成原生数据冒险阴影序列。
+    #[cfg(test)]
+    pub fn synthesize<'ctx>(
+        &self,
+        parent: &Sample,
+        slots: FlushSlots,
+        rng: &mut impl RngCore,
+        paths: &[ResidentPath<B>],
+        context: &'ctx Context,
+        shadow_solvers: &mut [Option<Solver<'ctx, B>>],
+    ) -> Option<ShadowSpec> {
+        self.synthesize_or_grow(parent, slots, 0, ShadowGrowthConfig::default(), rng, paths, context, shadow_solvers)
+            .map(|(_, spec, _)| spec)
     }
 }
 
@@ -2318,5 +2732,76 @@ mod tests {
                 .expect("无操作数 ECALL 父样本在 FS=VS=00 下必须避开 f0/vr0 并成功物化 GPR 阴影");
             assert!((2..=6).contains(&spec.fallthrough.len()));
         }
+    }
+
+    #[test]
+    fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
+        let (shared, paths) = build_fixture_paths();
+        let catalog = ShadowCatalog::from_paths(&paths, &shared);
+        let mut cfg = Config::new();
+        cfg.set_param_value("model", "true");
+        let ctx = Context::new(cfg);
+        let mut shadow_solvers = catalog.new_solver_cache();
+
+        // 早陷入 zLOAD（rd = x0），应被原生重求解为非 x0 目的寄存器且保持 imm/rs1 不变。
+        let mut trap_x0 = crate::isarch::fuzz::tests::example_sample();
+        trap_x0.clause_id = "zLOAD".into();
+        trap_x0.path_signature = 105;
+        trap_x0.pre_registers.insert(
+            "$instruction".into(),
+            json!({"ctor": "LOAD", "value": {"struct": {
+                "imm": {"bits": "000000000100"},
+                "rs1": {"bits": "01001"},
+                "rd": {"bits": "00000"}
+            }}}),
+        );
+        trap_x0.pre_registers.insert("$encoding".into(), json!({"bits": "00000000010001001010000000000011"}));
+        let mut rng = ChaCha8Rng::seed_from_u64(20261216);
+        let grow_cfg = ShadowGrowthConfig { initial_max_len: 6, max_len: 14, initial_max_prefix: 4, max_prefix: 10 };
+        let (mut evolved, mut spec, rematerialized) = catalog
+            .synthesize_or_grow(
+                &trap_x0,
+                FlushSlots { fallthrough: true, untaken_target: false },
+                0,
+                grow_cfg,
+                &mut rng,
+                &paths,
+                &ctx,
+                &mut shadow_solvers,
+            )
+            .expect("早陷入 rd=x0 父样本必须合成阴影");
+        assert!(rematerialized, "早陷入 rd=x0 父样本应标记已重求解主指令");
+        let new_rd = evolved.pre_registers["$instruction"]["value"]["struct"]["rd"]["bits"].as_str().unwrap();
+        assert_ne!(new_rd, "00000", "早陷入父本的 rd 必须重求解为非 x0 寄存器");
+        assert_eq!(evolved.pre_registers["$instruction"]["value"]["struct"]["rs1"]["bits"].as_str(), Some("01001"));
+        assert_eq!(
+            evolved.pre_registers["$instruction"]["value"]["struct"]["imm"]["bits"].as_str(),
+            Some("000000000100")
+        );
+        let new_enc = evolved.pre_registers["$encoding"]["bits"].as_str().unwrap();
+        assert_eq!(&new_enc[20..25], new_rd, "$encoding 的 rd 位域必须与重求解后的 $instruction.rd 一致");
+
+        // 连续多轮反馈驱动生长：阴影长度必须自动突破 6 条上限并受 max_len 约束。
+        let mut max_seen_len = spec.fallthrough.len();
+        for round in 1..=10 {
+            evolved.shadow = Some(spec.clone());
+            let (next_sample, next_spec, _) = catalog
+                .synthesize_or_grow(
+                    &evolved,
+                    FlushSlots { fallthrough: true, untaken_target: false },
+                    round,
+                    grow_cfg,
+                    &mut rng,
+                    &paths,
+                    &ctx,
+                    &mut shadow_solvers,
+                )
+                .expect("反馈驱动阴影自动生长必须成功");
+            assert!(next_spec.fallthrough.len() <= grow_cfg.max_len);
+            max_seen_len = max_seen_len.max(next_spec.fallthrough.len());
+            evolved = next_sample;
+            spec = next_spec;
+        }
+        assert!(max_seen_len > 6, "自动生长后的阴影长度应突破初始 6 条上限，实际最大={max_seen_len}");
     }
 }
