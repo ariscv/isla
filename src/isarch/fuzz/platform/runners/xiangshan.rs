@@ -150,6 +150,7 @@ impl PlatformRunner for XiangShanRunner {
         let assembly = harness.render(include_str!("xiangshan.S"), &exits);
         let [base, end] = case.riscv().replay.harness.reserved;
         let address = case.riscv().pc;
+        let prep_addr = address.saturating_sub(8);
         let linker = format!(
             "OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -159,7 +160,8 @@ PHDRS {{
 }}
 SECTIONS {{
   .text.init {base:#x} : {{ KEEP(*(.text.init)) }} :text
-  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"香山前导超出被测指令地址\")
+  .text.payload_prep {prep_addr:#x} : {{ KEEP(*(.text.payload_prep)) }} :text
+  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x} - SIZEOF(.text.payload_prep), \"香山前导超出被测指令地址\")
   .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
   .text.check ALIGN(4) : {{ *(.text.check) }} :text
   .rodata ALIGN(8) : {{ *(.rodata) }} :text
