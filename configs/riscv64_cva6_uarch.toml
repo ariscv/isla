@@ -1,0 +1,7 @@
+# CVA6 记分板顺序发射/乱序写回核分层微架构冲刷、写回冲突与回滚插桩配置。
+includes = ["riscv64_cva6.toml"]
+
+[platform.dut]
+name = "CVA6"
+executable = "cva6/work-ver-uarch/Variane_testharness"
+verilator_coverage = true
