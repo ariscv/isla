@@ -5317,7 +5317,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             eprintln!("{point}");
         }
-        if let Err(error) = query.record_result(self, &result) {
+        // 延迟布尔证明到达此处时已走完整降低查询，验真通过后才能复用见证。
+        let recorded = if deferred_boolean && result == Sat {
+            query.record_complete_sat(self, &assumptions, &derived, unsimplified_target)
+        } else {
+            query.record_result(self, &result)
+        };
+        if let Err(error) = recorded {
             return Error(error);
         }
         if result == Sat
@@ -5430,6 +5436,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.last_check_sat = false;
         self.asserts_since_check = 0;
         let wall = deadline.started.elapsed();
+        z3_timeout::record_logical_timeout(wall);
         let checkpoint = self.checkpoint_snapshot();
         #[cfg(feature = "smt-thread-interrupt")]
         timeout_report::report_timeout(operation, info, deadline.limit, wall, || {

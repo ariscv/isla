@@ -344,6 +344,11 @@ pub(super) fn record_path_smt_call(operation: SmtOperation, source_loc: SourceLo
     }
 }
 
+/// 准备或收尾时到期，原生调用次数与耗时仍只由 timed_call 记录。
+pub(super) fn record_logical_timeout(wall: Duration) {
+    PATH_SMT_STATS.with_borrow_mut(|stats| stats.record_timeout(wall));
+}
+
 /// 清空当前线程的路径级 SMT 统计。
 pub fn reset_path_smt_stats() {
     PATH_SMT_STATS.with(|stats| *stats.borrow_mut() = SmtCallStats::empty())
