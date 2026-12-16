@@ -340,7 +340,8 @@ pub fn run<B: BV>(
                         break;
                     }
                     let remaining_paths = remaining_tier_paths(position, normal_count, ordered.len());
-                    limits.path_merge.merge_enumeration.path_cap = Some(per_path_class_limit(remaining, remaining_paths));
+                    limits.path_merge.merge_enumeration.path_cap =
+                        Some(per_path_class_limit(remaining, remaining_paths));
                 }
                 let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
                 let enumeration = match crate::isarch::samples::export_cached_path(
