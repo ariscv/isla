@@ -14,6 +14,7 @@ const SCALAR_PROOF_DEPTH: usize = 128;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static JOINT_INITIAL_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
     pub(super) static JOINT_RESIDUALS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     pub(super) static JOINT_SOURCE_REBUILDS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_ORDINARY_VISITS: Cell<usize> = const { Cell::new(0) };
@@ -171,10 +172,12 @@ struct ScalarCombination {
     output: usize,
 }
 
-enum Projection<'a> {
-    Values,
+type Excluded = HashSet<Vec<(usize, usize)>>;
+
+enum Projection<'a, 'ctx> {
+    Values(&'a mut dyn FnMut(Ast<'ctx>, bool) -> bool, &'a Excluded),
     Predicate,
-    Scalar { combinations: &'a [ScalarCombination], selected: usize },
+    Scalar { combinations: &'a [ScalarCombination], selected: &'a mut usize, excluded: &'a mut Excluded },
 }
 
 impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
@@ -895,50 +898,107 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.definition_upper(prefix, sym, count, false)
     }
 
-    /// 只反证不同于首选值的组合。单值上界的可行性仍由消费方认证。
+    /// 反证与随后的完整枚举使用同一张选择图。同一组输入若已与局部前提矛盾，
+    /// 加上其余前提也无解。未被排除的组合仍须按原顺序完整验证。
+    pub(super) fn combined_finite_domain(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        sym: Sym,
+        unique_range: Option<&RangeInclusive<i128>>,
+    ) -> (FiniteDomain, bool) {
+        self.with_choice_graph(prefix, |graph| {
+            let Some(root) = graph.build(&Exp::Var(sym)) else { return (FiniteDomain::Unknown, false) };
+            let mut excluded = Excluded::new();
+            if let Some(range) = unique_range {
+                if let Some(domain) = self.refute_scalar_alternatives(graph, &root, &mut excluded, |v| {
+                    scalar::signed(v).is_none_or(|v| range.contains(&v))
+                }) {
+                    return (domain, true);
+                }
+            }
+            #[cfg(test)]
+            COMBINED_VALUES_CALLS.set(COMBINED_VALUES_CALLS.get() + 1);
+            let mut exact = true;
+            let mut values = Vec::new();
+            let mut seen = HashMap::new();
+            let mut accept = |mut value: Ast<'ctx>, certified| {
+                exact &= certified;
+                let Some(constant) = required_constant(value.finite_bits(), "有限域表达式必须为位向量常量")
+                else {
+                    return false;
+                };
+                if seen.insert(value.z3_ast, value).is_none() {
+                    values.push(constant);
+                }
+                true
+            };
+            let projection = Projection::Values(&mut accept, &excluded);
+            let domain = if self.project_combinations(graph, &root, projection) != Some(true) {
+                FiniteDomain::Unknown
+            } else if exact {
+                FiniteDomain::Known(values)
+            } else {
+                FiniteDomain::Bounded(values)
+            };
+            (domain, false)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn combined_unique_scalar(
         &self,
         prefix: &PathConditions<'_, B>,
         sym: Sym,
         in_range: impl Fn(&Formula) -> bool,
     ) -> Option<FiniteDomain> {
-        // 反证异值只证明取值。普通路径检查前缀可行性，延迟区域在出口剪除空域。
+        self.with_choice_graph(prefix, |graph| {
+            let root = graph.build(&Exp::Var(sym))?;
+            self.refute_scalar_alternatives(graph, &root, &mut Excluded::new(), in_range)
+        })
+    }
+
+    /// 优先反证不同于首选值的组合。单值上界的可行性仍由消费方认证。
+    fn refute_scalar_alternatives(
+        &self,
+        graph: &Graph<'_, '_, 'ctx, B>,
+        root: &Expression,
+        excluded: &mut Excluded,
+        in_range: impl Fn(&Formula) -> bool,
+    ) -> Option<FiniteDomain> {
         // 关闭 SMT 时无法认证空域，缺少可行性证明仍沿用原值域判定。
         if !self.validates_candidates() && !self.knowledge.sat {
             return None;
         }
-        self.with_choice_graph(prefix, |graph| {
-            let root = graph.build(&Exp::Var(sym))?;
-            let mut seen = HashMap::<_, (_, usize)>::new();
-            let mut outputs: Vec<(_, usize)> = Vec::new();
-            let mut combinations = Vec::new();
-            graph.visit_upper(&root, |ast, value, stack| {
-                let (_, output) = seen.entry(ast.z3_ast).or_insert_with(|| {
-                    let output = outputs.len();
-                    outputs.push((value, 0));
-                    (ast, output)
-                });
-                outputs[*output].1 += 1;
-                combinations.push(ScalarCombination { stack: stack.to_vec(), output: *output });
-            })?;
-            if stopping() {
+        let mut seen = HashMap::<_, (_, usize)>::new();
+        let mut outputs: Vec<(_, usize)> = Vec::new();
+        let mut combinations = Vec::new();
+        graph.visit_upper(root, |ast, value, stack| {
+            if !in_range(&value) {
+                return;
+            }
+            let (_, output) = seen.entry(ast.z3_ast).or_insert_with(|| {
+                let output = outputs.len();
+                outputs.push((value, 0));
+                (ast, output)
+            });
+            outputs[*output].1 += 1;
+            combinations.push(ScalarCombination { stack: stack.to_vec(), output: *output });
+        })?;
+        if stopping() {
+            return None;
+        }
+        let Some((mut selected, _)) =
+            outputs.iter().enumerate().max_by_key(|(index, (_, count))| (*count, std::cmp::Reverse(*index)))
+        else {
+            return Some(FiniteDomain::Known(Vec::new()));
+        };
+        if outputs.len() > 1 {
+            let projection = Projection::Scalar { combinations: &combinations, selected: &mut selected, excluded };
+            if self.project_combinations(graph, root, projection) != Some(true) {
                 return None;
             }
-            let mut candidates = outputs.into_iter().enumerate().filter(|(_, (value, _))| in_range(value)).peekable();
-            let Some(first) = candidates.next() else { return Some(FiniteDomain::Known(Vec::new())) };
-            let unique_upper = candidates.peek().is_none();
-            let (selected, (value, _)) = std::iter::once(first)
-                .chain(candidates)
-                .max_by_key(|(index, (_, count))| (*count, std::cmp::Reverse(*index)))
-                .unwrap();
-            if !unique_upper {
-                let projection = Projection::Scalar { combinations: &combinations, selected };
-                if self.project_combinations(graph, &root, projection, |_, _| false) != Some(true) {
-                    return None;
-                }
-            }
-            (!stopping()).then_some(FiniteDomain::Bounded(vec![value]))
-        })
+        }
+        (!stopping()).then(|| FiniteDomain::Bounded(vec![outputs.swap_remove(selected).0]))
     }
 
     /// 只依赖完整字段取值的容量证明；停止、中途求值失败和未遍历的组合均无结果。
@@ -1013,35 +1073,33 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &self,
         prefix: &PathConditions<'_, B>,
         exp: &Formula,
-        accept: impl FnMut(Ast<'ctx>, bool) -> bool,
+        mut accept: impl FnMut(Ast<'ctx>, bool) -> bool,
     ) -> Option<()> {
-        self.visit_combined_values(prefix, exp, false, accept).map(|_| ())
+        self.visit_combined_values(prefix, exp, Projection::Values(&mut accept, &Excluded::new())).map(|_| ())
     }
 
     pub(in crate::smt) fn finite_domain_predicate_impossible(&self, exp: &Formula) -> bool {
         let Some(prefix) = PathConditions::new(self) else { return false };
-        self.visit_combined_values(&prefix, exp, true, |_, _| false) == Some(true)
+        self.visit_combined_values(&prefix, exp, Projection::Predicate) == Some(true)
     }
 
     fn visit_combined_values(
         &self,
         prefix: &PathConditions<'_, B>,
         exp: &Formula,
-        skip_false: bool,
-        accept: impl FnMut(Ast<'ctx>, bool) -> bool,
+        projection: Projection<'_, 'ctx>,
     ) -> Option<bool> {
         #[cfg(test)]
         COMBINED_VALUES_CALLS.set(COMBINED_VALUES_CALLS.get() + 1);
         self.with_choice_graph(prefix, |graph| {
-            let root = graph.build_for_projection(exp, skip_false)?;
+            let root = graph.build_for_projection(exp, matches!(projection, Projection::Predicate))?;
             if graph.width_bounds {
                 // 位宽补出的上界允许直接排除恒假的目标。只要还有候选，
                 // 就保持原反证入口的未证成结果，避免为新候选回读整段历史。
                 let excluded = graph.visit(&root, None, |mut value, _, _, _| value.structural_bool() == Some(false));
                 return (!stopping()).then_some(excluded);
             }
-            let projection = if skip_false { Projection::Predicate } else { Projection::Values };
-            self.project_combinations(graph, &root, projection, accept)
+            self.project_combinations(graph, &root, projection)
         })
     }
 
@@ -1049,11 +1107,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &self,
         graph: &Graph<'_, '_, 'ctx, B>,
         root: &Expression,
-        projection: Projection<'_>,
-        mut accept: impl FnMut(Ast<'ctx>, bool) -> bool,
+        projection: Projection<'_, 'ctx>,
     ) -> Option<bool> {
         let prefix = graph.prefix;
-        let skip_false = !matches!(projection, Projection::Values);
+        let skip_false = !matches!(projection, Projection::Values(..));
         if stopping() || graph.state.inputs.is_empty() {
             return None;
         }
@@ -1197,13 +1254,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut last_inputs = Vec::new();
         let mut candidate_dependencies = None;
         let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
+        #[cfg(test)]
+        if let Some(budget) = JOINT_INITIAL_BUDGET.take() {
+            subgraphs.set_remaining_budget(budget);
+        }
         let mut globally_excluded = false;
-        let mut check = |value, stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>]| {
+        let mut saved_assignment = false;
+        let mut check = |stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>], survivor: &mut Option<bool>| {
             #[cfg(test)]
             JOINT_CANDIDATE_VISITS.set(JOINT_CANDIDATE_VISITS.get() + 1);
-            if predicate_refutation {
-                subgraphs.begin_candidate(stack.len());
-            }
+            // 三种投影都在候选内共享重建结果。上一组已填满时，在新绑定建立前释放旧表。
+            subgraphs.begin_candidate(stack.len());
             let mut projected = HashMap::new();
             let mut anchors = Vec::new();
             let mut values = Vec::new();
@@ -1550,37 +1611,119 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             #[cfg(test)]
             record_joint_residual(&residual);
-            // 反证只需判断整体能否为假。合取共享守卫后再化简，每个共享子图只处理一次。
-            if possible && residual.structural_bool() != Some(false) {
-                let exact = exact || reuse_witness;
-                return accept(value, exact);
+            if !possible {
+                return true;
+            }
+            // 反证只消费本组的真值。把整份临时合取写进上下文会同时保活所有代入项和化简结果。
+            // 单条守卫仍复用原有缓存，完整枚举保持原有的残余检查。
+            let truth = if batch_refutation {
+                let Some(truth) = residual.structural_bool_uncached() else { return false };
+                truth
+            } else {
+                residual.structural_bool()
+            };
+            if truth != Some(false) {
+                *survivor = Some(exact || reuse_witness);
+                // 只记本轮第一个未排除组合的输入常量，不缓存其可行性或原生节点。
+                if !saved_assignment && !stopping() {
+                    let mut previous = prefix.index.last_assignment.borrow_mut();
+                    previous.clear();
+                    for &(index, next) in stack {
+                        let input = &graph.state.inputs[index];
+                        if let Some(sym) = input.symbol.or(input.guard_symbol) {
+                            previous.insert(sym, input.choices[next - 1].clone());
+                        }
+                    }
+                    saved_assignment = true;
+                }
             }
             true
         };
         let completed = match projection {
-            Projection::Values => {
-                graph.visit(root, None, |value, stack, assignments, _| check(value, stack, assignments))
-            }
-            Projection::Predicate => graph.visit(root, None, |value, stack, assignments, _| {
-                // 此组合已无法满足目标，路径约束只会继续缩小可行域。
-                value.get_bool_value().or_else(|| value.clone().structural_bool()) == Some(false)
-                    || check(value, stack, assignments)
+            Projection::Values(accept, excluded) => graph.visit(root, None, |value, stack, assignments, _| {
+                if excluded.contains(stack) {
+                    return true;
+                }
+                let mut survivor = None;
+                check(stack, assignments, &mut survivor) && survivor.is_none_or(|exact| accept(value, exact))
             }),
-            Projection::Scalar { combinations, selected } => {
+            Projection::Predicate => {
+                let mut refute = |mut value: Ast<'ctx>, stack: &[(usize, usize)], assignments: &[Option<Ast<'ctx>>]| {
+                    // 此组合已无法满足目标，路径约束只会继续缩小可行域。
+                    let mut survivor = None;
+                    value.get_bool_value().or_else(|| value.structural_bool()) == Some(false)
+                        || (check(stack, assignments, &mut survivor) && survivor.is_none())
+                };
+                // 只先试上次赋值能完整确定的一条路径。缺少活动输入时保持原序，
+                // 避免将一整个未知子树排到其它选择之前。未访问的值臂无需提供输入。
+                let mut tried = Vec::new();
+                if !prefix.index.last_assignment.borrow().is_empty() {
+                    let mut assignments = vec![None; graph.state.inputs.len()];
+                    let mut evaluated = Evaluation::new(graph.state.node_count, root, None);
+                    loop {
+                        if stopping() {
+                            return None;
+                        }
+                        match evaluated.resume(self.ctx, &assignments, 0) {
+                            Err(EvaluationPending::Stopped) => return None,
+                            Err(EvaluationPending::Input(index)) => {
+                                let input = &graph.state.inputs[index];
+                                let previous = prefix.index.last_assignment.borrow();
+                                let choice =
+                                    input.symbol.or(input.guard_symbol).and_then(|sym| previous.get(&sym)).and_then(
+                                        |value| input.choices.iter().position(|candidate| candidate == value),
+                                    );
+                                let Some(choice) = choice else {
+                                    tried.clear();
+                                    break;
+                                };
+                                assignments[index] = Some(self.translate_exp(&input.choices[choice]));
+                                tried.push((index, choice + 1));
+                            }
+                            Ok(()) => {
+                                if !refute(evaluated.get(root).unwrap().clone(), &tried, &assignments) {
+                                    return (!stopping()).then_some(false);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                graph.visit(root, None, |value, stack, assignments, _| {
+                    (!tried.is_empty() && stack == tried) || refute(value, stack, assignments)
+                })
+            }
+            Projection::Scalar { combinations, selected, excluded } => {
                 let mut assignments = vec![None; graph.state.inputs.len()];
-                let satisfied = Ast::mk_bool(self.ctx, true);
-                combinations.iter().all(|combination| {
+                // 先检查异值。若有一个异值未能排除，再回查首选值的全部组合。
+                // 只有一个输出幸存时，才能省去该输出其余组合的验证。
+                let preferred = *selected;
+                let others = combinations.iter().filter(|c| c.output != preferred);
+                let original = combinations.iter().filter(|c| c.output == preferred);
+                others.chain(original).all(|combination| {
                     if stopping() {
                         return false;
                     }
                     // 输出编号对应第一遍求出的常量。同值组合无需再求值或投影断言。
-                    if combination.output == selected {
+                    if combination.output == *selected {
                         return true;
                     }
                     for &(input, next) in &combination.stack {
                         assignments[input] = Some(self.translate_exp(&graph.state.inputs[input].choices[next - 1]));
                     }
-                    check(satisfied.clone(), &combination.stack, &assignments)
+                    let mut survivor = None;
+                    if !check(&combination.stack, &assignments, &mut survivor) {
+                        return false;
+                    }
+                    if survivor.is_some() {
+                        if *selected != preferred {
+                            return false;
+                        }
+                        *selected = combination.output;
+                    } else {
+                        excluded.insert(combination.stack.clone());
+                    }
+                    true
                 })
             }
         };

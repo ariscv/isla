@@ -501,7 +501,9 @@ fn deferred_rejected_width_arm_is_reclaimed() {
                 )
             };
             let (ordinary, _, _) = run(false);
+            let before = Solver::<B64>::test_split_recomputations();
             let (merged, _, rejections) = run(true);
+            assert_eq!(Solver::<B64>::test_split_recomputations(), before, "互补片段应沿用已拆分的长度候选");
             assert_eq!((ordinary.len(), merged.len()), (3, 1));
             assert!(rejections.get(SpeculativeRejectReason::HostIo.to_string()).is_none(), "{rejections:?}");
             let mut writes: Vec<_> = merged[0]

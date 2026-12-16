@@ -690,6 +690,100 @@ fn joint_enumeration_excludes_independent_false_before_visiting_candidates() {
 }
 
 #[test]
+fn joint_predicate_rechecks_previous_assignment_before_other_choices() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let first = solver.declare_const(Ty::Bool, info);
+    let second = solver.declare_const(Ty::Bool, info);
+    let choose = |flag, yes, no| Ite(Box::new(Var(flag)), Box::new(integer(yes)), Box::new(no));
+    let size = solver.define_bitvector(choose(first, 1, choose(second, 2, integer(3))), info);
+    let all = Bvule(Box::new(Var(size)), Box::new(integer(3)));
+    let arm = solver.start_transaction_with_guard(Some(Not(Box::new(Or(Box::new(Var(first)), Box::new(Var(second)))))));
+    let prefix = PathConditions::new(&solver).unwrap();
+    let mut observed = Vec::new();
+    solver
+        .combined_values(&prefix, &Var(size), |mut value, _| {
+            observed.push(value.finite_bits().unwrap());
+            true
+        })
+        .unwrap();
+    assert_eq!(observed, vec![integer(3)]);
+    JOINT_CANDIDATE_VISITS.set(0);
+    assert!(!solver.finite_domain_predicate_impossible(&all));
+    assert_eq!(JOINT_CANDIDATE_VISITS.get(), 1, "优先检查上次未被排除的组合");
+    solver.rollback_transaction(arm);
+    let other = solver.start_transaction_with_guard(Some(Var(first)));
+    assert!(solver.finite_domain_predicate_impossible(&eq(size, 3)));
+    assert!(!solver.finite_domain_predicate_impossible(&all));
+    solver.rollback_transaction(other);
+    let prefix = PathConditions::new(&solver).unwrap();
+    observed.clear();
+    solver
+        .combined_values(&prefix, &Var(size), |mut value, _| {
+            observed.push(value.finite_bits().unwrap());
+            true
+        })
+        .unwrap();
+    assert_eq!(observed, vec![integer(1), integer(2), integer(3)], "完整枚举的顺序不变");
+}
+
+#[test]
+fn joint_predicate_does_not_reorder_a_whole_subtree_from_a_partial_assignment() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let [first, second, third] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+    let choose = |flag, yes, no| Ite(Box::new(Var(flag)), Box::new(integer(yes)), Box::new(no));
+    let previous = solver.define_bitvector(choose(first, 1, integer(2)), info);
+    let size = solver.define_bitvector(choose(first, 1, choose(second, 2, choose(third, 3, integer(4)))), info);
+    let arm = solver.start_transaction_with_guard(Some(Var(second)));
+    // 首次查询留下 first=false，下一次还需要 second，且 second=false 的子树与守卫矛盾。
+    assert!(!solver.finite_domain_predicate_impossible(&eq(previous, 2)));
+    JOINT_CANDIDATE_VISITS.set(0);
+    assert!(!solver.finite_domain_predicate_impossible(&Neq(Box::new(Var(size)), Box::new(integer(2)))));
+    assert_eq!(JOINT_CANDIDATE_VISITS.get(), 1, "部分赋值不应把矛盾子树移到可行组合之前");
+    solver.rollback_transaction(arm);
+}
+
+#[test]
+fn joint_enumeration_shares_rewrites_after_a_full_candidate() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let run = |budget| {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let input = solver.declare_bitvector(128, info);
+        let free = solver.declare_bitvector(128, info);
+        solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+        let sum = Bvadd(Box::new(Var(input)), Box::new(Var(free)));
+        for bound in [7, 8] {
+            solver.assert(Bvult(Box::new(sum.clone()), Box::new(integer(bound))));
+        }
+        let prefix = PathConditions::new(&solver).unwrap();
+        arithmetic::JOINT_INITIAL_BUDGET.set(budget);
+        SUBGRAPH_REBUILDS.set(0);
+        let mut values = Vec::new();
+        solver
+            .combined_values(&prefix, &Var(input), |mut value, certified| {
+                assert!(!certified);
+                values.push(value.finite_bits().unwrap());
+                true
+            })
+            .unwrap();
+        assert_eq!(values.len(), 2);
+        assert!(values.contains(&integer(1)) && values.contains(&integer(2)));
+        SUBGRAPH_REBUILDS.get()
+    };
+    let full = run(None);
+    assert!(full > 0);
+    // 两个候选的依赖相同，首个候选恰好用完一组替换对和节点额度。
+    assert_eq!(run(Some(1 + full / 2)), full, "换候选后仍应只重建一次共享加法");
+}
+
+#[test]
 fn joint_enumeration_checks_first_rewrite_conflicts_before_source_substitution() {
     configure_tastic(Tactic::Qfaufbv);
     for conflicting_literals in [true, false] {
@@ -795,6 +889,31 @@ fn joint_refutation_uses_the_current_compound_guard_after_rebinding() {
     }
     assert_eq!(solver.check_sat_with(&target, loc), SmtResult::Sat);
     solver.rollback_transaction(arm);
+}
+
+#[test]
+fn joint_refutation_does_not_retain_candidate_conjunctions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(128, info);
+    let flag = solver.declare_const(Ty::Bool, info);
+    solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+    solver.assert(Var(flag));
+    let atom = solver.translate_exp(&Var(flag));
+    let conjunction = Ast::mk_bool(&context, true).mk_and(&atom);
+    assert!(conjunction.cached_structural_bool().is_none());
+    arithmetic::JOINT_RESIDUALS.set(Some(Vec::new()));
+    assert!(!solver.finite_domain_predicate_impossible(&eq(input, 2)));
+    let rows = arithmetic::JOINT_RESIDUALS.take().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].starts_with("(and true "));
+    assert!(conjunction.cached_structural_bool().is_none(), "候选合取不应留在上下文中");
+    let arm = solver.start_transaction_with_guard(Some(Not(Box::new(Var(flag)))));
+    assert!(solver.finite_domain_predicate_impossible(&eq(input, 2)));
+    solver.rollback_transaction(arm);
+    assert!(!solver.finite_domain_predicate_impossible(&eq(input, 2)));
 }
 
 #[test]

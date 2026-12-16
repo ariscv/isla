@@ -1998,6 +1998,10 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     }
                 }
                 let part_tx = solver.start_transaction_with_guard(Some(guard));
+                if let Some(bound) = fragment.retry_remainder.take() {
+                    let (sym, site, values) = *bound;
+                    solver.set_operand_bound(sym, site, values);
+                }
                 if loop_control::resumes_loop_body(&fragment) {
                     solver.mark_refutation_start();
                 }
