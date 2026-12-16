@@ -740,6 +740,62 @@ mod tests {
     }
 
     #[test]
+    fn structural_bool_rejects_choice_unequal_to_itself_plus_zero() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let p = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let [a, b] = std::array::from_fn(|_| {
+            let sym = solver.declare_bitvector(8, SourceLoc::unknown());
+            solver.translate_exp(&Exp::Var(sym))
+        });
+        let v = solver.translate_exp(&Exp::Var(p)).ite(&a, &b);
+        let mut impossible = v.mk_eq(&v.mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 0))).mk_not();
+        assert_eq!(impossible.structural_bool(), Some(false));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 0);
+    }
+
+    #[test]
+    fn structural_bool_skips_shared_choice_for_symbolic_targets() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut choice = Ast::mk_bv_u64(&ctx, 8, 0);
+        for i in 1..=16 {
+            let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            choice = solver.translate_exp(&Exp::Var(guard)).ite(&Ast::mk_bv_u64(&ctx, 8, i), &choice);
+        }
+        let mut predicate = Ast::mk_bool(&ctx, true);
+        for _ in 0..8 {
+            let target = solver.declare_bitvector(8, SourceLoc::unknown());
+            predicate = predicate.mk_and(&choice.mk_eq(&solver.translate_exp(&Exp::Var(target))));
+        }
+        assert_eq!(predicate.structural_bool(), None);
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 0);
+    }
+
+    #[test]
+    fn structural_bool_distinguishes_choice_targets() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        let [one, two, three] = [1, 2, 3].map(|v| Ast::mk_bv_u64(&ctx, 8, v));
+        let choice = solver.translate_exp(&Exp::Var(guard)).ite(&one, &two);
+        let mut both = choice.mk_eq(&one).mk_and(&two.mk_eq(&choice));
+        assert_eq!(both.structural_bool(), Some(false));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 6);
+
+        let distinct = Ast::mk_distinct(&ctx, [three.z3_ast, choice.z3_ast].into_iter());
+        assert_eq!(distinct.clone().structural_bool(), Some(true));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 3);
+
+        let mut same_target = distinct.mk_and(&choice.mk_eq(&one.mk_bvadd(&two)).mk_not());
+        assert_eq!(same_target.structural_bool(), Some(true));
+        assert_eq!(rewrite::choice::CHOICE_COMPARISONS.get(), 3);
+    }
+
+    #[test]
     fn interrupted_choice_fold_keeps_input_out_of_cache() {
         use crate::executor::program_control::{interrupted, stop_after_checks};
         configure_tastic(Tactic::Qfaufbv);

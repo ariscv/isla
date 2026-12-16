@@ -646,6 +646,8 @@ unsafe fn distribute_equality<'ctx>(
                 if memo.contains_key(&key) {
                     continue;
                 }
+                #[cfg(test)]
+                choice::CHOICE_COMPARISONS.set(choice::CHOICE_COMPARISONS.get() + 1);
                 let (guard, yes, no) = if let Some(app) = ite(left) {
                     let [guard, yes, no] = [0, 1, 2].map(|i| Z3_get_app_arg(z3, app, i));
                     (guard, (yes, right), (no, right))

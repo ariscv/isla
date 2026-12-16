@@ -1,5 +1,6 @@
 //! 在整个布尔残余中共享值臂的等式，避免原生化简逐条扫描同一选择子图。
 use super::*;
+use crate::smt::finite_domain::ground;
 use crate::smt::finite_domain::projection::{fold_bool, FoldOp};
 use crate::smt::witness_shadow::owned_ast;
 use ahash::AHashMap;
@@ -21,11 +22,14 @@ impl<'ctx> Ast<'ctx> {
     }
 
     unsafe fn fold_choice_equalities(&self) -> Option<Self> {
+        #[cfg(test)]
+        CHOICE_COMPARISONS.set(0);
         let ctx = self.ctx;
         let z3 = ctx.z3_ctx;
         let interruptible = crate::executor::program_control::active() || z3_timeout::partition_active();
-        // 输入和改写结果分别保活原始节点和新节点。等式表的键可以借用二者。
+        // 输入、改写结果和折叠后的具体值共同保活等式表键中的节点。
         let mut outputs = AHashMap::<Z3_ast, Option<Self>>::new();
+        let mut folded_targets = AHashMap::new();
         let mut equalities = AHashMap::new();
         let mut pending = vec![(self.z3_ast, false)];
         let mut args = Vec::new();
@@ -33,6 +37,22 @@ impl<'ctx> Ast<'ctx> {
             is_bitvector_numeral(z3, node) || is_enum_member_raw(z3, node) || Z3_get_bool_value(z3, node) != Z3_L_UNDEF
         };
         let ite = |node| application(z3, node).is_some_and(|(_, kind)| kind == decl_kind::ITE);
+        // 只把具体值分配到值臂。先折叠常量运算，让 1 + 2 与 3 共享等式；
+        // v = v + 0 等符号比较保留完整结构，交给原生化简。
+        let mut concrete_target = |node| {
+            if literal(node) {
+                return Some(node);
+            }
+            let (app, kind) = application(z3, node)?;
+            if kind == decl_kind::ITE || Z3_get_app_num_args(z3, app) == 0 {
+                return None;
+            }
+            folded_targets
+                .entry(node)
+                .or_insert_with(|| ground::fold_shallow(&owned_ast(ctx, node)))
+                .as_ref()
+                .map(|value| value.z3_ast)
+        };
         while let Some((node, ready)) = pending.pop() {
             if interruptible && z3_timeout::rewrite_stopped() {
                 return None;
@@ -60,11 +80,14 @@ impl<'ctx> Ast<'ctx> {
             }
             if matches!(kind, decl_kind::EQ | decl_kind::DISTINCT) && count == 2 {
                 let (left, right) = (args[0], args[1]);
-                // 另一侧可能在原生化简中才变成常量。统一向单侧选择分配等式，
-                // 使字面量和等价的计算式保留相同的守卫结构，避免两棵选择的笛卡尔积。
-                let (left_choice, right_choice) = (ite(left), ite(right));
-                if left_choice != right_choice {
-                    let (value, target) = if left_choice { (left, right) } else { (right, left) };
+                let comparison = if ite(left) {
+                    concrete_target(right).map(|target| (left, target))
+                } else if ite(right) {
+                    concrete_target(left).map(|target| (right, target))
+                } else {
+                    None
+                };
+                if let Some((value, target)) = comparison {
                     let eq = distribute_equality(
                         ctx,
                         value,
@@ -72,7 +95,7 @@ impl<'ctx> Ast<'ctx> {
                         &mut equalities,
                         z3_timeout::rewrite_stopped,
                         |leaf, target| {
-                            if leaf == target || (literal(leaf) && literal(target)) {
+                            if literal(leaf) {
                                 Ast::mk_bool(ctx, leaf == target)
                             } else {
                                 owned_ast(ctx, Z3_mk_eq(z3, leaf, target))
@@ -119,8 +142,6 @@ impl<'ctx> Ast<'ctx> {
             });
             outputs.insert(node, result);
         }
-        #[cfg(test)]
-        CHOICE_COMPARISONS.set(equalities.len());
         Some(outputs.remove(&self.z3_ast).flatten().unwrap_or_else(|| self.clone()))
     }
 }
