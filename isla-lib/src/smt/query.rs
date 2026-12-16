@@ -154,6 +154,16 @@ pub(super) enum QueryPurpose<'a> {
 }
 
 impl QueryPurpose<'_> {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::General | Self::EntryBranchFeasibility(_) | Self::PrefixGroupFeasibility => "general",
+            Self::ExitObligationGroup => "exit_obligations",
+            Self::RangeProof => "range_proof",
+            Self::BooleanProof => "boolean_proof",
+            Self::BranchFeasibility => "branch_feasibility",
+        }
+    }
+
     pub(super) fn requests_snapshot<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
         match self {
             Self::General
@@ -808,6 +818,32 @@ impl SatLoweringModel<'_> {
             Err(ModelPreparationError::Solver(error)) => Err(error),
         }
     }
+
+    fn record_verified_sat<B: BV>(
+        &self,
+        solver: &mut Solver<B>,
+        query: &QuerySolver,
+        complete: &[Z3_ast],
+        original_target: Option<&Ast>,
+    ) -> Result<bool, SmtError> {
+        solver.record_check_result_with(
+            &Sat,
+            || query.model(),
+            |model| {
+                if !unsafe { self.prepare(query.ctx, model)? } {
+                    return Ok(false);
+                }
+                let verified = witness_shadow::verify_complete_query(query.ctx, model, complete, original_target);
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                if let Some(error) = z3_timeout::verification_error() {
+                    return Err(error);
+                }
+                Ok(verified && z3_timeout::continue_probe()?)
+            },
+        )
+    }
 }
 
 /// 在正位置展开同类连接词，保持原顺序并避免重复遍历共享子式。
@@ -1110,6 +1146,23 @@ impl<'ctx> QuerySolver<'ctx> {
         let query = Self { ctx, z3_solver, independent: true, lowering: None, sat_model: None };
         rewrite::narrow::assert_all(ctx, z3_solver, assertions);
         query
+    }
+
+    pub(super) fn record_complete_sat<B: BV>(
+        &self,
+        solver: &mut Solver<B>,
+        assumptions: &[Z3_ast],
+        derived: &[Ast],
+        original_target: Option<&Ast>,
+    ) -> Result<(), SmtError> {
+        let (mut complete, _) = solver.region_query_complete(assumptions, None);
+        complete.extend(derived.iter().map(|ast| ast.z3_ast));
+        let model = self.sat_model.as_ref().expect("完整降低查询必须保留模型恢复信息");
+        assert!(
+            model.record_verified_sat(solver, self, &complete, original_target)?,
+            "完整查询的求解模型未通过原式验真"
+        );
+        Ok(())
     }
 
     pub(super) fn record_result<B: BV>(&self, solver: &mut Solver<B>, result: &SmtResult) -> Result<(), SmtError> {
@@ -1415,26 +1468,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         // Context 自带的预算优先。试片和完整检查使用同一个查询截止时间。
         if self.ctx.config.rlimit.is_none() && self.ctx.config.native_timeout.is_none() {
-            let verify = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
-                solver.record_check_result_with(
-                    &Sat,
-                    || query.model(),
-                    |model| unsafe {
-                        if !sat_model.prepare(query.ctx, model)? {
-                            return Ok(false);
-                        }
-                        let verified =
-                            witness_shadow::verify_complete_query(query.ctx, model, &complete, original_target);
-                        if stopping() {
-                            return Err(SmtError::ProgramStopped);
-                        }
-                        if let Some(error) = z3_timeout::verification_error() {
-                            return Err(error);
-                        }
-                        Ok(verified && z3_timeout::continue_probe()?)
-                    },
-                )
-            };
             let verified_slice = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
                 let result = query.check_probe(SmtOperation::CheckSat, info, &[])?;
                 if stopping() {
@@ -1443,7 +1476,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if result != Z3_L_TRUE {
                     return Ok(false);
                 }
-                verify(solver, query)
+                sat_model.record_verified_sat(solver, query, &complete, original_target)
             };
             // 相同位域的自由输入先试取相等的值。附加等式仅存在于独立试片内。
             let (fields, comparisons) = unsafe { field_slice::equalities(self.ctx, &complete)? };
@@ -1736,7 +1769,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         return Ok(Some(FlatQuery::ProvenUnsat));
                     }
                     bitwuzla::Outcome::Exact(Z3_L_TRUE) => {
-                        if verify(self, &query)? {
+                        if sat_model.record_verified_sat(self, &query, &complete, original_target)? {
                             return Ok(Some(FlatQuery::VerifiedSat));
                         }
                     }
