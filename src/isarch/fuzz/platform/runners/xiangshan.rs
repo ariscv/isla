@@ -118,7 +118,7 @@ mod tests {
     fn run_limits_come_from_harness_and_allow_cli_overrides() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml");
         let mut config = PlatformConfig::load(&path, None).unwrap().unwrap();
-        assert_eq!(config.harness["max_cycles"].as_integer(), Some(100_000));
+        assert_eq!(config.harness["max_cycles"].as_integer(), Some(25_000));
         assert_eq!(config.harness["timeout_seconds"].as_integer(), Some(120));
         config.harness["max_cycles"] = 240_000.into();
         config.harness["timeout_seconds"] = 701.into();

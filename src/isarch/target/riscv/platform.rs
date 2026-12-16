@@ -2,10 +2,16 @@
 use super::pma::{self, PmaRegionConfig, PmaSize};
 use super::{page_table_config, pmp, PageTableConfig, PmpConfig, RISCV};
 use isla_lib::bitvector::BV;
-use isla_lib::ir::{IRTypeInfo, Name, SharedState, Symtab, Val};
+use isla_lib::ir::{
+    label_instrs, unlabel_instrs, Def, Exp, IRTypeInfo, Instr,
+    LabeledInstr::{Labeled, Unlabeled},
+    Loc, Name, Op, SharedState, Symtab, Val, RETURN,
+};
 use isla_lib::register::RegisterBindings;
 use isla_lib::smt::{Solver, Sym};
-use std::collections::HashMap;
+use isla_lib::source_loc::SourceLoc;
+use isla_lib::zencode;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct RiscvPlatformConfig {
@@ -106,4 +112,72 @@ impl RiscvPlatformConfig {
         }
         Ok(())
     }
+}
+
+/// 在 IR `hartSupports` 函数入口按扩展枚举覆写布尔返回值（用于关闭或切换 IR 编译期已折叠为常量的扩展）。
+pub(super) fn override_hart_supports<B: BV>(
+    symtab: &Symtab,
+    arch: &mut [Def<Name, B>],
+    overrides: &[(bool, &[&str])],
+) -> Result<(), String> {
+    if overrides.iter().all(|(_, names)| names.is_empty()) {
+        return Ok(());
+    }
+    let hart = symtab.get("zhartSupports").ok_or("RISC-V 模型缺少 hartSupports")?;
+    let (arg, body) = arch
+        .iter_mut()
+        .find_map(|def| match def {
+            Def::Fn(name, args, body) if *name == hart && args.len() == 1 => Some((args[0], body)),
+            _ => None,
+        })
+        .ok_or("RISC-V 模型缺少单参数 hartSupports 函数体")?;
+    let mut instructions = label_instrs(std::mem::take(body));
+    let mut prefix = Vec::new();
+    let info = SourceLoc::command_line();
+    for &(enabled, names) in overrides {
+        if names.is_empty() {
+            continue;
+        }
+        let mut tests = Vec::with_capacity(names.len());
+        for name in names {
+            let member = symtab
+                .get(&zencode::encode(&format!("Ext_{name}")))
+                .ok_or_else(|| format!("RISC-V 模型缺少 Ext_{name}"))?;
+            tests.push(Exp::Call(Op::Eq, vec![Exp::Id(arg), Exp::Id(member)]));
+        }
+        let matches = tests.into_iter().reduce(|a, b| Exp::Call(Op::Or, vec![a, b])).unwrap();
+        let label = instructions.len();
+        prefix.push(Unlabeled(Instr::Jump(matches, label, info)));
+        instructions.push(Labeled(label, Instr::Copy(Loc::Id(RETURN), Exp::Bool(enabled), info)));
+        instructions.push(Unlabeled(Instr::End));
+    }
+    prefix.extend(instructions);
+    *body = unlabel_instrs(prefix);
+    Ok(())
+}
+
+/// 按 `[platform.harness].disabled_extensions` 在 `hartSupports` 入口关闭未实现扩展。
+pub fn configure_disabled_extensions<B: BV>(
+    merged: &toml::Value,
+    symtab: &Symtab,
+    arch: &mut [Def<Name, B>],
+) -> Result<(), String> {
+    let Some(value) = merged.get("platform").and_then(|p| p.get("harness")).and_then(|h| h.get("disabled_extensions"))
+    else {
+        return Ok(());
+    };
+    let entries = value.as_array().ok_or("[platform.harness].disabled_extensions 必须为扩展名字符串数组")?;
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut names = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or("[platform.harness].disabled_extensions 成员必须为非空扩展名字符串")?;
+        if !seen.insert(name) {
+            return Err(format!("[platform.harness].disabled_extensions 存在重复扩展 {name}"));
+        }
+        names.push(name);
+    }
+    override_hart_supports(symtab, arch, &[(false, &names)])
 }

@@ -729,6 +729,11 @@ fn isla_main() -> i32 {
         return 1;
     }
 
+    if let Err(error) = isarch::target::riscv::configure_disabled_extensions(&merged_config, &symtab, &mut arch) {
+        eprintln!("{error}");
+        return 1;
+    }
+
     if let Err(error) = isarch::target::riscv::cva6::configure(&merged_config, &symtab, &mut arch, &mut isa_config) {
         eprintln!("{error}");
         return 1;
