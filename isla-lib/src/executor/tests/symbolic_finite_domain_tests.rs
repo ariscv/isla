@@ -180,6 +180,59 @@ fn symbolic_finite_domain_unknown_reports_error_and_does_not_certify() {
 }
 
 #[test]
+fn local_scalar_retry_keeps_the_remaining_candidates_when_merging_is_off() {
+    use crate::config::MergeMode;
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(64, info());
+    four_lengths(&mut solver, symbol);
+    let shared = empty_shared_state();
+    let state = TaskState::new();
+    let frame = make_frame(vec![
+        Instr::Jump(super::region_merge_tests::input(0), 2, info()),
+        Instr::Goto(3),
+        Instr::Goto(3),
+        Instr::End,
+    ]);
+    let region = region_merge::region(&frame, &shared, shared.effect_summaries(), false).unwrap();
+    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, info());
+    let root = solver.start_transaction();
+    let owner = solver.new_logical_arm(None);
+    let mut arm = region_engine::branch_arm(&base, 2, Formula::Bool(true), owner);
+    assert_eq!(region_merge::policy(&arm, &state, info()), MergeMode::Off);
+    let queue = Worker::new_lifo();
+    solver.with_logical_arm(owner, |solver| {
+        solver.with_deferred_region_queries(|solver| {
+            let result = symbolic_length::fork_symbolic_value(
+                RetryOperandKind::Scalar,
+                symbol,
+                Some(crate::smt::OperandBounds::Established(0..=8)),
+                Some((0, PathTimeout::unlimited())),
+                &[Val::Symbolic(symbol)],
+                info(),
+                TaskId::fresh(),
+                &mut Fraction::one(),
+                None,
+                &SingleForkSink { queue: &queue },
+                &mut arm,
+                &state,
+                solver,
+                &shared,
+            );
+            assert!(matches!(result, Ok(symbolic_length::ValueRetry::Forked)));
+        });
+    });
+    let [selected, other] = arm.region_arrivals.as_slice() else { panic!("局部拆分必须产生两个片段") };
+    assert_eq!(selected.retry_remainder, None);
+    assert_eq!(
+        other.retry_remainder.as_deref(),
+        Some(&(symbol, info(), vec![smtlib::bits64(2, 64), smtlib::bits64(4, 64), smtlib::bits64(8, 64),]))
+    );
+    solver.rollback_transaction(root);
+}
+
+#[test]
 fn symbolic_finite_domain_region_preserves_retry_and_rollback() {
     if run_in_diagnostics_process(concat!(
         module_path!(),

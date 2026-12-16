@@ -1998,6 +1998,10 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     }
                 }
                 let part_tx = solver.start_transaction_with_guard(Some(guard));
+                if let Some(bound) = fragment.retry_remainder.take() {
+                    let (sym, site, values) = *bound;
+                    solver.set_operand_bound(sym, site, values);
+                }
                 if loop_control::resumes_loop_body(&fragment) {
                     solver.mark_refutation_start();
                 }
@@ -2086,7 +2090,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     target: usize,
     fallthrough: usize,
     arm_task_entry: Option<(Option<region_arm::ThreadSlot<'_>>, crate::smt::ArmEntry<B>)>,
-    consumer: Option<ConsumerRetry>,
+    consumer: Option<ConsumerRetry<'_>>,
     exit_slices: &mut [LoopExitSlice],
     region: Arc<Region>,
     depth: usize,
@@ -3300,7 +3304,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 /// 候选重试从当前操作数快照开始。只有真实 Jump 使用控制流的公共后支配点。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
-    retry: ConsumerRetry,
+    retry: ConsumerRetry<'_>,
     info: SourceLoc,
     tid: usize,
     task_id: TaskId,

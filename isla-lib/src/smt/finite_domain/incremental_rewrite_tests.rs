@@ -191,6 +191,43 @@ fn shared_overlay_substitute_reuses_indexed_subgraph_with_zero_shared_growth() {
 }
 
 #[test]
+fn shared_overlay_reuses_raw_terms_even_when_their_truth_was_folded() {
+    use crate::executor::program_control::CheckScope;
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [x, y] = std::array::from_fn(|_| {
+        let sym = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        solver.translate_exp(&Var(sym))
+    });
+    let on = Ast::mk_bool(&ctx, true);
+    let off = Ast::mk_bool(&ctx, false);
+    let left = x.mk_not();
+    let right = x.mk_or(&y);
+    let root = left.mk_and(&right);
+    let from = [x.z3_ast, y.z3_ast];
+    let mut deps = rewrites::InputDependencies::new(from.into_iter().enumerate());
+    let mut shared = rewrites::SubgraphRewrites::new(&ctx);
+    let scope = CheckScope::enter(true);
+    let pairs = [(x.z3_ast, off.z3_ast), (y.z3_ast, on.z3_ast)];
+    assert_eq!(shared.substitute(&left, &pairs[..1], &mut deps, true).unwrap().1, Some(true));
+    assert_eq!(shared.substitute(&right, &pairs, &mut deps, true).unwrap().1, Some(true));
+    // 同一组代入项还可有不折叠的其它节点，不能只查询先找到的表。
+    shared.substitute(&x.mk_and(&y), &pairs, &mut deps, false).unwrap();
+    let retained = shared.retained_ast_count();
+    for (value, rebuilds) in [(&off, 1), (&on, 3)] {
+        let to = [value.z3_ast, on.z3_ast];
+        let expected = root.substitute_many(&from, &to).unwrap();
+        let replacements = [(from[0], to[0]), (from[1], to[1])];
+        SUBGRAPH_REBUILDS.set(0);
+        let actual = root.substitute_many_with_shared(&from, &to, &replacements, &deps, &shared).unwrap();
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        assert_eq!(SUBGRAPH_REBUILDS.get(), rebuilds);
+        assert_eq!(shared.retained_ast_count(), retained);
+    }
+    drop(scope);
+}
+
+#[test]
 fn ast_as_app_unchecked_matches_z3_to_app_for_apps() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -1718,6 +1755,46 @@ fn subgraph_substitution_borrows_proof_roots_and_shared_children() {
     }
     assert_eq!(rebuilt, [2, 1, 2]);
     assert_eq!(retained, [4, 5, 5]);
+}
+
+#[test]
+fn joint_rewrites_release_excess_nodes_at_the_next_candidate() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let x = solver.translate_exp(&Var(x));
+    let y = solver.translate_exp(&Var(y));
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let sum = x.mk_bvadd(&one).mk_bvadd(&y).mk_bvadd(&two);
+    let roots = [sum.mk_eq(&one), sum.mk_eq(&two)];
+    let mut deps = rewrites::InputDependencies::with_root_lifetime(
+        [(0, x.z3_ast), (1, y.z3_ast)].into_iter(),
+        rewrites::RootLifetime::OutlivesCache,
+    );
+    let mut cache = rewrites::SubgraphRewrites::new(&ctx);
+    cache.set_remaining_budget(3);
+    let mut kept = Vec::new();
+    for (left, right) in [(&one, &two), (&two, &one)] {
+        let pairs = [(x.z3_ast, left.z3_ast), (y.z3_ast, right.z3_ast)];
+        cache.begin_candidate(pairs.len());
+        assert_eq!(cache.retained_ast_count(), 0);
+        SUBGRAPH_REBUILDS.set(0);
+        for root in &roots {
+            let (actual, _) = cache.substitute(root, &pairs, &mut deps, true).unwrap();
+            kept.push(actual);
+        }
+        assert_eq!(SUBGRAPH_REBUILDS.get(), 5, "两条断言共享三层加法");
+    }
+    drop(cache);
+    for (i, (left, right)) in [(&one, &two), (&two, &one)].into_iter().enumerate() {
+        for (j, root) in roots.iter().enumerate() {
+            let expected = root.substitute_many(&[x.z3_ast, y.z3_ast], &[left.z3_ast, right.z3_ast]).unwrap();
+            assert_eq!(kept[2 * i + j].z3_ast, expected.z3_ast);
+        }
+    }
 }
 
 #[test]

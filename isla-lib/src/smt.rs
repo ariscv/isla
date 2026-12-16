@@ -5178,10 +5178,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             None
         };
-        let sat_query = if matches!(
-            purpose,
-            query::QueryPurpose::EntryBranchFeasibility(_) | query::QueryPurpose::ExitObligationGroup
-        ) {
+        let sat_query = if !flat
+            && matches!(
+                purpose,
+                query::QueryPurpose::EntryBranchFeasibility(_) | query::QueryPurpose::ExitObligationGroup
+            ) {
             match self.sat_lowering_query(Some(&ast), &assumptions) {
                 Ok(query) => query,
                 Err(error) => return Error(error),

@@ -2,11 +2,13 @@
 mod aligned;
 pub(super) use aligned::alignment;
 mod ffi;
+mod replay;
 use self::ffi::*;
 use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
 use crate::source_loc::SourceLoc;
 use crate::timeout::SmtOperation;
 use ahash::AHashMap;
+use replay::Op;
 use std::ffi::CStr;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +20,7 @@ use z3_sys::*;
 thread_local! {
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_RACE: std::cell::Cell<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_START_SEARCH: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_AFTER_PROBE: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
 }
@@ -28,6 +31,7 @@ struct Session {
     solver: *mut ffi::Solver,
     interrupt: Arc<Interrupt>,
     translated: Translation,
+    replay: Option<Box<replay::Dag>>,
 }
 
 #[derive(Clone, Default)]
@@ -122,7 +126,8 @@ pub(super) unsafe fn check(
         .chain(assumptions.iter().copied());
     if let Some(trial) = &query.trial {
         let stable = trial.stable.iter().map(|term| term.z3_ast);
-        let Some((prefix, permanent)) = Prefix::prepare(query, trial.cache.take(), stable, roots.collect(), interrupt)
+        let Some((prefix, permanent)) =
+            Prefix::prepare(query, trial.cache.take(), stable, &roots.collect::<Vec<_>>(), interrupt)
         else {
             return Z3_L_UNDEF;
         };
@@ -174,34 +179,92 @@ pub(super) unsafe fn compete<'ctx, T>(
     let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
     let roots: Vec<_> =
         (0..Z3_ast_vector_size(z3, assertions.1)).map(|i| Z3_ast_vector_get(z3, assertions.1, i)).collect();
-    let Some((mut prefix, permanent)) = Prefix::prepare(query, cache.take(), stable.iter().copied(), roots, interrupt)
+    let Some((mut prefix, permanent)) = Prefix::prepare(query, cache.take(), stable.iter().copied(), &roots, interrupt)
     else {
         return Ok(Outcome::Exact(Z3_L_UNDEF));
     };
-    let session = &mut prefix.session;
+    // 增量作用域会把公共断言和目标分开预处理。大查询借用空闲额度，另用独立会话
+    // 一次断言原式的完整合取。两者使用相同的截止时间，均不得加入试片等式。
+    // 只有作用域两侧都贡献了子图时，整式预处理才有机会利用额外的跨层关系。
+    let nodes = prefix.session.translated.terms.len();
+    let permit = (nodes >= super::query::MIN_DAG_NODES && (1..nodes).contains(&permanent.terms.len()))
+        .then(|| super::query::HEAVY_QUERIES.try_acquire())
+        .flatten();
+    enum Job<'a> {
+        Incremental(Search<'a>),
+        Whole(replay::Whole<'a>),
+    }
     let checks = program_control::checks_enabled();
-    let search = Search(&mut session.solver);
+    let searches =
+        std::iter::once(Job::Incremental(Search(&mut prefix.session.solver))).chain(permit.as_ref().map(|_| {
+            Job::Whole(replay::Whole {
+                dag: prefix.session.replay.as_deref().unwrap(),
+                roots: &roots,
+                seed: query.seed,
+                interrupt: Interrupt { until: Some(until), cancel: Some(cancel.clone()) },
+            })
+        }));
     #[cfg(test)]
-    let start_search = TEST_START_SEARCH.take();
-    let (probe, result, finished) = std::thread::scope(|scope| {
+    let mut start_search = TEST_START_SEARCH.take();
+    let (probe, (whole, result, finished)) = std::thread::scope(|scope| {
         let done = Arc::new(AtomicBool::new(false));
-        let signal = done.clone();
-        let interrupt_probe = z3_timeout::probe_interrupt();
-        let worker = scope.spawn(move || {
-            let _checks = program_control::CheckScope::enter(checks);
+        let mut workers = Vec::new();
+        #[cfg(test)]
+        let mut gates = [None, None];
+        #[cfg(test)]
+        let mut signals = [None, None];
+        #[cfg(test)]
+        if let Some((blocked, notify, gate)) = TEST_RACE.take() {
+            assert!(permit.is_some());
+            gates[blocked] = Some(gate);
+            signals[1 - blocked] = Some(notify);
+        }
+        for search in searches {
+            let signal = done.clone();
+            let stop_peer = cancel.clone();
+            let interrupt_probe = z3_timeout::probe_interrupt();
             #[cfg(test)]
-            if let Some(start_search) = start_search {
-                start_search.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            }
-            z3_timeout::count_native_check();
-            let result = search.solve();
-            let finished = Instant::now();
-            if matches!(result, BITWUZLA_SAT | BITWUZLA_UNSAT) && finished < until {
-                signal.store(true, Ordering::Release);
-                interrupt_probe();
-            }
-            (result, finished)
-        });
+            let start_search = start_search.take();
+            #[cfg(test)]
+            let (gate, notify) = (gates[workers.len()].take(), signals[workers.len()].take());
+            workers.push(scope.spawn(move || {
+                let _checks = program_control::CheckScope::enter(checks);
+                #[cfg(test)]
+                if let Some(start_search) = start_search {
+                    start_search.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                }
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    gate.recv().unwrap();
+                }
+                let (result, whole) = match search {
+                    Job::Incremental(search) => {
+                        z3_timeout::count_native_check();
+                        (search.solve(), None)
+                    }
+                    Job::Whole(input) => {
+                        let Some(session) = input.prepare() else {
+                            return (None, BITWUZLA_UNKNOWN, Instant::now());
+                        };
+                        z3_timeout::count_native_check();
+                        (bitwuzla_check_sat(session.0.solver), Some(session))
+                    }
+                };
+                let finished = Instant::now();
+                if matches!(result, BITWUZLA_SAT | BITWUZLA_UNSAT)
+                    && finished < until
+                    && !signal.swap(true, Ordering::AcqRel)
+                {
+                    stop_peer.store(true, Ordering::Release);
+                    interrupt_probe();
+                    #[cfg(test)]
+                    if let Some(notify) = notify {
+                        notify.send(()).unwrap();
+                    }
+                }
+                (whole, result, finished)
+            }));
+        }
         // 提前返回、异常展开和正常完成都必须在离开作用域之前撤销另一侧。
         struct Reset(Arc<AtomicBool>);
         impl Drop for Reset {
@@ -220,11 +283,22 @@ pub(super) unsafe fn compete<'ctx, T>(
         if !matches!(probe, Ok(None)) {
             reset.0.store(true, Ordering::Relaxed);
         }
-        let (result, finished) = worker.join().expect("Bitwuzla 整式查询线程异常退出");
-        (probe, result, finished)
+        // 取消的会话可能先返回 UNKNOWN。只从实际得到结论的会话恢复模型。
+        let winner = workers
+            .into_iter()
+            .enumerate()
+            .map(|(index, worker)| {
+                let answer = worker.join().expect("Bitwuzla 整式查询线程异常退出");
+                if index == 0 || answer.0.is_some() {
+                    let finished = answer.2;
+                    z3_timeout::record_path_smt_call(SmtOperation::CheckSat, info, finished - start, finished >= until);
+                }
+                answer
+            })
+            .min_by_key(|(_, result, finished)| (*result == BITWUZLA_UNKNOWN, *finished))
+            .unwrap();
+        (probe, winner)
     });
-    // 归入发起查询的路径；只计至原生搜索结束，避免把等待另一侧的时间算入检查。
-    z3_timeout::record_path_smt_call(SmtOperation::CheckSat, info, finished - start, finished >= until);
     if program_control::stopping() {
         return Err(SmtError::ProgramStopped);
     }
@@ -235,8 +309,9 @@ pub(super) unsafe fn compete<'ctx, T>(
         Err(error) => return Err(error),
     }
     // 已经 join，撤销标记只用于中止未完成的搜索。
+    let session = whole.as_ref().map_or(&prefix.session, |completed| &completed.0);
     let answer = finish(query, session, result, &Interrupt { until: Some(until), cancel: None });
-    if answer != Z3_L_UNDEF {
+    if whole.is_none() && answer != Z3_L_UNDEF {
         *cache = prefix.retract(permanent);
     }
     Ok(Outcome::Exact(answer))
@@ -247,7 +322,7 @@ impl<'ctx> Prefix<'ctx> {
         query: &sat::Lowering<'ctx>,
         cache: Option<Self>,
         stable: impl Iterator<Item = Z3_ast>,
-        roots: Vec<Z3_ast>,
+        roots: &[Z3_ast],
         interrupt: Interrupt,
     ) -> Option<(Self, Translation)> {
         let z3 = query.ctx.z3_ctx;
@@ -263,7 +338,12 @@ impl<'ctx> Prefix<'ctx> {
                 old
             }
             None => {
-                Prefix { session: Session::new(query.seed, interrupt), roots: Vec::new(), seed: query.seed, retired: 0 }
+                let mut session = Session::new(query.seed, interrupt);
+                // 试片不会启动整式竞速，不必记录重放数据。
+                if query.trial.is_none() {
+                    session.replay = Some(Box::default());
+                }
+                Prefix { session, roots: Vec::new(), seed: query.seed, retired: 0 }
             }
         };
         let session = &mut prefix.session;
@@ -275,7 +355,7 @@ impl<'ctx> Prefix<'ctx> {
         prefix.roots.extend(added.map(|term| witness_shadow::owned_ast(query.ctx, term)));
         let permanent = session.translated.clone();
         bitwuzla_push(session.solver, 1);
-        if !session.assert_roots(z3, roots.into_iter().filter(|term| !base.contains(term))) {
+        if !session.assert_roots(z3, roots.iter().copied().filter(|term| !base.contains(term))) {
             return None;
         }
         Some((prefix, permanent))
@@ -289,6 +369,9 @@ impl<'ctx> Prefix<'ctx> {
             return None;
         }
         bitwuzla_pop(session.solver, 1);
+        if let Some(dag) = &mut session.replay {
+            dag.retract(&permanent);
+        }
         session.translated = permanent;
         Some(self)
     }
@@ -305,7 +388,14 @@ impl Session {
             bitwuzla_set_option(options, BITWUZLA_OPT_SEED, u64::from(seed));
         }
         let solver = bitwuzla_new(tm, options);
-        Session { tm, options, solver, interrupt: interrupt.register(solver), translated: Translation::default() }
+        Session {
+            tm,
+            options,
+            solver,
+            interrupt: interrupt.register(solver),
+            translated: Translation::default(),
+            replay: None,
+        }
     }
 
     unsafe fn assert_roots(&mut self, z3: Z3_context, roots: impl Iterator<Item = Z3_ast>) -> bool {
@@ -331,9 +421,17 @@ impl Session {
                 }
                 args.clear();
                 for i in 0..arity {
-                    args.push(self.translated.terms[&Z3_get_app_arg(z3, app, i)]);
+                    let arg = Z3_get_app_arg(z3, app, i);
+                    args.push(self.translated.terms[&arg]);
+                    if let Some(dag) = &mut self.replay {
+                        dag.args.push(arg);
+                    }
                 }
-                let term = self.translate(z3, node, Z3_get_app_decl(z3, app), kind, &mut args);
+                let op = self.read_op(z3, node, Z3_get_app_decl(z3, app), kind);
+                let term = self.translate(node, &op, &mut args);
+                if let Some(dag) = &mut self.replay {
+                    dag.steps.push((node, op, dag.args.len()));
+                }
                 if kind == decl_kind::ULEQ {
                     self.translated.bounds.push(node);
                 }
@@ -391,27 +489,6 @@ impl Drop for ModelTerm {
 }
 
 impl Session {
-    unsafe fn sort(&mut self, z3: Z3_context, sort: Z3_sort) -> Sort {
-        if let Some(&value) = self.translated.sorts.get(&sort) {
-            return value;
-        }
-        let value = match Z3_get_sort_kind(z3, sort) {
-            SortKind::Bool => bitwuzla_mk_bool_sort(self.tm),
-            SortKind::BV => bitwuzla_mk_bv_sort(self.tm, Z3_get_bv_sort_size(z3, sort).into()),
-            SortKind::Array => {
-                assert_eq!(rewrite::Z3_get_array_arity(z3, sort), 1, "Bitwuzla 仅支持一维数组");
-                bitwuzla_mk_array_sort(
-                    self.tm,
-                    self.sort(z3, Z3_get_array_sort_domain(z3, sort)),
-                    self.sort(z3, Z3_get_array_sort_range(z3, sort)),
-                )
-            }
-            other => panic!("Bitwuzla 收到未降低的排序 {other:?}"),
-        };
-        self.translated.sorts.insert(sort, value);
-        value
-    }
-
     unsafe fn value<'ctx>(&self, ctx: &'ctx Context, node: Z3_ast) -> Ast<'ctx> {
         let z3 = ctx.z3_ctx;
         let sort = Z3_get_sort(z3, node);
@@ -453,14 +530,34 @@ impl Session {
         value
     }
 
-    unsafe fn translate(
-        &mut self,
-        z3: Z3_context,
-        node: Z3_ast,
-        decl: Z3_func_decl,
-        kind: u32,
-        args: &mut Vec<Term>,
-    ) -> Term {
+    unsafe fn translate(&mut self, node: Z3_ast, op: &Op, args: &mut Vec<Term>) -> Term {
+        let tm = self.tm;
+        match *op {
+            Op::Small(sort, value) => bitwuzla_mk_bv_value_uint64(tm, self.translated.sorts[&sort], value),
+            Op::Wide(sort, ref digits) => bitwuzla_mk_bv_value(tm, self.translated.sorts[&sort], digits.as_ptr(), 10),
+            Op::ConstArray(sort) => bitwuzla_mk_const_array(tm, self.translated.sorts[&sort], args[0]),
+            Op::Symbol(decl, range, ref domain) => {
+                self.translated.applications.push(node);
+                let symbol = *self.translated.functions.entry(decl).or_insert_with(|| {
+                    let mut sort = self.translated.sorts[&range];
+                    if !domain.is_empty() {
+                        let inputs: Vec<_> = domain.iter().map(|ty| self.translated.sorts[ty]).collect();
+                        sort = bitwuzla_mk_fun_sort(tm, inputs.len() as u64, inputs.as_ptr(), sort);
+                    }
+                    // 声明身份由指针区分，整数符号、同名重载和新鲜常量均不依赖打印名。
+                    bitwuzla_mk_const(tm, sort, ptr::null())
+                });
+                if args.is_empty() {
+                    return symbol;
+                }
+                args.insert(0, symbol);
+                self.builtin(decl_kind::UNINTERPRETED, [0, 0], args)
+            }
+            Op::Builtin(kind, indices) => self.builtin(kind, indices, args),
+        }
+    }
+
+    unsafe fn builtin(&self, kind: u32, indices: [u32; 2], args: &[Term]) -> Term {
         let tm = self.tm;
         let op = |kind, args: &[Term], indices: &[u64]| {
             bitwuzla_mk_term_indexed(
@@ -472,49 +569,14 @@ impl Session {
                 indices.as_ptr(),
             )
         };
-        let index = |i| u64::try_from(Z3_get_decl_int_parameter(z3, decl, i)).unwrap();
+        let index = |i: usize| u64::from(indices[i]);
         let bit = |value| bitwuzla_mk_bv_value_uint64(tm, bitwuzla_mk_bv_sort(tm, 1), value);
         let target = match kind {
             decl_kind::TRUE => return bitwuzla_mk_true(tm),
             decl_kind::FALSE => return bitwuzla_mk_false(tm),
             decl_kind::BIT0 => return bit(0),
             decl_kind::BIT1 => return bit(1),
-            decl_kind::BNUM => {
-                let source = Z3_get_sort(z3, node);
-                let sort = self.sort(z3, source);
-                if Z3_get_bv_sort_size(z3, source) <= 64 {
-                    let mut value = 0;
-                    assert!(Z3_get_numeral_uint64(z3, node, &mut value), "至多 64 位的位向量字面量必须能转换为 u64");
-                    return bitwuzla_mk_bv_value_uint64(tm, sort, value);
-                }
-                return bitwuzla_mk_bv_value(tm, sort, Z3_get_numeral_string(z3, node), 10);
-            }
-            decl_kind::CONST_ARRAY => {
-                return bitwuzla_mk_const_array(tm, self.sort(z3, Z3_get_sort(z3, node)), args[0])
-            }
-            decl_kind::UNINTERPRETED => {
-                self.translated.applications.push(node);
-                let symbol = if let Some(&term) = self.translated.functions.get(&decl) {
-                    term
-                } else {
-                    let mut sort = self.sort(z3, Z3_get_sort(z3, node));
-                    if !args.is_empty() {
-                        let domain: Vec<_> = (0..Z3_get_domain_size(z3, decl))
-                            .map(|i| self.sort(z3, Z3_get_domain(z3, decl, i)))
-                            .collect();
-                        sort = bitwuzla_mk_fun_sort(tm, domain.len() as u64, domain.as_ptr(), sort);
-                    }
-                    // 声明身份由指针区分，整数符号、同名重载和新鲜常量均不依赖打印名。
-                    let term = bitwuzla_mk_const(tm, sort, ptr::null());
-                    self.translated.functions.insert(decl, term);
-                    term
-                };
-                if args.is_empty() {
-                    return symbol;
-                }
-                args.insert(0, symbol);
-                BITWUZLA_KIND_APPLY
-            }
+            decl_kind::UNINTERPRETED => BITWUZLA_KIND_APPLY,
             decl_kind::AND => BITWUZLA_KIND_AND,
             decl_kind::OR => BITWUZLA_KIND_OR,
             decl_kind::XOR | decl_kind::XOR3 => BITWUZLA_KIND_XOR,
@@ -584,7 +646,7 @@ impl Session {
             }
             decl_kind::BSMUL_NO_OVFL | decl_kind::BSMUL_NO_UDFL => {
                 // 有符号上溢和下溢是两个独立谓词。在双倍位宽下分别与上下界比较。
-                let width = u64::from(Z3_get_bv_sort_size(z3, Z3_get_domain(z3, decl, 0)));
+                let width = index(0);
                 let extend = |arg| op(BITWUZLA_KIND_BV_SIGN_EXTEND, &[arg], &[width]);
                 let product = op(BITWUZLA_KIND_BV_MUL, &[extend(args[0]), extend(args[1])], &[]);
                 let min = bitwuzla_mk_bv_min_signed(tm, bitwuzla_mk_bv_sort(tm, width));
@@ -594,7 +656,7 @@ impl Session {
                     op(BITWUZLA_KIND_BV_SGE, &[product, extend(min)], &[])
                 };
             }
-            _ => panic!("Bitwuzla 不支持 Z3 算子 {kind}，声明 {:?}", CStr::from_ptr(Z3_func_decl_to_string(z3, decl))),
+            _ => panic!("Bitwuzla 不支持 Z3 算子 {kind}"),
         };
         if args.len() <= 1 && matches!(kind, decl_kind::AND | decl_kind::OR | decl_kind::XOR) {
             return args.first().copied().unwrap_or_else(|| {
@@ -630,7 +692,7 @@ fn bitwuzla_prefix_isolates_callback_deadlines_and_cancellation() {
             let until = Some(Instant::now() + Duration::from_secs(seconds));
             let interrupt = Interrupt { until, cancel: Some(flag.clone()) };
             let (prefix, permanent) =
-                Prefix::prepare(&query, cache.take(), [root.z3_ast].into_iter(), vec![root.z3_ast], interrupt).unwrap();
+                Prefix::prepare(&query, cache.take(), [root.z3_ast].into_iter(), &[root.z3_ast], interrupt).unwrap();
             let state = bitwuzla_get_termination_callback_state(prefix.session.solver);
             assert_ne!(previous, state);
             assert_eq!((*state.cast::<Interrupt>()).until, until);

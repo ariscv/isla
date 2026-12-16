@@ -180,9 +180,10 @@ impl QueryPurpose<'_> {
         match self {
             Self::General | Self::BranchFeasibility => Some(FlatQueryMode::AllowSlices),
             Self::BooleanProof if snapshot_requested => Some(FlatQueryMode::AllowSlices),
-            // 活动臂或缓冲前提达到规模门槛时，范围证明和小型布尔目标都直接降低整式，
-            // 避免在大型增量前缀上逐轮释放旧见证的赋值锁。
-            Self::BooleanProof | Self::RangeProof
+            // 范围反例和入口分支的代价也来自已发布前缀和目标本身。由 flat_query 按完整 DAG
+            // 判断规模和可降低性，避免在大前缀上逐轮释放旧见证的赋值锁。
+            Self::RangeProof | Self::EntryBranchFeasibility(_) => Some(FlatQueryMode::Complete),
+            Self::BooleanProof
                 if solver.transaction_depth() > 0
                     && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
                     && !solver.incremental_checks
@@ -3080,6 +3081,94 @@ pub(super) mod tests {
             assert_eq!(lowering.reason.get(), "timeout");
             assert!(lowering.model.borrow().is_none());
             assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_whole_query_can_finish_before_incremental_search() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_whole_query_can_finish_before_incremental_search") {
+            return;
+        }
+        check_bitwuzla_race(0);
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_incremental_search_cancels_whole_translation() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_incremental_search_cancels_whole_translation") {
+            return;
+        }
+        check_bitwuzla_race(1);
+    }
+
+    #[cfg(has_bitwuzla)]
+    fn check_bitwuzla_race(blocked: usize) {
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        z3_timeout::enable_native_check_count();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let mut premises: Vec<_> = (0..MIN_DAG_NODES)
+            .map(|i| {
+                let input = solver.declare_bitvector(32, info);
+                solver.translate_exp(&Exp::Eq(Box::new(Exp::Var(input)), Box::new(smtlib::bits64(i as u64, 32))))
+            })
+            .collect();
+        // 整式线程还要独立重建数组、函数、带索引的算子和超过 64 位的字面量。
+        premises.push(unsafe {
+            parse_assertion(
+                &ctx,
+                c"(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+                  (declare-fun f ((_ BitVec 8)) (_ BitVec 128))
+                  (assert (and (= a ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x12))
+                    (= (f (select a #x03)) #x123456789abcdef0123456789abcdef0)
+                    (= ((_ extract 15 8) (f #x12)) #xde)))",
+            )
+        });
+        let both = premises[0].mk_and(&premises[1]);
+        let opposite = both.mk_not();
+        let stable: Vec<_> = premises.iter().map(|a| a.z3_ast).collect();
+        let mut prefix = None;
+        for (goal, expected) in [(&both, Z3_L_TRUE), (&opposite, Z3_L_FALSE)] {
+            let mut roots = stable.clone();
+            roots.push(goal.z3_ast);
+            unsafe {
+                let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+                for &root in &roots {
+                    Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root);
+                }
+                let (release, start) = std::sync::mpsc::channel();
+                let (notify, done) = std::sync::mpsc::channel();
+                bitwuzla::TEST_RACE.set(Some((blocked, notify, start)));
+                let checks = z3_timeout::native_check_count();
+                let until = Instant::now() + Duration::from_secs(30);
+                let answer = bitwuzla::compete(
+                    query.lowering.as_ref().unwrap(),
+                    &mut prefix,
+                    &stable,
+                    query.z3_solver,
+                    until,
+                    info,
+                    || {
+                        done.recv().unwrap();
+                        assert!(bitwuzla::exact_done());
+                        release.send(()).unwrap();
+                        Ok(None::<()>)
+                    },
+                )
+                .unwrap();
+                assert!(matches!(answer, bitwuzla::Outcome::Exact(actual) if actual == expected));
+                assert_eq!(z3_timeout::path_smt_stats().timeouts, 0);
+                if blocked == 1 {
+                    assert_eq!(z3_timeout::native_check_count() - checks, 1, "已取消的整式不得开始搜索");
+                    assert!(prefix.is_some());
+                }
+                if expected == Z3_L_TRUE {
+                    assert!(witness_shadow::verify_complete_query(&ctx, query.model(), &roots, None));
+                }
+                assert!(!bitwuzla::exact_done());
+            }
         }
     }
 

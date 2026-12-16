@@ -812,7 +812,7 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         cache_retry_operand(frame, operands);
         let retry = super::concrete_values::ConsumerRetry::Operand {
             guards: [equal.clone(), remainder.clone()],
-            split: split.map(|values| (sym, values)),
+            split: split.as_deref().map(|values| (sym, values)),
         };
         match super::concrete_values::retry_region(
             retry, info, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver,
@@ -825,9 +825,20 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
         }
     }
-    fork_retry_operand(
+    let alive = fork_retry_operand(
         operand, sym, equal, remainder, operands, info, task_id, fraction, stop, sink, frame, state, solver, shared,
-    )
+    )?;
+    // 局部拆分的首臂已有等值守卫。互补臂只排除首值，保留其余候选的原始顺序。
+    if let Some(mut values) = split {
+        if !frame.region_arrivals.is_empty() {
+            let [_, other] = frame.region_arrivals.as_mut_slice() else {
+                panic!("操作数拆分必须产生两个互补片段")
+            };
+            values.remove(0);
+            other.retry_remainder = Some(Box::new((sym, info, values)));
+        }
+    }
+    Ok(alive)
 }
 
 /// 两种重试都保存操作数，并沿用同一套执行限制和检查点语义。

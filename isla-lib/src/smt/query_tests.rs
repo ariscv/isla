@@ -1710,13 +1710,14 @@ fn range_proof_lowers_large_active_guards_without_witness_locks() {
     }
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
-    for native in [true, false] {
+    for (native, large_guard) in [(true, true), (false, true), (true, false), (false, false)] {
         let mut solver = Solver::<B64>::new(&ctx);
         let prefix = flat_query_prefix(&mut solver, info);
         let value = solver.declare_bitvector(8, info);
         let buffered = solver.declare_const(Ty::Bool, info);
         let bound = |n| Bvule(Box::new(Var(value)), Box::new(smtlib::bits64(n, 8)));
-        let guard = large_active_guard(&mut solver, info, bound(31));
+        // 已发布前缀本身就足够大，当前臂可能只追加一条短约束。
+        let guard = if large_guard { large_active_guard(&mut solver, info, bound(31)) } else { bound(31) };
         let tx = if native {
             solver.start_transaction_with_guard(Some(guard))
         } else {
@@ -1727,7 +1728,7 @@ fn range_proof_lowers_large_active_guards_without_witness_locks() {
         solver.assert(Var(buffered));
         let overflow = Not(Box::new(bound(31)));
         assert_eq!(solver.check_sat_with_for_range(&overflow, info), Unsat);
-        assert!(solver.region_query.is_none(), "大活动臂上的范围证明应直接降低整式");
+        assert!(solver.region_query.is_none(), "大前缀上的范围证明应直接降低整式");
         assert_eq!(solver.check_sat_with_for_range(&bound(7), info), Sat);
         assert_eq!(solver.cached_bool_value(&bound(7)).unwrap(), Some(true));
         assert_eq!(solver.cached_bool_value(&Var(buffered)).unwrap(), Some(true));
@@ -3940,6 +3941,22 @@ fn region_exit_sat_lowering_keeps_ineligible_queries_native() {
                 check(&mut solver);
             }
         }
+    });
+}
+
+#[test]
+fn entry_small_target_lowers_the_large_published_prefix() {
+    in_default_process("entry_small_target_lowers_the_large_published_prefix", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let prefix = flat_query_prefix(&mut solver, info);
+        let input = solver.declare_bitvector(16, info);
+        let target = entry_eq(Var(input), Var(prefix));
+        assert_eq!(entry_check(&mut solver, &target, info), Sat);
+        assert_eq!(Model::new(&solver).get_var(input).unwrap().unwrap_exp(), smtlib::bits64(513, 16));
+        solver.assert(Neq(Box::new(Var(input)), Box::new(smtlib::bits64(513, 16))));
+        assert_eq!(entry_check(&mut solver, &target, info), Unsat);
     });
 }
 
