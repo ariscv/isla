@@ -1,0 +1,7 @@
+# Ibex 顺序核分层微架构冲刷与回滚插桩配置。
+includes = ["riscv32_ibex.toml"]
+
+[platform.dut]
+name = "Ibex"
+executable = "ibex/build/lowrisc_ibex_ibex_simple_system_0/sim-verilator-uarch/Vibex_simple_system"
+verilator_coverage = true

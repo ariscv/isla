@@ -1,0 +1,5 @@
+`verilator_config
+coverage_off -file "*"
+coverage_on -file "*ibex_bind.sv"
+lint_off -rule DECLFILENAME -file "*ibex_bind.sv"
+lint_off -rule UNUSEDSIGNAL -file "*ibex_bind.sv"
