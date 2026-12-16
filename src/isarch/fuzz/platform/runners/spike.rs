@@ -197,6 +197,7 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
     } else {
         format!("  .boot {base:#x} : {{ BYTE(0); . = {entry_offset:#x}; }} :text\n")
     };
+    let prep_addr = address.saturating_sub(8);
     let linker = format!(
         "{format}OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -207,7 +208,8 @@ PHDRS {{
 }}
 SECTIONS {{
 {boot}  .text.init {entry:#x} : {{ KEEP(*(.text.init)) }} :text
-  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"前导超出被测指令地址\")
+  .text.payload_prep {prep_addr:#x} : {{ KEEP(*(.text.payload_prep)) }} :text
+  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x} - SIZEOF(.text.payload_prep), \"前导超出被测指令地址\")
   .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
   .text.check ALIGN(4096) : {{ *(.text.check) }} :text
   .rodata ALIGN(8) : {{ *(.rodata) }} :text

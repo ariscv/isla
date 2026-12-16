@@ -46,6 +46,10 @@ pub(in crate::isarch::fuzz) struct Harness {
     pub snapshot: String,
 }
 
+fn is_fencei_encoding(bytes: &[u8]) -> bool {
+    bytes.len() == 4 && (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x0000_707f) == 0x0000_100f
+}
+
 fn payload(case: &GeneratedCase) -> String {
     let comment = case.display_comment.split_whitespace().collect::<Vec<_>>().join(" ");
     match case.instruction_bytes.as_slice() {
@@ -979,7 +983,25 @@ pub(in crate::isarch::fuzz) fn prepare(
     if !rv32 {
         init.push_str("    csrrw t0, sscratch, t0\n    csrw mstatus, t0\n    csrrw t0, sscratch, t0\n");
     }
-    init.push_str(if uses_mret { "    mret\n" } else { "    j payload_ins\n" });
+    let fencei_coherency = is_fencei_encoding(&case.instruction_bytes)
+        && sys.privilege == Privilege::Machine
+        && matches!(case.expected, ExpectedOutcome::Retired { post_privilege: Privilege::Machine, .. })
+        && !uses_mret
+        && !mprv_proxy
+        && landing.is_none()
+        && case.fallthrough_shadow.is_empty()
+        && sys.pc >= sys.replay.harness.reserved[0].saturating_add(8)
+        && sys.replay.region(sys.pc.saturating_sub(8), 16).is_some_and(|r| r.is_ram() && r.attributes.executable)
+        && !writes.iter().any(|w| w.address < sys.pc + 8 && w.address + 8 > sys.pc.saturating_sub(8));
+    if fencei_coherency {
+        // 标准 Zifencei 预取一致性探测：先从只读区 load nop 再顺序 sw 改写 payload_ins+4（load-use 延迟使取指缓冲先预取陈旧 ebreak），随后紧邻执行 fence.i 校验预取/I-cache 冲刷。
+        writeln!(data, ".balign 4\nfencei_smc_nop:\n    .4byte 0x00000013").unwrap();
+        init.push_str(
+            "    lla t0, fencei_smc_target\n    lla t1, fencei_smc_nop\n    j fencei_smc_prep\n.section .text.payload_prep, \"ax\", @progbits\nfencei_smc_prep:\n    lw t1, 0(t1)\n    sw t1, 0(t0)\n",
+        );
+    } else {
+        init.push_str(if uses_mret { "    mret\n" } else { "    j payload_ins\n" });
+    }
 
     let uses_ecall = uses_mret || status & MPRV != 0 || post_privilege != Privilege::Machine;
     let exit_traps = uses_ecall || landing.is_some();
@@ -993,7 +1015,17 @@ pub(in crate::isarch::fuzz) fn prepare(
             _ => unreachable!("阴影指令长度已校验"),
         }
     }
-    fallthrough.push_str(if uses_ecall { "s_return:\n    ecall\n" } else { "    j capture_retired\n" });
+    if fencei_coherency {
+        let t0_orig = sys.registers.get("x5").copied().unwrap_or(0) & mask;
+        let t1_orig = sys.registers.get("x6").copied().unwrap_or(0) & mask;
+        writeln!(
+            fallthrough,
+            "fencei_smc_target:\n    .4byte 0x00150513 # addi a0, a0, 1 sentinel, patched to nop before fence.i\n    li t0, {t0_orig:#x}\n    li t1, {t1_orig:#x}\nfencei_smc_exit:\n    j capture_retired"
+        )
+        .unwrap();
+    } else {
+        fallthrough.push_str(if uses_ecall { "s_return:\n    ecall\n" } else { "    j capture_retired\n" });
+    }
     let mut capture = String::from("capture_retired:\n");
     capture.push_str(&snapshot_gprs);
     if hardware_only {

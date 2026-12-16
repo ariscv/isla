@@ -1126,16 +1126,31 @@ pub(super) fn run<B: BV>(
                                 (targets, quota, control_classes.contains(&cluster_id), shadow_enabled)
                             });
                             reservation.generated(exhausted);
-                            let Some(sample) = candidate else {
-                                preparation.exhausted += 1;
-                                continue;
-                            };
-                            if !schedule.claim_candidate(&sample,classes[target_index].path_signature) {
-                                preparation.duplicates += 1;
-                                continue;
+                            if let Some(sample) = candidate {
+                                if !schedule.claim_candidate(&sample, classes[target_index].path_signature) {
+                                    preparation.duplicates += 1;
+                                    continue;
+                                }
+                                job.record["changes"] = json!(*mutator.changes.borrow());
+                                (sample, job.record, Some(parent_entry))
+                            } else {
+                                // 零自由度类（如 FENCE.I / EBREAK）无替代 SMT 模型可变异，但仍需将初始种子送入硬件对拍一次，避免遗漏执行。
+                                let direct_seed = options.difftest.is_some() && {
+                                    let seed_key = corpus::input_key_on_path(&job.parent, classes[target_index].path_signature);
+                                    let mut state = schedule.state.lock().unwrap();
+                                    state.entries[parent_entry.0][parent_entry.1].selections == 1
+                                        && state.candidates.insert(seed_key)
+                                };
+                                if direct_seed {
+                                    let mut direct = job.parent.clone();
+                                    direct.sample_id = 0;
+                                    job.record["changes"] = json!([{"seed_direct": true}]);
+                                    (direct, job.record, Some(parent_entry))
+                                } else {
+                                    preparation.exhausted += 1;
+                                    continue;
+                                }
                             }
-                            job.record["changes"] = json!(*mutator.changes.borrow());
-                            (sample, job.record, Some(parent_entry))
                         }
                     };
                     if schedule.producer_stop.requested() || difftest::cancelled_requested() { break; }

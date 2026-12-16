@@ -200,6 +200,27 @@ pub(super) fn verify(
     {
         return Err("ELF 包含未登记的未跳分支阴影数据".into());
     }
+    let fencei_smc_exit = if artifact.symbols.contains_key("fencei_smc_prep")
+        || artifact.symbols.contains_key("fencei_smc_target")
+        || artifact.symbols.contains_key("fencei_smc_exit")
+    {
+        let prep = symbol("fencei_smc_prep")?;
+        let smc_target = symbol("fencei_smc_target")?;
+        let smc_exit = symbol("fencei_smc_exit")?;
+        if payload.checked_sub(8) != Some(prep)
+            || instructions.get(&prep) != Some(&(0x0003_2303, 4))
+            || instructions.get(&(prep + 4)) != Some(&(0x0062_a023, 4))
+            || smc_target != after
+            || instructions.get(&smc_target) != Some(&(0x0015_0513, 4))
+            || !(after < smc_exit && smc_exit < capture)
+        {
+            return Err("ELF FENCE.I 预取一致性探测桩布局或机器码不一致".into());
+        }
+        Some(smc_exit)
+    } else {
+        None
+    };
+    let exit_jump_pc = fencei_smc_exit.unwrap_or(shadow_end);
     for (&pc, &(word, width)) in &instructions {
         if pc == payload || (after..shadow_end).contains(&pc) {
             continue;
@@ -211,7 +232,7 @@ pub(super) fn verify(
             if (destination == witnessed && (!witness_predecessors.contains(&pc) || word & 0xfff != 0x06f))
                 || witness_predecessors.contains(&destination)
                 || (witnessed + 1..check_result).contains(&destination)
-                || (destination == capture && pc != shadow_end)
+                || (destination == capture && pc != exit_jump_pc)
                 || (capture + 1..=trap).contains(&destination)
                 || ((trap + 1..witnessed).contains(&destination) && !(trap..witnessed).contains(&pc))
                 || (destination == checked_exit && pc != witness_jump)
@@ -229,17 +250,17 @@ pub(super) fn verify(
         if ecall != shadow_end || instructions.get(&ecall) != Some(&(0x00000073, 4)) {
             return Err("ELF 顺序出口缺少 ecall 指令".into());
         }
-    } else if let Some(&(word, width)) = instructions.get(&shadow_end) {
-        if word & 0xfff != 0x06f || direct_target(shadow_end, word, width)? != Some(capture) {
+    } else if let Some(&(word, width)) = instructions.get(&exit_jump_pc) {
+        if word & 0xfff != 0x06f || direct_target(exit_jump_pc, word, width)? != Some(capture) {
             return Err("跳转绕过出口检查".into());
         }
     }
     if !instructions.contains_key(&entry)
         || instructions.get(&payload).is_none_or(|(_, width)| *width != case.instruction_bytes.len())
-        || ![after, shadow_end, trap, checked_exit, check_result, witnessed, witness_jump]
+        || ![after, exit_jump_pc, trap, checked_exit, check_result, witnessed, witness_jump]
             .iter()
             .all(|address| instructions.contains_key(address))
-        || !(shadow_end < capture && capture < trap && trap < interrupt_exit)
+        || !(exit_jump_pc < capture && capture < trap && trap < interrupt_exit)
         || interrupt_exit.checked_add(4) != Some(witnessed)
         || instructions.get(&interrupt_exit).is_none_or(|&(word, width)| width != 4 || word & 0xfff != 0x06f)
         || !(witnessed < check_result
