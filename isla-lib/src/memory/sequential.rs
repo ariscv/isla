@@ -194,7 +194,14 @@ impl WordAccess {
         }
     }
 
-    fn write<B: BV>(&self, previous: Sym, data: Exp<Sym>, addr_size: u32, solver: &mut Solver<B>) -> Exp<Sym> {
+    fn write<B: BV>(
+        &self,
+        previous: Sym,
+        data: Exp<Sym>,
+        addr_size: u32,
+        commit: Option<Sym>,
+        solver: &mut Solver<B>,
+    ) -> Exp<Sym> {
         let count = self.indices.len() as u32;
         let span = count * self.word_bits;
         let positioned = |value| {
@@ -212,12 +219,16 @@ impl WordAccess {
             data = Exp::Var(solver.define_const(data, SourceLoc::unknown()));
             mask = Exp::Var(solver.define_const(mask, SourceLoc::unknown()));
         }
-        let mut base = previous;
+        // 同一轮内各字索引互异。首字若覆盖上一版的末字，其余字也可直接从更早的数组读取。
+        let (mut base, mut prior) = match solver.ram_store_at(previous, &self.indices[0]) {
+            Some((base, word)) => (base, Some(word)),
+            None => (previous, None),
+        };
         let mut stored = Exp::Var(base);
         for (i, index) in self.indices.iter().enumerate() {
             let i = i as u32;
             // 窄地址域绕回同一个槽位时，须保留本次写入中先前更新的字节。
-            if i != 0 && i.trailing_zeros() >= addr_size.saturating_sub(3) {
+            if i != 0 && addr_size > 3 && i.trailing_zeros() >= addr_size - 3 {
                 base = solver.define_const(stored, SourceLoc::unknown());
                 stored = Exp::Var(base);
             }
@@ -229,20 +240,27 @@ impl WordAccess {
                     Exp::Extract(lo + self.word_bits - 1, lo, Box::new(value.clone()))
                 }
             };
-            let mut value = part(&data);
-            if !self.fixed_shift.is_some_and(|start| start <= lo && lo + self.word_bits <= start + self.bits) {
-                let old = Exp::Select(Box::new(Exp::Var(base)), Box::new(index.clone()));
-                let keep = Exp::Bvand(
-                    Box::new(project_address(old, 64, self.word_bits)),
-                    Box::new(Exp::Bvnot(Box::new(part(&mask)))),
-                );
-                value = Exp::Bvor(Box::new(keep), Box::new(value));
+            let mut value = project_address(part(&data), self.word_bits, 64);
+            let full = self.fixed_shift.is_some_and(|start| start <= lo && lo + self.word_bits <= start + self.bits);
+            let previous_word = prior.take();
+            if !full || commit.is_some() {
+                let old =
+                    previous_word.unwrap_or_else(|| Exp::Select(Box::new(Exp::Var(base)), Box::new(index.clone())));
+                // 窄地址域成功写入时清零槽位高位。失败时包括高位在内的整个槽位都不变。
+                let mut keep = project_address(Exp::Bvnot(Box::new(part(&mask))), self.word_bits, 64);
+                if let Some(guard) = commit {
+                    let guarded = |yes, no| Exp::Ite(Box::new(Exp::Var(guard)), Box::new(yes), Box::new(no));
+                    keep = guarded(keep, bits64(u64::MAX, 64));
+                    value = guarded(value, bits64(0, 64));
+                }
+                value = solver.masked_word(old, keep, value);
             }
-            stored = Exp::Store(
-                Box::new(stored),
-                Box::new(index.clone()),
-                Box::new(project_address(value, self.word_bits, 64)),
-            );
+            // 整个地址域只有一个槽位时，下一片仍写同一个字，最后才生成数组更新。
+            if addr_size <= 3 && i + 1 < count {
+                prior = Some(value);
+            } else {
+                stored = Exp::Store(Box::new(stored), Box::new(index.clone()), Box::new(value));
+            }
         }
         stored
     }
@@ -455,27 +473,24 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
             solver.assert(Exp::Var(value));
         }
         // 同一提交条件同时控制本次访问的全部数据和标签。
-        let update = |solver: &mut Solver<B>, previous, updated| {
-            let next = if exclusive && !self.exclusive_writes_succeed {
-                Exp::Ite(Box::new(Exp::Var(value)), Box::new(updated), Box::new(Exp::Var(previous)))
-            } else {
-                updated
-            };
-            solver.define_const(next, info)
-        };
+        let commit = (exclusive && !self.exclusive_writes_succeed).then_some(value);
         if request.bytes != 0 {
             let data = request.data.as_ref().expect("有数据字节的写必须提供数据");
             let data = smt_value(data, info).expect("写数据必须具有 SMT 表示");
             let previous = self.state[WORDS].symbol;
             let access = WordAccess::new(self, &addr, request.bytes, solver);
-            let stored = access.write(previous, data, self.addr_size, solver);
-            self.state[WORDS].symbol = update(solver, previous, stored);
+            let stored = access.write(previous, data, self.addr_size, commit, solver);
+            self.state[WORDS].symbol = solver.define_const(stored, info);
         }
         if let Some(tag) = &request.tag {
             let tag = smt_value(tag, info).expect("写标签必须具有 SMT 表示");
             let previous = self.state[TAGS].symbol;
             let stored = Exp::Store(Box::new(Exp::Var(previous)), Box::new(addr), Box::new(tag));
-            self.state[TAGS].symbol = update(solver, previous, stored);
+            let next = match commit {
+                Some(guard) => Exp::Ite(Box::new(Exp::Var(guard)), Box::new(stored), Box::new(Exp::Var(previous))),
+                None => stored,
+            };
+            self.state[TAGS].symbol = solver.define_const(next, info);
         }
         Ok(false)
     }

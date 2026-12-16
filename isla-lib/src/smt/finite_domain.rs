@@ -737,6 +737,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         PathConditions::new(self).is_some_and(|prefix| slice.0.borrow_mut().excludes_guarded_assertion(exp, &prefix))
     }
 
+    /// 前缀索引同时覆盖已发布和事务内的定义。存在重绑时不能按当前符号解释旧表达式。
+    pub(super) fn prefix_definition(&self, symbol: Sym) -> Option<&Exp<Sym>> {
+        PathConditions::new(self)?.definition(symbol)
+    }
+
     /// 只接受由表达式定义确定的位向量常量，不读取当前求解模型。
     pub(crate) fn structural_bitvector(&self, exp: &Exp<Sym>) -> Option<B> {
         match &self.translate_exp(exp).finite_bits()? {

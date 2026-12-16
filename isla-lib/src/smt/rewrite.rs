@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) mod choice;
 pub(super) mod narrow;
 mod range;
+mod word;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BvRewrite(u8);
