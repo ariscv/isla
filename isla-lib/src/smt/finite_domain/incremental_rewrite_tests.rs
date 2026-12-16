@@ -1758,6 +1758,46 @@ fn subgraph_substitution_borrows_proof_roots_and_shared_children() {
 }
 
 #[test]
+fn joint_rewrites_release_excess_nodes_at_the_next_candidate() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let x = solver.translate_exp(&Var(x));
+    let y = solver.translate_exp(&Var(y));
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let sum = x.mk_bvadd(&one).mk_bvadd(&y).mk_bvadd(&two);
+    let roots = [sum.mk_eq(&one), sum.mk_eq(&two)];
+    let mut deps = rewrites::InputDependencies::with_root_lifetime(
+        [(0, x.z3_ast), (1, y.z3_ast)].into_iter(),
+        rewrites::RootLifetime::OutlivesCache,
+    );
+    let mut cache = rewrites::SubgraphRewrites::new(&ctx);
+    cache.set_remaining_budget(3);
+    let mut kept = Vec::new();
+    for (left, right) in [(&one, &two), (&two, &one)] {
+        let pairs = [(x.z3_ast, left.z3_ast), (y.z3_ast, right.z3_ast)];
+        cache.begin_candidate(pairs.len());
+        assert_eq!(cache.retained_ast_count(), 0);
+        SUBGRAPH_REBUILDS.set(0);
+        for root in &roots {
+            let (actual, _) = cache.substitute(root, &pairs, &mut deps, true).unwrap();
+            kept.push(actual);
+        }
+        assert_eq!(SUBGRAPH_REBUILDS.get(), 5, "两条断言共享三层加法");
+    }
+    drop(cache);
+    for (i, (left, right)) in [(&one, &two), (&two, &one)].into_iter().enumerate() {
+        for (j, root) in roots.iter().enumerate() {
+            let expected = root.substitute_many(&[x.z3_ast, y.z3_ast], &[left.z3_ast, right.z3_ast]).unwrap();
+            assert_eq!(kept[2 * i + j].z3_ast, expected.z3_ast);
+        }
+    }
+}
+
+#[test]
 fn predicate_candidates_share_subgraphs_after_the_previous_table_fills() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
