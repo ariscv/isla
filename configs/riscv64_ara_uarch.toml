@@ -1,0 +1,7 @@
+# Ara 向量协处理器分层微架构插桩配置（需配合带 ara_bind.sv + ara.vlt 编译的 VLEN=128 仿真器）。
+includes = ["riscv64_ara_v128.toml"]
+
+[platform.dut]
+name = "Ara"
+executable = "hardware/build-v128-uarch/verilator/Vara_tb_verilator"
+verilator_coverage = true

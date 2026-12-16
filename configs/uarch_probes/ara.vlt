@@ -1,0 +1,3 @@
+`verilator_config
+coverage_off -file "*"
+coverage_on -file "*ara_bind.sv"
