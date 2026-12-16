@@ -570,6 +570,7 @@ fn isla_main() -> i32 {
             "消融开关：阴影指令合成模式（native 默认，或 random 随机合法指令对照）",
             "<mode>",
         );
+        opts.optflag("", "fuzz-no-auto-grow", "消融开关：关闭阴影窗口自动生长，固定为初始小窗口");
         opts.optflag("", "fuzz-no-prelude", "消融开关：关闭通用前导序列化屏障附着");
         opts.optflag("", "fuzz-generic-mut", "消融开关：关闭 Isla 语义求解变异，对同种子库做通用黑盒变异 + 硬件差分");
     }

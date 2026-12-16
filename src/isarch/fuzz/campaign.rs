@@ -830,6 +830,22 @@ pub(super) fn run<B: BV>(
         let classes = &classes;
         let targets_by_path = &targets_by_path;
         let paths_by_key = &paths_by_key;
+        #[cfg(feature = "fuzz-ablation")]
+        let shadow_growth = {
+            let mut g = options
+                .difftest
+                .as_ref()
+                .map(|d| super::shadow::ShadowGrowthConfig::from_harness(&d.platform.config().harness))
+                .unwrap_or_default();
+            if !options.ablation.auto_grow {
+                g.initial_max_len = 4;
+                g.max_len = 4;
+                g.initial_max_prefix = 2;
+                g.max_prefix = 2;
+            }
+            g
+        };
+        #[cfg(not(feature = "fuzz-ablation"))]
         let shadow_growth = options
             .difftest
             .as_ref()
@@ -1206,14 +1222,14 @@ pub(super) fn run<B: BV>(
                             reservation.generated(exhausted);
                             #[allow(unused_mut)]
                             if let Some(mut sample) = candidate {
-                                #[cfg(all(feature = "fuzz-prelude", feature = "fuzz-shadow"))]
+                                #[cfg(feature = "fuzz-prelude")]
                                 {
                                     #[cfg(feature = "fuzz-ablation")]
                                     let allow_prelude = options.ablation.prelude_enabled;
                                     #[cfg(not(feature = "fuzz-ablation"))]
                                     let allow_prelude = true;
                                     if allow_prelude && options.difftest.is_some() && job.rng.next_u64() % 5 == 0 {
-                                        super::shadow::attach_serialization_prelude(&mut sample, &mut job.rng);
+                                        super::prelude::attach_serialization_prelude(&mut sample, &mut job.rng);
                                     }
                                 }
                                 if !schedule.claim_candidate(&sample, classes[target_index].path_signature) {

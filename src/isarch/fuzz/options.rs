@@ -77,6 +77,7 @@ pub struct AblationOptions {
     pub structured_mut: bool,
     pub shadow_enabled: bool,
     pub shadow_mode: ShadowMode,
+    pub auto_grow: bool,
     pub prelude_enabled: bool,
     pub generic_mut: bool,
 }
@@ -88,6 +89,7 @@ impl Default for AblationOptions {
             structured_mut: true,
             shadow_enabled: true,
             shadow_mode: ShadowMode::Native,
+            auto_grow: true,
             prelude_enabled: true,
             generic_mut: false,
         }
@@ -209,6 +211,7 @@ impl Options {
                     Some("random") => ShadowMode::Random,
                     Some(_) => return Err("--fuzz-shadow-mode 必须为 native 或 random".into()),
                 },
+                auto_grow: !(matches.opt_defined("fuzz-no-auto-grow") && matches.opt_present("fuzz-no-auto-grow")),
                 prelude_enabled: !(matches.opt_defined("fuzz-no-prelude") && matches.opt_present("fuzz-no-prelude")),
                 generic_mut: matches.opt_defined("fuzz-generic-mut") && matches.opt_present("fuzz-generic-mut"),
             },

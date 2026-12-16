@@ -152,6 +152,7 @@ VARIANTS: Dict[str, List[str]] = {
     "wo_struct_mut": ["--fuzz-no-structured-mut", "--fuzz-feedback", "all"],
     "wo_shadow": ["--fuzz-no-shadow", "--fuzz-feedback", "all"],
     "random_shadow": ["--fuzz-shadow-mode", "random", "--fuzz-feedback", "all"],
+    "wo_auto_grow": ["--fuzz-no-auto-grow", "--fuzz-feedback", "all"],
     "wo_prelude": ["--fuzz-no-prelude", "--fuzz-feedback", "all"],
     "isa_only_fb": ["--fuzz-feedback", "model_semantic"],
     "wo_fb": ["--fuzz-feedback", "none"],

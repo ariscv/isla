@@ -13,6 +13,8 @@ mod mutator;
 mod options;
 mod oracle;
 pub mod platform;
+#[cfg(feature = "fuzz-prelude")]
+pub mod prelude;
 mod replay;
 mod report;
 #[cfg(feature = "fuzz-shadow")]
