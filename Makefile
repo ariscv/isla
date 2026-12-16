@@ -20,6 +20,8 @@ isla-sail:
 .PHONY: build-path-merge-property test-path-merge
 PATH_MERGE_OUTPUT_DIR ?= $(CURDIR)/output/path-merge-scenarios
 PATH_MERGE_FILTER ?= .
+PATH_MERGE_JOBS ?= 1
+PATH_MERGE_TIMEOUT ?= 30
 PATH_MERGE_PYTHON ?= python3
 export PATH_MERGE_FILTER
 PATH_MERGE_TARGET_DIR = $(abspath $(or $(CARGO_TARGET_DIR),target))
@@ -32,6 +34,7 @@ test-path-merge: isla-sail build-path-merge-property
 	@ulimit -c 0 && PATH="$(abspath $(Z3_PREFIX))/bin:$$PATH" RUST_BACKTRACE=1 \
 		"$(PATH_MERGE_PYTHON)" -u test/path-merge/run_scenarios.py --bitvector both \
 		--path-merge-filter "$$PATH_MERGE_FILTER" \
+		--jobs "$(PATH_MERGE_JOBS)" --timeout "$(PATH_MERGE_TIMEOUT)" \
 		--property-bin-dir "$(PATH_MERGE_TARGET_DIR)/debug" \
 		--output-dir "$(PATH_MERGE_OUTPUT_DIR)" --markdown "$(PATH_MERGE_OUTPUT_DIR)/scenarios.md"
 

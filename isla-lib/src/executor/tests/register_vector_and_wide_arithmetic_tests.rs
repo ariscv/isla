@@ -337,7 +337,7 @@ fn named_tlb_register_must_keep_read_dependency() {
             Instr::End,
         ]);
         frame.regs_mut().insert(reg, false, UVal::Uninit(&Ty::Bits(8)));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(enabled));
         let out = Mutex::new(Vec::new());
         start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
             let Ok((Run::Finished(value), _)) = result else { panic!("应完成读取") };
@@ -378,8 +378,10 @@ fn diamond_depth_and_workers_differential() {
                         Instr::End,
                     ];
                     let frame = make_frame(instrs);
-                    let state = TaskState::new().with_execution_limits(
-                        ExecutionLimits::default().with_path_merging(enabled).with_max_path_depth(max_depth),
+                    let state = TaskState::new().with_execution_options(
+                        ExecutionOptions::default()
+                            .with_limits(ExecutionLimits::default().with_max_path_depth(max_depth))
+                            .with_path_merging(enabled),
                     );
                     let out = Arc::new(Mutex::new(BTreeSet::new()));
                     let task = frame.task(TaskId::fresh(), &state);

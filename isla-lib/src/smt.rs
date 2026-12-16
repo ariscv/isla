@@ -1534,15 +1534,18 @@ fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {
     version >= MIN_Z3_VERSION
 }
 
+unsafe fn z3_call_canceled(ctx: Z3_context, code: ErrorCode) -> bool {
+    code == ErrorCode::Exception
+        && CStr::from_ptr(Z3_get_error_msg(ctx, code)) == c"canceled"
+        && (crate::executor::program_control::stopping() || z3_timeout::watchdog_canceled(ctx))
+}
+
 // 预期的取消交回原生调用边界，由它注销登记并清理 Context。
 unsafe extern "C" fn z3_error_handler(ctx: Z3_context, code: ErrorCode) {
-    let message = CStr::from_ptr(Z3_get_error_msg(ctx, code));
-    if code == ErrorCode::Exception
-        && message.to_bytes() == b"canceled"
-        && (crate::executor::program_control::stopping() || z3_timeout::watchdog_canceled(ctx))
-    {
+    if z3_call_canceled(ctx, code) {
         return;
     }
+    let message = CStr::from_ptr(Z3_get_error_msg(ctx, code));
     println!("Error: {}", message.to_string_lossy());
     std::process::exit(1);
 }
@@ -2635,6 +2638,10 @@ pub struct Solver<'ctx, B> {
     native_assertions: Vec<Ast<'ctx>>,
     seed: SolverSeed,
     incremental_checks: bool,
+    #[cfg(has_bitwuzla)]
+    bitwuzla_prefix: Option<bitwuzla::Prefix<'ctx>>,
+    #[cfg(has_bitwuzla)]
+    bitwuzla_trial: Option<bitwuzla::Prefix<'ctx>>,
     region_query: Option<query::RegionQuery<'ctx>>,
     floating_point_seen: Cell<bool>,
     ctx: &'ctx Context,
@@ -3651,6 +3658,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 native_assertions: Vec::new(),
                 seed,
                 incremental_checks: false,
+                #[cfg(has_bitwuzla)]
+                bitwuzla_prefix: None,
+                #[cfg(has_bitwuzla)]
+                bitwuzla_trial: None,
                 region_query: None,
                 floating_point_seen: Cell::new(false),
                 next_var: 0,
@@ -4024,7 +4035,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.translate_exp(exp)
     }
 
-    fn assertion_ast(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
+    fn assertion_ast(&self, exp: &Exp<Sym>, buffered: bool) -> Ast<'ctx> {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::ReplayAssert,
         );
@@ -4043,6 +4054,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     value.mk_not()
                 }
             }
+            None if native && buffered => self.translate_exp_with_replay(exp, true),
             None => self.translate_exp(exp),
         };
         if !native && (!arm_entry || self.replay_assertions.is_none()) {
@@ -4052,7 +4064,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn z3_assert(&mut self, exp: &Exp<Sym>) {
-        let ast = self.assertion_ast(exp);
+        let ast = self.assertion_ast(exp, false);
         self.publish_assertion(ast);
     }
 
@@ -5166,7 +5178,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             None
         };
-        let sat_query = if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_)) {
+        let sat_query = if !flat
+            && matches!(
+                purpose,
+                query::QueryPurpose::EntryBranchFeasibility(_) | query::QueryPurpose::ExitObligationGroup
+            ) {
             match self.sat_lowering_query(Some(&ast), &assumptions) {
                 Ok(query) => query,
                 Err(error) => return Error(error),

@@ -332,7 +332,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
         retain_solutions: bool,
         witness_seed: Option<u64>,
     ) -> Result<Option<Value>, ExecError> {
-        let Some(config) = state.execution_limits.as_ref().map(|limits| &limits.merge_enumeration) else {
+        let Some(config) = state.execution_options.as_ref().map(|limits| &limits.path_merge.merge_enumeration) else {
             return Ok(None);
         };
         if !config.enabled {
@@ -407,7 +407,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
         catalog_only: bool,
     ) -> Result<Option<Value>, ExecError> {
         use Formula::*;
-        let Some(config) = state.execution_limits.as_ref().map(|limits| &limits.merge_enumeration) else {
+        let Some(config) = state.execution_options.as_ref().map(|limits| &limits.path_merge.merge_enumeration) else {
             return Ok(None);
         };
         if !config.enabled {
@@ -501,12 +501,12 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 .collect();
             let record_ids: Vec<_> = order.iter().map(|index| records[*index].record_id).collect();
             let events: Vec<_> = solver.trace().to_vec().into_iter().rev().cloned().collect();
-            let mut limits = state.execution_limits.as_ref().unwrap().clone();
-            limits.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
-            limits.merge_enumeration.class_cap = None;
-            limits.merge_enumeration.path_cap = None;
-            limits.merge_enumeration.max_output_bytes = None;
-            let guard_state = TaskState::<B>::new().with_execution_limits(limits);
+            let mut limits = state.execution_options.as_ref().unwrap().clone();
+            limits.path_merge.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
+            limits.path_merge.merge_enumeration.class_cap = None;
+            limits.path_merge.merge_enumeration.path_cap = None;
+            limits.path_merge.merge_enumeration.max_output_bytes = None;
+            let guard_state = TaskState::<B>::new().with_execution_options(limits);
             // 只取并行一级DFS的类目录，保留既有活动父链剪枝和规范类号。
             let catalog = parallel::enumerate(
                 self,

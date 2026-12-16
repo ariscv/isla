@@ -3,7 +3,7 @@ use region_arm::ArmThreads;
 use std::sync::mpsc;
 
 use crate::config::path_merge::{PathMergeCli, PATH_MERGE_CLI};
-use crate::config::{ExecutionLimitsConfig, PathMergeMemoryConfig};
+use crate::config::{ExecutionConfig, PathMergeMemoryConfig};
 use crate::smt::SmtResult::{Sat, Unsat};
 use crate::smt::{configure_tastic, Model, SolverOptions, Tactic};
 
@@ -45,11 +45,14 @@ fn remote_arm<'ir>(
 #[test]
 fn z3_memory_budget_cli_overrides_toml_and_parses_units() {
     configure_tastic(Tactic::Qfaufbv);
-    let platform: toml::Value = "[execution_limits.path_merge.memory]\nbudget_mb=23\ncache_idle_ms=14".parse().unwrap();
-    let platform: ExecutionLimitsConfig = platform["execution_limits"].clone().try_into().unwrap();
+    let platform: toml::Value = "[path_merge.memory]\nbudget_mb=23\ncache_idle_ms=14".parse().unwrap();
+    let platform: ExecutionConfig = platform.try_into().unwrap();
     let override_file = std::env::temp_dir().join(format!("isla-memory-limits-{}.toml", std::process::id()));
-    std::fs::write(&override_file, "[execution_limits.path_merge.memory]\nbudget_mb=17\ncache_jobs=19").unwrap();
-    let override_limits = ExecutionLimitsConfig::from_file(&override_file).unwrap();
+    std::fs::write(&override_file, "[path_merge.memory]\nbudget_mb=17\ncache_jobs=19").unwrap();
+    let override_limits = ExecutionConfig {
+        path_merge: crate::config::PathMergeConfig::from_file(&override_file).unwrap(),
+        ..Default::default()
+    };
     std::fs::remove_file(override_file).unwrap();
     let cases = [
         (None, None, (0, 1000, 128, 60)),
@@ -61,7 +64,7 @@ fn z3_memory_budget_cli_overrides_toml_and_parses_units() {
         let memory = crate::smt::SolverOptions::from_config(&limits).memory;
         assert_eq!((memory.budget_mb, memory.cache_idle_ms, memory.cache_jobs, memory.trim_interval_secs), expected);
     }
-    let apply = |limits: &mut ExecutionLimitsConfig, name: &str, value: &str| {
+    let apply = |limits: &mut ExecutionConfig, name: &str, value: &str| {
         let apply = PATH_MERGE_CLI
             .iter()
             .find_map(|option| match option {

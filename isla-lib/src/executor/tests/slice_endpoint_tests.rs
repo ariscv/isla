@@ -57,11 +57,11 @@ fn region_slice_endpoints_keep_eight_inputs_in_one_path() {
             ]);
             frame.vars_mut().insert(hi, UVal::Init(Val::Symbolic(high)));
             frame.vars_mut().insert(lo, UVal::Init(Val::Symbolic(low)));
-            let mut limits = ExecutionLimits::default().with_path_merging(strategy.is_some());
+            let mut limits = ExecutionOptions::default().with_path_merging(strategy.is_some());
             if let Some(strategy) = strategy {
-                limits.merge_strategy = strategy;
+                limits.path_merge.merge_strategy = strategy;
             }
-            let state = TaskState::new().with_execution_limits(limits);
+            let state = TaskState::new().with_execution_options(limits);
             let queue = Worker::new_lifo();
             let sink = SingleForkSink { queue: &queue };
             queue.push(frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)));

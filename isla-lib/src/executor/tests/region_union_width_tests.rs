@@ -2,9 +2,9 @@
 use super::*;
 use crate::config::MergeStrategy;
 
-fn settings(strategy: MergeStrategy) -> ExecutionLimits {
-    let mut settings = ExecutionLimits::default().with_path_merging(true);
-    settings.merge_strategy = strategy;
+fn settings(strategy: MergeStrategy) -> ExecutionOptions {
+    let mut settings = ExecutionOptions::default().with_path_merging(true);
+    settings.path_merge.merge_strategy = strategy;
     settings
 }
 
@@ -178,7 +178,7 @@ fn region_union_width_preserves_out_of_bounds_error() {
         ];
         let mut frame = make_frame(code);
         frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(pick)));
-        let state = TaskState::new().with_execution_limits(settings(strategy));
+        let state = TaskState::new().with_execution_options(settings(strategy));
         let outcomes = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),

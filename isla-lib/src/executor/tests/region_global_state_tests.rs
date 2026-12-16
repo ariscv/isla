@@ -45,7 +45,7 @@ fn nested_callees_deliver_guarded_global_let_writes() {
     let mut solver = Solver::<B64>::new(&context);
     let branch = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let output = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -89,7 +89,7 @@ fn register_synchronization_delivers_guarded_history() {
     let mut solver = Solver::<B64>::new(&context);
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let exits = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -141,7 +141,7 @@ fn run(
         program,
         shared,
         inputs,
-        ExecutionLimits::default().with_path_merging(merge),
+        ExecutionOptions::default().with_path_merging(merge),
         crate::memory::Memory::new(),
         |frame| {
             frame.vars_mut().insert(RETURN, UVal::Init(Val::Bool(false)));
@@ -189,7 +189,7 @@ fn global_state_nested_unread_preservation_shares_one_initial() {
         diamond(arm.clone(), arm, finish()),
         &shared,
         2,
-        ExecutionLimits::default().with_path_merging(true),
+        ExecutionOptions::default().with_path_merging(true),
         crate::memory::Memory::new(),
         |_| (),
     );
@@ -219,7 +219,7 @@ fn global_state_retained_unread_initial_is_published_without_read_event() {
         program,
         &shared,
         1,
-        ExecutionLimits::default().with_path_merging(true),
+        ExecutionOptions::default().with_path_merging(true),
         crate::memory::Memory::new(),
         |_| (),
     );
@@ -404,7 +404,7 @@ fn check_vector_update_error_rollback(symbolic_index: bool) {
         assert!(matches!(error, ExecError::OutOfBounds("vector_update")));
     }
     let before = solver.trace().to_vec().len();
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();
     let outcome = region_merge::try_region(
@@ -428,7 +428,7 @@ fn check_vector_update_error_rollback(symbolic_index: bool) {
     assert_eq!(solver.transaction_depth(), 0);
     assert!(matches!(outcome, region_merge::RegionResult::Rejected));
     let reason = if symbolic_index {
-        "SpeculativeRejectReason::RetryOperand"
+        "SpeculativeRejectReason::SymbolicAssertion"
     } else {
         "SpeculativeRejectReason::IncompatibleState"
     };
@@ -693,7 +693,7 @@ fn global_state_read_footprint_topology_and_write_cycle() {
             }
         };
         let forked = run(program.clone(), &shared, 1, false, configure);
-        let limits = ExecutionLimits::default();
+        let limits = ExecutionOptions::default();
         check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
             assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, 1));
             equivalent_register_paths(&forked, merged, 1);
@@ -808,7 +808,7 @@ fn global_state_merges_indirect_and_relaxed_writes() {
             frame.regs_mut().insert(reg, !address, UVal::Init(Val::Bool(false)));
         };
         let forked = run(program.clone(), &shared, 1, false, configure);
-        let limits = ExecutionLimits::default();
+        let limits = ExecutionOptions::default();
         check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
             assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, 1));
             equivalent_register_paths(&forked, merged, 1);
@@ -833,7 +833,7 @@ fn region_unordered_relaxed_reads_latest_even_when_history_is_visible() {
         frame.regs_mut().assign(reg, Val::Bool(true), &shared);
         frame.regs_mut().forget_last_reads();
     };
-    check_organizers(program, &shared, 1, ExecutionLimits::default(), configure, |merged| {
+    check_organizers(program, &shared, 1, ExecutionOptions::default(), configure, |merged| {
         assert_eq!(equivalent_paths(&reference, merged, 1, true), (2, 1));
         equivalent_register_paths(&reference, merged, 1);
         assert!(merged[0].registers.has_old_writes(reg), "无序合并仍需保留区域之外可能读到的历史");

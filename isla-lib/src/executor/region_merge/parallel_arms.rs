@@ -14,8 +14,8 @@ pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
     condition: Sym,
     solver: &mut Solver<B>,
 ) -> Option<(Option<ThreadSlot<'a>>, ArmEntry<B>)> {
-    let limits = state.execution_limits.as_ref()?;
-    if !limits.can_schedule_slices()
+    let limits = state.execution_options.as_ref()?;
+    if !limits.path_merge.can_schedule_slices()
         || !region_arm::transferable_entry(frame)
         || solver.transaction_invalid()
         || solver.transaction_depth() != 0

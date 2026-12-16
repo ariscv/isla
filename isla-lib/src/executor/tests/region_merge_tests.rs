@@ -105,11 +105,11 @@ fn false_sail_assertions_drop_the_path_without_delivering_an_error() {
                 let mut solver = Solver::new(&context);
                 let branch = solver.declare_const(smtlib::Ty::Bool, info());
                 frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
-                let mut limits = ExecutionLimits::default().with_path_merging(strategy.is_some());
+                let mut limits = ExecutionOptions::default().with_path_merging(strategy.is_some());
                 if let Some(strategy) = strategy {
-                    limits.merge_strategy = strategy;
+                    limits.path_merge.merge_strategy = strategy;
                 }
-                let state = TaskState::new().with_execution_limits(limits);
+                let state = TaskState::new().with_execution_options(limits);
                 let counts = Mutex::new([0, 0, 0]);
                 start_single(
                     frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -143,14 +143,14 @@ fn paths_with_memory(
     merge: bool,
     memory: crate::memory::Memory<B64>,
 ) -> Vec<Path> {
-    paths_with_state(instrs, shared, inputs, ExecutionLimits::default().with_path_merging(merge), memory, |_| ())
+    paths_with_state(instrs, shared, inputs, ExecutionOptions::default().with_path_merging(merge), memory, |_| ())
 }
 
 pub(super) fn paths_with_state(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
     inputs: usize,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>),
 ) -> Vec<Path> {
@@ -161,7 +161,7 @@ pub(super) fn paths_with_state_in_order(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
     inputs: usize,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>),
     reverse: bool,
@@ -183,7 +183,7 @@ fn paths_with_solver_state(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
     inputs: usize,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>, &mut Solver<B64>),
     collect_type_errors: bool,
@@ -196,7 +196,7 @@ fn paths_with_solver_state_in_order(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
     inputs: usize,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>, &mut Solver<B64>),
     collect_type_errors: bool,
@@ -216,7 +216,7 @@ fn paths_with_solver_state_in_order(
         frame.vars_mut().insert(test_name(900 + index as u32), UVal::Init(Val::Symbolic(symbol)));
     }
     configure(&mut frame, &mut solver);
-    let mut state = TaskState::new().with_execution_limits(limits).with_region_observations(reverse, false);
+    let mut state = TaskState::new().with_execution_options(limits).with_region_observations(reverse, false);
     state.speculation_stats = speculation::SpeculationStats::new(true);
     let output = Mutex::new((Vec::new(), 0));
     start_single(
@@ -340,7 +340,7 @@ fn differential(
     complete: bool,
     expected_records: usize,
 ) -> (usize, usize) {
-    differential_organizers(instrs, shared, inputs, complete, ExecutionLimits::default(), expected_records)
+    differential_organizers(instrs, shared, inputs, complete, ExecutionOptions::default(), expected_records)
 }
 
 fn differential_organizers(
@@ -348,7 +348,7 @@ fn differential_organizers(
     shared: &SharedState<'static, B64>,
     inputs: usize,
     complete: bool,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     expected_records: usize,
 ) -> (usize, usize) {
     let memory = crate::memory::Memory::new();
@@ -380,14 +380,14 @@ fn check_organizers(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
     inputs: usize,
-    limits: ExecutionLimits,
+    limits: ExecutionOptions,
     configure: impl Fn(&mut LocalFrame<'static, B64>),
     check: impl Fn(&[Path]),
 ) -> [Vec<Path>; 2] {
     use crate::config::MergeStrategy::{Flat, Recursive};
     let [(stack, stack_rejections), (queue, queue_rejections)] = [Recursive, Flat].map(|strategy| {
         let mut limits = limits.clone().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        limits.path_merge.merge_strategy = strategy;
         let (paths, _, rejections) = paths_with_solver_state(
             instrs.clone(),
             shared,
@@ -430,7 +430,7 @@ fn unordered_register_reads_observe_same_arm_writes() {
         Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()),
         Instr::End,
     ];
-    assert_eq!(differential_organizers(program, &shared, 1, true, ExecutionLimits::default(), 1), (2, 1));
+    assert_eq!(differential_organizers(program, &shared, 1, true, ExecutionOptions::default(), 1), (2, 1));
 }
 
 /// 也供预期拒绝合并的用例复用等价判据，拒绝行为由用例另外检查。
@@ -519,10 +519,10 @@ fn region_merge_grouped_arrivals_keep_guards_and_register_traces() {
                 }
             })
         };
-        let ordinary = run(ExecutionLimits::default().with_path_merging(false));
+        let ordinary = run(ExecutionOptions::default().with_path_merging(false));
         for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-            let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_strategy = strategy;
+            let mut limits = ExecutionOptions::default().with_path_merging(true);
+            limits.path_merge.merge_strategy = strategy;
             let grouped = run(limits);
             assert_eq!(equivalent_paths(&ordinary, &grouped, 2, true), (4, expected), "{strategy:?}");
             equivalent_register_paths(&ordinary, &grouped, 2);
@@ -605,7 +605,7 @@ fn check_group_register_reads(repeated: bool, omit_one: bool) {
     ];
     let run = |limits| paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |_| ());
     let count = if repeated { 2 } else { 1 };
-    let ordinary = run(ExecutionLimits::default().with_path_merging(false));
+    let ordinary = run(ExecutionOptions::default().with_path_merging(false));
     let check_reads = |paths: &[Path]| {
         use smtlib::Exp::{Bool, Var};
 
@@ -653,8 +653,8 @@ fn check_group_register_reads(repeated: bool, omit_one: bool) {
     };
     check_reads(&ordinary);
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_strategy = strategy;
         let merged = run(limits);
         assert_eq!(equivalent_paths(&ordinary, &merged, 2, true), (4, 1), "{strategy:?}");
         assert!(!merged[0].records.is_empty(), "{strategy:?}");
@@ -968,7 +968,7 @@ fn idle_join_keeps_unverified_arrivals_merged() {
     frame.function_name = function;
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
     let limits = policy_limits(&shared, vec![(function, crate::config::MergeMode::Adaptive)]);
-    let state = TaskState::new().with_execution_limits(limits);
+    let state = TaskState::new().with_execution_options(limits);
     let finished = Arc::new(Mutex::new(Vec::new()));
     start_multi(
         2,
@@ -1091,7 +1091,7 @@ fn region_merge_single_arm_register_read_union_and_guard() {
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
     frame.regs_mut().insert(register, false, UVal::Uninit(Box::leak(Box::new(Ty::Bool))));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let output = Mutex::new(0);
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -1182,8 +1182,8 @@ pub(super) fn check_direct_memory_effect_rejection() {
         0..1,
         Box::new(super::region_memory_write_tests::CountingDevice(Arc::new(AtomicUsize::new(0)))),
     ));
-    let limits = ExecutionLimits::default().with_path_merging(true);
-    let state = TaskState::new().with_execution_limits(limits);
+    let limits = ExecutionOptions::default().with_path_merging(true);
+    let state = TaskState::new().with_execution_options(limits);
     let queue = Worker::new_lifo();
     let sink = SingleForkSink { queue: &queue };
     let before = solver.trace().to_vec().len();
@@ -1231,7 +1231,7 @@ pub(super) fn check_region_rejection_locations_and_timeout() {
     let context = Context::new(Config::new());
     let mut solver = Solver::new(&context);
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let queue = Worker::new_lifo();
     assert!(matches!(
         region_merge::try_region(
@@ -1264,26 +1264,24 @@ pub(super) fn check_region_rejection_locations_and_timeout() {
 pub(super) fn policy_limits(
     shared: &SharedState<B64>,
     rules: Vec<(Name, crate::config::MergeMode)>,
-) -> ExecutionLimits {
-    use crate::config::{ExecutionLimitsConfig, MergePolicyConfig, MergePolicySelectorConfig};
-    let config = ExecutionLimitsConfig {
+) -> ExecutionOptions {
+    use crate::config::{ExecutionConfig, MergePolicyConfig, MergePolicySelectorConfig};
+    let config = ExecutionConfig {
         path_merge: crate::config::PathMergeConfig {
             regions: Some(
                 rules
                     .into_iter()
-                    .map(|(name, mode)| {
-                        crate::config::PathMergeRegionConfig::MergePolicy(MergePolicyConfig {
-                            mode,
-                            selector: MergePolicySelectorConfig::Function(shared.symtab.to_str(name).to_owned()),
-                        })
+                    .map(|(name, mode)| MergePolicyConfig {
+                        mode,
+                        selector: MergePolicySelectorConfig::Function(shared.symtab.to_str(name).to_owned()),
                     })
                     .collect(),
             ),
             ..Default::default()
         },
-        ..ExecutionLimitsConfig::default()
+        ..ExecutionConfig::default()
     };
-    ExecutionLimits::default().with_config(&config, &shared.symtab)
+    ExecutionOptions::from_config(&config, &shared.symtab)
 }
 
 #[test]
@@ -1346,7 +1344,7 @@ fn region_merge_force_process_failure_and_off_conflict() {
         } else {
             vec![(root, MergeMode::Force)]
         };
-        let state = TaskState::new().with_execution_limits(policy_limits(&shared, rules));
+        let state = TaskState::new().with_execution_options(policy_limits(&shared, rules));
         let mut frame = make_frame(program);
         frame.function_name = root;
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -1443,7 +1441,7 @@ fn region_merge_policy_inheritance_and_global_off() {
         if let Some(inner) = inner {
             rules.push((callee, inner));
         }
-        let state = TaskState::new().with_execution_limits(policy_limits(&shared, rules));
+        let state = TaskState::new().with_execution_options(policy_limits(&shared, rules));
         let mut frame = make_frame(vec![
             Instr::Jump(input(0), 3, info()),
             Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
@@ -1769,6 +1767,11 @@ fn region_merge_non_returning_fixed_point_is_conservative_for_recursion_and_exce
 
 #[test]
 fn region_merge_unique_monomorphize_and_retry_in_real_arms() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::region_merge_unique_monomorphize_and_retry_in_real_arms"))
+    {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: false, ..Default::default() }.configure();
     let shared = empty_shared_state();
     let result = test_name(990);
     let temporary = test_name(991);
@@ -1819,7 +1822,7 @@ fn default_symbolic_dag_merges_a_diamond_and_honors_explicit_disable() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    let disabled = crate::config::ExecutionLimitsConfig {
+    let disabled = crate::config::ExecutionConfig {
         path_merge: crate::config::PathMergeConfig { enabled: Some(false), ..Default::default() },
         ..Default::default()
     };
@@ -1828,7 +1831,7 @@ fn default_symbolic_dag_merges_a_diamond_and_honors_explicit_disable() {
             program.clone(),
             &shared,
             1,
-            ExecutionLimits::for_symbolic_dag(config, &shared.symtab),
+            ExecutionOptions::for_symbolic_dag(config.unwrap_or(&Default::default()), &shared.symtab),
             crate::memory::Memory::new(),
             |_| {},
         );
@@ -1949,7 +1952,7 @@ fn region_merge_nested_single_read_keeps_complete_guard() {
     let h = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(g)));
     frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(h)));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
         &shared,
@@ -1999,7 +2002,7 @@ fn region_merge_partial_register_write_reuses_original_unwritten_fields() {
     let mut solver = Solver::new(&context);
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let count = Mutex::new(0);
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -2079,7 +2082,7 @@ fn region_merge_repeated_pure_calls_keep_distinct_local_initial_values() {
     let inner = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(outer)));
     frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(inner)));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
         &shared,
@@ -2164,7 +2167,7 @@ fn region_merge_force_static_validation_before_execution() {
         ),
     );
     let limits = policy_limits(&shared, vec![(function, crate::config::MergeMode::Force)]);
-    let diagnostic = validate_force_regions(&shared, &limits).unwrap_err();
+    let diagnostic = validate_force_regions(&shared, &limits.path_merge).unwrap_err();
     let diagnostic: serde_json::Value =
         serde_json::from_str(&diagnostic).expect("加载期 Force 拒绝也必须给出结构化诊断");
     assert_eq!(diagnostic["rule"], 0);
@@ -2216,13 +2219,13 @@ fn region_merge_force_preflight_shares_constant_return_pruning() {
     for (preflight_first, preflight_last) in [(false, false), (true, false), (false, true)] {
         let (shared, function, program) = fixture(false);
         let mut force = policy_limits(&shared, vec![(function, MergeMode::Force)]);
-        force.region_loop_analysis = false;
-        let mut adaptive = ExecutionLimits::default().with_path_merging(true);
-        adaptive.region_loop_analysis = force.region_loop_analysis;
-        validate_force_regions(&shared, &adaptive).unwrap();
+        force.path_merge.region_loop_analysis = false;
+        let mut adaptive = ExecutionOptions::default().with_path_merging(true);
+        adaptive.path_merge.region_loop_analysis = force.path_merge.region_loop_analysis;
+        validate_force_regions(&shared, &adaptive.path_merge).unwrap();
         assert!(shared.function_regions.lock().unwrap().is_empty());
         if preflight_first {
-            validate_force_regions(&shared, &force).unwrap();
+            validate_force_regions(&shared, &force.path_merge).unwrap();
         }
         let paths = paths_with_state(program, &shared, 1, adaptive, crate::memory::Memory::new(), |frame| {
             frame.function_name = function;
@@ -2230,10 +2233,10 @@ fn region_merge_force_preflight_shares_constant_return_pruning() {
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].records.len(), 1);
         if preflight_last {
-            validate_force_regions(&shared, &force).unwrap();
+            validate_force_regions(&shared, &force.path_merge).unwrap();
         }
         let mut cache = shared.function_regions.lock().unwrap();
-        let analysis = cache.get_mut(&(function, force.region_loop_analysis)).unwrap();
+        let analysis = cache.get_mut(&(function, force.path_merge.region_loop_analysis)).unwrap();
         let constant_edges: Vec<_> = analysis.cfg().successors(CONSTANT_PC).collect();
         assert_eq!(constant_edges.len(), 1);
         assert_eq!(constant_edges[0].0, RegionPoint::Instruction(6));
@@ -2246,8 +2249,9 @@ fn region_merge_force_preflight_shares_constant_return_pruning() {
 
     let (shared, function, _) = fixture(true);
     let mut force = policy_limits(&shared, vec![(function, MergeMode::Force)]);
-    force.region_loop_analysis = false;
-    let error: serde_json::Value = serde_json::from_str(&validate_force_regions(&shared, &force).unwrap_err()).unwrap();
+    force.path_merge.region_loop_analysis = false;
+    let error: serde_json::Value =
+        serde_json::from_str(&validate_force_regions(&shared, &force.path_merge).unwrap_err()).unwrap();
     assert_eq!(error["function"], "force_constant_region");
     assert_eq!(error["branch_pc"], BRANCH_PC);
     assert_eq!(error["reason"], "SpeculativeRejectReason::NoJoin");
@@ -2482,16 +2486,19 @@ fn region_merge_records_json_lines_and_parallel_writes() {
     std::fs::remove_file(path).unwrap();
     assert!(text.ends_with('\n'));
     let mut records: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(records.len(), 34, "每次成功提交只写一行，含死亡臂剪枝");
+    assert_eq!(records.len(), 34, "32 次合并加两条出口投影；全死区域不发布记录");
+    let projection = records.pop().unwrap();
+    assert_eq!(projection["outcome"], "projected");
+    assert_eq!(projection["input_symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(projection["single_arm_reads"], serde_json::json!([]));
     let surviving = records.pop().unwrap();
+    assert_eq!(surviving["outcome"], "projected");
+    assert_eq!(surviving["task_id"], projection["task_id"]);
     assert_eq!(surviving["single_arm_reads"].as_array().unwrap().len(), 1);
     assert_eq!(surviving["single_arm_reads"][0]["guard"]["expression"], "v0");
-    let dead = records.pop().unwrap();
-    assert_eq!(dead["outcome"], "dead");
-    assert_eq!(dead["input_symbols"].as_array().unwrap().len(), 1);
-    assert_eq!(dead["single_arm_reads"], serde_json::json!([]));
     let mut ids = HashSet::new();
     for record in records {
+        assert_eq!(record["outcome"], "merged");
         assert!(ids.insert(record["record_id"].as_u64().unwrap()));
         assert_eq!(record["schema_version"], 2);
         assert!(record["function"].is_string());
@@ -2665,7 +2672,7 @@ fn region_merge_union_initial_value_constraints() {
                     frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(h)));
                     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(g)));
                     let state =
-                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merge));
+                        TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(merge));
                     let count = Mutex::new(0);
                     start_single(
                         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -2888,7 +2895,7 @@ fn region_merge_force_and_adaptive_errors() {
             Instr::End,
         ];
         let force = std::env::var_os("ISLA_REGION_FORCE_ERROR_CASE").is_some();
-        let state = TaskState::new().with_execution_limits(policy_limits(
+        let state = TaskState::new().with_execution_options(policy_limits(
             &shared,
             vec![(root, if force { crate::config::MergeMode::Force } else { crate::config::MergeMode::Adaptive })],
         ));
@@ -2968,7 +2975,7 @@ fn region_merge_records_disabled_skips_scan() {
             Instr::End,
         ];
         let state = TaskState::<B64>::new();
-        assert!(state.execution_limits.is_none());
+        assert!(state.execution_options.is_none());
         let ignored = std::env::temp_dir().join(format!("isla-region-ignored-{}.jsonl", std::process::id()));
         std::env::set_var("ISLA_MERGE_RECORDS", &ignored);
         let before = merge_record::DEPENDENCY_SCANS.load(Ordering::Relaxed);
@@ -3041,14 +3048,14 @@ fn assert_merge_enumeration_reference(
             );
         }
     }
-    let mut limits = state.execution_limits.as_ref().unwrap().clone();
-    limits.merge_enumeration.class_cap = None;
-    limits.merge_enumeration.path_cap = None;
-    let reference_state = TaskState::new().with_execution_limits(limits);
+    let mut limits = state.execution_options.as_ref().unwrap().clone();
+    limits.path_merge.merge_enumeration.class_cap = None;
+    limits.path_merge.merge_enumeration.path_cap = None;
+    let reference_state = TaskState::new().with_execution_options(limits);
     let reference = frame.enumerate_merges_blocking(solver, &reference_state, shared, result).unwrap().unwrap();
-    let mut count_limits = reference_state.execution_limits.as_ref().unwrap().clone();
-    count_limits.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
-    let count_state = TaskState::new().with_execution_limits(count_limits);
+    let mut count_limits = reference_state.execution_options.as_ref().unwrap().clone();
+    count_limits.path_merge.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
+    let count_state = TaskState::new().with_execution_options(count_limits);
     let before = solver.trace().to_vec().len();
     let counted = frame
         .enumerate_merges_with(solver, &count_state, shared, &Val::Symbolic(Sym { id: u32::MAX }), &mut |_, _, _| {
@@ -3134,7 +3141,7 @@ fn assert_merge_enumeration_reference(
         }
     }
     assert_eq!(output["enumerated_total"], total);
-    let config = &state.execution_limits.as_ref().unwrap().merge_enumeration;
+    let config = &state.execution_options.as_ref().unwrap().path_merge.merge_enumeration;
     let remaining = actual.len() < expected.len()
         || output["guard_classes"].as_array().unwrap().iter().any(|c| c["truncated"] == true);
     assert_eq!(output["path_truncated"], Some(total) == config.path_cap && remaining);
@@ -3183,9 +3190,9 @@ fn merge_enumeration_nested_context_and_fork_inheritance() {
     let mut second = unfreeze_frame(&frozen);
     second.region_merge_records.clear();
     assert_eq!(first.region_merge_records().len(), 2);
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration.enabled = true;
-    let state = TaskState::new().with_execution_limits(limits);
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration.enabled = true;
+    let state = TaskState::new().with_execution_options(limits);
     let before = solver.trace().to_vec().len();
     let output = first.enumerate_merges(&mut solver, &state, &shared, &path.value).unwrap().unwrap();
     assert_merge_enumeration_reference(&first, &mut solver, &state, &shared, &path.value, &output);
@@ -3194,12 +3201,12 @@ fn merge_enumeration_nested_context_and_fork_inheritance() {
     assert_eq!(output["path_truncated"], false);
     assert_eq!(before, solver.trace().to_vec().len(), "枚举不得污染路径求解器");
     for path_cap in [None, Some(1), Some(2), Some(3), Some(4)] {
-        let mut count_limits = state.execution_limits.as_ref().unwrap().clone();
-        count_limits.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
-        count_limits.merge_enumeration.class_cap = Some(1);
-        count_limits.merge_enumeration.path_cap = path_cap;
+        let mut count_limits = state.execution_options.as_ref().unwrap().clone();
+        count_limits.path_merge.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
+        count_limits.path_merge.merge_enumeration.class_cap = Some(1);
+        count_limits.path_merge.merge_enumeration.path_cap = path_cap;
         let counted = first
-            .enumerate_merges(&mut solver, &TaskState::new().with_execution_limits(count_limits), &shared, &path.value)
+            .enumerate_merges(&mut solver, &TaskState::new().with_execution_options(count_limits), &shared, &path.value)
             .unwrap()
             .unwrap();
         assert_eq!(counted["counted_classes"], path_cap.map_or(3, |cap| cap.min(3)));
@@ -3273,9 +3280,9 @@ fn merge_enumeration_coupled_slices_caps_and_failure_result() {
         single_arm_reads: vec![].into(),
         memory_reads: Vec::new().into(),
     });
-    let mut rollback_limits = ExecutionLimits::default();
-    rollback_limits.merge_enumeration.enabled = true;
-    let rollback_state = TaskState::new().with_execution_limits(rollback_limits);
+    let mut rollback_limits = ExecutionOptions::default();
+    rollback_limits.path_merge.merge_enumeration.enabled = true;
+    let rollback_state = TaskState::new().with_execution_options(rollback_limits);
     let before = solver.trace().to_vec().len();
     let error = frame.enumerate_merges_with(&mut solver, &rollback_state, &shared, &Val::Unit, &mut |_, _, _| {
         Err(ExecError::Unproven(crate::error::SmtError::DeferredQuery { source_loc: info(), purpose: "enumeration" }))
@@ -3286,10 +3293,10 @@ fn merge_enumeration_coupled_slices_caps_and_failure_result() {
     for (class_cap, path_cap, count, truncated) in
         [(None, None, 3, false), (Some(2), None, 2, true), (None, Some(1), 1, true), (Some(3), Some(3), 3, false)]
     {
-        let mut limits = ExecutionLimits::default();
-        limits.merge_enumeration =
+        let mut limits = ExecutionOptions::default();
+        limits.path_merge.merge_enumeration =
             crate::config::MergeEnumerationConfig { enabled: true, class_cap, path_cap, ..Default::default() };
-        let state = TaskState::new().with_execution_limits(limits);
+        let state = TaskState::new().with_execution_options(limits);
         // 正常处理器失败结果仍必须枚举，不按返回构造子筛掉。
         let failure = Val::Ctor(fault, Box::new(Val::Symbolic(bits)));
         let output = frame.enumerate_merges(&mut solver, &state, &shared, &failure).unwrap().unwrap();
@@ -3297,10 +3304,10 @@ fn merge_enumeration_coupled_slices_caps_and_failure_result() {
         assert_eq!(output["enumerated_total"], count);
         assert_eq!(output["guard_classes"][0]["truncated"], truncated);
         assert_eq!(output["path_truncated"], path_cap == Some(1));
-        let mut count_limits = state.execution_limits.as_ref().unwrap().clone();
-        count_limits.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
+        let mut count_limits = state.execution_options.as_ref().unwrap().clone();
+        count_limits.path_merge.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
         let counted = frame
-            .enumerate_merges(&mut solver, &TaskState::new().with_execution_limits(count_limits), &shared, &failure)
+            .enumerate_merges(&mut solver, &TaskState::new().with_execution_options(count_limits), &shared, &failure)
             .unwrap()
             .unwrap();
         assert_eq!(counted["counted_classes"], 1);
@@ -3349,9 +3356,9 @@ fn merge_enumeration_coupled_slices_caps_and_failure_result() {
     record.arm = "then";
     record.condition = child;
     frame.region_merge_records.push(record);
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration.enabled = true;
-    let state = TaskState::new().with_execution_limits(limits);
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration.enabled = true;
+    let state = TaskState::new().with_execution_options(limits);
     let output = frame.enumerate_merges(&mut solver, &state, &shared, &Val::Unit).unwrap().unwrap();
     assert_eq!(output["guard_classes"].as_array().unwrap().len(), 1, "内层上下文不成立不得多算叶子");
     assert_eq!(output["enumerated_total"], 6, "二级仍应展开所有守卫测试过的三位可行组合");
@@ -3386,17 +3393,17 @@ fn merge_enumeration_extract_of_derived_symbol() {
         single_arm_reads: vec![].into(),
         memory_reads: Vec::new().into(),
     });
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration.enabled = true;
-    let state = TaskState::new().with_execution_limits(limits);
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration.enabled = true;
+    let state = TaskState::new().with_execution_options(limits);
     let output = frame.enumerate_merges(&mut solver, &state, &shared, &Val::Symbolic(derived)).unwrap().unwrap();
     assert_merge_enumeration_reference(&frame, &mut solver, &state, &shared, &Val::Symbolic(derived), &output);
     assert_eq!(output["guard_classes"][0]["guard_assignment"]["0"], false, "DFS 固定先访问假分支");
     assert_eq!(output["enumerated_total"], 4, "必须阻断派生表达式的真实两位取值");
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration.enabled = true;
-    limits.merge_enumeration.class_cap = Some(2);
-    let limited = TaskState::new().with_execution_limits(limits);
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration.enabled = true;
+    limits.path_merge.merge_enumeration.class_cap = Some(2);
+    let limited = TaskState::new().with_execution_options(limits);
     let output = frame.enumerate_merges(&mut solver, &limited, &shared, &Val::Unit).unwrap().unwrap();
     assert_eq!(output["enumerated_total"], 3);
     assert_eq!(output["guard_classes"].as_array().unwrap().len(), 2, "类上限不应阻止其他类枚举");
@@ -3436,14 +3443,14 @@ fn merge_enumeration_深守卫与记录倒序不依赖保存点栈深度() {
             memory_reads: vec![].into(),
         });
     }
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
         class_cap: Some(1),
         path_cap: Some(2),
         ..Default::default()
     };
-    let state = TaskState::new().with_execution_limits(limits);
+    let state = TaskState::new().with_execution_options(limits);
     let before = solver.trace().to_vec().len();
     let output = frame.enumerate_merges(&mut solver, &state, &shared, &Val::Unit).unwrap().unwrap();
     assert_merge_enumeration_reference(&frame, &mut solver, &state, &shared, &Val::Unit, &output);
@@ -3487,14 +3494,14 @@ fn merge_enumeration_单路径16384类且每类只消费一次模型() {
             memory_reads: vec![].into(),
         });
     }
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
         class_cap: Some(1),
         path_cap: Some(16384),
         ..Default::default()
     };
-    let state = TaskState::new().with_execution_limits(limits);
+    let state = TaskState::new().with_execution_options(limits);
     let before = solver.trace().to_vec().len();
     let mut calls = 0;
     let output = frame
@@ -3557,8 +3564,8 @@ fn merge_enumeration_按需语料保持守卫集合与规范类号() {
         (true, Some(3), &[("0001", 0), ("1011", 1), ("1111", 2)], true),
         (true, Some(4), all, false),
     ] {
-        let mut limits = ExecutionLimits::default();
-        limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+        let mut limits = ExecutionOptions::default();
+        limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: true,
             class_cap: Some(1),
             path_cap: class_limit,
@@ -3566,7 +3573,7 @@ fn merge_enumeration_按需语料保持守卫集合与规范类号() {
             bounded_class_dfs,
             ..Default::default()
         };
-        let state = TaskState::new().with_execution_limits(limits);
+        let state = TaskState::new().with_execution_options(limits);
         let output = frame.enumerate_merges(&mut solver, &state, &shared, &Val::Unit).unwrap().unwrap();
         let classes = output["guard_classes"]
             .as_array()
@@ -3589,15 +3596,15 @@ fn merge_enumeration_按需语料保持守卫集合与规范类号() {
 fn merge_enumeration_首个守卫类的求解次数不随守卫记录增长() {
     let shared = empty_shared_state();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
         class_cap: Some(1),
         path_cap: Some(1),
         bounded_class_dfs: true,
         ..Default::default()
     };
-    let state = TaskState::new().with_execution_limits(limits);
+    let state = TaskState::new().with_execution_options(limits);
     let checks = |guards| {
         let context = Context::new(Config::new());
         let mut solver = Solver::new(&context);
@@ -3628,8 +3635,8 @@ fn merge_enumeration_首个守卫类的求解次数不随守卫记录增长() {
         assert_eq!(output["path_truncated"], true);
         crate::smt::thread_smt_check_count() - before
     };
-    assert_eq!(checks(1), 6);
-    assert_eq!(checks(96), 6);
+    assert_eq!(checks(1), 5);
+    assert_eq!(checks(96), 5);
 }
 
 #[test]
@@ -3642,9 +3649,9 @@ fn merge_enumeration_并行分区继承程序停止域() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::new(&context);
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration.enabled = true;
-    let state = TaskState::new().with_execution_limits(limits);
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration.enabled = true;
+    let state = TaskState::new().with_execution_options(limits);
     let frame = make_frame(vec![Instr::End]);
     let _control = ProgramControl::install();
     let _checks = CheckScope::enter(true);
@@ -3696,15 +3703,15 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
     for cap in [5, 24, 30] {
         let mut reference = None;
         for threads in [1, 3, 4] {
-            let mut limits = ExecutionLimits::default();
-            limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+            let mut limits = ExecutionOptions::default();
+            limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
                 enabled: true,
                 class_cap: Some(1),
                 path_cap: Some(cap),
                 enumeration_threads: threads,
                 ..Default::default()
             };
-            let state = TaskState::new().with_execution_limits(limits.clone());
+            let state = TaskState::new().with_execution_options(limits.clone());
             let calls = Mutex::new(Vec::new());
             let output = frame
                 .enumerate_merges_parallel_with(&mut solver, &state, &shared, &Val::Unit, &|class, solution, _| {
@@ -3746,9 +3753,9 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
                     "必须在多个线程上物化"
                 );
             }
-            limits.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
+            limits.path_merge.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
             let counted = frame
-                .enumerate_merges(&mut solver, &TaskState::new().with_execution_limits(limits), &shared, &Val::Unit)
+                .enumerate_merges(&mut solver, &TaskState::new().with_execution_options(limits), &shared, &Val::Unit)
                 .unwrap()
                 .unwrap();
             assert_eq!(counted["counted_classes"], classes.len());
@@ -3772,15 +3779,15 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
         record.condition = condition;
         frame.region_merge_records.push(record);
     }
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
         path_cap: Some(1),
         enumeration_threads: 4,
         ..Default::default()
     };
     let output = frame
-        .enumerate_merges(&mut solver, &TaskState::new().with_execution_limits(limits.clone()), &shared, &Val::Unit)
+        .enumerate_merges(&mut solver, &TaskState::new().with_execution_options(limits.clone()), &shared, &Val::Unit)
         .unwrap()
         .unwrap();
     assert_eq!(output["counted_classes"], 1);
@@ -3791,7 +3798,7 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
     // 原路径不可满足是合法的空域；不能误当成已证明前缀的内部错误。
     solver.assert(smtlib::Exp::Bool(false));
     let empty = frame
-        .enumerate_merges(&mut solver, &TaskState::new().with_execution_limits(limits), &shared, &Val::Unit)
+        .enumerate_merges(&mut solver, &TaskState::new().with_execution_options(limits), &shared, &Val::Unit)
         .unwrap()
         .unwrap();
     assert_eq!(empty["counted_classes"], 0);
@@ -3830,14 +3837,14 @@ fn merge_enumeration_real_ir_pte_is_invalid() {
     for (merge, class_cap, path_cap) in
         [(false, 1024, 65536), (true, 1024, 65536), (true, usize::MAX, usize::MAX), (true, 2, 5)]
     {
-        let mut limits = ExecutionLimits::default().with_path_merging(merge);
-        limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+        let mut limits = ExecutionOptions::default().with_path_merging(merge);
+        limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: merge,
             class_cap: Some(class_cap),
             path_cap: Some(path_cap),
             ..Default::default()
         };
-        let state = TaskState::new().with_execution_limits(limits);
+        let state = TaskState::new().with_execution_options(limits);
         let mut frame = LocalFrame::new(function, args, ret_ty, None, body);
         frame.add_regs(&initialized.regs).add_lets(&initialized.lets);
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -3900,8 +3907,8 @@ fn merge_enumeration_real_ir_pte_is_invalid() {
                     }
                     if merge && class_cap == 1024 {
                         for domain_cap in [256, 1] {
-                            let mut prediction_limits = ExecutionLimits::default();
-                            prediction_limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+                            let mut prediction_limits = ExecutionOptions::default();
+                            prediction_limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
                                 enabled: true,
                                 mode: crate::config::MergeEnumerationMode::Predict,
                                 predict_probes: Some(256),
@@ -3913,7 +3920,7 @@ fn merge_enumeration_real_ir_pte_is_invalid() {
                             let prediction = frame
                                 .enumerate_merges(
                                     &mut solver,
-                                    &TaskState::new().with_execution_limits(prediction_limits),
+                                    &TaskState::new().with_execution_options(prediction_limits),
                                     shared,
                                     &value,
                                 )
@@ -3971,10 +3978,10 @@ fn sample_run<'ir>(
     samples: &[crate::executor::samples::Sample],
 ) -> (Vec<crate::executor::samples::Sample>, serde_json::Value) {
     use crate::executor::samples::{SampleChecker, SamplePath};
-    let mut limits = ExecutionLimits::default().with_path_merging(merge);
-    limits.merge_enumeration.enabled = merge;
-    limits.merge_enumeration.path_cap = Some(10);
-    let state = std::sync::Arc::new(TaskState::new().with_execution_limits(limits));
+    let mut limits = ExecutionOptions::default().with_path_merging(merge);
+    limits.path_merge.merge_enumeration.enabled = merge;
+    limits.path_merge.merge_enumeration.path_cap = Some(10);
+    let state = std::sync::Arc::new(TaskState::new().with_execution_options(limits));
     let collector_state = state.clone();
     let checker = std::sync::Arc::new(SampleChecker::new(samples.to_vec()));
     let collector_checker = checker.clone();
@@ -4659,7 +4666,7 @@ fn region_merge_real_get_xlpe_diagnosis() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merge));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(merge));
         let mut frame = LocalFrame::new(function, params, ret, None, body);
         frame.add_regs(&initialized.regs).add_lets(&initialized.lets);
         reset_registers(0, &mut frame, &state, shared, &mut solver, info()).unwrap();
@@ -4838,8 +4845,8 @@ fn merge_enumeration_class_cap_1_完整代表跨线程逐字节一致且取规�
             memory_guards: BTreeMap::new(),
             register_write_guards: BTreeMap::new(),
         };
-        let mut limits = ExecutionLimits::default();
-        limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+        let mut limits = ExecutionOptions::default();
+        limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: true,
             class_cap: Some(1),
             path_cap: Some(100),
@@ -4851,7 +4858,7 @@ fn merge_enumeration_class_cap_1_完整代表跨线程逐字节一致且取规�
         let output = frame
             .enumerate_merges_parallel_with(
                 &mut solver,
-                &TaskState::new().with_execution_limits(limits),
+                &TaskState::new().with_execution_options(limits),
                 &shared,
                 &path.result,
                 &|class, solution, model| {
@@ -4928,8 +4935,8 @@ fn merge_enumeration_stride_只消费dfs序号倍数且预算不变() {
         let masked = solver.define_const(Extract(3, 0, Box::new(Var(input))), info());
         let guard = solver.define_const(Eq(Box::new(Var(masked)), Box::new(smtlib::bits64(0, 4))), info());
         frame.region_merge_records[0].condition = guard;
-        let mut limits = ExecutionLimits::default();
-        limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+        let mut limits = ExecutionOptions::default();
+        limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: true,
             sample_stride: stride,
             class_cap: Some(class_cap),
@@ -4937,7 +4944,7 @@ fn merge_enumeration_stride_只消费dfs序号倍数且预算不变() {
             enumeration_threads,
             ..Default::default()
         };
-        let state = TaskState::new().with_execution_limits(limits);
+        let state = TaskState::new().with_execution_options(limits);
         let path = crate::executor::samples::SamplePath {
             terminal: Default::default(),
             pre: BTreeMap::from([("input".into(), Val::Symbolic(input)), ("extra".into(), Val::Symbolic(extra))]),
@@ -5059,8 +5066,8 @@ fn merge_enumeration_budget_边枚举边回调并正常截断回滚() {
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let frame = make_frame(vec![Instr::End]);
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
         outputs: vec![crate::config::SampleOutputConfig {
             format: crate::config::SampleOutputFormat::Binary,
@@ -5069,7 +5076,7 @@ fn merge_enumeration_budget_边枚举边回调并正常截断回滚() {
         max_output_bytes: Some(25_000_000_000),
         ..Default::default()
     };
-    let state = TaskState::new().with_execution_limits(limits);
+    let state = TaskState::new().with_execution_options(limits);
     let output = frame
         .enumerate_merges_output_with(
             &mut solver,
@@ -5130,8 +5137,8 @@ fn merge_enumeration_budget_256组合及多线程守卫规范编号() {
             })
             .into_iter()
             .collect();
-        let mut limits = ExecutionLimits::default();
-        limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+        let mut limits = ExecutionOptions::default();
+        limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: true,
             enumeration_threads: threads,
             outputs,
@@ -5141,7 +5148,7 @@ fn merge_enumeration_budget_256组合及多线程守卫规范编号() {
         let output = frame
             .enumerate_merges_output_with(
                 &mut solver,
-                &TaskState::new().with_execution_limits(limits),
+                &TaskState::new().with_execution_options(limits),
                 &shared,
                 &Val::Unit,
                 &|class, _, slices, _, _| {
@@ -5204,8 +5211,8 @@ fn merge_enumeration_budget_路径上限恰好落在类末仍标记后续类截�
         single_arm_reads: vec![].into(),
         memory_reads: vec![].into(),
     });
-    let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+    let mut limits = ExecutionOptions::default();
+    limits.path_merge.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
         path_cap: Some(256),
         enumeration_threads: 1,
@@ -5219,7 +5226,7 @@ fn merge_enumeration_budget_路径上限恰好落在类末仍标记后续类截�
     let output = frame
         .enumerate_merges_output_with(
             &mut solver,
-            &TaskState::new().with_execution_limits(limits),
+            &TaskState::new().with_execution_options(limits),
             &shared,
             &Val::Unit,
             &|_, _, _, _, _| Ok(()),
@@ -5308,7 +5315,7 @@ fn merge_diagnostics_execution_is_observational() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let slot = shared.symtab.intern("zdiagnostic_slot");
-    let limits = ExecutionLimits::default().with_path_merging(true);
+    let limits = ExecutionOptions::default().with_path_merging(true);
     let program = vec![
         Instr::Jump(input(0), 3, info()),
         super::nested_merge_failure_tests::vector_arm(slot, 1, true),
@@ -5462,7 +5469,7 @@ fn region_merge_constant_liveness_dead_read_allows_missing_slot_merge() {
             program.clone(),
             &shared,
             1,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |_| (),
         )
@@ -5534,7 +5541,7 @@ fn deferred_exit_merge_preserves_relation_and_dead_guard() {
         Instr::Goto(8),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, true, if defer_exit_check { 2 } else { 1 }), (2, 1));
+    assert_eq!(differential(program, &shared, 2, true, 1), (2, 1));
 }
 
 #[test]
@@ -5565,8 +5572,8 @@ fn deferred_pessimistic_assertion_certifies_symbolic_condition_at_exit() {
         Instr::End,
     ];
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_strategy = strategy;
         let (paths, _, rejects) = paths_with_solver_state(
             program.clone(),
             &shared,
@@ -5635,7 +5642,7 @@ fn deferred_assert_obligation_keeps_safe_and_rejects_failing_arms() {
         Instr::Goto(9),
         Instr::End,
     ];
-    assert_eq!(differential(safe, &shared, 2, true, 2), (2, 1));
+    assert_eq!(differential(safe, &shared, 2, true, 1), (2, 1));
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let failing = vec![
@@ -5704,9 +5711,9 @@ fn deferred_narrowing_merges_safe_arms_and_reexecutes_overflow() {
                 };
                 frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(guard)));
                 frame.vars_mut().insert(slot, UVal::Init(Val::Symbolic(wide)));
-                let mut limits = ExecutionLimits::default().with_path_merging(true);
-                limits.merge_strategy = strategy;
-                let state = TaskState::new().with_execution_limits(limits);
+                let mut limits = ExecutionOptions::default().with_path_merging(true);
+                limits.path_merge.merge_strategy = strategy;
+                let state = TaskState::new().with_execution_options(limits);
                 let shared = empty_shared_state();
                 let queue = Worker::new_lifo();
                 let sink = SingleForkSink { queue: &queue };
@@ -5831,7 +5838,7 @@ fn deferred_dead_arm_three_rounds_equivalent() {
             program.clone(),
             &shared,
             6,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |_| (),
         )
@@ -5892,8 +5899,8 @@ fn deferred_dead_arm_write_after_assertion_still_rejected() {
             0..1,
             Box::new(super::region_memory_write_tests::CountingDevice(Arc::new(AtomicUsize::new(0)))),
         ));
-        let limits = ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true);
-        let state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(true);
+        let state = TaskState::new().with_execution_options(limits);
         let queue = Worker::new_lifo();
         let sink = SingleForkSink { queue: &queue };
         let outcome = region_merge::try_region(
@@ -5935,7 +5942,7 @@ fn deferred_dead_arm_early_return_keeps_later_false_arm_input() {
             program.clone(),
             &shared,
             6,
-            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            ExecutionOptions::default().with_path_merging(merge).with_region_loop_analysis(true),
             crate::memory::Memory::new(),
             |_| (),
         )
@@ -6241,7 +6248,7 @@ fn no_smt_candidate_merge_does_not_check_assertion_or_exit() {
         Instr::End,
     ]);
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let shared = empty_shared_state();
     let queue = Worker::new_lifo();
     assert!(matches!(
@@ -6286,7 +6293,7 @@ fn partial_commit_default_keeps_root_exit_rollback() {
     ]);
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
     let original_vars = frame.vars().clone();
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let queue = Worker::new_lifo();
@@ -6362,7 +6369,7 @@ fn unify_characterization_region_exit_in_both_modes() {
             Instr::End,
         ]);
         frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
         let shared = empty_shared_state();
         let queue = Worker::new_lifo();
         crate::smt::reset_path_smt_stats();
@@ -6384,7 +6391,7 @@ fn unify_characterization_region_exit_in_both_modes() {
         assert!(queue.is_empty());
         assert_eq!(frame.region_merge_records().len(), 1, "两种求解方式的区域退出合并记录数");
         assert_eq!(crate::smt::path_smt_stats().calls, 0);
-        assert!(!solver.has_stashed_model());
+        assert_eq!(solver.has_stashed_model(), !no_smt);
     }
 }
 
@@ -6469,15 +6476,15 @@ mod region_consumer_tests;
 
 #[test]
 fn region_merge_checks_callee_state_effect_when_reached() {
-    use crate::config::ExecutionLimitsConfig;
+    use crate::config::ExecutionConfig;
 
     let mut shared = empty_shared_state();
-    let library = ExecutionLimits::default();
-    assert!(!library.path_merging);
-    let defaults = ExecutionLimitsConfig::default();
+    let library = ExecutionOptions::default();
+    assert!(!library.path_merge.path_merging);
+    let defaults = ExecutionConfig::default();
     for config in [None, Some(&defaults)] {
-        let limits = ExecutionLimits::for_symbolic_dag(config, &shared.symtab);
-        assert!(limits.path_merging);
+        let limits = ExecutionOptions::for_symbolic_dag(config.unwrap_or(&Default::default()), &shared.symtab);
+        assert!(limits.path_merge.path_merging);
     }
     let callee = helper(&mut shared);
     let (params, ty, body) = shared.functions.get_mut(&callee).unwrap();
@@ -6507,9 +6514,9 @@ fn region_merge_checks_callee_state_effect_when_reached() {
         for no_smt in [false, true] {
             for (effect, merge) in [(Some(false), true), (Some(true), false), (None, false)] {
                 let toml = format!("[path_merge]\nstrategy = \"{strategy}\"");
-                let config: ExecutionLimitsConfig = toml::from_str(&toml).unwrap();
-                let limits = ExecutionLimits::default().with_config(&config, &shared.symtab);
-                let handler = ExecutionLimitHandler::new(&limits);
+                let config: ExecutionConfig = toml::from_str(&toml).unwrap();
+                let limits = ExecutionOptions::from_config(&config, &shared.symtab);
+                let handler = ExecutionLimitHandler::new(&limits.limits);
                 let mut solver_config = Config::new();
                 solver_config.solver_options.no_smt = no_smt;
                 let context = Context::new(solver_config);
@@ -6586,8 +6593,8 @@ fn overlay_execution_error_only_reports_reachable_writes() {
         frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
         frame.vars_mut().insert(values, UVal::Init(updated));
         frame.regs_mut().insert(reg, false, UVal::Init(base));
-        let limits = ExecutionLimits::default().with_path_merging(true);
-        let state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true);
+        let state = TaskState::new().with_execution_options(limits);
         let outcomes = Mutex::new((0, Vec::new()));
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -6690,13 +6697,13 @@ fn zero_announcement_after_join_preserves_members() {
                 let code = solver.declare_bitvector(1, info());
                 frame.vars_mut().insert(opcode, UVal::Init(Val::Symbolic(code)));
                 frame.vars_mut().insert(result, UVal::Init(Val::Unit));
-                let mut limits = ExecutionLimits::default().with_path_merging(mode != 0);
-                limits.merge_strategy = if mode == 2 {
+                let mut limits = ExecutionOptions::default().with_path_merging(mode != 0);
+                limits.path_merge.merge_strategy = if mode == 2 {
                     crate::config::MergeStrategy::Flat
                 } else {
                     crate::config::MergeStrategy::Recursive
                 };
-                let task = TaskState::new().with_execution_limits(limits).with_zero_announce_exit(true);
+                let task = TaskState::new().with_execution_options(limits).with_zero_announce_exit(true);
                 let collected = Mutex::new((Vec::new(), vec![Vec::new(); 16]));
                 start_single(
                     frame.task_with_checkpoint(TaskId::fresh(), &task, checkpoint(&mut solver)),

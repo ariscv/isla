@@ -390,10 +390,10 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
             && execution.catch_return.is_none()
             && state.pc_limit.is_none()
             && state.interrupts.is_empty()
-            && state.execution_limits.as_ref().is_none_or(|limits| {
-                !limits.tracks_policy_forks()
-                    && limits.max_path_depth.is_none()
-                    && limits.max_backjumps_per_loop.is_none()
+            && state.execution_options.as_ref().is_none_or(|limits| {
+                !limits.limits.tracks_policy_forks()
+                    && limits.limits.max_path_depth.is_none()
+                    && limits.limits.max_backjumps_per_loop.is_none()
             })
             && (solver.published_assertion_count() >= 128 || base.region_merge_records.len() >= 64)
     });
@@ -845,17 +845,19 @@ fn prepare_state<'ir, B: BV>(
     }
     let lhs = left.local_state.speculative_access.as_ref().unwrap();
     let rhs = right.local_state.speculative_access.as_ref().unwrap();
-    let limits = state.execution_limits.as_ref();
+    let limits = state.execution_options.as_ref();
     let mut policy_mismatch = None;
     if let Some(limits) = limits {
         // 即使计数相同，合并值仍可能在消费者处引入额外分叉。
-        if limits.tracks_policy_forks() && !Arc::ptr_eq(&left.execution_limit_state, &right.execution_limit_state) {
+        if limits.limits.tracks_policy_forks()
+            && !Arc::ptr_eq(&left.execution_limit_state, &right.execution_limit_state)
+        {
             policy_mismatch = Some(SpeculativeRejectReason::SamplingState);
-        } else if limits.max_path_depth.is_some()
+        } else if limits.limits.max_path_depth.is_some()
             && left.execution_limit_state.control_flow_steps() != right.execution_limit_state.control_flow_steps()
         {
             policy_mismatch = Some(SpeculativeRejectReason::DepthMismatch);
-        } else if limits.max_backjumps_per_loop.is_some()
+        } else if limits.limits.max_backjumps_per_loop.is_some()
             && left.execution_limit_state.loop_counts != right.execution_limit_state.loop_counts
         {
             policy_mismatch = Some(SpeculativeRejectReason::LoopHistoryMismatch);
@@ -872,7 +874,7 @@ fn prepare_state<'ir, B: BV>(
         } else {
             right.execution_limit_state.clone()
         };
-    let poison_limits = state.execution_limits.as_ref();
+    let poison_limits = state.execution_options.as_ref();
     let same_value = |a: Option<&UVal<'ir, B>>, b: Option<&UVal<'ir, B>>| match (a, b) {
         (Some(UVal::Init(a)), Some(UVal::Init(b))) => a == b,
         (Some(UVal::Uninit(a)), Some(UVal::Uninit(b))) => std::ptr::eq(*a, *b),
@@ -954,7 +956,7 @@ fn prepare_state<'ir, B: BV>(
             let reads_guarded = |payload: Option<(&[crate::ir::regions::SlotProjection], Name)>| {
                 poison_limits.is_some_and(|limits| {
                     let cache = shared.function_regions.lock().unwrap();
-                    cache[&(base.function_name, limits.region_loop_analysis)].slot_reads_guarded(
+                    cache[&(base.function_name, limits.path_merge.region_loop_analysis)].slot_reads_guarded(
                         region.join,
                         name,
                         payload,
@@ -1035,7 +1037,7 @@ fn prepare_state<'ir, B: BV>(
                 _ if !lets && name != RETURN && (a.carries_register_reference() || b.carries_register_reference())
                     && limits.is_some_and(|limits|
                         matches!(region.join, RegionPoint::Instruction(pc) if
-                            shared.function_regions.lock().unwrap().get(&(base.function_name, limits.region_loop_analysis))
+                            shared.function_regions.lock().unwrap().get(&(base.function_name, limits.path_merge.region_loop_analysis))
                                 .is_some_and(|regions| regions.reference_unused(pc, name)))) =>
                 {
                     // 后续 IR 不再读取该槽。收集器仍可按输入守卫查看原引用或完整的构造子。
@@ -1252,7 +1254,7 @@ fn prepare_state<'ir, B: BV>(
         let limits = limits.unwrap();
         if ![left, right, &merged]
             .into_iter()
-            .all(|frame| region_merge::limits_unreachable(frame, solver, shared, limits))
+            .all(|frame| region_merge::limits_unreachable(frame, solver, shared, &limits.limits))
         {
             return Err(reject(base, reason));
         }

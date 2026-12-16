@@ -155,7 +155,7 @@ fn loop_dependencies_keep_both_children_and_outer_completion() {
 /// 四路顶层只有返回常量不同；各路内有一个必然不能合并的字符串汇合。
 #[test]
 fn region_four_way_top_merge_survives_incompatible_inner_joins() {
-    check_symmetric_top_merge(ExecutionLimits::default().with_path_merging(true));
+    check_symmetric_top_merge(ExecutionOptions::default().with_path_merging(true));
 }
 
 #[test]
@@ -167,10 +167,10 @@ fn region_four_way_top_merge_survives_incompatible_inner_joins_deferred() {
         return;
     }
     crate::config::RegionOptions { defer_exit_check: true, lazy_z3_scope: true, ..Default::default() }.configure();
-    check_symmetric_top_merge(ExecutionLimits::default().with_path_merging(true));
+    check_symmetric_top_merge(ExecutionOptions::default().with_path_merging(true));
 }
 
-pub(super) fn check_symmetric_top_merge(limits: ExecutionLimits) {
+pub(super) fn check_symmetric_top_merge(limits: ExecutionOptions) {
     // 让内层长度不同的向量阻止局部合并，检查外层可以继续合并。
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -284,8 +284,8 @@ fn continued_root_keeps_the_completed_child_and_its_events() {
         ];
         let plain = paths(program.clone(), &shared, 2, false);
         calls.store(0, Ordering::Relaxed);
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(true);
+        limits.path_merge.merge_strategy = strategy;
         let merged = paths_with_state(program, &shared, 2, limits, crate::memory::Memory::new(), |_| ());
         assert_eq!(equivalent_paths(&plain, &merged, 2, true), (3, 1));
         assert_eq!(calls.load(Ordering::Relaxed), 1, "续行汇合应保留已完成子区域的状态");

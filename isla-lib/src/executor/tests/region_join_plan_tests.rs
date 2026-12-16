@@ -58,10 +58,10 @@ fn check_arrival_permutations(shape: ValueShape, strategy: crate::config::MergeS
         kind: RegionKind::Reconvergent,
         local_variables: Default::default(),
     });
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
+    let mut limits = ExecutionOptions::default().with_path_merging(true);
     let strings = matches!(shape, ValueShape::Strings);
-    limits.merge_strategy = strategy;
-    let state = TaskState::new().with_execution_limits(limits);
+    limits.path_merge.merge_strategy = strategy;
+    let state = TaskState::new().with_execution_options(limits);
     let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     let context = Context::new(Config::new());
     for count in (if strings { 5 } else { 3 })..=5 {
@@ -216,8 +216,8 @@ impl<'ctx> PlanCase<'ctx> {
             kind: RegionKind::Reconvergent,
             local_variables: Default::default(),
         });
-        let limits = ExecutionLimits::default().with_path_merging(true);
-        let state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true);
+        let state = TaskState::new().with_execution_options(limits);
         let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
         let mut solver = Solver::new(ctx);
         let selector = solver.declare_const(smtlib::Ty::BitVec(64), info());
@@ -484,10 +484,10 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
             Instr::End,
         ];
         let run = |limits| paths_with_state(program.clone(), &shared, 3, limits, crate::memory::Memory::new(), |_| ());
-        let ordinary = run(ExecutionLimits::default().with_path_merging(false));
+        let ordinary = run(ExecutionOptions::default().with_path_merging(false));
         for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-            let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_strategy = strategy;
+            let mut limits = ExecutionOptions::default().with_path_merging(true);
+            limits.path_merge.merge_strategy = strategy;
             assert_eq!(equivalent_paths(&ordinary, &run(limits), 3, true), (4, 1));
         }
     }
@@ -523,10 +523,10 @@ fn region_join_plan_struct_bridge_preserves_path_results() {
             Instr::End,
         ];
         let run = |limits| paths_with_state(program.clone(), &shared, 3, limits, crate::memory::Memory::new(), |_| ());
-        let ordinary = run(ExecutionLimits::default().with_path_merging(false));
+        let ordinary = run(ExecutionOptions::default().with_path_merging(false));
         for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-            let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_strategy = strategy;
+            let mut limits = ExecutionOptions::default().with_path_merging(true);
+            limits.path_merge.merge_strategy = strategy;
             assert_eq!(equivalent_paths(&ordinary, &run(limits), 3, true), (3, 1));
         }
     }
@@ -554,8 +554,8 @@ fn instruction_join_drops_dead_callee_locals() {
     let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     let ctx = Context::new(Config::new());
     for analyze_loops in [false, true] {
-        let limits = ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(analyze_loops);
-        let state = TaskState::new().with_execution_limits(limits);
+        let limits = ExecutionOptions::default().with_path_merging(true).with_region_loop_analysis(analyze_loops);
+        let state = TaskState::new().with_execution_options(limits);
         let mut solver = Solver::<B64>::new(&ctx);
         let choice = solver.declare_const(smtlib::Ty::Bool, info());
         let tx = solver.start_transaction();
@@ -603,7 +603,7 @@ fn region_exit_fold_drops_locals_across_successive_folds() {
         kind: RegionKind::Reconvergent,
         local_variables: Default::default(),
     });
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -658,7 +658,7 @@ fn region_exit_fold_keeps_missing_guarded_check_before_end() {
         kind: RegionKind::Reconvergent,
         local_variables: Default::default(),
     });
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -693,7 +693,7 @@ fn fold_guard_factor_bounds_value_and_keeps_full_reachability() {
         kind: RegionKind::Reconvergent,
         local_variables: Default::default(),
     });
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     let mut base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

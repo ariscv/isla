@@ -113,7 +113,7 @@ fn verified_prefix_rolls_back_only_the_rejected_instruction() {
                 program.clone(),
                 &shared,
                 2,
-                ExecutionLimits::default().with_path_merging(merge),
+                ExecutionOptions::default().with_path_merging(merge),
                 crate::memory::Memory::new(),
                 |frame, solver| {
                     frame.regs_mut().insert(register, false, UVal::Init(Val::Bool(false)));
@@ -245,7 +245,7 @@ fn check_direct_cut(case: CutCase) {
     *clock.lock().unwrap() = Some(frame.path_timing.clone());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(root)));
     frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(nested)));
-    let mut state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let mut state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(true));
     state.speculation_stats = speculation::SpeculationStats::new(true);
     let queue = Worker::new_lifo();
     let result = region_merge::try_region(

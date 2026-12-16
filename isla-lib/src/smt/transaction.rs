@@ -759,7 +759,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let assertions: Vec<_> = events
                 .iter()
                 .filter_map(|event| match event.as_ref() {
-                    Event::Smt(Def::Assert(exp), ..) => Some((self.assertion_ast(exp), guarded_assertion(exp))),
+                    Event::Smt(Def::Assert(exp), ..) => Some((self.assertion_ast(exp, true), guarded_assertion(exp))),
                     event => {
                         memory_events += usize::from(event.is_memory_read_or_write());
                         None
@@ -1328,9 +1328,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _ = &cost_scope;
         let timer = WorkTimer::start(WorkKind::BufferTranslate);
         assert_eq!(self.transaction_conditions.len(), self.transaction_condition_scopes.len(), "条件作用域必须对齐");
+        let replay = self.replay_mode != ReplayMode::None || self.ctx.has_unbounded_rewriting();
         let buffered = self.transaction_events.iter().enumerate().filter_map(|(index, event)| match event.as_ref() {
             Event::Smt(Def::Assert(exp), attrs, _) if include(index, *attrs) => {
-                Some((self.translate_exp(exp), guarded_assertion(exp)))
+                Some((self.translate_exp_with_replay(exp, replay), guarded_assertion(exp)))
             }
             _ => None,
         });

@@ -70,7 +70,7 @@ pub(super) unsafe fn equalities<'ctx>(
     Ok((equalities, comparisons))
 }
 
-/// 多数析取子句可由同一个位域取值满足时，优先尝试该取值。预处理仅用于
+/// 若一个位域取值能满足过半含候选的析取子句，优先尝试它。预处理仅用于
 /// 挑选候选，不能用消去等式后的公式代替完整查询来恢复求解模型。
 pub(super) unsafe fn shared_choice(root: &Ast<'_>) -> Result<Option<Z3_ast>, SmtError> {
     let z3 = root.ctx.z3_ctx;
@@ -85,7 +85,7 @@ pub(super) unsafe fn shared_choice(root: &Ast<'_>) -> Result<Option<Z3_ast>, Smt
         if !rewrite::application(z3, term).is_some_and(|(_, kind)| kind == decl_kind::OR) {
             continue;
         }
-        clauses += 1;
+        let mut has_choice = false;
         for arm in flatten_connective(z3, &[term], decl_kind::OR).ok_or(SmtError::ProgramStopped)? {
             if stopping() {
                 return Err(SmtError::ProgramStopped);
@@ -100,6 +100,7 @@ pub(super) unsafe fn shared_choice(root: &Ast<'_>) -> Result<Option<Z3_ast>, Smt
             {
                 continue;
             }
+            has_choice = true;
             let count = counts.entry(arm).or_insert(0usize);
             *count += 1;
             if *count > most {
@@ -107,6 +108,7 @@ pub(super) unsafe fn shared_choice(root: &Ast<'_>) -> Result<Option<Z3_ast>, Smt
                 best = Some(arm);
             }
         }
+        clauses += usize::from(has_choice);
     }
     Ok(best.filter(|_| most > 1 && most > clauses / 2))
 }

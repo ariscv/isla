@@ -301,7 +301,7 @@ fn 收集器中的原生检查响应程序限时() {
         let control = Arc::new(Mutex::new(program_control::ProgramControl::install()));
         let state = TaskState::new()
             .with_program_control()
-            .with_execution_limits(ExecutionLimits::default().with_path_merging(workers == Some(2)));
+            .with_execution_options(ExecutionOptions::default().with_path_merging(workers == Some(2)));
         let task = frame.task_with_checkpoint(TaskId::fresh(), &state, entry.clone());
         let collect: &Collector<'_, B64, Mutex<program_control::ProgramControl>> =
             &|_, _, result, _, mut solver, control| {

@@ -9,7 +9,7 @@ mod bound_index;
 pub(super) mod ground;
 mod guard_conflict;
 mod prefix_index;
-mod projection;
+pub(super) mod projection;
 mod rewrites;
 mod scalar;
 pub(super) mod singleton;
@@ -30,6 +30,14 @@ pub(crate) enum FiniteDomain {
     Unknown,
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct DomainKey {
+    sym: Sym,
+    has_model: bool,
+    deferred: bool,
+    unique_only: bool,
+}
+
 // 仅当前重试臂拥有，在保存点结束时随臂丢弃。
 pub(super) struct OperandBound {
     sym: Sym,
@@ -44,6 +52,41 @@ fn required_constant<T>(value: Option<T>, invariant: &str) -> Option<T> {
 }
 
 type Bound = Option<Vec<Exp<Sym>>>;
+
+/// 只有正合取中的不等式可以直接排除取值。按当前 AST 的身份归组，
+/// 不依赖符号编号、位域来源或固定宽度，也不枚举尚未出现的值。
+pub(super) unsafe fn exhausted_by_disequalities(ctx: Z3_context, roots: &[Z3_ast]) -> Result<bool, SmtError> {
+    let terms = query::flatten_connective(ctx, roots, decl_kind::AND).ok_or(SmtError::ProgramStopped)?;
+    let mut excluded = ahash::AHashMap::<Z3_ast, ahash::AHashSet<u128>>::new();
+    for &term in &terms {
+        if stopping() {
+            return Err(SmtError::ProgramStopped);
+        }
+        let Some((app, kind)) = rewrite::application(ctx, term) else { continue };
+        let comparison = match kind {
+            decl_kind::NOT => {
+                let Some((eq, decl_kind::EQ)) = rewrite::application(ctx, Z3_get_app_arg(ctx, app, 0)) else {
+                    continue;
+                };
+                eq
+            }
+            decl_kind::DISTINCT if Z3_get_app_num_args(ctx, app) == 2 => app,
+            _ => continue,
+        };
+        let lhs = Z3_get_app_arg(ctx, comparison, 0);
+        let rhs = Z3_get_app_arg(ctx, comparison, 1);
+        let (input, constant) = if rewrite::is_bitvector_numeral(ctx, lhs) { (rhs, lhs) } else { (lhs, rhs) };
+        let Some(value) = rewrite::bitvector_numeral_u128(ctx, constant) else { continue };
+        let width = Z3_get_bv_sort_size(ctx, Z3_get_sort(ctx, constant));
+        let Some(size) = 1usize.checked_shl(width).filter(|&size| size <= terms.len()) else { continue };
+        let values = excluded.entry(input).or_default();
+        values.insert(value);
+        if values.len() == size {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 // 小字段的结果本身就有完整上界，即使产生它的宽输入没有有限候选。
 fn narrow_width_bound(width: u32) -> Bound {
@@ -614,7 +657,7 @@ impl<'ctx> Ast<'ctx> {
         let z3 = self.ctx.z3_ctx;
         // Z3 5.4 的 expr_safe_replace 不检查取消。逐节点代入可及时停止，量词仍由 Z3 处理绑定。
         unsafe {
-            checks_enabled()
+            (checks_enabled() || z3_timeout::partition_active())
                 && Z3_is_app(z3, self.z3_ast)
                 && Z3_get_app_num_args(z3, projection::ast_as_app_unchecked(z3, self.z3_ast)) > 0
         }
@@ -887,39 +930,43 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.finite_domain_for(&prefix, sym, None)
     }
 
+    fn domain_key(&self, sym: Sym) -> DomainKey {
+        DomainKey {
+            sym,
+            has_model: self.has_stashed_model(),
+            deferred: self.region_queries_deferred(),
+            unique_only: false,
+        }
+    }
+
     fn finite_domain_for(
         &self,
         prefix: &PathConditions<'_, B>,
         sym: Sym,
         unique_range: Option<&RangeInclusive<i128>>,
     ) -> FiniteDomain {
-        let key = (sym, self.has_stashed_model(), self.region_queries_deferred());
+        let key = self.domain_key(sym);
         if let Some(answer) = prefix.index.domains.borrow().get(&key) {
             return answer.clone();
         }
+        // 异值反证只给唯一值消费方提供上界。它与完整域共用前缀失效规则，
+        // 关闭 SMT 时仍须在调用当下确认前缀可行性。
+        let unique_key = DomainKey { unique_only: true, ..key };
+        if unique_range.is_some() && self.validates_candidates() {
+            if let Some(answer) = prefix.index.domains.borrow().get(&unique_key) {
+                return answer.clone();
+            }
+        }
         let mut answer = self.projected_finite_domain(prefix, sym);
-        if matches!(answer, FiniteDomain::Unknown) {
-            if let Some(range) = unique_range {
-                if stopping() {
-                    return FiniteDomain::Unknown;
-                }
-                if let Some(domain) =
-                    self.combined_unique_scalar(prefix, sym, |v| scalar::signed(v).is_none_or(|v| range.contains(&v)))
-                {
-                    // 仅用于唯一值消费方，完整域查询不复用这条上界。
-                    return domain;
-                }
-            }
-            if stopping() {
-                return FiniteDomain::Unknown;
-            }
-            answer = self.combined_finite_domain(prefix, sym);
+        let mut unique_only = false;
+        if matches!(answer, FiniteDomain::Unknown) && !stopping() {
+            (answer, unique_only) = self.combined_finite_domain(prefix, sym, unique_range);
         }
         if stopping() {
             return FiniteDomain::Unknown;
         }
-        if self.decls.contains_key(&sym) {
-            prefix.index.domains.borrow_mut().insert(key, answer.clone());
+        if self.decls.contains_key(&sym) && (!unique_only || self.validates_candidates()) {
+            prefix.index.domains.borrow_mut().insert(if unique_only { unique_key } else { key }, answer.clone());
         }
         answer
     }
@@ -1015,7 +1062,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn projected_finite_domain(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> FiniteDomain {
         #[cfg(test)]
         if self.region_queries_deferred()
-            && matches!(self.transaction_conditions.last(), Some(Exp::Eq(a, b) | Exp::Neq(a, b)) if **a == Exp::Var(sym) && constant(b).is_some())
+            && self.transaction_conditions.last().is_some_and(|guard| {
+                // 嵌套片段把当前拆分条件接到祖先守卫之后。
+                let tail = if let Exp::And(_, tail) = guard { tail.as_ref() } else { guard };
+                matches!(tail, Exp::Eq(a, b) | Exp::Neq(a, b) if **a == Exp::Var(sym) && constant(b).is_some())
+            })
         {
             SPLIT_RECOMPUTATIONS.set(SPLIT_RECOMPUTATIONS.get() + 1);
         }
@@ -1054,33 +1105,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         best
-    }
-
-    fn combined_finite_domain(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> FiniteDomain {
-        let mut exact = true;
-        let mut values = Vec::new();
-        let mut seen = HashMap::new();
-        if self
-            .combined_values(prefix, &Exp::Var(sym), |mut value, certified| {
-                exact &= certified;
-                let Some(constant) = required_constant(value.finite_bits(), "有限域表达式必须为位向量常量")
-                else {
-                    return false;
-                };
-                if seen.insert(value.z3_ast, value).is_none() {
-                    values.push(constant);
-                }
-                true
-            })
-            .is_none()
-        {
-            return FiniteDomain::Unknown;
-        }
-        if exact {
-            FiniteDomain::Known(values)
-        } else {
-            FiniteDomain::Bounded(values)
-        }
     }
 
     /// 原生化简可能把锚点改写到不再是目标的子表达式。沿原定义逐层代入已知值。

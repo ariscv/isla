@@ -332,7 +332,7 @@ fn configured_rvv_equivalent_to_legacy_rules() {
 
 #[test]
 fn pmp_initial_domain_preserves_only_supported_address_modes() {
-    use isla_lib::executor::{execute_ir_function_with_checkpoint_and_limits, ExecutionLimits, TaskState};
+    use isla_lib::executor::{execute_ir_function_with_checkpoint_and_limits, ExecutionOptions, TaskState};
     use isla_lib::ir::{ExitCause, Exp, Instr, Loc, RETURN};
     use isla_lib::smt::checkpoint;
 
@@ -427,7 +427,7 @@ fn pmp_initial_domain_preserves_only_supported_address_modes() {
             },
             initial,
             None,
-            TaskState::new().with_execution_limits(ExecutionLimits::default()).with_region_observations(false, true),
+            TaskState::new().with_execution_options(ExecutionOptions::default()).with_region_observations(false, true),
         );
         let mut results = results.into_inner().into_iter().collect::<Result<Vec<_>, _>>().unwrap();
         results.sort_unstable();
@@ -474,6 +474,133 @@ fn setup_pre_state_resolves_vector_anybits_from_vlen() {
 }
 
 #[test]
+fn ibex_initial_mstatus_allows_only_implemented_fields_and_privileges() {
+    use isla_lib::{
+        config::{read_merged_config, ISAConfig},
+        init::initialize_architecture,
+        ir::AssertionMode,
+    };
+    use std::path::Path;
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let merged = read_merged_config(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv32_ibex.toml")).unwrap();
+    let mut symtab = Symtab::new();
+    let source = r#"
+enum zPrivilege { zUser, zSupervisor, zMachine }
+struct zMstatus { zbits: %bv64 }
+struct zMisa { zbits: %bv32 }
+register zcur_privilege : %enum zPrivilege
+register zmstatus : %struct zMstatus
+register zmisa : %struct zMisa
+register zmepc : %bv32
+"#;
+    let mut defs: Vec<Def<Name, B64>> =
+        isla_lib::ir_parser::IrParser::new().parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(source)).unwrap();
+    symtab.intern("zpc");
+    let types = IRTypeInfo::new(&defs);
+    let mut selected: toml::Value = include_str!("../../../../test/linearize/base.toml").parse().unwrap();
+    for section in ["symbolic_registers", "constraints"] {
+        if let Some(value) = merged.get(section) {
+            selected.as_table_mut().unwrap().insert(section.into(), value.clone());
+        }
+    }
+    let config = ISAConfig::parse(&selected.to_string(), None, &symtab, &types).unwrap();
+    let arch = initialize_architecture(&mut defs, symtab, types, &config, AssertionMode::Optimistic, false);
+    let shared = &arch.shared_state;
+    let mut target = RV32::default();
+    target.symbolic_csrs = config.symbolic_registers;
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::new(&ctx);
+    let mut regs = arch.regs;
+    target.setup_pre_state(&mut regs, &arch.lets, shared, &mut solver, &HashMap::new()).unwrap();
+    target.apply_symbolic_csrs_to_registers(&mut regs, shared, &arch.lets, &mut solver).unwrap();
+    regs.apply_constraints(&shared.initial_constraints, &arch.lets, shared, &mut solver, info).unwrap();
+    let Val::Struct(fields) = regs.get_last_if_initialized(shared.symtab.lookup("zmstatus")).unwrap() else { panic!() };
+    let bits = smt_value(&fields[&shared.symtab.lookup("zbits")], info).unwrap();
+    for (status, expected) in [
+        (0x1000, SmtResult::Unsat),
+        (0x0800, SmtResult::Unsat),
+        (0x0001, SmtResult::Unsat),
+        (0, SmtResult::Sat),
+        (0x1800, SmtResult::Sat),
+        (0x22_0088, SmtResult::Sat),
+        (0x22_1888, SmtResult::Sat),
+    ] {
+        let eq = smtlib::Exp::Eq(Box::new(bits.clone()), Box::new(smtlib::bits64(status, 64)));
+        assert_eq!(solver.check_sat_with(&eq, info), expected, "mstatus={status:#x}");
+    }
+    let reserved_bits = smtlib::Exp::Bvand(Box::new(bits), Box::new(smtlib::bits64(!0x22_1888, 64)));
+    let reserved_set =
+        smtlib::Exp::Not(Box::new(smtlib::Exp::Eq(Box::new(reserved_bits), Box::new(smtlib::bits64(0, 64)))));
+    assert_eq!(solver.check_sat_with(&reserved_set, info), SmtResult::Unsat);
+}
+
+#[test]
+fn platform_initial_epc_bit_zero_is_read_only() {
+    use isla_lib::config::{read_merged_config, ISAConfig};
+    use std::path::Path;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    for (file, width, registers) in [
+        ("riscv32_ibex.toml", 32, &["zmepc"][..]),
+        ("riscv32_vexriscv.toml", 32, &["zmepc"][..]),
+        ("riscv64_boom.toml", 64, &["zmepc", "zsepc"][..]),
+        ("riscv64_rocket.toml", 64, &["zmepc", "zsepc"][..]),
+        ("riscv64_cva6.toml", 64, &["zmepc", "zsepc"][..]),
+        ("riscv64_cva6_rva20s64.toml", 64, &["zmepc", "zsepc"][..]),
+        ("riscv64_vexiiriscv.toml", 64, &["zmepc", "zsepc"][..]),
+        ("riscv64_ara.toml", 64, &["zmepc", "zsepc"][..]),
+        ("riscv64_xiangshan.toml", 64, &["zmepc", "zsepc"][..]),
+    ] {
+        let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs");
+        let merged = read_merged_config(&config_dir.join(file)).unwrap();
+        let mut symtab = Symtab::new();
+        symtab.intern("zpc");
+        let names: Vec<_> = registers.iter().map(|name| symtab.intern(name)).collect();
+        let mut shared = SharedState::<B64>::empty(symtab);
+        shared.registers.extend(names.iter().map(|&name| (name, Ty::Bits(width))));
+        let mut selected: toml::Value = include_str!("../../../../test/linearize/base.toml").parse().unwrap();
+        if let Some(constraints) = merged.get("constraints") {
+            selected.as_table_mut().unwrap().insert("constraints".into(), constraints.clone());
+        }
+        let config = ISAConfig::<B64>::parse(&selected.to_string(), None, &shared.symtab, &shared.type_info).unwrap();
+        // 其余平台约束由对应的前态测试覆盖；这里仅构造 EPC 寄存器。
+        let constraints: Vec<_> = config
+            .initial_constraints
+            .into_iter()
+            .filter(|exp| {
+                exp.subexpressions().any(|term| {
+                    matches!(term, smtlib::Exp::Var(reference) if shared.symtab.get_loc(reference).is_some_and(|loc| names.contains(&loc.id())))
+                })
+            })
+            .collect();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let mut regs = RegisterBindings::new();
+        let info = SourceLoc::unknown();
+        for &name in &names {
+            regs.insert(name, false, UVal::Uninit(&shared.registers[&name]));
+        }
+        regs.apply_constraints(&constraints, &Bindings::default(), &shared, &mut solver, info).unwrap();
+        for name in names {
+            let epc = smt_value(regs.get(name, &shared, &mut solver, info).unwrap().unwrap(), info).unwrap();
+            let low = smtlib::Exp::Extract(1, 0, Box::new(epc));
+            for (bits, expected) in
+                [(0b00, SmtResult::Sat), (0b01, SmtResult::Unsat), (0b10, SmtResult::Sat), (0b11, SmtResult::Unsat)]
+            {
+                let eq = smtlib::Exp::Eq(Box::new(low.clone()), Box::new(smtlib::bits64(bits, 2)));
+                assert_eq!(
+                    solver.check_sat_with(&eq, info),
+                    expected,
+                    "{file} {} {bits:02b}",
+                    shared.symtab.to_str(name)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cva6_profiles_constrain_hart_supports_and_initial_csrs() {
     use crate::isarch::exec::concrete_function_result;
     use isla_lib::{
@@ -499,6 +626,8 @@ register zmisa : %struct zCsr
 register zmenvcfg : %struct zCsr
 register zsenvcfg : %struct zCsr
 register zsatp : %bv64
+register zmepc : %bv64
+register zsepc : %bv64
 register zpmpcfg_n : %fvec(64, %struct zPmpcfg_ent)
 register zpmpaddr_n : %fvec(64, %bv64)
 val zhartSupports : (%enum zextension) -> %bool
@@ -602,6 +731,8 @@ register zcur_privilege : %enum zPrivilege
 register zmstatus : %struct zCsr
 register zmisa : %struct zCsr
 register zsatp : %bv64
+register zmepc : %bv64
+register zsepc : %bv64
 register zpmpcfg_n : %fvec(64, %struct zPmpcfg_ent)
 register zpmpaddr_n : %fvec(64, %bv64)
 "#;

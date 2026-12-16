@@ -10,14 +10,6 @@ mode off {
 }
 
 mode merged {
-    leaf done at="prop:end" kind="normal" {
-        guard "(= path_x #b0)"
-        return "true"
-        reg out_value "#xa1"
-    }
-}
-
-mode merged profile="long" {
     fork choose-value-x at="prop:33" {
         arm "false"
         arm "true"

@@ -93,8 +93,44 @@ pub fn add_path_merge_flags(opts: &mut Options) {
     else {
         unreachable!("路径合并启用参数必须是一对开关")
     };
+    opts.optopt("", "path-merge-config", "用独立 TOML 整体替换 -C 的 [path_merge]，具体命令行参数优先", "<path>");
+    opts.optopt("", "execution-limits-config", "用独立 TOML 整体替换 -C 的 [execution_limits]", "<path>");
     opts.optflag("", enable, help);
     opts.optflag("", disable, disable_help);
+}
+
+pub fn apply_execution_files(matches: &Matches, config: &mut isla_lib::config::ExecutionConfig) -> Result<(), String> {
+    if let Some(path) = matches.opt_str("execution-limits-config") {
+        config.execution_limits = isla_lib::config::ExecutionLimitsConfig::from_file(path)?;
+    }
+    if let Some(path) = matches.opt_str("path-merge-config") {
+        config.path_merge = isla_lib::config::PathMergeConfig::from_file(path)?;
+    }
+    if config.execution_limits.strict || config.path_merge.strict {
+        let path = matches.opt_str("arch").expect("必须指定 IR 文件");
+        let contents = std::fs::read(path).map_err(|error| format!("无法读取 IR：{error}"))?;
+        let digest = format!("{:x}", Sha256::digest(&contents));
+        config.execution_limits.validate_ir_sha256(&digest)?;
+        config.path_merge.validate_ir_sha256(&digest)?;
+    }
+    Ok(())
+}
+
+/// 普通执行和性质验证都必须用 SMT 认证路径。
+pub fn configure_smt_execution(
+    matches: &Matches,
+    config: &mut isla_lib::config::ExecutionConfig,
+) -> Result<(), String> {
+    apply_execution_files(matches, config)?;
+    if let Some(enabled) = path_merge_cli(matches)? {
+        config.path_merge.enabled = Some(enabled);
+    }
+    let options = isla_lib::smt::SolverOptions::from_config(config);
+    if options.no_smt {
+        return Err("no_smt 只支持 solve-state --path-cache-only --path-cache-write".into());
+    }
+    isla_lib::smt::configure_solver_options(options);
+    Ok(())
 }
 
 pub fn path_merge_cli(matches: &getopts::Matches) -> Result<Option<bool>, &'static str> {

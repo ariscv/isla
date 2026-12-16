@@ -36,9 +36,9 @@ fn region_register_writes_discard_the_dead_assertion_arm() {
                 let condition = solver.declare_const(smtlib::Ty::Bool, info());
                 frame.vars_mut().insert(test_name(900 + index), UVal::Init(Val::Symbolic(condition)));
             }
-            let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_strategy = strategy;
-            let state = TaskState::new().with_execution_limits(limits);
+            let mut limits = ExecutionOptions::default().with_path_merging(true);
+            limits.path_merge.merge_strategy = strategy;
+            let state = TaskState::new().with_execution_options(limits);
             let output = Mutex::new(Vec::new());
             with_solver_options(SolverOptions { no_smt, ..Default::default() }, || {
                 start_single(
@@ -101,7 +101,7 @@ fn region_callee_register_write_uses_the_arm_guard() {
             program.clone(),
             &shared,
             1,
-            ExecutionLimits::default().with_path_merging(merge),
+            ExecutionOptions::default().with_path_merging(merge),
             crate::memory::Memory::new(),
             |frame| frame.regs_mut().assign(register, Val::Bool(false), &shared),
         )
@@ -165,7 +165,7 @@ fn region_register_field_writes_keep_order_and_guards() {
             );
         })
     };
-    let plain = run(ExecutionLimits::default().with_path_merging(false));
+    let plain = run(ExecutionOptions::default().with_path_merging(false));
     let expected = [
         vec![(Some(left), 1, 0), (None, 0x1234, 1), (Some(right), 1, 2)],
         vec![(Some(right), 0, 3), (None, 0x1234, 1), (Some(left), 4, 3)],
@@ -213,8 +213,8 @@ fn region_register_field_writes_keep_order_and_guards() {
     }
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
         for no_smt in [false, true] {
-            let mut limits = ExecutionLimits::default().with_path_merging(true);
-            limits.merge_strategy = strategy;
+            let mut limits = ExecutionOptions::default().with_path_merging(true);
+            limits.path_merge.merge_strategy = strategy;
             let merged = with_solver_options(SolverOptions { no_smt, ..Default::default() }, || run(limits));
             assert_eq!(merged.len(), 1, "{strategy:?}, no_smt={no_smt}");
             equivalent_register_paths(&plain, &merged, 1);
@@ -250,8 +250,8 @@ fn nested_register_write_accessors_follow_root_to_leaf() {
         (true, crate::config::MergeStrategy::Recursive, 1),
         (true, crate::config::MergeStrategy::Flat, 1),
     ] {
-        let mut limits = ExecutionLimits::default().with_path_merging(enabled);
-        limits.merge_strategy = strategy;
+        let mut limits = ExecutionOptions::default().with_path_merging(enabled);
+        limits.path_merge.merge_strategy = strategy;
         let paths = paths_with_state(program.clone(), &shared, 1, limits, crate::memory::Memory::new(), |frame| {
             frame.regs_mut().assign(register, value(false), &shared);
         });

@@ -2,7 +2,7 @@
 use super::*;
 
 fn candidate(program: Vec<Instr<Name, B64>>, shared: &SharedState<'static, B64>) -> Vec<Path> {
-    let limits = ExecutionLimits::default().with_path_merging(true);
+    let limits = ExecutionOptions::default().with_path_merging(true);
     paths_with_state(program, shared, 1, limits, crate::memory::Memory::new(), |_| ())
 }
 
@@ -140,7 +140,7 @@ fn region_concrete_values_nested_consumer_differential() {
         Instr::End,
     ];
     let forked = paths(code.clone(), &shared, 2, false);
-    let limits = ExecutionLimits::default().with_path_merging(true);
+    let limits = ExecutionOptions::default().with_path_merging(true);
     let merged = paths_with_state(code, &shared, 2, limits, crate::memory::Memory::new(), |_| ());
     assert_eq!(merged.len(), 1, "嵌套消费者应在区域内拆分再汇合");
     equivalent_paths(&forked, &merged, 2, true);
@@ -194,7 +194,7 @@ fn region_concrete_values_comparison_branch_inside_region() {
         Instr::End,
     ];
     let forked = paths(code.clone(), &shared, 2, false);
-    let limits = ExecutionLimits::default().with_path_merging(true);
+    let limits = ExecutionOptions::default().with_path_merging(true);
     let merged = paths_with_state(code, &shared, 2, limits, crate::memory::Memory::new(), |_| ());
     assert_eq!(merged.len(), 1);
     equivalent_paths(&forked, &merged, 2, true);

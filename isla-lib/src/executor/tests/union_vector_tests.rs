@@ -214,7 +214,7 @@ fn union_vector_wrong_tag_keeps_success_and_error_input_domains() {
         frame.vars_mut().insert(vector, UVal::Init(Val::Vector(vec![empty(), empty()])));
         frame.vars_mut().insert(n, UVal::Init(Val::Symbolic(index)));
         frame.vars_mut().insert(selected, UVal::Init(item(Val::Bits(B64::new(9, 8)))));
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merging));
+        let state = TaskState::new().with_execution_options(ExecutionOptions::default().with_path_merging(merging));
         let observed = Mutex::new(Vec::new());
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -311,8 +311,8 @@ fn check_union_vector_delivery(reject_region: bool) {
     assert!(symbols.iter().all(|sym| solver.scalar_sort(*sym).is_none()));
     assert_eq!(solver.scalar_sort(index), Some(smtlib::Ty::BitVec(128)));
     assert_eq!(format!("{:?}", solver.trace().to_vec()), before);
-    let limits = ExecutionLimits::default().with_path_merging(true);
-    let state = TaskState::new().with_execution_limits(limits);
+    let limits = ExecutionOptions::default().with_path_merging(true);
+    let state = TaskState::new().with_execution_options(limits);
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let queue = Worker::new_lifo();

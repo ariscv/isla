@@ -4,11 +4,9 @@ use std::path::PathBuf;
 use toml::Value;
 
 use super::{
-    allowed_table_keys, parse_merge_enumeration, required_u32, sample_bias, source_region_spec,
-    validate_merge_policy_conflicts, zencode, BranchRegionLimitConfig, ExecutionLimitsConfig, MergeEnumerationConfig,
-    MergeMode, MergePolicyConfig, MergePolicySelectorConfig, RegionForkLimitConfig,
+    allowed_table_keys, parse_merge_enumeration, source_region_spec, validate_merge_policy_conflicts, zencode,
+    ExecutionConfig, MergeEnumerationConfig, MergeMode, MergePolicyConfig, MergePolicySelectorConfig,
 };
-use crate::source_loc::SourceRegionSpec;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PathFailureAction {
@@ -44,7 +42,7 @@ pub enum PathMergeCli {
         hint: &'static str,
         implicit_value: Option<&'static str>,
         toml_key: &'static str,
-        apply: fn(&mut ExecutionLimitsConfig, &str) -> Result<(), String>,
+        apply: fn(&mut ExecutionConfig, &str) -> Result<(), String>,
     },
     Toggle {
         enable: &'static str,
@@ -52,7 +50,7 @@ pub enum PathMergeCli {
         help: &'static str,
         disable_help: &'static str,
         conflict: &'static str,
-        set: fn(&mut ExecutionLimitsConfig, bool),
+        set: fn(&mut ExecutionConfig, bool),
     },
 }
 
@@ -64,9 +62,9 @@ macro_rules! path_merge_cli {
             hint: $hint,
             implicit_value: $implicit,
             toml_key: concat!($(stringify!($path), ".",)* stringify!($field)),
-            apply: |limits, text| {
+            apply: |config, text| {
                 let value: Result<_, String> = ($parse)($flag, text);
-                limits.$($path).+.$field = value?;
+                config.$($path).+.$field = value?;
                 Ok(())
             },
         }
@@ -84,7 +82,7 @@ macro_rules! path_merge_cli {
             help: $help,
             disable_help: $disable_help,
             conflict: concat!("--", $enable, " 与 --", $disable, " 不能同时使用"),
-            set: |limits, enabled| limits.$($path).+.$field = Some(enabled),
+            set: |config, enabled| config.$($path).+.$field = Some(enabled),
         }
     };
 }
@@ -149,10 +147,10 @@ macro_rules! define_path_merge_fields {
 
         impl RegionOptions {
             /// 只保留执行前冻结的运行时快照。
-            pub fn from_config(limits: &ExecutionLimitsConfig) -> Self {
+            pub fn from_config(config: &ExecutionConfig) -> Self {
                 Self {
-                    $($($region: config_field!(limits, $path, $region).clone(),)*
-                      $($shared: config_field!(limits, $path, $shared),)*)*
+                    $($($region: config_field!(config, $path, $region).clone(),)*
+                      $($shared: config_field!(config, $path, $shared),)*)*
                 }
             }
         }
@@ -165,17 +163,17 @@ macro_rules! define_path_merge_fields {
         }
 
         impl SolverOptions {
-            pub fn from_config(limits: &ExecutionLimitsConfig) -> Self {
+            pub fn from_config(config: &ExecutionConfig) -> Self {
                 Self {
-                    $($($solver: config_field!(limits, $path, $solver),)*
-                      $($solver_name: config_field!(limits, $path, $shared),)*)*
+                    $($($solver: config_field!(config, $path, $solver),)*
+                      $($solver_name: config_field!(config, $path, $shared),)*)*
                 }
             }
         }
 
         impl Default for SolverOptions {
             fn default() -> Self {
-                Self::from_config(&ExecutionLimitsConfig::default())
+                Self::from_config(&ExecutionConfig::default())
             }
         }
 
@@ -222,7 +220,7 @@ fn cli_memory_budget(flag: &str, text: &str) -> Result<u64, String> {
 }
 
 define_path_merge_fields! {
-    SolverConfig at (solver) {
+    SolverConfig at (execution_limits.solver) {
         config {
             model_timeout_ms: Option<std::num::NonZeroU64> = None,
                 "isarch 终值重解的单次时限（毫秒）。省略时沿用已有时限。";
@@ -295,21 +293,23 @@ define_path_merge_fields! {
 
     PathMergeConfig at (path_merge) {
         config {
+            strict: bool = false, "严格校验 IR 和局部规则。";
+            ir_sha256: Option<String> = None, "严格校验使用的 IR 哈希。";
             strategy: Option<super::MergeStrategy> = None, "区域组织者，缺省 recursive"
                 => value("merge-strategy", "recursive|flat", None, |_, text: &str| text.parse().map(Some));
             enabled: Option<bool> = None, "启用自适应区域路径合并（省略时沿用入口缺省）"
                 => toggle("path-merging", "no-path-merging", "关闭区域路径合并");
             diagnostics: PathMergeDiagnostics = Default::default(), "路径合并只读诊断。";
-            regions: Option<Vec<PathMergeRegionConfig>> = None, "按源代码区域或函数指定的局部规则。";
+            regions: Option<Vec<MergePolicyConfig>> = None, "按源代码区域或函数指定的局部规则。";
             #[serde(deserialize_with = "deserialize_enumeration")]
             enumeration: Option<MergeEnumerationConfig> = None, "合并终态的枚举配置。";
         }
         region {
-            defer_exit_check: bool = false, "延迟区域出口检查。缺省关闭"
+            defer_exit_check: bool = true, "延迟区域出口检查。缺省开启"
                 => boolean("region-defer-exit-check");
-            lazy_z3_scope: bool = false, "延迟 Z3 条件作用域。缺省关闭，仅在延迟出口检查内生效，可能增加内存占用"
+            lazy_z3_scope: bool = true, "延迟 Z3 条件作用域。缺省开启，仅在延迟出口检查内生效，可能增加内存占用"
                 => boolean("region-lazy-z3-scope");
-            witness_eval: bool = false, "完整前提见证求值。缺省关闭"
+            witness_eval: bool = true, "完整前提见证求值。缺省开启"
                 => boolean("region-witness-eval");
         }
         solver {
@@ -320,90 +320,54 @@ define_path_merge_fields! {
 }
 
 impl PathMergeConfig {
-    pub fn policies(&self) -> Vec<MergePolicyConfig> {
-        self.regions
-            .iter()
-            .flatten()
-            .filter_map(|rule| match rule {
-                PathMergeRegionConfig::MergePolicy(rule) => Some(rule.clone()),
-                _ => None,
-            })
-            .collect()
+    pub fn policies(&self) -> &[MergePolicyConfig] {
+        self.regions.as_deref().unwrap_or_default()
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if self.regions.as_ref().is_some_and(Vec::is_empty) {
-            return Err("execution_limits.path_merge.regions 不能为空".into());
+            return Err("path_merge.regions 不能为空".into());
         }
-        validate_merge_policy_conflicts(&self.policies())
+        validate_merge_policy_conflicts(self.policies())
     }
 }
 
-/// 显式 kind 保留四种旧规则的独立语义；不由缺失字段猜测类别。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PathMergeRegionConfig {
-    LimitFilter(SourceRegionSpec),
-    BranchLimit(BranchRegionLimitConfig),
-    ForkLimit(RegionForkLimitConfig),
-    MergePolicy(MergePolicyConfig),
-}
-
-impl<'de> Deserialize<'de> for PathMergeRegionConfig {
+impl<'de> Deserialize<'de> for MergePolicyConfig {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
-        parse_region(&value).map_err(serde::de::Error::custom)
+        parse_policy(&value).map_err(serde::de::Error::custom)
     }
 }
 
-fn parse_region(value: &Value) -> Result<PathMergeRegionConfig, String> {
-    let root = "execution_limits.path_merge.regions";
+fn parse_policy(value: &Value) -> Result<MergePolicyConfig, String> {
+    let root = "path_merge.regions";
     let table = value.as_table().ok_or_else(|| format!("{root} 项必须是 TOML table"))?;
     let coordinates = ["file", "start_line", "start_column", "end_line", "end_column"];
-    let mut allowed = vec!["kind"];
-    let kind = table.get("kind").and_then(Value::as_str).ok_or_else(|| format!("{root}.kind 是必填字符串"))?;
+    let mut allowed = vec!["kind", "mode", "function"];
     allowed.extend(coordinates);
-    match kind {
-        "limit_filter" => {}
-        "branch_limit" => allowed.push("max_forks_per_branch"),
-        "fork_limit" => allowed.extend(["max_forks_per_region", "sample_bias", "sample_bias_direction"]),
-        "merge_policy" => allowed.extend(["mode", "function"]),
-        _ => return Err(format!("{root}.kind 必须是 limit_filter、branch_limit、fork_limit 或 merge_policy")),
-    }
     allowed_table_keys(table, root, &allowed)?;
-    Ok(match kind {
-        "limit_filter" => PathMergeRegionConfig::LimitFilter(source_region_spec(table, root)?),
-        "branch_limit" => PathMergeRegionConfig::BranchLimit(BranchRegionLimitConfig {
-            max_forks_per_branch: required_u32(table, "max_forks_per_branch", root)?,
-            region: source_region_spec(table, root)?,
-        }),
-        "fork_limit" => PathMergeRegionConfig::ForkLimit(RegionForkLimitConfig {
-            max_forks_per_region: required_u32(table, "max_forks_per_region", root)?,
-            sample_bias: sample_bias(table, root)?,
-            region: source_region_spec(table, root)?,
-        }),
-        "merge_policy" => {
-            let mode = match table.get("mode").and_then(Value::as_str) {
-                Some("force") => MergeMode::Force,
-                Some("adaptive") => MergeMode::Adaptive,
-                Some("off") => MergeMode::Off,
-                _ => return Err(format!("{root}.mode 必须是 force、adaptive 或 off")),
-            };
-            let selector = if let Some(function) = table.get("function") {
-                if coordinates.iter().any(|key| table.contains_key(*key)) {
-                    return Err(format!("{root} 的 function 与源码区域必须二选一"));
-                }
-                let function = function
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .ok_or_else(|| format!("{root}.function 必须是非空字符串"))?;
-                MergePolicySelectorConfig::Function(zencode::encode(function))
-            } else {
-                MergePolicySelectorConfig::Region(source_region_spec(table, root)?)
-            };
-            PathMergeRegionConfig::MergePolicy(MergePolicyConfig { mode, selector })
+    if table.get("kind").and_then(Value::as_str) != Some("merge_policy") {
+        return Err(format!("{root}.kind 必须是 merge_policy"));
+    }
+    let mode = match table.get("mode").and_then(Value::as_str) {
+        Some("force") => MergeMode::Force,
+        Some("adaptive") => MergeMode::Adaptive,
+        Some("off") => MergeMode::Off,
+        _ => return Err(format!("{root}.mode 必须是 force、adaptive 或 off")),
+    };
+    let selector = if let Some(function) = table.get("function") {
+        if coordinates.iter().any(|key| table.contains_key(*key)) {
+            return Err(format!("{root} 的 function 与源码区域必须二选一"));
         }
-        _ => unreachable!("kind 已校验"),
-    })
+        let function = function
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| format!("{root}.function 必须是非空字符串"))?;
+        MergePolicySelectorConfig::Function(zencode::encode(function))
+    } else {
+        MergePolicySelectorConfig::Region(source_region_spec(table, root)?)
+    };
+    Ok(MergePolicyConfig { mode, selector })
 }
 
 fn deserialize_enumeration<'de, D: Deserializer<'de>>(

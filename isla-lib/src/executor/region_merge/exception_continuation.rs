@@ -341,9 +341,9 @@ pub(super) fn finish_catch<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Size
         }
         promote_initials(&mut caller, part, solver);
     }
-    let limits = state.execution_limits.as_ref().unwrap();
+    let limits = state.execution_options.as_ref().unwrap();
     let summaries = shared.effect_summaries();
-    with_function_regions(&caller, shared, summaries, limits.region_loop_analysis, |_| ());
+    with_function_regions(&caller, shared, summaries, limits.path_merge.region_loop_analysis, |_| ());
     caller.region_execution = Some(execution);
     let mut restored = caller.clone();
     restored.region_execution = frame.region_execution.clone();

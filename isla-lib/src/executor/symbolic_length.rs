@@ -274,7 +274,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
     // 向量元素及其余位向量数据仍然保留符号关系。
     let indices: &[usize] = match &retry {
         LengthRetry::Operands(indices) => indices,
-        LengthRetry::BitFill | LengthRetry::RegisterIndex { .. } => &[0],
+        LengthRetry::BitFill | LengthRetry::VectorInit | LengthRetry::RegisterIndex { .. } => &[0],
         LengthRetry::VectorAccess | LengthRetry::VectorUpdate | LengthRetry::Extend => &[1],
         LengthRetry::Slice => &[2],
         LengthRetry::MemoryAddress { index, .. } => std::slice::from_ref(index),
@@ -517,6 +517,9 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                     (deferred_consumer || solver.structural_bool(&safe) == Some(true)).then_some(0..=i128::from(max))
                 }
                 (LengthRetry::Slice, _, _) => Some(0..=i128::from(u32::MAX)),
+                (LengthRetry::VectorInit, _, _) => {
+                    Some(0..=(isize::MAX as i128) / (std::mem::size_of::<Val<B>>() as i128))
+                }
                 (LengthRetry::VectorAccess | LengthRetry::VectorUpdate, 1, [Val::OverlayVector(vector), ..]) => {
                     Some(0..=i128::try_from(vector.base.len()).unwrap() - 1)
                 }
@@ -809,7 +812,7 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         cache_retry_operand(frame, operands);
         let retry = super::concrete_values::ConsumerRetry::Operand {
             guards: [equal.clone(), remainder.clone()],
-            split: split.map(|values| (sym, values)),
+            split: split.as_deref().map(|values| (sym, values)),
         };
         match super::concrete_values::retry_region(
             retry, info, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver,
@@ -822,9 +825,20 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
         }
     }
-    fork_retry_operand(
+    let alive = fork_retry_operand(
         operand, sym, equal, remainder, operands, info, task_id, fraction, stop, sink, frame, state, solver, shared,
-    )
+    )?;
+    // 局部拆分的首臂已有等值守卫。互补臂只排除首值，保留其余候选的原始顺序。
+    if let Some(mut values) = split {
+        if !frame.region_arrivals.is_empty() {
+            let [_, other] = frame.region_arrivals.as_mut_slice() else {
+                panic!("操作数拆分必须产生两个互补片段")
+            };
+            values.remove(0);
+            other.retry_remainder = Some(Box::new((sym, info, values)));
+        }
+    }
+    Ok(alive)
 }
 
 /// 两种重试都保存操作数，并沿用同一套执行限制和检查点语义。
@@ -874,8 +888,8 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         SpeculativeRejectReason::RetryOperand,
         RejectionDetail::RetryOperand(operand),
     )?;
-    let decision = match task_state.execution_limits.as_ref() {
-        Some(limits) => ExecutionLimitHandler::new(limits).on_monomorphize_fork_at(
+    let decision = match task_state.execution_options.as_ref() {
+        Some(limits) => ExecutionLimitHandler::new(&limits.limits).on_monomorphize_fork_at(
             Arc::make_mut(&mut frame.execution_limit_state),
             frame.function_name,
             frame.pc,
@@ -948,6 +962,11 @@ mod tests {
 
     #[test]
     fn enumeration_counts_checks_across_savepoint_rollback() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::enumeration_counts_checks_across_savepoint_rollback"))
+        {
+            return;
+        }
+        crate::config::RegionOptions { witness_eval: false, ..Default::default() }.configure();
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         crate::smt::reset_path_smt_stats();
         let context = Context::new(Config::new());

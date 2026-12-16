@@ -104,6 +104,7 @@ TASTIC ?=
 $(addprefix solve-,$(ALL)): TASTIC = qfaufbv
 $(addprefix solve-,$(filter-out $(MEMORY),$(FD_FLOAT))): TASTIC = qffp
 # 可显式指定独立执行限制 TOML。缺省使用主 ISA 配置中的设置。
+PATH_MERGE_CONFIG ?=
 EXECUTION_LIMITS_CONFIG ?=
 solve-VXTYPE: OUTER_TIMEOUT = 90m
 solve-VXTYPE: SOLVE_TIMEOUT = 85m
@@ -152,7 +153,7 @@ solve-%: build-isarch
 	@n=$$(flock $(COUNTER) sh -c 'v=$$(cat $(COUNTER) 2>/dev/null || echo 0); v=$$((v+1)); echo $$v > $(COUNTER); echo $$v'); \
 	echo "[$$n/$(SOLVE_TOTAL)] solve-$*"; \
 	RUST_BACKTRACE=1 exec /usr/bin/python3 scripts/solve_process.py run --clause "$*" -- timeout --signal=TERM --kill-after=10s $(OUTER_TIMEOUT) ./target/release/isarch \
-		-A $(IR_FILE) -C $(if $(SOLVE_CONFIG),$(SOLVE_CONFIG),$(ISA_CONFIG)) $(if $(EXECUTION_LIMITS_CONFIG),--execution-limits-config $(EXECUTION_LIMITS_CONFIG),) --verbose --debug=fmlgcsra --probe-all --trace-all $(if $(filter 1 yes true on,$(ITRACE)),--itrace=output/trace/itrace_$*.txt,) $(if $(filter 1 yes true on,$(FTRACE)),--ftrace,) $(if $(filter 1 yes true on,$(BTRACE)),--btrace,) $(if $(filter 1 yes true on,$(FTRACE) $(BTRACE)),--trace-output=output/trace/itrace_$*.txt,) -T $(THREADS) $(if $(SOLVE_TIMEOUT),--timeout $(SOLVE_TIMEOUT),) $(if $(SMT_TIMEOUT),--smt-timeout $(SMT_TIMEOUT),) $(if $(TASTIC),--tastic $(TASTIC),) $(if $(SMT_TIMEOUT_ACTION),--smt-timeout-action $(SMT_TIMEOUT_ACTION),) $(if $(SMT_TIMEOUT_DUMP_OUTPUT),--smt-timeout-dump-output "$(SMT_TIMEOUT_DUMP_OUTPUT)",) $(if $(SMT_TIMEOUT_DUMP_DIR),--smt-timeout-dump-dir "$(SMT_TIMEOUT_DUMP_DIR)",) $(if $(SMT_TIMEOUT_DUMP_LIMIT),--smt-timeout-dump-limit $(SMT_TIMEOUT_DUMP_LIMIT),) solve-state --clause=$* \
+		-A $(IR_FILE) -C $(if $(SOLVE_CONFIG),$(SOLVE_CONFIG),$(ISA_CONFIG)) $(if $(EXECUTION_LIMITS_CONFIG),--execution-limits-config $(EXECUTION_LIMITS_CONFIG),) $(if $(PATH_MERGE_CONFIG),--path-merge-config $(PATH_MERGE_CONFIG),) --verbose --debug=fmlgcsra --probe-all --trace-all $(if $(filter 1 yes true on,$(ITRACE)),--itrace=output/trace/itrace_$*.txt,) $(if $(filter 1 yes true on,$(FTRACE)),--ftrace,) $(if $(filter 1 yes true on,$(BTRACE)),--btrace,) $(if $(filter 1 yes true on,$(FTRACE) $(BTRACE)),--trace-output=output/trace/itrace_$*.txt,) -T $(THREADS) $(if $(SOLVE_TIMEOUT),--timeout $(SOLVE_TIMEOUT),) $(if $(SMT_TIMEOUT),--smt-timeout $(SMT_TIMEOUT),) $(if $(TASTIC),--tastic $(TASTIC),) $(if $(SMT_TIMEOUT_ACTION),--smt-timeout-action $(SMT_TIMEOUT_ACTION),) $(if $(SMT_TIMEOUT_DUMP_OUTPUT),--smt-timeout-dump-output "$(SMT_TIMEOUT_DUMP_OUTPUT)",) $(if $(SMT_TIMEOUT_DUMP_DIR),--smt-timeout-dump-dir "$(SMT_TIMEOUT_DUMP_DIR)",) $(if $(SMT_TIMEOUT_DUMP_LIMIT),--smt-timeout-dump-limit $(SMT_TIMEOUT_DUMP_LIMIT),) solve-state --clause=$* \
 		> output/log/$*.log 2>&1
 
 SOLVE_TARGETS=$(addprefix solve-,$(ACTIVE_ALL))

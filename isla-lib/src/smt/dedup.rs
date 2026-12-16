@@ -70,12 +70,8 @@ impl<B: BV> Solver<'_, B> {
                 .filter_map(|part| {
                     let (app, kind) = rewrite::application(z3, part)?;
                     let inner = if kind == decl_kind::NOT { Z3_get_app_arg(z3, app, 0) } else { part };
-                    let (inner_app, inner_kind) = rewrite::application(z3, inner)?;
-                    let compound = [decl_kind::AND, decl_kind::OR, decl_kind::ITE];
-                    // 续接分支可用已发布的位向量不等式反证对应的等式。
-                    let bitvector_equality = inner_kind == decl_kind::EQ
-                        && Z3_get_sort_kind(z3, Z3_get_sort(z3, Z3_get_app_arg(z3, inner_app, 0))) == SortKind::BV;
-                    if !compound.contains(&inner_kind) && !bitvector_equality {
+                    let (_, inner_kind) = rewrite::application(z3, inner)?;
+                    if !matches!(inner_kind, decl_kind::AND | decl_kind::OR | decl_kind::ITE | decl_kind::EQ) {
                         return None;
                     }
                     let inner = witness_shadow::owned_ast(self.ctx, inner);
@@ -110,6 +106,56 @@ impl<B: BV> Solver<'_, B> {
                 }))
     }
 
+    fn arm_refutes_enum_comparison(&self, predicate: &Exp<Sym>) -> bool {
+        if self.transaction_condition_scopes.is_empty() {
+            return false;
+        }
+        let ctx = self.ctx.z3_ctx;
+        let comparison = |mut node| unsafe {
+            let mut positive = true;
+            loop {
+                let (app, kind) = rewrite::application(ctx, node)?;
+                match kind {
+                    decl_kind::NOT => {
+                        node = Z3_get_app_arg(ctx, app, 0);
+                        positive = !positive;
+                    }
+                    decl_kind::EQ => {
+                        let left = Z3_get_app_arg(ctx, app, 0);
+                        let right = Z3_get_app_arg(ctx, app, 1);
+                        return if rewrite::is_enum_member_raw(ctx, left) {
+                            Some((right, left, positive))
+                        } else if rewrite::is_enum_member_raw(ctx, right) {
+                            Some((left, right, positive))
+                        } else {
+                            None
+                        };
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let target = self.translate_exp_with_replay(predicate, true);
+        let Some((value, member, positive)) = comparison(target.z3_ast) else { return false };
+        let guards = self.native_arm_guards().iter().chain(self.transaction_condition_scopes.iter().flatten());
+        let mut conflict = false;
+        unsafe {
+            query::visit_flattened_connective(
+                ctx,
+                guards.map(|guard| guard.z3_ast),
+                decl_kind::AND,
+                &mut ahash::AHashSet::new(),
+                |term| {
+                    conflict = comparison(term).is_some_and(|(other, expected, truth)| {
+                        value == other && if member == expected { positive != truth } else { positive && truth }
+                    });
+                    (!conflict).then_some(())
+                },
+            );
+        }
+        conflict
+    }
+
     pub(crate) fn check_sat_with_for_branch(
         &mut self,
         exp: &Exp<Sym>,
@@ -135,6 +181,9 @@ impl<B: BV> Solver<'_, B> {
         }
         // 这里只回答可行性，不承诺交付模型。普通查询与最终取值仍用原接口。
         if skip_query {
+            if self.arm_refutes_enum_comparison(predicate) || self.arm_error_guard_is_dead(predicate) {
+                return Some(Unsat);
+            }
             if deferred {
                 self.note_deferred_mandatory_query("branch_feasibility", info, false);
             }

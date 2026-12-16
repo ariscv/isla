@@ -2231,13 +2231,86 @@ fn scalar_unique_width_arm_rollback_keeps_both_values() {
         AST_SIMPLIFY_CALLS.set(0);
         assert_eq!(s.combined_unique_scalar(&prefix, width, |_| true), Some(FiniteDomain::Bounded(vec![selected])));
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同值组合无需原生化简");
+        arithmetic::JOINT_CANDIDATE_VISITS.set(0);
         assert_eq!(crate::primop::proven_symbolic_i128(width, s, loc).unwrap(), Some(6));
+        assert_eq!(arithmetic::JOINT_CANDIDATE_VISITS.get(), 1);
+        // 同一前缀内，载荷和包含它的复合值可以分别读取相同长度。
+        assert_eq!(crate::primop::proven_symbolic_i128(width, s, loc).unwrap(), Some(6));
+        assert_eq!(arithmetic::JOINT_CANDIDATE_VISITS.get(), 1, "同一长度只反证一次");
+        assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8)]));
         s.rollback_transaction(arm);
         assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8), bits64(14, 8)]));
     });
     for value in [6, 14] {
         assert_eq!(solver.check_sat_with(&equal(width, value), loc), SmtResult::Sat);
     }
+}
+
+#[test]
+fn scalar_unique_width_can_reject_the_most_frequent_output() {
+    if !resolver_test("scalar_unique_width_can_reject_the_most_frequent_output") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let first = solver.declare_const(Ty::Bool, loc);
+    let second = solver.declare_const(Ty::Bool, loc);
+    let choose = |guard, yes, no| Ite(Box::new(Var(guard)), Box::new(yes), Box::new(no));
+    let twice = |value| Bvadd(Box::new(bits64(value, 8)), Box::new(bits64(value, 8)));
+    let width = solver.define_bitvector(choose(first, twice(3), choose(second, twice(3), twice(7))), loc);
+    solver.with_deferred_region_queries(|s| {
+        let arm = s.start_transaction_with_guard(Some(not(Or(Box::new(Var(first)), Box::new(Var(second))))));
+        let prefix = PathConditions::new(s).unwrap();
+        arithmetic::JOINT_CANDIDATE_VISITS.set(0);
+        assert_eq!(
+            s.combined_unique_scalar(&prefix, width, |_| true),
+            Some(FiniteDomain::Bounded(vec![bits64(14, 8)]))
+        );
+        assert_eq!(arithmetic::JOINT_CANDIDATE_VISITS.get(), 3, "每个输入组合至多投影一次");
+        s.rollback_transaction(arm);
+        let prefix = PathConditions::new(s).unwrap();
+        assert_eq!(s.combined_unique_scalar(&prefix, width, |_| true), None, "两个输出均可达时不得给出单值");
+        assert_eq!(s.resolve_scalar(width, loc), FiniteDomain::Known(vec![bits64(6, 8), bits64(14, 8)]));
+    });
+}
+
+#[test]
+fn scalar_width_enumeration_keeps_refuted_combinations_out() {
+    if !resolver_test("scalar_width_enumeration_keeps_refuted_combinations_out") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let first = solver.declare_const(Ty::Bool, loc);
+    let second = solver.declare_const(Ty::Bool, loc);
+    let third = solver.declare_const(Ty::Bool, loc);
+    let choose = |guard, yes, no| Ite(Box::new(Var(guard)), Box::new(yes), Box::new(no));
+    let twice = |value| Bvadd(Box::new(bits64(value, 8)), Box::new(bits64(value, 8)));
+    let width = solver
+        .define_bitvector(choose(first, twice(3), choose(second, twice(4), choose(third, twice(5), twice(7)))), loc);
+    solver.with_deferred_region_queries(|s| {
+        let arm = s.start_transaction_with_guard(Some(Or(
+            Box::new(Var(first)),
+            Box::new(not(Or(Box::new(Var(second)), Box::new(Var(third))))),
+        )));
+        let prefix = PathConditions::new(s).unwrap();
+        arithmetic::JOINT_CANDIDATE_VISITS.set(0);
+        let domain = s.finite_domain_for(&prefix, width, Some(&(i128::MIN..=i128::MAX)));
+        let visits = arithmetic::JOINT_CANDIDATE_VISITS.get();
+        assert_eq!(domain, FiniteDomain::Known(vec![bits64(6, 8), bits64(14, 8)]));
+        assert_eq!(visits, 6, "四组反证后，完整枚举只需重新验证未排除的两组");
+        s.rollback_transaction(arm);
+        assert_eq!(
+            s.resolve_scalar(width, loc),
+            FiniteDomain::Known(vec![bits64(6, 8), bits64(8, 8), bits64(10, 8), bits64(14, 8)])
+        );
+    });
 }
 
 #[test]

@@ -171,19 +171,16 @@ def parse(contents, scenario):
     modes = {}
     for mode in body:
         check(mode.kind == "mode" and len(mode.args) == 1 and
-              mode.args[0] in {"off", "merged", "recursive", "flat"} and mode.props in ((), (("profile", "long"),)),
-              "mode 须为 off、merged、recursive 或 flat，可指定 profile=long")
-        profile = "long" if mode.props else "default"
-        key = profile, mode.args[0]
+              mode.args[0] in {"off", "merged", "recursive", "flat"} and not mode.props,
+              "mode 须为 off、merged、recursive 或 flat")
+        key = mode.args[0]
         check(key not in modes, f"重复的 mode {key}")
         fronts, parked, min_throws, _ = structure(mode.children, observe)
         check(not fronts and not parked and not min_throws,
               f"{key} 在入口块末尾仍有落出股或挂起股 {parked}，至少 {min_throws} 股异常")
         modes[key] = mode.children
-    for profile in ("default", "long"):
-        check(not ((profile, "merged") in modes and
-                   any((profile, mode) in modes for mode in ("recursive", "flat"))),
-              f"{profile} 同时登记了 merged 和单独的合并模式")
+    check(not ("merged" in modes and any(mode in modes for mode in ("recursive", "flat"))),
+          "不能同时登记 merged 和单独的合并模式")
     check(bool(modes), "缺少 mode")
     return modes, observe
 
@@ -219,12 +216,10 @@ def verify_labels(modes, source):
                                  f"形状填写 {function}:{place}")
 
 
-def select_mode(modes, profile, mode):
-    alias = mode if mode == "off" else "merged"
-    for key in ((profile, mode), (profile, alias), ("default", mode), ("default", alias)):
-        if key in modes:
-            return modes[key], f"mode {key[1]}" + (" profile=long" if key[0] == "long" else "")
-    raise ShapeError(f"缺少 {profile}/{mode} 的形状")
+def select_mode(modes, mode):
+    key = "merged" if mode != "off" and "merged" in modes else mode
+    check(key in modes, f"缺少 {mode} 的形状")
+    return modes[key], f"mode {key}"
 
 
 def smt_or(terms):
@@ -455,8 +450,8 @@ def render(node, depth=0):
 
 
 def render_file(scenario, observe, cells):
-    def modes(profile):
-        off, recursive, flat = (cells.get((profile, mode)) for mode in ("off", "recursive", "flat"))
+    def modes():
+        off, recursive, flat = (cells.get(mode) for mode in ("off", "recursive", "flat"))
         yield "off", off
         if recursive == flat:
             yield "merged", recursive
@@ -467,13 +462,7 @@ def render_file(scenario, observe, cells):
     lines = [render(Shape("shape", (scenario,)))]
     if observe:
         lines.append(render(Shape("observe", observe)))
-    default = dict(modes("default"))
-    for profile in ("default", "long"):
-        for mode, nodes in modes(profile):
-            if nodes is None:
-                continue
-            if profile == "long" and nodes == default.get(mode, default.get("merged") if mode != "off" else None):
-                continue
-            props = (("profile", "long"),) if profile == "long" else ()
-            lines.extend(("", render(Shape("mode", (mode,), props, nodes))))
+    for mode, nodes in modes():
+        if nodes is not None:
+            lines.extend(("", render(Shape("mode", (mode,), children=nodes))))
     return "\n".join(lines) + "\n"
