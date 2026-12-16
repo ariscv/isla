@@ -3184,6 +3184,7 @@ pub(super) mod tests {
         let info = SourceLoc::unknown();
         unsafe {
             let base = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (bvult x #x10))");
+            let inclusive = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (bvule x #x0f))");
             let target = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #x07))");
             let other = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #xff))");
             let reversed = base.mk_not();
@@ -3195,12 +3196,12 @@ pub(super) mod tests {
                 (&base, &target, Z3_L_TRUE, 1),
                 (&reversed, &other, Z3_L_TRUE, 2),
                 (&reversed, &target, Z3_L_FALSE, 2),
+                (&inclusive, &target, Z3_L_TRUE, 3),
+                (&inclusive, &other, Z3_L_FALSE, 3),
             ] {
                 let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
                 let roots = [premise.z3_ast, goal.z3_ast];
-                for root in roots {
-                    Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root);
-                }
+                assert!(rewrite::narrow::assert_all(&ctx, query.z3_solver, &roots));
                 let until = Instant::now() + Duration::from_secs(30);
                 let answer = bitwuzla::compete(
                     query.lowering.as_ref().unwrap(),
@@ -3742,7 +3743,7 @@ pub(super) mod tests {
                 c"(declare-datatype E ((A) (B) (C))) (declare-const e E) (declare-const a (Array E E))
               (declare-const x (_ BitVec 8))
               (assert (and (= e B) (= (select a e) C) (= (select a A) B) (= (bvmul x x) #x09) (bvugt x #x02)))",
-                97,
+                98,
             ),
         ] {
             unsafe {
@@ -3771,7 +3772,7 @@ pub(super) mod tests {
             assert_eq!(query.check_lowered(SmtOperation::CheckSatAssuming, &[], SourceLoc::unknown()), Ok(Z3_L_FALSE));
             if matches!(backend, Z3Backend::Cadical | Z3Backend::Kissat) {
                 let lowering = query.lowering.as_ref().unwrap();
-                assert_eq!(lowering.variables.get(), 106);
+                assert_eq!(lowering.variables.get(), 113);
                 assert!(lowering.model.borrow().is_none());
             }
             program_control::stop_after_checks(0, || {

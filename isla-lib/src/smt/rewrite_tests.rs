@@ -2,6 +2,8 @@
 use super::*;
 use rewrite::{apply, BvRewrite};
 
+mod range;
+
 fn variable<'ctx>(solver: &mut Solver<'ctx, B64>, width: u32) -> Ast<'ctx> {
     let sym = solver.declare_bitvector(width, SourceLoc::unknown());
     solver.translate_exp(&Exp::Var(sym))
@@ -17,7 +19,12 @@ pub(super) fn equivalent(context: &Context, a: &Ast, b: &Ast) {
         Z3_solver_inc_ref(context.z3_ctx, solver);
         let different = a.mk_eq(b).mk_not();
         Z3_solver_assert(context.z3_ctx, solver, different.z3_ast);
-        assert_eq!(Z3_solver_check(context.z3_ctx, solver), Z3_L_FALSE);
+        let result = match Z3_solver_check(context.z3_ctx, solver) {
+            Z3_L_FALSE => SmtResult::Unsat,
+            Z3_L_TRUE => SmtResult::Sat,
+            _ => panic!("等价证明未得出结论：{}", z3_reason_unknown(context, solver)),
+        };
+        assert_eq!(result, SmtResult::Unsat);
         Z3_solver_dec_ref(context.z3_ctx, solver);
     }
 }
@@ -321,8 +328,10 @@ fn native_effective_width_preserves_prefix_shape_and_submits_narrow_comparisons(
         let z3 = ctx.z3_ctx;
         let assertions = Z3_solver_get_assertions(z3, solver.z3_solver);
         let submitted = witness_shadow::owned_ast(&ctx, Z3_ast_vector_get(z3, assertions, 0));
-        assert!(submitted.rewrite_kind(decl_kind::ULEQ));
-        assert!(submitted.rewrite_args().iter().all(|arg| arg.bv_width() == Some(65)));
+        assert!(submitted.rewrite_kind(decl_kind::NOT));
+        let comparison = submitted.mk_not();
+        assert!(comparison.rewrite_kind(decl_kind::ULT));
+        assert!(comparison.rewrite_args().iter().all(|arg| arg.bv_width() == Some(65)));
         equivalent(&ctx, &original, &submitted);
     }
 }
