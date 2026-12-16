@@ -148,6 +148,8 @@ fn p1b_path_aliases_start_at_one() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -405,6 +407,8 @@ fn replay_按源类号定位父样本后记录本地类号() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -479,6 +483,8 @@ fn session_rejects_old_corpus_missing_isa_state() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -547,6 +553,8 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -602,6 +610,8 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -700,12 +710,14 @@ fn corpus_input_key_distinguishes_shadow_variants_of_same_parent_sample() {
     let mut with_raw = base.clone();
     with_raw.shadow = Some(ShadowSpec {
         topology: "linear_raw".into(),
+        prelude: Vec::new(),
         fallthrough: vec![vec![0x25, 0x9c]],
         untaken_target: Vec::new(),
     });
     let mut with_diamond = base.clone();
     with_diamond.shadow = Some(ShadowSpec {
         topology: "diamond_raw".into(),
+        prelude: Vec::new(),
         fallthrough: vec![vec![0x25, 0x9c]],
         untaken_target: Vec::new(),
     });

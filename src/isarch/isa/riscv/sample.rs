@@ -663,6 +663,7 @@ pub(crate) const CSR_REGISTERS: &[(&str, u16)] = &[
     ("sepc", 0x141),
     ("scause", 0x142),
     ("stval", 0x143),
+    ("siselect", 0x150),
     ("satp", 0x180),
     ("mstatus", 0x300),
     ("misa", 0x301),
@@ -676,6 +677,8 @@ pub(crate) const CSR_REGISTERS: &[(&str, u16)] = &[
     ("mepc", 0x341),
     ("mcause", 0x342),
     ("mtval", 0x343),
+    ("miselect", 0x350),
+    ("tselect", 0x7a0),
 ];
 
 pub(crate) fn csr_value(value: &Value) -> Result<u64, String> {
@@ -781,6 +784,14 @@ pub(super) fn generate_case(
     for &(name, _) in CSR_REGISTERS {
         if let Some(value) = pre.get(name) {
             csrs.insert(name.into(), csr_value(value)?);
+        }
+    }
+    for slot in 0..4 {
+        for prefix in ["tdata1", "tdata2"] {
+            let name = format!("{prefix}_{slot}");
+            if let Some(value) = pre.get(&name) {
+                csrs.insert(name, csr_value(value)?);
+            }
         }
     }
 
@@ -893,7 +904,7 @@ pub(super) fn generate_case(
 
     fill_touched_slots(&mut before, &mut post);
     let addresses: BTreeSet<_> = before.keys().map(|address| address & !7).collect();
-    let memory_writes = addresses
+    let memory_writes: Vec<MemoryWrite> = addresses
         .into_iter()
         .map(|address| {
             Ok(MemoryWrite { address, value: read_word(&before, address)?, expected_value: read_word(&post, address)? })
@@ -913,7 +924,23 @@ pub(super) fn generate_case(
     let redirects_or_traps = matches!(expected, ExpectedOutcome::SyncTrap { .. })
         || matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc != next_seq_pc);
     let sequential_retired = matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc == next_seq_pc);
-    let (fallthrough_shadow, target_shadow) = if let Some(shadow) = &sample.shadow {
+    let (prelude, fallthrough_shadow, target_shadow) = if let Some(shadow) = &sample.shadow {
+        let pre = if !shadow.prelude.is_empty() {
+            let validated = validate_shadow_seq(&shadow.prelude)?;
+            let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
+            let start = pc.checked_sub(total_bytes);
+            if start.is_some_and(|s| {
+                s >= platform.harness.reserved[0]
+                    && platform.region(s, total_bytes).is_some_and(|r| r.is_ram() && r.attributes.executable)
+                    && !memory_writes.iter().any(|w| w.address < pc && w.address + 8 > s)
+            }) {
+                validated
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let ft = if redirects_or_traps && !shadow.fallthrough.is_empty() {
             let validated = validate_shadow_seq(&shadow.fallthrough)?;
             let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
@@ -933,13 +960,14 @@ pub(super) fn generate_case(
         } else {
             Vec::new()
         };
-        (ft, ut)
+        (pre, ft, ut)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     let display_comment = sample.isa_state.get("$instruction").cloned().unwrap_or_default();
     Ok(GeneratedCase {
         instruction_bytes,
+        prelude,
         fallthrough_shadow,
         target_shadow,
         display_comment,

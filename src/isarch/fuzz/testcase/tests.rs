@@ -16,6 +16,7 @@ pub(crate) fn case(runner: &str, bytes: &[u8]) -> GeneratedCase {
     let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
     GeneratedCase {
         instruction_bytes: bytes.to_vec(),
+        prelude: Vec::new(),
         fallthrough_shadow: Vec::new(),
         target_shadow: Vec::new(),
         display_comment: "Sail\n伪指令".into(),
@@ -348,25 +349,21 @@ fn all_verilator_runners_expose_verilator_cov_when_enabled() {
 }
 
 #[test]
-fn fencei_emits_sequential_smc_coherency_probe_and_verifies_elf() {
+fn prelude_emits_generic_serialization_barrier_and_verifies_elf() {
     use crate::isarch::fuzz::platform::runners::vexiiriscv::VexiiRiscvRunner;
     use crate::isarch::fuzz::platform::runners::RegisteredRunner;
-    let mut fencei = case("vexiiriscv", &0x0000_100fu32.to_le_bytes());
-    fencei.riscv_mut().registers.insert("x5".into(), 0x1234_5678);
-    fencei.riscv_mut().registers.insert("x6".into(), 0x9abc_def0);
+    let mut c = case("vexiiriscv", &0x0000_0013u32.to_le_bytes());
+    c.prelude = vec![0x0000_100fu32.to_le_bytes().to_vec()]; // generic fence.i prelude
     let runner = VexiiRiscvRunner::from_config(Arc::new(config("vexiiriscv")), &CliOverrides::default()).unwrap();
-    let prepared = runner.emit_case(&fencei).unwrap();
-    assert!(prepared.assembly.contains("fencei_smc_prep:\n    lw t1, 0(t1)\n    sw t1, 0(t0)\n"));
-    assert!(prepared.assembly.contains("fencei_smc_target:\n    .4byte 0x00150513"));
-    assert!(prepared
-        .assembly
-        .contains("li t0, 0x12345678\n    li t1, 0x9abcdef0\nfencei_smc_exit:\n    j capture_retired"));
-    assert!(prepared.linker.contains(".text.payload_prep 0x80000ff8"));
+    let prepared = runner.emit_case(&c).unwrap();
+    assert!(prepared.assembly.contains("j payload_prelude\n"));
+    assert!(prepared.assembly.contains("payload_prelude:\n    .4byte 0x0000100f # prelude\n"));
+    assert!(prepared.linker.contains(".text.payload_prep 0x80000ffc"));
     let tools = BuildTools::Gcc("riscv64-unknown-elf-gcc".into());
-    let directory = std::env::temp_dir().join(format!("isla-fencei-smc-test-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("isla-prelude-barrier-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let built = build_elf(&prepared, &tools, &directory, None).unwrap();
-    runner.verify_elf(&built, &fencei).unwrap();
+    runner.verify_elf(&built, &c).unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }

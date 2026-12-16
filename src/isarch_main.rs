@@ -560,6 +560,19 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-known-bug-policy", "已知硬件缺陷策略：filter（默认）、guide 或 seed", "<policy>");
     opts.optopt("", "difftest-observer", "香山独立 NEMU 观察器", "<path>");
     opts.optflag("", "fuzz-certify-all", "验收审计：所有接纳的 mutant 再经认证档，与快档逐字段对拍");
+    #[cfg(feature = "fuzz-ablation")]
+    {
+        opts.optflag("", "fuzz-no-structured-mut", "消融开关：关闭模型无关结构化 SMT 位向量变异偏好");
+        opts.optflag("", "fuzz-no-shadow", "消融开关：关闭投机冲刷阴影指令合成");
+        opts.optopt(
+            "",
+            "fuzz-shadow-mode",
+            "消融开关：阴影指令合成模式（native 默认，或 random 随机合法指令对照）",
+            "<mode>",
+        );
+        opts.optflag("", "fuzz-no-prelude", "消融开关：关闭通用前导序列化屏障附着");
+        opts.optflag("", "fuzz-generic-mut", "消融开关：关闭 Isla 语义求解变异，对同种子库做通用黑盒变异 + 硬件差分");
+    }
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");

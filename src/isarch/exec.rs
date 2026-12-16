@@ -3748,6 +3748,8 @@ mod tests {
                 class_limit: None,
                 control_percent: 0,
                 certify_all: true,
+                #[cfg(feature = "fuzz-ablation")]
+                ablation: Default::default(),
                 feedback: fuzz::FeedbackSelection::All,
                 max_rounds: None,
                 stop_on_bugs: None,

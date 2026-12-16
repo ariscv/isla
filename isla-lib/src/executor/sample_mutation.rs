@@ -44,6 +44,8 @@ pub struct Mutation {
 /// 增量阻断历史中的符号只在创建变异器的求解器实例中有效。
 pub struct PathMutator<B: BV> {
     pub profile: MutationProfile,
+    #[cfg(feature = "fuzz-ablation")]
+    pub structured_bitvec: bool,
     solver_identity: Arc<()>,
     fields: Vec<Field>,
     guards: Vec<Exp<Sym>>,
@@ -83,6 +85,7 @@ fn bits(exp: &Exp<Sym>) -> Vec<bool> {
     }
 }
 
+#[cfg(feature = "fuzz-structured-mut")]
 fn bits_add_signed(bits: &[bool], delta: i8) -> Vec<bool> {
     let mut out = bits.to_vec();
     match delta {
@@ -110,6 +113,7 @@ fn bits_add_signed(bits: &[bool], delta: i8) -> Vec<bool> {
 }
 
 /// 面向任意位宽的模型无关结构化边界/跨字段别名偏好生成。
+#[cfg(feature = "fuzz-structured-mut")]
 fn structured_bitvec_preference(
     width: u32,
     field_index: usize,
@@ -372,6 +376,8 @@ impl<B: BV> PathMutator<B> {
         }
         Self {
             profile: MutationProfile::default(),
+            #[cfg(feature = "fuzz-ablation")]
+            structured_bitvec: true,
             solver_identity: Arc::clone(solver.identity()),
             fields_by_name: fields_by_name.into_values().collect(),
             fields,
@@ -595,17 +601,24 @@ impl<B: BV> PathMutator<B> {
                 }
                 if let Ty::BitVec(width) = field.ty {
                     let mut open = (0..width as usize).filter(|b| masks[i][*b] || !active[i]).collect::<Vec<_>>();
-                    if open.len() == width as usize {
-                        if let Some(preferred_exp) =
-                            structured_bitvec_preference(width, i, &self.fields, &baseline, &active, random)
-                        {
-                            let trial = conjunction([
-                                condition.clone(),
-                                Exp::Eq(Box::new(field.expression.clone()), Box::new(preferred_exp)),
-                            ]);
-                            if query(solver, &trial)? {
-                                condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
-                                continue;
+                    #[cfg(feature = "fuzz-structured-mut")]
+                    {
+                        #[cfg(feature = "fuzz-ablation")]
+                        let enable_structured = self.structured_bitvec;
+                        #[cfg(not(feature = "fuzz-ablation"))]
+                        let enable_structured = true;
+                        if enable_structured && open.len() == width as usize {
+                            if let Some(preferred_exp) =
+                                structured_bitvec_preference(width, i, &self.fields, &baseline, &active, random)
+                            {
+                                let trial = conjunction([
+                                    condition.clone(),
+                                    Exp::Eq(Box::new(field.expression.clone()), Box::new(preferred_exp)),
+                                ]);
+                                if query(solver, &trial)? {
+                                    condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+                                    continue;
+                                }
                             }
                         }
                     }

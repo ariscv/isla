@@ -1964,6 +1964,7 @@ impl<B: BV> ShadowCatalog<B> {
                 grown.truncate(config.max_len);
                 let spec = ShadowSpec {
                     topology: prev.topology.clone(),
+                    prelude: prev.prelude.clone(),
                     fallthrough: if slots.fallthrough { grown.clone() } else { Vec::new() },
                     untaken_target: if slots.untaken_target { grown } else { Vec::new() },
                 };
@@ -2215,10 +2216,61 @@ impl<B: BV> ShadowCatalog<B> {
         }
         let spec = ShadowSpec {
             topology: topology.as_str().to_owned(),
+            prelude: Vec::new(),
             fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
             untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
         };
         Some((candidate, spec, rematerialized))
+    }
+
+    /// 消融对照（RandomShadow）：保留相同的阴影长度与槽位分布，但不用 Sail 原生操作数依赖图与早陷入 rd 重求解，
+    /// 仅从合法退休指令目录中随机物化等长阴影指令序列。
+    #[cfg(feature = "fuzz-ablation")]
+    pub fn synthesize_random<'ctx>(
+        &self,
+        parent: &Sample,
+        slots: FlushSlots,
+        novelty_credit: usize,
+        config: ShadowGrowthConfig,
+        rng: &mut impl RngCore,
+        paths: &[ResidentPath<B>],
+        context: &'ctx Context,
+        shadow_solvers: &mut [Option<Solver<'ctx, B>>],
+    ) -> Option<(Sample, ShadowSpec, bool)> {
+        if !(slots.fallthrough || slots.untaken_target) || self.candidate_nodes.is_empty() {
+            return None;
+        }
+        let allowed_len = (config.initial_max_len + novelty_credit * 2).min(config.max_len).max(2);
+        let target_len = 2 + ((rng.next_u64() as usize) % (allowed_len - 1).max(1));
+        let mut sequence = Vec::with_capacity(target_len);
+        for _ in 0..target_len {
+            let sig_idx = self.candidate_nodes[(rng.next_u64() as usize) % self.candidate_nodes.len()];
+            let imm_variant = (rng.next_u64() % 4) as u8;
+            if let Some((bytes, _)) = self.materialize_node(
+                sig_idx,
+                &[],
+                None,
+                &[],
+                RegBank::Gpr,
+                imm_variant,
+                rng,
+                paths,
+                context,
+                shadow_solvers,
+            ) {
+                sequence.push(bytes);
+            }
+        }
+        if sequence.is_empty() {
+            return None;
+        }
+        let spec = ShadowSpec {
+            topology: "random_shadow".to_owned(),
+            prelude: Vec::new(),
+            fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
+            untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
+        };
+        Some((parent.clone(), spec, false))
     }
 
     /// 兼容入口：以默认自动生长配置为具备冲刷槽位的父样本合成原生数据冒险阴影序列。
@@ -2301,6 +2353,60 @@ fn materialize_on_solver<B: BV>(
     })();
     solver.rollback_transaction(tx);
     result
+}
+
+/// 为任意样本附着 1 条架构状态透明的通用流水线序列化/屏障前导指令（`fence.i` / `fence rw, rw` / M 态 `sfence.vma`）。
+/// 不修改任何 GPR/FPR/VPR/CSR/内存，适用于全部指令与处理器，用于通用探测前端冲刷/流水线序列化边界。
+#[cfg(feature = "fuzz-prelude")]
+pub fn attach_serialization_prelude(sample: &mut Sample, rng: &mut impl RngCore) {
+    let priv_str = sample
+        .pre_registers
+        .get("cur_privilege")
+        .and_then(|v| v.as_str().or_else(|| v.get("enum").and_then(Value::as_str)));
+    let is_machine = matches!(priv_str, Some("Machine"));
+    let mstatus = sample
+        .pre_registers
+        .get("mstatus")
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| {
+                    v.get("struct").and_then(|s| s.get("bits")).and_then(|b| b.get("bits")).and_then(Value::as_str)
+                })
+                .or_else(|| v.get("bits").and_then(Value::as_str))
+        })
+        .and_then(|s| {
+            if s.len() == 64 && s.bytes().all(|b| b == b'0' || b == b'1') {
+                u64::from_str_radix(s, 2).ok()
+            } else {
+                u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+            }
+        })
+        .unwrap_or(1 << 20);
+    let is_supervisor_no_tvm = matches!(priv_str, Some("Supervisor")) && (mstatus & (1 << 20)) == 0;
+
+    let mut choices: Vec<[u8; 4]> = vec![
+        0x0000_100fu32.to_le_bytes(), // fence.i
+        0x0330_000fu32.to_le_bytes(), // fence rw, rw
+    ];
+    if is_machine || is_supervisor_no_tvm {
+        choices.push(0x1200_0073u32.to_le_bytes()); // sfence.vma x0, x0
+    }
+    let chosen = choices[(rng.next_u64() as usize) % choices.len()].to_vec();
+    match &mut sample.shadow {
+        Some(spec) => {
+            if spec.prelude.is_empty() {
+                spec.prelude.push(chosen);
+            }
+        }
+        None => {
+            sample.shadow = Some(ShadowSpec {
+                topology: "prelude_barrier".to_owned(),
+                prelude: vec![chosen],
+                fallthrough: Vec::new(),
+                untaken_target: Vec::new(),
+            });
+        }
+    }
 }
 
 #[cfg(test)]

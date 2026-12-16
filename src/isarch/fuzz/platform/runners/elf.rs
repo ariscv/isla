@@ -200,27 +200,18 @@ pub(super) fn verify(
     {
         return Err("ELF 包含未登记的未跳分支阴影数据".into());
     }
-    let fencei_smc_exit = if artifact.symbols.contains_key("fencei_smc_prep")
-        || artifact.symbols.contains_key("fencei_smc_target")
-        || artifact.symbols.contains_key("fencei_smc_exit")
-    {
-        let prep = symbol("fencei_smc_prep")?;
-        let smc_target = symbol("fencei_smc_target")?;
-        let smc_exit = symbol("fencei_smc_exit")?;
-        if payload.checked_sub(8) != Some(prep)
-            || instructions.get(&prep) != Some(&(0x0003_2303, 4))
-            || instructions.get(&(prep + 4)) != Some(&(0x0062_a023, 4))
-            || smc_target != after
-            || instructions.get(&smc_target) != Some(&(0x0015_0513, 4))
-            || !(after < smc_exit && smc_exit < capture)
+    let prelude_bytes = case.prelude_bytes();
+    if !prelude_bytes.is_empty() {
+        let prep = symbol("payload_prelude")?;
+        if payload.checked_sub(prelude_bytes.len() as u64) != Some(prep)
+            || load(prep, prelude_bytes.len() as u64, ph::PF_X) != Some(prelude_bytes.as_slice())
         {
-            return Err("ELF FENCE.I 预取一致性探测桩布局或机器码不一致".into());
+            return Err("ELF 前导序列化屏障位置或机器码不一致".into());
         }
-        Some(smc_exit)
-    } else {
-        None
-    };
-    let exit_jump_pc = fencei_smc_exit.unwrap_or(shadow_end);
+    } else if artifact.symbols.contains_key("payload_prelude") {
+        return Err("ELF 包含未登记的前导序列化屏障".into());
+    }
+    let exit_jump_pc = shadow_end;
     for (&pc, &(word, width)) in &instructions {
         if pc == payload || (after..shadow_end).contains(&pc) {
             continue;

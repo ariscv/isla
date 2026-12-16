@@ -747,7 +747,11 @@ pub(super) fn run<B: BV>(
         paths.iter().map(|path| ((path.clause_id.as_str(), path.signature), path)).collect::<BTreeMap<_, _>>();
     assert_eq!(paths_by_key.len(), paths.len(), "子句内路径签名重复");
     let shadow_catalog = ShadowCatalog::from_paths(paths, shared);
-    let shadow_enabled = options.difftest.is_some() && shadow_catalog.has_candidates();
+    #[cfg(feature = "fuzz-ablation")]
+    let ablation_shadow = options.ablation.shadow_enabled && !options.ablation.generic_mut;
+    #[cfg(not(feature = "fuzz-ablation"))]
+    let ablation_shadow = true;
+    let shadow_enabled = ablation_shadow && options.difftest.is_some() && shadow_catalog.has_candidates();
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);
     if isa.is_some() {
@@ -1016,7 +1020,31 @@ pub(super) fn run<B: BV>(
                         let generate_started = Instant::now();
                         let mut claimed = None;
                         for _ in 0..4 {
-                            let Some((mut candidate, spec, rematerialized)) = shadow_catalog.synthesize_or_grow(
+                            #[cfg(feature = "fuzz-ablation")]
+                            let synthesized = match options.ablation.shadow_mode {
+                                super::options::ShadowMode::Native => shadow_catalog.synthesize_or_grow(
+                                    &job.parent,
+                                    slots,
+                                    novelty_credit,
+                                    shadow_growth,
+                                    &mut job.rng,
+                                    paths,
+                                    &context,
+                                    &mut shadow_solvers,
+                                ),
+                                super::options::ShadowMode::Random => shadow_catalog.synthesize_random(
+                                    &job.parent,
+                                    slots,
+                                    novelty_credit,
+                                    shadow_growth,
+                                    &mut job.rng,
+                                    paths,
+                                    &context,
+                                    &mut shadow_solvers,
+                                ),
+                            };
+                            #[cfg(not(feature = "fuzz-ablation"))]
+                            let synthesized = shadow_catalog.synthesize_or_grow(
                                 &job.parent,
                                 slots,
                                 novelty_credit,
@@ -1025,7 +1053,8 @@ pub(super) fn run<B: BV>(
                                 paths,
                                 &context,
                                 &mut shadow_solvers,
-                            ) else {
+                            );
+                            let Some((mut candidate, spec, rematerialized)) = synthesized else {
                                 break;
                             };
                             candidate.shadow = Some(spec.clone());
@@ -1109,6 +1138,52 @@ pub(super) fn run<B: BV>(
                         }
                         continue;
                     }
+                    #[cfg(feature = "fuzz-ablation")]
+                    if options.ablation.generic_mut {
+                        if let Scheduled::Mutation { mut job, parent_entry, target_index } = scheduled {
+                            let generate_started = Instant::now();
+                            let (mut candidate, changes) =
+                                super::generic_mut::mutate_generic_concrete(&job.parent, &mut job.rng);
+                            preparation.mutate.record(generate_started.elapsed());
+                            reservation.generated(None);
+                            if !schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
+                                preparation.duplicates += 1;
+                                continue;
+                            }
+                            let identity = classes[target_index].clone();
+                            candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+                            let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
+                                schema_version: 1,
+                                sample_id: candidate.sample_id,
+                                path_signature: identity.path_signature,
+                                guard_order: Vec::new(),
+                                guard_vector: identity.guard_vector.clone(),
+                                guard_assignment: BTreeMap::new(),
+                                guard_unique: true,
+                                post_unique: true,
+                                sample: candidate.clone(),
+                            })
+                            .unwrap();
+                            row["clause_id"] = json!(identity.clause_id);
+                            super::io::canonical_coordinates(&mut row);
+                            job.record["changes"] = changes;
+                            job.record["actual_identity"] = json!(&identity);
+                            job.record["actual_certified"] = json!(false);
+                            let input = Prepared {
+                                sample: candidate,
+                                record: job.record,
+                                judged: Some(row.clone()),
+                                certificate: Some(row),
+                                feature: None,
+                                extraction: std::time::Duration::ZERO,
+                                parent_entry: Some(parent_entry),
+                            };
+                            if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     let (sample, mut record, parent_entry) = match scheduled {
                         Scheduled::Shadow { .. } => unreachable!("Shadow 分支已提前处理"),
                         Scheduled::Control(sample, record, parent_entry) => (sample, record, Some(parent_entry)),
@@ -1116,7 +1191,10 @@ pub(super) fn run<B: BV>(
                             let generate_started = Instant::now();
                             let key = classes[target_index].path_key();
                             let mutator = mutators.entry(key).or_insert_with(|| {
-                                super::mutator::SolverMutator::new(paths_by_key[&key], &context, shared, target)
+                                let m = super::mutator::SolverMutator::new(paths_by_key[&key], &context, shared, target);
+                                #[cfg(feature = "fuzz-ablation")]
+                                m.set_structured_bitvec(options.ablation.structured_mut);
+                                m
                             });
                             let candidate = until_program_stop(mutator.generate(&job.parent, &job.record, &mut job.rng), "求解器变异失败");
                             preparation.mutate.record(generate_started.elapsed());
@@ -1126,7 +1204,18 @@ pub(super) fn run<B: BV>(
                                 (targets, quota, control_classes.contains(&cluster_id), shadow_enabled)
                             });
                             reservation.generated(exhausted);
-                            if let Some(sample) = candidate {
+                            #[allow(unused_mut)]
+                            if let Some(mut sample) = candidate {
+                                #[cfg(all(feature = "fuzz-prelude", feature = "fuzz-shadow"))]
+                                {
+                                    #[cfg(feature = "fuzz-ablation")]
+                                    let allow_prelude = options.ablation.prelude_enabled;
+                                    #[cfg(not(feature = "fuzz-ablation"))]
+                                    let allow_prelude = true;
+                                    if allow_prelude && options.difftest.is_some() && job.rng.next_u64() % 5 == 0 {
+                                        super::shadow::attach_serialization_prelude(&mut sample, &mut job.rng);
+                                    }
+                                }
                                 if !schedule.claim_candidate(&sample, classes[target_index].path_signature) {
                                     preparation.duplicates += 1;
                                     continue;

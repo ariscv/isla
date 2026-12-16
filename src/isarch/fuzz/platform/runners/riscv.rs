@@ -46,10 +46,6 @@ pub(in crate::isarch::fuzz) struct Harness {
     pub snapshot: String,
 }
 
-fn is_fencei_encoding(bytes: &[u8]) -> bool {
-    bytes.len() == 4 && (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x0000_707f) == 0x0000_100f
-}
-
 fn payload(case: &GeneratedCase) -> String {
     let comment = case.display_comment.split_whitespace().collect::<Vec<_>>().join(" ");
     match case.instruction_bytes.as_slice() {
@@ -819,9 +815,15 @@ pub(in crate::isarch::fuzz) fn prepare(
             writeln!(init, "    li t0, {value:#x}\n    csrw pmpcfg{}, t0", group * slot as usize / 4).unwrap();
         }
     }
+    let has_sdtrig_slots = (0..4).any(|slot| {
+        sys.csrs.contains_key(&format!("tdata1_{slot}")) || sys.csrs.contains_key(&format!("tdata2_{slot}"))
+    });
     for &(name, number) in CSR_REGISTERS {
         match name {
-            "satp" | "mtvec" | "mstatus" | "sstatus" | "misa" | "mie" | "sie" | "medeleg" | "mideleg" => continue,
+            "satp" | "mtvec" | "mstatus" | "sstatus" | "misa" | "mie" | "sie" | "medeleg" | "mideleg" | "tselect" => {
+                continue;
+            }
+            "miselect" | "siselect" if !checked_csr(number) && !writes_register(name) => continue,
             "menvcfg" if sys.replay.menvcfg_reset_zero => {
                 if sys.menvcfg != 0
                     || writes_register(name)
@@ -859,6 +861,20 @@ pub(in crate::isarch::fuzz) fn prepare(
             if preserved(name) || rv32 && name == "mepc" {
                 writeln!(init, "    csrr t1, {number:#x}\n    bne t1, t0, fail_init").unwrap();
             }
+        }
+    }
+    if has_sdtrig_slots {
+        for slot in 0..4 {
+            let t1 = sys.csrs.get(&format!("tdata1_{slot}")).copied().unwrap_or(0) & mask;
+            let t2 = sys.csrs.get(&format!("tdata2_{slot}")).copied().unwrap_or(0) & mask;
+            writeln!(
+                init,
+                "    li t0, {slot}\n    csrw 0x7a0, t0\n    li t0, {t2:#x}\n    csrw 0x7a2, t0\n    li t0, {t1:#x}\n    csrw 0x7a1, t0"
+            )
+            .unwrap();
+        }
+        if let Some(&tsel) = sys.csrs.get("tselect") {
+            writeln!(init, "    li t0, {:#x}\n    csrw 0x7a0, t0", tsel & mask).unwrap();
         }
     }
     if has_s {
@@ -958,8 +974,10 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     let status = status & !sys.replay.mstatus_clear_mask;
     init.push_str("    la t0, snapshot\n    csrw mscratch, t0\n    la t0, trap_handler\n    csrw mtvec, t0\n");
+    let has_prelude = !case.prelude.is_empty();
+    let entry_label = if has_prelude { "payload_prelude" } else { "payload_ins" };
     if uses_mret {
-        init.push_str("    la t0, payload_ins\n    csrw mepc, t0\n");
+        writeln!(init, "    la t0, {entry_label}\n    csrw mepc, t0").unwrap();
     }
     if rv32 {
         // RV32IMC 不依赖 S 态 sscratch。MPRV 已由入口条件排除。
@@ -983,22 +1001,22 @@ pub(in crate::isarch::fuzz) fn prepare(
     if !rv32 {
         init.push_str("    csrrw t0, sscratch, t0\n    csrw mstatus, t0\n    csrrw t0, sscratch, t0\n");
     }
-    let fencei_coherency = is_fencei_encoding(&case.instruction_bytes)
-        && sys.privilege == Privilege::Machine
-        && matches!(case.expected, ExpectedOutcome::Retired { post_privilege: Privilege::Machine, .. })
-        && !uses_mret
-        && !mprv_proxy
-        && landing.is_none()
-        && case.fallthrough_shadow.is_empty()
-        && sys.pc >= sys.replay.harness.reserved[0].saturating_add(8)
-        && sys.replay.region(sys.pc.saturating_sub(8), 16).is_some_and(|r| r.is_ram() && r.attributes.executable)
-        && !writes.iter().any(|w| w.address < sys.pc + 8 && w.address + 8 > sys.pc.saturating_sub(8));
-    if fencei_coherency {
-        // 标准 Zifencei 预取一致性探测：先从只读区 load nop 再顺序 sw 改写 payload_ins+4（load-use 延迟使取指缓冲先预取陈旧 ebreak），随后紧邻执行 fence.i 校验预取/I-cache 冲刷。
-        writeln!(data, ".balign 4\nfencei_smc_nop:\n    .4byte 0x00000013").unwrap();
-        init.push_str(
-            "    lla t0, fencei_smc_target\n    lla t1, fencei_smc_nop\n    j fencei_smc_prep\n.section .text.payload_prep, \"ax\", @progbits\nfencei_smc_prep:\n    lw t1, 0(t1)\n    sw t1, 0(t0)\n",
-        );
+    if has_prelude {
+        if uses_mret {
+            init.push_str("    mret\n");
+        } else {
+            init.push_str("    j payload_prelude\n");
+        }
+        init.push_str(".section .text.payload_prep, \"ax\", @progbits\npayload_prelude:\n");
+        for insn in &case.prelude {
+            match insn.as_slice() {
+                [a, b] => writeln!(init, "    .2byte {:#06x} # prelude", u16::from_le_bytes([*a, *b])).unwrap(),
+                [a, b, c, d] => {
+                    writeln!(init, "    .4byte {:#010x} # prelude", u32::from_le_bytes([*a, *b, *c, *d])).unwrap()
+                }
+                _ => unreachable!("前导指令长度已校验"),
+            }
+        }
     } else {
         init.push_str(if uses_mret { "    mret\n" } else { "    j payload_ins\n" });
     }
@@ -1015,17 +1033,7 @@ pub(in crate::isarch::fuzz) fn prepare(
             _ => unreachable!("阴影指令长度已校验"),
         }
     }
-    if fencei_coherency {
-        let t0_orig = sys.registers.get("x5").copied().unwrap_or(0) & mask;
-        let t1_orig = sys.registers.get("x6").copied().unwrap_or(0) & mask;
-        writeln!(
-            fallthrough,
-            "fencei_smc_target:\n    .4byte 0x00150513 # addi a0, a0, 1 sentinel, patched to nop before fence.i\n    li t0, {t0_orig:#x}\n    li t1, {t1_orig:#x}\nfencei_smc_exit:\n    j capture_retired"
-        )
-        .unwrap();
-    } else {
-        fallthrough.push_str(if uses_ecall { "s_return:\n    ecall\n" } else { "    j capture_retired\n" });
-    }
+    fallthrough.push_str(if uses_ecall { "s_return:\n    ecall\n" } else { "    j capture_retired\n" });
     let mut capture = String::from("capture_retired:\n");
     capture.push_str(&snapshot_gprs);
     if hardware_only {
@@ -1328,6 +1336,11 @@ pub(in crate::isarch::fuzz) fn prepare(
         }
         for group in 0..sys.pmp_entries.len().div_ceil(slot as usize) {
             writeln!(checks, "    csrw pmpcfg{}, zero", group * slot as usize / 4).unwrap();
+        }
+        if has_sdtrig_slots {
+            for idx in 0..4 {
+                writeln!(checks, "    li t1, {idx}\n    csrw 0x7a0, t1\n    csrw 0x7a1, zero").unwrap();
+            }
         }
         writeln!(data, ".balign {slot}\nexpected_memory:").unwrap();
         for word in &case.memory_writes {

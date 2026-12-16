@@ -84,6 +84,7 @@ pub enum IsaSystemState {
 pub struct GeneratedCase {
     pub memory_writes: Vec<MemoryWrite>,
     pub instruction_bytes: Vec<u8>,
+    pub prelude: Vec<Vec<u8>>,
     pub fallthrough_shadow: Vec<Vec<u8>>,
     pub target_shadow: Vec<Vec<u8>>,
     pub display_comment: String,
@@ -92,6 +93,9 @@ pub struct GeneratedCase {
 }
 
 impl GeneratedCase {
+    pub fn prelude_bytes(&self) -> Vec<u8> {
+        self.prelude.iter().flat_map(|insn| insn.iter().copied()).collect()
+    }
     pub fn fallthrough_shadow_bytes(&self) -> Vec<u8> {
         self.fallthrough_shadow.iter().flat_map(|insn| insn.iter().copied()).collect()
     }

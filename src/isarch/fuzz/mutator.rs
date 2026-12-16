@@ -40,6 +40,11 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         }
     }
 
+    #[cfg(feature = "fuzz-ablation")]
+    pub fn set_structured_bitvec(&self, enabled: bool) {
+        self.mutator.borrow_mut().structured_bitvec = enabled;
+    }
+
     pub(super) fn generate(
         &self,
         parent: &Sample,

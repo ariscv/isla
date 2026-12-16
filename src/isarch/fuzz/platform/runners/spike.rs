@@ -197,7 +197,7 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
     } else {
         format!("  .boot {base:#x} : {{ BYTE(0); . = {entry_offset:#x}; }} :text\n")
     };
-    let prep_addr = address.saturating_sub(8);
+    let prep_addr = address.saturating_sub(case.prelude_bytes().len() as u64);
     let linker = format!(
         "{format}OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)

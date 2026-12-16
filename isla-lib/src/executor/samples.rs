@@ -172,6 +172,8 @@ pub struct ExpectedStateChecks {
 pub struct ShadowSpec {
     pub topology: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prelude: Vec<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallthrough: Vec<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub untaken_target: Vec<Vec<u8>>,

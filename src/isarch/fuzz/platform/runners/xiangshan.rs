@@ -163,7 +163,7 @@ impl PlatformRunner for XiangShanRunner {
         let assembly = harness.render(include_str!("xiangshan.S"), &exits);
         let [base, end] = case.riscv().replay.harness.reserved;
         let address = case.riscv().pc;
-        let prep_addr = address.saturating_sub(8);
+        let prep_addr = address.saturating_sub(case.prelude_bytes().len() as u64);
         let linker = format!(
             "OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
