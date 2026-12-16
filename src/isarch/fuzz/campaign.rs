@@ -4,7 +4,9 @@ use super::{
     difftest::{self, DifftestExecutor, ExecutionResult, Selection},
     feedback::{Feature, FeedbackSelection, FeedbackState},
     generation::Job,
-    random_stream, Mode, Options, ReplayScheduler, Scheduler,
+    random_stream,
+    shadow::{FlushSlots, ShadowCatalog},
+    Mode, Options, ReplayScheduler, Scheduler,
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
 use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
@@ -76,10 +78,14 @@ impl FeedbackScheduler {
     }
 }
 
+const SHADOW_EXHAUST_LIMIT: usize = 16;
+
 struct CorpusEntry {
     sample: Sample,
     input_id: String,
     origin: &'static str,
+    flush_slots: Option<FlushSlots>,
+    shadow_failures: usize,
     selections: usize,
     children_executed: usize,
     children_novel_buckets: usize,
@@ -88,11 +94,13 @@ struct CorpusEntry {
 }
 
 impl CorpusEntry {
-    fn new(sample: Sample, input_id: String, origin: &'static str) -> Self {
+    fn new(sample: Sample, input_id: String, origin: &'static str, flush_slots: Option<FlushSlots>) -> Self {
         Self {
             sample,
             input_id,
             origin,
+            flush_slots,
+            shadow_failures: 0,
             selections: 0,
             children_executed: 0,
             children_novel_buckets: 0,
@@ -329,9 +337,17 @@ impl Schedule {
             && (target == parent || quota.is_none_or(|quota| self.hits[target] < quota))
     }
 
-    fn has_eligible(&self, parent: usize, targets: &[usize], quota: Option<usize>) -> bool {
-        (0..self.entries[parent].len())
-            .any(|entry| targets.iter().any(|&target| self.eligible(parent, entry, target, quota)))
+    fn shadow_eligible(&self, parent: usize, entry: usize, shadow_enabled: bool) -> bool {
+        shadow_enabled
+            && self.entries[parent][entry].flush_slots.is_some()
+            && self.entries[parent][entry].shadow_failures < SHADOW_EXHAUST_LIMIT
+    }
+
+    fn has_eligible(&self, parent: usize, targets: &[usize], quota: Option<usize>, shadow_enabled: bool) -> bool {
+        (0..self.entries[parent].len()).any(|entry| {
+            self.shadow_eligible(parent, entry, shadow_enabled)
+                || targets.iter().any(|&target| self.eligible(parent, entry, target, quota))
+        })
     }
 }
 
@@ -430,14 +446,14 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn generated(&mut self, exhausted: Option<(&[usize], Option<usize>, bool)>) {
+    fn generated(&mut self, exhausted: Option<(&[usize], Option<usize>, bool, bool)>) {
         if let Some(key) = self.mutation.take() {
             let mut state = self.schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
             assert!(state.generating.remove(&key));
-            if let Some((targets, quota, has_control)) = exhausted {
+            if let Some((targets, quota, has_control, shadow_enabled)) = exhausted {
                 assert!(state.exhausted.insert(key));
                 let parent = key.0;
-                state.rounds.active[parent] = has_control || state.has_eligible(parent, targets, quota);
+                state.rounds.active[parent] = has_control || state.has_eligible(parent, targets, quota, shadow_enabled);
                 state.rounds.advance();
             }
             self.schedule.changed.notify_all();
@@ -491,6 +507,7 @@ struct Submission {
 enum Scheduled {
     Control(Sample, Value, (usize, usize)),
     Mutation { job: Job, parent_entry: (usize, usize), target_index: usize },
+    Shadow { job: Job, slots: FlushSlots, parent_entry: (usize, usize), identity: ClassIdentity },
 }
 
 struct CampaignStopGuard<'a> {
@@ -682,6 +699,8 @@ pub(super) fn run<B: BV>(
     let paths_by_key =
         paths.iter().map(|path| ((path.clause_id.as_str(), path.signature), path)).collect::<BTreeMap<_, _>>();
     assert_eq!(paths_by_key.len(), paths.len(), "子句内路径签名重复");
+    let shadow_catalog = ShadowCatalog::from_paths(paths, shared);
+    let shadow_enabled = options.difftest.is_some() && shadow_catalog.has_candidates();
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);
     if isa.is_some() {
@@ -725,7 +744,7 @@ pub(super) fn run<B: BV>(
             for (parent, base) in classes.iter().enumerate() {
                 state.rounds.active[parent] = control_classes.contains(&parent)
                     || (options.control_percent < 100
-                        && state.has_eligible(parent, &targets_by_path[&base.path_key()], quota));
+                        && state.has_eligible(parent, &targets_by_path[&base.path_key()], quota, shadow_enabled));
             }
             state.rounds.needs_refresh = false;
             state.rounds.advance();
@@ -759,6 +778,7 @@ pub(super) fn run<B: BV>(
         let classes = &classes;
         let targets_by_path = &targets_by_path;
         let paths_by_key = &paths_by_key;
+        let shadow_catalog = &shadow_catalog;
         let selection = &selection;
         let schedule = &schedule;
         let controls = &controls;
@@ -788,7 +808,8 @@ pub(super) fn run<B: BV>(
                 let context = Context::new(config);
                 let mut mutators = BTreeMap::new();
                 let mut solvers = paths.iter().map(|path| Solver::from_checkpoint(&context, path.checkpoint.clone())).collect::<Vec<_>>();
-                let mut classify = |sample: &Sample, certified| {
+                let mut shadow_solvers = shadow_catalog.new_solver_cache();
+                let classify = |solvers: &mut [Solver<B>], sample: &Sample, certified| {
                     #[cfg(test)]
                     if paths.is_empty() {
                         let mut executor = test_executor.lock().unwrap();
@@ -796,7 +817,7 @@ pub(super) fn run<B: BV>(
                         return Ok(executor.drain().pop().unwrap().1);
                     }
                     let mode = super::classifier::Classification::for_mutant(certified);
-                    super::classifier::classify_input(sample, mode, paths, &mut solvers, facts, shared, target)
+                    super::classifier::classify_input(sample, mode, paths, solvers, facts, shared, target)
                 };
                 'produce: loop {
                     let (scheduled, cluster_id, mut reservation) = {
@@ -832,7 +853,8 @@ pub(super) fn run<B: BV>(
                                     let available = |entry, target| state.eligible(parent, entry, target, quota)
                                         && !state.generating.contains(&(parent, entry, target));
                                     let entry = (0..state.entries[parent].len()).filter(|entry| {
-                                        targets.iter().any(|target| available(*entry, *target))
+                                        state.shadow_eligible(parent, *entry, shadow_enabled)
+                                            || targets.iter().any(|target| available(*entry, *target))
                                     }).min_by_key(|entry| {
                                         let entry = &state.entries[parent][*entry];
                                         if selection == &FeedbackSelection::None {
@@ -843,6 +865,33 @@ pub(super) fn run<B: BV>(
                                         }
                                     });
                                     if let Some(entry) = entry {
+                                        let can_shadow = state.shadow_eligible(parent, entry, shadow_enabled);
+                                        let has_smt_target = targets.iter().any(|target| available(entry, *target));
+                                        let pick_shadow =
+                                            can_shadow && (!has_smt_target || rng.next_u64() % 3 == 0);
+                                        if pick_shadow {
+                                            let item = &mut state.entries[parent][entry];
+                                            item.selections += 1;
+                                            let slots = item.flush_slots.expect("可调度阴影算子必须具备冲刷槽位");
+                                            let sample = &item.sample;
+                                            let record = json!({"sample_id":attempt,"operator":"S","form":"shadow_within_class",
+                                                "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
+                                                "parent_path_signature":base.path_signature,"parent_class_id":sample.class_id,
+                                                "parent_corpus_entry":{"identity":base,"input_id":item.input_id},
+                                                "target_identity":base});
+                                            let job = Job { parent: sample.clone(), record, rng: rng.clone() };
+                                            selected = Some((
+                                                Scheduled::Shadow {
+                                                    job,
+                                                    slots,
+                                                    parent_entry: (parent, entry),
+                                                    identity: base.clone(),
+                                                },
+                                                parent,
+                                                None,
+                                            ));
+                                            break;
+                                        }
                                         let within = available(entry, parent);
                                         let neighbors = neighbors(base, classes, &state.hits);
                                         let neighbor = neighbors.into_iter().find(|target| available(entry, *target));
@@ -897,7 +946,87 @@ pub(super) fn run<B: BV>(
                             state = schedule.changed.wait(state).unwrap();
                         }
                     };
+                    if let Scheduled::Shadow { mut job, slots, parent_entry, identity } = scheduled {
+                        let generate_started = Instant::now();
+                        let mut claimed = None;
+                        for _ in 0..4 {
+                            let Some(spec) = shadow_catalog.synthesize(
+                                &job.parent,
+                                slots,
+                                &mut job.rng,
+                                paths,
+                                &context,
+                                &mut shadow_solvers,
+                            ) else {
+                                break;
+                            };
+                            let mut candidate = job.parent.clone();
+                            candidate.shadow = Some(spec.clone());
+                            if schedule.claim_candidate(&candidate, identity.path_signature) {
+                                claimed = Some((candidate, spec));
+                                break;
+                            }
+                        }
+                        preparation.mutate.record(generate_started.elapsed());
+                        let Some((mut candidate, spec)) = claimed else {
+                            {
+                                let mut state = schedule.state.lock().unwrap();
+                                let (p_idx, e_idx) = parent_entry;
+                                state.entries[p_idx][e_idx].shadow_failures += 1;
+                                if state.entries[p_idx][e_idx].shadow_failures >= SHADOW_EXHAUST_LIMIT {
+                                    let targets = targets_by_path[&classes[p_idx].path_key()].as_slice();
+                                    state.rounds.active[p_idx] = control_classes.contains(&p_idx)
+                                        || state.has_eligible(p_idx, targets, quota, shadow_enabled);
+                                    state.rounds.advance();
+                                }
+                            }
+                            preparation.duplicates += 1;
+                            continue;
+                        };
+                        {
+                            let mut state = schedule.state.lock().unwrap();
+                            state.entries[parent_entry.0][parent_entry.1].shadow_failures = 0;
+                        }
+                        let class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+                        candidate.class_id = class_id;
+                        job.record["changes"] = json!([{"shadow_topology": spec.topology, "fallthrough": spec.fallthrough.len(), "untaken_target": spec.untaken_target.len()}]);
+                        job.record["actual_identity"] = json!(&identity);
+                        job.record["actual_certified"] = json!(true);
+                        let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
+                            schema_version: 1,
+                            sample_id: candidate.sample_id,
+                            path_signature: identity.path_signature,
+                            guard_order: Vec::new(),
+                            guard_vector: identity.guard_vector.clone(),
+                            guard_assignment: BTreeMap::new(),
+                            guard_unique: true,
+                            post_unique: true,
+                            sample: candidate.clone(),
+                        })
+                        .unwrap();
+                        row["clause_id"] = json!(identity.clause_id);
+                        super::io::canonical_coordinates(&mut row);
+                        let extraction_started = Instant::now();
+                        let feature = selection.enabled("model_semantic").then(|| {
+                            super::feedback::extract(&candidate, &identity, isa.expect("模型覆盖需要指令集实现"))
+                        });
+                        let extraction = extraction_started.elapsed();
+                        let input = Prepared {
+                            sample: candidate,
+                            record: job.record,
+                            judged: Some(row.clone()),
+                            certificate: Some(row),
+                            feature,
+                            extraction,
+                            parent_entry: Some(parent_entry),
+                        };
+                        if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) {
+                            break;
+                        }
+                        continue;
+                    }
                     let (sample, mut record, parent_entry) = match scheduled {
+                        Scheduled::Shadow { .. } => unreachable!("Shadow 分支已提前处理"),
                         Scheduled::Control(sample, record, parent_entry) => (sample, record, Some(parent_entry)),
                         Scheduled::Mutation { mut job, parent_entry, target_index } => {
                             let generate_started = Instant::now();
@@ -910,7 +1039,7 @@ pub(super) fn run<B: BV>(
                             let Some(candidate) = candidate else { break 'produce; };
                             let exhausted = candidate.is_none().then(|| {
                                 let targets = targets_by_path[&classes[cluster_id].path_key()].as_slice();
-                                (targets, quota, control_classes.contains(&cluster_id))
+                                (targets, quota, control_classes.contains(&cluster_id), shadow_enabled)
                             });
                             reservation.generated(exhausted);
                             let Some(sample) = candidate else {
@@ -928,7 +1057,7 @@ pub(super) fn run<B: BV>(
                     if schedule.producer_stop.requested() || difftest::cancelled_requested() { break; }
                     let direct_certified = options.difftest.is_some() && !options.certify_all;
                     let classification_started = Instant::now();
-                    let judged = until_program_stop(classify(&sample, direct_certified), "fuzz 判定失败");
+                    let judged = until_program_stop(classify(&mut solvers, &sample, direct_certified), "fuzz 判定失败");
                     if direct_certified { preparation.certify.record(classification_started.elapsed()); }
                     else { preparation.fast_seconds += classification_started.elapsed().as_secs_f64(); }
                     let Some(mut judged) = judged else { break; };
@@ -950,7 +1079,7 @@ pub(super) fn run<B: BV>(
                     let mut certificate = if needs_certificate {
                         let certified = if direct_certified { judged.clone() } else {
                             let started = Instant::now();
-                            let certified = until_program_stop(classify(&sample, true), "fuzz 认证判定失败");
+                            let certified = until_program_stop(classify(&mut solvers, &sample, true), "fuzz 认证判定失败");
                             preparation.certify.record(started.elapsed());
                             let Some(certified) = certified else { break; };
                             if let (Some(fast), Some(proof)) = (&mut judged, &certified) {

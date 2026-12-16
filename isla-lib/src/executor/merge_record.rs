@@ -6,7 +6,7 @@ use crate::ir::regions::RegionPoint;
 use crate::primop::Effect;
 pub use merge_enumeration::MergeEnumeration;
 pub(crate) use merge_enumeration::{context, guard_order, model_guards};
-pub(crate) use merge_enumeration::{Atoms, Support};
+pub use merge_enumeration::{Atom, Atoms, Support};
 
 static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 

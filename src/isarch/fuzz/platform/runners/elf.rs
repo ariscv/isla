@@ -8,6 +8,7 @@ pub(super) fn verify(
     artifact: &BuiltArtifact,
     case: &GeneratedCase,
     target: Option<u64>,
+    untaken_shadow: Option<(u64, &[u8])>,
     protected_exit_end: &str,
     entry: u64,
 ) -> Result<BTreeMap<u64, (u32, usize)>, String> {
@@ -56,9 +57,13 @@ pub(super) fn verify(
                 })
         })
     };
+    let shadow_bytes = case.fallthrough_shadow_bytes();
+    let shadow_end = after.checked_add(shadow_bytes.len() as u64).ok_or("ELF 阴影区地址溢出")?;
     if payload != case.riscv().pc
         || payload.checked_add(case.instruction_bytes.len() as u64) != Some(after)
         || load(payload, after.saturating_sub(payload), ph::PF_X) != Some(case.instruction_bytes.as_slice())
+        || (!shadow_bytes.is_empty()
+            && load(after, shadow_bytes.len() as u64, ph::PF_X) != Some(shadow_bytes.as_slice()))
     {
         return Err("ELF 载荷机器码、地址或顺序落点与认证 case 不一致".into());
     }
@@ -104,6 +109,11 @@ pub(super) fn verify(
         let end = start.checked_add(section.sh_size).ok_or("ELF 节地址溢出")?;
         if target.is_some_and(|target| start < target.saturating_add(4) && end > target) {
             return Err(format!("跳转目标取证指令与 ELF 节重叠：{:#x}", target.unwrap()));
+        }
+        if let Some((ut_addr, ut_bytes)) = untaken_shadow {
+            if start < ut_addr.saturating_add(ut_bytes.len() as u64) && end > ut_addr {
+                return Err(format!("未跳分支阴影区与 ELF 节重叠：{ut_addr:#x}"));
+            }
         }
         if section.sh_flags & u64::from(sh::SHF_EXECINSTR) == 0 {
             continue;
@@ -172,8 +182,26 @@ pub(super) fn verify(
     } else if artifact.symbols.contains_key("install_landing") || artifact.symbols.contains_key("landing_ecall") {
         return Err("ELF 包含未登记的跳转取证数据".into());
     }
+    if let Some((ut_addr, ut_bytes)) = untaken_shadow {
+        let data = symbol("target_shadow_data")?;
+        let data_end = symbol("target_shadow_data_end")?;
+        let _install = symbol("install_target_shadow")?;
+        let slot = case.riscv().replay.xlen / 8;
+        let expected_len = (slot + ut_bytes.len()) as u64;
+        if data.checked_add(expected_len) != Some(data_end) {
+            return Err("ELF 未跳分支阴影数据长度不一致".into());
+        }
+        let contents = load(data, expected_len, ph::PF_R).ok_or("ELF 未跳分支阴影数据未装载")?;
+        if contents[..slot] != ut_addr.to_le_bytes()[..slot] || &contents[slot..] != ut_bytes {
+            return Err("ELF 未跳分支阴影目标或机器码不一致".into());
+        }
+    } else if artifact.symbols.contains_key("install_target_shadow")
+        || artifact.symbols.contains_key("target_shadow_data")
+    {
+        return Err("ELF 包含未登记的未跳分支阴影数据".into());
+    }
     for (&pc, &(word, width)) in &instructions {
-        if pc == payload {
+        if pc == payload || (after..shadow_end).contains(&pc) {
             continue;
         }
         if let Some(destination) = direct_target(pc, word, width)? {
@@ -183,7 +211,7 @@ pub(super) fn verify(
             if (destination == witnessed && (!witness_predecessors.contains(&pc) || word & 0xfff != 0x06f))
                 || witness_predecessors.contains(&destination)
                 || (witnessed + 1..check_result).contains(&destination)
-                || (destination == capture && pc != after)
+                || (destination == capture && pc != shadow_end)
                 || (capture + 1..=trap).contains(&destination)
                 || ((trap + 1..witnessed).contains(&destination) && !(trap..witnessed).contains(&pc))
                 || (destination == checked_exit && pc != witness_jump)
@@ -198,20 +226,20 @@ pub(super) fn verify(
         }
     }
     if let Some(&ecall) = artifact.symbols.get("s_return") {
-        if ecall != after || instructions.get(&ecall) != Some(&(0x00000073, 4)) {
+        if ecall != shadow_end || instructions.get(&ecall) != Some(&(0x00000073, 4)) {
             return Err("ELF 顺序出口缺少 ecall 指令".into());
         }
-    } else if let Some(&(word, width)) = instructions.get(&after) {
-        if word & 0xfff != 0x06f || direct_target(after, word, width)? != Some(capture) {
+    } else if let Some(&(word, width)) = instructions.get(&shadow_end) {
+        if word & 0xfff != 0x06f || direct_target(shadow_end, word, width)? != Some(capture) {
             return Err("跳转绕过出口检查".into());
         }
     }
     if !instructions.contains_key(&entry)
         || instructions.get(&payload).is_none_or(|(_, width)| *width != case.instruction_bytes.len())
-        || ![after, trap, checked_exit, check_result, witnessed, witness_jump]
+        || ![after, shadow_end, trap, checked_exit, check_result, witnessed, witness_jump]
             .iter()
             .all(|address| instructions.contains_key(address))
-        || !(after < capture && capture < trap && trap < interrupt_exit)
+        || !(shadow_end < capture && capture < trap && trap < interrupt_exit)
         || interrupt_exit.checked_add(4) != Some(witnessed)
         || instructions.get(&interrupt_exit).is_none_or(|&(word, width)| width != 4 || word & 0xfff != 0x06f)
         || !(witnessed < check_result

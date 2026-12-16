@@ -167,6 +167,16 @@ pub struct ExpectedStateChecks {
     pub nondeterministic_registers: BTreeSet<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowSpec {
+    pub topology: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallthrough: Vec<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untaken_target: Vec<Vec<u8>>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
@@ -191,6 +201,8 @@ pub struct Sample {
     pub post_memory: Vec<MemoryCell>,
     pub result: Value,
     pub ret_val: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ShadowSpec>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -514,6 +526,7 @@ impl<B: BV> SamplePath<B> {
             post_memory: cells(post),
             result,
             ret_val,
+            shadow: None,
         })
     }
 
@@ -905,6 +918,7 @@ impl<B: BV> SamplePath<B> {
             post_memory: cells(post),
             result,
             ret_val,
+            shadow: None,
         })
     }
 }

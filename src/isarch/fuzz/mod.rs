@@ -13,6 +13,7 @@ mod oracle;
 pub mod platform;
 mod replay;
 mod report;
+mod shadow;
 pub mod testcase;
 mod traits;
 

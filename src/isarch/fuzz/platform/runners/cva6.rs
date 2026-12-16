@@ -56,7 +56,6 @@ impl RegisteredRunner for Cva6Runner {
             || overrides.runner_observer.is_some()
             || overrides.host.as_ref().is_some_and(|host| !matches!(host, EmuHost::Local))
             || !config.runner_config.is_empty()
-            || config.dut.verilator_coverage
         {
             return Err("CVA6 只支持本机 mprv 入口与内置 RVFI 观测".into());
         }
@@ -83,6 +82,14 @@ impl RegisteredRunner for Cva6Runner {
 }
 
 impl PlatformRunner for Cva6Runner {
+    fn supported_feedback(&self) -> Vec<&'static str> {
+        if self.config.dut.verilator_coverage {
+            vec!["verilator_cov"]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
         let sys = case.riscv();
         let original = self.profile == Cva6Profile::Original;
@@ -167,7 +174,9 @@ impl PlatformRunner for Cva6Runner {
         request: ExecutionRequest<'_>,
     ) -> ExecutionResult {
         let started = Instant::now();
-        let run = || -> Result<DifftestObservation, String> {
+        let verilator_cov = self.config.dut.verilator_coverage && request.feedback.enabled("verilator_cov");
+        let mut coverage_file = None;
+        let mut run = || -> Result<DifftestObservation, String> {
             let dut_dir = directory.join("cva6");
             let spike_dir = directory.join("spike");
             fs::create_dir(&dut_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
@@ -182,6 +191,13 @@ impl PlatformRunner for Cva6Runner {
                 .arg(format!("+time_out={}", self.max_cycles))
                 .arg("program.elf")
                 .arg(format!("+tohost_addr={tohost:x}"));
+            if verilator_cov {
+                let path = dut_dir.join("coverage.dat");
+                dut.env("ISLA_COVERAGE_FILE", &path);
+                coverage_file = Some(path);
+            } else {
+                dut.env_remove("ISLA_COVERAGE_FILE");
+            }
             let (mut outcome, mut evidence, _) =
                 spike::run_side(&mut dut, &dut_dir, request.stop, self.timeout, Backend::Cva6, false)?;
             if let Outcome::Observed { code, failed_check } = outcome {
@@ -221,7 +237,7 @@ impl PlatformRunner for Cva6Runner {
             )
         };
         let observation = run().unwrap_or_else(|reason| spike::worker_error(&self.config, sample, case, reason));
-        ExecutionResult::new(request.submit_index, observation)
+        ExecutionResult { coverage_file, ..ExecutionResult::new(request.submit_index, observation) }
     }
 }
 

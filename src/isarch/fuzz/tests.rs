@@ -692,3 +692,31 @@ fn difftest_groups_identical_programs_without_hiding_distinct_elfs_or_causes() {
     }
     assert_eq!(groups.len(), 3);
 }
+
+#[test]
+fn corpus_input_key_distinguishes_shadow_variants_of_same_parent_sample() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let base = example_sample();
+    let mut with_raw = base.clone();
+    with_raw.shadow = Some(ShadowSpec {
+        topology: "linear_raw".into(),
+        fallthrough: vec![vec![0x25, 0x9c]],
+        untaken_target: Vec::new(),
+    });
+    let mut with_diamond = base.clone();
+    with_diamond.shadow = Some(ShadowSpec {
+        topology: "diamond_raw".into(),
+        fallthrough: vec![vec![0x25, 0x9c]],
+        untaken_target: Vec::new(),
+    });
+    let mut with_different_bytes = with_raw.clone();
+    with_different_bytes.shadow.as_mut().unwrap().fallthrough.push(vec![0x33, 0x05, 0xf4, 0x02]);
+
+    let k0 = super::corpus::input_key(&base);
+    let k1 = super::corpus::input_key(&with_raw);
+    let k2 = super::corpus::input_key(&with_diamond);
+    let k3 = super::corpus::input_key(&with_different_bytes);
+    assert_ne!(k0, k1);
+    assert_ne!(k1, k2);
+    assert_ne!(k1, k3);
+}

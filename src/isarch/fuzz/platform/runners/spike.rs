@@ -43,7 +43,7 @@ pub trait Dut: Send + Sync {
     const SERIAL_LOG: Option<&'static str> = None;
     const SEPARATE_STDERR: bool = false;
     const NATIVE_PERF: bool = false;
-    const COVERAGE_ENV: Option<&'static str> = None;
+    const COVERAGE_ENV: Option<&'static str> = Some("ISLA_COVERAGE_FILE");
 
     fn side(&self) -> SideConfig {
         SideConfig { backend: self.backend(), serial_log: Self::SERIAL_LOG, separate_stderr: Self::SEPARATE_STDERR }
@@ -230,7 +230,15 @@ pub(super) fn verify_exits(
     dut_name: &str,
 ) -> Result<BTreeMap<u64, (u32, usize)>, String> {
     let target = riscv::landing_write(case, mode).map_err(|error| error.to_string())?;
-    let words = elf::verify(artifact, case, target, "fail_init", entry)?;
+    let untaken = riscv::untaken_shadow_write(case, mode).map_err(|error| error.to_string())?;
+    let words = elf::verify(
+        artifact,
+        case,
+        target,
+        untaken.as_ref().map(|(addr, bytes)| (*addr, bytes.as_slice())),
+        "fail_init",
+        entry,
+    )?;
     let exit = artifact.symbols.get("_exit").copied().ok_or("ELF 缺少 _exit")?;
     let success = artifact.symbols["checked_exit"];
     let failure_jumps = FAILURES
@@ -240,8 +248,10 @@ pub(super) fn verify_exits(
             artifact.symbols.get(&label).copied().ok_or_else(|| format!("ELF 缺少 {label}"))
         })
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    let after = artifact.symbols["after_test"];
+    let shadow_end = after + case.fallthrough_shadow_bytes().len() as u64;
     for (&pc, &(word, width)) in &words {
-        if pc == case.riscv().pc {
+        if pc == case.riscv().pc || (after..shadow_end).contains(&pc) {
             continue;
         }
         if let Some(target) = elf::direct_target(pc, word, width)? {

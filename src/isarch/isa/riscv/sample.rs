@@ -899,9 +899,49 @@ pub(super) fn generate_case(
             Ok(MemoryWrite { address, value: read_word(&before, address)?, expected_value: read_word(&post, address)? })
         })
         .collect::<Result<_, String>>()?;
+    let validate_shadow_seq = |seq: &[Vec<u8>]| -> Result<Vec<Vec<u8>>, CaseGenerationError> {
+        for insn in seq {
+            match insn.as_slice() {
+                [a, b] if (*a != 0 || *b != 0) && (*a & 3) != 3 => (),
+                [a, ..] if insn.len() == 4 && (*a & 3) == 3 && (*a & 31) != 31 => (),
+                _ => return Err("阴影机器码长度或编码非法".into()),
+            }
+        }
+        Ok(seq.to_vec())
+    };
+    let next_seq_pc = pc.wrapping_add(instruction_bytes.len() as u64);
+    let redirects_or_traps = matches!(expected, ExpectedOutcome::SyncTrap { .. })
+        || matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc != next_seq_pc);
+    let sequential_retired = matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc == next_seq_pc);
+    let (fallthrough_shadow, target_shadow) = if let Some(shadow) = &sample.shadow {
+        let ft = if redirects_or_traps && !shadow.fallthrough.is_empty() {
+            let validated = validate_shadow_seq(&shadow.fallthrough)?;
+            let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
+            if pc
+                .checked_add(instruction_bytes.len() as u64 + total_bytes + 256)
+                .is_some_and(|limit| limit < platform.harness.reserved[1])
+            {
+                validated
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let ut = if sequential_retired && !shadow.untaken_target.is_empty() {
+            validate_shadow_seq(&shadow.untaken_target)?
+        } else {
+            Vec::new()
+        };
+        (ft, ut)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let display_comment = sample.isa_state.get("$instruction").cloned().unwrap_or_default();
     Ok(GeneratedCase {
         instruction_bytes,
+        fallthrough_shadow,
+        target_shadow,
         display_comment,
         memory_writes,
         expected,

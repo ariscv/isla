@@ -174,7 +174,15 @@ SECTIONS {{
 
     fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
         let target = riscv::landing_write(case, self.entry_mode).map_err(|error| error.to_string())?;
-        let words = elf::verify(artifact, case, target, "fail_init", case.riscv().replay.harness.reserved[0])?;
+        let untaken = riscv::untaken_shadow_write(case, self.entry_mode).map_err(|error| error.to_string())?;
+        let words = elf::verify(
+            artifact,
+            case,
+            target,
+            untaken.as_ref().map(|(addr, bytes)| (*addr, bytes.as_slice())),
+            "fail_init",
+            case.riscv().replay.harness.reserved[0],
+        )?;
         let symbol = |name: &str| artifact.symbols.get(name).copied().ok_or_else(|| format!("ELF 缺少符号 {name}"));
         let mut exits = std::collections::BTreeSet::new();
         let good = symbol("good_trap_ins")?;
@@ -520,8 +528,10 @@ mod host {
                     .stderr(log);
                 if let Some(path) = coverage {
                     command.env("XIANGSHAN_COVERAGE_FILE", path);
+                    command.env("ISLA_COVERAGE_FILE", path);
                 } else {
                     command.env_remove("XIANGSHAN_COVERAGE_FILE");
+                    command.env_remove("ISLA_COVERAGE_FILE");
                 }
                 let outcome = run_command(&mut command, Some(stop), Duration::from_secs(config.timeout))?;
                 let mut recorded = vec![paths.emu_path.display().to_string()];

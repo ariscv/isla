@@ -258,6 +258,7 @@ pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
 
 pub(super) struct CampaignOutput<'a> {
     directory: &'a Directory,
+    replay_isa: Option<&'a dyn Isa>,
     report: ReportWriter<'a>,
     feedback: JsonLines,
     streams: BTreeMap<&'static str, JsonLines>,
@@ -292,6 +293,7 @@ impl<'a> CampaignOutput<'a> {
                 assert!(origins.insert(id, (origin, input_id)).is_none(), "语料接纳重复记录样本 {id}");
             }
         }
+        let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
         let mut entries = classes.iter().map(|_| Vec::new()).collect::<Vec<_>>();
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
@@ -304,11 +306,13 @@ impl<'a> CampaignOutput<'a> {
                 || ("initial", format!("initial:{}", sample.sample_id)),
                 |&(origin, input_id)| (origin, input_id.to_owned()),
             );
-            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin));
+            let slots = crate::isarch::fuzz::shadow::flush_slots(sample, replay_isa);
+            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin, slots));
         }
         let mut state = Schedule::new(entries, feedback, selection != &FeedbackSelection::None, Instant::now());
         let mut output = Self {
             directory,
+            replay_isa,
             report: ReportWriter::new(options, isa, directory, resume),
             feedback: JsonLines::open(&options.output.join(JOURNAL), resume),
             streams: STREAMS
@@ -443,7 +447,8 @@ impl<'a> CampaignOutput<'a> {
                 state.keys.insert(*key).then(|| {
                     let origin = if regression { "known_bug_seed" } else { "novel" };
                     let id = format!("mutant:{index}");
-                    state.entries[class].push(CorpusEntry::new(sample.clone(), id.clone(), origin));
+                    let slots = crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa);
+                    state.entries[class].push(CorpusEntry::new(sample.clone(), id.clone(), origin, slots));
                     if options.control_percent < 100 {
                         state.rounds.active[class] = true;
                     }

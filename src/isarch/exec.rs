@@ -1379,11 +1379,117 @@ pub fn solve_state_main<'ir, B: BV>(
         None
     };
     let num_clauses = clause_set.len();
-    assert!(!samples.path_cache.enabled() || num_clauses == 1, "缓存一次只能保存或恢复一个 clause");
+    let multi_cache_fuzz = !samples.path_cache.extra_reads.is_empty();
+    if multi_cache_fuzz {
+        assert!(samples.fuzz.is_some(), "多次指定 --path-cache-read 仅支持 fuzz 模式");
+    } else {
+        assert!(!samples.path_cache.enabled() || num_clauses == 1, "缓存一次只能保存或恢复一个 clause");
+    }
     log!(log::SYM_EXEC, &format!("solve_state: 共 {} 个 clause 待执行", num_clauses));
     let mut execution_limits = solve_execution_limits(&shared_state.symtab, execution_limits_config);
     // 样本入口已经决定 CLI 与 TOML 的优先级，执行器及终态过滤使用同一份有效配置。
     execution_limits.filter_model_exceptions = samples.filter_model_exceptions.clone().into();
+
+    if multi_cache_fuzz {
+        let session = samples.fuzz.as_ref().unwrap();
+        let primary = samples.path_cache.read.as_ref().unwrap();
+        let mut cache = super::path_cache::Run::new(&samples.path_cache, "multi", session.output());
+        let encoding = samples.path_cache.encoding.unwrap();
+        let mut seen_clauses = std::collections::BTreeSet::new();
+        let mut combined_pairs = Vec::new();
+        let mut first_loaded: Option<super::path_cache::Loaded<B>> = None;
+        let mut total_summary = super::solve_summary::SolveSummary::default();
+        for dir in std::iter::once(primary).chain(samples.path_cache.extra_reads.iter()) {
+            let mut loaded = super::path_cache::load_with_manifest_clause(
+                dir,
+                encoding,
+                samples.path_cache.crosscheck,
+                shared_state,
+                &cache.stages,
+            );
+            assert!(
+                seen_clauses.insert(loaded.manifest.clause.clone()),
+                "多子句缓存重复加载子句 {}",
+                loaded.manifest.clause
+            );
+            if let Some(first) = &first_loaded {
+                assert_eq!(
+                    loaded.manifest.pre_state, first.manifest.pre_state,
+                    "多子句缓存 {} 与 {} 的前态环境不一致",
+                    loaded.manifest.clause, first.manifest.clause
+                );
+                if !loaded.manifest.path_signatures.is_empty() {
+                    if target.model_bindings().is_empty() && first.manifest.path_signatures.is_empty() {
+                        let bindings = loaded
+                            .manifest
+                            .model_bindings
+                            .iter()
+                            .map(|(key, sym)| (key.clone(), isla_lib::smt::Sym::from_u32(*sym)))
+                            .collect::<Vec<_>>();
+                        target.restore_model_bindings(&bindings).expect("缓存模型绑定与当前 target 配置不匹配");
+                    } else {
+                        let expected = target
+                            .model_bindings()
+                            .iter()
+                            .map(|(key, sym)| (key.clone(), sym.as_u32()))
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            loaded.manifest.model_bindings, expected,
+                            "多子句缓存 {} 的模型绑定不一致",
+                            loaded.manifest.clause
+                        );
+                    }
+                }
+            } else {
+                super::path_cache::restore_target(&loaded.manifest, target);
+            }
+            let summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
+            for path in &loaded.paths {
+                total_summary.path_count.add_path(path.records.iter());
+            }
+            total_summary.model_exception_paths += summary.model_exception_paths;
+            combined_pairs.extend(loaded.paths.into_iter().zip(loaded.facts));
+            if first_loaded.is_none() {
+                loaded.paths = Vec::new();
+                loaded.facts = Vec::new();
+                first_loaded = Some(loaded);
+            }
+        }
+        for requested in &clause_set {
+            assert!(
+                seen_clauses.contains(requested),
+                "--clause {} 未出现在已加载的多子句缓存集合 {:?} 中",
+                requested,
+                seen_clauses
+            );
+        }
+        combined_pairs.sort_by(|(a, _), (b, _)| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
+        let (paths, facts): (Vec<_>, Vec<_>) = combined_pairs.into_iter().unzip();
+        let mut master = first_loaded.expect("多子句缓存至少包含两项");
+        master.path_signatures = paths.iter().map(|p| p.signature).collect();
+        master.facts = facts;
+        eprintln!("[PATH_COUNT] {}", total_summary.path_count.json(false));
+        cache.summary = total_summary.json();
+        cache.loaded = Some(master);
+        drop(stats_reporter);
+        return match super::fuzz::run(
+            session,
+            paths,
+            shared_state,
+            target,
+            num_threads,
+            0.0,
+            cache,
+            &execution_limits,
+            samples.witness_randomization_seed,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("{error}");
+                false
+            }
+        };
+    }
 
     for clause in clause_set {
         #[cfg(feature = "tracetool")]

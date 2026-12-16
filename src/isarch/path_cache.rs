@@ -760,6 +760,7 @@ pub enum Encoding {
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub read: Option<PathBuf>,
+    pub extra_reads: Vec<PathBuf>,
     pub write: Option<PathBuf>,
     pub format: Vec<Encoding>,
     pub encoding: Option<Encoding>,
@@ -776,7 +777,7 @@ impl Options {
     pub fn add_cli(opts: &mut getopts::Options) {
         opts.optopt("", "path-cache-write", "探索完成后写出缓存（必须是新目录）", "<dir>");
         opts.optflag("", "path-cache-only", "仅写符号路径，跳过类枚举和具体样例生成");
-        opts.optopt("", "path-cache-read", "读回缓存并跳过探索", "<dir>");
+        opts.optmulti("", "path-cache-read", "读回缓存并跳过探索（fuzz 模式下可多次指定）", "<dir>");
         opts.optopt("", "path-cache-format", "写出格式 json、bin、both，默认 both", "<format>");
         opts.optopt("", "path-cache-encoding", "读入格式 json、bin，默认 json", "<encoding>");
         opts.optflag("", "path-cache-crosscheck", "同时解码 JSON 和 bin，逐字段核对");
@@ -784,7 +785,9 @@ impl Options {
         opts.optflag("", "path-cache-recompute-facts", "读缓存后重新分析并核对静态事实");
     }
     pub fn parse(matches: &getopts::Matches) -> Self {
-        let read = matches.opt_str("path-cache-read").map(PathBuf::from);
+        let mut reads = matches.opt_strs("path-cache-read").into_iter().map(PathBuf::from);
+        let read = reads.next();
+        let extra_reads: Vec<PathBuf> = reads.collect();
         let write = matches.opt_str("path-cache-write").map(PathBuf::from);
         assert!(!(read.is_some() && write.is_some()), "缓存读写不能同时指定");
         let format = match matches.opt_str("path-cache-format").as_deref().unwrap_or("both") {
@@ -814,6 +817,7 @@ impl Options {
         Self {
             dag_only: matches.opt_present("path-cache-only"),
             read,
+            extra_reads,
             write,
             format,
             encoding: Some(encoding),
@@ -1023,7 +1027,18 @@ pub fn load<B: BV>(
     clause: &str,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, Some((shared, clause)), stages, false, read_manifest(dir))
+    load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, false, read_manifest(dir))
+}
+
+/// 按缓存清单自身的 `clause` 字段加载已认证缓存（用于多子句合并 fuzz）。
+pub fn load_with_manifest_clause<B: BV>(
+    dir: &Path,
+    encoding: Encoding,
+    crosscheck: bool,
+    shared: &SharedState<B>,
+    stages: &Stages,
+) -> Loaded<B> {
+    load_inner(dir, encoding, crosscheck, Some((shared, None)), stages, false, read_manifest(dir))
 }
 
 /// 候选缓存只能送入真正重新求解的 judge；导样本和 fuzz 继续使用 load。
@@ -1035,7 +1050,7 @@ pub fn load_for_judge<B: BV>(
     clause: &str,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, Some((shared, clause)), stages, true, read_manifest(dir))
+    load_inner(dir, encoding, crosscheck, Some((shared, Some(clause))), stages, true, read_manifest(dir))
 }
 
 fn read_manifest(dir: &Path) -> (Instant, Value) {
@@ -1073,7 +1088,7 @@ fn load_inner<B: BV>(
     dir: &Path,
     encoding: Encoding,
     crosscheck: bool,
-    current: Option<(&SharedState<B>, &str)>,
+    current: Option<(&SharedState<B>, Option<&str>)>,
     stages: &Stages,
     allow_uncertified: bool,
     (started, mut raw): (Instant, Value),
@@ -1105,7 +1120,11 @@ fn load_inner<B: BV>(
     assert_eq!(manifest.errors.status, summary.status(), "缓存摘要状态不一致");
     assert_eq!(manifest.completeness, manifest.errors.completeness(), "缓存完整性与摘要不一致");
     if let Some((shared, clause)) = current {
-        assert_eq!(manifest.clause, clause, "缓存 clause 不一致");
+        if let Some(expected) = clause {
+            assert_eq!(manifest.clause, expected, "缓存 clause 不一致");
+        } else {
+            assert!(!manifest.clause.is_empty(), "缓存 clause 不能为空");
+        }
         manifest.names.validate(&shared.symtab, &shared.type_info);
     }
     for entry in manifest.segments.iter().chain(&manifest.paths) {

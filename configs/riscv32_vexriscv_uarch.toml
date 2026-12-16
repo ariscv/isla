@@ -1,0 +1,7 @@
+# VexRiscv 顺序核分层微架构冲刷与回滚插桩配置。
+includes = ["riscv32_vexriscv.toml"]
+
+[platform.dut]
+name = "VexRiscv"
+executable = "vexriscv/src/test/cpp/regression/obj_dir_uarch/VVexRiscv"
+verilator_coverage = true

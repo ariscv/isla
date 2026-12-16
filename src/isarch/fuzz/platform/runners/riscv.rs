@@ -55,7 +55,7 @@ fn payload(case: &GeneratedCase) -> String {
     }
 }
 
-pub(super) fn branch_target(case: &GeneratedCase) -> Option<u64> {
+pub(in crate::isarch::fuzz) fn branch_target(case: &GeneratedCase) -> Option<u64> {
     let sys = case.riscv();
     let width = case.instruction_bytes.len();
     let next_pc = match case.expected {
@@ -83,6 +83,39 @@ pub(super) fn branch_target(case: &GeneratedCase) -> Option<u64> {
         _ => return None,
     };
     (next_pc != sys.pc.wrapping_add(width as u64)).then_some(next_pc)
+}
+
+/// 识别顺序退休的条件分支（B-type / C.BEQZ / C.BNEZ）的未成立跳转目标虚拟地址。
+pub(in crate::isarch::fuzz) fn untaken_branch_target(case: &GeneratedCase) -> Option<u64> {
+    let sys = case.riscv();
+    let width = case.instruction_bytes.len();
+    let seq_next = sys.pc.wrapping_add(width as u64);
+    let ExpectedOutcome::Retired { next_pc, .. } = case.expected else {
+        return None;
+    };
+    if next_pc != seq_next {
+        return None;
+    }
+    let word = match case.instruction_bytes.as_slice() {
+        [a, b] => {
+            let w = u32::from(u16::from_le_bytes([*a, *b]));
+            if !matches!((w & 3, w >> 13), (1, 6 | 7)) {
+                return None;
+            }
+            w
+        }
+        [a, b, c, d] => {
+            let w = u32::from_le_bytes([*a, *b, *c, *d]);
+            if w & 0x7f != 0x63 {
+                return None;
+            }
+            w
+        }
+        _ => return None,
+    };
+    let target = super::elf::direct_target(sys.pc, word, width).ok().flatten()?;
+    let masked = target & (u64::MAX >> (64 - sys.replay.xlen));
+    (masked != seq_next && masked & 1 == 0).then_some(masked)
 }
 
 fn uses_float(bytes: &[u8], csr: Option<(u16, bool)>, xlen: usize) -> bool {
@@ -228,7 +261,7 @@ pub(super) fn payload_privilege(case: &GeneratedCase, mode: EntryMode) -> Privil
 fn prepare_memory(
     case: &GeneratedCase,
     mode: EntryMode,
-) -> Result<(Vec<MemoryWrite>, Option<Landing>), CaseGenerationError> {
+) -> Result<(Vec<MemoryWrite>, Option<Landing>, Option<(u64, Vec<u8>)>), CaseGenerationError> {
     let sys = case.riscv();
     let mut writes = case.memory_writes.clone();
     // 页表遍历和跳转落点必须按测试桩实际安装的权限检查，ELF 校验也走此路径。
@@ -241,7 +274,8 @@ fn prepare_memory(
         map_instruction_window(case, &mut writes, pmp)?;
     }
     let landing = branch_landing(case, &writes, pmp)?;
-    Ok((writes, landing))
+    let untaken_shadow = if landing.is_none() { untaken_shadow_landing(case, &writes, pmp) } else { None };
+    Ok((writes, landing, untaken_shadow))
 }
 
 pub(super) fn landing_write(case: &GeneratedCase, mode: EntryMode) -> Result<Option<u64>, CaseGenerationError> {
@@ -249,6 +283,100 @@ pub(super) fn landing_write(case: &GeneratedCase, mode: EntryMode) -> Result<Opt
         Some(Landing::Ecall(address)) => Some(address),
         _ => None,
     })
+}
+
+pub(super) fn untaken_shadow_write(
+    case: &GeneratedCase,
+    mode: EntryMode,
+) -> Result<Option<(u64, Vec<u8>)>, CaseGenerationError> {
+    Ok(prepare_memory(case, mode)?.2)
+}
+
+fn untaken_shadow_landing(case: &GeneratedCase, writes: &[MemoryWrite], pmp: Option<&Pmp>) -> Option<(u64, Vec<u8>)> {
+    if case.target_shadow.is_empty() {
+        return None;
+    }
+    let target = untaken_branch_target(case)?;
+    let sys = case.riscv();
+    let ExpectedOutcome::Retired { post_privilege, .. } = case.expected else {
+        return None;
+    };
+    let mut bytes: Vec<u8> = case.target_shadow.iter().flat_map(|insn| insn.iter().copied()).collect();
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    // 末尾追加 ebreak：若硬件分支误跳转未撤回而真实进入预测目标，trap_handler 因 mepc != payload_ins 立即判 fail_observation。
+    bytes.extend_from_slice(&0x0010_0073u32.to_le_bytes());
+    let total_len = bytes.len() as u64;
+    let mut physical_address = target;
+    if post_privilege != Privilege::Machine && sys.satp >> 60 != 0 {
+        if (target & !0xfff) != (target.checked_add(total_len - 1)? & !0xfff) {
+            return None;
+        }
+        let levels = match sys.satp >> 60 {
+            8 => 3,
+            9 => 4,
+            _ => return None,
+        };
+        let paging = sys.replay.paging.as_ref()?;
+        if !is_canonical(target, 12 + 9 * levels) {
+            return None;
+        }
+        let mut table = (sys.satp & ((1 << 44) - 1)) << 12;
+        let mut translated_leaf = None;
+        for level in (0..levels).rev() {
+            let pte_pa = pte_address(table, target, level);
+            if !sys.replay.region(pte_pa, 8).is_some_and(|region| region.is_ram())
+                || pmp.is_some_and(|pmp| {
+                    !pmp_allows_s_access(&sys.pmp_entries, pmp.address_bits, pmp.grain, pte_pa, 8, 1)
+                })
+            {
+                return None;
+            }
+            let pte = RiscvPte { bits: writes.iter().find(|word| word.address == pte_pa)?.expected_value };
+            let (invalid, nonleaf) = paging.pte_kind(&pte, level, sys.menvcfg);
+            if invalid || (nonleaf && level == 0) {
+                return None;
+            }
+            if nonleaf {
+                table = pte_ppn(&pte) << 12;
+                continue;
+            }
+            let user = pte.bits & (1 << 4) != 0;
+            if !pte.has_execute() || user != (post_privilege == Privilege::User) || pte.bits & (1 << 6) == 0 {
+                return None;
+            }
+            translated_leaf = leaf_physical_address(&pte, target, level);
+            break;
+        }
+        physical_address = translated_leaf?;
+    }
+    let end = physical_address.checked_add(total_len)?;
+    let region = sys.replay.region(physical_address, total_len)?;
+    if !region.is_ram() || !region.attributes.executable {
+        return None;
+    }
+    let pmp_ok = sys.pmp_entries.is_empty()
+        || pmp.is_none_or(|pmp| {
+            if post_privilege == Privilege::Machine {
+                pmp_allows_m_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
+            } else {
+                pmp_allows_s_instruction_fetch(&sys.pmp_entries, pmp.address_bits, pmp.grain, physical_address, end)
+            }
+        });
+    if !pmp_ok {
+        return None;
+    }
+    let reserved = sys.replay.harness.reserved;
+    let outside_reserved = end <= reserved[0] || physical_address >= reserved[1];
+    // 未分页近分支目标若落在 .text.init 之后、payload_ins 之前的固定空洞内亦可装载，随后由 elf::verify 严格排除与任何 ELF 节重叠。
+    let in_pre_payload_gap = physical_address >= reserved[0].saturating_add(0x700) && end <= sys.pc;
+    if (!outside_reserved && !in_pre_payload_gap)
+        || writes.iter().any(|word| physical_address < word.address + 8 && end > word.address)
+    {
+        return None;
+    }
+    Some((physical_address, bytes))
 }
 
 fn branch_landing(
@@ -335,9 +463,10 @@ fn branch_landing(
     if !region.attributes.executable || !pmp_allows_fetch(physical_address + 2) {
         return Ok(Some(Landing::FetchFault(1)));
     }
+    let shadow_len = case.fallthrough_shadow.iter().map(|i| i.len() as u64).sum::<u64>();
     if !region.is_ram()
         || !pmp_allows_fetch(end)
-        || (physical_address < sys.pc + case.instruction_bytes.len() as u64 + 4 && end > sys.pc)
+        || (physical_address < sys.pc + case.instruction_bytes.len() as u64 + shadow_len + 4 && end > sys.pc)
         // 双侧回放的近跳转可落在 ELF 节间空隙，链接后由 elf::verify 排除与任何节重叠。
         || (physical_address < reserved[1]
             && end > reserved[0]
@@ -495,7 +624,7 @@ pub(in crate::isarch::fuzz) fn prepare(
         }
     }
 
-    let (writes, landing) = prepare_memory(case, mode)?;
+    let (writes, landing, untaken_shadow) = prepare_memory(case, mode)?;
     let supervisor = sys.privilege != Privilege::Machine || post_privilege != Privilege::Machine;
     let exit_privilege = if mprv_proxy { Privilege::Machine } else { post_privilege };
     let exit_ecall_cause = 8 + trap_source(exit_privilege);
@@ -660,6 +789,13 @@ pub(in crate::isarch::fuzz) fn prepare(
         // 半字对齐的落点用两次写入。地址及指令来自链接后可核验的同一描述。
         writeln!(init, "install_landing:\n    lla t0, landing_ecall\n    {load} t1, 0(t0)\n    lhu t2, {slot}(t0)\n    sh t2, 0(t1)\n    lhu t2, {}(t0)\n    sh t2, 2(t1)",slot+2).unwrap();
     }
+    if untaken_shadow.is_some() {
+        writeln!(
+            init,
+            "install_target_shadow:\n    lla t0, target_shadow_data\n    {load} t1, 0(t0)\n    addi t0, t0, {slot}\n    lla t3, target_shadow_data_end\n3:  beq t0, t3, 4f\n    lhu t2, 0(t0)\n    sh t2, 0(t1)\n    addi t0, t0, 2\n    addi t1, t1, 2\n    j 3b\n4:"
+        )
+        .unwrap();
+    }
     init.push_str("    fence rw, rw\n    fence.i\n");
 
     if install_permissive_pmp {
@@ -753,6 +889,13 @@ pub(in crate::isarch::fuzz) fn prepare(
         writeln!(data, "landing_ecall:\n    {directive} {target:#x}\n    .4byte 0x00000073\n    .balign {slot}")
             .unwrap();
     }
+    if let Some((target_pa, ref shadow_bytes)) = untaken_shadow {
+        writeln!(data, "target_shadow_data:\n    {directive} {target_pa:#x}").unwrap();
+        for chunk in shadow_bytes.chunks_exact(2) {
+            writeln!(data, "    .2byte {:#06x}", u16::from_le_bytes([chunk[0], chunk[1]])).unwrap();
+        }
+        writeln!(data, "target_shadow_data_end:\n    .balign {slot}").unwrap();
+    }
     if float {
         init.push_str("    li t0, 0x6000\n    csrs mstatus, t0\n");
         data.push_str("initial_float:\n");
@@ -816,18 +959,23 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     if rv32 {
         // RV32IMC 不依赖 S 态 sscratch。MPRV 已由入口条件排除。
-        writeln!(init, "    li t0, {:#x}\n    csrw mstatus, t0\n    csrr t1, mstatus\n    bne t1, t0, fail_init\n    la t0, initial_registers", status & mask).unwrap();
+        writeln!(
+            init,
+            "    li t0, {:#x}\n    csrw mstatus, t0\n    csrr t1, mstatus\n    bne t1, t0, fail_init",
+            status & mask
+        )
+        .unwrap();
     } else {
-        writeln!(init, "    li t0, {status:#x}\n    csrw sscratch, t0\n    la t0, initial_registers").unwrap();
+        writeln!(init, "    li t0, {status:#x}\n    csrw sscratch, t0").unwrap();
     }
-    writeln!(data, ".balign {slot}\ninitial_registers:").unwrap();
     for index in 1..32 {
-        writeln!(data, "    {directive} {:#x}", sys.registers.get(&format!("x{index}")).copied().unwrap_or(0)).unwrap();
         if index != 5 {
-            writeln!(init, "    {load} x{index}, {}(t0)", (index - 1) * slot).unwrap();
+            let value = sys.registers.get(&format!("x{index}")).copied().unwrap_or(0) & mask;
+            writeln!(init, "    li x{index}, {value:#x}").unwrap();
         }
     }
-    writeln!(init, "    {load} t0, {}(t0)", 4 * slot).unwrap();
+    let t0_value = sys.registers.get("x5").copied().unwrap_or(0) & mask;
+    writeln!(init, "    li t0, {t0_value:#x}").unwrap();
     if !rv32 {
         init.push_str("    csrrw t0, sscratch, t0\n    csrw mstatus, t0\n    csrrw t0, sscratch, t0\n");
     }
@@ -835,7 +983,17 @@ pub(in crate::isarch::fuzz) fn prepare(
 
     let uses_ecall = uses_mret || status & MPRV != 0 || post_privilege != Privilege::Machine;
     let exit_traps = uses_ecall || landing.is_some();
-    let fallthrough = if uses_ecall { "s_return:\n    ecall\n".into() } else { "    j capture_retired\n".into() };
+    let mut fallthrough = String::new();
+    for insn in &case.fallthrough_shadow {
+        match insn.as_slice() {
+            [a, b] => writeln!(fallthrough, "    .2byte {:#06x} # shadow", u16::from_le_bytes([*a, *b])).unwrap(),
+            [a, b, c, d] => {
+                writeln!(fallthrough, "    .4byte {:#010x} # shadow", u32::from_le_bytes([*a, *b, *c, *d])).unwrap()
+            }
+            _ => unreachable!("阴影指令长度已校验"),
+        }
+    }
+    fallthrough.push_str(if uses_ecall { "s_return:\n    ecall\n" } else { "    j capture_retired\n" });
     let mut capture = String::from("capture_retired:\n");
     capture.push_str(&snapshot_gprs);
     if hardware_only {
@@ -1254,6 +1412,7 @@ mod tests {
             post_memory: Vec::new(),
             result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
             ret_val: "Retire_Success(())".into(),
+            shadow: None,
         };
         sample.checks.written_registers.insert("x1".into());
         for preserved in ["PC", "cur_privilege", "misa", "mstatus", "satp", "__isla_use_extra_ops", "vr0", "vtype"] {
@@ -1265,6 +1424,9 @@ mod tests {
         assert!(harness
             .init
             .contains("    li t0, 0x3fffffffffff\n    csrw pmpaddr0, t0\n    li t0, 0x1f\n    csrw pmpcfg0, t0"));
+        assert!(harness.init.contains("    li x1, 0x29\n"));
+        assert!(!harness.init.contains("initial_registers"));
+        assert!(!harness.data.contains("initial_registers"));
         assert!(harness.init.contains("    mret\n"));
         assert!(harness.fallthrough.contains("ecall"));
         assert!(harness.payload.contains(".2byte 0x0085"));
@@ -1312,6 +1474,7 @@ mod tests {
             post_memory: Vec::new(),
             result: json!({"ctor": "Retire_Success", "value": {"unit": true}}),
             ret_val: "Retire_Success(())".into(),
+            shadow: None,
         };
         sample.checks.written_registers.insert("stvec".into());
         sample.checks.written_registers.insert("x2".into());

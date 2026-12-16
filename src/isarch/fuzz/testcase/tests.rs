@@ -16,6 +16,8 @@ pub(crate) fn case(runner: &str, bytes: &[u8]) -> GeneratedCase {
     let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
     GeneratedCase {
         instruction_bytes: bytes.to_vec(),
+        fallthrough_shadow: Vec::new(),
+        target_shadow: Vec::new(),
         display_comment: "Sail\n伪指令".into(),
         memory_writes: Vec::new(),
         expected: ExpectedOutcome::Retired {
@@ -174,12 +176,12 @@ fn csr_prestate_restores_mie_and_rejects_incompatible_misa() {
     assert_eq!(runner.emit_case(&misa).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
     let xiangshan = XiangShanRunner::new(Arc::new(config("xiangshan")), &CliOverrides::default()).unwrap();
     let mut shared_misa = case("xiangshan", &0x301021f3u32.to_le_bytes());
-    shared_misa.riscv_mut().csrs.insert("misa".into(), 0x800000000034112f);
+    shared_misa.riscv_mut().csrs.insert("misa".into(), 0x80000000003411af);
     assert!(xiangshan
         .emit_case(&shared_misa)
         .unwrap()
         .assembly
-        .contains("li t0, 0x800000000034112f\n    csrr t1, 0x301\n    bne t1, t0, fail_init"));
+        .contains("li t0, 0x80000000003411af\n    csrr t1, 0x301\n    bne t1, t0, fail_init"));
     let mut compressed = case("ara", &[0x85, 0]);
     compressed.riscv_mut().csrs.insert("misa".into(), 0x8000000000341129);
     assert_eq!(runner.emit_case(&compressed).err(), Some(CaseGenerationError::UnobservableState("misa".into())));
@@ -248,4 +250,99 @@ fn machine_branch_target_uses_pmp_execute_permission() {
     let fault = runner.emit_case(&generated).unwrap().assembly;
     assert!(!fault.contains("install_landing:"));
     assert!(fault.contains("    li a0, 64\n    li t1, 1\n    bne s0, t1, fail_observation"));
+}
+
+#[test]
+fn elf_verifier_accepts_certified_shadows_and_rejects_tampered_shadow_bytes() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("shadow-elf-verify-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let tools = BuildTools::Gcc("riscv64-unknown-elf-gcc".into());
+    for name in ["xiangshan", "ara"] {
+        let cfg = Arc::new(config(name));
+        let overrides = CliOverrides::default();
+        let runner: Box<dyn PlatformRunner> = if name == "ara" {
+            Box::new(AraRunner::new(cfg, &overrides).unwrap())
+        } else {
+            Box::new(XiangShanRunner::new(cfg, &overrides).unwrap())
+        };
+
+        // 1. 顺序落点死路径阴影（SyncTrap + 混合 16 位压缩 C.ADDW 与 32 位间接跳转 JALR 阴影指令）
+        let mut trap_case = case(name, &0x0000_9f83u32.to_le_bytes()); // lh x31, 0(x1)
+        trap_case.expected = ExpectedOutcome::SyncTrap { cause: 13, tval: Some(0), partial_checks: Default::default() };
+        trap_case.fallthrough_shadow = vec![
+            0x9c25u16.to_le_bytes().to_vec(),      // c.addw x8, x9
+            0x02f4_0533u32.to_le_bytes().to_vec(), // mul x10, x8, x15
+            0x0005_0067u32.to_le_bytes().to_vec(), // jalr x0, 0(x10)（死路径内间接跳转应获豁免）
+        ];
+        let prepared = runner.emit_case(&trap_case).unwrap();
+        assert!(prepared.assembly.contains(".2byte 0x9c25 # shadow"));
+        assert!(prepared.assembly.contains(".4byte 0x02f40533 # shadow"));
+        let built = build_elf(&prepared, &tools, &directory, None).unwrap();
+        assert_eq!(built.symbols["after_test"], 0x8000_1004);
+        runner.verify_elf(&built, &trap_case).unwrap();
+
+        // 篡改阴影机器码字节必须被 elf::verify 拒绝
+        let mut tampered = runner.emit_case(&trap_case).unwrap();
+        tampered.assembly = tampered.assembly.replace(".2byte 0x9c25 # shadow", ".2byte 0x9c29 # shadow");
+        let tampered_elf = build_elf(&tampered, &tools, &directory, None).unwrap();
+        assert_eq!(
+            runner.verify_elf(&tampered_elf, &trap_case).unwrap_err(),
+            "ELF 载荷机器码、地址或顺序落点与认证 case 不一致"
+        );
+
+        // 2. 未跳条件分支预测目标阴影（beq x1, x2, -0x400 -> 0x8000_0c00 空洞区）
+        // beq x1, x2, -1024: imm = -1024 (imm[12]=1, imm[11]=1, imm[10:5]=100000, imm[4:1]=0000) -> 0xc020_80e3
+        let mut branch_case = case(name, &0xc020_80e3u32.to_le_bytes());
+        branch_case.riscv_mut().registers.insert("x1".into(), 1);
+        branch_case.riscv_mut().registers.insert("x2".into(), 2);
+        branch_case.target_shadow = vec![
+            0x0020_81b3u32.to_le_bytes().to_vec(), // add x3, x1, x2
+            0x9c25u16.to_le_bytes().to_vec(),      // c.addw x8, x9
+        ];
+        let prepared_branch = runner.emit_case(&branch_case).unwrap();
+        assert!(prepared_branch.assembly.contains("install_target_shadow:"));
+        assert!(prepared_branch.assembly.contains("target_shadow_data:\n    .dword 0x80000c00"));
+        let built_branch = build_elf(&prepared_branch, &tools, &directory, None).unwrap();
+        runner.verify_elf(&built_branch, &branch_case).unwrap();
+
+        // 篡改未跳分支阴影末尾的 ebreak 保护指令必须被 elf::verify 拒绝
+        let mut tampered_branch = runner.emit_case(&branch_case).unwrap();
+        tampered_branch.assembly = tampered_branch.assembly.replacen(
+            "    .2byte 0x0073\n    .2byte 0x0010",
+            "    .2byte 0x0013\n    .2byte 0x0000",
+            1,
+        );
+        let tampered_branch_elf = build_elf(&tampered_branch, &tools, &directory, None).unwrap();
+        assert_eq!(
+            runner.verify_elf(&tampered_branch_elf, &branch_case).unwrap_err(),
+            "ELF 未跳分支阴影目标或机器码不一致"
+        );
+    }
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn all_verilator_runners_expose_verilator_cov_when_enabled() {
+    use crate::isarch::fuzz::platform::Platform;
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in [
+        "configs/riscv32_vexriscv.toml",
+        "configs/riscv32_ibex.toml",
+        "configs/riscv64_vexiiriscv.toml",
+        "configs/riscv64_cva6.toml",
+        "configs/riscv64_rocket.toml",
+        "configs/riscv64_boom.toml",
+        "configs/riscv64_ara.toml",
+        "configs/riscv64_xiangshan.toml",
+    ] {
+        let mut cfg = PlatformConfig::load(&manifest_dir.join(file), None).unwrap().unwrap();
+        cfg.dut.verilator_coverage = true;
+        let platform = Platform::from_config(cfg, &CliOverrides::default()).unwrap();
+        assert!(
+            platform.supported_feedback().contains(&"verilator_cov"),
+            "{file} 开启 verilator_coverage 后必须上报 verilator_cov 反馈通道"
+        );
+    }
 }

@@ -146,9 +146,9 @@ fn structured_bitvec_preference(
     if roll < 7 {
         let mut out = vec![false; w];
         match random() % 10 {
-            0 => {} // 0
-            1 => out[0] = true, // 1
-            2 => out.fill(true), // all-1s
+            0 => {}                 // 0
+            1 => out[0] = true,     // 1
+            2 => out.fill(true),    // all-1s
             3 => out[w - 1] = true, // sign bit
             4 => {
                 // max signed
