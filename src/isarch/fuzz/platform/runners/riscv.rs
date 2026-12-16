@@ -165,7 +165,7 @@ fn can_install_permissive_pmp(case: &GeneratedCase) -> bool {
     blank_pmp
         && (sys.scalar_access.is_none() || sys.pmp_entries.is_empty())
         && !matches!(instruction_csr(&case.instruction_bytes), Some((0x3a0..=0x3ef, _)))
-        && !matches!(case.expected.trap_cause(), Some(1 | 5 | 7))
+        && (sys.pmp_entries.is_empty() || !matches!(case.expected.trap_cause(), Some(1 | 5 | 7)))
 }
 
 // S 态的取指窗口使用恒等映射，保留样本已有的高层指针。
@@ -597,8 +597,7 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     let pmp = sys.replay.pmp.as_ref();
     let needs_non_m_fetch = uses_mret || (!mprv_proxy && post_privilege != Privilege::Machine);
-    let needs_non_m_data =
-        sys.scalar_access.is_some() && effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
+    let needs_non_m_data = effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
     let install_permissive_pmp =
         pmp.is_some() && (needs_non_m_fetch || needs_non_m_data) && can_install_permissive_pmp(case);
     if let Some(pmp) = pmp.filter(|_| !install_permissive_pmp) {

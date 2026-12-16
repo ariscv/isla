@@ -122,8 +122,6 @@ pub enum HazardTopology {
 }
 
 impl HazardTopology {
-    pub const ALL: [Self; 4] = [Self::LinearRaw, Self::DiamondRaw, Self::PreservedWaw, Self::WarAndControl];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LinearRaw => "linear_raw",
@@ -138,6 +136,7 @@ impl HazardTopology {
 pub struct FlushSlots {
     pub fallthrough: bool,
     pub untaken_target: bool,
+    pub is_sync_trap: bool,
 }
 
 pub fn classify_register(name: &str) -> Option<(RegBank, u8)> {
@@ -730,6 +729,7 @@ fn analyze_single_path<B: BV>(
     for s in &mux_syms {
         static_defs.remove(s);
     }
+    let static_defs_ref = static_defs.clone();
     let mut static_support = Support::new(static_defs, types.clone());
     let mut support = Support::new(definitions, types);
 
@@ -882,7 +882,6 @@ fn analyze_single_path<B: BV>(
     let mut active_read_regs = |bindings: &HashMap<Sym, B64>| -> BTreeSet<String> {
         let (subst, folded_defs) = build_leaf_subst(bindings, &dependent_defs);
         let mux_defs: HashMap<Sym, Exp<Sym>> = folded_defs.into_iter().collect();
-        let mut mux_support = Support::new(mux_defs, mux_types.clone());
         let mut raw_atoms = base_static_record_atoms.clone();
         // 1. 活动访存事件的地址与存储数据
         for (index, event) in resident.path.memory.iter().enumerate() {
@@ -919,11 +918,54 @@ fn analyze_single_path<B: BV>(
                 continue;
             }
             if let Some(post_val) = resident.path.post.get(name) {
-                if resident.path.pre.get(name) != Some(post_val) {
-                    collect_val_atoms_under(post_val, &subst, &mut static_support, &mut raw_atoms);
+                let pre_val = resident.path.pre.get(name);
+                if pre_val != Some(post_val) {
+                    // 合并路径的条件写回常形如 Guarded(cond, (new_val, pre_val)) 或嵌套 Ite(cond, new_val, pre_sym)，
+                    // 透传分支 pre_val 仅表示未发生写回，并非真正读取该寄存器的 RMW 源操作数。
+                    let mut effective_val = post_val;
+                    if let Some(pre) = pre_val {
+                        while let Val::Guarded(_, pair) = effective_val {
+                            if &pair.1 == pre {
+                                effective_val = &pair.0;
+                            } else if &pair.0 == pre {
+                                effective_val = &pair.1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if let (Val::Symbolic(post_sym), Some(Val::Symbolic(pre_sym))) = (effective_val, pre_val) {
+                        let mut cur_exp = Exp::Var(*post_sym);
+                        let mut peeled = false;
+                        for _ in 0..8 {
+                            let Some(def_exp) = (match &cur_exp {
+                                Exp::Var(s) => mux_defs.get(s).or_else(|| static_defs_ref.get(s)),
+                                _ => None,
+                            }) else {
+                                break;
+                            };
+                            match def_exp {
+                                Exp::Ite(_, yes, no) if matches!(no.as_ref(), Exp::Var(s) if s == pre_sym) => {
+                                    cur_exp = yes.as_ref().clone();
+                                    peeled = true;
+                                }
+                                Exp::Ite(_, yes, no) if matches!(yes.as_ref(), Exp::Var(s) if s == pre_sym) => {
+                                    cur_exp = no.as_ref().clone();
+                                    peeled = true;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if peeled {
+                            raw_atoms.extend(static_support.collect(&cur_exp, None));
+                            continue;
+                        }
+                    }
+                    collect_val_atoms_under(effective_val, &subst, &mut static_support, &mut raw_atoms);
                 }
             }
         }
+        let mut mux_support = Support::new(mux_defs, mux_types.clone());
         let mut expanded = Atoms::new();
         for (sym_id, bit) in raw_atoms {
             if let Some(&mux_sym) = mux_sym_ids.get(&sym_id) {
@@ -1369,10 +1411,10 @@ impl<B: BV> ShadowCatalog<B> {
 pub fn flush_slots(sample: &Sample, isa: Option<&dyn Isa>) -> Option<FlushSlots> {
     let isa = isa?;
     let case = isa.generate_case(sample).ok()?;
-    let fallthrough =
-        matches!(case.expected, ExpectedOutcome::SyncTrap { .. }) || riscv::branch_target(&case).is_some();
+    let is_sync_trap = matches!(case.expected, ExpectedOutcome::SyncTrap { .. });
+    let fallthrough = is_sync_trap || riscv::branch_target(&case).is_some();
     let untaken_target = !fallthrough && riscv::untaken_branch_target(&case).is_some();
-    (fallthrough || untaken_target).then_some(FlushSlots { fallthrough, untaken_target })
+    (fallthrough || untaken_target).then_some(FlushSlots { fallthrough, untaken_target, is_sync_trap })
 }
 
 impl<B: BV> ShadowCatalog<B> {
@@ -1700,6 +1742,7 @@ impl<B: BV> ShadowCatalog<B> {
     fn rematerialize_early_trap_dst<'ctx>(
         &self,
         candidate: &mut Sample,
+        slots: FlushSlots,
         rng: &mut impl RngCore,
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
@@ -1709,7 +1752,7 @@ impl<B: BV> ShadowCatalog<B> {
             return false;
         };
         let sample_wrote_arch_reg = candidate.checks.written_registers.iter().any(|r| classify_register(r).is_some());
-        if (sig.can_retire && candidate.ret_val.contains("Retire_Success")) || sample_wrote_arch_reg {
+        if !slots.is_sync_trap || sample_wrote_arch_reg {
             return false;
         }
         let Some(dst_role) = sig.dsts.first() else {
@@ -1816,7 +1859,8 @@ impl<B: BV> ShadowCatalog<B> {
             return None;
         }
         let mut candidate = parent.clone();
-        let rematerialized = self.rematerialize_early_trap_dst(&mut candidate, rng, paths, context, shadow_solvers);
+        let rematerialized =
+            self.rematerialize_early_trap_dst(&mut candidate, slots, rng, paths, context, shadow_solvers);
         let io = self.extract_main_io(&candidate);
 
         let (anchor_bank, anchor_reg) = io
@@ -1840,7 +1884,7 @@ impl<B: BV> ShadowCatalog<B> {
             } else {
                 Vec::new()
             };
-            if !base_seq.is_empty() && base_seq.len() < config.max_len && rng.next_u64() % 3 != 0 {
+            if !base_seq.is_empty() && base_seq.len() < config.max_len && rng.next_u64() & 1 == 0 {
                 let mut grown = base_seq;
                 let grow_cap = (grown.len() + 2 + ((rng.next_u64() & 1) as usize)).min(config.max_len);
                 match rng.next_u64() % 3 {
@@ -1927,7 +1971,13 @@ impl<B: BV> ShadowCatalog<B> {
             }
         }
 
-        let topology = HazardTopology::ALL[(rng.next_u64() as usize) % HazardTopology::ALL.len()];
+        // RAW 数据冒险链（LinearRaw / DiamondRaw）直接驱动乱序核投机唤醒、旁路与取消路径，分配更高抽样权重。
+        let topology = match rng.next_u64() % 6 {
+            0 | 1 => HazardTopology::LinearRaw,
+            2 | 3 => HazardTopology::DiamondRaw,
+            4 => HazardTopology::PreservedWaw,
+            _ => HazardTopology::WarAndControl,
+        };
         let prefix_spacing = if max_prefix == 0 { 0 } else { (rng.next_u64() as usize) % (max_prefix + 1) };
 
         let mut sequence = Vec::with_capacity(max_len);
@@ -2660,7 +2710,7 @@ mod tests {
             let spec = catalog
                 .synthesize(
                     &parent,
-                    FlushSlots { fallthrough: true, untaken_target: false },
+                    FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
                     &mut rng,
                     &paths,
                     &ctx,
@@ -2723,7 +2773,7 @@ mod tests {
             let spec = restored_catalog
                 .synthesize(
                     &ecall_parent,
-                    FlushSlots { fallthrough: true, untaken_target: false },
+                    FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
                     &mut rng,
                     &restored_paths,
                     &ctx,
@@ -2761,7 +2811,7 @@ mod tests {
         let (mut evolved, mut spec, rematerialized) = catalog
             .synthesize_or_grow(
                 &trap_x0,
-                FlushSlots { fallthrough: true, untaken_target: false },
+                FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
                 0,
                 grow_cfg,
                 &mut rng,
@@ -2788,7 +2838,7 @@ mod tests {
             let (next_sample, next_spec, _) = catalog
                 .synthesize_or_grow(
                     &evolved,
-                    FlushSlots { fallthrough: true, untaken_target: false },
+                    FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
                     round,
                     grow_cfg,
                     &mut rng,

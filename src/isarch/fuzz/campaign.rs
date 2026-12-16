@@ -285,6 +285,7 @@ struct Schedule {
     rounds: RoundProgress,
     progress: StopProgress,
     admitted: usize,
+    shadow_enabled: bool,
 }
 
 impl Schedule {
@@ -307,6 +308,7 @@ impl Schedule {
             rounds: RoundProgress::new(classes),
             progress: StopProgress::new(now),
             admitted: 0,
+            shadow_enabled: false,
         }
     }
 
@@ -325,7 +327,13 @@ impl Schedule {
                         .iter()
                         .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
                         .sum::<usize>();
-                    score * (1.0 + (reward.min(8) as f64) / 8.0)
+                    let flush_boost =
+                        if self.shadow_enabled && self.entries[index].iter().any(|e| e.flush_slots.is_some()) {
+                            2.5
+                        } else {
+                            1.0
+                        };
+                    score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost
                 })
                 .collect();
             weighted.set_scores(scores);
@@ -711,6 +719,7 @@ pub(super) fn run<B: BV>(
     let difftest_path = options.output.join("difftest");
     let (mut writer, mut state, history_max) =
         CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history);
+    state.shadow_enabled = shadow_enabled;
     let next_id = usize::try_from(super::report::next_sample_id(&options.output, &difftest_path, corpus, history_max))
         .expect("样本编号超出平台范围");
     let initial_coverage = state.feedback.snapshot();
@@ -879,9 +888,9 @@ pub(super) fn run<B: BV>(
                                         let pick_shadow = can_shadow
                                             && (!has_smt_target
                                                 || if shadow_boosted {
-                                                    rng.next_u64() % 3 != 0
+                                                    rng.next_u64() % 4 != 0
                                                 } else {
-                                                    rng.next_u64() % 3 == 0
+                                                    rng.next_u64() % 3 != 0
                                                 });
                                         if pick_shadow {
                                             let item = &mut state.entries[parent][entry];

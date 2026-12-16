@@ -32,7 +32,7 @@ fn single_process_cpu_ticks(pid: i32) -> Option<(u64, u64)> {
 }
 
 /// 统计子进程及其整个后代进程树按峰值活跃线程数折算的 CPU 时间（用户态 + 内核态），
-/// 既避免多线程仿真器（如 EMU_THREADS=2）按总核时被提前折半截断，也避免退出析构回收工作线程时分母回落导致误判超时。
+/// 既避免多线程仿真器（如默认 EMU_THREADS=4）按总核时被提前截断，也避免退出析构回收工作线程时分母回落导致误判超时。
 fn process_tree_cpu_time(root_pid: i32, peak_threads: &mut u64) -> Option<Duration> {
     let mut pids = vec![root_pid];
     descendants(root_pid, &mut pids);
