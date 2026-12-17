@@ -1079,6 +1079,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(in crate::smt) fn finite_domain_predicate_impossible(&self, exp: &Formula) -> bool {
+        let _reset = super::BoolDeadlineGuard::enter();
+        if super::stopping() {
+            return false;
+        }
         let Some(prefix) = PathConditions::new(self) else { return false };
         self.visit_combined_values(&prefix, exp, Projection::Predicate) == Some(true)
     }

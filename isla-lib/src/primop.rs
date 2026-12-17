@@ -179,7 +179,11 @@ fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: S
         match solver.check_sat_with_for_bool(&Exp::Not(Box::new(exp.clone())), info) {
             SmtResult::Unsat => return Ok(Val::Bool(true)),
             SmtResult::Sat => (),
-            SmtResult::Unproven(crate::error::SmtError::DeferredQuery { .. }) if solver.region_queries_deferred() => (),
+            SmtResult::Unproven(crate::error::SmtError::DeferredQuery { .. })
+                if solver.region_queries_deferred() && !solver.bool_proof_expired() =>
+            {
+                ()
+            }
             SmtResult::Unproven(_) => {
                 let sym = keep_symbol(exp, solver);
                 solver.note_bool_proof(sym, false);

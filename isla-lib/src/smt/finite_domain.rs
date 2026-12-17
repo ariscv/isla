@@ -30,6 +30,20 @@ fn bool_expired() -> bool {
     BOOL_DEADLINE.get().is_some_and(|until| Instant::now() >= until)
 }
 
+struct BoolDeadlineGuard(Option<Instant>);
+
+impl BoolDeadlineGuard {
+    fn enter() -> Self {
+        Self(BOOL_DEADLINE.replace(z3_timeout::query_deadline().map(|deadline| deadline.until)))
+    }
+}
+
+impl Drop for BoolDeadlineGuard {
+    fn drop(&mut self) {
+        BOOL_DEADLINE.set(self.0);
+    }
+}
+
 fn stopping() -> bool {
     program_control::stopping() || bool_expired()
 }
@@ -831,13 +845,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn finite_domain_bool(&self, exp: &Exp<Sym>) -> Option<bool> {
         #[cfg(test)]
         BOOL_PROOF_CALLS.set(BOOL_PROOF_CALLS.get() + 1);
-        struct Reset(Option<Instant>);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                BOOL_DEADLINE.set(self.0);
-            }
-        }
-        let _reset = Reset(BOOL_DEADLINE.replace(z3_timeout::query_deadline().map(|deadline| deadline.until)));
+        let _reset = BoolDeadlineGuard::enter();
         if stopping() {
             return None;
         }
