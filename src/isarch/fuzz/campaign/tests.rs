@@ -1689,3 +1689,49 @@ fn stage_totals_merge_and_zero_counts_are_well_defined() {
     stage.merge(other);
     assert_eq!(stage.snapshot(), json!({"total_ns":7,"count":2,"mean_ns":3.5}));
 }
+
+#[test]
+fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
+    let certified_sample = super::super::tests::example_sample();
+    assert!(!is_hardware_only_sample(&certified_sample));
+
+    let mut sd_sample = certified_sample.clone();
+    #[cfg(feature = "fuzz-drvfuzz")]
+    {
+        let mut rng = super::super::random_stream(7, "sdmodel-isolation-test", 0);
+        super::super::drvfuzz::apply_sdmodel_mutation(&mut sd_sample, &mut rng, true);
+    }
+    #[cfg(not(feature = "fuzz-drvfuzz"))]
+    {
+        sd_sample.ret_val = "Ext_CSR_Check_Failure(())".to_owned();
+        sd_sample.post_registers.clear();
+    }
+    assert!(is_hardware_only_sample(&sd_sample));
+
+    let mut certified_entry = CorpusEntry::new(certified_sample, "initial:1".into(), "initial", None, true);
+    // Give the certified entry higher selection count so an unfiltered scheduler would prefer sd_entry.
+    certified_entry.selections = 10;
+    let sd_entry = CorpusEntry::new(sd_sample, "mutant:99".into(), "novel", None, false);
+
+    let mut state = Schedule::new(
+        vec![vec![certified_entry, sd_entry]],
+        FeedbackState::new(&FeedbackSelection::All),
+        true,
+        Instant::now(),
+    );
+
+    let targets = [0usize];
+    // SMT parent selection MUST pick entry 0 (certified), never entry 1 (SDModel).
+    assert_eq!(state.select_parent_entry(0, &targets, None, true, true, false), Some(0));
+    assert!(!state.shadow_eligible(0, 1, true));
+
+    // Concrete/SDModel parent selection CAN pick entry 1 (lower selections).
+    assert_eq!(state.select_parent_entry(0, &targets, None, false, false, false), Some(1));
+
+    // When all SMT-eligible entries are exhausted, SMT parent selection returns None instead of
+    // falling back to the SDModel entry (preventing sample_mutation.rs invariant panics).
+    state.exhausted.insert((0, 0, 0));
+    assert_eq!(state.select_parent_entry(0, &targets, None, true, true, false), None);
+    assert!(!state.has_eligible(0, &targets, None, true, false));
+    assert!(state.has_eligible(0, &targets, None, false, true));
+}

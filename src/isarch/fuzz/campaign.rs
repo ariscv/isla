@@ -85,6 +85,7 @@ struct CorpusEntry {
     input_id: String,
     origin: &'static str,
     flush_slots: Option<FlushSlots>,
+    smt_parent_eligible: bool,
     shadow_failures: usize,
     selections: usize,
     children_executed: usize,
@@ -93,13 +94,24 @@ struct CorpusEntry {
     children_new_disagreements: usize,
 }
 
+pub(super) fn is_hardware_only_sample(sample: &Sample) -> bool {
+    sample.ret_val == "Ext_CSR_Check_Failure(())" && sample.post_registers.is_empty()
+}
+
 impl CorpusEntry {
-    fn new(sample: Sample, input_id: String, origin: &'static str, flush_slots: Option<FlushSlots>) -> Self {
+    fn new(
+        sample: Sample,
+        input_id: String,
+        origin: &'static str,
+        flush_slots: Option<FlushSlots>,
+        smt_parent_eligible: bool,
+    ) -> Self {
         Self {
             sample,
             input_id,
             origin,
             flush_slots,
+            smt_parent_eligible,
             shadow_failures: 0,
             selections: 0,
             children_executed: 0,
@@ -391,14 +403,56 @@ impl Schedule {
 
     fn shadow_eligible(&self, parent: usize, entry: usize, shadow_enabled: bool) -> bool {
         shadow_enabled
+            && self.entries[parent][entry].smt_parent_eligible
             && self.entries[parent][entry].flush_slots.is_some()
             && self.entries[parent][entry].shadow_failures < SHADOW_EXHAUST_LIMIT
     }
 
-    fn has_eligible(&self, parent: usize, targets: &[usize], quota: Option<usize>, shadow_enabled: bool) -> bool {
+    fn select_parent_entry(
+        &self,
+        parent: usize,
+        targets: &[usize],
+        quota: Option<usize>,
+        shadow_enabled: bool,
+        require_smt_eligible: bool,
+        feedback_none: bool,
+    ) -> Option<usize> {
+        (0..self.entries[parent].len())
+            .filter(|&entry| {
+                let item = &self.entries[parent][entry];
+                if require_smt_eligible && !item.smt_parent_eligible {
+                    return false;
+                }
+                (require_smt_eligible && self.shadow_eligible(parent, entry, shadow_enabled))
+                    || targets.iter().any(|&target| {
+                        self.eligible(parent, entry, target, quota)
+                            && !self.generating.contains(&(parent, entry, target))
+                    })
+            })
+            .min_by_key(|&entry| {
+                let item = &self.entries[parent][entry];
+                if feedback_none {
+                    item.selections
+                } else {
+                    let credit = item.children_novel_buckets + item.children_new_disagreements;
+                    item.selections.saturating_mul(8) / (8 + credit.min(8))
+                }
+            })
+    }
+
+    fn has_eligible(
+        &self,
+        parent: usize,
+        targets: &[usize],
+        quota: Option<usize>,
+        shadow_enabled: bool,
+        allow_non_smt_parents: bool,
+    ) -> bool {
         (0..self.entries[parent].len()).any(|entry| {
+            let smt_ok = self.entries[parent][entry].smt_parent_eligible;
             self.shadow_eligible(parent, entry, shadow_enabled)
-                || targets.iter().any(|&target| self.eligible(parent, entry, target, quota))
+                || ((smt_ok || allow_non_smt_parents)
+                    && targets.iter().any(|&target| self.eligible(parent, entry, target, quota)))
         })
     }
 }
@@ -504,14 +558,15 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn generated(&mut self, exhausted: Option<(&[usize], Option<usize>, bool, bool)>) {
+    fn generated(&mut self, exhausted: Option<(&[usize], Option<usize>, bool, bool, bool)>) {
         if let Some(key) = self.mutation.take() {
             let mut state = self.schedule.state.lock().unwrap_or_else(|poison| poison.into_inner());
             assert!(state.generating.remove(&key));
-            if let Some((targets, quota, has_control, shadow_enabled)) = exhausted {
+            if let Some((targets, quota, has_control, shadow_enabled, allow_non_smt_parents)) = exhausted {
                 assert!(state.exhausted.insert(key));
                 let parent = key.0;
-                state.rounds.active[parent] = has_control || state.has_eligible(parent, targets, quota, shadow_enabled);
+                state.rounds.active[parent] = has_control
+                    || state.has_eligible(parent, targets, quota, shadow_enabled, allow_non_smt_parents);
                 state.rounds.advance();
             }
             self.schedule.changed.notify_all();
@@ -876,6 +931,19 @@ pub(super) fn run<B: BV>(
         .collect::<Vec<_>>();
     let control_classes = control_parents.iter().map(|&(parent, _)| parent).collect::<BTreeSet<_>>();
     state.update_scores(&classes);
+    #[cfg(feature = "fuzz-ablation")]
+    let concrete_only_mode = options.ablation.generic_mut;
+    #[cfg(not(feature = "fuzz-ablation"))]
+    let concrete_only_mode = false;
+    #[cfg(feature = "fuzz-drvfuzz")]
+    let drvfuzz_only_mode = options.drvfuzz_mode.is_only();
+    #[cfg(not(feature = "fuzz-drvfuzz"))]
+    let drvfuzz_only_mode = false;
+    #[cfg(feature = "fuzz-drvfuzz")]
+    let drvfuzz_hybrid_possible = options.drvfuzz_mode.is_hybrid() && options.difftest.is_some();
+    #[cfg(not(feature = "fuzz-drvfuzz"))]
+    let drvfuzz_hybrid_possible = false;
+    let allow_non_smt_parents = concrete_only_mode || drvfuzz_only_mode || drvfuzz_hybrid_possible;
     let quota =
         options.budget.filter(|_| selection == FeedbackSelection::None).map(|budget| budget.div_ceil(classes.len()));
     let refresh_round = |state: &mut Schedule| {
@@ -883,7 +951,13 @@ pub(super) fn run<B: BV>(
             for (parent, base) in classes.iter().enumerate() {
                 state.rounds.active[parent] = control_classes.contains(&parent)
                     || (options.control_percent < 100
-                        && state.has_eligible(parent, &targets_by_path[&base.path_key()], quota, shadow_enabled));
+                        && state.has_eligible(
+                            parent,
+                            &targets_by_path[&base.path_key()],
+                            quota,
+                            shadow_enabled,
+                            allow_non_smt_parents,
+                        ));
             }
             state.rounds.needs_refresh = false;
             state.rounds.advance();
@@ -1008,69 +1082,122 @@ pub(super) fn run<B: BV>(
                                 || state.baseline.next_batch(classes.len()), FeedbackScheduler::order);
                             let mut selected = None;
                             if !use_control && options.control_percent < 100 {
+                                let feedback_none = selection == &FeedbackSelection::None;
+                                let drvfuzz_hybrid_sdmodel_slot = drvfuzz_hybrid_possible && attempt % 3 == 0;
                                 for &parent in &order {
                                     let base = &classes[parent];
                                     let targets = &targets_by_path[&base.path_key()];
-                                    let available = |entry, target| state.eligible(parent, entry, target, quota)
-                                        && !state.generating.contains(&(parent, entry, target));
-                                    let entry = (0..state.entries[parent].len()).filter(|entry| {
-                                        state.shadow_eligible(parent, *entry, shadow_enabled)
-                                            || targets.iter().any(|target| available(*entry, *target))
-                                    }).min_by_key(|entry| {
-                                        let entry = &state.entries[parent][*entry];
-                                        if selection == &FeedbackSelection::None {
-                                            entry.selections
-                                        } else {
-                                            let credit = entry.children_novel_buckets + entry.children_new_disagreements;
-                                            entry.selections.saturating_mul(8) / (8 + credit.min(8))
-                                        }
-                                    });
-                                    if let Some(entry) = entry {
-                                        let can_shadow = state.shadow_eligible(parent, entry, shadow_enabled);
-                                        let has_smt_target = targets.iter().any(|target| available(entry, *target));
-                                        let within = available(entry, parent);
-                                        let neighbors = neighbors(base, classes, &state.hits);
-                                        let neighbor = neighbors.into_iter().find(|target| available(entry, *target));
+                                    let is_available = |state: &Schedule, entry, target| {
+                                        state.eligible(parent, entry, target, quota)
+                                            && !state.generating.contains(&(parent, entry, target))
+                                    };
+                                    let neighbor_list = neighbors(base, classes, &state.hits);
 
-                                        #[cfg(feature = "fuzz-mab")]
-                                        let mab_chosen = if options.mab_mode.is_enabled() {
-                                            #[cfg(feature = "fuzz-prelude")]
-                                            let can_prelude = {
-                                                #[cfg(feature = "fuzz-ablation")]
-                                                let allow_prelude = options.ablation.prelude_enabled;
-                                                #[cfg(not(feature = "fuzz-ablation"))]
-                                                let allow_prelude = true;
-                                                allow_prelude && options.difftest.is_some() && within
-                                            };
-                                            #[cfg(not(feature = "fuzz-prelude"))]
-                                            let can_prelude = false;
-                                            #[cfg(feature = "fuzz-drvfuzz")]
-                                            let can_sdmodel = options.drvfuzz_mode.is_hybrid()
-                                                && options.difftest.is_some()
-                                                && (within || neighbor.is_some());
-                                            #[cfg(not(feature = "fuzz-drvfuzz"))]
-                                            let can_sdmodel = false;
+                                    let smt_entry = state.select_parent_entry(
+                                        parent,
+                                        targets,
+                                        quota,
+                                        shadow_enabled,
+                                        true,
+                                        feedback_none,
+                                    );
+                                    let any_entry = if allow_non_smt_parents {
+                                        state.select_parent_entry(
+                                            parent,
+                                            targets,
+                                            quota,
+                                            false,
+                                            false,
+                                            feedback_none,
+                                        )
+                                    } else {
+                                        None
+                                    };
 
-                                            let mut eligible = Vec::with_capacity(super::mab::MutationArm::COUNT);
-                                            if within {
+                                    #[cfg(feature = "fuzz-mab")]
+                                    let mab_selection = if options.mab_mode.is_enabled() {
+                                        #[cfg(feature = "fuzz-prelude")]
+                                        let allow_prelude = {
+                                            #[cfg(feature = "fuzz-ablation")]
+                                            {
+                                                options.ablation.prelude_enabled
+                                            }
+                                            #[cfg(not(feature = "fuzz-ablation"))]
+                                            {
+                                                true
+                                            }
+                                        };
+                                        #[cfg(not(feature = "fuzz-prelude"))]
+                                        let allow_prelude = false;
+
+                                        let mut eligible = Vec::with_capacity(super::mab::MutationArm::COUNT);
+                                        if let Some(se) = smt_entry {
+                                            let se_within = is_available(&state, se, parent);
+                                            let se_neighbor =
+                                                neighbor_list.iter().copied().find(|&t| is_available(&state, se, t));
+                                            let se_shadow = state.shadow_eligible(parent, se, shadow_enabled);
+                                            if se_within {
                                                 eligible.push(super::mab::MutationArm::WithinClass);
                                             }
-                                            if neighbor.is_some() {
+                                            if se_neighbor.is_some() {
                                                 eligible.push(super::mab::MutationArm::Neighbor);
                                             }
-                                            if can_shadow {
+                                            if se_shadow {
                                                 eligible.push(super::mab::MutationArm::Shadow);
                                             }
-                                            if can_prelude {
+                                            if allow_prelude && options.difftest.is_some() && se_within {
                                                 eligible.push(super::mab::MutationArm::PreludeWithinClass);
                                             }
-                                            if can_sdmodel {
-                                                eligible.push(super::mab::MutationArm::SdModel);
+                                        }
+                                        if drvfuzz_hybrid_possible {
+                                            if let Some(ae) = any_entry {
+                                                if is_available(&state, ae, parent)
+                                                    || neighbor_list.iter().any(|&t| is_available(&state, ae, t))
+                                                {
+                                                    eligible.push(super::mab::MutationArm::SdModel);
+                                                }
                                             }
-                                            Some(state.mab.select(&eligible))
-                                        } else {
+                                        }
+                                        if eligible.is_empty() {
                                             None
-                                        };
+                                        } else {
+                                            let arm = state.mab.select(&eligible);
+                                            let chosen_entry = if arm == super::mab::MutationArm::SdModel {
+                                                any_entry.expect("MAB SdModel 臂必须有可用父本")
+                                            } else {
+                                                smt_entry.expect("MAB SMT/Shadow 臂必须有 SMT 可用父本")
+                                            };
+                                            Some((chosen_entry, Some(arm)))
+                                        }
+                                    } else {
+                                        None
+                                    };
+
+                                    #[cfg(feature = "fuzz-mab")]
+                                    let picked = if options.mab_mode.is_enabled() {
+                                        mab_selection
+                                    } else if concrete_only_mode || drvfuzz_only_mode {
+                                        any_entry.map(|e| (e, None))
+                                    } else if drvfuzz_hybrid_sdmodel_slot {
+                                        smt_entry.or(any_entry).map(|e| (e, None))
+                                    } else {
+                                        smt_entry.map(|e| (e, None))
+                                    };
+                                    #[cfg(not(feature = "fuzz-mab"))]
+                                    let picked: Option<(usize, Option<()>)> = if concrete_only_mode || drvfuzz_only_mode {
+                                        any_entry.map(|e| (e, None))
+                                    } else if drvfuzz_hybrid_sdmodel_slot {
+                                        smt_entry.or(any_entry).map(|e| (e, None))
+                                    } else {
+                                        smt_entry.map(|e| (e, None))
+                                    };
+
+                                    if let Some((mut entry, mab_chosen)) = picked {
+                                        #[cfg(not(feature = "fuzz-mab"))]
+                                        let _ = mab_chosen;
+                                        let can_shadow = state.shadow_eligible(parent, entry, shadow_enabled);
+                                        let has_smt_target =
+                                            targets.iter().any(|target| is_available(&state, entry, *target));
 
                                         let pick_shadow = {
                                             #[cfg(feature = "fuzz-mab")]
@@ -1140,6 +1267,21 @@ pub(super) fn run<B: BV>(
                                             ));
                                             break;
                                         }
+                                        // In non-MAB hybrid SDModel slot, once Shadow is not chosen, we can
+                                        // select from `any_entry` (including SDModel-mutated corpus entries).
+                                        #[cfg(feature = "fuzz-mab")]
+                                        let non_mab_sdmodel_slot = !options.mab_mode.is_enabled() && drvfuzz_hybrid_sdmodel_slot;
+                                        #[cfg(not(feature = "fuzz-mab"))]
+                                        let non_mab_sdmodel_slot = drvfuzz_hybrid_sdmodel_slot;
+                                        if non_mab_sdmodel_slot {
+                                            if let Some(ae) = any_entry {
+                                                entry = ae;
+                                            }
+                                        }
+                                        let within = is_available(&state, entry, parent);
+                                        let neighbor = neighbor_list
+                                            .into_iter()
+                                            .find(|&target| is_available(&state, entry, target));
                                         let target = {
                                             #[cfg(feature = "fuzz-mab")]
                                             {
@@ -1299,7 +1441,13 @@ pub(super) fn run<B: BV>(
                                 if state.entries[p_idx][e_idx].shadow_failures >= SHADOW_EXHAUST_LIMIT {
                                     let targets = targets_by_path[&classes[p_idx].path_key()].as_slice();
                                     state.rounds.active[p_idx] = control_classes.contains(&p_idx)
-                                        || state.has_eligible(p_idx, targets, quota, shadow_enabled);
+                                        || state.has_eligible(
+                                            p_idx,
+                                            targets,
+                                            quota,
+                                            shadow_enabled,
+                                            allow_non_smt_parents,
+                                        );
                                     state.rounds.advance();
                                 }
                             }
@@ -1543,12 +1691,16 @@ pub(super) fn run<B: BV>(
                                 m.set_structured_bitvec(options.ablation.structured_mut);
                                 m
                             });
+                            assert!(
+                                !is_hardware_only_sample(&job.parent),
+                                "非 SMT 认证样本不得进入 Isla SMT 路径变异"
+                            );
                             let candidate = until_program_stop(mutator.generate(&job.parent, &job.record, &mut job.rng), "求解器变异失败");
                             preparation.mutate.record(generate_started.elapsed());
                             let Some(candidate) = candidate else { break 'produce; };
                             let exhausted = candidate.is_none().then(|| {
                                 let targets = targets_by_path[&classes[cluster_id].path_key()].as_slice();
-                                (targets, quota, control_classes.contains(&cluster_id), shadow_enabled)
+                                (targets, quota, control_classes.contains(&cluster_id), shadow_enabled, allow_non_smt_parents)
                             });
                             reservation.generated(exhausted);
                             #[allow(unused_mut)]

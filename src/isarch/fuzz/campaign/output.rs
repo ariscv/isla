@@ -309,7 +309,8 @@ impl<'a> CampaignOutput<'a> {
                 |&(origin, input_id)| (origin, input_id.to_owned()),
             );
             let slots = crate::isarch::fuzz::shadow::flush_slots(sample, replay_isa);
-            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin, slots));
+            let smt_parent_eligible = !super::is_hardware_only_sample(sample);
+            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible));
         }
         #[cfg(feature = "fuzz-divefuzz")]
         let divefuzz_weighted = options.divefuzz_mode.is_only();
@@ -509,7 +510,15 @@ impl<'a> CampaignOutput<'a> {
                     let origin = if regression { "known_bug_seed" } else { "novel" };
                     let id = format!("mutant:{index}");
                     let slots = crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa);
-                    state.entries[class].push(CorpusEntry::new(sample.clone(), id.clone(), origin, slots));
+                    let smt_parent_eligible =
+                        input.record["actual_certified"] == true && !super::is_hardware_only_sample(sample);
+                    state.entries[class].push(CorpusEntry::new(
+                        sample.clone(),
+                        id.clone(),
+                        origin,
+                        slots,
+                        smt_parent_eligible,
+                    ));
                     if options.control_percent < 100 {
                         state.rounds.active[class] = true;
                     }
