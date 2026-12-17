@@ -20,8 +20,7 @@ use z3_sys::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_RACE_STARTED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
-    pub(super) static TEST_ON_COPY: std::cell::Cell<Option<Box<dyn FnOnce(Z3_ast)>>> = const { std::cell::Cell::new(None) };
-    pub(super) static TEST_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_AFTER_EXPORT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static TEST_WAIT_FOR_Z3: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_RACE_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static TEST_Z3_RESULTS: std::cell::Cell<Vec<(Z3_lbool, bool)>> = const { std::cell::Cell::new(Vec::new()) };
@@ -311,7 +310,7 @@ pub(super) unsafe fn compete<'ctx, T>(
         if let Some(release) = TEST_AFTER_PROBE.take() {
             release.send(()).unwrap();
         }
-        // 试探退出后才可复用原上下文。只翻译进入竞速前保留的整式，绝不复制试片。
+        // 试探退出后才可复用原上下文。只导出进入竞速前保留的整式，绝不加入试片。
         let refuted = if matches!(probe, Ok(None)) {
             let remaining = qfabv::DELAY.saturating_sub(started.elapsed());
             qfabv::refute(query.ctx, roots.iter().copied(), Some(until), &reset.0, wait, remaining) == Some(Z3_L_FALSE)

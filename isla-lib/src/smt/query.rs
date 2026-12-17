@@ -3254,9 +3254,11 @@ pub(super) mod tests {
 
     #[cfg(has_bitwuzla)]
     #[test]
-    fn bitwuzla_qfabv_deadline_during_copy_skips_z3_check() {
-        if !crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_deadline_during_copy_skips_z3_check"))
-        {
+    fn bitwuzla_qfabv_deadline_during_export_skips_z3_check() {
+        if !crate::run_in_test_process(concat!(
+            module_path!(),
+            "::bitwuzla_qfabv_deadline_during_export_skips_z3_check"
+        )) {
             return;
         }
         configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
@@ -3267,9 +3269,7 @@ pub(super) mod tests {
             let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))");
             let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(60), info);
             bitwuzla::TEST_RACE_NOW.set(true);
-            let x = root.rewrite_args()[0].rewrite_args()[0].z3_ast;
-            bitwuzla::TEST_ON_COPY.set(Some(Box::new(move |node| {
-                assert_eq!(node, x);
+            bitwuzla::TEST_AFTER_EXPORT.set(Some(Box::new(move || {
                 sat::TEST_EXPIRED.set(deadline.until).unwrap();
                 z3_timeout::probe_interrupt()();
             })));
@@ -3277,7 +3277,7 @@ pub(super) mod tests {
                 query.check_lowered(SmtOperation::CheckSatAssuming, &[root.z3_ast], info)
             });
             assert_eq!(result, Err(Z3TimeoutError::Interrupted(deadline.limit)));
-            assert_eq!(bitwuzla::TEST_COPIED.take(), 1);
+            assert!(bitwuzla::TEST_AFTER_EXPORT.take().is_none());
             assert!(bitwuzla::TEST_Z3_RESULTS.take().is_empty());
             assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
         }
