@@ -360,7 +360,7 @@ pub(super) fn timeout_dump_from_checkpoint<B: BV>(
     Arc::new(TimeoutSmtDump::new(Arc::new(TypedCheckpointDumpSource { checkpoint, request })))
 }
 
-unsafe fn benchmark_to_smt2(context: Z3_context, assertions: &[Z3_ast], assumptions: &[Z3_ast]) -> String {
+pub(super) unsafe fn benchmark_to_smt2(context: Z3_context, assertions: &[Z3_ast], assumptions: &[Z3_ast]) -> String {
     let formula = super::sat::conjunction(context, assertions);
     let output = Z3_benchmark_to_smtlib_string(
         context,
