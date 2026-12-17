@@ -3859,6 +3859,53 @@ fn bitwuzla_boolean_proof_refutes_finite_choices_without_search() {
     }
 }
 
+#[cfg(all(has_bitwuzla, feature = "smt-thread-interrupt"))]
+#[test]
+fn bitwuzla_boolean_refutation_stops_at_query_deadline() {
+    use finite_domain::projection::DURING_DEPENDENCY_PROPAGATION;
+    if !query::tests::backend_child("smt::query_tests::bitwuzla_boolean_refutation_stops_at_query_deadline")
+        || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    let choice = solver.declare_bitvector(8, info);
+    let is = |n| Box::new(entry_eq(Var(choice), smtlib::bits64(n, 8)));
+    solver.assert(Or(is(1), is(2)));
+    let guard = entry_eq(entry_xor(&mut solver, info), smtlib::bits64(7, 8));
+    let goal = Or(is(3), Box::new(guard));
+    reset_path_smt_stats();
+    z3_timeout::enable_native_check_count();
+    let substitutions = finite_domain::PROJECT_SUBSTITUTIONS.get();
+    let proofs = finite_domain::BOOL_PROOF_CALLS.get();
+    DURING_DEPENDENCY_PROPAGATION.set(Some(|| {
+        let deadline = z3_timeout::query_deadline().unwrap();
+        std::thread::sleep(deadline.until.saturating_duration_since(Instant::now()));
+    }));
+    let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_millis(500), info);
+    let result = z3_timeout::with_query_deadline(deadline, || {
+        solver.with_deferred_region_queries(|solver| solver.check_sat_with_for_bool(&goal, info))
+    });
+    assert_eq!(finite_domain::BOOL_PROOF_CALLS.get() - proofs, 1);
+    assert!(DURING_DEPENDENCY_PROPAGATION.take().is_none());
+    let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) = result else {
+        panic!("有限域反证到期必须返回逻辑超时，实际为 {result:?}");
+    };
+    assert_eq!(timeout.operation, SmtOperation::CheckSatAssuming);
+    assert_eq!(timeout.query_purpose, "boolean_proof");
+    assert_eq!(path_smt_stats().timeouts, 1);
+    assert_eq!(path_smt_stats().calls, 0);
+    assert_eq!(z3_timeout::native_check_count(), 0);
+    assert_eq!(finite_domain::PROJECT_SUBSTITUTIONS.get(), substitutions);
+    assert!(!solver.has_stashed_model());
+    // 后续反证仍可完成同一候选的依赖传播和代入。
+    assert_eq!(solver.finite_domain_bool(&goal), None);
+    assert!(finite_domain::PROJECT_SUBSTITUTIONS.get() > substitutions);
+}
+
 #[cfg(has_bitwuzla)]
 #[test]
 fn bitwuzla_boolean_proofs_share_prefix_and_retract_goals() {
@@ -3867,13 +3914,47 @@ fn bitwuzla_boolean_proofs_share_prefix_and_retract_goals() {
     {
         return;
     }
+    check_boolean_prefix_reuse(|solver, enum_id, info| Var(solver.declare_const(Ty::Enum(enum_id), info)));
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
+fn bitwuzla_boolean_proofs_reuse_enum_array() {
+    if !query::tests::backend_child("smt::query_tests::bitwuzla_boolean_proofs_reuse_enum_array")
+        || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    check_boolean_prefix_reuse(|solver, enum_id, info| {
+        let ty = Ty::Enum(enum_id);
+        let array = solver.declare_const(Ty::Array(Box::new(ty.clone()), Box::new(ty)), info);
+        Select(Box::new(Var(array)), Box::new(Enum(EnumMember { enum_id, member: 0 })))
+    });
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
+fn bitwuzla_boolean_proofs_reuse_enum_function() {
+    if !query::tests::backend_child("smt::query_tests::bitwuzla_boolean_proofs_reuse_enum_function")
+        || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    check_boolean_prefix_reuse(|solver, enum_id, _| {
+        let function = solver.fresh();
+        solver.add(Def::DeclareFun(function, vec![Ty::Enum(enum_id)], Ty::Enum(enum_id)));
+        App(function, vec![Enum(EnumMember { enum_id, member: 0 })])
+    });
+}
+
+#[cfg(has_bitwuzla)]
+fn check_boolean_prefix_reuse(input: impl FnOnce(&mut Solver<B64>, EnumId, SourceLoc) -> Exp<Sym>) {
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
     let mut solver = Solver::<B64>::new(&ctx);
     // 唯一的公共断言含枚举，重新分配编码会使整条前缀无法复用。
     let enum_id = solver.get_enum(Name::from_u32(106), 3);
-    let tag = solver.declare_const(Ty::Enum(enum_id), info);
-    let active = entry_eq(Var(tag), Enum(EnumMember { enum_id, member: 1 }));
+    let active = entry_eq(input(&mut solver, enum_id, info), Enum(EnumMember { enum_id, member: 1 }));
     let guard = (0..5).fold(Bool(true), |guard, _| large_active_guard(&mut solver, info, guard));
     solver.assert(entry_eq(active, guard));
     let index = entry_xor(&mut solver, info);

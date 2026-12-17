@@ -4875,6 +4875,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let deferred_boolean = self.deferred_region_queries && matches!(purpose, query::QueryPurpose::BooleanProof);
         let deferred = || Unproven(SmtError::DeferredQuery { source_loc: info, purpose: purpose.label() });
+        // 反证到期和没有有限上界都可能返回 None。到期后不能继续联合投影或发起原生检查。
+        let finite_bool = |solver: &mut Self| {
+            let truth = solver.finite_domain_bool(exp);
+            if let Some(deadline) = z3_timeout::query_deadline().filter(|deadline| Instant::now() >= deadline.until) {
+                return Err(solver.logical_timeout(
+                    info,
+                    SmtOperation::CheckSatAssuming,
+                    deadline,
+                    SmtDumpRequest::CheckSatWith(exp.clone()),
+                ));
+            }
+            Ok(truth)
+        };
         if self.deferred_region_queries && !self.ordinary_region_resume_queries && !deferred_boolean {
             self.note_deferred_mandatory_query(purpose.label(), info, true);
             return deferred();
@@ -4915,7 +4928,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
                 || !purpose.requests_snapshot(self, &original_target)
             {
-                return finite_proof(self, self.finite_domain_bool(exp));
+                return match finite_bool(self) {
+                    Ok(truth) => finite_proof(self, truth),
+                    Err(result) => result,
+                };
             }
         }
         let mut ast = original_target.clone();
@@ -5148,7 +5164,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let flat_mode = purpose.flat_query_mode(self, snapshot_requested, &assumptions[..pending.len()]);
         // 单个比较对象的有限域可以直接反证。不要为大目标展开多输入联合投影。
         let boolean = matches!(flat_mode, Some(query::FlatQueryMode::BooleanProof));
-        let finite = if boolean { self.finite_domain_bool(exp) } else { None };
+        let finite = if boolean {
+            match finite_bool(self) {
+                Ok(truth) => truth,
+                Err(result) => return result,
+            }
+        } else {
+            None
+        };
         if finite == Some(false) {
             self.record_check_result(&Unsat, self.z3_solver);
             self.performance_info.assign_cost(exp);

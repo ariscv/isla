@@ -19,6 +19,7 @@ use z3_sys::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_ASSERTIONS: std::cell::Cell<(Z3_ast, usize)> = const { std::cell::Cell::new((ptr::null_mut(), 0)) };
     static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TEST_RACE: std::cell::Cell<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_START_SEARCH: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
@@ -364,17 +365,21 @@ impl<'ctx> Prefix<'ctx> {
             }
         };
         let session = &mut prefix.session;
-        // 相邻目标仍携带全部臂条件时保留该层，否则先撤销旧臂，再安装本次前提。
-        if prefix.arm.as_ref().is_some_and(|(len, _)| {
-            prefix.roots[*len..].iter().any(|term| !guards.contains(&term.z3_ast) && !base.contains(&term.z3_ast))
-        }) {
+        // 旧基础层已核实为 base 的子集。新增稳定断言（包括提升为稳定断言的守卫）
+        // 必须在臂层之外提交，切换臂时才能保留。
+        let inherited = prefix.arm.as_ref().map_or(prefix.roots.len(), |(len, _)| *len);
+        let mut known: ahash::AHashSet<_> = prefix.roots[..inherited].iter().map(|term| term.z3_ast).collect();
+        let arm = &prefix.roots[inherited..];
+        if prefix.arm.is_some() && (base.len() != known.len() || arm.iter().any(|term| !guards.contains(&term.z3_ast)))
+        {
             let (len, parent) = prefix.arm.take().unwrap();
             bitwuzla_pop(session.solver, 1);
             prefix.retired += session.translated.terms.len() - parent.terms.len();
             session.translated = parent;
             prefix.roots.truncate(len);
+        } else {
+            known.extend(arm.iter().map(|term| term.z3_ast));
         }
-        let known: ahash::AHashSet<_> = prefix.roots.iter().map(|term| term.z3_ast).collect();
         let added = roots.iter().copied().filter(|term| base.contains(term) && !known.contains(term));
         if !session.assert_roots(z3, added.clone()) {
             return None;
@@ -477,6 +482,13 @@ impl Session {
                 self.translated.terms.insert(node, term);
             }
             bitwuzla_assert(self.solver, self.translated.terms[&root]);
+            #[cfg(test)]
+            {
+                let (tracked, count) = TEST_ASSERTIONS.get();
+                if tracked == root {
+                    TEST_ASSERTIONS.set((tracked, count + 1));
+                }
+            }
         }
         true
     }
@@ -707,6 +719,32 @@ impl Session {
             });
         }
         op(target, args, &[])
+    }
+}
+
+#[test]
+fn bitwuzla_prefix_submits_new_stable_assertion_once_across_arms() {
+    use super::{query::tests::parse_assertion, Config, Z3Backend};
+    let ctx = Context::new(Config::new());
+    unsafe {
+        let base = parse_assertion(&ctx, c"(declare-const a Bool) (assert a)");
+        let added = parse_assertion(&ctx, c"(declare-const b Bool) (assert b)");
+        let arm = parse_assertion(&ctx, c"(declare-const g Bool) (assert g)");
+        let mut query = sat::Lowering::new(&ctx, None, Z3Backend::Bitwuzla, None);
+        let mut cache = None;
+        TEST_ASSERTIONS.set((added.z3_ast, 0));
+        for (len, guard) in [(1, arm.clone()), (2, arm.clone()), (2, arm.mk_not())] {
+            let stable = [base.z3_ast, added.z3_ast];
+            let mut roots = stable[..len].to_vec();
+            roots.push(guard.z3_ast);
+            query.incremental = Some(Incremental { stable: vec![], guards: vec![guard], cache: Default::default() });
+            let interrupt = Interrupt { until: None, cancel: None };
+            let (prefix, permanent) =
+                Prefix::prepare(&query, cache, stable[..len].iter().copied(), &roots, interrupt).unwrap();
+            assert_eq!(bitwuzla_check_sat(prefix.session.solver), BITWUZLA_SAT);
+            cache = prefix.retract(permanent);
+        }
+        assert_eq!(TEST_ASSERTIONS.get().1, 1);
     }
 }
 

@@ -540,6 +540,8 @@ struct LoweredEnumModel<'ctx> {
 
 struct LoweredArrayReads<'ctx> {
     original: Ast<'ctx>,
+    #[cfg(has_bitwuzla)]
+    encoded: Ast<'ctx>,
     reads: Vec<(Ast<'ctx>, Ast<'ctx>)>,
 }
 
@@ -566,18 +568,23 @@ impl<'ctx> EnumLowering<'ctx> {
         if fragment.enums.is_empty() && fragment.expanded_reads.is_empty() {
             return Ok(lowered);
         }
-        // 同一枚举常量沿用相同的位向量声明，才能命中包含它的已降低断言。
-        // 新查询若直接引用旧编码名，必须另取新鲜声明，避免把两个输入误并。
-        let codes: ahash::AHashMap<_, _> = previous
-            .iter()
-            .filter(|(_, code)| !fragment.string_constants.contains(&code.z3_ast))
-            .map(|(original, code)| (original.z3_ast, code.z3_ast))
-            .collect();
         lowered.terms.reserve(fragment.nodes);
         let z3 = ctx.z3_ctx;
         let mut encodings = ahash::AHashMap::new();
         let mut members = ahash::AHashMap::new();
         let mut functions = ahash::AHashMap::new();
+        // 标量和自由数组按零元应用匹配，函数按声明匹配。当前公式直接引用的旧编码是独立输入。
+        let mut codes = ahash::AHashMap::new();
+        for (original, code) in previous {
+            if Z3_get_ast_kind(z3, original.z3_ast) == AstKind::FuncDecl {
+                let function = Z3_to_func_decl(z3, code.z3_ast);
+                if !fragment.functions.contains(&function) {
+                    functions.insert(Z3_to_func_decl(z3, original.z3_ast), function);
+                }
+            } else if !fragment.string_constants.contains(&code.z3_ast) {
+                codes.insert(original.z3_ast, code.z3_ast);
+            }
+        }
         for &sort in &fragment.enums {
             if stopping() {
                 return Err(SmtError::ProgramStopped);
@@ -682,6 +689,8 @@ impl<'ctx> EnumLowering<'ctx> {
                         let (bv_domain, bv_range) = (encode_sort(domain), encode_sort(range));
                         if domain == bv_domain && range == bv_range {
                             node
+                        } else if let Some(&code) = codes.get(&node) {
+                            code
                         } else {
                             let bv_array = Z3_mk_array_sort(z3, bv_domain, bv_range);
                             fragment.fresh_const(z3, bv_array)?
@@ -735,8 +744,8 @@ impl<'ctx> EnumLowering<'ctx> {
                                 bases.extend([Z3_get_app_arg(z3, base, 1), Z3_get_app_arg(z3, base, 2)]);
                             } else if op == decl_kind::UNINTERPRETED {
                                 let index = witness_shadow::owned_ast(ctx, args[1]);
-                                let read =
-                                    witness_shadow::owned_ast(ctx, Z3_mk_select(z3, lowered.term(array), args[1]));
+                                let encoded_array = lowered.term(array);
+                                let read = witness_shadow::owned_ast(ctx, Z3_mk_select(z3, encoded_array, args[1]));
                                 if read.z3_ast != rewritten {
                                     if let Some(bound) = encoding.and_then(|e| e.bound.as_ref()) {
                                         lowered.bounds.push(read.mk_bvult(bound));
@@ -744,6 +753,8 @@ impl<'ctx> EnumLowering<'ctx> {
                                 }
                                 let reads = lowered.model.arrays.entry(array).or_insert_with(|| LoweredArrayReads {
                                     original: witness_shadow::owned_ast(ctx, array),
+                                    #[cfg(has_bitwuzla)]
+                                    encoded: witness_shadow::owned_ast(ctx, encoded_array),
                                     reads: Vec::new(),
                                 });
                                 reads.reads.push((index, read));
@@ -772,7 +783,30 @@ unsafe fn restore_enum_value(ctx: &Context, sort: Z3_sort, code: Z3_ast) -> Ast<
     witness_shadow::owned_ast(ctx, Z3_mk_app(z3, constructor, 0, ptr::null()))
 }
 
-impl LoweredEnumModel<'_> {
+impl<'ctx> LoweredEnumModel<'ctx> {
+    #[cfg(has_bitwuzla)]
+    fn codes(&self) -> Vec<(Ast<'ctx>, Ast<'ctx>)> {
+        let mut codes = self.constants.clone();
+        codes.extend(self.arrays.values().map(|array| (array.original.clone(), array.encoded.clone())));
+        // 每个函数只保活一对声明，不在前缀缓存中保留各次应用的实参。
+        let mut seen = ahash::AHashSet::new();
+        for (original, encoded) in &self.applications {
+            let ctx = original.ctx;
+            let z3 = ctx.z3_ctx;
+            unsafe {
+                let decl = |ast| Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, ast));
+                let function = decl(original.z3_ast);
+                if seen.insert(function) {
+                    codes.push((
+                        witness_shadow::owned_ast(ctx, Z3_func_decl_to_ast(z3, function)),
+                        witness_shadow::owned_ast(ctx, Z3_func_decl_to_ast(z3, decl(encoded.z3_ast))),
+                    ));
+                }
+            }
+        }
+        codes
+    }
+
     unsafe fn restore(&self, ctx: &Context, model: Z3_model) -> Result<(), ModelPreparationError> {
         let z3 = ctx.z3_ctx;
         for (original, encoded) in &self.constants {
@@ -795,7 +829,7 @@ impl LoweredEnumModel<'_> {
             sat::add_entry(z3, model, decl, &args, &value);
         }
         // Ackermann 化保持读的别名关系。以合法默认值和各已读单元构造原排序的数组解释。
-        for LoweredArrayReads { original, reads } in self.arrays.values() {
+        for LoweredArrayReads { original, reads, .. } in self.arrays.values() {
             if stopping() {
                 return Err(ModelPreparationError::Solver(SmtError::ProgramStopped));
             }
@@ -1144,7 +1178,7 @@ impl<'ctx> QuerySolver<'ctx> {
     #[cfg(has_bitwuzla)]
     pub(super) fn boolean_prefix(&self) -> Option<BooleanPrefix<'ctx>> {
         let session = self.lowering.as_ref().unwrap().incremental.as_ref().unwrap().cache.take()?;
-        Some(BooleanPrefix { session, codes: self.sat_model.as_ref().unwrap().enums.constants.clone() })
+        Some(BooleanPrefix { session, codes: self.sat_model.as_ref().unwrap().enums.codes() })
     }
 
     pub(super) fn check_lowered(
@@ -4559,6 +4593,38 @@ pub(super) mod tests {
                 query.record_result(&mut solver, &Sat).unwrap();
                 let actual = completed_model_ast(z3, solver.stashed_model.unwrap(), choice).unwrap();
                 assert_eq!(CStr::from_ptr(Z3_ast_to_string(z3, actual)), c"B");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(has_bitwuzla)]
+    fn enum_lowering_separates_new_array_and_function_inputs_from_previous_codes() {
+        if !backend_child(
+            "smt::query::tests::enum_lowering_separates_new_array_and_function_inputs_from_previous_codes",
+        ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+        {
+            return;
+        }
+        for formula in [
+            c"(declare-datatype E ((A) (B))) (declare-const a (Array E E)) (assert (= (select a A) B))",
+            c"(declare-datatype E ((A) (B))) (declare-fun f (E) E) (assert (= (f A) B))",
+        ] {
+            let ctx = Context::new(Config::new());
+            unsafe {
+                let root = parse_assertion(&ctx, formula);
+                let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                let first = EnumLowering::new(&ctx, &[root.z3_ast], &fragment, &[]).unwrap();
+                let codes = first.model.codes();
+                assert_eq!(codes.len(), 1);
+                // 新输入直接使用上轮编码声明，要求同一索引或实参上的结果相反。
+                let input = witness_shadow::owned_ast(&ctx, first.term(root.z3_ast)).mk_not();
+                let terms = [root.z3_ast, input.z3_ast];
+                let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
+                let next = EnumLowering::new(&ctx, &terms, &fragment, &codes).unwrap();
+                let solver = Solver::<B64>::new(&ctx);
+                let query = solver.query_from_assertions(&[next.term(root.z3_ast), next.term(input.z3_ast)]);
+                assert_eq!(Z3_solver_check(ctx.z3_ctx, query.z3_solver), Z3_L_TRUE);
             }
         }
     }
