@@ -2,6 +2,7 @@
 mod aligned;
 pub(super) use aligned::alignment;
 mod ffi;
+mod qfabv;
 mod replay;
 use self::ffi::*;
 use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
@@ -18,6 +19,9 @@ use z3_sys::*;
 
 #[cfg(test)]
 thread_local! {
+    static TEST_WAIT_FOR_Z3: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_RACE_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_Z3_RESULTS: std::cell::Cell<Vec<(Z3_lbool, bool)>> = const { std::cell::Cell::new(Vec::new()) };
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_ASSERTIONS: std::cell::Cell<(Z3_ast, usize)> = const { std::cell::Cell::new((ptr::null_mut(), 0)) };
     static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -98,6 +102,10 @@ impl Interrupt {
     }
 
     unsafe extern "C" fn terminate(state: *mut std::ffi::c_void) -> i32 {
+        #[cfg(test)]
+        if let Some(gate) = TEST_WAIT_FOR_Z3.take() {
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+        }
         let interrupt = &*state.cast::<Self>();
         let until = ptr::from_ref(&interrupt.until).cast_mut().cast();
         (sat::terminate(until) != 0 || interrupt.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)))
@@ -120,9 +128,11 @@ pub(super) unsafe fn check(
     solver: Z3_solver,
     assumptions: &[Z3_ast],
     until: Option<Instant>,
-    seed: Option<u32>,
+    complete: bool,
 ) -> Z3_lbool {
     let interrupt = Interrupt { until, cancel: EXACT_DONE.with_borrow(Clone::clone) };
+    // 外层整式仍在搜索时，当前线程上的检查均属于试探，不能反过来取消整式。
+    let complete = complete && interrupt.cancel.is_none();
     let z3 = query.ctx.z3_ctx;
     let assertions = sat::AstVector::retain(z3, Z3_solver_get_assertions(z3, solver));
     let roots = (0..Z3_ast_vector_size(z3, assertions.1))
@@ -130,19 +140,18 @@ pub(super) unsafe fn check(
         .chain(assumptions.iter().copied());
     if let Some(incremental) = &query.incremental {
         let stable = incremental.stable.iter().map(|term| term.z3_ast);
-        let Some((prefix, permanent)) =
-            Prefix::prepare(query, incremental.cache.take(), stable, &roots.collect::<Vec<_>>(), interrupt)
+        let roots = roots.collect::<Vec<_>>();
+        let Some((mut prefix, permanent)) = Prefix::prepare(query, incremental.cache.take(), stable, &roots, interrupt)
         else {
             return Z3_L_UNDEF;
         };
-        let result = bitwuzla_check_sat(prefix.session.solver);
-        let answer = finish(query, &prefix.session, result, &prefix.session.interrupt);
-        if answer != Z3_L_UNDEF {
+        let (answer, reusable) = qfabv::search(query, &mut prefix.session, complete, || roots);
+        if reusable && answer != Z3_L_UNDEF {
             incremental.cache.set(prefix.retract(permanent));
         }
         return answer;
     }
-    let mut session = Session::new(seed, interrupt);
+    let mut session = Session::new(query.seed, interrupt);
     if !session.assert_roots(z3, roots.clone()) {
         return Z3_L_UNDEF;
     }
@@ -151,13 +160,12 @@ pub(super) unsafe fn check(
         && session.translated.bounds.len() >= super::query::MIN_DAG_NODES
     {
         if let Some(permit) = super::query::HEAVY_QUERIES.try_acquire() {
-            let result = aligned::compete(query, &mut session, &roots.collect::<Vec<_>>());
+            let result = aligned::compete(query, &mut session, &roots.collect::<Vec<_>>(), complete);
             drop(permit);
             return result;
         }
     }
-    let result = bitwuzla_check_sat(session.solver);
-    finish(query, &session, result, &session.interrupt)
+    qfabv::search(query, &mut session, complete, || roots.collect()).0
 }
 
 pub(super) enum Outcome<T> {
@@ -210,7 +218,9 @@ pub(super) unsafe fn compete<'ctx, T>(
         }));
     #[cfg(test)]
     let mut start_search = TEST_START_SEARCH.take();
-    let (probe, (whole, result, finished)) = std::thread::scope(|scope| {
+    let (probe, (whole, result, finished), refuted) = std::thread::scope(|scope| {
+        let (finished, wait) = std::sync::mpsc::channel();
+        let started = Instant::now();
         let done = Arc::new(AtomicBool::new(false));
         let mut workers = Vec::new();
         #[cfg(test)]
@@ -224,6 +234,7 @@ pub(super) unsafe fn compete<'ctx, T>(
             signals[1 - blocked] = Some(notify);
         }
         for search in searches {
+            let notify_parent = finished.clone();
             let signal = done.clone();
             let stop_peer = cancel.clone();
             let interrupt_probe = z3_timeout::probe_interrupt();
@@ -260,6 +271,7 @@ pub(super) unsafe fn compete<'ctx, T>(
                     && !signal.swap(true, Ordering::AcqRel)
                 {
                     stop_peer.store(true, Ordering::Release);
+                    let _ = notify_parent.send(());
                     interrupt_probe();
                     #[cfg(test)]
                     if let Some(notify) = notify {
@@ -269,6 +281,7 @@ pub(super) unsafe fn compete<'ctx, T>(
                 (whole, result, finished)
             }));
         }
+        drop(finished);
         // 提前返回、异常展开和正常完成都必须在离开作用域之前撤销另一侧。
         struct Reset(Arc<AtomicBool>);
         impl Drop for Reset {
@@ -284,9 +297,14 @@ pub(super) unsafe fn compete<'ctx, T>(
         if let Some(release) = TEST_AFTER_PROBE.take() {
             release.send(()).unwrap();
         }
-        if !matches!(probe, Ok(None)) {
+        // 试探退出后才可复用原上下文。只翻译进入竞速前保留的整式，绝不复制试片。
+        let refuted = if matches!(probe, Ok(None)) {
+            let remaining = qfabv::DELAY.saturating_sub(started.elapsed());
+            qfabv::refute(query.ctx, || roots.clone(), Some(until), &reset.0, wait, remaining) == Some(Z3_L_FALSE)
+        } else {
             reset.0.store(true, Ordering::Relaxed);
-        }
+            false
+        };
         // 取消的会话可能先返回 UNKNOWN。只从实际得到结论的会话恢复模型。
         let winner = workers
             .into_iter()
@@ -301,7 +319,7 @@ pub(super) unsafe fn compete<'ctx, T>(
             })
             .min_by_key(|(_, result, finished)| (*result == BITWUZLA_UNKNOWN, *finished))
             .unwrap();
-        (probe, winner)
+        (probe, winner, refuted)
     });
     if program_control::stopping() {
         return Err(SmtError::ProgramStopped);
@@ -311,6 +329,10 @@ pub(super) unsafe fn compete<'ctx, T>(
         Ok(None) => (),
         Err(SmtError::Z3Timeout(_)) if finished < until && matches!(result, BITWUZLA_SAT | BITWUZLA_UNSAT) => (),
         Err(error) => return Err(error),
+    }
+    if refuted {
+        assert_ne!(result, BITWUZLA_SAT, "Bitwuzla 见证与 Z3 反证冲突");
+        return Ok(Outcome::Exact(if Instant::now() < until { Z3_L_FALSE } else { Z3_L_UNDEF }));
     }
     // 已经 join，撤销标记只用于中止未完成的搜索。
     let session = whole.as_ref().map_or(&prefix.session, |completed| &completed.0);

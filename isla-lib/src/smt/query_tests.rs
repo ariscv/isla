@@ -3979,6 +3979,41 @@ fn check_boolean_prefix_reuse(input: impl FnOnce(&mut Solver<B64>, EnumId, Sourc
 
 #[cfg(has_bitwuzla)]
 #[test]
+fn bitwuzla_qfabv_race_discards_interrupted_prefix() {
+    if !query::tests::backend_child("smt::query_tests::bitwuzla_qfabv_race_discards_interrupted_prefix")
+        || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+    {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let index = entry_xor(&mut solver, info);
+    let byte = |value| smtlib::bits64(value, 8);
+    let guard = (0..5).fold(entry_eq(index.clone(), byte(6)), |guard, _| large_active_guard(&mut solver, info, guard));
+    let remainder = Bvsrem(Box::new(index), Box::new(byte(10)));
+    solver.with_deferred_region_queries(|solver| {
+        let tx = solver.start_transaction_with_guard(Some(guard));
+        let goal = |n| entry_eq(remainder.clone(), byte(n));
+        assert_eq!(solver.check_sat_with_for_bool(&goal(4), info), Unsat);
+        assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![]);
+        assert!(solver.bitwuzla_boolean.is_some());
+        bitwuzla::TEST_RACE_NOW.set(true);
+        assert_eq!(solver.check_sat_with_for_bool(&goal(5), info), Unsat);
+        assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_FALSE, true)]);
+        assert!(solver.bitwuzla_boolean.is_none());
+        assert_eq!(bitwuzla::TEST_SESSIONS.get(), 1);
+        bitwuzla::TEST_RACE_NOW.set(true);
+        assert_eq!(solver.check_sat_with_for_bool(&goal(6), info), Sat);
+        assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_TRUE, false)]);
+        assert_eq!(bitwuzla::TEST_SESSIONS.get(), 2);
+        assert!(solver.bitwuzla_boolean.is_some());
+        solver.rollback_transaction(tx);
+    });
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
 fn bitwuzla_boolean_proofs_reuse_only_current_arm() {
     if !query::tests::backend_child("smt::query_tests::bitwuzla_boolean_proofs_reuse_only_current_arm")
         || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla

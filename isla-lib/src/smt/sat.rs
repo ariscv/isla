@@ -117,6 +117,15 @@ impl Drop for AstVector {
     }
 }
 
+// 保留断言顺序，单个根不再包一层 and。独立求解和超时快照共用相同的装配方式。
+pub(super) unsafe fn conjunction(ctx: Z3_context, terms: &[Z3_ast]) -> Z3_ast {
+    match terms {
+        [] => Z3_mk_true(ctx),
+        [root] => *root,
+        _ => Z3_mk_and(ctx, terms.len().try_into().expect("断言数超出 Z3 接口"), terms.as_ptr()),
+    }
+}
+
 /// 同一个函数声明只安装一个解释。未观察到的入参可取首个结果。
 pub(super) unsafe fn add_entry(
     z3: Z3_context,
@@ -317,13 +326,19 @@ impl<'ctx> Lowering<'ctx> {
         }
     }
 
-    pub(super) unsafe fn check(&self, solver: Z3_solver, assumptions: &[Z3_ast], until: Option<Instant>) -> Z3_lbool {
+    pub(super) unsafe fn check(
+        &self,
+        solver: Z3_solver,
+        assumptions: &[Z3_ast],
+        until: Option<Instant>,
+        complete: bool,
+    ) -> Z3_lbool {
         let ctx = self.ctx.z3_ctx;
         self.model.take();
         self.reason.set("unknown");
         #[cfg(has_bitwuzla)]
         if self.backend == Z3Backend::Bitwuzla {
-            return bitwuzla::check(self, solver, assumptions, until, self.seed);
+            return bitwuzla::check(self, solver, assumptions, until, complete);
         }
         let pipeline = self.pipeline.as_ref().expect("CNF 后端缺少预处理策略").1;
         let goal = Goal::retain(ctx, Z3_mk_goal(ctx, true, false, false));

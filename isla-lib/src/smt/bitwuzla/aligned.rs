@@ -106,7 +106,12 @@ unsafe fn prepare(ctx: &Context, exact: &Session, proof: &mut Session, roots: &[
     proof.assert_roots(z3, clauses.iter().map(|clause| clause.z3_ast).chain(roots.iter().copied()))
 }
 
-pub(super) unsafe fn compete(query: &sat::Lowering<'_>, exact: &mut Session, roots: &[Z3_ast]) -> Z3_lbool {
+pub(super) unsafe fn compete(
+    query: &sat::Lowering<'_>,
+    exact: &mut Session,
+    roots: &[Z3_ast],
+    complete: bool,
+) -> Z3_lbool {
     let until = exact.interrupt.until;
     let done = Arc::new(AtomicBool::new(false));
     let mut proof = Session::new(query.seed, Interrupt { until, cancel: Some(done.clone()) });
@@ -114,7 +119,7 @@ pub(super) unsafe fn compete(query: &sat::Lowering<'_>, exact: &mut Session, roo
         if exact.interrupt.stopped() {
             return Z3_L_UNDEF;
         }
-        return finish(query, exact, bitwuzla_check_sat(exact.solver), &exact.interrupt);
+        return qfabv::search(query, exact, complete, || roots.to_vec()).0;
     }
     exact.interrupt = Interrupt { until, cancel: Some(done.clone()) }.register(exact.solver);
     let search = Search(&mut proof.solver);
@@ -130,16 +135,16 @@ pub(super) unsafe fn compete(query: &sat::Lowering<'_>, exact: &mut Session, roo
             }
             result
         });
-        let result = bitwuzla_check_sat(exact.solver);
+        let result = qfabv::search(query, exact, complete, || roots.to_vec()).0;
         done.store(true, Ordering::Release);
         (result, worker.join().expect("对齐边界反证线程异常退出"))
     });
     let interrupt = Interrupt { until, cancel: None };
     if relaxed == BITWUZLA_UNSAT {
-        assert_ne!(result, BITWUZLA_SAT, "原式见证与对齐边界反证冲突");
+        assert_ne!(result, Z3_L_TRUE, "原式见证与对齐边界反证冲突");
         return finish(query, exact, BITWUZLA_UNSAT, &interrupt);
     }
-    finish(query, exact, result, &interrupt)
+    result
 }
 
 #[cfg(test)]
@@ -159,7 +164,7 @@ mod tests {
         let query = sat::Lowering::new(ctx, None, crate::smt::Z3Backend::Bitwuzla, None);
         let mut full = session();
         assert!(full.assert_roots(z3, [root.z3_ast].into_iter()));
-        let result = compete(&query, &mut full, &[root.z3_ast]);
+        let result = compete(&query, &mut full, &[root.z3_ast], true);
         if expected == BITWUZLA_SAT {
             assert_eq!(result, Z3_L_TRUE);
             let model = query.model.take().unwrap();
