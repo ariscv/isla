@@ -81,14 +81,30 @@ pub(super) unsafe fn refute(
     wait: mpsc::Receiver<()>,
     delay: Duration,
 ) -> Option<Z3_lbool> {
-    if until.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= delay)
-        || wait.recv_timeout(delay) != Err(RecvTimeoutError::Timeout)
-        || cancel.load(Ordering::Acquire)
-        || sat::interrupted(until)
-    {
+    if until.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= delay) {
         return None;
     }
-    let _permit = HEAVY_QUERIES.try_acquire()?;
+    let mut interval = delay;
+    let _permit = loop {
+        if wait.recv_timeout(interval) != Err(RecvTimeoutError::Timeout)
+            || cancel.load(Ordering::Acquire)
+            || sat::interrupted(until)
+        {
+            return None;
+        }
+        if let Some(permit) = HEAVY_QUERIES.try_acquire() {
+            break permit;
+        }
+        #[cfg(test)]
+        if let Some(waiting) = crate::smt::query::TEST_ADMISSION_WAITING.take() {
+            waiting.send(()).unwrap();
+        }
+        // 额度暂满时仍由原式完成通知唤醒，重试不得越过本次查询的截止时间。
+        interval = Duration::from_millis(100);
+        if let Some(end) = until {
+            interval = interval.min(end.saturating_duration_since(Instant::now()));
+        }
+    };
     let isolated = Context::new(Config::new());
     let ctx = isolated.z3_ctx;
     let canceled = || {
@@ -143,22 +159,20 @@ pub(super) unsafe fn refute(
     }
     // 保持原整式的合取和断言顺序，避免改变 QF_ABV 的预处理和搜索顺序。
     let formula = witness_shadow::owned_ast(&isolated, sat::conjunction(ctx, &args));
-    drop(copied);
     drop(args);
     if canceled() {
         return None;
     }
-    // QF_ABV 在 Z3 中使用 qfaufbv。把读写展开直接绑定到前置化简，避免修改进程全局配置。
-    let simplify = Pipeline::retain(ctx, Z3_mk_tactic(ctx, c"simplify".as_ptr()));
+    // Z3 按引用计数决定是否展开共享子式。让 copied 持有各节点直至检查结束，
+    // 并在 qfaufbv 内缓存重写结果。显式展开条件数组的读取，才能继续展开分支里的写入。
+    let solve = Pipeline::retain(ctx, Z3_mk_tactic(ctx, c"qfaufbv".as_ptr()));
     let params = Z3_mk_params(ctx);
     Z3_params_inc_ref(ctx, params);
-    for name in [c"blast_select_store", c"expand_select_ite", c"elim_and", c"local_ctx", c"pull_cheap_ite"] {
+    for name in [c"blast_select_store", c"expand_select_ite", c"cache_all"] {
         Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, name.as_ptr()), true);
     }
-    let simplify = Pipeline::retain(ctx, Z3_tactic_using_params(ctx, simplify.1, params));
+    let pipeline = Pipeline::retain(ctx, Z3_tactic_using_params(ctx, solve.1, params));
     Z3_params_dec_ref(ctx, params);
-    let solve = Pipeline::retain(ctx, Z3_mk_tactic(ctx, c"qfaufbv".as_ptr()));
-    let pipeline = Pipeline::retain(ctx, Z3_tactic_and_then(ctx, simplify.1, solve.1));
     let solver = Z3_mk_solver_from_tactic(ctx, pipeline.1);
     Z3_solver_inc_ref(ctx, solver);
     let solver = witness_shadow::LocalSolver { ctx: &isolated, solver };
