@@ -44,6 +44,19 @@ impl DrvFuzzMode {
             Self::Hybrid => "hybrid",
         }
     }
+
+    /// Combines native feedback novelty (`model_semantic` / `verilator_cov`) with DRVFuzz
+    /// state-transition novelty according to the active mode:
+    /// - `Off`: preserves native coverage untouched;
+    /// - `Only`: isolates admission/credit strictly to DRVFuzz transition novelty (no `verilator_cov` leakage);
+    /// - `Hybrid`: combines both native and DRVFuzz novelty.
+    pub fn combine_novelty(self, native_coverage: usize, drv_novel: usize) -> usize {
+        match self {
+            Self::Off => native_coverage,
+            Self::Only => drv_novel,
+            Self::Hybrid => native_coverage + drv_novel,
+        }
+    }
 }
 
 impl FromStr for DrvFuzzMode {
@@ -1165,5 +1178,16 @@ mod tests {
         assert!(!DrvFuzzMode::Off.is_enabled());
         assert!(DrvFuzzMode::Only.is_only());
         assert!(DrvFuzzMode::Hybrid.is_hybrid());
+    }
+
+    #[test]
+    fn drvfuzz_only_isolates_novelty_from_native_coverage() {
+        // Off preserves native coverage without DRVFuzz transitions
+        assert_eq!(DrvFuzzMode::Off.combine_novelty(5, 3), 5);
+        // Only isolates admission/credit strictly to DRVFuzz transitions (no verilator_cov leakage)
+        assert_eq!(DrvFuzzMode::Only.combine_novelty(5, 0), 0);
+        assert_eq!(DrvFuzzMode::Only.combine_novelty(5, 2), 2);
+        // Hybrid combines native and DRVFuzz novelty
+        assert_eq!(DrvFuzzMode::Hybrid.combine_novelty(5, 2), 7);
     }
 }

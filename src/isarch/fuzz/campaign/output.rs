@@ -460,7 +460,8 @@ impl<'a> CampaignOutput<'a> {
                         .map(|entry| &entry.sample);
                     crate::isarch::fuzz::drvfuzz::label_sample_sequence(&input.sample, parent_sample)
                 };
-                new_coverage += state.drvfuzz_transitions.record_states(&states);
+                let drv_novel = state.drvfuzz_transitions.record_states(&states);
+                new_coverage = options.drvfuzz_mode.combine_novelty(new_coverage, drv_novel);
             }
             #[cfg(feature = "fuzz-divefuzz")]
             let divefuzz_novel = if options.divefuzz_mode.is_enabled() && effective {
