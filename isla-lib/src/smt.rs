@@ -2641,6 +2641,8 @@ pub struct Solver<'ctx, B> {
     #[cfg(has_bitwuzla)]
     bitwuzla_prefix: Option<bitwuzla::Prefix<'ctx>>,
     #[cfg(has_bitwuzla)]
+    bitwuzla_boolean: Option<query::BooleanPrefix<'ctx>>,
+    #[cfg(has_bitwuzla)]
     bitwuzla_trial: Option<bitwuzla::Prefix<'ctx>>,
     region_query: Option<query::RegionQuery<'ctx>>,
     floating_point_seen: Cell<bool>,
@@ -3660,6 +3662,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 incremental_checks: false,
                 #[cfg(has_bitwuzla)]
                 bitwuzla_prefix: None,
+                #[cfg(has_bitwuzla)]
+                bitwuzla_boolean: None,
                 #[cfg(has_bitwuzla)]
                 bitwuzla_trial: None,
                 region_query: None,
@@ -4876,11 +4880,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return deferred();
         }
         // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
-        let finite_proof = |solver: &Self| {
-            if solver
-                .finite_domain_bool(exp)
-                .map_or_else(|| solver.finite_domain_predicate_impossible(exp), |truth| !truth)
-            {
+        let finite_proof = |solver: &Self, truth: Option<bool>| {
+            if truth.map_or_else(|| solver.finite_domain_predicate_impossible(exp), |truth| !truth) {
                 Unsat
             } else {
                 deferred()
@@ -4914,7 +4915,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
                 || !purpose.requests_snapshot(self, &original_target)
             {
-                return finite_proof(self);
+                return finite_proof(self, self.finite_domain_bool(exp));
             }
         }
         let mut ast = original_target.clone();
@@ -5145,6 +5146,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         let snapshot_requested = deferred_boolean || purpose.requests_snapshot(self, &ast);
         let flat_mode = purpose.flat_query_mode(self, snapshot_requested, &assumptions[..pending.len()]);
+        // 单个比较对象的有限域可以直接反证。不要为大目标展开多输入联合投影。
+        let boolean = matches!(flat_mode, Some(query::FlatQueryMode::BooleanProof));
+        let finite = if boolean { self.finite_domain_bool(exp) } else { None };
+        if finite == Some(false) {
+            self.record_check_result(&Unsat, self.z3_solver);
+            self.performance_info.assign_cost(exp);
+            return Unsat;
+        }
         let flat_query = if let Some(mode) = flat_mode {
             match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info, mode) {
                 Ok(Some(query::FlatQuery::ProvenUnsat)) => {
@@ -5166,7 +5175,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let flat = flat_query.is_some();
         // 延迟区域只提前执行可降低的整式，不在主求解器上发起增量检查。
         if deferred_boolean && !flat {
-            return finite_proof(self);
+            return finite_proof(self, finite);
         }
         let prefix_search = if fresh_prefix_solver {
             let deadline = z3_timeout::query_deadline();
@@ -5317,8 +5326,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             eprintln!("{point}");
         }
-        // 延迟布尔证明到达此处时已走完整降低查询，验真通过后才能复用见证。
-        let recorded = if deferred_boolean && result == Sat {
+        // 增量布尔查询必须核对完整前提和化简前的目标，验真通过后才能复用见证。
+        let recorded = if boolean && flat && result == Sat {
             query.record_complete_sat(self, &assumptions, &derived, unsimplified_target)
         } else {
             query.record_result(self, &result)
@@ -5351,6 +5360,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.literal = dedup::literal(exp);
         }
         self.performance_info.assign_cost(exp);
+        #[cfg(has_bitwuzla)]
+        if boolean && flat {
+            self.bitwuzla_boolean = query.boolean_prefix();
+        }
         drop(query);
         drop(prefix_search);
         result

@@ -187,7 +187,7 @@ impl QueryPurpose<'_> {
         snapshot_requested: bool,
         active_assumptions: &[Z3_ast],
     ) -> Option<FlatQueryMode> {
-        match self {
+        let mode = match self {
             Self::General | Self::BranchFeasibility => Some(FlatQueryMode::AllowSlices),
             Self::BooleanProof if snapshot_requested => Some(FlatQueryMode::AllowSlices),
             // 范围反例和入口分支的代价也来自已发布前缀和目标本身。由 flat_query 按完整 DAG
@@ -208,6 +208,12 @@ impl QueryPurpose<'_> {
                 Some(FlatQueryMode::Complete)
             }
             _ => None,
+        };
+        match (self, mode) {
+            (Self::BooleanProof, Some(_)) if SMT_CONFIG.get().unwrap().backend == Z3Backend::Bitwuzla => {
+                Some(FlatQueryMode::BooleanProof)
+            }
+            (_, mode) => mode,
         }
     }
 }
@@ -519,6 +525,12 @@ struct EnumEncoding<'ctx> {
     bound: Option<Ast<'ctx>>,
 }
 
+#[cfg(has_bitwuzla)]
+pub(super) struct BooleanPrefix<'ctx> {
+    session: bitwuzla::Prefix<'ctx>,
+    codes: Vec<(Ast<'ctx>, Ast<'ctx>)>,
+}
+
 #[derive(Default)]
 struct LoweredEnumModel<'ctx> {
     constants: Vec<(Ast<'ctx>, Ast<'ctx>)>,
@@ -548,11 +560,19 @@ impl<'ctx> EnumLowering<'ctx> {
         ctx: &'ctx Context,
         assertions: &[Z3_ast],
         fragment: &SatLoweringFragment<'_>,
+        previous: &[(Ast<'ctx>, Ast<'ctx>)],
     ) -> Result<Self, SmtError> {
         let mut lowered = Self::default();
         if fragment.enums.is_empty() && fragment.expanded_reads.is_empty() {
             return Ok(lowered);
         }
+        // 同一枚举常量沿用相同的位向量声明，才能命中包含它的已降低断言。
+        // 新查询若直接引用旧编码名，必须另取新鲜声明，避免把两个输入误并。
+        let codes: ahash::AHashMap<_, _> = previous
+            .iter()
+            .filter(|(_, code)| !fragment.string_constants.contains(&code.z3_ast))
+            .map(|(original, code)| (original.z3_ast, code.z3_ast))
+            .collect();
         lowered.terms.reserve(fragment.nodes);
         let z3 = ctx.z3_ctx;
         let mut encodings = ahash::AHashMap::new();
@@ -652,9 +672,10 @@ impl<'ctx> EnumLowering<'ctx> {
                         });
                         Z3_mk_app(z3, function, arity, args.as_ptr())
                     }
-                    decl_kind::UNINTERPRETED if encoding.is_some() => {
-                        fragment.fresh_const(z3, encoding.unwrap().bitvector_sort.z3_sort)?
-                    }
+                    decl_kind::UNINTERPRETED if encoding.is_some() => match codes.get(&node) {
+                        Some(&code) => code,
+                        None => fragment.fresh_const(z3, encoding.unwrap().bitvector_sort.z3_sort)?,
+                    },
                     decl_kind::UNINTERPRETED if rewrite::sort_kind_raw(z3, sort) == SortKind::Array as u32 => {
                         let domain = Z3_get_array_sort_domain(z3, sort);
                         let range = Z3_get_array_sort_range(z3, sort);
@@ -992,6 +1013,7 @@ pub(super) enum FlatQuery<'ctx> {
 }
 
 pub(super) enum FlatQueryMode {
+    BooleanProof,
     Complete,
     AllowSlices,
 }
@@ -1117,6 +1139,12 @@ impl<'ctx> QuerySolver<'ctx> {
             (solver, Some(sat::Lowering::new(ctx, pipeline, backend, seed)))
         };
         Self { ctx, z3_solver, independent: true, lowering, sat_model: None }
+    }
+
+    #[cfg(has_bitwuzla)]
+    pub(super) fn boolean_prefix(&self) -> Option<BooleanPrefix<'ctx>> {
+        let session = self.lowering.as_ref().unwrap().incremental.as_ref().unwrap().cache.take()?;
+        Some(BooleanPrefix { session, codes: self.sat_model.as_ref().unwrap().enums.constants.clone() })
     }
 
     pub(super) fn check_lowered(
@@ -1458,13 +1486,37 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let (lowering, sat_model) = {
             let _setup = WorkTimer::start(WorkKind::QuerySetup);
-            let mut lowering = unsafe { EnumLowering::new(self.ctx, &complete, &fragment)? };
+            #[cfg(has_bitwuzla)]
+            let previous = match (&mode, &self.bitwuzla_boolean) {
+                (FlatQueryMode::BooleanProof, Some(prefix)) => prefix.codes.as_slice(),
+                _ => &[],
+            };
+            #[cfg(not(has_bitwuzla))]
+            let previous = &[];
+            let mut lowering = unsafe { EnumLowering::new(self.ctx, &complete, &fragment, previous)? };
             let sat_model = SatLoweringModel {
                 enums: mem::take(&mut lowering.model),
                 array_indices: mem::take(&mut fragment.array_indices),
             };
             (lowering, sat_model)
         };
+
+        // 相邻布尔目标共享稳定前缀和可撤销的臂层。目标及推论仅在本次完整检查中生效。
+        #[cfg(has_bitwuzla)]
+        if matches!(mode, FlatQueryMode::BooleanProof) {
+            let _setup = WorkTimer::start(WorkKind::QuerySetup);
+            let mut query = unsafe { self.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
+            let (ordered, stable_len) = self.region_query_complete(assumptions, Some(path_len));
+            let path_end = ordered.len() - (assumptions.len() - path_len);
+            let lowered = |&term| unsafe { witness_shadow::owned_ast(self.ctx, lowering.term(term)) };
+            query.lowering.as_mut().unwrap().incremental = Some(bitwuzla::Incremental {
+                stable: ordered[..stable_len].iter().map(lowered).collect(),
+                guards: ordered[stable_len..path_end].iter().map(lowered).collect(),
+                cache: Cell::new(self.bitwuzla_boolean.take().map(|prefix| prefix.session)),
+            });
+            query.sat_model = Some(sat_model);
+            return Ok(Some(FlatQuery::Complete(query)));
+        }
 
         // Context 自带的预算优先。试片和完整检查使用同一个查询截止时间。
         if self.ctx.config.rlimit.is_none() && self.ctx.config.native_timeout.is_none() {
@@ -1582,14 +1634,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 }
                                 stable.push(unsafe { witness_shadow::owned_ast(solver.ctx, term) });
                             }
-                            query.lowering.as_mut().unwrap().trial =
-                                Some(bitwuzla::Trial { stable, cache: Cell::new(solver.bitwuzla_trial.take()) });
+                            query.lowering.as_mut().unwrap().incremental = Some(bitwuzla::Incremental {
+                                stable,
+                                guards: Vec::new(),
+                                cache: Cell::new(solver.bitwuzla_trial.take()),
+                            });
                         }
                         query
                     };
                     let verified = try_witness(solver, &query)?;
                     #[cfg(has_bitwuzla)]
-                    if let Some(trial) = query.lowering.as_ref().and_then(|lowering| lowering.trial.as_ref()) {
+                    if let Some(trial) = query.lowering.as_ref().and_then(|lowering| lowering.incremental.as_ref()) {
                         solver.bitwuzla_trial = trial.cache.take();
                     }
                     if verified {
@@ -1957,7 +2012,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if !fragment.expanded_reads.is_empty() && fragment.nodes < MIN_DAG_NODES {
                 return Ok(None);
             }
-            let lowering = EnumLowering::new(self.ctx, assertions, &fragment)?;
+            let lowering = EnumLowering::new(self.ctx, assertions, &fragment, &[])?;
             let mut query = self.build_sat_lowering_query(&fragment, &lowering, assertions, None)?;
             query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });
             Ok(Some(query))
@@ -2292,7 +2347,7 @@ pub(super) mod tests {
         unsafe {
             let fragment = sat_lowering_fragment(&ctx, &assertions, true).unwrap().unwrap();
             assert!(fragment.enums.is_empty());
-            let lowering = EnumLowering::new(&ctx, &assertions, &fragment).unwrap();
+            let lowering = EnumLowering::new(&ctx, &assertions, &fragment, &[]).unwrap();
             assert_eq!(lowering.term(formula.z3_ast), formula.z3_ast);
             assert!(lowering.bounds.is_empty());
             let query = QuerySolver::lowered(&ctx, fragment.ackermann_pairs, Z3Backend::Cadical, None);
@@ -2315,7 +2370,7 @@ pub(super) mod tests {
     unsafe fn lower_assertion<'ctx>(solver: &Solver<'ctx, B64>, assertion: &Ast<'ctx>) -> QuerySolver<'ctx> {
         let assertions = [assertion.z3_ast];
         let fragment = sat_lowering_fragment(solver.ctx, &assertions, true).unwrap().unwrap();
-        let lowering = EnumLowering::new(solver.ctx, &assertions, &fragment).unwrap();
+        let lowering = EnumLowering::new(solver.ctx, &assertions, &fragment, &[]).unwrap();
         let mut query = solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
         query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });
         query
@@ -2343,7 +2398,7 @@ pub(super) mod tests {
                 let fragment = fragment.unwrap();
                 assert_eq!(fragment.expanded_reads.len(), 0);
                 assert_eq!(fragment.array_indices.len(), 32);
-                let lowering = EnumLowering::new(&ctx, &[root.z3_ast], &fragment).unwrap();
+                let lowering = EnumLowering::new(&ctx, &[root.z3_ast], &fragment, &[]).unwrap();
                 assert_eq!(lowering.term(root.z3_ast), root.z3_ast);
             } else {
                 assert!(fragment.is_none());
@@ -2753,7 +2808,7 @@ pub(super) mod tests {
         unsafe {
             let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
             let exact = lower_assertion(&solver, &root);
-            let lowering = EnumLowering::new(&ctx, &terms, &fragment).unwrap();
+            let lowering = EnumLowering::new(&ctx, &terms, &fragment, &[]).unwrap();
             let witness = lower_assertion(&solver, &root);
             assert_eq!(witness.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
             let before = z3_timeout::path_smt_stats();
@@ -4509,6 +4564,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn enum_lowering_separates_a_new_input_from_the_previous_code() {
+        if !default_tactic_child("smt::query::tests::enum_lowering_separates_a_new_input_from_the_previous_code") {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let root = parse_assertion(&ctx, c"(declare-datatype E ((A) (B))) (declare-const x E) (assert (= x B))");
+            let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+            let first = EnumLowering::new(&ctx, &[root.z3_ast], &fragment, &[]).unwrap();
+            let codes = &first.model.constants;
+            assert_eq!(codes.len(), 1);
+            // 新输入恰好使用上一轮的编码名，且取值与 B 的编码相反。
+            let input = codes[0].1.mk_eq(&Ast::mk_bv_u64(&ctx, 1, 0));
+            let terms = [root.z3_ast, input.z3_ast];
+            let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
+            let next = EnumLowering::new(&ctx, &terms, &fragment, codes).unwrap();
+            let solver = Solver::<B64>::new(&ctx);
+            let query = solver.query_from_assertions(&[next.term(root.z3_ast), next.term(input.z3_ast)]);
+            assert_eq!(Z3_solver_check(ctx.z3_ctx, query.z3_solver), Z3_L_TRUE);
+        }
+    }
+
+    #[test]
     fn sat_lowering_avoids_fresh_names_already_in_the_formula() {
         if !default_tactic_child("smt::query::tests::sat_lowering_avoids_fresh_names_already_in_the_formula") {
             return;
@@ -4657,9 +4736,9 @@ pub(super) mod tests {
             let assertions = [formula.z3_ast];
             let fragment = sat_lowering_fragment(&ctx, &assertions, true).unwrap().unwrap();
             program_control::stop_after_checks(5, || {
-                assert!(matches!(EnumLowering::new(&ctx, &assertions, &fragment), Err(SmtError::ProgramStopped)));
+                assert!(matches!(EnumLowering::new(&ctx, &assertions, &fragment, &[]), Err(SmtError::ProgramStopped)));
             });
-            let lowering = EnumLowering::new(&ctx, &assertions, &fragment).unwrap();
+            let lowering = EnumLowering::new(&ctx, &assertions, &fragment, &[]).unwrap();
             assert_eq!(lowering.bounds.len(), 1);
             let (app, kind) = rewrite::application(z3, lowering.term(formula.z3_ast)).unwrap();
             assert_eq!(kind, decl_kind::EQ);
@@ -4708,7 +4787,7 @@ pub(super) mod tests {
                         let assertions = [formula.z3_ast];
                         unsafe {
                             let fragment = sat_lowering_fragment(&ctx, &assertions, true).unwrap().unwrap();
-                            let lowering = EnumLowering::new(&ctx, &assertions, &fragment).unwrap();
+                            let lowering = EnumLowering::new(&ctx, &assertions, &fragment, &[]).unwrap();
                             let mut query =
                                 solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
                             query.sat_model =

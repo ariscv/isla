@@ -69,11 +69,14 @@ pub(super) struct Prefix<'ctx> {
     roots: Vec<Ast<'ctx>>,
     seed: Option<u32>,
     retired: usize,
+    // 臂层保留进入时的根数量和翻译表。撤销时二者必须同步恢复。
+    arm: Option<(usize, Translation)>,
 }
 
-// 等值试片与整式各自保留一份会话，禁止将试取的相等关系带到整式或守卫证明。
-pub(super) struct Trial<'ctx> {
+// 布尔整式和等值试片各自保留会话，试取的相等关系不能带入整式。
+pub(super) struct Incremental<'ctx> {
     pub stable: Vec<Ast<'ctx>>,
+    pub guards: Vec<Ast<'ctx>>,
     pub cache: std::cell::Cell<Option<Prefix<'ctx>>>,
 }
 
@@ -124,17 +127,17 @@ pub(super) unsafe fn check(
     let roots = (0..Z3_ast_vector_size(z3, assertions.1))
         .map(|i| Z3_ast_vector_get(z3, assertions.1, i))
         .chain(assumptions.iter().copied());
-    if let Some(trial) = &query.trial {
-        let stable = trial.stable.iter().map(|term| term.z3_ast);
+    if let Some(incremental) = &query.incremental {
+        let stable = incremental.stable.iter().map(|term| term.z3_ast);
         let Some((prefix, permanent)) =
-            Prefix::prepare(query, trial.cache.take(), stable, &roots.collect::<Vec<_>>(), interrupt)
+            Prefix::prepare(query, incremental.cache.take(), stable, &roots.collect::<Vec<_>>(), interrupt)
         else {
             return Z3_L_UNDEF;
         };
         let result = bitwuzla_check_sat(prefix.session.solver);
         let answer = finish(query, &prefix.session, result, &prefix.session.interrupt);
         if answer != Z3_L_UNDEF {
-            trial.cache.set(prefix.retract(permanent));
+            incremental.cache.set(prefix.retract(permanent));
         }
         return answer;
     }
@@ -333,29 +336,62 @@ impl<'ctx> Prefix<'ctx> {
         };
         let current: ahash::AHashSet<_> = roots.iter().copied().collect();
         base.retain(|term| current.contains(term));
-        let mut prefix = match cache
-            .filter(|old| old.seed == query.seed && old.roots.iter().all(|term| base.contains(&term.z3_ast)))
-        {
+        let mut guards = ahash::AHashSet::new();
+        if let Some(incremental) = &query.incremental {
+            let lowered = query.ctx.lowered_terms.borrow();
+            for guard in &incremental.guards {
+                let term = lowered.submitted(guard.z3_ast);
+                if current.contains(&term) && !base.contains(&term) {
+                    guards.insert(term);
+                }
+            }
+        }
+        let mut prefix = match cache.filter(|old| {
+            let inherited = old.arm.as_ref().map_or(old.roots.len(), |(len, _)| *len);
+            old.seed == query.seed && old.roots[..inherited].iter().all(|term| base.contains(&term.z3_ast))
+        }) {
             Some(mut old) => {
                 old.session.interrupt = interrupt.register(old.session.solver);
                 old
             }
             None => {
                 let mut session = Session::new(query.seed, interrupt);
-                // 试片不会启动整式竞速，不必记录重放数据。
-                if query.trial.is_none() {
+                // 只有并行整式需要额外记录重放数据。
+                if query.incremental.is_none() {
                     session.replay = Some(Box::default());
                 }
-                Prefix { session, roots: Vec::new(), seed: query.seed, retired: 0 }
+                Prefix { session, roots: Vec::new(), seed: query.seed, retired: 0, arm: None }
             }
         };
         let session = &mut prefix.session;
+        // 相邻目标仍携带全部臂条件时保留该层，否则先撤销旧臂，再安装本次前提。
+        if prefix.arm.as_ref().is_some_and(|(len, _)| {
+            prefix.roots[*len..].iter().any(|term| !guards.contains(&term.z3_ast) && !base.contains(&term.z3_ast))
+        }) {
+            let (len, parent) = prefix.arm.take().unwrap();
+            bitwuzla_pop(session.solver, 1);
+            prefix.retired += session.translated.terms.len() - parent.terms.len();
+            session.translated = parent;
+            prefix.roots.truncate(len);
+        }
         let known: ahash::AHashSet<_> = prefix.roots.iter().map(|term| term.z3_ast).collect();
         let added = roots.iter().copied().filter(|term| base.contains(term) && !known.contains(term));
         if !session.assert_roots(z3, added.clone()) {
             return None;
         }
         prefix.roots.extend(added.map(|term| witness_shadow::owned_ast(query.ctx, term)));
+        if !guards.is_empty() {
+            if prefix.arm.is_none() {
+                prefix.arm = Some((prefix.roots.len(), session.translated.clone()));
+                bitwuzla_push(session.solver, 1);
+            }
+            let added = roots.iter().copied().filter(|term| guards.contains(term) && !known.contains(term));
+            if !session.assert_roots(z3, added.clone()) {
+                return None;
+            }
+            prefix.roots.extend(added.map(|term| witness_shadow::owned_ast(query.ctx, term)));
+            base.extend(guards);
+        }
         let permanent = session.translated.clone();
         bitwuzla_push(session.solver, 1);
         if !session.assert_roots(z3, roots.iter().copied().filter(|term| !base.contains(term))) {
