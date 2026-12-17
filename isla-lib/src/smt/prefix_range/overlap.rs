@@ -2,7 +2,7 @@
 use super::super::arithmetic::zero_remainder_operands;
 use super::super::witness_shadow::owned_ast;
 use super::*;
-use crate::smt::rewrite::{bitvector_numeral_u128, is_bitvector_numeral};
+use crate::smt::rewrite::{bitvector_numeral_u128, is_bitvector_numeral, is_zero, literal_power};
 use ahash::AHashSet;
 use num_bigint::BigUint;
 
@@ -224,11 +224,6 @@ unsafe fn zero_base(ctx: Z3_context, mut node: Z3_ast) -> Z3_ast {
     node
 }
 
-unsafe fn is_zero(ctx: Z3_context, ast: Z3_ast) -> bool {
-    let mut number = 0;
-    is_bitvector_numeral(ctx, ast) && Z3_get_numeral_uint64(ctx, ast, &mut number) && number == 0
-}
-
 /// 去掉不影响所需低位的包装。
 unsafe fn low_base(ctx: Z3_context, mut node: Z3_ast, bits: u32) -> Z3_ast {
     while let Some((app, op)) = application(ctx, node) {
@@ -250,26 +245,6 @@ unsafe fn low_base(ctx: Z3_context, mut node: Z3_ast, bits: u32) -> Z3_ast {
         node = inner;
     }
     node
-}
-
-unsafe fn literal_power(ctx: Z3_context, node: Z3_ast) -> Option<u32> {
-    if stopping() || !is_bitvector_numeral(ctx, node) {
-        return None;
-    }
-    let mut number = 0u64;
-    if Z3_get_numeral_uint64(ctx, node, &mut number) {
-        return number.is_power_of_two().then(|| number.trailing_zeros());
-    }
-    if stopping() {
-        return None;
-    }
-    let text = rewrite::Z3_get_numeral_binary_string(ctx, node);
-    if stopping() {
-        return None;
-    }
-    let binary = CStr::from_ptr(text).to_bytes();
-    let power = binary[0] == b'1' && binary[1..].iter().all(|&bit| !stopping() && bit == b'0');
-    (power && !stopping()).then(|| u32::try_from(binary.len() - 1).unwrap())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

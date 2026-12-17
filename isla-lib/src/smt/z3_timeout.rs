@@ -36,6 +36,7 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static TEST_OPTIONAL_BOOL_PROOF_BUDGET: Cell<Duration> = const { Cell::new(OPTIONAL_BOOL_PROOF_BUDGET) };
     pub(super) static TEST_WAIT_FOR_WATCHDOG: Cell<bool> = const { Cell::new(false) };
     pub(super) static TEST_ON_ARM: Cell<Option<std::sync::mpsc::Sender<()>>> = const { Cell::new(None) };
     pub(super) static TEST_AFTER_WATCHDOG: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
@@ -63,7 +64,7 @@ pub(super) enum Z3TimeoutError {
     Interrupted(Duration),
 }
 
-struct Z3InterruptHandle {
+pub(super) struct Z3InterruptHandle {
     context: Z3_context,
     interrupted: bool,
 }
@@ -72,11 +73,11 @@ unsafe impl Send for Z3InterruptHandle {}
 unsafe impl Sync for Z3InterruptHandle {}
 
 impl Z3InterruptHandle {
-    fn from_context(context: Z3_context) -> Self {
+    pub(super) fn from_context(context: Z3_context) -> Self {
         Z3InterruptHandle { context, interrupted: false }
     }
 
-    fn interrupt(&self) {
+    pub(super) fn interrupt(&self) {
         unsafe { Z3_interrupt(self.context) }
     }
 }
@@ -344,6 +345,11 @@ pub(super) fn record_path_smt_call(operation: SmtOperation, source_loc: SourceLo
     }
 }
 
+/// 准备或收尾时到期，原生调用次数与耗时仍只由 timed_call 记录。
+pub(super) fn record_logical_timeout(wall: Duration) {
+    PATH_SMT_STATS.with_borrow_mut(|stats| stats.record_timeout(wall));
+}
+
 /// 清空当前线程的路径级 SMT 统计。
 pub fn reset_path_smt_stats() {
     PATH_SMT_STATS.with(|stats| *stats.borrow_mut() = SmtCallStats::empty())
@@ -461,18 +467,28 @@ pub(super) fn timeout_error(
     }
 }
 
+const OPTIONAL_BOOL_PROOF_BUDGET: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy)]
 pub(super) struct QueryDeadline {
     pub(super) started: Instant,
     pub(super) until: Instant,
     pub(super) limit: Duration,
     source: SourceLoc,
+    optional_bool: bool,
 }
 
 impl QueryDeadline {
     pub(super) fn new(started: Instant, limit: Duration, source: SourceLoc) -> Self {
         let until = started.checked_add(limit).expect("SMT 查询截止时间溢出");
-        Self { started, until, limit, source }
+        Self { started, until, limit, source, optional_bool: false }
+    }
+
+    pub(super) fn deferred(self) -> Option<SmtError> {
+        self.optional_bool.then(|| SmtError::DeferredQuery {
+            source_loc: self.source,
+            purpose: super::query::QueryPurpose::BooleanProof.label(),
+        })
     }
 }
 
@@ -484,6 +500,10 @@ thread_local! {
 
 pub(super) fn query_deadline() -> Option<QueryDeadline> {
     QUERY_DEADLINE.get()
+}
+
+pub(super) fn expired_bool_proof() -> Option<SmtError> {
+    query_deadline().filter(|d| d.optional_bool && Instant::now() >= d.until).and_then(QueryDeadline::deferred)
 }
 
 // 只在当前线程的分区试探内生效。整式仍使用原截止时间。
@@ -530,6 +550,9 @@ impl Drop for ProbeBudget {
 }
 
 pub(super) fn continue_probe() -> Result<bool, SmtError> {
+    if let Some(error) = expired_bool_proof() {
+        return Err(error);
+    }
     continue_probe_at(Instant::now)
 }
 
@@ -560,6 +583,36 @@ pub(super) fn substitution_stopped() -> bool {
 
 pub(super) fn verification_error() -> Option<SmtError> {
     VERIFICATION_ERROR.with_borrow(Clone::clone)
+}
+
+// 仅在准备执行可选反证时压入子时限。已有见证的快速求值仍沿用外层配置。
+pub(super) struct OptionalBoolProof {
+    outer: Option<QueryDeadline>,
+    verification: Option<SmtError>,
+}
+
+impl OptionalBoolProof {
+    pub(super) fn start(source: SourceLoc) -> Option<Self> {
+        #[cfg(test)]
+        let budget = TEST_OPTIONAL_BOOL_PROOF_BUDGET.get();
+        #[cfg(not(test))]
+        let budget = OPTIONAL_BOOL_PROOF_BUDGET;
+        let mut deadline = QueryDeadline::new(Instant::now(), budget, source);
+        let outer = query_deadline();
+        if outer.is_some_and(|outer| outer.until <= deadline.until) {
+            return None;
+        }
+        deadline.optional_bool = true;
+        QUERY_DEADLINE.set(Some(deadline));
+        Some(Self { outer, verification: VERIFICATION_ERROR.take() })
+    }
+}
+
+impl Drop for OptionalBoolProof {
+    fn drop(&mut self) {
+        QUERY_DEADLINE.set(self.outer);
+        VERIFICATION_ERROR.set(self.verification.take());
+    }
 }
 
 pub(super) fn with_query_deadline<T>(deadline: QueryDeadline, query: impl FnOnce() -> T) -> T {
@@ -642,7 +695,8 @@ fn timed_call<T>(
     };
     let elapsed = started.elapsed();
     account.finish_query(started, elapsed, operation, source, formula_size);
-    record_path_smt_call(operation, source, elapsed, matches!(result, Err(Z3TimeoutError::Interrupted(_))));
+    let timed_out = matches!(result, Err(Z3TimeoutError::Interrupted(_))) && !deadline.is_some_and(|d| d.optional_bool);
+    record_path_smt_call(operation, source, elapsed, timed_out);
     #[cfg(feature = "smtperf")]
     record_solve_result(operation, elapsed, &result);
     (result, elapsed)
@@ -664,6 +718,7 @@ fn checked_solver_call(
     assumptions: &[Z3_ast],
     deadline: Option<QueryDeadline>,
     lowering: Option<&super::sat::Lowering>,
+    complete: bool,
 ) -> (Result<Z3_lbool, Z3TimeoutError>, Duration) {
     let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
     let started = Instant::now();
@@ -694,7 +749,7 @@ fn checked_solver_call(
         || {
             count_native_check();
             match lowering {
-                Some(query) => unsafe { query.check(solver, assumptions, effective.map(|d| d.until)) },
+                Some(query) => unsafe { query.check(solver, assumptions, effective.map(|d| d.until), complete) },
                 None => solver_check(context, solver, assumptions, count),
             }
         },
@@ -745,10 +800,11 @@ pub(super) fn check_and_report(
     if let Some(result) = test_solver_result(operation, context, solver, assumptions.len()) {
         return Ok(result);
     }
-    let (result, elapsed) = checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering);
+    let (result, elapsed) =
+        checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering, true);
     #[cfg(feature = "smt-thread-interrupt")]
     if let Err(Z3TimeoutError::Interrupted(limit)) = result {
-        if verification_error().is_none() {
+        if !deadline.is_some_and(|d| d.optional_bool) && verification_error().is_none() {
             let wall = deadline.map_or(elapsed, |deadline| deadline.started.elapsed());
             super::timeout_report::report_timeout(operation, source, limit, wall, || {
                 let text = unsafe { super::dump::native_solver_smt2(context, solver, assumptions) };
@@ -811,6 +867,9 @@ pub(super) fn preprocess<T>(
         Ok(result) => Ok(result.flatten()),
         Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
         Err(Z3TimeoutError::Interrupted(limit)) => {
+            if let Some(error) = deadline.deferred() {
+                return Err(error);
+            }
             #[cfg(feature = "smt-thread-interrupt")]
             unsafe {
                 let wall = deadline.started.elapsed();
@@ -844,7 +903,8 @@ pub(super) fn check_probe(
         return Ok(result);
     }
     let deadline = query_deadline();
-    let (result, elapsed) = checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering);
+    let (result, elapsed) =
+        checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering, false);
     result.map_err(|error| probe_error(operation, source, context, solver, assumptions, elapsed, error))
 }
 
@@ -860,6 +920,9 @@ pub(super) fn probe_error(
     match error {
         Z3TimeoutError::ProgramStopped => SmtError::ProgramStopped,
         Z3TimeoutError::Interrupted(limit) => {
+            if let Some(error) = query_deadline().and_then(QueryDeadline::deferred) {
+                return error;
+            }
             #[cfg(feature = "smt-thread-interrupt")]
             {
                 let wall = query_deadline().map_or(elapsed, |deadline| deadline.started.elapsed());
@@ -1032,6 +1095,10 @@ pub(super) unsafe fn verify_model_eval(
         Ok(evaluated) => Ok(evaluated.flatten()),
         Err(Z3TimeoutError::ProgramStopped) => Err(SmtError::ProgramStopped),
         Err(Z3TimeoutError::Interrupted(limit)) => {
+            if let Some(error) = deadline.deferred() {
+                VERIFICATION_ERROR.set(Some(error.clone()));
+                return Err(error);
+            }
             #[cfg(feature = "smt-thread-interrupt")]
             {
                 let wall = deadline.started.elapsed();

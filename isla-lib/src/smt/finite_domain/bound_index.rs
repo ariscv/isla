@@ -373,6 +373,9 @@ impl BoundIndex {
             let source = fingerprint(resolve(source, prefix));
             if let Some(ranges) = self.mask_ranges.get(&source) {
                 for &(a, b) in ranges {
+                    if bool_expired() {
+                        return None;
+                    }
                     if a <= *low && *high <= b {
                         append(&self.by_term[&Term::Masked { source, low: a, high: b }]);
                     }
@@ -383,6 +386,9 @@ impl BoundIndex {
         positions.dedup();
         let mut result = None;
         for i in positions.into_iter().rev().chain((start..self.check_before).rev()) {
+            if bool_expired() {
+                return None;
+            }
             let exp = prefix.ordinary_assertion(i);
             result = intersect(result, bound(exp, subject, prefix, false, memo));
             if result.as_ref().is_some_and(Vec::is_empty) {

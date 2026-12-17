@@ -34,8 +34,24 @@ pmp_address_bits = 46
 vlen_bits = 128
 # Smdbltrp 在陷入 M 态时置 mstatus.MDT[42]。
 m_trap_mstatus_set_mask = "0x0000040000000000"
-max_cycles = 100000
+max_cycles = 25000
 timeout_seconds = 120
+# rv64d-dedup.ir 中以下 Zvk / BF16 扩展的 hartSupports 已在 Sail 编译期折叠为布尔常量，
+# 通过此处在 hartSupports 入口关闭（与香山 MinimalConfig 及 NEMU 实际支持对齐，避免无效路径求解超时）。
+disabled_extensions = [
+    "Zfbfmin",
+    "Zvfbfmin",
+    "Zvfbfwma",
+    "Zvbb",
+    "Zvbc",
+    "Zvkb",
+    "Zvkg",
+    "Zvkned",
+    "Zvknha",
+    "Zvknhb",
+    "Zvksed",
+    "Zvksh",
+]
 
 [platform.harness.csr_init]
 # 被测指令访问 misa 时要求与平台的硬连线值一致（香山实机 emu 与 NEMU 均置 H 位 bit 7）。

@@ -154,6 +154,16 @@ pub(super) enum QueryPurpose<'a> {
 }
 
 impl QueryPurpose<'_> {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::General | Self::EntryBranchFeasibility(_) | Self::PrefixGroupFeasibility => "general",
+            Self::ExitObligationGroup => "exit_obligations",
+            Self::RangeProof => "range_proof",
+            Self::BooleanProof => "boolean_proof",
+            Self::BranchFeasibility => "branch_feasibility",
+        }
+    }
+
     pub(super) fn requests_snapshot<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
         match self {
             Self::General
@@ -177,7 +187,7 @@ impl QueryPurpose<'_> {
         snapshot_requested: bool,
         active_assumptions: &[Z3_ast],
     ) -> Option<FlatQueryMode> {
-        match self {
+        let mode = match self {
             Self::General | Self::BranchFeasibility => Some(FlatQueryMode::AllowSlices),
             Self::BooleanProof if snapshot_requested => Some(FlatQueryMode::AllowSlices),
             // 范围反例和入口分支的代价也来自已发布前缀和目标本身。由 flat_query 按完整 DAG
@@ -198,6 +208,12 @@ impl QueryPurpose<'_> {
                 Some(FlatQueryMode::Complete)
             }
             _ => None,
+        };
+        match (self, mode) {
+            (Self::BooleanProof, Some(_)) if SMT_CONFIG.get().unwrap().backend == Z3Backend::Bitwuzla => {
+                Some(FlatQueryMode::BooleanProof)
+            }
+            (_, mode) => mode,
         }
     }
 }
@@ -320,6 +336,9 @@ unsafe fn sat_lowering_fragment<'ctx>(
     let has_string_name =
         |app| Z3_get_symbol_kind(ctx, Z3_get_decl_name(ctx, Z3_get_app_decl(ctx, app))) == SymbolKind::String;
     while let Some(node) = pending.pop() {
+        if let Some(error) = z3_timeout::expired_bool_proof() {
+            return Err(error);
+        }
         if stopping() {
             return Err(SmtError::ProgramStopped);
         }
@@ -509,6 +528,12 @@ struct EnumEncoding<'ctx> {
     bound: Option<Ast<'ctx>>,
 }
 
+#[cfg(has_bitwuzla)]
+pub(super) struct BooleanPrefix<'ctx> {
+    session: bitwuzla::Prefix<'ctx>,
+    codes: Vec<(Ast<'ctx>, Ast<'ctx>)>,
+}
+
 #[derive(Default)]
 struct LoweredEnumModel<'ctx> {
     constants: Vec<(Ast<'ctx>, Ast<'ctx>)>,
@@ -518,6 +543,8 @@ struct LoweredEnumModel<'ctx> {
 
 struct LoweredArrayReads<'ctx> {
     original: Ast<'ctx>,
+    #[cfg(has_bitwuzla)]
+    encoded: Ast<'ctx>,
     reads: Vec<(Ast<'ctx>, Ast<'ctx>)>,
 }
 
@@ -538,6 +565,7 @@ impl<'ctx> EnumLowering<'ctx> {
         ctx: &'ctx Context,
         assertions: &[Z3_ast],
         fragment: &SatLoweringFragment<'_>,
+        previous: &[(Ast<'ctx>, Ast<'ctx>)],
     ) -> Result<Self, SmtError> {
         let mut lowered = Self::default();
         if fragment.enums.is_empty() && fragment.expanded_reads.is_empty() {
@@ -548,6 +576,18 @@ impl<'ctx> EnumLowering<'ctx> {
         let mut encodings = ahash::AHashMap::new();
         let mut members = ahash::AHashMap::new();
         let mut functions = ahash::AHashMap::new();
+        // 标量和自由数组按零元应用匹配，函数按声明匹配。当前公式直接引用的旧编码是独立输入。
+        let mut codes = ahash::AHashMap::new();
+        for (original, code) in previous {
+            if Z3_get_ast_kind(z3, original.z3_ast) == AstKind::FuncDecl {
+                let function = Z3_to_func_decl(z3, code.z3_ast);
+                if !fragment.functions.contains(&function) {
+                    functions.insert(Z3_to_func_decl(z3, original.z3_ast), function);
+                }
+            } else if !fragment.string_constants.contains(&code.z3_ast) {
+                codes.insert(original.z3_ast, code.z3_ast);
+            }
+        }
         for &sort in &fragment.enums {
             if stopping() {
                 return Err(SmtError::ProgramStopped);
@@ -572,6 +612,9 @@ impl<'ctx> EnumLowering<'ctx> {
         for &root in assertions {
             pending.push((root, false));
             while let Some((node, ready)) = pending.pop() {
+                if let Some(error) = z3_timeout::expired_bool_proof() {
+                    return Err(error);
+                }
                 if stopping() {
                     return Err(SmtError::ProgramStopped);
                 }
@@ -642,15 +685,18 @@ impl<'ctx> EnumLowering<'ctx> {
                         });
                         Z3_mk_app(z3, function, arity, args.as_ptr())
                     }
-                    decl_kind::UNINTERPRETED if encoding.is_some() => {
-                        fragment.fresh_const(z3, encoding.unwrap().bitvector_sort.z3_sort)?
-                    }
+                    decl_kind::UNINTERPRETED if encoding.is_some() => match codes.get(&node) {
+                        Some(&code) => code,
+                        None => fragment.fresh_const(z3, encoding.unwrap().bitvector_sort.z3_sort)?,
+                    },
                     decl_kind::UNINTERPRETED if rewrite::sort_kind_raw(z3, sort) == SortKind::Array as u32 => {
                         let domain = Z3_get_array_sort_domain(z3, sort);
                         let range = Z3_get_array_sort_range(z3, sort);
                         let (bv_domain, bv_range) = (encode_sort(domain), encode_sort(range));
                         if domain == bv_domain && range == bv_range {
                             node
+                        } else if let Some(&code) = codes.get(&node) {
+                            code
                         } else {
                             let bv_array = Z3_mk_array_sort(z3, bv_domain, bv_range);
                             fragment.fresh_const(z3, bv_array)?
@@ -704,8 +750,8 @@ impl<'ctx> EnumLowering<'ctx> {
                                 bases.extend([Z3_get_app_arg(z3, base, 1), Z3_get_app_arg(z3, base, 2)]);
                             } else if op == decl_kind::UNINTERPRETED {
                                 let index = witness_shadow::owned_ast(ctx, args[1]);
-                                let read =
-                                    witness_shadow::owned_ast(ctx, Z3_mk_select(z3, lowered.term(array), args[1]));
+                                let encoded_array = lowered.term(array);
+                                let read = witness_shadow::owned_ast(ctx, Z3_mk_select(z3, encoded_array, args[1]));
                                 if read.z3_ast != rewritten {
                                     if let Some(bound) = encoding.and_then(|e| e.bound.as_ref()) {
                                         lowered.bounds.push(read.mk_bvult(bound));
@@ -713,6 +759,8 @@ impl<'ctx> EnumLowering<'ctx> {
                                 }
                                 let reads = lowered.model.arrays.entry(array).or_insert_with(|| LoweredArrayReads {
                                     original: witness_shadow::owned_ast(ctx, array),
+                                    #[cfg(has_bitwuzla)]
+                                    encoded: witness_shadow::owned_ast(ctx, encoded_array),
                                     reads: Vec::new(),
                                 });
                                 reads.reads.push((index, read));
@@ -741,7 +789,30 @@ unsafe fn restore_enum_value(ctx: &Context, sort: Z3_sort, code: Z3_ast) -> Ast<
     witness_shadow::owned_ast(ctx, Z3_mk_app(z3, constructor, 0, ptr::null()))
 }
 
-impl LoweredEnumModel<'_> {
+impl<'ctx> LoweredEnumModel<'ctx> {
+    #[cfg(has_bitwuzla)]
+    fn codes(&self) -> Vec<(Ast<'ctx>, Ast<'ctx>)> {
+        let mut codes = self.constants.clone();
+        codes.extend(self.arrays.values().map(|array| (array.original.clone(), array.encoded.clone())));
+        // 每个函数只保活一对声明，不在前缀缓存中保留各次应用的实参。
+        let mut seen = ahash::AHashSet::new();
+        for (original, encoded) in &self.applications {
+            let ctx = original.ctx;
+            let z3 = ctx.z3_ctx;
+            unsafe {
+                let decl = |ast| Z3_get_app_decl(z3, rewrite::ast_as_app_unchecked(z3, ast));
+                let function = decl(original.z3_ast);
+                if seen.insert(function) {
+                    codes.push((
+                        witness_shadow::owned_ast(ctx, Z3_func_decl_to_ast(z3, function)),
+                        witness_shadow::owned_ast(ctx, Z3_func_decl_to_ast(z3, decl(encoded.z3_ast))),
+                    ));
+                }
+            }
+        }
+        codes
+    }
+
     unsafe fn restore(&self, ctx: &Context, model: Z3_model) -> Result<(), ModelPreparationError> {
         let z3 = ctx.z3_ctx;
         for (original, encoded) in &self.constants {
@@ -764,7 +835,7 @@ impl LoweredEnumModel<'_> {
             sat::add_entry(z3, model, decl, &args, &value);
         }
         // Ackermann 化保持读的别名关系。以合法默认值和各已读单元构造原排序的数组解释。
-        for LoweredArrayReads { original, reads } in self.arrays.values() {
+        for LoweredArrayReads { original, reads, .. } in self.arrays.values() {
             if stopping() {
                 return Err(ModelPreparationError::Solver(SmtError::ProgramStopped));
             }
@@ -807,6 +878,33 @@ impl SatLoweringModel<'_> {
             Err(ModelPreparationError::ProbeCanceled) => Ok(false),
             Err(ModelPreparationError::Solver(error)) => Err(error),
         }
+    }
+
+    fn record_verified_sat<B: BV>(
+        &self,
+        solver: &mut Solver<B>,
+        query: &QuerySolver,
+        complete: &[Z3_ast],
+        original_target: Option<&Ast>,
+    ) -> Result<bool, SmtError> {
+        solver.record_check_result_with(
+            &Sat,
+            || query.model(),
+            |model| {
+                if !unsafe { self.prepare(query.ctx, model)? } {
+                    return Ok(false);
+                }
+                let verified = witness_shadow::verify_complete_query(query.ctx, model, complete, original_target);
+                if stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                if let Some(error) = z3_timeout::verification_error() {
+                    return Err(error);
+                }
+                // 复制模型也可能因子时限到期而中止，不能将中止当作验真失败。
+                Ok(z3_timeout::continue_probe()? && verified)
+            },
+        )
     }
 }
 
@@ -913,7 +1011,7 @@ impl<'ctx> RegionQuery<'ctx> {
                     Z3_mk_and(ctx.z3_ctx, base.len().try_into().expect("基础断言数超出Z3接口"), base.as_ptr()),
                 );
                 if !rewrite::narrow::assert_all(ctx, z3_solver, &[conjunction.z3_ast]) {
-                    return Err(SmtError::ProgramStopped);
+                    return Err(z3_timeout::expired_bool_proof().unwrap_or(SmtError::ProgramStopped));
                 }
             }
             for &ast in base {
@@ -956,6 +1054,7 @@ pub(super) enum FlatQuery<'ctx> {
 }
 
 pub(super) enum FlatQueryMode {
+    BooleanProof,
     Complete,
     AllowSlices,
 }
@@ -1083,6 +1182,12 @@ impl<'ctx> QuerySolver<'ctx> {
         Self { ctx, z3_solver, independent: true, lowering, sat_model: None }
     }
 
+    #[cfg(has_bitwuzla)]
+    pub(super) fn boolean_prefix(&self) -> Option<BooleanPrefix<'ctx>> {
+        let session = self.lowering.as_ref().unwrap().incremental.as_ref().unwrap().cache.take()?;
+        Some(BooleanPrefix { session, codes: self.sat_model.as_ref().unwrap().enums.codes() })
+    }
+
     pub(super) fn check_lowered(
         &self,
         operation: SmtOperation,
@@ -1110,6 +1215,23 @@ impl<'ctx> QuerySolver<'ctx> {
         let query = Self { ctx, z3_solver, independent: true, lowering: None, sat_model: None };
         rewrite::narrow::assert_all(ctx, z3_solver, assertions);
         query
+    }
+
+    pub(super) fn record_complete_sat<B: BV>(
+        &self,
+        solver: &mut Solver<B>,
+        assumptions: &[Z3_ast],
+        derived: &[Ast],
+        original_target: Option<&Ast>,
+    ) -> Result<(), SmtError> {
+        let (mut complete, _) = solver.region_query_complete(assumptions, None);
+        complete.extend(derived.iter().map(|ast| ast.z3_ast));
+        let model = self.sat_model.as_ref().expect("完整降低查询必须保留模型恢复信息");
+        assert!(
+            model.record_verified_sat(solver, self, &complete, original_target)?,
+            "完整查询的求解模型未通过原式验真"
+        );
+        Ok(())
     }
 
     pub(super) fn record_result<B: BV>(&self, solver: &mut Solver<B>, result: &SmtResult) -> Result<(), SmtError> {
@@ -1405,7 +1527,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let (lowering, sat_model) = {
             let _setup = WorkTimer::start(WorkKind::QuerySetup);
-            let mut lowering = unsafe { EnumLowering::new(self.ctx, &complete, &fragment)? };
+            #[cfg(has_bitwuzla)]
+            let previous = match (&mode, &self.bitwuzla_boolean) {
+                (FlatQueryMode::BooleanProof, Some(prefix)) => prefix.codes.as_slice(),
+                _ => &[],
+            };
+            #[cfg(not(has_bitwuzla))]
+            let previous = &[];
+            let mut lowering = unsafe { EnumLowering::new(self.ctx, &complete, &fragment, previous)? };
             let sat_model = SatLoweringModel {
                 enums: mem::take(&mut lowering.model),
                 array_indices: mem::take(&mut fragment.array_indices),
@@ -1413,28 +1542,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             (lowering, sat_model)
         };
 
+        // 相邻布尔目标共享稳定前缀和可撤销的臂层。目标及推论仅在本次完整检查中生效。
+        #[cfg(has_bitwuzla)]
+        if matches!(mode, FlatQueryMode::BooleanProof) {
+            let _setup = WorkTimer::start(WorkKind::QuerySetup);
+            let mut query = unsafe { self.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
+            let (ordered, stable_len) = self.region_query_complete(assumptions, Some(path_len));
+            let path_end = ordered.len() - (assumptions.len() - path_len);
+            let lowered = |&term| unsafe { witness_shadow::owned_ast(self.ctx, lowering.term(term)) };
+            query.lowering.as_mut().unwrap().incremental = Some(bitwuzla::Incremental {
+                stable: ordered[..stable_len].iter().map(lowered).collect(),
+                guards: ordered[stable_len..path_end].iter().map(lowered).collect(),
+                cache: Cell::new(self.bitwuzla_boolean.take().map(|prefix| prefix.session)),
+            });
+            query.sat_model = Some(sat_model);
+            return Ok(Some(FlatQuery::Complete(query)));
+        }
+
         // Context 自带的预算优先。试片和完整检查使用同一个查询截止时间。
         if self.ctx.config.rlimit.is_none() && self.ctx.config.native_timeout.is_none() {
-            let verify = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
-                solver.record_check_result_with(
-                    &Sat,
-                    || query.model(),
-                    |model| unsafe {
-                        if !sat_model.prepare(query.ctx, model)? {
-                            return Ok(false);
-                        }
-                        let verified =
-                            witness_shadow::verify_complete_query(query.ctx, model, &complete, original_target);
-                        if stopping() {
-                            return Err(SmtError::ProgramStopped);
-                        }
-                        if let Some(error) = z3_timeout::verification_error() {
-                            return Err(error);
-                        }
-                        Ok(verified && z3_timeout::continue_probe()?)
-                    },
-                )
-            };
             let verified_slice = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
                 let result = query.check_probe(SmtOperation::CheckSat, info, &[])?;
                 if stopping() {
@@ -1443,7 +1569,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if result != Z3_L_TRUE {
                     return Ok(false);
                 }
-                verify(solver, query)
+                sat_model.record_verified_sat(solver, query, &complete, original_target)
             };
             // 相同位域的自由输入先试取相等的值。附加等式仅存在于独立试片内。
             let (fields, comparisons) = unsafe { field_slice::equalities(self.ctx, &complete)? };
@@ -1549,14 +1675,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 }
                                 stable.push(unsafe { witness_shadow::owned_ast(solver.ctx, term) });
                             }
-                            query.lowering.as_mut().unwrap().trial =
-                                Some(bitwuzla::Trial { stable, cache: Cell::new(solver.bitwuzla_trial.take()) });
+                            query.lowering.as_mut().unwrap().incremental = Some(bitwuzla::Incremental {
+                                stable,
+                                guards: Vec::new(),
+                                cache: Cell::new(solver.bitwuzla_trial.take()),
+                            });
                         }
                         query
                     };
                     let verified = try_witness(solver, &query)?;
                     #[cfg(has_bitwuzla)]
-                    if let Some(trial) = query.lowering.as_ref().and_then(|lowering| lowering.trial.as_ref()) {
+                    if let Some(trial) = query.lowering.as_ref().and_then(|lowering| lowering.incremental.as_ref()) {
                         solver.bitwuzla_trial = trial.cache.take();
                     }
                     if verified {
@@ -1736,7 +1865,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         return Ok(Some(FlatQuery::ProvenUnsat));
                     }
                     bitwuzla::Outcome::Exact(Z3_L_TRUE) => {
-                        if verify(self, &query)? {
+                        if sat_model.record_verified_sat(self, &query, &complete, original_target)? {
                             return Ok(Some(FlatQuery::VerifiedSat));
                         }
                     }
@@ -1924,7 +2053,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if !fragment.expanded_reads.is_empty() && fragment.nodes < MIN_DAG_NODES {
                 return Ok(None);
             }
-            let lowering = EnumLowering::new(self.ctx, assertions, &fragment)?;
+            let lowering = EnumLowering::new(self.ctx, assertions, &fragment, &[])?;
             let mut query = self.build_sat_lowering_query(&fragment, &lowering, assertions, None)?;
             query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });
             Ok(Some(query))
@@ -2259,7 +2388,7 @@ pub(super) mod tests {
         unsafe {
             let fragment = sat_lowering_fragment(&ctx, &assertions, true).unwrap().unwrap();
             assert!(fragment.enums.is_empty());
-            let lowering = EnumLowering::new(&ctx, &assertions, &fragment).unwrap();
+            let lowering = EnumLowering::new(&ctx, &assertions, &fragment, &[]).unwrap();
             assert_eq!(lowering.term(formula.z3_ast), formula.z3_ast);
             assert!(lowering.bounds.is_empty());
             let query = QuerySolver::lowered(&ctx, fragment.ackermann_pairs, Z3Backend::Cadical, None);
@@ -2282,7 +2411,7 @@ pub(super) mod tests {
     unsafe fn lower_assertion<'ctx>(solver: &Solver<'ctx, B64>, assertion: &Ast<'ctx>) -> QuerySolver<'ctx> {
         let assertions = [assertion.z3_ast];
         let fragment = sat_lowering_fragment(solver.ctx, &assertions, true).unwrap().unwrap();
-        let lowering = EnumLowering::new(solver.ctx, &assertions, &fragment).unwrap();
+        let lowering = EnumLowering::new(solver.ctx, &assertions, &fragment, &[]).unwrap();
         let mut query = solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
         query.sat_model = Some(SatLoweringModel { enums: lowering.model, array_indices: fragment.array_indices });
         query
@@ -2310,7 +2439,7 @@ pub(super) mod tests {
                 let fragment = fragment.unwrap();
                 assert_eq!(fragment.expanded_reads.len(), 0);
                 assert_eq!(fragment.array_indices.len(), 32);
-                let lowering = EnumLowering::new(&ctx, &[root.z3_ast], &fragment).unwrap();
+                let lowering = EnumLowering::new(&ctx, &[root.z3_ast], &fragment, &[]).unwrap();
                 assert_eq!(lowering.term(root.z3_ast), root.z3_ast);
             } else {
                 assert!(fragment.is_none());
@@ -2392,6 +2521,22 @@ pub(super) mod tests {
             let roots: Vec<_> =
                 (0..Z3_ast_vector_size(z3, terms.1)).map(|i| Z3_ast_vector_get(z3, terms.1, i)).collect();
             let info = SourceLoc::unknown();
+            #[cfg(has_bitwuzla)]
+            if std::env::var_os("ISLA_REPLAY_BOOLEAN").is_some() {
+                let start = Instant::now();
+                let deadline = z3_timeout::QueryDeadline::new(start, Duration::from_secs(600), info);
+                z3_timeout::with_query_deadline(deadline, || {
+                    let Some(FlatQuery::Complete(query)) =
+                        solver.flat_query(&roots, 0, &[], None, info, FlatQueryMode::BooleanProof).unwrap()
+                    else {
+                        panic!("重放必须进入布尔整式查询")
+                    };
+                    assert_eq!(query.check_lowered(SmtOperation::CheckSatAssuming, &[], info), Ok(Z3_L_FALSE));
+                    assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_FALSE, true)]);
+                    eprintln!("布尔整式 Z3 UNSAT，Bitwuzla 已中断，耗时 {:?}", start.elapsed());
+                });
+                return;
+            }
             let query = if std::env::var_os("ISLA_REPLAY_ENTRY").is_some() {
                 let target = witness_shadow::owned_ast(&ctx, roots[0]);
                 FlatQuery::Complete(solver.sat_lowering_query(Some(&target), &roots).unwrap().expect("应进入入口降低"))
@@ -2720,7 +2865,7 @@ pub(super) mod tests {
         unsafe {
             let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
             let exact = lower_assertion(&solver, &root);
-            let lowering = EnumLowering::new(&ctx, &terms, &fragment).unwrap();
+            let lowering = EnumLowering::new(&ctx, &terms, &fragment, &[]).unwrap();
             let witness = lower_assertion(&solver, &root);
             assert_eq!(witness.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
             let before = z3_timeout::path_smt_stats();
@@ -2934,7 +3079,7 @@ pub(super) mod tests {
                     let before = query.resource_budget().unwrap().before;
                     let lowering = query.lowering.as_ref().unwrap();
                     let result = program_control::stop_after_checks(1, || {
-                        lowering.check(query.z3_solver, if assumptions { &terms } else { &[] }, None)
+                        lowering.check(query.z3_solver, if assumptions { &terms } else { &[] }, None, true)
                     });
                     assert_eq!(result, Z3_L_UNDEF);
                     assert_eq!(query.resource_budget().unwrap().before, before, "装入中断不应启动预处理");
@@ -3053,6 +3198,187 @@ pub(super) mod tests {
             let after = z3_timeout::path_smt_stats();
             assert_eq!(after.calls, before.calls + 1);
             assert_eq!(after.timeouts, before.timeouts);
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_races_only_complete_queries_with_assumptions() {
+        if !default_tactic_child("smt::query::tests::bitwuzla_qfabv_races_only_complete_queries_with_assumptions") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        unsafe {
+            let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))");
+            Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root.z3_ast);
+            let opposite = root.mk_not();
+            let assumptions = [opposite.z3_ast];
+            bitwuzla::TEST_RACE_NOW.set(true);
+            assert_eq!(query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions), Ok(Z3_L_FALSE));
+            assert!(bitwuzla::TEST_Z3_RESULTS.take().is_empty());
+            bitwuzla::TEST_RACE_NOW.set(true);
+            assert_eq!(query.check_lowered(SmtOperation::CheckSatAssuming, &assumptions, info), Ok(Z3_L_FALSE));
+            assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_FALSE, true)]);
+            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_retries_after_full_admission() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_retries_after_full_admission")) {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))");
+            Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root.z3_ast);
+            let opposite = root.mk_not();
+            let mut permits: Vec<_> = (0..HEAVY_QUERY_CAPACITY).map(|_| HEAVY_QUERIES.try_acquire().unwrap()).collect();
+            let permit = permits.pop().unwrap();
+            let (waiting, ready) = std::sync::mpsc::channel();
+            TEST_ADMISSION_WAITING.set(Some(waiting));
+            bitwuzla::TEST_RACE_NOW.set(true);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    // 等首次申请确实失败再归还一份额度，不依赖线程调度顺序。
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drop(permit);
+                });
+                let answer =
+                    query.check_lowered(SmtOperation::CheckSatAssuming, &[opposite.z3_ast], SourceLoc::unknown());
+                assert_eq!(answer, Ok(Z3_L_FALSE));
+                assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_FALSE, true)]);
+            });
+            assert_eq!(HEAVY_QUERIES.active(), HEAVY_QUERY_CAPACITY - 1);
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_deadline_during_export_skips_z3_check() {
+        if !crate::run_in_test_process(concat!(
+            module_path!(),
+            "::bitwuzla_qfabv_deadline_during_export_skips_z3_check"
+        )) {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        unsafe {
+            let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))");
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(60), info);
+            bitwuzla::TEST_RACE_NOW.set(true);
+            bitwuzla::TEST_AFTER_EXPORT.set(Some(Box::new(move || {
+                sat::TEST_EXPIRED.set(deadline.until).unwrap();
+                z3_timeout::probe_interrupt()();
+            })));
+            let result = z3_timeout::with_query_deadline(deadline, || {
+                query.check_lowered(SmtOperation::CheckSatAssuming, &[root.z3_ast], info)
+            });
+            assert_eq!(result, Err(Z3TimeoutError::Interrupted(deadline.limit)));
+            assert!(bitwuzla::TEST_AFTER_EXPORT.take().is_none());
+            assert!(bitwuzla::TEST_Z3_RESULTS.take().is_empty());
+            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_deadline_cancels_both_searches() {
+        if crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_deadline_cancels_both_searches")) {
+            check_qfabv_stop(None);
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_first_sigint_cancels_both_searches() {
+        if crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_first_sigint_cancels_both_searches")) {
+            check_qfabv_stop(Some(|| {
+                assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                assert_eq!(program_control::reason(), Some("SIGINT"));
+            }));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_internal_stop_cancels_both_searches() {
+        if crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_internal_stop_cancels_both_searches")) {
+            check_qfabv_stop(Some(program_control::cancel_internal));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    fn check_qfabv_stop(stop_program: Option<fn()>) {
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        unsafe {
+            let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            let hard = parse_assertion(
+                &ctx,
+                c"(declare-const x (_ BitVec 128)) (declare-const y (_ BitVec 128))
+                (assert (and (bvugt x (_ bv1 128)) (bvugt y (_ bv1 128))
+                (= (bvmul ((_ zero_extend 128) x) ((_ zero_extend 128) y))
+                   (_ bv170141183460469231731687303715884105727 256))))",
+            );
+            // 子进程的保险限时只负责报告死锁。触发停止不依赖墙钟或线程调度速度。
+            libc::alarm(30);
+            let control = program_control::ProgramControl::install();
+            let checks = program_control::CheckScope::enter(true);
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(60), info);
+            let expire = z3_timeout::probe_interrupt();
+            let (started, ready) = std::sync::mpsc::channel();
+            bitwuzla::TEST_RACE_STARTED.replace(Some(started));
+            bitwuzla::TEST_RACE_NOW.set(true);
+            let mut clock = 0;
+            assert_eq!(libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock), 0);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    // Bitwuzla 已进入终止回调，Z3 已到达 FFI 入口。再等调用线程实际
+                    // 消耗 CPU，避免在线程刚要进入 Z3 时提前发出停止信号。
+                    ready.recv().unwrap();
+                    ready.recv().unwrap();
+                    let cpu = || {
+                        let mut value = std::mem::zeroed();
+                        assert_eq!(libc::clock_gettime(clock, &mut value), 0);
+                        Duration::new(value.tv_sec as u64, value.tv_nsec as u32)
+                    };
+                    let start = cpu();
+                    while cpu() - start < Duration::from_millis(5) {
+                        std::thread::yield_now();
+                    }
+                    if let Some(stop) = stop_program {
+                        stop();
+                    } else {
+                        sat::TEST_EXPIRED.set(deadline.until).unwrap();
+                        expire();
+                    }
+                });
+                let check = || query.check_lowered(SmtOperation::CheckSatAssuming, &[hard.z3_ast], info);
+                if stop_program.is_some() {
+                    assert_eq!(check(), Err(Z3TimeoutError::ProgramStopped));
+                } else {
+                    assert_eq!(
+                        z3_timeout::with_query_deadline(deadline, check),
+                        Err(Z3TimeoutError::Interrupted(deadline.limit))
+                    );
+                }
+            });
+            assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_UNDEF, true)]);
+            drop(checks);
+            drop(control);
+            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+            libc::alarm(0);
         }
     }
 
@@ -3184,6 +3510,7 @@ pub(super) mod tests {
         let info = SourceLoc::unknown();
         unsafe {
             let base = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (bvult x #x10))");
+            let inclusive = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (bvule x #x0f))");
             let target = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #x07))");
             let other = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= x #xff))");
             let reversed = base.mk_not();
@@ -3195,12 +3522,12 @@ pub(super) mod tests {
                 (&base, &target, Z3_L_TRUE, 1),
                 (&reversed, &other, Z3_L_TRUE, 2),
                 (&reversed, &target, Z3_L_FALSE, 2),
+                (&inclusive, &target, Z3_L_TRUE, 3),
+                (&inclusive, &other, Z3_L_FALSE, 3),
             ] {
                 let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
                 let roots = [premise.z3_ast, goal.z3_ast];
-                for root in roots {
-                    Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root);
-                }
+                assert!(rewrite::narrow::assert_all(&ctx, query.z3_solver, &roots));
                 let until = Instant::now() + Duration::from_secs(30);
                 let answer = bitwuzla::compete(
                     query.lowering.as_ref().unwrap(),
@@ -3742,7 +4069,7 @@ pub(super) mod tests {
                 c"(declare-datatype E ((A) (B) (C))) (declare-const e E) (declare-const a (Array E E))
               (declare-const x (_ BitVec 8))
               (assert (and (= e B) (= (select a e) C) (= (select a A) B) (= (bvmul x x) #x09) (bvugt x #x02)))",
-                97,
+                98,
             ),
         ] {
             unsafe {
@@ -3771,7 +4098,7 @@ pub(super) mod tests {
             assert_eq!(query.check_lowered(SmtOperation::CheckSatAssuming, &[], SourceLoc::unknown()), Ok(Z3_L_FALSE));
             if matches!(backend, Z3Backend::Cadical | Z3Backend::Kissat) {
                 let lowering = query.lowering.as_ref().unwrap();
-                assert_eq!(lowering.variables.get(), 106);
+                assert_eq!(lowering.variables.get(), 113);
                 assert!(lowering.model.borrow().is_none());
             }
             program_control::stop_after_checks(0, || {
@@ -4475,6 +4802,62 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[cfg(has_bitwuzla)]
+    fn enum_lowering_separates_new_array_and_function_inputs_from_previous_codes() {
+        if !backend_child(
+            "smt::query::tests::enum_lowering_separates_new_array_and_function_inputs_from_previous_codes",
+        ) || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+        {
+            return;
+        }
+        for formula in [
+            c"(declare-datatype E ((A) (B))) (declare-const a (Array E E)) (assert (= (select a A) B))",
+            c"(declare-datatype E ((A) (B))) (declare-fun f (E) E) (assert (= (f A) B))",
+        ] {
+            let ctx = Context::new(Config::new());
+            unsafe {
+                let root = parse_assertion(&ctx, formula);
+                let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+                let first = EnumLowering::new(&ctx, &[root.z3_ast], &fragment, &[]).unwrap();
+                let codes = first.model.codes();
+                assert_eq!(codes.len(), 1);
+                // 新输入直接使用上轮编码声明，要求同一索引或实参上的结果相反。
+                let input = witness_shadow::owned_ast(&ctx, first.term(root.z3_ast)).mk_not();
+                let terms = [root.z3_ast, input.z3_ast];
+                let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
+                let next = EnumLowering::new(&ctx, &terms, &fragment, &codes).unwrap();
+                let solver = Solver::<B64>::new(&ctx);
+                let query = solver.query_from_assertions(&[next.term(root.z3_ast), next.term(input.z3_ast)]);
+                assert_eq!(Z3_solver_check(ctx.z3_ctx, query.z3_solver), Z3_L_TRUE);
+            }
+        }
+    }
+
+    #[test]
+    fn enum_lowering_separates_a_new_input_from_the_previous_code() {
+        if !default_tactic_child("smt::query::tests::enum_lowering_separates_a_new_input_from_the_previous_code") {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let root = parse_assertion(&ctx, c"(declare-datatype E ((A) (B))) (declare-const x E) (assert (= x B))");
+            let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+            let first = EnumLowering::new(&ctx, &[root.z3_ast], &fragment, &[]).unwrap();
+            let codes = &first.model.constants;
+            assert_eq!(codes.len(), 1);
+            // 新输入恰好使用上一轮的编码名，且取值与 B 的编码相反。
+            let input = codes[0].1.mk_eq(&Ast::mk_bv_u64(&ctx, 1, 0));
+            let terms = [root.z3_ast, input.z3_ast];
+            let fragment = sat_lowering_fragment(&ctx, &terms, true).unwrap().unwrap();
+            let next = EnumLowering::new(&ctx, &terms, &fragment, codes).unwrap();
+            let solver = Solver::<B64>::new(&ctx);
+            let query = solver.query_from_assertions(&[next.term(root.z3_ast), next.term(input.z3_ast)]);
+            assert_eq!(Z3_solver_check(ctx.z3_ctx, query.z3_solver), Z3_L_TRUE);
+        }
+    }
+
+    #[test]
     fn sat_lowering_avoids_fresh_names_already_in_the_formula() {
         if !default_tactic_child("smt::query::tests::sat_lowering_avoids_fresh_names_already_in_the_formula") {
             return;
@@ -4623,9 +5006,9 @@ pub(super) mod tests {
             let assertions = [formula.z3_ast];
             let fragment = sat_lowering_fragment(&ctx, &assertions, true).unwrap().unwrap();
             program_control::stop_after_checks(5, || {
-                assert!(matches!(EnumLowering::new(&ctx, &assertions, &fragment), Err(SmtError::ProgramStopped)));
+                assert!(matches!(EnumLowering::new(&ctx, &assertions, &fragment, &[]), Err(SmtError::ProgramStopped)));
             });
-            let lowering = EnumLowering::new(&ctx, &assertions, &fragment).unwrap();
+            let lowering = EnumLowering::new(&ctx, &assertions, &fragment, &[]).unwrap();
             assert_eq!(lowering.bounds.len(), 1);
             let (app, kind) = rewrite::application(z3, lowering.term(formula.z3_ast)).unwrap();
             assert_eq!(kind, decl_kind::EQ);
@@ -4674,7 +5057,7 @@ pub(super) mod tests {
                         let assertions = [formula.z3_ast];
                         unsafe {
                             let fragment = sat_lowering_fragment(&ctx, &assertions, true).unwrap().unwrap();
-                            let lowering = EnumLowering::new(&ctx, &assertions, &fragment).unwrap();
+                            let lowering = EnumLowering::new(&ctx, &assertions, &fragment, &[]).unwrap();
                             let mut query =
                                 solver.build_sat_lowering_query(&fragment, &lowering, &assertions, None).unwrap();
                             query.sat_model =

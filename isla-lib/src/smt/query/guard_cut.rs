@@ -102,8 +102,8 @@ pub(super) unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Option<Vec<No
             args.push(child);
         }
         indices.insert(term, nodes.len());
-        let comparison =
-            kind == decl_kind::ULEQ && (0..2).all(|i| !rewrite::is_bitvector_numeral(z3, Z3_get_app_arg(z3, app, i)));
+        let comparison = matches!(kind, decl_kind::ULEQ | decl_kind::ULT)
+            && (0..2).all(|i| !rewrite::is_bitvector_numeral(z3, Z3_get_app_arg(z3, app, i)));
         nodes.push(Node {
             term,
             kind,
@@ -852,7 +852,9 @@ unsafe fn comparison_congruence<'ctx>(
             continue;
         }
         let varying = args[side];
-        let group = groups.entry((side, fixed)).or_default();
+        // 等值点上 < 和 ≤ 的真值不同，只有同一算子可以共享同余约束。
+        let (_, kind) = rewrite::application(z3, term).unwrap();
+        let group = groups.entry((kind, side, fixed)).or_default();
         let replace = relax(term);
         let atom = if replace {
             let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, varying)) as usize;
@@ -899,12 +901,15 @@ fn guard_cut_compares_hidden_predicates_with_visible_ones() {
     let ctx = Context::new(Config::new());
     // x 为零，故可见的 x ≤ u 恒成立。只把 y ≤ u 替换成命题时，需用 x = y 把这个事实传给它。
     // 两侧都替换成命题则可同时取假，无法反证。x 与 y 不同时不能传递这一事实。
-    for (relation, expected) in [("=", Z3_L_FALSE), ("distinct", Z3_L_TRUE)] {
+    // 即使 x = y，x ≤ u 也不蕴含 y < u。
+    for (relation, op, expected) in
+        [("=", "bvule", Z3_L_FALSE), ("distinct", "bvule", Z3_L_TRUE), ("=", "bvult", Z3_L_TRUE)]
+    {
         let text = CString::new(format!(
             "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
              (declare-const u (_ BitVec 8)) (declare-const v (_ BitVec 8))
-             (assert (and (= x #x00) ({relation} x y) (not (bvule y u))
-                 (or (bvule x u) (not (bvule x u))) (or (bvule x v) (bvule y v))))"
+             (assert (and (= x #x00) ({relation} x y) (not ({op} y u))
+                 (or (bvule x u) (not (bvule x u))) (or ({op} x v) ({op} y v))))"
         ))
         .unwrap();
         unsafe {
@@ -917,6 +922,7 @@ fn guard_cut_compares_hidden_predicates_with_visible_ones() {
                 .filter(|n| n.comparison)
                 .map(|n| (n.term, [nodes[n.args[0]].term, nodes[n.args[1]].term]))
                 .collect();
+            assert_eq!(comparisons.len(), 4);
             let hidden = comparisons[0].1[0];
             let mixed = comparison_congruence(&ctx, &fragment, &root, &comparisons, |t| {
                 let (app, _) = rewrite::application(ctx.z3_ctx, t).unwrap();

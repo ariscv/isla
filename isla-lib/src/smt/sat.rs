@@ -29,7 +29,15 @@ thread_local! {
     pub(super) static TEST_WAIT_FOR_DEADLINE: Cell<bool> = const { Cell::new(false) };
 }
 
+// 仅在独立子进程内推进指定查询的截止时间，包括原生回调和看门线程。
+#[cfg(all(test, has_bitwuzla))]
+pub(super) static TEST_EXPIRED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 pub(super) fn interrupted(until: Option<Instant>) -> bool {
+    #[cfg(all(test, has_bitwuzla))]
+    if until.is_some_and(|end| TEST_EXPIRED.get() == Some(&end)) {
+        return true;
+    }
     stopping() || until.is_some_and(|end| Instant::now() >= end)
 }
 
@@ -114,6 +122,15 @@ impl AstVector {
 impl Drop for AstVector {
     fn drop(&mut self) {
         unsafe { Z3_ast_vector_dec_ref(self.0, self.1) };
+    }
+}
+
+// 保留断言顺序，单个根不再包一层 and。独立求解和超时快照共用相同的装配方式。
+pub(super) unsafe fn conjunction(ctx: Z3_context, terms: &[Z3_ast]) -> Z3_ast {
+    match terms {
+        [] => Z3_mk_true(ctx),
+        [root] => *root,
+        _ => Z3_mk_and(ctx, terms.len().try_into().expect("断言数超出 Z3 接口"), terms.as_ptr()),
     }
 }
 
@@ -288,7 +305,7 @@ pub(super) struct Lowering<'ctx> {
     pub(super) timeout: Cell<Option<Duration>>,
     pub(super) model: RefCell<Option<ModelCopy<'ctx>>>,
     #[cfg(has_bitwuzla)]
-    pub(super) trial: Option<bitwuzla::Trial<'ctx>>,
+    pub(super) incremental: Option<bitwuzla::Incremental<'ctx>>,
     #[cfg(test)]
     pub(super) variables: Cell<usize>,
 }
@@ -311,19 +328,25 @@ impl<'ctx> Lowering<'ctx> {
             timeout: Cell::new(None),
             model: RefCell::new(None),
             #[cfg(has_bitwuzla)]
-            trial: None,
+            incremental: None,
             #[cfg(test)]
             variables: Cell::new(0),
         }
     }
 
-    pub(super) unsafe fn check(&self, solver: Z3_solver, assumptions: &[Z3_ast], until: Option<Instant>) -> Z3_lbool {
+    pub(super) unsafe fn check(
+        &self,
+        solver: Z3_solver,
+        assumptions: &[Z3_ast],
+        until: Option<Instant>,
+        complete: bool,
+    ) -> Z3_lbool {
         let ctx = self.ctx.z3_ctx;
         self.model.take();
         self.reason.set("unknown");
         #[cfg(has_bitwuzla)]
         if self.backend == Z3Backend::Bitwuzla {
-            return bitwuzla::check(self, solver, assumptions, until, self.seed);
+            return bitwuzla::check(self, solver, assumptions, until, complete);
         }
         let pipeline = self.pipeline.as_ref().expect("CNF 后端缺少预处理策略").1;
         let goal = Goal::retain(ctx, Z3_mk_goal(ctx, true, false, false));

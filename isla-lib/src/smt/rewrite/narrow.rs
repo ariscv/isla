@@ -21,6 +21,11 @@ use crate::smt::decl_kind::{
 pub(in crate::smt) struct LoweredTerms(AHashMap<Z3_ast, Z3_ast>);
 
 impl LoweredTerms {
+    #[cfg(has_bitwuzla)]
+    pub(in crate::smt) fn submitted(&self, original: Z3_ast) -> Z3_ast {
+        self.0.get(&original).copied().unwrap_or(original)
+    }
+
     pub(in crate::smt) fn clear(&mut self, z3: Z3_context) {
         for (input, output) in self.0.drain() {
             unsafe {
@@ -500,9 +505,9 @@ unsafe fn lower_terms<'ctx>(
         let rebuilt =
             if changed { Some(owned_ast(ctx, super::Z3_update_term(z3, node, arity, args.as_ptr()))) } else { None };
         let kind = super::decl_kind_raw(z3, super::Z3_get_app_decl(z3, app));
+        let input = rebuilt.as_ref().map_or(node, |term| term.z3_ast);
+        let input_app = if changed { super::ast_as_app_unchecked(z3, input) } else { app };
         let rewritten = if matches!(kind, ADD | SUB | EQ | SLE | SLT | SGE | SGT | ULE | ULT | UGE | UGT) {
-            let input = rebuilt.as_ref().map_or(node, |term| term.z3_ast);
-            let input_app = if rebuilt.is_some() { super::ast_as_app_unchecked(z3, input) } else { app };
             let rewritten = analysis.rewrite(ctx, input, input_app, kind);
             if stopping() {
                 return None;
@@ -510,6 +515,15 @@ unsafe fn lower_terms<'ctx>(
             rewritten.inspect(|_| super::hit(4))
         } else {
             None
+        };
+        // 先保留有效位宽分析的输入形状，再统一方向。父节点直接看到共享的严格比较。
+        let rewritten = match &rewritten {
+            Some(term) if matches!(kind, SLE | SLT | SGE | SGT | ULE | ULT | UGE | UGT) => {
+                let (app, op) = application(z3, term.z3_ast).unwrap();
+                super::range::rewrite(ctx, app, op).or(rewritten)
+            }
+            Some(_) => rewritten,
+            None => super::range::rewrite(ctx, input_app, kind),
         };
         let output = if rewritten.is_some() {
             rebuilt_inputs.extend(rebuilt);

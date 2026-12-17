@@ -847,3 +847,78 @@ fn chipyard_pmp_initial_domain_keeps_writable_bits_symbolic() {
         }
     }
 }
+
+#[test]
+fn xiangshan_disabled_extensions_override_hart_supports_and_reject_invalid_entries() {
+    use super::configure_disabled_extensions;
+    use crate::isarch::exec::concrete_function_result;
+    use isla_lib::{
+        config::{read_merged_config, ISAConfig},
+        init::initialize_architecture,
+        ir::AssertionMode,
+    };
+    use std::path::Path;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let merged =
+        read_merged_config(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml")).unwrap();
+    let mut symtab = Symtab::new();
+    let source = r#"
+enum zextension {
+    zExt_M, zExt_F, zExt_V,
+    zExt_Zfbfmin, zExt_Zvfbfmin, zExt_Zvfbfwma,
+    zExt_Zvbb, zExt_Zvbc, zExt_Zvkb, zExt_Zvkg,
+    zExt_Zvkned, zExt_Zvknha, zExt_Zvknhb, zExt_Zvksed, zExt_Zvksh
+}
+val zhartSupports : (%enum zextension) -> %bool
+fn zhartSupports(zext) {
+  return = true;
+  end;
+}
+"#;
+    let mut defs: Vec<Def<Name, B64>> =
+        isla_lib::ir_parser::IrParser::new().parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(source)).unwrap();
+    symtab.intern("zpc");
+    let types = IRTypeInfo::new(&defs);
+    let config =
+        ISAConfig::parse(&include_str!("../../../../test/linearize/base.toml"), None, &symtab, &types).unwrap();
+    configure_disabled_extensions(&merged, &symtab, &mut defs).unwrap();
+    let arch = initialize_architecture(&mut defs, symtab, types, &config, AssertionMode::Optimistic, false);
+    let shared = &arch.shared_state;
+    for (name, supported) in [
+        ("zExt_M", true),
+        ("zExt_F", true),
+        ("zExt_V", true),
+        ("zExt_Zfbfmin", false),
+        ("zExt_Zvfbfmin", false),
+        ("zExt_Zvfbfwma", false),
+        ("zExt_Zvbb", false),
+        ("zExt_Zvbc", false),
+        ("zExt_Zvkb", false),
+        ("zExt_Zvkg", false),
+        ("zExt_Zvkned", false),
+        ("zExt_Zvknha", false),
+        ("zExt_Zvknhb", false),
+        ("zExt_Zvksed", false),
+        ("zExt_Zvksh", false),
+    ] {
+        let ext = Val::Enum(EnumMember::from_name(shared.symtab.lookup(name), shared));
+        assert_eq!(
+            concrete_function_result("zhartSupports", ext, shared, &arch.regs, &arch.lets).unwrap(),
+            Val::Bool(supported),
+            "{name}"
+        );
+    }
+
+    let mut invalid = merged.clone();
+    invalid["platform"]["harness"]["disabled_extensions"] = toml::Value::Array(vec!["NoSuchExt".into()]);
+    let mut defs_err: Vec<Def<Name, B64>> = isla_lib::ir_parser::IrParser::new()
+        .parse(&mut Symtab::new(), isla_lib::ir_lexer::new_ir_lexer(source))
+        .unwrap();
+    let err = configure_disabled_extensions(&invalid, &shared.symtab, &mut defs_err).unwrap_err();
+    assert!(err.contains("Ext_NoSuchExt"), "{err}");
+
+    invalid["platform"]["harness"]["disabled_extensions"] = toml::Value::Array(vec!["Zvbb".into(), "Zvbb".into()]);
+    let err = configure_disabled_extensions(&invalid, &shared.symtab, &mut defs_err).unwrap_err();
+    assert!(err.contains("重复扩展"), "{err}");
+}

@@ -37,7 +37,8 @@ pub struct SmtCallSite {
 /// 一条路径上所有受保护 Z3 调用的耗时汇总。
 ///
 /// 用来回答"路径预算是被谁吃掉的"：是大量正常求解累积的，还是少数调用打满了单次
-/// deadline（`--smt-timeout`）。被中断的调用同样计入 `calls` 与 `wall`，另外单独统计。
+/// deadline（`--smt-timeout`）。被中断的调用同样计入 `calls` 与 `wall`。
+/// `timeouts` 与 `timeout_wall` 还包括在原生调用之外到期的逻辑查询。
 /// `sites` 按调用点聚合，用来判断求解次数是集中在少数几行（循环体反复求解）还是摊开的。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SmtCallStats {
@@ -72,8 +73,7 @@ impl SmtCallStats {
             self.slowest = Some(SlowestSmtCall { operation, source_loc, wall });
         }
         if timed_out {
-            self.timeouts += 1;
-            self.timeout_wall = self.timeout_wall.saturating_add(wall);
+            self.record_timeout(wall);
         }
         // 调用点数量是 IR 里的静态位置数（几十个量级），线性查找比哈希更省。
         match self.sites.iter_mut().find(|site| site.source_loc == source_loc) {
@@ -83,6 +83,11 @@ impl SmtCallStats {
             }
             None => self.sites.push(SmtCallSite { source_loc, calls: 1, wall }),
         }
+    }
+
+    pub(crate) fn record_timeout(&mut self, wall: Duration) {
+        self.timeouts += 1;
+        self.timeout_wall = self.timeout_wall.saturating_add(wall);
     }
 
     pub fn max_wall(&self) -> Duration {

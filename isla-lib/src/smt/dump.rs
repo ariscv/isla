@@ -360,13 +360,8 @@ pub(super) fn timeout_dump_from_checkpoint<B: BV>(
     Arc::new(TimeoutSmtDump::new(Arc::new(TypedCheckpointDumpSource { checkpoint, request })))
 }
 
-unsafe fn benchmark_to_smt2(context: Z3_context, assertions: &[Z3_ast], assumptions: &[Z3_ast]) -> String {
-    let count = assertions.len().try_into().expect("SMT 导出的断言数超出 Z3 接口");
-    let formula = match assertions {
-        [] => Z3_mk_true(context),
-        [assertion] => *assertion,
-        _ => Z3_mk_and(context, count, assertions.as_ptr()),
-    };
+pub(super) unsafe fn benchmark_to_smt2(context: Z3_context, assertions: &[Z3_ast], assumptions: &[Z3_ast]) -> String {
+    let formula = super::sat::conjunction(context, assertions);
     let output = Z3_benchmark_to_smtlib_string(
         context,
         b"isla-timeout\0".as_ptr().cast(),
@@ -458,11 +453,7 @@ impl NativeProbeDump {
             .map(|index| Z3_ast_vector_get(source, vector, index))
             .chain(assumptions.iter().copied())
             .collect();
-        let root = match terms.as_slice() {
-            [] => Z3_mk_true(source),
-            [root] => *root,
-            _ => Z3_mk_and(source, terms.len().try_into().unwrap(), terms.as_ptr()),
-        };
+        let root = super::sat::conjunction(source, &terms);
         let snapshot = Self::snapshot(source, root);
         Z3_ast_vector_dec_ref(source, vector);
         snapshot

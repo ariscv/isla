@@ -825,6 +825,48 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.select_join_symbol(version, &mut selection)
     }
 
+    /// 只拆当前版本最外层的同索引写。比较索引本身，不沿可能别名的写或汇合臂向前搜索。
+    pub(crate) fn ram_store_at(&mut self, version: Sym, index: &Exp<Sym>) -> Option<(Sym, Exp<Sym>)> {
+        let Exp::Store(base, written, value) = self.prefix_definition(version)? else { return None };
+        if written.as_ref() != index
+            && self.branch_structural_bool(&Exp::Eq(written.clone(), Box::new(index.clone()))) != Some(true)
+        {
+            // 两个地址都从同一对齐基址加上字内偏移时，加法不会向索引进位。
+            // 先核对基址和切片，只在确有共同基址时查找已断言的对齐条件。
+            let source = |index: &Exp<Sym>| {
+                let Exp::Extract(hi, lo, address) = index else { return None };
+                let Exp::Var(address) = **address else { return None };
+                let base = match self.prefix_definition(address) {
+                    Some(Exp::Bvadd(a, b)) => match (a.as_ref(), b.as_ref()) {
+                        (Exp::Var(base), Exp::Bits64(off)) | (Exp::Bits64(off), Exp::Var(base))
+                            if u64::BITS - off.lower_u64().leading_zeros() <= *lo =>
+                        {
+                            *base
+                        }
+                        _ => address,
+                    },
+                    _ => address,
+                };
+                Some((base, *hi, *lo))
+            };
+            let (base, hi, lo) = source(written)?;
+            if lo == 0
+                || source(index)? != (base, hi, lo)
+                || !self
+                    .path_implies_equality(&Exp::Extract(lo - 1, 0, Box::new(Exp::Var(base))), &smtlib::bits64(0, lo))
+            {
+                return None;
+            }
+        }
+        let value = value.as_ref().clone();
+        // 多字写的前几个字仍须保留，用一个定义共享它们，避免连续跨字时反复复制前缀。
+        let base = match base.as_ref() {
+            Exp::Var(symbol) => *symbol,
+            exp => self.define_const(exp.clone(), SourceLoc::unknown()),
+        };
+        Some((base, value))
+    }
+
     /// 复用实际的字读取表达式，连同部分写的掩码一起化简。可能别名的写入不能跳过。
     pub(crate) fn concrete_ram_read(&self, version: Sym, read: &Exp<Sym>, bytes: u32) -> Option<B> {
         if bytes > B::MAX_WIDTH / 8

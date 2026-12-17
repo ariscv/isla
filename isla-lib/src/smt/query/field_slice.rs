@@ -20,7 +20,7 @@ pub(super) unsafe fn equalities<'ctx>(
             continue;
         }
         let (app, kind) = rewrite::application(z3, node).expect("整式降低只接受应用项");
-        if kind == decl_kind::ULEQ
+        if matches!(kind, decl_kind::ULEQ | decl_kind::ULT)
             && (0..2).all(|index| !rewrite::is_bitvector_numeral(z3, Z3_get_app_arg(z3, app, index)))
         {
             comparisons += 1;

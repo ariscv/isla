@@ -1,16 +1,11 @@
 //! 配置冻结的 RV64D 模型中没有对应常量原语的 CVA6 硬件属性。
+use super::platform::override_hart_supports;
 use crate::isarch::isa::riscv::Cva6Profile;
 use isla_lib::{
     bitvector::BV,
     config::ISAConfig,
-    ir::{
-        label_instrs, unlabel_instrs, Def, Exp, Instr,
-        LabeledInstr::{Labeled, Unlabeled},
-        Loc, Name, Op, Symtab, RETURN,
-    },
+    ir::{Def, Name, Symtab},
     smt_parser::ExpParser,
-    source_loc::SourceLoc,
-    zencode,
 };
 
 pub fn configure<B: BV>(
@@ -26,39 +21,15 @@ pub fn configure<B: BV>(
     };
     let profile = Cva6Profile::from_config(merged, &platform["harness"])?;
     let original = profile == Cva6Profile::Original;
-    // hartSupports 在 IR 生成时已将这些能力折叠为常量。在函数入口按枚举匹配，
-    // 不依赖分支编号，也覆盖通过变量查询能力的调用。其余扩展走原有 Sail 逻辑。
-    let hart = symtab.get("zhartSupports").ok_or("CVA6 模型缺少 hartSupports")?;
-    let (arg, body) = arch
-        .iter_mut()
-        .find_map(|def| match def {
-            Def::Fn(name, args, body) if *name == hart && args.len() == 1 => Some((args[0], body)),
-            _ => None,
-        })
-        .ok_or("CVA6 模型缺少单参数 hartSupports 函数体")?;
-    let mut instructions = label_instrs(std::mem::take(body));
-    let mut prefix = Vec::new();
-    let info = SourceLoc::command_line();
-    for (enabled, names) in [
-        (original, &["Svnapot", "B", "Zba", "Zbb", "Zbc", "Zbs", "Zbkb", "Zbkc", "Zbkx", "Zknd", "Zkne", "Zknh"][..]),
-        (!original, &["Zicbom"][..]),
-        (false, &["Svpbmt", "Svrsw60t59b", "Sv48", "Sv57", "Zicboz"][..]),
-    ] {
-        let mut tests = Vec::new();
-        for name in names {
-            let member = symtab
-                .get(&zencode::encode(&format!("Ext_{name}")))
-                .ok_or_else(|| format!("CVA6 模型缺少 Ext_{name}"))?;
-            tests.push(Exp::Call(Op::Eq, vec![Exp::Id(arg), Exp::Id(member)]));
-        }
-        let matches = tests.into_iter().reduce(|a, b| Exp::Call(Op::Or, vec![a, b])).unwrap();
-        let label = instructions.len();
-        prefix.push(Unlabeled(Instr::Jump(matches, label, info)));
-        instructions.push(Labeled(label, Instr::Copy(Loc::Id(RETURN), Exp::Bool(enabled), info)));
-        instructions.push(Unlabeled(Instr::End));
-    }
-    prefix.extend(instructions);
-    *body = unlabel_instrs(prefix);
+    override_hart_supports(
+        symtab,
+        arch,
+        &[
+            (original, &["Svnapot", "B", "Zba", "Zbb", "Zbc", "Zbs", "Zbkb", "Zbkc", "Zbkx", "Zknd", "Zkne", "Zknh"]),
+            (!original, &["Zicbom"]),
+            (false, &["Svpbmt", "Svrsw60t59b", "Sv48", "Sv57", "Zicboz"]),
+        ],
+    )?;
 
     // Sail 的向量覆盖 64 个 CSR 槽位。两版均只实现前 8 项，G=1，PLEN=56。
     let parser = ExpParser::new();

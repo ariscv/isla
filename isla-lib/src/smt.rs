@@ -2641,6 +2641,8 @@ pub struct Solver<'ctx, B> {
     #[cfg(has_bitwuzla)]
     bitwuzla_prefix: Option<bitwuzla::Prefix<'ctx>>,
     #[cfg(has_bitwuzla)]
+    bitwuzla_boolean: Option<query::BooleanPrefix<'ctx>>,
+    #[cfg(has_bitwuzla)]
     bitwuzla_trial: Option<bitwuzla::Prefix<'ctx>>,
     region_query: Option<query::RegionQuery<'ctx>>,
     floating_point_seen: Cell<bool>,
@@ -2652,6 +2654,8 @@ pub struct Solver<'ctx, B> {
     asserts_since_check: usize,
     /// 最后一次 check（含 `check_sat_with` 的 assumption 查询）是否返回 Sat。
     last_check_sat: bool,
+    /// 区分上一次布尔证明耗尽子时限与延迟区域内未发起求解的情形。
+    bool_proof_expired: bool,
     knowledge: dedup::Knowledge,
     /// 按插入顺序保留主求解器已排除的范围反例。Ast 持有原生引用，
     /// 比较 AST 时沿用证明时的符号绑定。
@@ -3661,6 +3665,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 #[cfg(has_bitwuzla)]
                 bitwuzla_prefix: None,
                 #[cfg(has_bitwuzla)]
+                bitwuzla_boolean: None,
+                #[cfg(has_bitwuzla)]
                 bitwuzla_trial: None,
                 region_query: None,
                 floating_point_seen: Cell::new(false),
@@ -3677,6 +3683,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 performance_info: PerformanceInfo::new(),
                 asserts_since_check: 0,
                 last_check_sat: false,
+                bool_proof_expired: false,
                 knowledge: dedup::Knowledge::default(),
                 range_refutations: VecDeque::new(),
                 deferred_region_queries: false,
@@ -4823,8 +4830,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.check_sat_with_strategy(exp, info, query::QueryPurpose::RangeProof)
     }
 
+    pub(crate) fn bool_proof_expired(&self) -> bool {
+        self.bool_proof_expired
+    }
+
     /// 布尔恒值及推演可行性证明：复杂目标按成本选择完整快照，其余复用原查询。
     pub(crate) fn check_sat_with_for_bool(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> SmtResult {
+        self.bool_proof_expired = false;
         if self.no_smt() {
             return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" });
         }
@@ -4847,12 +4859,35 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         purpose: query::QueryPurpose<'_>,
         target: Option<Ast<'ctx>>,
     ) -> SmtResult {
+        // 逻辑限时还覆盖原生检查之前的证明和返回后的收尾，超时导出时仍需保留用途。
+        let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback(purpose.label());
         self.run_logical_query(
             info,
             SmtOperation::CheckSatAssuming,
             || SmtDumpRequest::CheckSatWith(exp.clone()),
             None,
-            |solver, started| solver.check_sat_with_target_inner(exp, info, purpose, target, started),
+            |solver, started| {
+                let mut budget = None;
+                let result = solver.check_sat_with_target_inner(exp, info, purpose, target, started, || {
+                    budget = z3_timeout::OptionalBoolProof::start(info);
+                });
+                if budget.is_none() {
+                    return result;
+                }
+                if result == Error(SmtError::ProgramStopped) || crate::executor::program_control::stopping() {
+                    return Error(SmtError::ProgramStopped);
+                }
+                let Some(error) = z3_timeout::expired_bool_proof() else { return result };
+                // 外层逻辑查询仍会检查自己的截止时间。中断的前缀和未验真的见证不能复用。
+                solver.bool_proof_expired = true;
+                solver.last_check_sat = false;
+                solver.asserts_since_check = 0;
+                #[cfg(has_bitwuzla)]
+                {
+                    solver.bitwuzla_boolean = None;
+                }
+                Unproven(error)
+            },
         )
     }
 
@@ -4863,45 +4898,41 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         purpose: query::QueryPurpose<'_>,
         target: Option<Ast<'ctx>>,
         started: Instant,
+        start_bool_proof: impl FnOnce(),
     ) -> SmtResult {
-        let label = match purpose {
-            query::QueryPurpose::General
-            | query::QueryPurpose::EntryBranchFeasibility(_)
-            | query::QueryPurpose::PrefixGroupFeasibility => "general",
-            query::QueryPurpose::ExitObligationGroup => "exit_obligations",
-            query::QueryPurpose::RangeProof => "range_proof",
-            query::QueryPurpose::BooleanProof => "boolean_proof",
-            query::QueryPurpose::BranchFeasibility => "branch_feasibility",
-        };
         if self.no_smt() {
             return Error(self.no_smt_cannot_continue("mandatory_query", info));
         }
-        if self.deferred_region_queries
-            && (!self.ordinary_region_resume_queries || matches!(purpose, query::QueryPurpose::BooleanProof))
-        {
-            if matches!(purpose, query::QueryPurpose::BooleanProof) {
-                // 重算同一条件可以产生新符号。惰性作用域保存进入臂时的原生表达式，
-                // 两者互为否定时可直接判死，出口仍负责认证当前路径。
-                let mut guards = self.transaction_condition_scopes.iter().rev().flatten().peekable();
-                if guards.peek().is_some() {
-                    let opposite = self.translate_exp(exp).mk_not();
-                    if guards.any(|guard| unsafe { Z3_is_eq_ast(self.ctx.z3_ctx, guard.z3_ast, opposite.z3_ast) }) {
-                        return Unsat;
-                    }
+        let deferred_boolean = self.deferred_region_queries && matches!(purpose, query::QueryPurpose::BooleanProof);
+        let deferred = || Unproven(SmtError::DeferredQuery { source_loc: info, purpose: purpose.label() });
+        // 反证到期和没有有限上界都可能返回 None。到期后不能继续联合投影或发起原生检查。
+        let finite_bool = |solver: &mut Self| {
+            let truth = solver.finite_domain_bool(exp);
+            if let Some(deadline) = z3_timeout::query_deadline().filter(|deadline| Instant::now() >= deadline.until) {
+                if let Some(error) = deadline.deferred() {
+                    return Err(Unproven(error));
                 }
-                // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
-                if self
-                    .finite_domain_bool(exp)
-                    .map_or_else(|| self.finite_domain_predicate_impossible(exp), |truth| !truth)
-                {
-                    return Unsat;
-                }
-            } else {
-                self.note_deferred_mandatory_query(label, info, true);
+                return Err(solver.logical_timeout(
+                    info,
+                    SmtOperation::CheckSatAssuming,
+                    deadline,
+                    SmtDumpRequest::CheckSatWith(exp.clone()),
+                ));
             }
-            return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: label });
+            Ok(truth)
+        };
+        if self.deferred_region_queries && !self.ordinary_region_resume_queries && !deferred_boolean {
+            self.note_deferred_mandatory_query(purpose.label(), info, true);
+            return deferred();
         }
-        let query_scope = crate::executor::stats::region_progress::QueryScope::fallback(label);
+        // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
+        let finite_proof = |solver: &Self, truth: Option<bool>| {
+            if truth.map_or_else(|| solver.finite_domain_predicate_impossible(exp), |truth| !truth) {
+                Unsat
+            } else {
+                deferred()
+            }
+        };
         #[cfg(test)]
         if let Some(reason) = test_queries::take_unknown_reason(info) {
             return Error(z3_query_error(info, Duration::ZERO, None, reason.into(), false));
@@ -4916,6 +4947,27 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             matches!(purpose, query::QueryPurpose::ExitObligationGroup).then(|| target.as_ref().unwrap().clone());
         // 目标化简可能把旋转比较拆成高位等式和低位比较；同时保留化简前的目标供见证试值与扁平查询核验。
         let original_target = target.unwrap_or_else(|| self.translate_exp(exp));
+        if deferred_boolean {
+            // 惰性作用域保留进入臂时的原生表达式。重算条件与活动守卫互斥时直接判死。
+            let mut guards = self.transaction_condition_scopes.iter().rev().flatten().peekable();
+            if guards.peek().is_some() {
+                let opposite = original_target.mk_not();
+                if guards.any(|guard| unsafe { Z3_is_eq_ast(self.ctx.z3_ctx, guard.z3_ast, opposite.z3_ast) }) {
+                    return Unsat;
+                }
+            }
+            // 复杂目标的联合有限域投影可能展开大量输入组合。Bitwuzla 按已有快照条件
+            // 选择复杂目标，再由 flat_query 判断完整前提的规模和可降低性。
+            if SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
+                || !purpose.requests_snapshot(self, &original_target)
+            {
+                start_bool_proof();
+                return match finite_bool(self) {
+                    Ok(truth) => finite_proof(self, truth),
+                    Err(result) => result,
+                };
+            }
+        }
         let mut ast = original_target.clone();
         if !ast.simplify() {
             return SmtResult::Error(SmtError::ProgramStopped);
@@ -4935,7 +4987,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         // 投影恒真时仍须核验投影前的构造子条件。
         if let Some(value) = ast.get_bool_value().filter(|&value| !value || original_condition.is_none()) {
-            let result = if value {
+            let result = if value && deferred_boolean {
+                deferred()
+            } else if value {
+                if matches!(purpose, query::QueryPurpose::BooleanProof) {
+                    start_bool_proof();
+                }
                 self.check_sat_for_exit(info, false, None, unsimplified_target)
             } else {
                 self.last_check_sat = false;
@@ -5140,8 +5197,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             assumptions.swap_remove(assumptions.len() - 2);
         }
 
-        let snapshot_requested = purpose.requests_snapshot(self, &ast);
+        if matches!(purpose, query::QueryPurpose::BooleanProof) {
+            start_bool_proof();
+        }
+        let snapshot_requested = deferred_boolean || purpose.requests_snapshot(self, &ast);
         let flat_mode = purpose.flat_query_mode(self, snapshot_requested, &assumptions[..pending.len()]);
+        // 单个比较对象的有限域可以直接反证。不要为大目标展开多输入联合投影。
+        let boolean = matches!(flat_mode, Some(query::FlatQueryMode::BooleanProof));
+        let finite = if boolean {
+            match finite_bool(self) {
+                Ok(truth) => truth,
+                Err(result) => return result,
+            }
+        } else {
+            None
+        };
+        if finite == Some(false) {
+            self.record_check_result(&Unsat, self.z3_solver);
+            self.performance_info.assign_cost(exp);
+            return Unsat;
+        }
         let flat_query = if let Some(mode) = flat_mode {
             match self.flat_query(&assumptions, pending.len(), &derived, unsimplified_target, info, mode) {
                 Ok(Some(query::FlatQuery::ProvenUnsat)) => {
@@ -5161,6 +5236,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             None
         };
         let flat = flat_query.is_some();
+        // 延迟区域只提前执行可降低的整式，不在主求解器上发起增量检查。
+        if deferred_boolean && !flat {
+            return finite_proof(self, finite);
+        }
         let prefix_search = if fresh_prefix_solver {
             let deadline = z3_timeout::query_deadline();
             match query::HEAVY_QUERIES.acquire_until(deadline.map(|deadline| deadline.until)) {
@@ -5266,6 +5345,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if let Some(shadow) = shadow {
                     shadow.finish(Z3_L_UNDEF);
                 }
+                if let Some(error) = z3_timeout::expired_bool_proof() {
+                    return Unproven(error);
+                }
                 // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
                 self.last_check_sat = false;
                 self.asserts_since_check = 0;
@@ -5310,7 +5392,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             eprintln!("{point}");
         }
-        if let Err(error) = query.record_result(self, &result) {
+        // 增量布尔查询必须核对完整前提和化简前的目标，验真通过后才能复用见证。
+        let recorded = if boolean && flat && result == Sat {
+            query.record_complete_sat(self, &assumptions, &derived, unsimplified_target)
+        } else {
+            query.record_result(self, &result)
+        };
+        if let Err(error) = recorded {
             return Error(error);
         }
         if result == Sat
@@ -5338,9 +5426,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.literal = dedup::literal(exp);
         }
         self.performance_info.assign_cost(exp);
+        #[cfg(has_bitwuzla)]
+        if boolean && flat {
+            self.bitwuzla_boolean = query.boolean_prefix();
+        }
         drop(query);
         drop(prefix_search);
-        drop(query_scope);
         result
     }
 
@@ -5423,7 +5514,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         self.last_check_sat = false;
         self.asserts_since_check = 0;
+        if let Some(error) = deadline.deferred() {
+            return Unproven(error);
+        }
         let wall = deadline.started.elapsed();
+        z3_timeout::record_logical_timeout(wall);
         let checkpoint = self.checkpoint_snapshot();
         #[cfg(feature = "smt-thread-interrupt")]
         timeout_report::report_timeout(operation, info, deadline.limit, wall, || {
@@ -5555,6 +5650,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 if let Some(shadow) = shadow {
                     shadow.finish(Z3_L_UNDEF);
+                }
+                if let Some(error) = z3_timeout::expired_bool_proof() {
+                    return Unproven(error);
                 }
                 // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
                 self.last_check_sat = false;

@@ -43,7 +43,7 @@ unsafe fn prepare(ctx: &Context, exact: &Session, proof: &mut Session, roots: &[
         if proof.interrupt.stopped() {
             return false;
         }
-        let app = rewrite::ast_as_app_unchecked(z3, term);
+        let (app, kind) = rewrite::application(z3, term).unwrap();
         let args = [Z3_get_app_arg(z3, app, 0), Z3_get_app_arg(z3, app, 1)];
         if args.iter().any(|&arg| rewrite::is_bitvector_numeral(z3, arg)) {
             continue;
@@ -59,11 +59,13 @@ unsafe fn prepare(ctx: &Context, exact: &Session, proof: &mut Session, roots: &[
                 continue;
             }
         };
-        let group = *indices.entry((side, args[side])).or_insert_with(|| {
+        let group = *indices.entry((kind, side, args[side])).or_insert_with(|| {
             groups.push(Vec::new());
             groups.len() - 1
         });
-        groups[group].push((term, args[1 - side], side, suffix[side]));
+        // a < b 等价于 ¬(b ≤ a)，同余键按交换后的位置取整。
+        let rounding = side ^ usize::from(kind == decl_kind::ULT);
+        groups[group].push((term, args[1 - side], rounding, suffix[side]));
     }
     let mut clauses = Vec::new();
     let owned = |node| witness_shadow::owned_ast(ctx, node);
@@ -104,7 +106,17 @@ unsafe fn prepare(ctx: &Context, exact: &Session, proof: &mut Session, roots: &[
     proof.assert_roots(z3, clauses.iter().map(|clause| clause.z3_ast).chain(roots.iter().copied()))
 }
 
-pub(super) unsafe fn compete(query: &sat::Lowering<'_>, exact: &mut Session, roots: &[Z3_ast]) -> Z3_lbool {
+#[cfg(test)]
+thread_local! {
+    static TEST_PANIC_AFTER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) unsafe fn compete(
+    query: &sat::Lowering<'_>,
+    exact: &mut Session,
+    roots: &[Z3_ast],
+    complete: bool,
+) -> Z3_lbool {
     let until = exact.interrupt.until;
     let done = Arc::new(AtomicBool::new(false));
     let mut proof = Session::new(query.seed, Interrupt { until, cancel: Some(done.clone()) });
@@ -112,12 +124,14 @@ pub(super) unsafe fn compete(query: &sat::Lowering<'_>, exact: &mut Session, roo
         if exact.interrupt.stopped() {
             return Z3_L_UNDEF;
         }
-        return finish(query, exact, bitwuzla_check_sat(exact.solver), &exact.interrupt);
+        return qfabv::search(query, exact, complete, roots.iter().copied()).0;
     }
     exact.interrupt = Interrupt { until, cancel: Some(done.clone()) }.register(exact.solver);
     let search = Search(&mut proof.solver);
     let checks = program_control::checks_enabled();
     let (result, relaxed) = std::thread::scope(|scope| {
+        // 必须在作用域自动等待线程之前通知放宽式的终止回调，包括内层异常展开。
+        let guard = CancelOnDrop(&done);
         let signal = done.clone();
         let worker = scope.spawn(move || {
             let _checks = program_control::CheckScope::enter(checks);
@@ -128,22 +142,48 @@ pub(super) unsafe fn compete(query: &sat::Lowering<'_>, exact: &mut Session, roo
             }
             result
         });
-        let result = bitwuzla_check_sat(exact.solver);
-        done.store(true, Ordering::Release);
+        #[cfg(test)]
+        assert!(!TEST_PANIC_AFTER_SPAWN.take(), "注入内层查询异常");
+        let result = qfabv::search(query, exact, complete, roots.iter().copied()).0;
+        drop(guard);
         (result, worker.join().expect("对齐边界反证线程异常退出"))
     });
     let interrupt = Interrupt { until, cancel: None };
     if relaxed == BITWUZLA_UNSAT {
-        assert_ne!(result, BITWUZLA_SAT, "原式见证与对齐边界反证冲突");
+        assert_ne!(result, Z3_L_TRUE, "原式见证与对齐边界反证冲突");
         return finish(query, exact, BITWUZLA_UNSAT, &interrupt);
     }
-    finish(query, exact, result, &interrupt)
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::smt::{query::tests::parse_assertion, Config};
+
+    #[test]
+    fn panic_before_exact_search_cancels_relaxed_worker() {
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let root = parse_assertion(
+                &ctx,
+                c"
+                (declare-const a (_ BitVec 6))
+                (declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                (assert (let ((b (concat a #b00))) (and (bvule x b) (bvule y b))))",
+            );
+            let query = sat::Lowering::new(&ctx, None, crate::smt::Z3Backend::Bitwuzla, None);
+            let mut exact = Session::new(None, Interrupt { until: None, cancel: None });
+            assert!(exact.assert_roots(ctx.z3_ctx, [root.z3_ast].into_iter()));
+            TEST_PANIC_AFTER_SPAWN.set(true);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compete(&query, &mut exact, &[root.z3_ast], true)
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"注入内层查询异常"));
+            assert!(exact.interrupt.stopped());
+        }
+    }
 
     unsafe fn check_bounds(ctx: &Context, root: &Ast<'_>, relaxed: u32, expected: u32) {
         let z3 = ctx.z3_ctx;
@@ -157,7 +197,7 @@ mod tests {
         let query = sat::Lowering::new(ctx, None, crate::smt::Z3Backend::Bitwuzla, None);
         let mut full = session();
         assert!(full.assert_roots(z3, [root.z3_ast].into_iter()));
-        let result = compete(&query, &mut full, &[root.z3_ast]);
+        let result = compete(&query, &mut full, &[root.z3_ast], true);
         if expected == BITWUZLA_SAT {
             assert_eq!(result, Z3_L_TRUE);
             let model = query.model.take().unwrap();
@@ -175,6 +215,11 @@ mod tests {
             // 低两位为零的边界。左侧向上取整，右侧向下取整，最大值向上取整需保留进位。
             for (first, second, expected) in [
                 ("(bvule x b)", "(bvule y b)", BITWUZLA_UNSAT),
+                ("(bvult x b)", "(bvult y b)", BITWUZLA_UNSAT),
+                ("(bvult b x)", "(bvult b y)", BITWUZLA_UNSAT),
+                // 4 和 5 向下取整相同，向上取整不同。严格比较应交换取整方向。
+                ("(bvult b x)", "(bvult b t)", BITWUZLA_SAT),
+                ("(bvult t b)", "(bvult x b)", BITWUZLA_UNSAT),
                 ("(bvule b x)", "(bvule b y)", BITWUZLA_UNSAT),
                 ("(bvule y b)", "(bvule z b)", BITWUZLA_SAT),
                 ("(bvule b z)", "(bvule b y)", BITWUZLA_SAT),
@@ -184,10 +229,10 @@ mod tests {
                 let text = std::ffi::CString::new(format!(
                     "(declare-const a (_ BitVec 6))
                      (declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
-                     (declare-const z (_ BitVec 8)) (declare-const w (_ BitVec 8))
+                     (declare-const z (_ BitVec 8)) (declare-const w (_ BitVec 8)) (declare-const t (_ BitVec 8))
                      (declare-const hi (_ BitVec 8)) (declare-const hi2 (_ BitVec 8))
                      (assert (let ((b (concat a #b00)))
-                       (and (= x #x05) (= y #x07) (= z #x09) (= w #x00)
+                       (and (= x #x05) (= y #x07) (= z #x09) (= w #x00) (= t #x04)
                             (= hi #xff) (= hi2 #xfd) {first} (not {second}))))"
                 ))
                 .unwrap();

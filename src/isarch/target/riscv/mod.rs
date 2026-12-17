@@ -16,7 +16,7 @@ pub mod pma;
 mod pmp;
 pub mod vector_primops;
 pub(crate) use input_plan::{instruction_width_matches, INSTRUCTION_CODECS};
-pub use platform::RiscvPlatformConfig;
+pub use platform::{configure_disabled_extensions, RiscvPlatformConfig};
 pub use pmp::{PmpConfig, PmpMode};
 
 pub(super) fn reject_platform_config(merged: &toml::Value, target_name: &str) -> Result<(), String> {

@@ -1301,6 +1301,9 @@ impl<'a, B: BV> PathConditions<'a, B> {
         if start < count {
             let suffix = self.index.bound_index.fold(self, subject, start, &mut memo);
             total = intersect(suffix, total);
+            if stopping() {
+                return None;
+            }
             if let Some(s) = symbol {
                 self.index.bounds.borrow_mut().insert(s, (count, total.clone()));
             }
@@ -1315,11 +1318,17 @@ impl<'a, B: BV> PathConditions<'a, B> {
                     let common = intersect(inherited.as_deref().cloned(), Some(values));
                     inherited = common.map(Arc::new);
                 }
+                if stopping() {
+                    return None;
+                }
                 layer.insert(sym, inherited.clone());
             }
             return intersect(total, inherited.as_deref().cloned());
         }
         for guard in self.guards {
+            if stopping() {
+                return None;
+            }
             total = intersect(total, bound(guard, subject, self, false, &mut memo));
         }
         total

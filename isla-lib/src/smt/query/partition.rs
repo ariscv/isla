@@ -1,7 +1,7 @@
 //! 对共享移位和有限域守卫分区，用对齐比较表反证或提取候选输入。
 //! 分区覆盖原式的所有模型，表只保留一致性，不能把表的模型当成原式见证。
 use super::*;
-use decl_kind::{AND, BADD, BMUL, BNUM, EQ, ITE, OR, ULEQ};
+use decl_kind::{AND, BADD, BMUL, BNUM, EQ, ITE, OR, ULEQ, ULT};
 use z3_timeout::continue_probe;
 
 pub(super) enum Outcome<'ctx> {
@@ -290,14 +290,14 @@ unsafe fn prove_cases<'ctx, B: BV>(
             if !continue_probe()? {
                 return Ok(Outcome::Unknown);
             }
-            dependent[index] = node.kind == decl_kind::SELECT || node.kind == ULEQ;
+            dependent[index] = node.kind == decl_kind::SELECT || matches!(node.kind, ULEQ | ULT);
             for &arg in &node.args {
                 if !continue_probe()? {
                     return Ok(Outcome::Unknown);
                 }
                 dependent[index] |= dependent[arg];
                 heights[index] = heights[index].max(heights[arg] + 1);
-                if node.kind == ULEQ {
+                if matches!(node.kind, ULEQ | ULT) {
                     counts[arg] += 1;
                 }
             }
@@ -365,7 +365,10 @@ unsafe fn prove_cases<'ctx, B: BV>(
                     let low = varying.extract(common - 1, 0);
                     // 对齐边界 b 的一列表示 b ≤ x。反方向 x ≤ b 等价于
                     // x 为零或 b ≤ x-1 不成立。零须单独处理，以免减法回绕。
-                    let key = if side == 0 {
+                    // a < b 先按 b ≤ a 查表，再取反。高位比较仍使用原操作数顺序。
+                    let strict = node.kind == ULT;
+                    let reversed = (side == 1) ^ strict;
+                    let key = if !reversed {
                         low.extract(common - 1, bits)
                     } else {
                         low.mk_bvsub(&Ast::mk_bv_u64(ctx, common, 1)).extract(common - 1, bits)
@@ -380,8 +383,11 @@ unsafe fn prove_cases<'ctx, B: BV>(
                     };
                     let bit = indices[bound];
                     let mut value = table.mk_select(&key).extract(bit, bit).mk_eq(&Ast::mk_bv_u64(ctx, 1, 1));
-                    if side == 1 {
+                    if reversed {
                         value = low.mk_eq(&Ast::mk_bv_u64(ctx, common, 0)).mk_or(&value.mk_not());
+                    }
+                    if strict {
+                        value = value.mk_not();
                     }
                     // 高位不等时由高位决定大小，只有相等时才使用表中的低位比较。
                     if common < width {

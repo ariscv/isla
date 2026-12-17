@@ -1,6 +1,6 @@
 //! 从当前路径提取位向量的有限值域。只化简表达式，不做 SMT 查询。
 use super::*;
-use crate::executor::program_control::{checks_enabled, stopping};
+use crate::executor::program_control::{self, checks_enabled};
 use std::ops::RangeInclusive;
 
 mod arithmetic;
@@ -20,6 +20,33 @@ pub(super) use prefix_index::{DefinitionInputs, PrefixIndex, PrefixRewindAction,
 use projection::{AnchorProjection, ProjectedFact, ProjectionPurpose};
 pub(super) use scalar::UnresolvedLayout;
 pub(crate) use scalar::{OperandBounds, ScalarChoice, ScalarLayout};
+
+// 仅布尔反证沿用逻辑查询的限时。其他有限域调用方仍将中止解释为整场停止。
+thread_local! {
+    static BOOL_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn bool_expired() -> bool {
+    BOOL_DEADLINE.get().is_some_and(|until| Instant::now() >= until)
+}
+
+struct BoolDeadlineGuard(Option<Instant>);
+
+impl BoolDeadlineGuard {
+    fn enter() -> Self {
+        Self(BOOL_DEADLINE.replace(z3_timeout::query_deadline().map(|deadline| deadline.until)))
+    }
+}
+
+impl Drop for BoolDeadlineGuard {
+    fn drop(&mut self) {
+        BOOL_DEADLINE.set(self.0);
+    }
+}
+
+fn stopping() -> bool {
+    program_control::stopping() || bool_expired()
+}
 
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -96,7 +123,17 @@ fn narrow_width_bound(width: u32) -> Bound {
 fn intersect(lhs: Bound, rhs: Bound) -> Bound {
     match (lhs, rhs) {
         (Some(mut lhs), Some(rhs)) => {
-            lhs.retain(|value| rhs.contains(value));
+            let mut kept = 0;
+            for index in 0..lhs.len() {
+                if bool_expired() {
+                    return None;
+                }
+                if rhs.contains(&lhs[index]) {
+                    lhs.swap(kept, index);
+                    kept += 1;
+                }
+            }
+            lhs.truncate(kept);
             Some(lhs)
         }
         (lhs, rhs) => lhs.or(rhs),
@@ -106,6 +143,9 @@ fn intersect(lhs: Bound, rhs: Bound) -> Bound {
 fn union(lhs: Bound, rhs: Bound) -> Bound {
     let (mut lhs, rhs) = (lhs?, rhs?);
     for value in rhs {
+        if bool_expired() {
+            return None;
+        }
         if !lhs.contains(&value) {
             lhs.push(value);
         }
@@ -440,6 +480,9 @@ impl ValueBoundSearch {
         let mut pending = vec![Step::Visit(root)];
         let mut results = Vec::new();
         while let Some(step) = pending.pop() {
+            if bool_expired() {
+                return None;
+            }
             let (symbol, key, result) = match step {
                 Step::Visit(input) => {
                     let subject = resolve(input, prefix);
@@ -542,6 +585,9 @@ impl<B: BV> PathConditions<'_, B> {
         let mut symbols = HashSet::new();
         let mut pending = vec![exp];
         while let Some(next) = pending.pop() {
+            if stopping() {
+                return;
+            }
             let node = resolve(next, self);
             if !visited.insert(std::ptr::from_ref(node)) {
                 continue;
@@ -657,7 +703,7 @@ impl<'ctx> Ast<'ctx> {
         let z3 = self.ctx.z3_ctx;
         // Z3 5.4 的 expr_safe_replace 不检查取消。逐节点代入可及时停止，量词仍由 Z3 处理绑定。
         unsafe {
-            (checks_enabled() || z3_timeout::partition_active())
+            (checks_enabled() || z3_timeout::partition_active() || BOOL_DEADLINE.get().is_some())
                 && Z3_is_app(z3, self.z3_ast)
                 && Z3_get_app_num_args(z3, projection::ast_as_app_unchecked(z3, self.z3_ast)) > 0
         }
@@ -737,6 +783,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         PathConditions::new(self).is_some_and(|prefix| slice.0.borrow_mut().excludes_guarded_assertion(exp, &prefix))
     }
 
+    /// 前缀索引同时覆盖已发布和事务内的定义。存在重绑时不能按当前符号解释旧表达式。
+    pub(super) fn prefix_definition(&self, symbol: Sym) -> Option<&Exp<Sym>> {
+        PathConditions::new(self)?.definition(symbol)
+    }
+
     /// 只接受由表达式定义确定的位向量常量，不读取当前求解模型。
     pub(crate) fn structural_bitvector(&self, exp: &Exp<Sym>) -> Option<B> {
         match &self.translate_exp(exp).finite_bits()? {
@@ -794,20 +845,27 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn finite_domain_bool(&self, exp: &Exp<Sym>) -> Option<bool> {
         #[cfg(test)]
         BOOL_PROOF_CALLS.set(BOOL_PROOF_CALLS.get() + 1);
+        let _reset = BoolDeadlineGuard::enter();
+        if stopping() {
+            return None;
+        }
         let prefix = PathConditions::new(self)?;
         if let Some(truth) = prefix.excluded_slice_comparison(exp) {
             return Some(truth);
         }
         let mut subjects = Vec::new();
         prefix.comparison_subjects(exp, &mut subjects);
-        let predicate = self.translate_exp(exp);
-        if subjects.is_empty() {
+        if stopping() || subjects.is_empty() {
             return None;
         }
+        let predicate = self.translate_exp(exp);
 
         // 两侧仍分别化简各自的谓词。共享候选及排除结果，空域时两侧均可判死。
         let mut branch_exp = exp;
         while let Exp::Not(inner) = branch_exp {
+            if stopping() {
+                return None;
+            }
             branch_exp = inner;
         }
         let mut cache = prefix.index.branch.borrow_mut();
@@ -816,10 +874,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let prepared = &mut cache.as_mut().unwrap().subjects;
         for (index, subject) in subjects.into_iter().enumerate() {
+            if stopping() {
+                return None;
+            }
             if index == prepared.len() {
-                prepared.push(prefix.bounds(subject).map(|candidates| {
-                    candidates.into_iter().map(|value| Candidate { value, excluded: None }).collect()
-                }));
+                let candidates = prefix.bounds(subject).and_then(|values| {
+                    values
+                        .into_iter()
+                        .map(|value| (!stopping()).then_some(Candidate { value, excluded: None }))
+                        .collect()
+                });
+                // 未完成的上界不能作为无候选或未知上界发布给下一次查询。
+                if stopping() {
+                    return None;
+                }
+                prepared.push(candidates);
             }
             let Some(candidates) = &mut prepared[index] else { continue };
             let ast = self.translate_exp(subject);
@@ -855,7 +924,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                 };
                 let truth = if depends_on_anchor {
-                    predicate.substitute(&ast, &value)?.structural_bool()
+                    let mut substituted = predicate.substitute(&ast, &value)?;
+                    if stopping() {
+                        return None;
+                    }
+                    substituted.structural_bool()
                 } else {
                     *independent_truth.get_or_insert_with(|| predicate.clone().structural_bool())
                 };
@@ -1650,7 +1723,7 @@ thread_local! {
     static PROJECT_DEFINITION_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_ASSERTION_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_ASSERTION_VISITS: Cell<usize> = const { Cell::new(0) };
-    static PROJECT_SUBSTITUTIONS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static PROJECT_SUBSTITUTIONS: Cell<usize> = const { Cell::new(0) };
     pub(super) static STRUCTURAL_BOOLS: Cell<usize> = const { Cell::new(0) };
     static BOUND_NODE_VISITS: Cell<usize> = const { Cell::new(0) };
     static SPLIT_RECOMPUTATIONS: Cell<usize> = const { Cell::new(0) };
