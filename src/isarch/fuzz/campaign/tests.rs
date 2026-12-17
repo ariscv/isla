@@ -67,7 +67,12 @@ fn test_schedule(pending: usize) -> CampaignSchedule {
         Schedule::new(vec![Vec::new()], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
     state.pending = pending;
     state.rounds.in_flight[0] = pending;
-    CampaignSchedule { state: Mutex::new(state), changed: Condvar::new(), producer_stop: ProducerStop::default() }
+    CampaignSchedule {
+        state: Mutex::new(state),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+        campaign_started: Instant::now(),
+    }
 }
 
 #[test]
@@ -202,6 +207,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -383,6 +389,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -567,6 +574,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         FeedbackState::new(&selection),
         &selection,
         (None, false),
+        Instant::now(),
     );
     state.pending = samples.len();
     state.rounds.in_flight[0] = samples.len();
@@ -574,6 +582,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        campaign_started: Instant::now(),
     });
     let classes = [identity.clone()];
     for (sample, observed) in samples.into_iter().zip(observations) {
@@ -624,6 +633,7 @@ fn test_options(output: &Path) -> Options {
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     }
@@ -947,6 +957,7 @@ sys.exit(7)
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy,
         difftest: Some(Selection { platform: Arc::new(platform), workers: 2 }),
     };
@@ -1224,6 +1235,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         FeedbackState::new(&options.feedback),
         &options.feedback,
         (None, false),
+        Instant::now(),
     );
     let initial = state.feedback.snapshot();
     state.pending = 7;
@@ -1232,6 +1244,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        campaign_started: Instant::now(),
     });
     let (sender, receiver) = crossbeam::channel::bounded(7);
     for index in 2..=7 {
@@ -1370,6 +1383,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         FeedbackState::new(&options.feedback),
         &options.feedback,
         session.campaign_history(),
+        Instant::now(),
     );
     assert_eq!(resumed.keys.len(), 6);
     assert_eq!(samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(), [0, 1, 7, 5, 4, 3]);
@@ -1558,6 +1572,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         FeedbackState::new(&options.feedback),
         &options.feedback,
         (None, false),
+        Instant::now(),
     );
     let initial = state.feedback.snapshot();
     state.pending = cases.len();
@@ -1566,6 +1581,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        campaign_started: Instant::now(),
     });
     for (sample, result) in cases {
         let record = json!({"sample_id":sample.sample_id,"operator":"A","actual_identity":identity,

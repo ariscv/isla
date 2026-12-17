@@ -155,6 +155,7 @@ fn p1b_path_aliases_start_at_one() {
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -414,6 +415,7 @@ fn replay_按源类号定位父样本后记录本地类号() {
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -490,6 +492,7 @@ fn session_rejects_old_corpus_missing_isa_state() {
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -560,6 +563,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -617,6 +621,7 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };

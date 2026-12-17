@@ -117,6 +117,7 @@ pub struct Options {
     pub stop_on_bugs: Option<usize>,
     pub stall_samples: Option<usize>,
     pub stall_seconds: Option<usize>,
+    pub time_limit_seconds: Option<usize>,
     pub known_bug_policy: KnownBugPolicy,
     pub difftest: Option<Selection>,
 }
@@ -220,6 +221,7 @@ impl Options {
             stop_on_bugs: threshold("fuzz-stop-on-bugs")?,
             stall_samples: threshold("fuzz-stall-samples")?,
             stall_seconds: threshold("fuzz-stall-seconds")?,
+            time_limit_seconds: threshold("fuzz-time-limit")?,
             known_bug_policy,
             difftest: match (executor.as_deref(), unified) {
                 (None | Some("difftest"), Some(config)) => {

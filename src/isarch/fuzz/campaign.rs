@@ -392,6 +392,7 @@ struct CampaignSchedule {
     state: Mutex<Schedule>,
     changed: Condvar,
     producer_stop: ProducerStop,
+    campaign_started: Instant,
 }
 
 impl CampaignSchedule {
@@ -413,6 +414,11 @@ impl CampaignSchedule {
         let feedback_enabled = options.feedback != FeedbackSelection::None;
         let reason = if options.budget.is_some_and(|budget| state.progress.completed >= budget) {
             Some("budget-exhausted")
+        } else if options
+            .time_limit_seconds
+            .is_some_and(|limit| self.campaign_started.elapsed() >= Duration::from_secs(limit as u64))
+        {
+            Some("time-limit")
         } else {
             state
                 .progress
@@ -659,11 +665,27 @@ fn consume(
         }
         let stall_seconds =
             options.stall_seconds.filter(|_| prepared.is_some() && options.feedback != FeedbackSelection::None);
-        if let Some(seconds) = stall_seconds {
-            let state = schedule.state.lock().unwrap();
-            let elapsed = state.progress.last_progress.elapsed();
-            drop(state);
-            let remaining = Duration::from_secs(seconds as u64).saturating_sub(elapsed);
+        let time_limit = options.time_limit_seconds.filter(|_| prepared.is_some());
+        let timeout = match (stall_seconds, time_limit) {
+            (Some(s), Some(t)) => {
+                let state = schedule.state.lock().unwrap();
+                let stall_rem = Duration::from_secs(s as u64).saturating_sub(state.progress.last_progress.elapsed());
+                drop(state);
+                let time_rem = Duration::from_secs(t as u64).saturating_sub(schedule.campaign_started.elapsed());
+                Some(stall_rem.min(time_rem))
+            }
+            (Some(s), None) => {
+                let state = schedule.state.lock().unwrap();
+                let stall_rem = Duration::from_secs(s as u64).saturating_sub(state.progress.last_progress.elapsed());
+                drop(state);
+                Some(stall_rem)
+            }
+            (None, Some(t)) => {
+                Some(Duration::from_secs(t as u64).saturating_sub(schedule.campaign_started.elapsed()))
+            }
+            (None, None) => None,
+        };
+        if let Some(remaining) = timeout {
             if select.ready_timeout(remaining).is_err() {
                 let state = schedule.state.lock().unwrap();
                 schedule.stop_if_ready(&state, options, classes);
@@ -761,7 +783,7 @@ pub(super) fn run<B: BV>(
     let feedback = FeedbackState::new(&selection);
     let difftest_path = options.output.join("difftest");
     let (mut writer, mut state, history_max) =
-        CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history);
+        CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history, started);
     state.shadow_enabled = shadow_enabled;
     let next_id = usize::try_from(super::report::next_sample_id(&options.output, &difftest_path, corpus, history_max))
         .expect("样本编号超出平台范围");
@@ -816,6 +838,7 @@ pub(super) fn run<B: BV>(
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        campaign_started: started,
     });
     let stop_listener = program_control::StopListener::new({
         let schedule = schedule.clone();

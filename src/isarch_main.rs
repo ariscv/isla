@@ -534,6 +534,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-stop-on-bugs", "达到指定数量的未知缺陷后停止", "<number>");
     opts.optopt("", "fuzz-stall-samples", "连续无新增反馈的样本数上限", "<number>");
     opts.optopt("", "fuzz-stall-seconds", "连续无新增反馈的墙钟秒数上限", "<number>");
+    opts.optopt("", "fuzz-time-limit", "campaign 墙钟时间上限（秒，从循环启动计）", "<number>");
     opts.optopt("", "fuzz-producers", "SMT 变异生产者并发数，缺省沿用 -T/--threads", "<number>");
     opts.optopt("", "fuzz-class-limit", "初始 corpus 导出的守卫类上限，缺省全量枚举", "<number>");
     opts.optopt(

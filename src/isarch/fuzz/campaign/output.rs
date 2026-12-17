@@ -264,6 +264,7 @@ pub(super) struct CampaignOutput<'a> {
     streams: BTreeMap<&'static str, JsonLines>,
     hardware: DifftestResults,
     pub(super) stages: super::timing::Stages,
+    pub(super) campaign_started: Instant,
     pub(super) attempts: usize,
     pub(super) certified: usize,
 }
@@ -278,6 +279,7 @@ impl<'a> CampaignOutput<'a> {
         mut feedback: FeedbackState,
         selection: &FeedbackSelection,
         (source_dir, resume): (Option<&Path>, bool),
+        campaign_started: Instant,
     ) -> (Self, Schedule, Option<u64>) {
         let admissions = source_dir.map(|source| read_lines::<Value>(&source.join(ADMISSIONS)).collect::<Vec<_>>());
         let mut origins = BTreeMap::new();
@@ -332,6 +334,7 @@ impl<'a> CampaignOutput<'a> {
                 ..DifftestResults::default()
             },
             stages: Default::default(),
+            campaign_started,
             attempts: 0,
             certified: 0,
         };
@@ -494,13 +497,15 @@ impl<'a> CampaignOutput<'a> {
         if let Some(scores) = scores {
             rows.insert("schedule-scores.jsonl", json!({"begin":index,"scores":scores}));
         }
+        let campaign_elapsed = (self.campaign_started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         if let Some(observed) = &observed {
             let mut row = observed.clone();
             row["sample"] = input.judged.as_ref().unwrap()["sample"].clone();
+            row["campaign_elapsed_seconds"] = json!(campaign_elapsed);
             rows.insert("difftest-results.jsonl", row);
             rows.insert(
                 "hardware-timing.jsonl",
-                json!({"sample_id":index,"wall_seconds":observed["elapsed"],"emu_seconds":observed["elapsed"],
+                json!({"sample_id":index,"campaign_elapsed_seconds":campaign_elapsed,"wall_seconds":observed["elapsed"],"emu_seconds":observed["elapsed"],
                 "simulation_cycles":perf.get("simulation_cycles"),"hardware_cycles":perf.get("hardware_cycles"),
                 "known_rule":observed["mismatch"]["known_rule"]}),
             );

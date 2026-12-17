@@ -349,6 +349,21 @@ SECTIONS {{
                     );
                     if bucket == "dut!=ref" {
                         observation.agree = false;
+                    } else if bucket == "agree"
+                        && matches!(case.expected, crate::isarch::isa::ExpectedOutcome::UnmodeledSailException { .. })
+                        && observation.status == RunStatus::Completed
+                        && matches!(
+                            observation.dut.outcome,
+                            super::super::observation::ObservedSideOutcome::Retired
+                        )
+                        && matches!(
+                            observation.reference.outcome,
+                            super::super::observation::ObservedSideOutcome::Retired
+                        )
+                    {
+                        // 香山内建 Difftest 已与 NEMU 逐步比对全部 GPR/FPR/CSR/PC；
+                        // hardware_only 模式下双方均 Retired 且内建差分一致即判定 agree。
+                        observation.agree = true;
                     }
                     observation.bucket = if observation.agree {
                         "agree"

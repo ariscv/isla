@@ -3755,6 +3755,7 @@ mod tests {
                 stop_on_bugs: None,
                 stall_samples: None,
                 stall_seconds: None,
+                time_limit_seconds: None,
                 known_bug_policy: fuzz::KnownBugPolicy::Filter,
                 difftest: None,
             }),
