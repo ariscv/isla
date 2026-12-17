@@ -17,7 +17,7 @@ thread_local! {
     pub(super) static AST_CHILDREN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FOLD_OP_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FOLD_BOOL_VALUE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static DURING_DEPENDENCY_PROPAGATION: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    pub(in crate::smt) static DURING_DEPENDENCY_PROPAGATION: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {

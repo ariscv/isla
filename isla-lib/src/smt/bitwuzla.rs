@@ -19,6 +19,7 @@ use z3_sys::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_ASSERTIONS: std::cell::Cell<(Z3_ast, usize)> = const { std::cell::Cell::new((ptr::null_mut(), 0)) };
     static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TEST_RACE: std::cell::Cell<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_START_SEARCH: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
@@ -69,11 +70,14 @@ pub(super) struct Prefix<'ctx> {
     roots: Vec<Ast<'ctx>>,
     seed: Option<u32>,
     retired: usize,
+    // 臂层保留进入时的根数量和翻译表。撤销时二者必须同步恢复。
+    arm: Option<(usize, Translation)>,
 }
 
-// 等值试片与整式各自保留一份会话，禁止将试取的相等关系带到整式或守卫证明。
-pub(super) struct Trial<'ctx> {
+// 布尔整式和等值试片各自保留会话，试取的相等关系不能带入整式。
+pub(super) struct Incremental<'ctx> {
     pub stable: Vec<Ast<'ctx>>,
+    pub guards: Vec<Ast<'ctx>>,
     pub cache: std::cell::Cell<Option<Prefix<'ctx>>>,
 }
 
@@ -124,17 +128,17 @@ pub(super) unsafe fn check(
     let roots = (0..Z3_ast_vector_size(z3, assertions.1))
         .map(|i| Z3_ast_vector_get(z3, assertions.1, i))
         .chain(assumptions.iter().copied());
-    if let Some(trial) = &query.trial {
-        let stable = trial.stable.iter().map(|term| term.z3_ast);
+    if let Some(incremental) = &query.incremental {
+        let stable = incremental.stable.iter().map(|term| term.z3_ast);
         let Some((prefix, permanent)) =
-            Prefix::prepare(query, trial.cache.take(), stable, &roots.collect::<Vec<_>>(), interrupt)
+            Prefix::prepare(query, incremental.cache.take(), stable, &roots.collect::<Vec<_>>(), interrupt)
         else {
             return Z3_L_UNDEF;
         };
         let result = bitwuzla_check_sat(prefix.session.solver);
         let answer = finish(query, &prefix.session, result, &prefix.session.interrupt);
         if answer != Z3_L_UNDEF {
-            trial.cache.set(prefix.retract(permanent));
+            incremental.cache.set(prefix.retract(permanent));
         }
         return answer;
     }
@@ -333,29 +337,66 @@ impl<'ctx> Prefix<'ctx> {
         };
         let current: ahash::AHashSet<_> = roots.iter().copied().collect();
         base.retain(|term| current.contains(term));
-        let mut prefix = match cache
-            .filter(|old| old.seed == query.seed && old.roots.iter().all(|term| base.contains(&term.z3_ast)))
-        {
+        let mut guards = ahash::AHashSet::new();
+        if let Some(incremental) = &query.incremental {
+            let lowered = query.ctx.lowered_terms.borrow();
+            for guard in &incremental.guards {
+                let term = lowered.submitted(guard.z3_ast);
+                if current.contains(&term) && !base.contains(&term) {
+                    guards.insert(term);
+                }
+            }
+        }
+        let mut prefix = match cache.filter(|old| {
+            let inherited = old.arm.as_ref().map_or(old.roots.len(), |(len, _)| *len);
+            old.seed == query.seed && old.roots[..inherited].iter().all(|term| base.contains(&term.z3_ast))
+        }) {
             Some(mut old) => {
                 old.session.interrupt = interrupt.register(old.session.solver);
                 old
             }
             None => {
                 let mut session = Session::new(query.seed, interrupt);
-                // 试片不会启动整式竞速，不必记录重放数据。
-                if query.trial.is_none() {
+                // 只有并行整式需要额外记录重放数据。
+                if query.incremental.is_none() {
                     session.replay = Some(Box::default());
                 }
-                Prefix { session, roots: Vec::new(), seed: query.seed, retired: 0 }
+                Prefix { session, roots: Vec::new(), seed: query.seed, retired: 0, arm: None }
             }
         };
         let session = &mut prefix.session;
-        let known: ahash::AHashSet<_> = prefix.roots.iter().map(|term| term.z3_ast).collect();
+        // 旧基础层已核实为 base 的子集。新增稳定断言（包括提升为稳定断言的守卫）
+        // 必须在臂层之外提交，切换臂时才能保留。
+        let inherited = prefix.arm.as_ref().map_or(prefix.roots.len(), |(len, _)| *len);
+        let mut known: ahash::AHashSet<_> = prefix.roots[..inherited].iter().map(|term| term.z3_ast).collect();
+        let arm = &prefix.roots[inherited..];
+        if prefix.arm.is_some() && (base.len() != known.len() || arm.iter().any(|term| !guards.contains(&term.z3_ast)))
+        {
+            let (len, parent) = prefix.arm.take().unwrap();
+            bitwuzla_pop(session.solver, 1);
+            prefix.retired += session.translated.terms.len() - parent.terms.len();
+            session.translated = parent;
+            prefix.roots.truncate(len);
+        } else {
+            known.extend(arm.iter().map(|term| term.z3_ast));
+        }
         let added = roots.iter().copied().filter(|term| base.contains(term) && !known.contains(term));
         if !session.assert_roots(z3, added.clone()) {
             return None;
         }
         prefix.roots.extend(added.map(|term| witness_shadow::owned_ast(query.ctx, term)));
+        if !guards.is_empty() {
+            if prefix.arm.is_none() {
+                prefix.arm = Some((prefix.roots.len(), session.translated.clone()));
+                bitwuzla_push(session.solver, 1);
+            }
+            let added = roots.iter().copied().filter(|term| guards.contains(term) && !known.contains(term));
+            if !session.assert_roots(z3, added.clone()) {
+                return None;
+            }
+            prefix.roots.extend(added.map(|term| witness_shadow::owned_ast(query.ctx, term)));
+            base.extend(guards);
+        }
         let permanent = session.translated.clone();
         bitwuzla_push(session.solver, 1);
         if !session.assert_roots(z3, roots.iter().copied().filter(|term| !base.contains(term))) {
@@ -441,6 +482,13 @@ impl Session {
                 self.translated.terms.insert(node, term);
             }
             bitwuzla_assert(self.solver, self.translated.terms[&root]);
+            #[cfg(test)]
+            {
+                let (tracked, count) = TEST_ASSERTIONS.get();
+                if tracked == root {
+                    TEST_ASSERTIONS.set((tracked, count + 1));
+                }
+            }
         }
         true
     }
@@ -671,6 +719,32 @@ impl Session {
             });
         }
         op(target, args, &[])
+    }
+}
+
+#[test]
+fn bitwuzla_prefix_submits_new_stable_assertion_once_across_arms() {
+    use super::{query::tests::parse_assertion, Config, Z3Backend};
+    let ctx = Context::new(Config::new());
+    unsafe {
+        let base = parse_assertion(&ctx, c"(declare-const a Bool) (assert a)");
+        let added = parse_assertion(&ctx, c"(declare-const b Bool) (assert b)");
+        let arm = parse_assertion(&ctx, c"(declare-const g Bool) (assert g)");
+        let mut query = sat::Lowering::new(&ctx, None, Z3Backend::Bitwuzla, None);
+        let mut cache = None;
+        TEST_ASSERTIONS.set((added.z3_ast, 0));
+        for (len, guard) in [(1, arm.clone()), (2, arm.clone()), (2, arm.mk_not())] {
+            let stable = [base.z3_ast, added.z3_ast];
+            let mut roots = stable[..len].to_vec();
+            roots.push(guard.z3_ast);
+            query.incremental = Some(Incremental { stable: vec![], guards: vec![guard], cache: Default::default() });
+            let interrupt = Interrupt { until: None, cancel: None };
+            let (prefix, permanent) =
+                Prefix::prepare(&query, cache, stable[..len].iter().copied(), &roots, interrupt).unwrap();
+            assert_eq!(bitwuzla_check_sat(prefix.session.solver), BITWUZLA_SAT);
+            cache = prefix.retract(permanent);
+        }
+        assert_eq!(TEST_ASSERTIONS.get().1, 1);
     }
 }
 

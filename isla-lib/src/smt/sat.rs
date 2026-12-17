@@ -288,7 +288,7 @@ pub(super) struct Lowering<'ctx> {
     pub(super) timeout: Cell<Option<Duration>>,
     pub(super) model: RefCell<Option<ModelCopy<'ctx>>>,
     #[cfg(has_bitwuzla)]
-    pub(super) trial: Option<bitwuzla::Trial<'ctx>>,
+    pub(super) incremental: Option<bitwuzla::Incremental<'ctx>>,
     #[cfg(test)]
     pub(super) variables: Cell<usize>,
 }
@@ -311,7 +311,7 @@ impl<'ctx> Lowering<'ctx> {
             timeout: Cell::new(None),
             model: RefCell::new(None),
             #[cfg(has_bitwuzla)]
-            trial: None,
+            incremental: None,
             #[cfg(test)]
             variables: Cell::new(0),
         }
