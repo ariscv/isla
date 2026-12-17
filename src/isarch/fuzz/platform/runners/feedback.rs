@@ -37,6 +37,11 @@ pub(in crate::isarch::fuzz) fn read_dat(path: &std::path::Path) -> Result<BTreeM
     }
 }
 
+pub(in crate::isarch::fuzz) fn read_dat_keep(path: &std::path::Path) -> Result<BTreeMap<String, u64>, String> {
+    let data = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    parse_dat(&data)
+}
+
 pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, Vec<f64>>) {
     static COUNTER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\[PERF\s*\]\s*(?:\[[^\]]*\]\s*)*([\w.$/\[\]-]+)\s*:\s*([\w.$/\[\]-]+)\s*[,=:]\s*([0-9][0-9.,]*(?:[eE][+-]?[0-9]+)?)").unwrap()

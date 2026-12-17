@@ -221,6 +221,31 @@ def match_target_bug(bench_name: str, r: dict, run_sample_dir: pathlib.Path) -> 
 
 
 _COV_LINE_RE = re.compile(r"^C '([^']+)' (\d+)\s*$")
+_TOHOST_RE = re.compile(r"tohost\s*=\s*(\d+)")
+
+
+def rtl_root_cause_signature(r: dict, sample_dir: pathlib.Path) -> tuple:
+    """Hardware root-cause signature for mismatch deduplication (excludes clause_id)."""
+    dut = r.get("dut") or {}
+    ref = r.get("reference") or {}
+    dut_o = dut.get("outcome") or {}
+    ref_o = ref.get("outcome") or {}
+    dut_tohost: Optional[int] = None
+    ara_log = sample_dir / "ara" / "run.log"
+    if ara_log.is_file():
+        m = _TOHOST_RE.search(ara_log.read_text(errors="ignore"))
+        if m:
+            dut_tohost = int(m.group(1))
+    return (
+        r.get("bucket"),
+        dut_o.get("kind"),
+        dut_o.get("cause"),
+        ref_o.get("kind"),
+        ref_o.get("cause"),
+        dut.get("failed_check"),
+        ref.get("failed_check"),
+        dut_tohost,
+    )
 
 
 def parse_verilator_cov_file(path: pathlib.Path) -> Tuple[set, set]:
@@ -299,7 +324,10 @@ def parse_run_result(
     run_dir: pathlib.Path,
     wall_seconds: float,
     cov_checkpoints: Optional[List[int]] = None,
+    time_limit: Optional[int] = None,
 ) -> dict:
+    b = BENCHMARKS[bench_name]
+    runner_subdir = b.get("runner_subdir", "vexiiriscv")
     results_jsonl = run_dir / "difftest-results.jsonl"
     rows: List[Tuple[int, dict, pathlib.Path]] = []
     if results_jsonl.is_file():
@@ -330,22 +358,33 @@ def parse_run_result(
     total_evals = 0
     target_hits = 0
     any_bugs = 0
+    unique_rtl_bug_sigs = set()
     infra = 0
     unreplayable = 0
     agree = 0
     ordered_samples: List[Tuple[int, float]] = []
 
     for sid, r, sample_dir in rows:
+        elapsed = r.get("campaign_elapsed_seconds")
+        if time_limit is not None and time_limit > 0 and elapsed is not None and float(elapsed) > float(time_limit):
+            if b.get("collect_rtl_cov"):
+                cov_path = sample_dir / runner_subdir / "coverage.dat"
+                if cov_path.is_file():
+                    try:
+                        cov_path.unlink()
+                    except OSError:
+                        pass
+            continue
         total_evals += 1
         bucket = r.get("bucket")
         status_kind = (r.get("status") or {}).get("kind")
-        elapsed = r.get("campaign_elapsed_seconds")
         if elapsed is not None:
             ordered_samples.append((sid, float(elapsed)))
         if bucket in ("dut!=ref", "dut!=expected") and match_target_bug(bench_name, r, sample_dir):
             valid_evals += 1
             any_bugs += 1
             target_hits += 1
+            unique_rtl_bug_sigs.add(rtl_root_cause_signature(r, sample_dir))
             if first_valid_mtb is None:
                 first_valid_mtb = valid_evals
                 first_total_mtb = total_evals
@@ -363,6 +402,7 @@ def parse_run_result(
             agree += 1
         elif bucket in ("dut!=ref", "dut!=expected"):
             any_bugs += 1
+            unique_rtl_bug_sigs.add(rtl_root_cause_signature(r, sample_dir))
 
     campaign_stop = run_dir / "campaign-stop.json"
     campaign_seconds = None
@@ -380,6 +420,7 @@ def parse_run_result(
         "valid_evals": valid_evals,
         "agree": agree,
         "any_bugs": any_bugs,
+        "unique_rtl_bugs": len(unique_rtl_bug_sigs),
         "target_hits": target_hits,
         "infra_failures": infra,
         "unreplayable": unreplayable,
@@ -392,11 +433,10 @@ def parse_run_result(
         "wall_seconds": round(wall_seconds, 2),
     }
 
-    b = BENCHMARKS[bench_name]
     if b.get("collect_rtl_cov"):
         cps = cov_checkpoints or [30, 60, 120, 180, 240, 300]
         out["rtl_cov"] = parse_rtl_coverage_curve(
-            run_dir, b.get("runner_subdir", "vexiiriscv"), ordered_samples, cps
+            run_dir, runner_subdir, ordered_samples, cps
         )
     return out
 
@@ -533,11 +573,12 @@ def run_one(
     env = os.environ.copy()
     if b.get("collect_rtl_cov"):
         env["ISLA_ALWAYS_DUMP_COV"] = "1"
+        env["ISLA_COV_FEEDBACK_LINE_ONLY"] = "1"
     t0 = time.monotonic()
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     elapsed = time.monotonic() - t0
     (run_dir.parent / f"seed-{seed}.log").write_text(proc.stdout[-25000:])
-    res = parse_run_result(bench_name, run_dir, elapsed, cov_checkpoints)
+    res = parse_run_result(bench_name, run_dir, elapsed, cov_checkpoints, time_limit=time_limit)
     res["exit_code"] = proc.returncode
     res["seed"] = seed
     res["budget"] = budget

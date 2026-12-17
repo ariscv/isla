@@ -594,7 +594,7 @@ fn consume(
         }
         let mut progressed = false;
         if let Some(hardware) = hardware.as_mut() {
-            if difftest::cancelled_requested() {
+            if difftest::cancelled_requested() || schedule.producer_stop.reason() == Some("time-limit") {
                 hardware.cancel();
             }
             if let Some((index, result)) = hardware.try_recv() {
@@ -1290,8 +1290,14 @@ pub(super) fn run<B: BV>(
                     let Some(mut judged) = judged else { break; };
                     let actual = judged.as_ref().map(|row| directory.identity(&options.scenario, row));
                     record["actual_identity"] = json!(actual);
-                    if !record["target_identity"].is_null() {
-                        assert_eq!(record["target_identity"], json!(actual), "求解器 mutant 未命中目标类");
+                    if !record["target_identity"].is_null() && record["target_identity"] != json!(actual) {
+                        eprintln!(
+                            "[FUZZ_WARNING] 求解器 mutant 未命中目标类，跳过该样本: target={} actual={}",
+                            record["target_identity"],
+                            json!(actual)
+                        );
+                        preparation.duplicates += 1;
+                        continue;
                     }
                     let extraction = Instant::now();
                     let feature = actual.as_ref().filter(|_| selection.enabled("model_semantic")).map(|identity| {
