@@ -45,6 +45,8 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
         extraction: Duration::ZERO,
         feature: None,
         parent_entry: None,
+        #[cfg(feature = "fuzz-mab")]
+        mab_arm: None,
     }
 }
 
@@ -204,6 +206,10 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -388,6 +394,10 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
@@ -600,6 +610,8 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
             extraction: Duration::ZERO,
             feature: None,
             parent_entry: None,
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm: None,
         };
         writer.record(
             &options,
@@ -634,6 +646,10 @@ fn test_options(output: &Path) -> Options {
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -960,6 +976,10 @@ sys.exit(7)
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -1279,6 +1299,8 @@ fn check_stub_campaign(stop_on_round: bool) {
                     extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, parent_index)),
+                    #[cfg(feature = "fuzz-mab")]
+                    mab_arm: None,
                 },
                 cluster_id: schedule.state.lock().unwrap().baseline.next_batch(1)[0],
                 reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
@@ -1613,6 +1635,8 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
                     extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, 0)),
+                    #[cfg(feature = "fuzz-mab")]
+                    mab_arm: None,
                 },
                 cluster_id: 0,
                 reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },

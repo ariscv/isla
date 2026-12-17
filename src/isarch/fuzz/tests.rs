@@ -152,6 +152,10 @@ fn p1b_path_aliases_start_at_one() {
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -414,6 +418,10 @@ fn replay_按源类号定位父样本后记录本地类号() {
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -493,6 +501,10 @@ fn session_rejects_old_corpus_missing_isa_state() {
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -566,6 +578,10 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -626,6 +642,10 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         ablation: Default::default(),
         #[cfg(feature = "fuzz-drvfuzz")]
         drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,

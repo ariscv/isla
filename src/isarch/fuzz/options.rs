@@ -114,6 +114,10 @@ pub struct Options {
     pub ablation: AblationOptions,
     #[cfg(feature = "fuzz-drvfuzz")]
     pub drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
+    #[cfg(feature = "fuzz-divefuzz")]
+    pub divefuzz_mode: super::divefuzz::DiveFuzzMode,
+    #[cfg(feature = "fuzz-mab")]
+    pub mab_mode: super::mab::MabMode,
     pub feedback: FeedbackSelection,
     pub max_rounds: Option<usize>,
     pub stop_on_bugs: Option<usize>,
@@ -222,6 +226,16 @@ impl Options {
             drvfuzz_mode: match option("fuzz-drvfuzz-mode").as_deref() {
                 None => super::drvfuzz::DrvFuzzMode::Off,
                 Some(value) => value.parse::<super::drvfuzz::DrvFuzzMode>()?,
+            },
+            #[cfg(feature = "fuzz-divefuzz")]
+            divefuzz_mode: match option("fuzz-divefuzz-mode").as_deref() {
+                None => super::divefuzz::DiveFuzzMode::Off,
+                Some(value) => value.parse::<super::divefuzz::DiveFuzzMode>()?,
+            },
+            #[cfg(feature = "fuzz-mab")]
+            mab_mode: match option("fuzz-mab-mode").as_deref() {
+                None => super::mab::MabMode::Off,
+                Some(value) => value.parse::<super::mab::MabMode>()?,
             },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,

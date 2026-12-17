@@ -582,6 +582,20 @@ fn isla_main() -> i32 {
         "DRVFuzz (USENIX'26) 策略模式：off（默认）、only（纯 SDModel+转换反馈）、hybrid（IsArchFuzz+DRVFuzz 协同）",
         "<off|only|hybrid>",
     );
+    #[cfg(feature = "fuzz-divefuzz")]
+    opts.optopt(
+        "",
+        "fuzz-divefuzz-mode",
+        "DiveFuzz (CCS'25) StatefulXORCache 反馈模式：off（默认）、only（纯写回哈希多样性）、hybrid（IsArchFuzz+DiveFuzz 协同）",
+        "<off|only|hybrid>",
+    );
+    #[cfg(feature = "fuzz-mab")]
+    opts.optopt(
+        "",
+        "fuzz-mab-mode",
+        "ReFuzzRTL (2026) 多臂老虎机变异算子调度：off（默认）、ucb1 或 eps-greedy",
+        "<off|ucb1|eps-greedy>",
+    );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");

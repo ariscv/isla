@@ -125,6 +125,8 @@ fuzz-prelude = []
 fuzz-full = ["fuzz-structured-mut", "fuzz-shadow", "fuzz-prelude"]
 fuzz-ablation = ["fuzz-full", "isla-lib/fuzz-ablation"]
 fuzz-drvfuzz = []
+fuzz-divefuzz = []
+fuzz-mab = []
 default = []
 
 [profile.dev]
