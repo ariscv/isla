@@ -2654,6 +2654,8 @@ pub struct Solver<'ctx, B> {
     asserts_since_check: usize,
     /// 最后一次 check（含 `check_sat_with` 的 assumption 查询）是否返回 Sat。
     last_check_sat: bool,
+    /// 区分上一次布尔证明耗尽子时限与延迟区域内未发起求解的情形。
+    bool_proof_expired: bool,
     knowledge: dedup::Knowledge,
     /// 按插入顺序保留主求解器已排除的范围反例。Ast 持有原生引用，
     /// 比较 AST 时沿用证明时的符号绑定。
@@ -3681,6 +3683,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 performance_info: PerformanceInfo::new(),
                 asserts_since_check: 0,
                 last_check_sat: false,
+                bool_proof_expired: false,
                 knowledge: dedup::Knowledge::default(),
                 range_refutations: VecDeque::new(),
                 deferred_region_queries: false,
@@ -4827,8 +4830,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.check_sat_with_strategy(exp, info, query::QueryPurpose::RangeProof)
     }
 
+    pub(crate) fn bool_proof_expired(&self) -> bool {
+        self.bool_proof_expired
+    }
+
     /// 布尔恒值及推演可行性证明：复杂目标按成本选择完整快照，其余复用原查询。
     pub(crate) fn check_sat_with_for_bool(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> SmtResult {
+        self.bool_proof_expired = false;
         if self.no_smt() {
             return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" });
         }
@@ -4858,7 +4866,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             SmtOperation::CheckSatAssuming,
             || SmtDumpRequest::CheckSatWith(exp.clone()),
             None,
-            |solver, started| solver.check_sat_with_target_inner(exp, info, purpose, target, started),
+            |solver, started| {
+                let mut budget = None;
+                let result = solver.check_sat_with_target_inner(exp, info, purpose, target, started, || {
+                    budget = z3_timeout::OptionalBoolProof::start(info);
+                });
+                if budget.is_none() {
+                    return result;
+                }
+                if result == Error(SmtError::ProgramStopped) || crate::executor::program_control::stopping() {
+                    return Error(SmtError::ProgramStopped);
+                }
+                let Some(error) = z3_timeout::expired_bool_proof() else { return result };
+                // 外层逻辑查询仍会检查自己的截止时间。中断的前缀和未验真的见证不能复用。
+                solver.bool_proof_expired = true;
+                solver.last_check_sat = false;
+                solver.asserts_since_check = 0;
+                #[cfg(has_bitwuzla)]
+                {
+                    solver.bitwuzla_boolean = None;
+                }
+                Unproven(error)
+            },
         )
     }
 
@@ -4869,6 +4898,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         purpose: query::QueryPurpose<'_>,
         target: Option<Ast<'ctx>>,
         started: Instant,
+        start_bool_proof: impl FnOnce(),
     ) -> SmtResult {
         if self.no_smt() {
             return Error(self.no_smt_cannot_continue("mandatory_query", info));
@@ -4879,6 +4909,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let finite_bool = |solver: &mut Self| {
             let truth = solver.finite_domain_bool(exp);
             if let Some(deadline) = z3_timeout::query_deadline().filter(|deadline| Instant::now() >= deadline.until) {
+                if let Some(error) = deadline.deferred() {
+                    return Err(Unproven(error));
+                }
                 return Err(solver.logical_timeout(
                     info,
                     SmtOperation::CheckSatAssuming,
@@ -4928,6 +4961,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
                 || !purpose.requests_snapshot(self, &original_target)
             {
+                start_bool_proof();
                 return match finite_bool(self) {
                     Ok(truth) => finite_proof(self, truth),
                     Err(result) => result,
@@ -4956,6 +4990,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let result = if value && deferred_boolean {
                 deferred()
             } else if value {
+                if matches!(purpose, query::QueryPurpose::BooleanProof) {
+                    start_bool_proof();
+                }
                 self.check_sat_for_exit(info, false, None, unsimplified_target)
             } else {
                 self.last_check_sat = false;
@@ -5160,6 +5197,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             assumptions.swap_remove(assumptions.len() - 2);
         }
 
+        if matches!(purpose, query::QueryPurpose::BooleanProof) {
+            start_bool_proof();
+        }
         let snapshot_requested = deferred_boolean || purpose.requests_snapshot(self, &ast);
         let flat_mode = purpose.flat_query_mode(self, snapshot_requested, &assumptions[..pending.len()]);
         // 单个比较对象的有限域可以直接反证。不要为大目标展开多输入联合投影。
@@ -5304,6 +5344,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 if let Some(shadow) = shadow {
                     shadow.finish(Z3_L_UNDEF);
+                }
+                if let Some(error) = z3_timeout::expired_bool_proof() {
+                    return Unproven(error);
                 }
                 // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
                 self.last_check_sat = false;
@@ -5471,6 +5514,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         self.last_check_sat = false;
         self.asserts_since_check = 0;
+        if let Some(error) = deadline.deferred() {
+            return Unproven(error);
+        }
         let wall = deadline.started.elapsed();
         z3_timeout::record_logical_timeout(wall);
         let checkpoint = self.checkpoint_snapshot();
@@ -5604,6 +5650,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 if let Some(shadow) = shadow {
                     shadow.finish(Z3_L_UNDEF);
+                }
+                if let Some(error) = z3_timeout::expired_bool_proof() {
+                    return Unproven(error);
                 }
                 // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
                 self.last_check_sat = false;

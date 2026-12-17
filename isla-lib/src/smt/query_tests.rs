@@ -3831,6 +3831,149 @@ fn entry_and(left: Exp<Sym>, right: Exp<Sym>) -> Exp<Sym> {
 
 #[cfg(has_bitwuzla)]
 #[test]
+fn optional_bool_proof_interrupts_race_and_discards_prefix() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::optional_bool_proof_interrupts_race_and_discards_prefix"))
+    {
+        return;
+    }
+    configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+    #[cfg(feature = "smt-thread-interrupt")]
+    let directory = std::env::temp_dir().join(format!("isla-optional-proof-{}", std::process::id()));
+    #[cfg(feature = "smt-thread-interrupt")]
+    {
+        configure_z3_timeout(Some(Duration::from_secs(60)));
+        configure_smt_timeout_dump(SmtTimeoutDumpConfig {
+            action: SmtTimeoutAction::Panic,
+            directory: directory.clone(),
+            ..Default::default()
+        });
+    }
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    // 与 QF_ABV 竞速中断测试相同，尝试把 2^127 - 1 写成两个大于 1 的因子的积。
+    let mut factor = || {
+        let x = solver.declare_bitvector(128, info);
+        solver.assert(Bvugt(Box::new(Var(x)), Box::new(ZeroExtend(64, Box::new(smtlib::bits64(1, 64))))));
+        Box::new(ZeroExtend(128, Box::new(Var(x))))
+    };
+    let product = Bvmul(factor(), factor());
+    let hard = entry_and(
+        entry_eq(entry_xor(&mut solver, info), smtlib::bits64(129, 8)),
+        entry_eq(product, ZeroExtend(129, Box::new(Bits(vec![true; 127])))),
+    );
+    let index = entry_xor(&mut solver, info);
+    let easy = entry_eq(Bvsrem(Box::new(index), Box::new(smtlib::bits64(10, 8))), smtlib::bits64(5, 8));
+    enable_native_check_count();
+    z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_millis(300));
+    // 缩短竞速等待，让两个后端都在子时限内开始搜索。
+    bitwuzla::TEST_RACE_NOW.set(true);
+    let result = solver.check_sat_with_for_bool(&hard, info);
+    assert_eq!(result, Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" }));
+    assert_eq!(native_check_count(), 2);
+    assert!(solver.bitwuzla_boolean.is_none());
+    assert!(!solver.has_stashed_model());
+    assert_eq!(path_smt_stats().timeouts, 0);
+    #[cfg(feature = "smt-thread-interrupt")]
+    assert!(!directory.exists());
+    // 验真到期同样不能发布见证，也不能污染下一次检查。
+    z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.set(true);
+    assert_eq!(solver.check_sat_with_for_bool(&easy, info), result);
+    assert!(!z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.get());
+    assert!(!solver.has_stashed_model());
+    assert!(solver.bitwuzla_boolean.is_none());
+    assert_eq!(path_smt_stats().timeouts, 0);
+    z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_secs(30));
+    assert_eq!(solver.check_sat_with_for_bool(&easy, info), Sat);
+    assert_eq!(bitwuzla::TEST_SESSIONS.get(), 3);
+    assert!(solver.bitwuzla_boolean.is_some());
+    assert_eq!(solver.cached_bool_value(&easy).unwrap(), Some(true));
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
+fn optional_bool_proof_skips_second_polarity_after_expiry() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::optional_bool_proof_skips_second_polarity_after_expiry"))
+    {
+        return;
+    }
+    configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    flat_query_prefix(&mut solver, info);
+    let index = entry_xor(&mut solver, info);
+    let rem = solver.define_const(Bvsrem(Box::new(index), Box::new(smtlib::bits64(10, 8))), info);
+    enable_native_check_count();
+    z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_millis(100));
+    z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+    let value = solver.with_deferred_region_queries(|solver| {
+        crate::primop::eq_bits(Val::Symbolic(rem), Val::Bits(B64::new(5, 8)), solver, info).unwrap()
+    });
+    assert!(matches!(value, Val::Symbolic(_)));
+    assert_eq!(native_check_count(), 1);
+    assert!(!z3_timeout::TEST_WAIT_FOR_WATCHDOG.get());
+    assert_eq!(path_smt_stats().timeouts, 0);
+    assert!(z3_timeout::query_deadline().is_none());
+}
+
+#[test]
+fn optional_bool_proof_preserves_program_stop() {
+    in_default_process("optional_bool_proof_preserves_program_stop", || {
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+
+        let control = ProgramControl::install();
+        let checks = CheckScope::enter(true);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let goal = Var(solver.declare_const(Ty::Bool, info));
+        z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_millis(100));
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        z3_timeout::TEST_AFTER_WATCHDOG.set(Some(Box::new(program_control::cancel_internal)));
+        assert_eq!(solver.check_sat_with_for_bool(&goal, info), Error(SmtError::ProgramStopped));
+        assert_eq!(path_smt_stats().timeouts, 0);
+        drop(checks);
+        drop(control);
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn optional_bool_proof_preserves_mandatory_and_short_outer_timeouts() {
+    in_default_process("optional_bool_proof_preserves_mandatory_and_short_outer_timeouts", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let goal = Var(solver.declare_const(Ty::Bool, info));
+        z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_millis(100));
+        for (purpose, millis) in [(query::QueryPurpose::General, 200), (query::QueryPurpose::BooleanProof, 50)] {
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_millis(millis), info);
+            z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+            let result =
+                z3_timeout::with_query_deadline(deadline, || solver.check_sat_with_strategy(&goal, info, purpose));
+            let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) = result else {
+                panic!("必须返回外层超时，实际为 {result:?}");
+            };
+            assert_eq!(timeout.limit, deadline.limit);
+            assert!(Instant::now() >= deadline.until);
+        }
+        // 子时限先到，注销原生调用时外层也已到期，仍须报告外层超时。
+        let outer = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_millis(200), info);
+        z3_timeout::TEST_WAIT_FOR_WATCHDOG.set(true);
+        z3_timeout::TEST_AFTER_WATCHDOG.set(Some(Box::new(move || {
+            std::thread::sleep(outer.until.saturating_duration_since(Instant::now()));
+        })));
+        let result = z3_timeout::with_query_deadline(outer, || solver.check_sat_with_for_bool(&goal, info));
+        assert!(matches!(result, Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(t))) if t.limit == outer.limit));
+        assert_eq!(path_smt_stats().timeouts, 3);
+    });
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
 fn bitwuzla_boolean_proof_refutes_finite_choices_without_search() {
     if !query::tests::backend_child("smt::query_tests::bitwuzla_boolean_proof_refutes_finite_choices_without_search")
         || SMT_CONFIG.get().unwrap().backend != Z3Backend::Bitwuzla
@@ -3881,15 +4024,28 @@ fn bitwuzla_boolean_refutation_stops_at_query_deadline() {
     z3_timeout::enable_native_check_count();
     let substitutions = finite_domain::PROJECT_SUBSTITUTIONS.get();
     let proofs = finite_domain::BOOL_PROOF_CALLS.get();
-    DURING_DEPENDENCY_PROPAGATION.set(Some(|| {
+    let expire = || {
         let deadline = z3_timeout::query_deadline().unwrap();
         std::thread::sleep(deadline.until.saturating_duration_since(Instant::now()));
-    }));
+    };
+    DURING_DEPENDENCY_PROPAGATION.set(Some(expire));
+    z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_millis(100));
+    let outer = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(60), info);
+    z3_timeout::with_query_deadline(outer, || {
+        let result = solver.with_deferred_region_queries(|solver| solver.check_sat_with_for_bool(&goal, info));
+        assert_eq!(result, Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" }));
+        assert_eq!(z3_timeout::query_deadline().unwrap().until, outer.until);
+    });
+    assert!(DURING_DEPENDENCY_PROPAGATION.take().is_none());
+    assert_eq!(path_smt_stats().timeouts, 0);
+    assert_eq!(finite_domain::PROJECT_SUBSTITUTIONS.get(), substitutions);
+    z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_secs(30));
+    DURING_DEPENDENCY_PROPAGATION.set(Some(expire));
     let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_millis(500), info);
     let result = z3_timeout::with_query_deadline(deadline, || {
         solver.with_deferred_region_queries(|solver| solver.check_sat_with_for_bool(&goal, info))
     });
-    assert_eq!(finite_domain::BOOL_PROOF_CALLS.get() - proofs, 1);
+    assert_eq!(finite_domain::BOOL_PROOF_CALLS.get() - proofs, 2);
     assert!(DURING_DEPENDENCY_PROPAGATION.take().is_none());
     let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) = result else {
         panic!("有限域反证到期必须返回逻辑超时，实际为 {result:?}");

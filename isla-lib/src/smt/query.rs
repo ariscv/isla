@@ -336,6 +336,9 @@ unsafe fn sat_lowering_fragment<'ctx>(
     let has_string_name =
         |app| Z3_get_symbol_kind(ctx, Z3_get_decl_name(ctx, Z3_get_app_decl(ctx, app))) == SymbolKind::String;
     while let Some(node) = pending.pop() {
+        if let Some(error) = z3_timeout::expired_bool_proof() {
+            return Err(error);
+        }
         if stopping() {
             return Err(SmtError::ProgramStopped);
         }
@@ -609,6 +612,9 @@ impl<'ctx> EnumLowering<'ctx> {
         for &root in assertions {
             pending.push((root, false));
             while let Some((node, ready)) = pending.pop() {
+                if let Some(error) = z3_timeout::expired_bool_proof() {
+                    return Err(error);
+                }
                 if stopping() {
                     return Err(SmtError::ProgramStopped);
                 }
@@ -895,7 +901,8 @@ impl SatLoweringModel<'_> {
                 if let Some(error) = z3_timeout::verification_error() {
                     return Err(error);
                 }
-                Ok(verified && z3_timeout::continue_probe()?)
+                // 复制模型也可能因子时限到期而中止，不能将中止当作验真失败。
+                Ok(z3_timeout::continue_probe()? && verified)
             },
         )
     }
@@ -1004,7 +1011,7 @@ impl<'ctx> RegionQuery<'ctx> {
                     Z3_mk_and(ctx.z3_ctx, base.len().try_into().expect("基础断言数超出Z3接口"), base.as_ptr()),
                 );
                 if !rewrite::narrow::assert_all(ctx, z3_solver, &[conjunction.z3_ast]) {
-                    return Err(SmtError::ProgramStopped);
+                    return Err(z3_timeout::expired_bool_proof().unwrap_or(SmtError::ProgramStopped));
                 }
             }
             for &ast in base {
