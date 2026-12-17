@@ -3226,10 +3226,64 @@ pub(super) mod tests {
 
     #[cfg(has_bitwuzla)]
     #[test]
-    fn bitwuzla_qfabv_deadline_cancels_both_searches() {
-        if !default_tactic_child("smt::query::tests::bitwuzla_qfabv_deadline_cancels_both_searches") {
+    fn bitwuzla_qfabv_deadline_during_copy_skips_z3_check() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_deadline_during_copy_skips_z3_check"))
+        {
             return;
         }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        unsafe {
+            let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))");
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(60), info);
+            bitwuzla::TEST_RACE_NOW.set(true);
+            let x = root.rewrite_args()[0].rewrite_args()[0].z3_ast;
+            bitwuzla::TEST_ON_COPY.set(Some(Box::new(move |node| {
+                assert_eq!(node, x);
+                sat::TEST_EXPIRED.set(deadline.until).unwrap();
+                z3_timeout::probe_interrupt()();
+            })));
+            let result = z3_timeout::with_query_deadline(deadline, || {
+                query.check_lowered(SmtOperation::CheckSatAssuming, &[root.z3_ast], info)
+            });
+            assert_eq!(result, Err(Z3TimeoutError::Interrupted(deadline.limit)));
+            assert_eq!(bitwuzla::TEST_COPIED.take(), 1);
+            assert!(bitwuzla::TEST_Z3_RESULTS.take().is_empty());
+            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_deadline_cancels_both_searches() {
+        if crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_deadline_cancels_both_searches")) {
+            check_qfabv_stop(None);
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_first_sigint_cancels_both_searches() {
+        if crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_first_sigint_cancels_both_searches")) {
+            check_qfabv_stop(Some(|| {
+                assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                assert_eq!(program_control::reason(), Some("SIGINT"));
+            }));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_internal_stop_cancels_both_searches() {
+        if crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_internal_stop_cancels_both_searches")) {
+            check_qfabv_stop(Some(program_control::cancel_internal));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    fn check_qfabv_stop(stop_program: Option<fn()>) {
         configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
         let ctx = Context::new(Config::new());
         let info = SourceLoc::unknown();
@@ -3242,37 +3296,54 @@ pub(super) mod tests {
                 (= (bvmul ((_ zero_extend 128) x) ((_ zero_extend 128) y))
                    (_ bv170141183460469231731687303715884105727 256))))",
             );
-            let limit = Duration::from_millis(250);
-            bitwuzla::TEST_RACE_NOW.set(true);
-            let result =
-                z3_timeout::with_query_deadline(z3_timeout::QueryDeadline::new(Instant::now(), limit, info), || {
-                    query.check_lowered(SmtOperation::CheckSatAssuming, &[hard.z3_ast], info)
-                });
-            assert_eq!(result, Err(Z3TimeoutError::Interrupted(limit)));
-            assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_UNDEF, true)]);
-
-            // 不设置查询限时，等两个原生检查都已启动后从另一线程发出整场停止。
-            z3_timeout::enable_native_check_count();
+            // 子进程的保险限时只负责报告死锁。触发停止不依赖墙钟或线程调度速度。
+            libc::alarm(30);
             let control = program_control::ProgramControl::install();
             let checks = program_control::CheckScope::enter(true);
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(60), info);
+            let expire = z3_timeout::probe_interrupt();
+            let (started, ready) = std::sync::mpsc::channel();
+            bitwuzla::TEST_RACE_STARTED.replace(Some(started));
             bitwuzla::TEST_RACE_NOW.set(true);
+            let mut clock = 0;
+            assert_eq!(libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock), 0);
             std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let start = Instant::now();
-                    while z3_timeout::native_check_count() < 2 && start.elapsed() < Duration::from_secs(5) {
-                        std::thread::sleep(Duration::from_millis(1));
+                scope.spawn(move || {
+                    // Bitwuzla 已进入终止回调，Z3 已到达 FFI 入口。再等调用线程实际
+                    // 消耗 CPU，避免在线程刚要进入 Z3 时提前发出停止信号。
+                    ready.recv().unwrap();
+                    ready.recv().unwrap();
+                    let cpu = || {
+                        let mut value = std::mem::zeroed();
+                        assert_eq!(libc::clock_gettime(clock, &mut value), 0);
+                        Duration::new(value.tv_sec as u64, value.tv_nsec as u32)
+                    };
+                    let start = cpu();
+                    while cpu() - start < Duration::from_millis(5) {
+                        std::thread::yield_now();
                     }
-                    program_control::cancel_internal();
+                    if let Some(stop) = stop_program {
+                        stop();
+                    } else {
+                        sat::TEST_EXPIRED.set(deadline.until).unwrap();
+                        expire();
+                    }
                 });
-                assert_eq!(
-                    query.check_lowered(SmtOperation::CheckSatAssuming, &[hard.z3_ast], info),
-                    Err(Z3TimeoutError::ProgramStopped)
-                );
+                let check = || query.check_lowered(SmtOperation::CheckSatAssuming, &[hard.z3_ast], info);
+                if stop_program.is_some() {
+                    assert_eq!(check(), Err(Z3TimeoutError::ProgramStopped));
+                } else {
+                    assert_eq!(
+                        z3_timeout::with_query_deadline(deadline, check),
+                        Err(Z3TimeoutError::Interrupted(deadline.limit))
+                    );
+                }
             });
             assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_UNDEF, true)]);
             drop(checks);
             drop(control);
             assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+            libc::alarm(0);
         }
     }
 

@@ -29,7 +29,15 @@ thread_local! {
     pub(super) static TEST_WAIT_FOR_DEADLINE: Cell<bool> = const { Cell::new(false) };
 }
 
+// 仅在独立子进程内推进指定查询的截止时间，包括原生回调和看门线程。
+#[cfg(all(test, has_bitwuzla))]
+pub(super) static TEST_EXPIRED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 pub(super) fn interrupted(until: Option<Instant>) -> bool {
+    #[cfg(all(test, has_bitwuzla))]
+    if until.is_some_and(|end| TEST_EXPIRED.get() == Some(&end)) {
+        return true;
+    }
     stopping() || until.is_some_and(|end| Instant::now() >= end)
 }
 

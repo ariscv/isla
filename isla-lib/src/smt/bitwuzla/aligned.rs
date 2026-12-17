@@ -106,6 +106,11 @@ unsafe fn prepare(ctx: &Context, exact: &Session, proof: &mut Session, roots: &[
     proof.assert_roots(z3, clauses.iter().map(|clause| clause.z3_ast).chain(roots.iter().copied()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PANIC_AFTER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) unsafe fn compete(
     query: &sat::Lowering<'_>,
     exact: &mut Session,
@@ -119,12 +124,14 @@ pub(super) unsafe fn compete(
         if exact.interrupt.stopped() {
             return Z3_L_UNDEF;
         }
-        return qfabv::search(query, exact, complete, || roots.to_vec()).0;
+        return qfabv::search(query, exact, complete, roots.iter().copied()).0;
     }
     exact.interrupt = Interrupt { until, cancel: Some(done.clone()) }.register(exact.solver);
     let search = Search(&mut proof.solver);
     let checks = program_control::checks_enabled();
     let (result, relaxed) = std::thread::scope(|scope| {
+        // 必须在作用域自动等待线程之前通知放宽式的终止回调，包括内层异常展开。
+        let guard = CancelOnDrop(&done);
         let signal = done.clone();
         let worker = scope.spawn(move || {
             let _checks = program_control::CheckScope::enter(checks);
@@ -135,8 +142,10 @@ pub(super) unsafe fn compete(
             }
             result
         });
-        let result = qfabv::search(query, exact, complete, || roots.to_vec()).0;
-        done.store(true, Ordering::Release);
+        #[cfg(test)]
+        assert!(!TEST_PANIC_AFTER_SPAWN.take(), "注入内层查询异常");
+        let result = qfabv::search(query, exact, complete, roots.iter().copied()).0;
+        drop(guard);
         (result, worker.join().expect("对齐边界反证线程异常退出"))
     });
     let interrupt = Interrupt { until, cancel: None };
@@ -151,6 +160,30 @@ pub(super) unsafe fn compete(
 mod tests {
     use super::*;
     use crate::smt::{query::tests::parse_assertion, Config};
+
+    #[test]
+    fn panic_before_exact_search_cancels_relaxed_worker() {
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let root = parse_assertion(
+                &ctx,
+                c"
+                (declare-const a (_ BitVec 6))
+                (declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                (assert (let ((b (concat a #b00))) (and (bvule x b) (bvule y b))))",
+            );
+            let query = sat::Lowering::new(&ctx, None, crate::smt::Z3Backend::Bitwuzla, None);
+            let mut exact = Session::new(None, Interrupt { until: None, cancel: None });
+            assert!(exact.assert_roots(ctx.z3_ctx, [root.z3_ast].into_iter()));
+            TEST_PANIC_AFTER_SPAWN.set(true);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compete(&query, &mut exact, &[root.z3_ast], true)
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"注入内层查询异常"));
+            assert!(exact.interrupt.stopped());
+        }
+    }
 
     unsafe fn check_bounds(ctx: &Context, root: &Ast<'_>, relaxed: u32, expected: u32) {
         let z3 = ctx.z3_ctx;

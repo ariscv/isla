@@ -19,6 +19,9 @@ use z3_sys::*;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static TEST_RACE_STARTED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static TEST_ON_COPY: std::cell::Cell<Option<Box<dyn FnOnce(Z3_ast)>>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_WAIT_FOR_Z3: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_RACE_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static TEST_Z3_RESULTS: std::cell::Cell<Vec<(Z3_lbool, bool)>> = const { std::cell::Cell::new(Vec::new()) };
@@ -85,6 +88,13 @@ pub(super) struct Incremental<'ctx> {
     pub cache: std::cell::Cell<Option<Prefix<'ctx>>>,
 }
 
+struct CancelOnDrop<'a>(&'a AtomicBool);
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct Interrupt {
     until: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
@@ -104,7 +114,11 @@ impl Interrupt {
     unsafe extern "C" fn terminate(state: *mut std::ffi::c_void) -> i32 {
         #[cfg(test)]
         if let Some(gate) = TEST_WAIT_FOR_Z3.take() {
-            let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+            if let Some(started) = TEST_RACE_STARTED.take() {
+                let _ = started.send(());
+            } else {
+                let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+            }
         }
         let interrupt = &*state.cast::<Self>();
         let until = ptr::from_ref(&interrupt.until).cast_mut().cast();
@@ -145,7 +159,7 @@ pub(super) unsafe fn check(
         else {
             return Z3_L_UNDEF;
         };
-        let (answer, reusable) = qfabv::search(query, &mut prefix.session, complete, || roots);
+        let (answer, reusable) = qfabv::search(query, &mut prefix.session, complete, roots.into_iter());
         if reusable && answer != Z3_L_UNDEF {
             incremental.cache.set(prefix.retract(permanent));
         }
@@ -165,7 +179,7 @@ pub(super) unsafe fn check(
             return result;
         }
     }
-    qfabv::search(query, &mut session, complete, || roots.collect()).0
+    qfabv::search(query, &mut session, complete, roots).0
 }
 
 pub(super) enum Outcome<T> {
@@ -300,7 +314,7 @@ pub(super) unsafe fn compete<'ctx, T>(
         // 试探退出后才可复用原上下文。只翻译进入竞速前保留的整式，绝不复制试片。
         let refuted = if matches!(probe, Ok(None)) {
             let remaining = qfabv::DELAY.saturating_sub(started.elapsed());
-            qfabv::refute(query.ctx, || roots.clone(), Some(until), &reset.0, wait, remaining) == Some(Z3_L_FALSE)
+            qfabv::refute(query.ctx, roots.iter().copied(), Some(until), &reset.0, wait, remaining) == Some(Z3_L_FALSE)
         } else {
             reset.0.store(true, Ordering::Relaxed);
             false

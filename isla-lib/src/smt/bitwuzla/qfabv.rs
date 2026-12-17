@@ -7,19 +7,12 @@ use std::time::Duration;
 
 pub(super) const DELAY: Duration = Duration::from_secs(5);
 
-struct CancelOnDrop<'a>(&'a AtomicBool);
-impl Drop for CancelOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 // 返回值的第二项表示增量会话能否继续使用。被取消的会话连同目标层一起释放。
 pub(super) unsafe fn search(
     query: &sat::Lowering<'_>,
     session: &mut Session,
     complete: bool,
-    roots: impl FnOnce() -> Vec<Z3_ast>,
+    roots: impl Iterator<Item = Z3_ast>,
 ) -> (Z3_lbool, bool) {
     let until = session.interrupt.until;
     #[cfg(test)]
@@ -45,18 +38,21 @@ pub(super) unsafe fn search(
         let (finished, wait) = mpsc::channel();
         #[cfg(test)]
         let (release, gate) = mpsc::channel();
+        #[cfg(test)]
+        let started = TEST_RACE_STARTED.with_borrow(Clone::clone);
+        // 原上下文上的准备工作若异常展开，也必须让作用域内的搜索退出。
+        let guard = CancelOnDrop(&cancel);
         let worker = scope.spawn(move || {
             let _checks = program_control::CheckScope::enter(checks);
             #[cfg(test)]
             if force {
+                TEST_RACE_STARTED.replace(started);
                 TEST_WAIT_FOR_Z3.set(Some(gate));
             }
             let result = search.solve();
             drop(finished);
             result
         });
-        // 原上下文上的准备工作若异常展开，也必须让作用域内的搜索退出。
-        let guard = CancelOnDrop(&cancel);
         let proof = refute(query.ctx, roots, until, &cancel, wait, delay);
         #[cfg(test)]
         let _ = release.send(());
@@ -79,7 +75,7 @@ pub(super) unsafe fn search(
 
 pub(super) unsafe fn refute(
     source: &Context,
-    roots: impl FnOnce() -> Vec<Z3_ast>,
+    roots: impl Iterator<Item = Z3_ast>,
     until: Option<Instant>,
     cancel: &AtomicBool,
     wait: mpsc::Receiver<()>,
@@ -95,13 +91,63 @@ pub(super) unsafe fn refute(
     let _permit = HEAVY_QUERIES.try_acquire()?;
     let isolated = Context::new(Config::new());
     let ctx = isolated.z3_ctx;
-    let root = sat::conjunction(source.z3_ctx, &roots());
-    let copied = Z3_translate(source.z3_ctx, root, ctx);
-    if sat::interrupted(until) {
+    let canceled = || {
+        cancel.load(Ordering::Acquire) || sat::interrupted(until) || wait.try_recv() != Err(mpsc::TryRecvError::Empty)
+    };
+    // 整式的 Z3_translate 无法中途取消。只跨上下文复制声明，在调用线程上按
+    // 后序重建应用项。所有断言共用翻译表，宽节点也逐个参数检查取消。
+    let z3 = source.z3_ctx;
+    let mut copied = AHashMap::<Z3_ast, Ast>::new();
+    let mut pending = Vec::new();
+    let mut args = Vec::new();
+    for root in roots {
+        pending.push((root, 0));
+        while let Some((node, next)) = pending.pop() {
+            if canceled() {
+                return None;
+            }
+            if let Some(term) = copied.get(&node) {
+                args.push(term.z3_ast);
+                continue;
+            }
+            let app = rewrite::ast_as_app_unchecked(z3, node);
+            let arity = Z3_get_app_num_args(z3, app);
+            let decl = Z3_func_decl_to_ast(z3, Z3_get_app_decl(z3, app));
+            let local = copied.entry(decl).or_insert_with(|| {
+                let ast = Z3_translate(z3, decl, ctx);
+                assert!(!ast.is_null(), "复制完整查询的声明失败");
+                witness_shadow::owned_ast(&isolated, ast)
+            });
+            if next < arity {
+                pending.push((node, next + 1));
+                pending.push((Z3_get_app_arg(z3, app, next), 0));
+                continue;
+            }
+            let start = args.len() - arity as usize;
+            let term = Z3_mk_app(ctx, Z3_to_func_decl(ctx, local.z3_ast), arity, args[start..].as_ptr());
+            assert!(!term.is_null(), "重建完整查询的应用项失败");
+            copied.insert(node, witness_shadow::owned_ast(&isolated, term));
+            args.truncate(start);
+            args.push(term);
+            #[cfg(test)]
+            {
+                TEST_COPIED.set(TEST_COPIED.get() + 1);
+                if let Some(on_copy) = TEST_ON_COPY.take() {
+                    on_copy(node);
+                }
+            }
+        }
+    }
+    if canceled() {
         return None;
     }
-    assert!(!copied.is_null(), "复制完整查询失败");
-    let formula = witness_shadow::owned_ast(&isolated, copied);
+    // 保持原整式的合取和断言顺序，避免改变 QF_ABV 的预处理和搜索顺序。
+    let formula = witness_shadow::owned_ast(&isolated, sat::conjunction(ctx, &args));
+    drop(copied);
+    drop(args);
+    if canceled() {
+        return None;
+    }
     // QF_ABV 在 Z3 中使用 qfaufbv。把读写展开直接绑定到前置化简，避免修改进程全局配置。
     let simplify = Pipeline::retain(ctx, Z3_mk_tactic(ctx, c"simplify".as_ptr()));
     let params = Z3_mk_params(ctx);
@@ -116,8 +162,15 @@ pub(super) unsafe fn refute(
     let solver = Z3_mk_solver_from_tactic(ctx, pipeline.1);
     Z3_solver_inc_ref(ctx, solver);
     let solver = witness_shadow::LocalSolver { ctx: &isolated, solver };
+    // SIGINT 只交给 ProgramControl，避免 Z3 在检查期间替换进程信号处理器。
+    let params = Z3_mk_params(ctx);
+    Z3_params_inc_ref(ctx, params);
+    Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, c"ctrl_c".as_ptr()), false);
+    Z3_solver_set_params(ctx, solver.solver, params);
+    Z3_params_dec_ref(ctx, params);
+
     Z3_solver_assert(ctx, solver.solver, formula.z3_ast);
-    if wait.try_recv() != Err(mpsc::TryRecvError::Empty) || cancel.load(Ordering::Acquire) || sat::interrupted(until) {
+    if canceled() {
         return None;
     }
 
@@ -128,6 +181,7 @@ pub(super) unsafe fn refute(
     let stopped = AtomicBool::new(false);
     let done = &stopped;
     let answer = std::thread::scope(|scope| {
+        let _stop = CancelOnDrop(done);
         scope.spawn(move || {
             let _checks = program_control::CheckScope::enter(checks);
             while !done.load(Ordering::Acquire) {
@@ -140,8 +194,11 @@ pub(super) unsafe fn refute(
                 }
             }
         });
-        let _stop = CancelOnDrop(done);
         z3_timeout::count_native_check();
+        #[cfg(test)]
+        if let Some(started) = TEST_RACE_STARTED.take() {
+            started.send(()).unwrap();
+        }
         let answer = Z3_solver_check(ctx, solver.solver);
         if answer == Z3_L_FALSE {
             cancel.store(true, Ordering::Release);
@@ -149,4 +206,66 @@ pub(super) unsafe fn refute(
         answer
     });
     Some(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::smt::query::tests::parse_assertion;
+
+    #[test]
+    fn copy_preserves_arrays_functions_and_indexed_operators() {
+        if !crate::run_in_test_process(concat!(
+            module_path!(),
+            "::copy_preserves_arrays_functions_and_indexed_operators"
+        )) {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let root = parse_assertion(
+                &ctx,
+                c"
+                (declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+                (declare-fun f ((_ BitVec 8)) (_ BitVec 128))
+                (assert (and (= (f #x03) #x123456789abcdef0123456789abcdef0)
+                    (= ((_ extract 15 8) (f (select (store a #x01 #x03) #x01))) #xde)
+                    (distinct #x01 #x02 #x03)))",
+            );
+            let (finished, wait) = mpsc::channel();
+            let cancel = AtomicBool::new(false);
+            assert_eq!(refute(&ctx, [root.z3_ast].into_iter(), None, &cancel, wait, Duration::ZERO), Some(Z3_L_TRUE));
+            assert!(!cancel.load(Ordering::Acquire));
+            drop(finished);
+        }
+    }
+
+    #[test]
+    fn peer_finishes_inside_shared_dag_copy() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::peer_finishes_inside_shared_dag_copy")) {
+            return;
+        }
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))");
+            let opposite = root.mk_not();
+            let cancel = AtomicBool::new(false);
+            for (stop, expected, nodes) in [(true, None, 1), (false, Some(Z3_L_FALSE), 5)] {
+                let (finished, wait) = mpsc::channel();
+                if stop {
+                    // 第一个完成复制的节点是共享叶子 x。断开通道模拟原式搜索完成。
+                    let x = root.rewrite_args()[0].rewrite_args()[0].z3_ast;
+                    TEST_ON_COPY.set(Some(Box::new(move |node| {
+                        assert_eq!(node, x);
+                        drop(finished);
+                    })));
+                }
+                let answer =
+                    refute(&ctx, [root.z3_ast, opposite.z3_ast].into_iter(), None, &cancel, wait, Duration::ZERO);
+                assert_eq!(answer, expected);
+                assert_eq!(TEST_COPIED.take(), nodes);
+                assert_eq!(cancel.load(Ordering::Acquire), !stop);
+            }
+        }
+    }
 }
