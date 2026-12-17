@@ -112,6 +112,8 @@ pub struct Options {
     pub certify_all: bool,
     #[cfg(feature = "fuzz-ablation")]
     pub ablation: AblationOptions,
+    #[cfg(feature = "fuzz-drvfuzz")]
+    pub drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
     pub feedback: FeedbackSelection,
     pub max_rounds: Option<usize>,
     pub stop_on_bugs: Option<usize>,
@@ -215,6 +217,11 @@ impl Options {
                 auto_grow: !(matches.opt_defined("fuzz-no-auto-grow") && matches.opt_present("fuzz-no-auto-grow")),
                 prelude_enabled: !(matches.opt_defined("fuzz-no-prelude") && matches.opt_present("fuzz-no-prelude")),
                 generic_mut: matches.opt_defined("fuzz-generic-mut") && matches.opt_present("fuzz-generic-mut"),
+            },
+            #[cfg(feature = "fuzz-drvfuzz")]
+            drvfuzz_mode: match option("fuzz-drvfuzz-mode").as_deref() {
+                None => super::drvfuzz::DrvFuzzMode::Off,
+                Some(value) => value.parse::<super::drvfuzz::DrvFuzzMode>()?,
             },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,

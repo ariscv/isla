@@ -575,6 +575,13 @@ fn isla_main() -> i32 {
         opts.optflag("", "fuzz-no-prelude", "消融开关：关闭通用前导序列化屏障附着");
         opts.optflag("", "fuzz-generic-mut", "消融开关：关闭 Isla 语义求解变异，对同种子库做通用黑盒变异 + 硬件差分");
     }
+    #[cfg(feature = "fuzz-drvfuzz")]
+    opts.optopt(
+        "",
+        "fuzz-drvfuzz-mode",
+        "DRVFuzz (USENIX'26) 策略模式：off（默认）、only（纯 SDModel+转换反馈）、hybrid（IsArchFuzz+DRVFuzz 协同）",
+        "<off|only|hybrid>",
+    );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");

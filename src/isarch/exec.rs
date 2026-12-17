@@ -3750,6 +3750,8 @@ mod tests {
                 certify_all: true,
                 #[cfg(feature = "fuzz-ablation")]
                 ablation: Default::default(),
+                #[cfg(feature = "fuzz-drvfuzz")]
+                drvfuzz_mode: Default::default(),
                 feedback: fuzz::FeedbackSelection::All,
                 max_rounds: None,
                 stop_on_bugs: None,

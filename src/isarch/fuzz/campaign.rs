@@ -286,6 +286,8 @@ struct Schedule {
     progress: StopProgress,
     admitted: usize,
     shadow_enabled: bool,
+    #[cfg(feature = "fuzz-drvfuzz")]
+    drvfuzz_transitions: super::drvfuzz::TransitionTracker,
 }
 
 impl Schedule {
@@ -309,6 +311,8 @@ impl Schedule {
             progress: StopProgress::new(now),
             admitted: 0,
             shadow_enabled: false,
+            #[cfg(feature = "fuzz-drvfuzz")]
+            drvfuzz_transitions: super::drvfuzz::TransitionTracker::new(),
         }
     }
 
@@ -773,7 +777,12 @@ pub(super) fn run<B: BV>(
     let ablation_shadow = options.ablation.shadow_enabled && !options.ablation.generic_mut;
     #[cfg(not(feature = "fuzz-ablation"))]
     let ablation_shadow = true;
-    let shadow_enabled = ablation_shadow && options.difftest.is_some() && shadow_catalog.has_candidates();
+    #[cfg(feature = "fuzz-drvfuzz")]
+    let drvfuzz_allow_shadow = !options.drvfuzz_mode.is_only();
+    #[cfg(not(feature = "fuzz-drvfuzz"))]
+    let drvfuzz_allow_shadow = true;
+    let shadow_enabled =
+        ablation_shadow && drvfuzz_allow_shadow && options.difftest.is_some() && shadow_catalog.has_candidates();
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);
     if isa.is_some() {
@@ -1221,6 +1230,71 @@ pub(super) fn run<B: BV>(
                                 break;
                             }
                             continue;
+                        }
+                    }
+                    #[cfg(feature = "fuzz-drvfuzz")]
+                    {
+                        let use_drvfuzz_sdmodel = options.drvfuzz_mode.is_only()
+                            || (options.drvfuzz_mode.is_hybrid()
+                                && options.difftest.is_some()
+                                && matches!(
+                                    &scheduled,
+                                    Scheduled::Mutation { job, .. }
+                                        if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == 0
+                                ));
+                        if use_drvfuzz_sdmodel {
+                            if let Scheduled::Mutation { mut job, parent_entry, target_index } = scheduled {
+                                let generate_started = Instant::now();
+                                let mut claimed = None;
+                                for _ in 0..4 {
+                                    let mut candidate = job.parent.clone();
+                                    let changes =
+                                        super::drvfuzz::apply_sdmodel_mutation(&mut candidate, &mut job.rng, true);
+                                    if schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
+                                        claimed = Some((candidate, changes));
+                                        break;
+                                    }
+                                }
+                                preparation.mutate.record(generate_started.elapsed());
+                                reservation.generated(None);
+                                let Some((mut candidate, changes)) = claimed else {
+                                    preparation.duplicates += 1;
+                                    continue;
+                                };
+                                let identity = classes[target_index].clone();
+                                candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+                                let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
+                                    schema_version: 1,
+                                    sample_id: candidate.sample_id,
+                                    path_signature: identity.path_signature,
+                                    guard_order: Vec::new(),
+                                    guard_vector: identity.guard_vector.clone(),
+                                    guard_assignment: BTreeMap::new(),
+                                    guard_unique: true,
+                                    post_unique: true,
+                                    sample: candidate.clone(),
+                                })
+                                .unwrap();
+                                row["clause_id"] = json!(identity.clause_id);
+                                super::io::canonical_coordinates(&mut row);
+                                job.record["changes"] = changes;
+                                job.record["actual_identity"] = json!(&identity);
+                                job.record["actual_certified"] = json!(false);
+                                let input = Prepared {
+                                    sample: candidate,
+                                    record: job.record,
+                                    judged: Some(row.clone()),
+                                    certificate: Some(row),
+                                    feature: None,
+                                    extraction: std::time::Duration::ZERO,
+                                    parent_entry: Some(parent_entry),
+                                };
+                                if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule)
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
                         }
                     }
                     let (sample, mut record, parent_entry) = match scheduled {

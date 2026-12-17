@@ -202,6 +202,8 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
         ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -384,6 +386,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
         ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
@@ -628,6 +632,8 @@ fn test_options(output: &Path) -> Options {
         certify_all: false,
         #[cfg(feature = "fuzz-ablation")]
         ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
         feedback: FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -952,6 +958,8 @@ sys.exit(7)
         certify_all,
         #[cfg(feature = "fuzz-ablation")]
         ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,

@@ -416,7 +416,12 @@ impl<'a> CampaignOutput<'a> {
         });
         let known = finding.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug");
         let finding_reward = new_bug && options.feedback != FeedbackSelection::None;
-        let can_admit = regression || (!known && (model.is_some() || points.is_some() || finding_reward));
+        #[cfg(feature = "fuzz-drvfuzz")]
+        let drvfuzz_active = options.drvfuzz_mode.is_enabled();
+        #[cfg(not(feature = "fuzz-drvfuzz"))]
+        let drvfuzz_active = false;
+        let can_admit =
+            regression || (!known && (model.is_some() || points.is_some() || finding_reward || drvfuzz_active));
         let certified_sample =
             input.certificate.as_ref().filter(|_| actual_class.is_some() && can_admit && effective).map(|row| {
                 let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
@@ -426,7 +431,19 @@ impl<'a> CampaignOutput<'a> {
 
         let (added, new_coverage, scores) = {
             let mut state = schedule.state.lock().unwrap();
-            let new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
+            #[allow(unused_mut)]
+            let mut new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
+            #[cfg(feature = "fuzz-drvfuzz")]
+            if options.drvfuzz_mode.is_enabled() && effective {
+                let states = {
+                    let parent_sample = input
+                        .parent_entry
+                        .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
+                        .map(|entry| &entry.sample);
+                    crate::isarch::fuzz::drvfuzz::label_sample_sequence(&input.sample, parent_sample)
+                };
+                new_coverage += state.drvfuzz_transitions.record_states(&states);
+            }
             if let Some(class) = actual_class {
                 state.hits[class] += usize::from(effective);
                 if effective
@@ -584,14 +601,19 @@ impl<'a> CampaignOutput<'a> {
         let stages = self.stages.snapshot();
         self.report.finish();
         self.hardware.write_summary(&options.output);
-        write_json(
-            &options.output.join("feedback-summary.json"),
-            &json!({
-                "selection":options.feedback,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
-                "corpus_added":state.admitted,"rounds":state.rounds.completed,
-                "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
-            }),
-        );
+        #[allow(unused_mut)]
+        let mut feedback_summary = json!({
+            "selection":options.feedback,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
+            "corpus_added":state.admitted,"rounds":state.rounds.completed,
+            "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
+        });
+        #[cfg(feature = "fuzz-drvfuzz")]
+        if options.drvfuzz_mode.is_enabled() {
+            feedback_summary["drvfuzz_mode"] = json!(options.drvfuzz_mode);
+            feedback_summary["drvfuzz_transitions"] = json!(state.drvfuzz_transitions.unique_transitions());
+            feedback_summary["drvfuzz_transitions_observed"] = json!(state.drvfuzz_transitions.total_observed());
+        }
+        write_json(&options.output.join("feedback-summary.json"), &feedback_summary);
         stages
     }
 }

@@ -4,6 +4,8 @@ mod classifier;
 mod corpus;
 mod dag;
 mod difftest;
+#[cfg(feature = "fuzz-drvfuzz")]
+pub(crate) mod drvfuzz;
 mod feedback;
 mod generation;
 #[cfg(feature = "fuzz-ablation")]
@@ -76,6 +78,8 @@ pub use feedback::FeedbackSelection;
 use isla_lib::executor::samples::{Sample, SampleChecker};
 #[cfg(feature = "fuzz-ablation")]
 pub use options::{AblationOptions, ShadowMode};
+#[cfg(feature = "fuzz-drvfuzz")]
+pub use drvfuzz::DrvFuzzMode;
 pub use options::{KnownBugPolicy, Mode, Options};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
