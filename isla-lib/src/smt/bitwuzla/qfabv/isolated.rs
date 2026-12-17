@@ -55,7 +55,9 @@ pub(super) struct Context {
 impl Context {
     pub(super) fn new() -> Self {
         unsafe {
-            let api = AVAILABLE.lock().unwrap().pop().unwrap_or_else(|| Api::load());
+            // 先释放池锁再调用 dlmopen，避免加载耗时串行化或在失败时污染隔离池锁。
+            let pooled = AVAILABLE.lock().unwrap().pop();
+            let api = pooled.unwrap_or_else(|| Api::load());
             let config = (api.mk_config)();
             let raw = (api.mk_context)(config);
             (api.del_config)(config);
