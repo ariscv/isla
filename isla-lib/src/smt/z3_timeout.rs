@@ -467,7 +467,9 @@ pub(super) fn timeout_error(
     }
 }
 
-const OPTIONAL_BOOL_PROOF_BUDGET: Duration = Duration::from_secs(30);
+// 实测 pmp2/pmp32 LOAD/STORE 6h 直方图：74%–81% 的可选布尔恒值证明在 5s 内完成，
+// 5s–30s 仅占 19%–26% 调用却消耗 86%–93% 耗时。5s 截断同时避免在可选化简上启动 5s 延迟 Z3 竞速。
+const OPTIONAL_BOOL_PROOF_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(super) struct QueryDeadline {
