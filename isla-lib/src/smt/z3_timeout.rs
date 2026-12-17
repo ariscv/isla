@@ -63,7 +63,7 @@ pub(super) enum Z3TimeoutError {
     Interrupted(Duration),
 }
 
-struct Z3InterruptHandle {
+pub(super) struct Z3InterruptHandle {
     context: Z3_context,
     interrupted: bool,
 }
@@ -72,11 +72,11 @@ unsafe impl Send for Z3InterruptHandle {}
 unsafe impl Sync for Z3InterruptHandle {}
 
 impl Z3InterruptHandle {
-    fn from_context(context: Z3_context) -> Self {
+    pub(super) fn from_context(context: Z3_context) -> Self {
         Z3InterruptHandle { context, interrupted: false }
     }
 
-    fn interrupt(&self) {
+    pub(super) fn interrupt(&self) {
         unsafe { Z3_interrupt(self.context) }
     }
 }
@@ -669,6 +669,7 @@ fn checked_solver_call(
     assumptions: &[Z3_ast],
     deadline: Option<QueryDeadline>,
     lowering: Option<&super::sat::Lowering>,
+    complete: bool,
 ) -> (Result<Z3_lbool, Z3TimeoutError>, Duration) {
     let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
     let started = Instant::now();
@@ -699,7 +700,7 @@ fn checked_solver_call(
         || {
             count_native_check();
             match lowering {
-                Some(query) => unsafe { query.check(solver, assumptions, effective.map(|d| d.until)) },
+                Some(query) => unsafe { query.check(solver, assumptions, effective.map(|d| d.until), complete) },
                 None => solver_check(context, solver, assumptions, count),
             }
         },
@@ -750,7 +751,8 @@ pub(super) fn check_and_report(
     if let Some(result) = test_solver_result(operation, context, solver, assumptions.len()) {
         return Ok(result);
     }
-    let (result, elapsed) = checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering);
+    let (result, elapsed) =
+        checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering, true);
     #[cfg(feature = "smt-thread-interrupt")]
     if let Err(Z3TimeoutError::Interrupted(limit)) = result {
         if verification_error().is_none() {
@@ -849,7 +851,8 @@ pub(super) fn check_probe(
         return Ok(result);
     }
     let deadline = query_deadline();
-    let (result, elapsed) = checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering);
+    let (result, elapsed) =
+        checked_solver_call(operation, source, context, solver, assumptions, deadline, lowering, false);
     result.map_err(|error| probe_error(operation, source, context, solver, assumptions, elapsed, error))
 }
 
