@@ -3212,15 +3212,43 @@ pub(super) mod tests {
             bitwuzla::TEST_RACE_NOW.set(true);
             assert_eq!(query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions), Ok(Z3_L_FALSE));
             assert!(bitwuzla::TEST_Z3_RESULTS.take().is_empty());
-            let permits: Vec<_> = (0..HEAVY_QUERY_CAPACITY).map(|_| HEAVY_QUERIES.try_acquire().unwrap()).collect();
-            bitwuzla::TEST_RACE_NOW.set(true);
-            assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
-            assert!(bitwuzla::TEST_Z3_RESULTS.take().is_empty());
-            drop(permits);
             bitwuzla::TEST_RACE_NOW.set(true);
             assert_eq!(query.check_lowered(SmtOperation::CheckSatAssuming, &assumptions, info), Ok(Z3_L_FALSE));
             assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_FALSE, true)]);
             assert_eq!(query.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn bitwuzla_qfabv_retries_after_full_admission() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::bitwuzla_qfabv_retries_after_full_admission")) {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        unsafe {
+            let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
+            let root = parse_assertion(&ctx, c"(declare-const x (_ BitVec 8)) (assert (= (bvmul x x) #x09))");
+            Z3_solver_assert(ctx.z3_ctx, query.z3_solver, root.z3_ast);
+            let opposite = root.mk_not();
+            let mut permits: Vec<_> = (0..HEAVY_QUERY_CAPACITY).map(|_| HEAVY_QUERIES.try_acquire().unwrap()).collect();
+            let permit = permits.pop().unwrap();
+            let (waiting, ready) = std::sync::mpsc::channel();
+            TEST_ADMISSION_WAITING.set(Some(waiting));
+            bitwuzla::TEST_RACE_NOW.set(true);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    // 等首次申请确实失败再归还一份额度，不依赖线程调度顺序。
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drop(permit);
+                });
+                let answer =
+                    query.check_lowered(SmtOperation::CheckSatAssuming, &[opposite.z3_ast], SourceLoc::unknown());
+                assert_eq!(answer, Ok(Z3_L_FALSE));
+                assert_eq!(bitwuzla::TEST_Z3_RESULTS.take(), vec![(Z3_L_FALSE, true)]);
+            });
+            assert_eq!(HEAVY_QUERIES.active(), HEAVY_QUERY_CAPACITY - 1);
         }
     }
 
