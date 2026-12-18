@@ -272,13 +272,24 @@ SECTIONS {{
                     "writes":case.memory_writes,"pte_addresses":case.riscv().pte_addresses,"symbols":built.symbols,"elf":built.elf,
                     "elf_sha256":expected_hash,"build_command":built.build_command,"host":self.host,"entry_mode":self.entry_mode}),
             );
-            let coverage = (self.verilator_coverage
+            let verilator_cov = request.feedback.enabled("verilator_cov");
+            let always_dump = std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+            let coverage_dump = (self.verilator_coverage
                 && matches!(self.host, EmuHost::Local)
-                && request.feedback.enabled("verilator_cov"))
+                && (verilator_cov || always_dump))
             .then(|| directory.join("coverage.dat"));
-            coverage_file.clone_from(&coverage);
-            let probe =
-                host::run(&self.host, &self.settings, built, &self.files, directory, stop, coverage.as_deref())?;
+            if verilator_cov {
+                coverage_file.clone_from(&coverage_dump);
+            }
+            let probe = host::run(
+                &self.host,
+                &self.settings,
+                built,
+                &self.files,
+                directory,
+                stop,
+                coverage_dump.as_deref(),
+            )?;
             let mut evidence = probe.outcome.evidence().as_object().unwrap().clone();
             let log_path = directory.join("difftest.log");
             evidence.extend(
