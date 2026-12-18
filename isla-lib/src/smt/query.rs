@@ -297,9 +297,7 @@ impl SatLoweringFragment<'_> {
             if !self.string_constants.contains(&constant) {
                 break Ok(constant);
             }
-            if stopping() {
-                break Err(SmtError::ProgramStopped);
-            }
+            z3_timeout::check_query()?;
         }
     }
 }
@@ -337,12 +335,7 @@ unsafe fn sat_lowering_fragment<'ctx>(
     let has_string_name =
         |app| Z3_get_symbol_kind(ctx, Z3_get_decl_name(ctx, Z3_get_app_decl(ctx, app))) == SymbolKind::String;
     while let Some(node) = pending.pop() {
-        if let Some(error) = z3_timeout::expired_bool_proof() {
-            return Err(error);
-        }
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        z3_timeout::check_query()?;
         if !visited.insert(node) {
             continue;
         }
@@ -372,9 +365,7 @@ unsafe fn sat_lowering_fragment<'ctx>(
                 k if k == SortKind::Datatype as u32 => {
                     if enums.insert(scalar) {
                         for i in 0..Z3_get_datatype_sort_num_constructors(ctx, scalar) {
-                            if stopping() {
-                                return Err(SmtError::ProgramStopped);
-                            }
+                            z3_timeout::check_query()?;
                             if Z3_get_domain_size(ctx, Z3_get_datatype_sort_constructor(ctx, scalar, i)) != 0 {
                                 return Ok(None);
                             }
@@ -393,10 +384,11 @@ unsafe fn sat_lowering_fragment<'ctx>(
                 }
                 // 第一次遇到写后读才扫描原始共享 DAG。每个不同的（写节点，读索引）
                 // 最多生成一个条件值，生成前扣费，防止新引入的节点反过来增加预算。
-                let (nodes, interrupted) =
-                    *expansion_budget.get_or_insert_with(|| count_ast_nodes(ctx, assertions.to_vec(), |_| stopping()));
+                let (nodes, interrupted) = *expansion_budget.get_or_insert_with(|| {
+                    count_ast_nodes(ctx, assertions.to_vec(), |_| z3_timeout::check_query().is_err())
+                });
                 if interrupted {
-                    return Err(SmtError::ProgramStopped);
+                    return Err(z3_timeout::expired_bool_proof().unwrap_or(SmtError::ProgramStopped));
                 }
                 if expanded_reads.len() >= nodes {
                     return Ok(None);
@@ -485,18 +477,14 @@ unsafe fn sat_lowering_fragment<'ctx>(
                     ) =>
             {
                 for i in 0..arity {
-                    if stopping() {
-                        return Err(SmtError::ProgramStopped);
-                    }
+                    z3_timeout::check_query()?;
                     pending.push(Z3_get_app_arg(ctx, app, i));
                 }
             }
             _ => return Ok(None),
         }
     }
-    if stopping() {
-        return Err(SmtError::ProgramStopped);
-    }
+    z3_timeout::check_query()?;
     Ok(Some(SatLoweringFragment {
         nodes: visited.len(),
         may_share_divisor: has_shift && remainders >= 2,
@@ -580,6 +568,7 @@ impl<'ctx> EnumLowering<'ctx> {
         // 标量和自由数组按零元应用匹配，函数按声明匹配。当前公式直接引用的旧编码是独立输入。
         let mut codes = ahash::AHashMap::new();
         for (original, code) in previous {
+            z3_timeout::check_query()?;
             if Z3_get_ast_kind(z3, original.z3_ast) == AstKind::FuncDecl {
                 let function = Z3_to_func_decl(z3, code.z3_ast);
                 if !fragment.functions.contains(&function) {
@@ -590,9 +579,7 @@ impl<'ctx> EnumLowering<'ctx> {
             }
         }
         for &sort in &fragment.enums {
-            if stopping() {
-                return Err(SmtError::ProgramStopped);
-            }
+            z3_timeout::check_query()?;
             let count = Z3_get_datatype_sort_num_constructors(z3, sort);
             let width = (u32::BITS - count.checked_sub(1).unwrap().leading_zeros()).max(1);
             let bitvector_sort = Sort::bitvec(ctx, width);
@@ -601,9 +588,7 @@ impl<'ctx> EnumLowering<'ctx> {
             });
             encodings.insert(sort, EnumEncoding { bitvector_sort, bound });
             for member in 0..count {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
+                z3_timeout::check_query()?;
                 members.insert(Z3_get_datatype_sort_constructor(z3, sort, member), member);
             }
         }
@@ -613,12 +598,7 @@ impl<'ctx> EnumLowering<'ctx> {
         for &root in assertions {
             pending.push((root, false));
             while let Some((node, ready)) = pending.pop() {
-                if let Some(error) = z3_timeout::expired_bool_proof() {
-                    return Err(error);
-                }
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
+                z3_timeout::check_query()?;
                 if lowered.terms.contains_key(&node) {
                     continue;
                 }
@@ -637,9 +617,7 @@ impl<'ctx> EnumLowering<'ctx> {
                 if !ready && arity > 0 {
                     pending.push((node, true));
                     for index in (0..arity).rev() {
-                        if stopping() {
-                            return Err(SmtError::ProgramStopped);
-                        }
+                        z3_timeout::check_query()?;
                         pending.push((Z3_get_app_arg(z3, app, index), false));
                     }
                     continue;
@@ -647,9 +625,7 @@ impl<'ctx> EnumLowering<'ctx> {
                 args.clear();
                 let mut changed = false;
                 for index in 0..arity {
-                    if stopping() {
-                        return Err(SmtError::ProgramStopped);
-                    }
+                    z3_timeout::check_query()?;
                     let original = Z3_get_app_arg(z3, app, index);
                     let rewritten = lowered.term(original);
                     changed |= original != rewritten;
@@ -738,9 +714,7 @@ impl<'ctx> EnumLowering<'ctx> {
                         let mut bases = vec![Z3_get_app_arg(z3, app, 0)];
                         let mut visited = ahash::AHashSet::new();
                         while let Some(array) = bases.pop() {
-                            if stopping() {
-                                return Err(SmtError::ProgramStopped);
-                            }
+                            z3_timeout::check_query()?;
                             if !visited.insert(array) || lowered.term(array) == array {
                                 continue;
                             }
@@ -896,9 +870,7 @@ impl SatLoweringModel<'_> {
                     return Ok(false);
                 }
                 let verified = witness_shadow::verify_complete_query(query.ctx, model, complete, original_target);
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
+                z3_timeout::check_query()?;
                 if let Some(error) = z3_timeout::verification_error() {
                     return Err(error);
                 }
@@ -1016,9 +988,7 @@ impl<'ctx> RegionQuery<'ctx> {
                 }
             }
             for &ast in base {
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
+                z3_timeout::check_query()?;
                 query.prefix.push(witness_shadow::owned_ast(ctx, ast));
             }
             Ok(query)
@@ -1500,9 +1470,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             return Ok(None);
         }
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        z3_timeout::check_query()?;
         let (mut complete, _) = self.region_query_complete(assumptions, None);
         complete.extend(derived.iter().map(|ast| ast.z3_ast));
         let ctx = self.ctx.z3_ctx;
@@ -1550,10 +1518,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut query = unsafe { self.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
             let (ordered, stable_len) = self.region_query_complete(assumptions, Some(path_len));
             let path_end = ordered.len() - (assumptions.len() - path_len);
-            let lowered = |&term| unsafe { witness_shadow::owned_ast(self.ctx, lowering.term(term)) };
+            let lowered = |&term| {
+                z3_timeout::check_query()?;
+                Ok(unsafe { witness_shadow::owned_ast(self.ctx, lowering.term(term)) })
+            };
             query.lowering.as_mut().unwrap().incremental = Some(bitwuzla::Incremental {
-                stable: ordered[..stable_len].iter().map(lowered).collect(),
-                guards: ordered[stable_len..path_end].iter().map(lowered).collect(),
+                stable: ordered[..stable_len].iter().map(lowered).collect::<Result<_, SmtError>>()?,
+                guards: ordered[stable_len..path_end].iter().map(lowered).collect::<Result<_, SmtError>>()?,
                 cache: Cell::new(self.bitwuzla_boolean.take().map(|prefix| prefix.session)),
             });
             query.sat_model = Some(sat_model);
@@ -1564,9 +1535,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.ctx.config.rlimit.is_none() && self.ctx.config.native_timeout.is_none() {
             let verified_slice = |solver: &mut Self, query: &QuerySolver<'ctx>| -> Result<bool, SmtError> {
                 let result = query.check_probe(SmtOperation::CheckSat, info, &[])?;
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
+                z3_timeout::check_query()?;
                 if result != Z3_L_TRUE {
                     return Ok(false);
                 }
@@ -1775,9 +1744,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let mut largest = Vec::new();
                     let mut selected = 0;
                     for (index, &term) in conjuncts.iter().enumerate() {
-                        if stopping() {
-                            return Err(SmtError::ProgramStopped);
-                        }
+                        z3_timeout::check_query()?;
                         if unsafe { rewrite::application(ctx, term) }.is_some_and(|(_, kind)| kind == decl_kind::OR) {
                             let disjuncts = unsafe { flatten_connective(ctx, &[term], decl_kind::OR) }
                                 .ok_or(SmtError::ProgramStopped)?;
@@ -1803,9 +1770,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let global_timeout_ms = z3_global_timeout_ms();
                     let started = Instant::now();
                     for arm in arms.into_iter().take(SLICE_ATTEMPTS) {
-                        if stopping() {
-                            return Err(SmtError::ProgramStopped);
-                        }
+                        z3_timeout::check_query()?;
                         let remaining = SLICE_TOTAL_BUDGET.saturating_sub(started.elapsed()).as_millis();
                         if remaining == 0 {
                             break;
@@ -1892,9 +1857,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     )?
                 };
                 self.bitwuzla_prefix = prefix;
-                if stopping() {
-                    return Err(SmtError::ProgramStopped);
-                }
+                z3_timeout::check_query()?;
                 if Instant::now() >= deadline.until {
                     return Err(z3_timeout::probe_error(
                         SmtOperation::CheckSat,
@@ -1927,9 +1890,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return Ok(Some(answer));
             }
         }
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        z3_timeout::check_query()?;
         let solver = {
             let _setup = WorkTimer::start(WorkKind::QuerySetup);
             let mut query = unsafe { self.build_sat_lowering_query(&fragment, &lowering, &complete, None)? };
@@ -1945,9 +1906,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         path_len: usize,
         snapshot_requested: bool,
     ) -> Result<QuerySolver<'ctx>, SmtError> {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        z3_timeout::check_query()?;
         if crate::executor::stats::region_progress::needs_footprint() {
             self.profile_query_footprint(assumptions, path_len);
         }
@@ -1987,15 +1946,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 reusable.prefix.truncate(common);
                 let mut domains = DivisorDomains::default();
                 for &original in &complete[common..] {
-                    if stopping() {
-                        return Err(SmtError::ProgramStopped);
-                    }
+                    z3_timeout::check_query()?;
                     let lowered = rewrite::narrow::lower_in_batch(self.ctx, original, &mut domains, |scanned| {
                         reusable.prefix[scanned..].iter().map(|ast| ast.z3_ast)
                     });
-                    if stopping() {
-                        return Err(SmtError::ProgramStopped);
-                    }
+                    z3_timeout::check_query()?;
                     Z3_solver_push(self.ctx.z3_ctx, reusable.z3_solver);
                     Z3_solver_assert(
                         self.ctx.z3_ctx,

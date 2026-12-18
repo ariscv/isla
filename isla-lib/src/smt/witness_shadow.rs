@@ -45,12 +45,13 @@ fn simplify_witness_formula<'ctx>(
     if witness_time_left(deadline).is_zero() {
         return Err(Expired);
     }
-    let mut reduced = formula.substitute_bindings(bindings).ok_or(Hit(Error(SmtError::ProgramStopped)))?;
+    let stopped = || Hit(Error(z3_timeout::expired_bool_proof().unwrap_or(SmtError::ProgramStopped)));
+    let mut reduced = formula.substitute_bindings(bindings).ok_or_else(stopped)?;
     if witness_time_left(deadline).is_zero() {
         return Err(Expired);
     }
     if !reduced.simplify() {
-        return Err(Hit(Error(SmtError::ProgramStopped)));
+        return Err(stopped());
     }
     if witness_time_left(deadline).is_zero() {
         return Err(Expired);
@@ -304,7 +305,7 @@ impl<'ctx> Bank<'ctx> {
             Z3_inc_ref(self.ctx.z3_ctx, root);
             let root = Ast { ctx: self.ctx, z3_ast: root };
             for source in self.models.iter().rev() {
-                if program_control::stopping() {
+                if z3_timeout::check_query().is_err() {
                     return (serde_json::json!({"sat_claim":false,"reason":"stopped"}), None);
                 }
                 attempts += 1;
@@ -3555,7 +3556,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         let Some(original_target) = original_target else { return false };
         let rotation = rotated_range::RotatedTarget::new(original_target);
-        if rotation.is_empty() || program_control::stopping() {
+        if rotation.is_empty() || z3_timeout::check_query().is_err() {
             return false;
         }
         let current = self.stashed_model;
@@ -4032,7 +4033,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return Hit(Error(SmtError::ProgramStopped));
         }
         // 同一查询从调用方开始计时。种子、补全和字段试值共用剩余时间。
-        let deadline = started + WITNESS_COMPLETION_BUDGET;
+        let mut deadline = started + WITNESS_COMPLETION_BUDGET;
+        if let Some(proof) = z3_timeout::optional_bool_deadline() {
+            deadline = deadline.min(proof.until);
+        }
         if witness_time_left(deadline).is_zero() {
             return Expired;
         }
@@ -4665,7 +4669,7 @@ unsafe fn repair_compound<'ctx>(
     let mut repaired_premises: Vec<_> = jointly_repaired.into_iter().collect();
     let mut repaired_definition = false;
     let mut recomputed_definitions = false;
-    while budget > 0 && !program_control::stopping() {
+    while budget > 0 && z3_timeout::check_query().is_ok() {
         let premise = violated.take().or_else(|| repairable_premise(root, copy.model, &premises)).or_else(|| {
             if program_control::stopping() {
                 return None;
@@ -4775,9 +4779,7 @@ unsafe fn search<'ctx>(
 ) -> Option<ModelCopy<'ctx>> {
     while let Some((term, positive)) = pending.pop() {
         *budget = budget.checked_sub(1)?;
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         let z3 = ctx.z3_ctx;
         let (app, kind) = application(z3, term)?;
         let arg = |index| Z3_get_app_arg(z3, app, index);

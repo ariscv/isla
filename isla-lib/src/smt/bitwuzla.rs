@@ -6,6 +6,7 @@ pub(super) use grid::refute_grid;
 #[cfg(test)]
 pub(super) use grid::TEST_GRID_START;
 mod ffi;
+mod optional;
 mod qfabv;
 pub(super) const DELAY: std::time::Duration = qfabv::DELAY;
 mod replay;
@@ -164,7 +165,18 @@ pub(super) unsafe fn check(
         else {
             return Z3_L_UNDEF;
         };
-        let (answer, reusable) = qfabv::search(query, &mut prefix.session, complete, roots.into_iter());
+        let optional = z3_timeout::optional_bool_deadline().is_some();
+        #[cfg(test)]
+        let optional = optional && !TEST_RACE_NOW.get();
+        let (answer, reusable) = if optional {
+            let Some((session, result)) = optional::solve(prefix.session, until.unwrap()) else {
+                return Z3_L_UNDEF;
+            };
+            prefix.session = session;
+            (finish(query, &prefix.session, result, &prefix.session.interrupt), true)
+        } else {
+            qfabv::search(query, &mut prefix.session, complete, roots.into_iter())
+        };
         if reusable && answer != Z3_L_UNDEF {
             incremental.cache.set(prefix.retract(permanent));
         }
@@ -378,11 +390,14 @@ impl<'ctx> Prefix<'ctx> {
         roots: &[Z3_ast],
         interrupt: Interrupt,
     ) -> Option<(Self, Translation)> {
+        if interrupt.stopped() {
+            return None;
+        }
         let z3 = query.ctx.z3_ctx;
         // 逻辑前缀保留原比较。只查已有的无前提改写，且必须与实际提交的断言完全相同。
         let mut base: ahash::AHashSet<_> = {
             let lowered = query.ctx.lowered_terms.borrow();
-            stable.map(|term| lowered.submitted(term)).collect()
+            stable.map(|term| (!interrupt.stopped()).then(|| lowered.submitted(term))).collect::<Option<_>>()?
         };
         let current: ahash::AHashSet<_> = roots.iter().copied().collect();
         base.retain(|term| current.contains(term));
@@ -390,11 +405,17 @@ impl<'ctx> Prefix<'ctx> {
         if let Some(incremental) = &query.incremental {
             let lowered = query.ctx.lowered_terms.borrow();
             for guard in &incremental.guards {
+                if interrupt.stopped() {
+                    return None;
+                }
                 let term = lowered.submitted(guard.z3_ast);
                 if current.contains(&term) && !base.contains(&term) {
                     guards.insert(term);
                 }
             }
+        }
+        if interrupt.stopped() {
+            return None;
         }
         let mut prefix = match cache.filter(|old| {
             let inherited = old.arm.as_ref().map_or(old.roots.len(), |(len, _)| *len);
@@ -541,6 +562,9 @@ impl Session {
                     run();
                 }
             }
+            if self.interrupt.stopped() || exact_done() {
+                return false;
+            }
             bitwuzla_assert(self.solver, self.translated.terms[&root]);
             #[cfg(test)]
             {
@@ -550,7 +574,7 @@ impl Session {
                 }
             }
         }
-        true
+        !self.interrupt.stopped() && !exact_done()
     }
 }
 
@@ -566,20 +590,25 @@ unsafe fn finish(query: &sat::Lowering<'_>, session: &Session, result: u32, inte
             Z3_model_inc_ref(z3, model);
             let owned = witness_shadow::ModelCopy { ctx: query.ctx, model };
             for &node in &session.translated.applications {
-                if interrupt.stopped() {
-                    return Z3_L_UNDEF;
-                }
                 let app = rewrite::ast_as_app_unchecked(z3, node);
                 let decl = Z3_get_app_decl(z3, app);
-                let value = session.value(query.ctx, node);
+                let Some(value) = session.value(query.ctx, node, interrupt) else { return Z3_L_UNDEF };
                 let arity = Z3_get_app_num_args(z3, app);
                 if arity == 0 {
                     Z3_add_const_interp(z3, model, decl, value.z3_ast);
                 } else {
-                    let inputs: Vec<_> =
-                        (0..arity).map(|i| session.value(query.ctx, Z3_get_app_arg(z3, app, i))).collect();
+                    let mut inputs = Vec::with_capacity(arity as usize);
+                    for i in 0..arity {
+                        let Some(input) = session.value(query.ctx, Z3_get_app_arg(z3, app, i), interrupt) else {
+                            return Z3_L_UNDEF;
+                        };
+                        inputs.push(input);
+                    }
                     sat::add_entry(z3, model, decl, &inputs, &value);
                 }
+            }
+            if interrupt.stopped() {
+                return Z3_L_UNDEF;
             }
             query.model.replace(Some(owned));
             Z3_L_TRUE
@@ -600,7 +629,10 @@ impl Drop for ModelTerm {
 }
 
 impl Session {
-    unsafe fn value<'ctx>(&self, ctx: &'ctx Context, node: Z3_ast) -> Ast<'ctx> {
+    unsafe fn value<'ctx>(&self, ctx: &'ctx Context, node: Z3_ast, interrupt: &Interrupt) -> Option<Ast<'ctx>> {
+        if interrupt.stopped() {
+            return None;
+        }
         let z3 = ctx.z3_ctx;
         let sort = Z3_get_sort(z3, node);
         let mut term = ModelTerm(bitwuzla_get_value(self.solver, self.translated.terms[&node]));
@@ -612,13 +644,16 @@ impl Session {
             other => panic!("Bitwuzla 模型中意外的标量排序 {other:?}"),
         };
         if Z3_get_sort_kind(z3, sort) != SortKind::Array {
-            return scalar(sort, term);
+            return Some(scalar(sort, term));
         }
         // 读取完整的常量数组及写链，保留数组等式和未显式读取位置的默认值。
         let domain = Z3_get_array_sort_domain(z3, sort);
         let range = Z3_get_array_sort_range(z3, sort);
         let mut stores = Vec::new();
         let mut value = loop {
+            if interrupt.stopped() {
+                return None;
+            }
             let mut count = 0;
             let children = bitwuzla_term_get_children(term.0, &mut count);
             match bitwuzla_term_get_kind(term.0) {
@@ -636,9 +671,12 @@ impl Session {
             }
         };
         for (index, element) in stores.into_iter().rev() {
+            if interrupt.stopped() {
+                return None;
+            }
             value = value.mk_store(&scalar(domain, index), &scalar(range, element));
         }
-        value
+        Some(value)
     }
 
     unsafe fn translate(&mut self, node: Z3_ast, op: &Op, args: &mut Vec<Term>) -> Term {
@@ -779,6 +817,29 @@ impl Session {
             });
         }
         op(target, args, &[])
+    }
+}
+
+#[test]
+fn optional_bool_proof_stops_before_asserting_translated_root() {
+    use super::{query::tests::parse_assertion, Config, Z3Backend};
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::optional_bool_proof_stops_before_asserting_translated_root"
+    )) {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    unsafe {
+        let ast = parse_assertion(&ctx, c"(declare-const a Bool) (assert a)");
+        let root = ast.z3_ast;
+        let query = sat::Lowering::new(&ctx, None, Z3Backend::Bitwuzla, None);
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        let interrupt = Interrupt { until: Some(until), cancel: None };
+        TEST_ASSERTIONS.set((root, 0));
+        TEST_AFTER_TRANSLATE.set(Some(Box::new(move || sat::TEST_EXPIRED.set(until).unwrap())));
+        assert!(Prefix::prepare(&query, None, [root].into_iter(), &[root], interrupt).is_none());
+        assert_eq!(TEST_ASSERTIONS.get().1, 0);
     }
 }
 

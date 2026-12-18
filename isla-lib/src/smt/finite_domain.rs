@@ -86,9 +86,7 @@ pub(super) unsafe fn exhausted_by_disequalities(ctx: Z3_context, roots: &[Z3_ast
     let terms = query::flatten_connective(ctx, roots, decl_kind::AND).ok_or(SmtError::ProgramStopped)?;
     let mut excluded = ahash::AHashMap::<Z3_ast, ahash::AHashSet<u128>>::new();
     for &term in &terms {
-        if stopping() {
-            return Err(SmtError::ProgramStopped);
-        }
+        z3_timeout::check_query()?;
         let Some((app, kind)) = rewrite::application(ctx, term) else { continue };
         let comparison = match kind {
             decl_kind::NOT => {
@@ -703,7 +701,10 @@ impl<'ctx> Ast<'ctx> {
         let z3 = self.ctx.z3_ctx;
         // Z3 5.4 的 expr_safe_replace 不检查取消。逐节点代入可及时停止，量词仍由 Z3 处理绑定。
         unsafe {
-            (checks_enabled() || z3_timeout::partition_active() || BOOL_DEADLINE.get().is_some())
+            (checks_enabled()
+                || z3_timeout::partition_active()
+                || BOOL_DEADLINE.get().is_some()
+                || z3_timeout::optional_bool_deadline().is_some())
                 && Z3_is_app(z3, self.z3_ast)
                 && Z3_get_app_num_args(z3, projection::ast_as_app_unchecked(z3, self.z3_ast)) > 0
         }

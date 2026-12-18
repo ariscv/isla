@@ -83,7 +83,7 @@ impl<'m> FastEvaluator<'m> {
         if let Some(&cached) = self.memo.get(&node) {
             return cached;
         }
-        if program_control::stopping() {
+        if z3_timeout::check_query().is_err() {
             self.aborted = true;
             return EvalVal::Unknown;
         }

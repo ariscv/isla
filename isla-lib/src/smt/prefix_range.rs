@@ -5,7 +5,7 @@ mod rotated_bounds;
 use super::arithmetic::bitvector_constant_operand;
 use super::rewrite::{application, bitvector_width, extract_bitfield};
 use super::*;
-use crate::executor::program_control::stopping;
+use crate::smt::z3_timeout::rewrite_stopped as stopping;
 #[cfg(has_bitwuzla)]
 pub(super) use overlap::structural_suffix_zero;
 pub(super) use overlap::{GuardedLeaves, Overlap, OverlapTarget};
