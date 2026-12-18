@@ -31,6 +31,7 @@ thread_local! {
     pub(super) static TEST_Z3_RESULTS: std::cell::Cell<Vec<(Z3_lbool, bool)>> = const { std::cell::Cell::new(Vec::new()) };
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_ASSERTIONS: std::cell::Cell<(Z3_ast, usize)> = const { std::cell::Cell::new((ptr::null_mut(), 0)) };
+    static TEST_AFTER_TRANSLATE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TEST_RACE: std::cell::Cell<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_START_SEARCH: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
@@ -503,7 +504,7 @@ impl Session {
         for root in roots {
             pending.push((root, false));
             while let Some((node, ready)) = pending.pop() {
-                if self.interrupt.stopped() {
+                if exact_done() || self.interrupt.stopped() {
                     return false;
                 }
                 if self.translated.terms.contains_key(&node) {
@@ -535,6 +536,10 @@ impl Session {
                     self.translated.bounds.push(node);
                 }
                 self.translated.terms.insert(node, term);
+                #[cfg(test)]
+                if let Some(run) = TEST_AFTER_TRANSLATE.take() {
+                    run();
+                }
             }
             bitwuzla_assert(self.solver, self.translated.terms[&root]);
             #[cfg(test)]

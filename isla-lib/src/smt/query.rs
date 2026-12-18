@@ -2801,7 +2801,7 @@ pub(super) mod tests {
         // a 为奇数。低三位只有取 7 时加 2 才会进位，最后一格同时要求 tag = 2。
         let input = CString::new(format!(
             "(declare-const x (_ BitVec 8)) (declare-const tag (_ BitVec 2))
-             (declare-const choice (_ BitVec 1))
+             (declare-const choice (_ BitVec 1)) (declare-const p Bool) (declare-const q Bool)
              (define-fun a () (_ BitVec 8) (bvadd x (ite (= choice #b0) #x03 #x01)))
              (define-fun y () (_ BitVec 8) (bvadd a #x02))
              (assert (and (not (= ((_ extract 0 0) a) #b0))
@@ -2825,12 +2825,14 @@ pub(super) mod tests {
         let ctx = Context::new(Config::new());
         let solver = Solver::<B64>::new(&ctx);
         let info = SourceLoc::unknown();
+        // None 表示全部反证，Some 记录唯一可满足格化简后剩余的自由输入数。
         // 后两次把原始加数也暴露在边界上。任一固定的选择器猜测都会漏掉其中一个见证。
-        for (last, sat) in [
-            ("false", false),
-            ("true", true),
-            ("(= ((_ extract 2 0) x) (concat tag #b0))", true),
-            ("(= ((_ extract 2 0) x) (concat #b1 tag))", true),
+        for (last, expected_locks) in [
+            ("false", None),
+            ("true", Some(0)),
+            ("(or p q)", Some(2)),
+            ("(= ((_ extract 2 0) x) (concat tag #b0))", Some(0)),
+            ("(= ((_ extract 2 0) x) (concat #b1 tag))", Some(1)),
         ] {
             let root = carry_formula(&ctx, last);
             let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(20), info);
@@ -2840,19 +2842,25 @@ pub(super) mod tests {
                     partition::carry(&ctx, &fragment, &root, info, HEAVY_QUERIES.try_acquire().unwrap()).unwrap();
                 assert_eq!(partition::TEST_GRID.take(), (2, 3));
                 assert_eq!(HEAVY_QUERIES.active(), 0);
-                if !sat {
+                let Some(expected_locks) = expected_locks else {
                     assert!(matches!(outcome, partition::Outcome::Unsat));
+                    return;
+                };
+                let exact = lower_assertion(&solver, &root);
+                if expected_locks == 0 {
+                    // 消去等式后已无输入可固定，单独核对原式仍有见证。
+                    assert!(matches!(outcome, partition::Outcome::Unknown));
                 } else {
                     let partition::Outcome::Candidate(locks) = outcome else {
-                        panic!("最后一格必须产生候选")
+                        panic!("最后一格必须产生候选，条件为 {last}")
                     };
-                    let exact = lower_assertion(&solver, &root);
+                    assert_eq!(locks.len(), expected_locks);
                     for lock in locks {
                         Z3_solver_assert(ctx.z3_ctx, exact.z3_solver, lock.z3_ast);
                     }
-                    assert_eq!(exact.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
-                    assert!(witness_shadow::verify_complete_query(&ctx, exact.model(), &[root.z3_ast], None));
                 }
+                assert_eq!(exact.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+                assert!(witness_shadow::verify_complete_query(&ctx, exact.model(), &[root.z3_ast], None));
             });
         }
     }
@@ -2873,7 +2881,7 @@ pub(super) mod tests {
             let _checks = CheckScope::enter(true);
             let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(20), info);
             bitwuzla::TEST_GRID_START.set(Some(Box::new(move || {
-                assert!(HEAVY_QUERIES.active() >= 2);
+                assert_eq!(HEAVY_QUERIES.active(), 2);
                 if stop {
                     assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
                 } else {
@@ -4111,6 +4119,101 @@ pub(super) mod tests {
         true
     }
 
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn guard_cut_cancellation_during_substitution_is_inconclusive() {
+        if !default_tactic_child("smt::query::tests::guard_cut_cancellation_during_substitution_is_inconclusive") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let solver = Solver::<B64>::new(&ctx);
+        let input = c"(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8)) (declare-const a Bool)
+            (assert (let ((g (or a (bvule x y))) (h (or a (bvule y x))))
+                (and (or (and g h) a) (not g) (not h) (not a))))";
+        unsafe {
+            let root = parse_assertion(&ctx, input);
+            let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+            let prove = || guard_cut::proves_unsat(&solver, &fragment, &root, 0, info);
+            let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(20), info);
+            z3_timeout::with_query_deadline(deadline, || {
+                let before = z3_timeout::test_query_count();
+                {
+                    let _budget = z3_timeout::ProbeBudget::half_remaining();
+                    z3_timeout::TEST_ON_SUBSTITUTION.set(Some(Box::new(z3_timeout::ProbeBudget::expire_for_test)));
+                    assert_eq!(prove(), Ok(false));
+                    assert!(z3_timeout::TEST_ON_SUBSTITUTION.take().is_none());
+                    assert_eq!(z3_timeout::test_query_count(), before);
+                }
+                assert_eq!(prove(), Ok(true));
+
+                // 等代入开始再放行整式，确保整式结论不会被试探的取消覆盖。
+                let exact = lower_assertion(&solver, &root);
+                let (release, start) = std::sync::mpsc::channel();
+                bitwuzla::TEST_START_SEARCH.set(Some(start));
+                let result = bitwuzla::compete(
+                    exact.lowering.as_ref().unwrap(),
+                    &mut None,
+                    &[],
+                    exact.z3_solver,
+                    deadline.until,
+                    info,
+                    |_, _| {
+                        let _budget = z3_timeout::ProbeBudget::half_remaining();
+                        z3_timeout::TEST_ON_SUBSTITUTION.set(Some(Box::new(move || {
+                            release.send(()).unwrap();
+                            while !bitwuzla::exact_done() {
+                                assert!(Instant::now() < deadline.until);
+                                std::thread::yield_now();
+                            }
+                        })));
+                        assert_eq!(prove(), Ok(false));
+                        assert!(bitwuzla::exact_done());
+                        Ok(None::<()>)
+                    },
+                );
+                assert!(matches!(result, Ok(bitwuzla::Outcome::Exact(Z3_L_FALSE))));
+            });
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn guard_cut_native_check_and_core_obey_probe_budget() {
+        if !default_tactic_child("smt::query::tests::guard_cut_native_check_and_core_obey_probe_budget") {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let a = unsafe { parse_assertion(&ctx, c"(declare-const a Bool) (assert a)") };
+        let query = solver.query_from_assertions(&[a.z3_ast]);
+        let opposite = a.mk_not();
+        let assumptions = [opposite.z3_ast];
+        let check = || query.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions);
+        let core = || z3_timeout::assumption_core(ctx.z3_ctx, query.z3_solver, &assumptions, info);
+        let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(20), info);
+        z3_timeout::with_query_deadline(deadline, || {
+            assert_eq!(check(), Ok(Z3_L_FALSE));
+            let before = z3_timeout::path_smt_stats();
+            {
+                let _budget = z3_timeout::ProbeBudget::half_remaining();
+                z3_timeout::TEST_BEFORE_ASSUMPTION_CHECK.set(Some(Box::new(|_, _| {
+                    z3_timeout::ProbeBudget::expire_for_test();
+                })));
+                assert_eq!(check(), Ok(Z3_L_UNDEF));
+                assert_eq!(core(), Ok(None));
+                assert_eq!(query.check_probe(SmtOperation::CheckSat, info, &[]), Ok(Z3_L_UNDEF));
+            }
+            assert_eq!(z3_timeout::path_smt_stats().timeouts, before.timeouts);
+            assert_eq!(z3_timeout::query_deadline().unwrap().until, deadline.until);
+            assert_eq!(check(), Ok(Z3_L_FALSE));
+            assert_eq!(core(), Ok(Some(ahash::AHashSet::from_iter(assumptions))));
+        });
+    }
+
     #[test]
     fn guard_cut_assumption_core_is_complete_or_interrupted() {
         if !backend_child("smt::query::tests::guard_cut_assumption_core_is_complete_or_interrupted") {
@@ -5270,7 +5373,7 @@ pub(super) mod tests {
     }
 
     // SMT配置在进程内固定；沿用隔离子进程测试，避免其他回归先选Qfaufbv。
-    fn default_tactic_child(name: &str) -> bool {
+    pub(in crate::smt) fn default_tactic_child(name: &str) -> bool {
         if std::env::var("ISLA_REGION_QUERY_LIFETIME_TEST").as_deref() == Ok(name) {
             return true;
         }

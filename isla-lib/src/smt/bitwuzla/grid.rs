@@ -37,7 +37,7 @@ pub(in crate::smt) unsafe fn refute_grid<'ctx>(
                 if let Some(permit) = first.take().or_else(|| HEAVY_QUERIES.try_acquire()) {
                     let interrupt = Interrupt { until: Some(until), cancel: Some(cancel.clone()) };
                     let mut session = Session::with_abstraction(None, interrupt, false);
-                    if !session.assert_roots(ctx.z3_ctx, [cells[next].z3_ast].into_iter()) {
+                    if !session.assert_roots(ctx.z3_ctx, [cells[next].z3_ast].into_iter()) || stopped() {
                         return Outcome::Unknown;
                     }
                     // 与整式重放相同，移交整个会话，工作线程释放它后再归还额度。
@@ -105,7 +105,7 @@ pub(in crate::smt) unsafe fn refute_grid<'ctx>(
                             locks.push(witness_shadow::owned_ast(ctx, node).mk_eq(&session.0.value(ctx, node)));
                         }
                     }
-                    return Outcome::Candidate(locks);
+                    return if locks.is_empty() { Outcome::Unknown } else { Outcome::Candidate(locks) };
                 }
                 if result != BITWUZLA_UNSAT {
                     return Outcome::Unknown;
@@ -119,4 +119,56 @@ pub(in crate::smt) unsafe fn refute_grid<'ctx>(
             Outcome::Unsat
         }
     })
+}
+
+#[test]
+fn grid_stops_translation_when_exact_wins() {
+    use crate::smt::{query::tests::default_tactic_child, Config};
+    if !default_tactic_child("smt::bitwuzla::grid::grid_stops_translation_when_exact_wins") {
+        return;
+    }
+    let ctx = Context::new(Config::new());
+    let first = Ast::mk_bool(&ctx, false);
+    let last = first.mk_not();
+    TEST_ASSERTIONS.set((last.z3_ast, 0));
+    let done = Arc::new(AtomicBool::new(false));
+    assert!(EXACT_DONE.replace(Some(done.clone())).is_none());
+    // 前两格等待撤销。第三格译完首个子项时发布整式结论，根节点不应再提交。
+    TEST_GRID_START.set(Some(Box::new(move || {
+        TEST_AFTER_TRANSLATE.set(Some(Box::new(move || {
+            assert_eq!(HEAVY_QUERIES.active(), 3);
+            done.store(true, Ordering::Release);
+        })));
+    })));
+    let result = unsafe {
+        refute_grid(
+            &ctx,
+            &[first.clone(), first, last],
+            Instant::now() + Duration::from_secs(20),
+            SourceLoc::unknown(),
+            HEAVY_QUERIES.try_acquire().unwrap(),
+        )
+    };
+    assert!(EXACT_DONE.take().unwrap().load(Ordering::Acquire));
+    assert!(matches!(result, Outcome::Unknown));
+    assert_eq!(TEST_ASSERTIONS.get().1, 0);
+    assert_eq!(HEAVY_QUERIES.active(), 0);
+}
+
+#[test]
+fn grid_rejects_empty_candidate() {
+    if !crate::smt::query::tests::default_tactic_child("smt::bitwuzla::grid::grid_rejects_empty_candidate") {
+        return;
+    }
+    let ctx = Context::new(crate::smt::Config::new());
+    let result = unsafe {
+        refute_grid(
+            &ctx,
+            &[Ast::mk_bool(&ctx, true)],
+            Instant::now() + Duration::from_secs(20),
+            SourceLoc::unknown(),
+            HEAVY_QUERIES.try_acquire().unwrap(),
+        )
+    };
+    assert!(matches!(result, Outcome::Unknown));
 }
