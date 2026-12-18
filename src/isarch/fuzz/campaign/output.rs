@@ -422,6 +422,10 @@ impl<'a> CampaignOutput<'a> {
         (output, state, history_max.max(journal_max))
     }
 
+    pub(super) fn reset_campaign_started(&mut self, started: Instant) {
+        self.campaign_started = started;
+    }
+
     pub(super) fn record(
         &mut self,
         options: &Options,

@@ -1150,8 +1150,8 @@ fn analyze_single_path<B: BV>(
 }
 
 /// 跨同子句/同构造子的退休路径与 `SyncTrap` 路径共享语法 `dst` / `src` 槽位。
-pub fn analyze_paths<B: BV>(paths: &[ResidentPath<B>], shared: &SharedState<B>) -> Vec<ClauseIoSignature> {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(paths.len().max(1));
+pub fn analyze_paths<B: BV>(paths: &[ResidentPath<B>], shared: &SharedState<B>, threads: usize) -> Vec<ClauseIoSignature> {
+    let workers = threads.max(1).min(paths.len().max(1));
     let mut signatures: Vec<ClauseIoSignature> = if workers <= 1 {
         paths.iter().enumerate().map(|(index, path)| analyze_single_path(index, path, shared)).collect()
     } else {
@@ -1316,8 +1316,18 @@ struct MainIo {
 }
 
 impl<B: BV> ShadowCatalog<B> {
-    pub fn from_paths(paths: &[ResidentPath<B>], shared: &SharedState<B>) -> Self {
-        let signatures = analyze_paths(paths, shared);
+    pub fn empty() -> Self {
+        Self {
+            signatures: Vec::new(),
+            by_key: BTreeMap::new(),
+            candidate_nodes: Vec::new(),
+            encoding_checkpoints: Vec::new(),
+            encoding_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn from_paths(paths: &[ResidentPath<B>], shared: &SharedState<B>, threads: usize) -> Self {
+        let signatures = analyze_paths(paths, shared, threads);
         let mut by_key = BTreeMap::new();
         let mut candidate_nodes = Vec::new();
         let mut needs_encoding = vec![false; signatures.len()];
@@ -1330,7 +1340,7 @@ impl<B: BV> ShadowCatalog<B> {
                 }
             }
         }
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(paths.len().max(1));
+        let workers = threads.max(1).min(paths.len().max(1));
         let encoding_scope = |p: &ResidentPath<B>| -> Option<Checkpoint<B>> {
             let inst = p.path.pre.get("$instruction")?;
             let scope_val = match p.path.pre.get("$encoding") {
@@ -2695,7 +2705,7 @@ mod tests {
     #[test]
     fn native_operand_analysis_covers_bv5_compressed_bv3_implicit_x1_and_trap_dst_inheritance() {
         let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared);
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2);
 
         // 0: zRTYPE
         let rtype = catalog.signature_for("zRTYPE", 101).unwrap();
@@ -2736,7 +2746,7 @@ mod tests {
     #[test]
     fn synthesize_materializes_valid_sail_encodings_across_all_four_topologies() {
         let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared);
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2);
         let mut cfg = Config::new();
         cfg.set_param_value("model", "true");
         let ctx = Context::new(cfg);
@@ -2810,7 +2820,7 @@ mod tests {
                 p
             })
             .collect();
-        let restored_catalog = ShadowCatalog::from_paths(&restored_paths, &shared);
+        let restored_catalog = ShadowCatalog::from_paths(&restored_paths, &shared, 2);
         let mut restored_solvers = restored_catalog.new_solver_cache();
         let mut ecall_parent = crate::isarch::fuzz::tests::example_sample();
         ecall_parent.clause_id = "zECALL".into();
@@ -2839,7 +2849,7 @@ mod tests {
     #[test]
     fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
         let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared);
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2);
         let mut cfg = Config::new();
         cfg.set_param_value("model", "true");
         let ctx = Context::new(cfg);

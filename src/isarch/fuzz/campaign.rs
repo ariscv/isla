@@ -918,14 +918,12 @@ pub(super) fn run<B: BV>(
     if let Some(warning) = budget_warning(options.budget, corpus.len()) {
         eprintln!("{warning}");
     }
-    let started = Instant::now();
     let isa = options.difftest.as_ref().map(|selection| selection.platform.isa()).or_else(|| target.sample_isa());
     let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
     let targets_by_path = targets_by_path(&classes);
     let paths_by_key =
         paths.iter().map(|path| ((path.clause_id.as_str(), path.signature), path)).collect::<BTreeMap<_, _>>();
     assert_eq!(paths_by_key.len(), paths.len(), "子句内路径签名重复");
-    let shadow_catalog = ShadowCatalog::from_paths(paths, shared);
     #[cfg(feature = "fuzz-ablation")]
     let ablation_shadow = options.ablation.shadow_enabled && !options.ablation.generic_mut;
     #[cfg(not(feature = "fuzz-ablation"))]
@@ -938,11 +936,13 @@ pub(super) fn run<B: BV>(
     let simfuzz_allow_shadow = !options.simfuzz_mode.is_only();
     #[cfg(not(feature = "fuzz-simfuzz"))]
     let simfuzz_allow_shadow = true;
-    let shadow_enabled = ablation_shadow
-        && drvfuzz_allow_shadow
-        && simfuzz_allow_shadow
-        && options.difftest.is_some()
-        && shadow_catalog.has_candidates();
+    let want_shadow = ablation_shadow && drvfuzz_allow_shadow && simfuzz_allow_shadow && options.difftest.is_some();
+    let shadow_catalog = if want_shadow {
+        ShadowCatalog::from_paths(paths, shared, threads)
+    } else {
+        ShadowCatalog::empty()
+    };
+    let shadow_enabled = want_shadow && shadow_catalog.has_candidates();
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);
     if isa.is_some() {
@@ -952,7 +952,7 @@ pub(super) fn run<B: BV>(
     let feedback = FeedbackState::new(&selection);
     let difftest_path = options.output.join("difftest");
     let (mut writer, mut state, history_max) =
-        CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history, started);
+        CampaignOutput::open(options, isa, directory, corpus, &classes, feedback, &selection, history, Instant::now());
     state.shadow_enabled = shadow_enabled;
     let next_id = usize::try_from(super::report::next_sample_id(&options.output, &difftest_path, corpus, history_max))
         .expect("样本编号超出平台范围");
@@ -1041,6 +1041,11 @@ pub(super) fn run<B: BV>(
         options.fuzz_producers.unwrap_or_else(|| threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1)));
     let workers = options.difftest.as_ref().map_or(threads, Selection::workers);
     let capacity = prepared_capacity(workers, producer_threads);
+    // Start the campaign timer right before the producer/consumer fuzzing loop so every arm
+    // receives its full `--fuzz-time-limit` budget regardless of ShadowCatalog/corpus startup.
+    let started = Instant::now();
+    writer.reset_campaign_started(started);
+    state.progress.last_progress = started;
     let schedule = Arc::new(CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),

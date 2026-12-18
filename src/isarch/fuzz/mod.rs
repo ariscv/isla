@@ -52,7 +52,10 @@ mod shadow {
     }
     pub struct ShadowCatalog<B: BV>(std::marker::PhantomData<B>);
     impl<B: BV> ShadowCatalog<B> {
-        pub fn from_paths(_paths: &[ResidentPath<B>], _shared: &SharedState<B>) -> Self {
+        pub fn empty() -> Self {
+            Self(std::marker::PhantomData)
+        }
+        pub fn from_paths(_paths: &[ResidentPath<B>], _shared: &SharedState<B>, _threads: usize) -> Self {
             Self(std::marker::PhantomData)
         }
         pub fn has_candidates(&self) -> bool {
