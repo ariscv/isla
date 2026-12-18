@@ -245,7 +245,8 @@ fn rv32_platforms_build_checked_elf32() {
         let bad = platform.isa().generate_case(&bad).unwrap();
         assert_eq!(platform.runner.emit_case(&bad).err().unwrap().to_string(), "要求 32 位具体位串");
         let prepared = platform.runner.emit_case(&case).unwrap();
-        assert!(prepared.assembly.contains("lw t0, 16(t0)"));
+        assert!(prepared.assembly.contains("    li t0, 0xffffffff\n"));
+        assert!(!prepared.assembly.contains("initial_registers"));
         assert!(prepared.assembly.contains("sw t1, 20(t0)"));
         assert!(prepared.assembly.contains("lw t1, 20(t0)"));
         assert!(!prepared.assembly.contains("sscratch"));

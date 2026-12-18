@@ -22,6 +22,8 @@ btrace = ["tracetool"]
 smtperf = []
 tracetool = []
 smt-thread-interrupt = []
+fuzz-structured-mut = []
+fuzz-ablation = []
 default = []
 
 [build-dependencies]

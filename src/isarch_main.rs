@@ -534,6 +534,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-stop-on-bugs", "达到指定数量的未知缺陷后停止", "<number>");
     opts.optopt("", "fuzz-stall-samples", "连续无新增反馈的样本数上限", "<number>");
     opts.optopt("", "fuzz-stall-seconds", "连续无新增反馈的墙钟秒数上限", "<number>");
+    opts.optopt("", "fuzz-time-limit", "campaign 墙钟时间上限（秒，从循环启动计）", "<number>");
     opts.optopt("", "fuzz-producers", "SMT 变异生产者并发数，缺省沿用 -T/--threads", "<number>");
     opts.optopt("", "fuzz-class-limit", "初始 corpus 导出的守卫类上限，缺省全量枚举", "<number>");
     opts.optopt(
@@ -560,6 +561,48 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-known-bug-policy", "已知硬件缺陷策略：filter（默认）、guide 或 seed", "<policy>");
     opts.optopt("", "difftest-observer", "香山独立 NEMU 观察器", "<path>");
     opts.optflag("", "fuzz-certify-all", "验收审计：所有接纳的 mutant 再经认证档，与快档逐字段对拍");
+    #[cfg(feature = "fuzz-ablation")]
+    {
+        opts.optflag("", "fuzz-no-structured-mut", "消融开关：关闭模型无关结构化 SMT 位向量变异偏好");
+        opts.optflag("", "fuzz-no-shadow", "消融开关：关闭投机冲刷阴影指令合成");
+        opts.optopt(
+            "",
+            "fuzz-shadow-mode",
+            "消融开关：阴影指令合成模式（native 默认，或 random 随机合法指令对照）",
+            "<mode>",
+        );
+        opts.optflag("", "fuzz-no-auto-grow", "消融开关：关闭阴影窗口自动生长，固定为初始小窗口");
+        opts.optflag("", "fuzz-no-prelude", "消融开关：关闭通用前导序列化屏障附着");
+        opts.optflag("", "fuzz-generic-mut", "消融开关：关闭 Isla 语义求解变异，对同种子库做通用黑盒变异 + 硬件差分");
+    }
+    #[cfg(feature = "fuzz-drvfuzz")]
+    opts.optopt(
+        "",
+        "fuzz-drvfuzz-mode",
+        "DRVFuzz (USENIX'26) 策略模式：off（默认）、only（纯 SDModel+转换反馈）、hybrid（IsArchFuzz+DRVFuzz 协同）",
+        "<off|only|hybrid>",
+    );
+    #[cfg(feature = "fuzz-divefuzz")]
+    opts.optopt(
+        "",
+        "fuzz-divefuzz-mode",
+        "DiveFuzz (CCS'25) StatefulXORCache 反馈模式：off（默认）、only（纯写回哈希多样性）、hybrid（IsArchFuzz+DiveFuzz 协同）",
+        "<off|only|hybrid>",
+    );
+    #[cfg(feature = "fuzz-mab")]
+    opts.optopt(
+        "",
+        "fuzz-mab-mode",
+        "ReFuzzRTL (2026) 多臂老虎机变异算子调度：off（默认）、ucb1 或 eps-greedy",
+        "<off|ucb1|eps-greedy>",
+    );
+    #[cfg(feature = "fuzz-simfuzz")]
+    opts.optopt(
+        "",
+        "fuzz-simfuzz-mode",
+        "SimFuzz (DATE'26) 无覆盖相似度引导块级变异：off（默认）、only（纯相似度变异与调度）、hybrid（IsArchFuzz+SimFuzz 协同）",
+        "<off|only|hybrid>",
+    );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");
@@ -668,7 +711,7 @@ fn isla_main() -> i32 {
 
     if let Some(control) = &mut control {
         match program_timeout(matches.opt_str("program-timeout"), merged_config.get("run_control")) {
-            Ok(limit) => control.set_timeout(program_started, limit),
+            Ok(limit) => control.set_cpu_timeout(program_started, limit, num_threads),
             Err(error) => {
                 eprintln!("{error}");
                 return 1;

@@ -44,6 +44,8 @@ pub struct Mutation {
 /// 增量阻断历史中的符号只在创建变异器的求解器实例中有效。
 pub struct PathMutator<B: BV> {
     pub profile: MutationProfile,
+    #[cfg(feature = "fuzz-ablation")]
+    pub structured_bitvec: bool,
     solver_identity: Arc<()>,
     fields: Vec<Field>,
     guards: Vec<Exp<Sym>>,
@@ -81,6 +83,129 @@ fn bits(exp: &Exp<Sym>) -> Vec<bool> {
         Exp::Bits(value) => value.clone(),
         _ => panic!("变异字段必须为位向量"),
     }
+}
+
+#[cfg(feature = "fuzz-structured-mut")]
+fn bits_add_signed(bits: &[bool], delta: i8) -> Vec<bool> {
+    let mut out = bits.to_vec();
+    match delta {
+        0 => out,
+        1 => {
+            let mut carry = true;
+            for bit in &mut out {
+                let sum = *bit ^ carry;
+                carry = *bit && carry;
+                *bit = sum;
+            }
+            out
+        }
+        -1 => {
+            let mut borrow = true;
+            for bit in &mut out {
+                let diff = *bit ^ borrow;
+                borrow = !*bit && borrow;
+                *bit = diff;
+            }
+            out
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// 面向任意位宽的模型无关结构化边界/跨字段别名偏好生成。
+#[cfg(feature = "fuzz-structured-mut")]
+fn structured_bitvec_preference(
+    width: u32,
+    field_index: usize,
+    fields: &[Field],
+    baseline: &[Exp<Sym>],
+    active: &[bool],
+    random: &mut impl FnMut() -> u64,
+) -> Option<Exp<Sym>> {
+    let w = width as usize;
+    if w == 0 {
+        return None;
+    }
+    let roll = random() % 10;
+    // 30%: 跨字段同宽别名 / 邻接值（例如寄存器索引相等、计数器边界相等或差 1）
+    if roll < 3 {
+        let peers: Vec<usize> = fields
+            .iter()
+            .enumerate()
+            .filter(|&(j, f)| j != field_index && active[j] && f.ty == Ty::BitVec(width))
+            .map(|(j, _)| j)
+            .collect();
+        if !peers.is_empty() {
+            let peer = peers[(random() as usize) % peers.len()];
+            let peer_bits = bits(&baseline[peer]);
+            let delta = match random() % 4 {
+                0 | 1 => 0,
+                2 => 1,
+                _ => -1,
+            };
+            return Some(Exp::Bits(bits_add_signed(&peer_bits, delta)));
+        }
+    }
+    // 40%: 结构化边界位向量（全零、1、全一、符号位、单比特、奇数小值、高位集合、舍入中点模式）
+    if roll < 7 {
+        let mut out = vec![false; w];
+        match random() % 10 {
+            0 => {}                 // 0
+            1 => out[0] = true,     // 1
+            2 => out.fill(true),    // all-1s
+            3 => out[w - 1] = true, // sign bit
+            4 => {
+                // max signed
+                for bit in &mut out[..w - 1] {
+                    *bit = true;
+                }
+            }
+            5 => {
+                // single bit set (covers high PPN / single flag / misaligned low bits)
+                out[(random() as usize) % w] = true;
+            }
+            6 => {
+                // small odd value (covers odd register indices, nonzero small counters, misaligned offsets)
+                let small_w = w.min(5);
+                let val = (random() | 1) & ((1u64 << small_w) - 1);
+                for b in 0..small_w {
+                    out[b] = (val >> b) & 1 != 0;
+                }
+            }
+            7 => {
+                // top k bits set (covers high PPN overflow, NaN-boxing, MSB status bits)
+                let k = ((random() as usize) % w.min(16)) + 1;
+                for bit in &mut out[w - k..] {
+                    *bit = true;
+                }
+            }
+            8 => {
+                // alternating bit pattern (mask / parity patterns)
+                let phase = (random() & 1) as usize;
+                for (b, bit) in out.iter_mut().enumerate() {
+                    *bit = (b & 1) == phase;
+                }
+            }
+            _ => {
+                // midpoint / near-tie bit pattern (effective for FP rounding & fixed-point edges)
+                if w >= 4 {
+                    out[w - 2] = true;
+                    out[w / 2] = true;
+                    out[0] = (random() & 1) != 0;
+                    if w >= 16 {
+                        for b in (w / 2 + 1)..(w - 2) {
+                            out[b] = true;
+                        }
+                    }
+                } else {
+                    out[0] = true;
+                    out[w - 1] = true;
+                }
+            }
+        }
+        return Some(Exp::Bits(out));
+    }
+    None
 }
 
 impl<B: BV> PathMutator<B> {
@@ -251,6 +376,8 @@ impl<B: BV> PathMutator<B> {
         }
         Self {
             profile: MutationProfile::default(),
+            #[cfg(feature = "fuzz-ablation")]
+            structured_bitvec: true,
             solver_identity: Arc::clone(solver.identity()),
             fields_by_name: fields_by_name.into_values().collect(),
             fields,
@@ -397,6 +524,19 @@ impl<B: BV> PathMutator<B> {
                         masks[i][lo as usize..hi as usize].fill(true);
                         candidates.push((Some(i), masks));
                     }
+                    // 对宽位向量增加整字段候选，使类内变异能以稳定概率一步跳至跨字段别名或结构化边界值。
+                    if width > 8 && field.atoms.iter().any(|a| !a.is_empty()) {
+                        let mut masks = self.fields.iter().map(|f| vec![false; f.atoms.len()]).collect::<Vec<_>>();
+                        for (b, atoms) in field.atoms.iter().enumerate() {
+                            if !atoms.is_empty() {
+                                masks[i][b] = true;
+                            }
+                        }
+                        let copies = ((width / 32) as usize).clamp(2, 4);
+                        for _ in 0..copies {
+                            candidates.push((Some(i), masks.clone()));
+                        }
+                    }
                 } else if matches!(baseline[i], Exp::Bool(_) | Exp::Enum(_)) {
                     let mut masks = self.fields.iter().map(|f| vec![false; f.atoms.len()]).collect::<Vec<_>>();
                     masks[i][0] = true;
@@ -461,6 +601,27 @@ impl<B: BV> PathMutator<B> {
                 }
                 if let Ty::BitVec(width) = field.ty {
                     let mut open = (0..width as usize).filter(|b| masks[i][*b] || !active[i]).collect::<Vec<_>>();
+                    #[cfg(feature = "fuzz-structured-mut")]
+                    {
+                        #[cfg(feature = "fuzz-ablation")]
+                        let enable_structured = self.structured_bitvec;
+                        #[cfg(not(feature = "fuzz-ablation"))]
+                        let enable_structured = true;
+                        if enable_structured && open.len() == width as usize {
+                            if let Some(preferred_exp) =
+                                structured_bitvec_preference(width, i, &self.fields, &baseline, &active, random)
+                            {
+                                let trial = conjunction([
+                                    condition.clone(),
+                                    Exp::Eq(Box::new(field.expression.clone()), Box::new(preferred_exp)),
+                                ]);
+                                if query(solver, &trial)? {
+                                    condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     // 相邻位组成桶，避免把固定的高位与可变低位打散。
                     // 桶顺序和桶内极性仍由该 mutant 的独立随机流选择。
                     let mut buckets = open.chunks_mut(8).collect::<Vec<_>>();

@@ -163,6 +163,7 @@ impl PlatformRunner for XiangShanRunner {
         let assembly = harness.render(include_str!("xiangshan.S"), &exits);
         let [base, end] = case.riscv().replay.harness.reserved;
         let address = case.riscv().pc;
+        let prep_addr = address.saturating_sub(case.prelude_bytes().len() as u64);
         let linker = format!(
             "OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -172,7 +173,8 @@ PHDRS {{
 }}
 SECTIONS {{
   .text.init {base:#x} : {{ KEEP(*(.text.init)) }} :text
-  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"香山前导超出被测指令地址\")
+  .text.payload_prep {prep_addr:#x} : {{ KEEP(*(.text.payload_prep)) }} :text
+  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x} - SIZEOF(.text.payload_prep), \"香山前导超出被测指令地址\")
   .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
   .text.check ALIGN(4) : {{ *(.text.check) }} :text
   .rodata ALIGN(8) : {{ *(.rodata) }} :text
@@ -187,7 +189,15 @@ SECTIONS {{
 
     fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
         let target = riscv::landing_write(case, self.entry_mode).map_err(|error| error.to_string())?;
-        let words = elf::verify(artifact, case, target, "fail_init", case.riscv().replay.harness.reserved[0])?;
+        let untaken = riscv::untaken_shadow_write(case, self.entry_mode).map_err(|error| error.to_string())?;
+        let words = elf::verify(
+            artifact,
+            case,
+            target,
+            untaken.as_ref().map(|(addr, bytes)| (*addr, bytes.as_slice())),
+            "fail_init",
+            case.riscv().replay.harness.reserved[0],
+        )?;
         let symbol = |name: &str| artifact.symbols.get(name).copied().ok_or_else(|| format!("ELF 缺少符号 {name}"));
         let mut exits = std::collections::BTreeSet::new();
         let good = symbol("good_trap_ins")?;
@@ -262,13 +272,24 @@ SECTIONS {{
                     "writes":case.memory_writes,"pte_addresses":case.riscv().pte_addresses,"symbols":built.symbols,"elf":built.elf,
                     "elf_sha256":expected_hash,"build_command":built.build_command,"host":self.host,"entry_mode":self.entry_mode}),
             );
-            let coverage = (self.verilator_coverage
+            let verilator_cov = request.feedback.enabled("verilator_cov");
+            let always_dump = std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+            let coverage_dump = (self.verilator_coverage
                 && matches!(self.host, EmuHost::Local)
-                && request.feedback.enabled("verilator_cov"))
+                && (verilator_cov || always_dump))
             .then(|| directory.join("coverage.dat"));
-            coverage_file.clone_from(&coverage);
-            let probe =
-                host::run(&self.host, &self.settings, built, &self.files, directory, stop, coverage.as_deref())?;
+            if verilator_cov {
+                coverage_file.clone_from(&coverage_dump);
+            }
+            let probe = host::run(
+                &self.host,
+                &self.settings,
+                built,
+                &self.files,
+                directory,
+                stop,
+                coverage_dump.as_deref(),
+            )?;
             let mut evidence = probe.outcome.evidence().as_object().unwrap().clone();
             let log_path = directory.join("difftest.log");
             evidence.extend(
@@ -339,9 +360,28 @@ SECTIONS {{
                     );
                     if bucket == "dut!=ref" {
                         observation.agree = false;
+                    } else if bucket == "agree"
+                        && matches!(case.expected, crate::isarch::isa::ExpectedOutcome::UnmodeledSailException { .. })
+                        && observation.status == RunStatus::Completed
+                        && matches!(
+                            observation.dut.outcome,
+                            super::super::observation::ObservedSideOutcome::Retired
+                        )
+                        && matches!(
+                            observation.reference.outcome,
+                            super::super::observation::ObservedSideOutcome::Retired
+                        )
+                    {
+                        // 香山内建 Difftest 已与 NEMU 逐步比对全部 GPR/FPR/CSR/PC；
+                        // hardware_only 模式下双方均 Retired 且内建差分一致即判定 agree。
+                        observation.agree = true;
                     }
                     observation.bucket = if observation.agree {
                         "agree"
+                    } else if observation.status == RunStatus::Completed && matches!(bucket, "limit" | "assertion") {
+                        "dut!=ref"
+                    } else if observation.status != RunStatus::Completed && bucket == "assertion" {
+                        "framework-abort"
                     } else if bucket == "agree" {
                         "three-way-mismatch"
                     } else {
@@ -383,7 +423,7 @@ mod classify {
     use std::collections::BTreeMap;
 
     pub(in crate::isarch::fuzz) fn requires_observation(result: &Value) -> bool {
-        matches!(result["bucket"].as_str().unwrap(), "agree" | "dut!=expected" | "dut!=ref")
+        matches!(result["bucket"].as_str().unwrap(), "agree" | "dut!=expected" | "dut!=ref" | "limit" | "assertion")
     }
 
     pub(in crate::isarch::fuzz) fn classify_log(
@@ -412,6 +452,8 @@ mod classify {
         let false_good = good && reason.is_some();
         let hash_matches = elf_sha256.is_some() && elf_sha256 == expected_elf_sha256;
         let limit = Regex::new(r"EXCEEDING (?:CYCLE|INSTR|CYCLE/INSTR) LIMIT").unwrap().is_match(&text);
+        let assertion =
+            Regex::new(r"(?i)(?:Assertion failed|%Error:)").unwrap().is_match(&text) || returncode == Some(-6);
         let abort = text.contains("ABORT");
         let agree = hash_matches
             && returncode == Some(0)
@@ -423,6 +465,7 @@ mod classify {
             && symbol == Some("good_trap_ins")
             && !l2
             && !abort
+            && !assertion
             && !limit;
         let bucket = if returncode.is_none() {
             "timeout"
@@ -432,6 +475,8 @@ mod classify {
             "other-failure"
         } else if l2 {
             "framework-abort"
+        } else if assertion {
+            "assertion"
         } else if abort {
             "dut!=ref"
         } else if hit_count == 1 && reason.is_some() {
@@ -442,7 +487,7 @@ mod classify {
             "other-failure"
         };
         json!({"agree":agree,"bucket":bucket,"good_trap":good,"bad_trap":bad,
-            "abort":abort,"trap_pc":pc,"trap_symbol":symbol,"bad_pc":if bad {pc} else {None},
+            "abort":abort,"assertion":assertion,"trap_pc":pc,"trap_symbol":symbol,"bad_pc":if bad {pc} else {None},
             "bad_symbol":if bad {symbol} else {None},"false_good":false_good,"l2tlb_failed":l2,
             "reason":reason,"hit_count":hit_count,"elf_hash_matches":hash_matches,"limit":limit})
     }
@@ -524,8 +569,10 @@ mod host {
                     .stderr(log);
                 if let Some(path) = coverage {
                     command.env("XIANGSHAN_COVERAGE_FILE", path);
+                    command.env("ISLA_COVERAGE_FILE", path);
                 } else {
                     command.env_remove("XIANGSHAN_COVERAGE_FILE");
+                    command.env_remove("ISLA_COVERAGE_FILE");
                 }
                 let outcome = run_command(&mut command, Some(stop), Duration::from_secs(config.timeout))?;
                 let mut recorded = vec![paths.emu_path.display().to_string()];
@@ -945,7 +992,14 @@ pub(super) mod observe {
         let parse_hex = |digits: &str| u64::from_str_radix(digits, 16).unwrap();
         let regs = Regex::new(r"ECFG3_REF pc=0x([0-9a-f]+) mcause=(\d+) mtval=0x([0-9a-f]+) mepc=0x([0-9a-f]+) x2=0x[0-9a-f]+ outcome=(\d+) mstatus=0x([0-9a-f]+)").unwrap();
         let mut dut = SideObservation::unobserved(dut_name, "execute", "缺少待测端载荷证据");
-        if classified["abort"] == true {
+        if classified["limit"] == true {
+            dut = SideObservation::new(dut_name, ObservedSideOutcome::Hang);
+        } else if classified["assertion"] == true {
+            dut = SideObservation::new(
+                dut_name,
+                ObservedSideOutcome::AssertionCrash { reason: "dut assertion failure".into() },
+            );
+        } else if classified["abort"] == true {
             let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
             let log = ansi.replace_all(log, "");
             let mismatches = Regex::new(

@@ -82,6 +82,14 @@ impl RegisteredRunner for ChipyardRunner {
 }
 
 impl PlatformRunner for ChipyardRunner {
+    fn supported_feedback(&self) -> Vec<&'static str> {
+        if self.config.dut.verilator_coverage {
+            vec!["verilator_cov"]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn emit_case(&self, case: &GeneratedCase) -> Result<PreparedCase, CaseGenerationError> {
         let sys = case.riscv();
         if !matches!(sys.satp >> 60, 0 | 8) {
@@ -115,6 +123,9 @@ impl PlatformRunner for ChipyardRunner {
         request: ExecutionRequest<'_>,
     ) -> ExecutionResult {
         let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
+        let verilator_cov = self.config.dut.verilator_coverage && request.feedback.enabled("verilator_cov");
+        let always_dump =
+            self.config.dut.verilator_coverage && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
         spike::execute_pair(
             &self.config,
             sample,
@@ -126,6 +137,7 @@ impl PlatformRunner for ChipyardRunner {
             Backend::TsiSpike { hardware_only },
             false,
             || {
+                let directory = directory.canonicalize().map_err(|e| e.to_string())?;
                 let dut_dir = directory.join("chipyard");
                 let spike_dir = directory.join("spike");
                 fs::create_dir(&dut_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
@@ -139,13 +151,21 @@ impl PlatformRunner for ChipyardRunner {
                     .arg(format!("+loadmem={}", elf.display()))
                     .arg("+permissive-off")
                     .arg(&elf);
+                let coverage_file = if verilator_cov || always_dump {
+                    let path = dut_dir.join("coverage.dat");
+                    dut.env("ISLA_COVERAGE_FILE", &path);
+                    verilator_cov.then_some(path)
+                } else {
+                    dut.env_remove("ISLA_COVERAGE_FILE");
+                    None
+                };
                 let mut spike = Command::new(&self.config.reference.executable);
                 spike
                     .arg("--isa=rv64gc")
                     .arg(format!("--pmpregions={}", self.pmp_regions))
                     .arg(format!("-m0x80000000:{:#x}", self.ram_size))
                     .arg(&elf);
-                Ok(PairCommands { dut, spike, dut_dir, spike_dir, elf_sha256, coverage_file: None })
+                Ok(PairCommands { dut, spike, dut_dir, spike_dir, elf_sha256, coverage_file })
             },
         )
     }

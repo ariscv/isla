@@ -258,11 +258,13 @@ pub(in crate::isarch::fuzz) fn recover_history(source: &Path) {
 
 pub(super) struct CampaignOutput<'a> {
     directory: &'a Directory,
+    replay_isa: Option<&'a dyn Isa>,
     report: ReportWriter<'a>,
     feedback: JsonLines,
     streams: BTreeMap<&'static str, JsonLines>,
     hardware: DifftestResults,
     pub(super) stages: super::timing::Stages,
+    pub(super) campaign_started: Instant,
     pub(super) attempts: usize,
     pub(super) certified: usize,
 }
@@ -277,6 +279,7 @@ impl<'a> CampaignOutput<'a> {
         mut feedback: FeedbackState,
         selection: &FeedbackSelection,
         (source_dir, resume): (Option<&Path>, bool),
+        campaign_started: Instant,
     ) -> (Self, Schedule, Option<u64>) {
         let admissions = source_dir.map(|source| read_lines::<Value>(&source.join(ADMISSIONS)).collect::<Vec<_>>());
         let mut origins = BTreeMap::new();
@@ -292,6 +295,7 @@ impl<'a> CampaignOutput<'a> {
                 assert!(origins.insert(id, (origin, input_id)).is_none(), "语料接纳重复记录样本 {id}");
             }
         }
+        let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
         let mut entries = classes.iter().map(|_| Vec::new()).collect::<Vec<_>>();
         for sample in corpus {
             let identity = directory.entry_identity(sample.sample_id);
@@ -304,11 +308,47 @@ impl<'a> CampaignOutput<'a> {
                 || ("initial", format!("initial:{}", sample.sample_id)),
                 |&(origin, input_id)| (origin, input_id.to_owned()),
             );
-            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin));
+            let slots = crate::isarch::fuzz::shadow::flush_slots(sample, replay_isa);
+            let smt_parent_eligible = !super::is_hardware_only_sample(sample);
+            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible));
         }
-        let mut state = Schedule::new(entries, feedback, selection != &FeedbackSelection::None, Instant::now());
+        #[cfg(feature = "fuzz-drvfuzz")]
+        let drvfuzz_weighted = options.drvfuzz_mode.is_only();
+        #[cfg(not(feature = "fuzz-drvfuzz"))]
+        let drvfuzz_weighted = false;
+        #[cfg(feature = "fuzz-divefuzz")]
+        let divefuzz_weighted = options.divefuzz_mode.is_only();
+        #[cfg(not(feature = "fuzz-divefuzz"))]
+        let divefuzz_weighted = false;
+        #[cfg(feature = "fuzz-simfuzz")]
+        let simfuzz_weighted = options.simfuzz_mode.is_only();
+        #[cfg(not(feature = "fuzz-simfuzz"))]
+        let simfuzz_weighted = false;
+        let mut state = Schedule::new(
+            entries,
+            feedback,
+            selection != &FeedbackSelection::None || drvfuzz_weighted || divefuzz_weighted || simfuzz_weighted,
+            Instant::now(),
+        );
+        #[cfg(feature = "fuzz-drvfuzz")]
+        {
+            state.drvfuzz_mode = options.drvfuzz_mode;
+        }
+        #[cfg(feature = "fuzz-divefuzz")]
+        {
+            state.divefuzz_mode = options.divefuzz_mode;
+        }
+        #[cfg(feature = "fuzz-mab")]
+        {
+            state.mab = crate::isarch::fuzz::mab::MabScheduler::new(options.mab_mode, options.random_seed);
+        }
+        #[cfg(feature = "fuzz-simfuzz")]
+        {
+            state.simfuzz_mode = options.simfuzz_mode;
+        }
         let mut output = Self {
             directory,
+            replay_isa,
             report: ReportWriter::new(options, isa, directory, resume),
             feedback: JsonLines::open(&options.output.join(JOURNAL), resume),
             streams: STREAMS
@@ -328,6 +368,7 @@ impl<'a> CampaignOutput<'a> {
                 ..DifftestResults::default()
             },
             stages: Default::default(),
+            campaign_started,
             attempts: 0,
             certified: 0,
         };
@@ -381,6 +422,10 @@ impl<'a> CampaignOutput<'a> {
         (output, state, history_max.max(journal_max))
     }
 
+    pub(super) fn reset_campaign_started(&mut self, started: Instant) {
+        self.campaign_started = started;
+    }
+
     pub(super) fn record(
         &mut self,
         options: &Options,
@@ -409,7 +454,26 @@ impl<'a> CampaignOutput<'a> {
         });
         let known = finding.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug");
         let finding_reward = new_bug && options.feedback != FeedbackSelection::None;
-        let can_admit = regression || (!known && (model.is_some() || points.is_some() || finding_reward));
+        #[cfg(feature = "fuzz-drvfuzz")]
+        let drvfuzz_active = options.drvfuzz_mode.is_enabled();
+        #[cfg(not(feature = "fuzz-drvfuzz"))]
+        let drvfuzz_active = false;
+        #[cfg(feature = "fuzz-divefuzz")]
+        let divefuzz_active = options.divefuzz_mode.is_enabled();
+        #[cfg(not(feature = "fuzz-divefuzz"))]
+        let divefuzz_active = false;
+        #[cfg(feature = "fuzz-simfuzz")]
+        let simfuzz_active = options.simfuzz_mode.is_enabled();
+        #[cfg(not(feature = "fuzz-simfuzz"))]
+        let simfuzz_active = false;
+        let can_admit = regression
+            || (!known
+                && (model.is_some()
+                    || points.is_some()
+                    || finding_reward
+                    || drvfuzz_active
+                    || divefuzz_active
+                    || simfuzz_active));
         let certified_sample =
             input.certificate.as_ref().filter(|_| actual_class.is_some() && can_admit && effective).map(|row| {
                 let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
@@ -419,7 +483,52 @@ impl<'a> CampaignOutput<'a> {
 
         let (added, new_coverage, scores) = {
             let mut state = schedule.state.lock().unwrap();
-            let new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
+            #[allow(unused_mut)]
+            let mut new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
+            #[cfg(feature = "fuzz-drvfuzz")]
+            if options.drvfuzz_mode.is_enabled() && effective {
+                let states = {
+                    let parent_sample = input
+                        .parent_entry
+                        .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
+                        .map(|entry| &entry.sample);
+                    crate::isarch::fuzz::drvfuzz::label_sample_sequence(&input.sample, parent_sample)
+                };
+                let drv_novel = state.drvfuzz_transitions.record_states(&states);
+                new_coverage = options.drvfuzz_mode.combine_novelty(new_coverage, drv_novel);
+            }
+            #[cfg(feature = "fuzz-divefuzz")]
+            let divefuzz_novel = if options.divefuzz_mode.is_enabled() && effective {
+                let outcome = state.divefuzz_cache.observe(
+                    &input.sample,
+                    input.judged.as_ref(),
+                    observed.as_ref(),
+                    actual_class,
+                    input.parent_entry,
+                );
+                if options.divefuzz_mode.is_only() {
+                    new_coverage = outcome.novel_hashes;
+                } else {
+                    new_coverage += outcome.novel_hashes;
+                }
+                outcome.novel_hashes
+            } else {
+                0
+            };
+            #[cfg(feature = "fuzz-simfuzz")]
+            let simfuzz_novel = if options.simfuzz_mode.is_enabled() && effective {
+                let outcome = state.simfuzz_tracker.observe(&input.sample, actual_class);
+                new_coverage = options.simfuzz_mode.combine_novelty(new_coverage, outcome.novel);
+                outcome.novel
+            } else {
+                0
+            };
+            #[cfg(feature = "fuzz-mab")]
+            if options.mab_mode.is_enabled() && effective {
+                if let Some(arm) = input.mab_arm {
+                    state.mab.update(arm, new_coverage != 0, new_bug);
+                }
+            }
             if let Some(class) = actual_class {
                 state.hits[class] += usize::from(effective);
                 if effective
@@ -443,11 +552,28 @@ impl<'a> CampaignOutput<'a> {
                 state.keys.insert(*key).then(|| {
                     let origin = if regression { "known_bug_seed" } else { "novel" };
                     let id = format!("mutant:{index}");
-                    state.entries[class].push(CorpusEntry::new(sample.clone(), id.clone(), origin));
+                    let slots = crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa);
+                    let smt_parent_eligible =
+                        input.record["actual_certified"] == true && !super::is_hardware_only_sample(sample);
+                    state.entries[class].push(CorpusEntry::new(
+                        sample.clone(),
+                        id.clone(),
+                        origin,
+                        slots,
+                        smt_parent_eligible,
+                    ));
                     if options.control_percent < 100 {
                         state.rounds.active[class] = true;
                     }
                     state.admitted += 1;
+                    #[cfg(feature = "fuzz-divefuzz")]
+                    if divefuzz_novel > 0 {
+                        state.divefuzz_cache.record_admitted();
+                    }
+                    #[cfg(feature = "fuzz-simfuzz")]
+                    if simfuzz_novel > 0 {
+                        state.simfuzz_tracker.record_admitted();
+                    }
                     (sample, id, origin)
                 })
             });
@@ -489,13 +615,15 @@ impl<'a> CampaignOutput<'a> {
         if let Some(scores) = scores {
             rows.insert("schedule-scores.jsonl", json!({"begin":index,"scores":scores}));
         }
+        let campaign_elapsed = (self.campaign_started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         if let Some(observed) = &observed {
             let mut row = observed.clone();
             row["sample"] = input.judged.as_ref().unwrap()["sample"].clone();
+            row["campaign_elapsed_seconds"] = json!(campaign_elapsed);
             rows.insert("difftest-results.jsonl", row);
             rows.insert(
                 "hardware-timing.jsonl",
-                json!({"sample_id":index,"wall_seconds":observed["elapsed"],"emu_seconds":observed["elapsed"],
+                json!({"sample_id":index,"campaign_elapsed_seconds":campaign_elapsed,"wall_seconds":observed["elapsed"],"emu_seconds":observed["elapsed"],
                 "simulation_cycles":perf.get("simulation_cycles"),"hardware_cycles":perf.get("hardware_cycles"),
                 "known_rule":observed["mismatch"]["known_rule"]}),
             );
@@ -574,14 +702,43 @@ impl<'a> CampaignOutput<'a> {
         let stages = self.stages.snapshot();
         self.report.finish();
         self.hardware.write_summary(&options.output);
-        write_json(
-            &options.output.join("feedback-summary.json"),
-            &json!({
-                "selection":options.feedback,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
-                "corpus_added":state.admitted,"rounds":state.rounds.completed,
-                "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
-            }),
-        );
+        #[allow(unused_mut)]
+        let mut feedback_summary = json!({
+            "selection":options.feedback,"enabled":selection,"initial":initial,"final":state.feedback.snapshot(),
+            "corpus_added":state.admitted,"rounds":state.rounds.completed,
+            "stages":stages,"attempts":self.attempts,"completed_samples":state.progress.completed,"stalled":state.progress.stalled,
+        });
+        #[cfg(feature = "fuzz-drvfuzz")]
+        if options.drvfuzz_mode.is_enabled() {
+            feedback_summary["drvfuzz_mode"] = json!(options.drvfuzz_mode);
+            feedback_summary["drvfuzz_transitions"] = json!(state.drvfuzz_transitions.unique_transitions());
+            feedback_summary["drvfuzz_transitions_observed"] = json!(state.drvfuzz_transitions.total_observed());
+        }
+        #[cfg(feature = "fuzz-divefuzz")]
+        if options.divefuzz_mode.is_enabled() {
+            if let Some(obj) = feedback_summary.as_object_mut() {
+                if let Value::Object(map) = state.divefuzz_cache.telemetry_json(options.divefuzz_mode) {
+                    obj.extend(map);
+                }
+            }
+        }
+        #[cfg(feature = "fuzz-mab")]
+        if options.mab_mode.is_enabled() {
+            if let Some(obj) = feedback_summary.as_object_mut() {
+                if let Value::Object(map) = state.mab.telemetry_json() {
+                    obj.extend(map);
+                }
+            }
+        }
+        #[cfg(feature = "fuzz-simfuzz")]
+        if options.simfuzz_mode.is_enabled() {
+            if let Some(obj) = feedback_summary.as_object_mut() {
+                if let Value::Object(map) = state.simfuzz_tracker.telemetry_json(options.simfuzz_mode) {
+                    obj.extend(map);
+                }
+            }
+        }
+        write_json(&options.output.join("feedback-summary.json"), &feedback_summary);
         stages
     }
 }

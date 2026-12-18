@@ -505,6 +505,7 @@ mod tests {
                     post_memory: vec![],
                     result: json!({"unit":true}),
                     ret_val: "()".into(),
+                    shadow: None,
                 };
                 assert!(outputs.append(path, 0, &[], sample));
                 outputs.finish_path(path, false);
@@ -549,6 +550,7 @@ mod tests {
             post_memory: Vec::new(),
             result: json!({"unit":true}),
             ret_val: "()".into(),
+            shadow: None,
         };
         let metadata = json!({"guard_assignment":{},"tested_slices":[],"solution_count":1});
         let interrupted = outputs.start_path(7);
@@ -613,6 +615,7 @@ mod tests {
                         .collect(),
                     result: json!({"ctor":"完成","value":{"bool":solution%2==0}}),
                     ret_val: "保留原显示文本".into(),
+                    shadow: None,
                 };
                 assert!(budget.append(path, solution as usize, &[format!("#b{solution:02b}")], sample.clone()));
                 assert!(unlimited.append(path, solution as usize, &[format!("#b{solution:02b}")], sample.clone()));

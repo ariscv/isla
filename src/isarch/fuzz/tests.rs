@@ -148,11 +148,22 @@ fn p1b_path_aliases_start_at_one() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -263,11 +274,13 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     ] {
         sample.post_registers.insert("a".into(), json!({"bits":a}));
         sample.post_registers.insert("b".into(), json!({"bits":b}));
+        let mut solver_slot = Some(Solver::from_checkpoint(&context, paths[0].checkpoint.clone()));
         let result = super::classifier::classify_input(
             &sample,
             super::classifier::Classification::ExternalCorpus,
             &paths,
-            std::slice::from_mut(&mut solver),
+            &context,
+            std::slice::from_mut(&mut solver_slot),
             &facts,
             &shared,
             &RV64::default(),
@@ -405,11 +418,22 @@ fn replay_按源类号定位父样本后记录本地类号() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -479,11 +503,22 @@ fn session_rejects_old_corpus_missing_isa_state() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -547,11 +582,22 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -602,11 +648,22 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -691,4 +748,104 @@ fn difftest_groups_identical_programs_without_hiding_distinct_elfs_or_causes() {
         assert_eq!(finding["classification"], category);
     }
     assert_eq!(groups.len(), 3);
+}
+
+#[test]
+fn corpus_input_key_distinguishes_shadow_variants_of_same_parent_sample() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let base = example_sample();
+    let mut with_raw = base.clone();
+    with_raw.shadow = Some(ShadowSpec {
+        topology: "linear_raw".into(),
+        prelude: Vec::new(),
+        fallthrough: vec![vec![0x25, 0x9c]],
+        untaken_target: Vec::new(),
+    });
+    let mut with_diamond = base.clone();
+    with_diamond.shadow = Some(ShadowSpec {
+        topology: "diamond_raw".into(),
+        prelude: Vec::new(),
+        fallthrough: vec![vec![0x25, 0x9c]],
+        untaken_target: Vec::new(),
+    });
+    let mut with_different_bytes = with_raw.clone();
+    with_different_bytes.shadow.as_mut().unwrap().fallthrough.push(vec![0x33, 0x05, 0xf4, 0x02]);
+
+    let k0 = super::corpus::input_key(&base);
+    let k1 = super::corpus::input_key(&with_raw);
+    let k2 = super::corpus::input_key(&with_diamond);
+    let k3 = super::corpus::input_key(&with_different_bytes);
+    assert_ne!(k0, k1);
+    assert_ne!(k1, k2);
+    assert_ne!(k1, k3);
+}
+
+#[cfg(feature = "fuzz-simfuzz")]
+#[test]
+fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
+    use getopts::Options as GetOpts;
+    let mut opts = GetOpts::new();
+    for name in [
+        "fuzz-mode",
+        "fuzz-scenario",
+        "fuzz-corpus",
+        "fuzz-inputs",
+        "fuzz-mutations",
+        "fuzz-output",
+        "fuzz-seed",
+        "fuzz-budget",
+        "fuzz-producers",
+        "fuzz-class-limit",
+        "fuzz-control-percent",
+        "fuzz-known-bug-policy",
+        "difftest-known-bugs",
+        "fuzz-simfuzz-mode",
+    ] {
+        opts.optopt("", name, "", "");
+    }
+    for flag in [
+        "fuzz-certify-all",
+        "check-samples",
+        "check-samples-judge",
+        "judge-resident",
+        "judge-resident-out",
+        "judge-resident-fast",
+        "judge-resident-batch-size",
+    ] {
+        opts.optflag("", flag, "");
+    }
+
+    let base_args = ["--fuzz-mode", "campaign", "--fuzz-scenario", "test-scen", "--fuzz-output", "/tmp/simfuzz-cli-test"];
+    let m_default = opts.parse(&base_args).unwrap();
+    let parsed_default = Options::parse(&m_default).unwrap();
+    assert_eq!(parsed_default.simfuzz_mode, SimFuzzMode::Off);
+
+    for (flag, expected) in [("off", SimFuzzMode::Off), ("only", SimFuzzMode::Only), ("hybrid", SimFuzzMode::Hybrid)] {
+        let args = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "test-scen",
+            "--fuzz-output",
+            "/tmp/simfuzz-cli-test",
+            "--fuzz-simfuzz-mode",
+            flag,
+        ];
+        let matches = opts.parse(&args).unwrap();
+        let parsed = Options::parse(&matches).unwrap();
+        assert_eq!(parsed.simfuzz_mode, expected);
+    }
+
+    let bad_args = [
+        "--fuzz-mode",
+        "campaign",
+        "--fuzz-scenario",
+        "test-scen",
+        "--fuzz-output",
+        "/tmp/simfuzz-cli-test",
+        "--fuzz-simfuzz-mode",
+        "bogus",
+    ];
+    let bad_matches = opts.parse(&bad_args).unwrap();
+    assert!(Options::parse(&bad_matches).is_err());
 }

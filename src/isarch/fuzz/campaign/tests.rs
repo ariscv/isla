@@ -45,6 +45,8 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
         extraction: Duration::ZERO,
         feature: None,
         parent_entry: None,
+        #[cfg(feature = "fuzz-mab")]
+        mab_arm: None,
     }
 }
 
@@ -67,7 +69,12 @@ fn test_schedule(pending: usize) -> CampaignSchedule {
         Schedule::new(vec![Vec::new()], FeedbackState::new(&FeedbackSelection::None), false, Instant::now());
     state.pending = pending;
     state.rounds.in_flight[0] = pending;
-    CampaignSchedule { state: Mutex::new(state), changed: Condvar::new(), producer_stop: ProducerStop::default() }
+    CampaignSchedule {
+        state: Mutex::new(state),
+        changed: Condvar::new(),
+        producer_stop: ProducerStop::default(),
+        campaign_started: Instant::now(),
+    }
 }
 
 #[test]
@@ -195,11 +202,22 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -374,11 +392,22 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
@@ -563,6 +592,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         FeedbackState::new(&selection),
         &selection,
         (None, false),
+        Instant::now(),
     );
     state.pending = samples.len();
     state.rounds.in_flight[0] = samples.len();
@@ -570,6 +600,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        campaign_started: Instant::now(),
     });
     let classes = [identity.clone()];
     for (sample, observed) in samples.into_iter().zip(observations) {
@@ -583,6 +614,8 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
             extraction: Duration::ZERO,
             feature: None,
             parent_entry: None,
+            #[cfg(feature = "fuzz-mab")]
+            mab_arm: None,
         };
         writer.record(
             &options,
@@ -613,11 +646,22 @@ fn test_options(output: &Path) -> Options {
         class_limit: None,
         control_percent: 0,
         certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     }
@@ -934,11 +978,22 @@ sys.exit(7)
         class_limit: None,
         control_percent: 100,
         certify_all,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
         stall_seconds: None,
+        time_limit_seconds: None,
         known_bug_policy,
         difftest: Some(Selection { platform: Arc::new(platform), workers: 2 }),
     };
@@ -1216,6 +1271,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         FeedbackState::new(&options.feedback),
         &options.feedback,
         (None, false),
+        Instant::now(),
     );
     let initial = state.feedback.snapshot();
     state.pending = 7;
@@ -1224,6 +1280,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        campaign_started: Instant::now(),
     });
     let (sender, receiver) = crossbeam::channel::bounded(7);
     for index in 2..=7 {
@@ -1250,6 +1307,8 @@ fn check_stub_campaign(stop_on_round: bool) {
                     extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, parent_index)),
+                    #[cfg(feature = "fuzz-mab")]
+                    mab_arm: None,
                 },
                 cluster_id: schedule.state.lock().unwrap().baseline.next_batch(1)[0],
                 reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
@@ -1362,6 +1421,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         FeedbackState::new(&options.feedback),
         &options.feedback,
         session.campaign_history(),
+        Instant::now(),
     );
     assert_eq!(resumed.keys.len(), 6);
     assert_eq!(samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(), [0, 1, 7, 5, 4, 3]);
@@ -1550,6 +1610,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         FeedbackState::new(&options.feedback),
         &options.feedback,
         (None, false),
+        Instant::now(),
     );
     let initial = state.feedback.snapshot();
     state.pending = cases.len();
@@ -1558,6 +1619,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        campaign_started: Instant::now(),
     });
     for (sample, result) in cases {
         let record = json!({"sample_id":sample.sample_id,"operator":"A","actual_identity":identity,
@@ -1581,6 +1643,8 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
                     extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, 0)),
+                    #[cfg(feature = "fuzz-mab")]
+                    mab_arm: None,
                 },
                 cluster_id: 0,
                 reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
@@ -1632,4 +1696,88 @@ fn stage_totals_merge_and_zero_counts_are_well_defined() {
     other.record(Duration::from_nanos(5));
     stage.merge(other);
     assert_eq!(stage.snapshot(), json!({"total_ns":7,"count":2,"mean_ns":3.5}));
+}
+
+#[test]
+fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
+    let certified_sample = super::super::tests::example_sample();
+    assert!(!is_hardware_only_sample(&certified_sample));
+
+    let mut sd_sample = certified_sample.clone();
+    #[cfg(feature = "fuzz-drvfuzz")]
+    {
+        let mut rng = super::super::random_stream(7, "sdmodel-isolation-test", 0);
+        super::super::drvfuzz::apply_sdmodel_mutation(&mut sd_sample, &mut rng, true);
+    }
+    #[cfg(not(feature = "fuzz-drvfuzz"))]
+    {
+        sd_sample.ret_val = "Ext_CSR_Check_Failure(())".to_owned();
+        sd_sample.post_registers.clear();
+    }
+    assert!(is_hardware_only_sample(&sd_sample));
+
+    let mut certified_entry = CorpusEntry::new(certified_sample, "initial:1".into(), "initial", None, true);
+    // Give the certified entry higher selection count so an unfiltered scheduler would prefer sd_entry.
+    certified_entry.selections = 10;
+    let sd_entry = CorpusEntry::new(sd_sample, "mutant:99".into(), "novel", None, false);
+
+    let mut state = Schedule::new(
+        vec![vec![certified_entry, sd_entry]],
+        FeedbackState::new(&FeedbackSelection::All),
+        true,
+        Instant::now(),
+    );
+
+    let targets = [0usize];
+    // SMT parent selection MUST pick entry 0 (certified), never entry 1 (SDModel).
+    assert_eq!(state.select_parent_entry(0, &targets, None, true, true, false), Some(0));
+    assert!(!state.shadow_eligible(0, 1, true));
+
+    // Concrete/SDModel parent selection CAN pick entry 1 (lower selections).
+    assert_eq!(state.select_parent_entry(0, &targets, None, false, false, false), Some(1));
+
+    // When all SMT-eligible entries are exhausted, SMT parent selection returns None instead of
+    // falling back to the SDModel entry (preventing sample_mutation.rs invariant panics).
+    state.exhausted.insert((0, 0, 0));
+    assert_eq!(state.select_parent_entry(0, &targets, None, true, true, false), None);
+    assert!(!state.has_eligible(0, &targets, None, true, false));
+    assert!(state.has_eligible(0, &targets, None, false, true));
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
+#[test]
+fn drvfuzz_only_scores_ignore_model_feedback_and_use_parent_credit() {
+    let classes = vec![
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c0".into(),
+            path_signature: 1,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c1".into(),
+            path_signature: 2,
+            guard_vector: "1".into(),
+        },
+    ];
+    let mut e0 = CorpusEntry::new(super::super::tests::example_sample(), "initial:0".into(), "initial", None, true);
+    let mut e1 = CorpusEntry::new(super::super::tests::example_sample(), "initial:1".into(), "initial", None, true);
+    e0.children_novel_buckets = 0;
+    e1.children_novel_buckets = 4; // DRVFuzz transition credit
+
+    let mut state = Schedule::new(
+        vec![vec![e0], vec![e1]],
+        FeedbackState::new(&FeedbackSelection::All),
+        true,
+        Instant::now(),
+    );
+    state.drvfuzz_mode = super::super::drvfuzz::DrvFuzzMode::Only;
+    // Mark class 0 as known-bug in findings (which model_semantic would penalize), and verify
+    // drvfuzz_only still gives class 0 base=1.0 and class 1 base=1.0*(1+4/8)=1.5 purely from credit.
+    state.findings[0] = (true, false);
+    state.update_scores(&classes);
+    let scores = &state.weighted.as_ref().unwrap().scores;
+    assert_eq!(scores[0], 1.0);
+    assert_eq!(scores[1], 1.5);
 }

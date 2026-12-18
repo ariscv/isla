@@ -1,0 +1,7 @@
+# BOOM (SmallBoomV3) 乱序超标量核分层微架构冲刷、投机取消、重命名回滚与 LSU/Bypass 插桩配置。
+includes = ["riscv64_boom.toml"]
+
+[platform.dut]
+name = "BOOM"
+executable = "chipyard/sims/verilator/simulator-chipyard.harness-SmallBoomV3Config-uarch"
+verilator_coverage = true

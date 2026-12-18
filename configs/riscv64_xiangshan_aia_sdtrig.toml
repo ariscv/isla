@@ -1,0 +1,20 @@
+# 香山扩展配置：在通用香山配置基础上开启 Smaia (miselect/siselect) 与 Sdtrig (4 槽 mcontrol6 硬件触发器) 符号建模。
+# 需配合含 Smaia/Sdtrig 的 sail-riscv rv64d.ir 使用。
+includes = ["riscv64_xiangshan.toml"]
+
+[const_primops]
+sys_smaia_supported = true
+sys_trigger_count = "4 : %i64"
+
+[symbolic_registers]
+miselect = "symbolic"
+siselect = "symbolic"
+tselect = "symbolic"
+tdata1_0 = "symbolic"
+tdata1_1 = "symbolic"
+tdata1_2 = "symbolic"
+tdata1_3 = "symbolic"
+tdata2_0 = "symbolic"
+tdata2_1 = "symbolic"
+tdata2_2 = "symbolic"
+tdata2_3 = "symbolic"

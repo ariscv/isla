@@ -1,0 +1,7 @@
+# BOOM 7d1b075 (SmallBoomV3Config) Verilator --coverage-line configuration for multi-axis ablation.
+includes = ["riscv64_boom.toml"]
+
+[platform.dut]
+name = "BOOM-7d1b075"
+executable = "chipyard-7d1b075/sims/verilator/simulator-chipyard.harness-SmallBoomV3Config"
+verilator_coverage = true

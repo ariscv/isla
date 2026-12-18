@@ -1,0 +1,7 @@
+# 香山乱序超标量核分层微架构冲刷、投机取消与重命名回滚插桩配置。
+includes = ["riscv64_xiangshan.toml"]
+
+[platform.dut]
+name = "XiangShan"
+executable = "emu"
+verilator_coverage = true

@@ -5,18 +5,23 @@ use super::*;
 mod glue;
 
 // 自由 BV 按位区分；数组、布尔及函数符号作为不可拆原子。
-pub(crate) type Atom = (u32, Option<u32>);
-pub(crate) type Atoms = std::collections::BTreeSet<Atom>;
+pub type Atom = (u32, Option<u32>);
+pub type Atoms = std::collections::BTreeSet<Atom>;
 
-pub(crate) struct Support {
+pub struct Support {
     definitions: HashMap<Sym, Formula<Sym>>,
     types: HashMap<Sym, smtlib::Ty>,
     cache: HashMap<(Sym, Option<(u32, u32)>), Atoms>,
 }
 
 impl Support {
-    pub(crate) fn new(definitions: HashMap<Sym, Formula<Sym>>, types: HashMap<Sym, smtlib::Ty>) -> Self {
+    pub fn new(definitions: HashMap<Sym, Formula<Sym>>, types: HashMap<Sym, smtlib::Ty>) -> Self {
         Self { definitions, types, cache: HashMap::new() }
+    }
+
+    pub fn reset_definitions(&mut self, definitions: HashMap<Sym, Formula<Sym>>) {
+        self.definitions = definitions;
+        self.cache.clear();
     }
 
     fn width(&self, exp: &Formula<Sym>) -> Option<u32> {
@@ -46,7 +51,7 @@ impl Support {
         }
     }
 
-    pub(crate) fn collect(&mut self, exp: &Formula<Sym>, range: Option<(u32, u32)>) -> Atoms {
+    pub fn collect(&mut self, exp: &Formula<Sym>, range: Option<(u32, u32)>) -> Atoms {
         use Formula::*;
         match exp {
             Var(v) => {

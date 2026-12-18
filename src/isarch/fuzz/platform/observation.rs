@@ -21,6 +21,8 @@ pub enum ObservedSideOutcome {
     Retired,
     SyncTrap { cause: u64, tval: Option<u64>, trap_priv: Option<Privilege>, source_priv: Option<Privilege> },
     Interrupt { cause: u64 },
+    Hang,
+    AssertionCrash { reason: String },
     Unobserved { phase: String, reason: String },
     AmbiguousLegacyZero,
 }
@@ -310,6 +312,34 @@ mod outcome_tests {
                 compare(&expected, &dut, &reference),
                 (ComparisonScope::HardwareOnlyDiff, SideStatus::Neither, agree)
             );
+        }
+    }
+
+    #[test]
+    fn asymmetric_dut_hang_and_assertion_crash_disagree_when_ref_matches() {
+        let expected = ExpectedOutcome::Retired {
+            next_pc: 0x80001004,
+            post_privilege: Privilege::Machine,
+            checks: Default::default(),
+        };
+        let reference = SideObservation::retired("REF");
+        for outcome in [
+            ObservedSideOutcome::Hang,
+            ObservedSideOutcome::AssertionCrash { reason: "simd_alu.sv:444 unique case".into() },
+        ] {
+            let dut = SideObservation::new("DUT", outcome);
+            assert!(dut.outcome.observed());
+            assert_eq!(compare(&expected, &dut, &reference), (ComparisonScope::ThreeWay, SideStatus::Ref, false));
+            let obs = DifftestObservation::from_sides(
+                7,
+                "dut!=ref".into(),
+                Some(&expected),
+                dut,
+                SideObservation::retired("REF"),
+                RunStatus::Completed,
+            );
+            assert!(!obs.agree);
+            assert_eq!(obs.isla_consistent_side, SideStatus::Ref);
         }
     }
 }

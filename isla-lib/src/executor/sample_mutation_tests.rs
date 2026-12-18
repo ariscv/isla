@@ -671,3 +671,97 @@ fn dag_export_keeps_definition_order_guards_and_state_references() {
     assert_eq!(reread["state"]["pre"]["flag"]["symbol"], format!("v{x}"));
     assert_eq!(reread["state"]["post"]["flag"]["symbol"], format!("v{y}"));
 }
+
+#[test]
+fn mutation_prefers_same_width_cross_field_aliasing() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let a = solver.declare_bitvector(64, SourceLoc::unknown());
+    let b = solver.declare_bitvector(64, SourceLoc::unknown());
+    let sum = solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(a)), Box::new(Exp::Var(b))), SourceLoc::unknown());
+    let g = solver.define_const(Exp::Neq(Box::new(Exp::Var(sum)), Box::new(bits64(0, 64))), SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("a".into(), Val::Symbolic(a)), ("b".into(), Val::Symbolic(b))]),
+        post: BTreeMap::from([("out".into(), Val::Symbolic(sum))]),
+        result: Val::Unit,
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
+    parent.pre_registers.insert("a".into(), json!({"bits": format!("{:064b}", 0x0000_0000_0000_0001u64)}));
+    parent.pre_registers.insert("b".into(), json!({"bits": format!("{:064b}", 0x1234_5678_9abc_def0u64)}));
+    let records = vec![super::tests::judge_record(4, g)];
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut state = 1u64;
+    let mut saw_alias = false;
+    for _ in 0..80 {
+        let mut rng = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state ^ (state >> 32)
+        };
+        let Some(changed) = mutator.generate(&path, &mut solver, &shared, &parent, "1", false, &mut rng).unwrap()
+        else {
+            break;
+        };
+        if changed.sample.pre_registers["a"] == changed.sample.pre_registers["b"] {
+            saw_alias = true;
+            break;
+        }
+    }
+    assert!(saw_alias, "整字段跨字段别名变异应在有限步内命中 a == b");
+}
+
+#[test]
+fn mutation_prefers_structural_boundary_bitvectors() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let x = solver.declare_bitvector(64, SourceLoc::unknown());
+    let g = solver.define_const(Exp::Neq(Box::new(Exp::Var(x)), Box::new(bits64(0x1234, 64))), SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("x".into(), Val::Symbolic(x))]),
+        post: BTreeMap::from([("out".into(), Val::Symbolic(x))]),
+        result: Val::Unit,
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
+    parent.pre_registers.insert("x".into(), json!({"bits": format!("{:064b}", 0x1122_3344_5566_7788u64)}));
+    let records = vec![super::tests::judge_record(4, g)];
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut state = 7u64;
+    let boundaries = [
+        format!("{:064b}", 0u64),
+        format!("{:064b}", 1u64),
+        format!("{:064b}", u64::MAX),
+        format!("{:064b}", 1u64 << 63),
+        format!("{:064b}", (1u64 << 63) - 1),
+    ];
+    let mut saw_boundary = false;
+    for _ in 0..80 {
+        let mut rng = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state ^ (state >> 32)
+        };
+        let Some(changed) = mutator.generate(&path, &mut solver, &shared, &parent, "1", false, &mut rng).unwrap()
+        else {
+            break;
+        };
+        if let Some(bits) = changed.sample.pre_registers["x"]["bits"].as_str() {
+            if boundaries.iter().any(|b| b == bits) {
+                saw_boundary = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_boundary, "结构化边界变异应在有限步内命中经典 64 位边界值");
+}

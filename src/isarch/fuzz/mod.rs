@@ -4,20 +4,97 @@ mod classifier;
 mod corpus;
 mod dag;
 mod difftest;
+#[cfg(feature = "fuzz-divefuzz")]
+pub(crate) mod divefuzz;
+#[cfg(feature = "fuzz-drvfuzz")]
+pub(crate) mod drvfuzz;
 mod feedback;
 mod generation;
+#[cfg(feature = "fuzz-ablation")]
+pub mod generic_mut;
 mod io;
+#[cfg(feature = "fuzz-mab")]
+pub(crate) mod mab;
+#[cfg(feature = "fuzz-simfuzz")]
+pub(crate) mod simfuzz;
 mod mutator;
 mod options;
 mod oracle;
 pub mod platform;
+#[cfg(feature = "fuzz-prelude")]
+pub mod prelude;
 mod replay;
 mod report;
+#[cfg(feature = "fuzz-shadow")]
+mod shadow;
+#[cfg(not(feature = "fuzz-shadow"))]
+mod shadow {
+    use crate::isarch::resident::ResidentPath;
+    use isla_lib::{
+        bitvector::BV,
+        executor::samples::{Sample, ShadowSpec},
+        ir::SharedState,
+        smt::{Context, Solver},
+    };
+    use rand::RngCore;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct FlushSlots;
+    pub fn flush_slots(_sample: &Sample, _isa: Option<&dyn crate::isarch::isa::Isa>) -> Option<FlushSlots> {
+        None
+    }
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct ShadowGrowthConfig;
+    impl ShadowGrowthConfig {
+        pub fn from_harness(_harness: &toml::Value) -> Self {
+            Self
+        }
+    }
+    pub struct ShadowCatalog<B: BV>(std::marker::PhantomData<B>);
+    impl<B: BV> ShadowCatalog<B> {
+        pub fn empty() -> Self {
+            Self(std::marker::PhantomData)
+        }
+        pub fn from_paths(_paths: &[ResidentPath<B>], _shared: &SharedState<B>, _threads: usize) -> Self {
+            Self(std::marker::PhantomData)
+        }
+        pub fn has_candidates(&self) -> bool {
+            false
+        }
+        pub fn new_solver_cache<'ctx>(&self) -> Vec<Option<Solver<'ctx, B>>> {
+            Vec::new()
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn synthesize_or_grow<'ctx>(
+            &self,
+            _: &Sample,
+            _: FlushSlots,
+            _: usize,
+            _: ShadowGrowthConfig,
+            _: &mut impl RngCore,
+            _: &[ResidentPath<B>],
+            _: &'ctx Context,
+            _: &mut [Option<Solver<'ctx, B>>],
+        ) -> Option<(Sample, ShadowSpec, bool)> {
+            None
+        }
+    }
+}
 pub mod testcase;
 mod traits;
 
 pub use feedback::FeedbackSelection;
 use isla_lib::executor::samples::{Sample, SampleChecker};
+#[cfg(feature = "fuzz-ablation")]
+pub use options::{AblationOptions, ShadowMode};
+#[cfg(feature = "fuzz-divefuzz")]
+pub use divefuzz::DiveFuzzMode;
+#[cfg(feature = "fuzz-drvfuzz")]
+pub use drvfuzz::DrvFuzzMode;
+#[cfg(feature = "fuzz-mab")]
+pub use mab::MabMode;
+#[cfg(feature = "fuzz-simfuzz")]
+pub use simfuzz::SimFuzzMode;
 pub use options::{KnownBugPolicy, Mode, Options};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;

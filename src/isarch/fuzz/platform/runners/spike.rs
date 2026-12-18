@@ -43,7 +43,7 @@ pub trait Dut: Send + Sync {
     const SERIAL_LOG: Option<&'static str> = None;
     const SEPARATE_STDERR: bool = false;
     const NATIVE_PERF: bool = false;
-    const COVERAGE_ENV: Option<&'static str> = None;
+    const COVERAGE_ENV: Option<&'static str> = Some("ISLA_COVERAGE_FILE");
 
     fn side(&self) -> SideConfig {
         SideConfig { backend: self.backend(), serial_log: Self::SERIAL_LOG, separate_stderr: Self::SEPARATE_STDERR }
@@ -197,6 +197,7 @@ pub(super) fn prepare_case(case: &GeneratedCase, mut harness: riscv::Harness, ex
     } else {
         format!("  .boot {base:#x} : {{ BYTE(0); . = {entry_offset:#x}; }} :text\n")
     };
+    let prep_addr = address.saturating_sub(case.prelude_bytes().len() as u64);
     let linker = format!(
         "{format}OUTPUT_ARCH(\"riscv\")
 ENTRY(_start)
@@ -207,7 +208,8 @@ PHDRS {{
 }}
 SECTIONS {{
 {boot}  .text.init {entry:#x} : {{ KEEP(*(.text.init)) }} :text
-  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x}, \"前导超出被测指令地址\")
+  .text.payload_prep {prep_addr:#x} : {{ KEEP(*(.text.payload_prep)) }} :text
+  ASSERT(ADDR(.text.init) + SIZEOF(.text.init) <= {address:#x} - SIZEOF(.text.payload_prep), \"前导超出被测指令地址\")
   .text.payload {address:#x} : {{ KEEP(*(.text.payload)) }} :text
   .text.check ALIGN(4096) : {{ *(.text.check) }} :text
   .rodata ALIGN(8) : {{ *(.rodata) }} :text
@@ -230,7 +232,15 @@ pub(super) fn verify_exits(
     dut_name: &str,
 ) -> Result<BTreeMap<u64, (u32, usize)>, String> {
     let target = riscv::landing_write(case, mode).map_err(|error| error.to_string())?;
-    let words = elf::verify(artifact, case, target, "fail_init", entry)?;
+    let untaken = riscv::untaken_shadow_write(case, mode).map_err(|error| error.to_string())?;
+    let words = elf::verify(
+        artifact,
+        case,
+        target,
+        untaken.as_ref().map(|(addr, bytes)| (*addr, bytes.as_slice())),
+        "fail_init",
+        entry,
+    )?;
     let exit = artifact.symbols.get("_exit").copied().ok_or("ELF 缺少 _exit")?;
     let success = artifact.symbols["checked_exit"];
     let failure_jumps = FAILURES
@@ -240,8 +250,10 @@ pub(super) fn verify_exits(
             artifact.symbols.get(&label).copied().ok_or_else(|| format!("ELF 缺少 {label}"))
         })
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    let after = artifact.symbols["after_test"];
+    let shadow_end = after + case.fallthrough_shadow_bytes().len() as u64;
     for (&pc, &(word, width)) in &words {
-        if pc == case.riscv().pc {
+        if pc == case.riscv().pc || (after..shadow_end).contains(&pc) {
             continue;
         }
         if let Some(target) = elf::direct_target(pc, word, width)? {
@@ -279,20 +291,39 @@ pub(super) fn finish_pair(
 ) -> Result<DifftestObservation, String> {
     let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
     let retired_words = hardware_only.then(|| EvidenceLayout::new(case).retired_words());
-    let failure = [dut, reference].into_iter().filter_map(Outcome::failure).min();
+    let dut_failure = dut.failure();
+    let ref_failure = reference.failure();
+    let asymmetric_dut_fault =
+        ref_failure.is_none() && matches!(dut_failure, Some(Failure::CycleLimit | Failure::Assertion));
+    let failure =
+        if asymmetric_dut_fault { None } else { [dut, reference].into_iter().filter_map(Outcome::failure).min() };
     let status = match failure {
         Some(Failure::Cancelled) => RunStatus::Cancelled,
         Some(failure) => RunStatus::InfraError(failure.label().into()),
         None => RunStatus::Completed,
     };
     let source = riscv::payload_privilege(case, entry_mode);
-    let dut_side = dut.observation(&config.dut.name, &case.expected, source, dut_evidence.clone(), retired_words);
+    let dut_side = if asymmetric_dut_fault {
+        let outcome = match dut_failure.unwrap() {
+            Failure::CycleLimit => ObservedSideOutcome::Hang,
+            Failure::Assertion => ObservedSideOutcome::AssertionCrash {
+                reason: dut_evidence["log"].as_str().unwrap_or("assertion").into(),
+            },
+            _ => unreachable!(),
+        };
+        let mut side = SideObservation::new(&config.dut.name, outcome);
+        side.evidence = dut_evidence.as_object().cloned().unwrap_or_default();
+        side
+    } else {
+        dut.observation(&config.dut.name, &case.expected, source, dut_evidence.clone(), retired_words)
+    };
     let ref_side = reference.observation(&config.reference.name, &case.expected, source, ref_evidence, retired_words);
     let status = if status == RunStatus::Completed
         && hardware_only
         && [&dut_side, &ref_side].into_iter().any(|side| match side.outcome {
             ObservedSideOutcome::Retired => !side.evidence.contains_key("retired_poststate"),
             ObservedSideOutcome::SyncTrap { tval, .. } => tval.is_none(),
+            ObservedSideOutcome::Hang | ObservedSideOutcome::AssertionCrash { .. } => false,
             _ => false,
         }) {
         RunStatus::InfraError("缺少待测核或 Spike 的实际载荷后态证据".into())
@@ -620,10 +651,14 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                 let mut dut = Command::new(&self.config.dut.executable);
                 self.dut.prepare(&mut dut, &dut_dir, stop)?;
                 if let Some(variable) = D::COVERAGE_ENV {
-                    if verilator_cov {
+                    let always_dump = self.config.dut.verilator_coverage
+                        && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+                    if verilator_cov || always_dump {
                         let path = dut_dir.join("coverage.dat");
                         dut.env(variable, &path);
-                        coverage_file = Some(path);
+                        if verilator_cov {
+                            coverage_file = Some(path);
+                        }
                     } else {
                         dut.env_remove(variable);
                     }

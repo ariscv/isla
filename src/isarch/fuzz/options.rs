@@ -64,6 +64,38 @@ pub enum Mode {
     ReplayLog,
     Campaign,
 }
+#[cfg(feature = "fuzz-ablation")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowMode {
+    Native,
+    Random,
+}
+
+#[cfg(feature = "fuzz-ablation")]
+#[derive(Clone, Debug)]
+pub struct AblationOptions {
+    pub structured_mut: bool,
+    pub shadow_enabled: bool,
+    pub shadow_mode: ShadowMode,
+    pub auto_grow: bool,
+    pub prelude_enabled: bool,
+    pub generic_mut: bool,
+}
+
+#[cfg(feature = "fuzz-ablation")]
+impl Default for AblationOptions {
+    fn default() -> Self {
+        Self {
+            structured_mut: true,
+            shadow_enabled: true,
+            shadow_mode: ShadowMode::Native,
+            auto_grow: true,
+            prelude_enabled: true,
+            generic_mut: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub mode: Mode,
@@ -78,11 +110,22 @@ pub struct Options {
     pub class_limit: Option<usize>,
     pub control_percent: usize,
     pub certify_all: bool,
+    #[cfg(feature = "fuzz-ablation")]
+    pub ablation: AblationOptions,
+    #[cfg(feature = "fuzz-drvfuzz")]
+    pub drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
+    #[cfg(feature = "fuzz-divefuzz")]
+    pub divefuzz_mode: super::divefuzz::DiveFuzzMode,
+    #[cfg(feature = "fuzz-mab")]
+    pub mab_mode: super::mab::MabMode,
+    #[cfg(feature = "fuzz-simfuzz")]
+    pub simfuzz_mode: super::simfuzz::SimFuzzMode,
     pub feedback: FeedbackSelection,
     pub max_rounds: Option<usize>,
     pub stop_on_bugs: Option<usize>,
     pub stall_samples: Option<usize>,
     pub stall_seconds: Option<usize>,
+    pub time_limit_seconds: Option<usize>,
     pub known_bug_policy: KnownBugPolicy,
     pub difftest: Option<Selection>,
 }
@@ -167,11 +210,46 @@ impl Options {
                 .parse()
                 .map_err(|e| format!("对照比例无效：{e}"))?,
             certify_all: matches.opt_present("fuzz-certify-all"),
+            #[cfg(feature = "fuzz-ablation")]
+            ablation: AblationOptions {
+                structured_mut: !(matches.opt_defined("fuzz-no-structured-mut")
+                    && matches.opt_present("fuzz-no-structured-mut")),
+                shadow_enabled: !(matches.opt_defined("fuzz-no-shadow") && matches.opt_present("fuzz-no-shadow")),
+                shadow_mode: match option("fuzz-shadow-mode").as_deref() {
+                    None | Some("native") => ShadowMode::Native,
+                    Some("random") => ShadowMode::Random,
+                    Some(_) => return Err("--fuzz-shadow-mode 必须为 native 或 random".into()),
+                },
+                auto_grow: !(matches.opt_defined("fuzz-no-auto-grow") && matches.opt_present("fuzz-no-auto-grow")),
+                prelude_enabled: !(matches.opt_defined("fuzz-no-prelude") && matches.opt_present("fuzz-no-prelude")),
+                generic_mut: matches.opt_defined("fuzz-generic-mut") && matches.opt_present("fuzz-generic-mut"),
+            },
+            #[cfg(feature = "fuzz-drvfuzz")]
+            drvfuzz_mode: match option("fuzz-drvfuzz-mode").as_deref() {
+                None => super::drvfuzz::DrvFuzzMode::Off,
+                Some(value) => value.parse::<super::drvfuzz::DrvFuzzMode>()?,
+            },
+            #[cfg(feature = "fuzz-divefuzz")]
+            divefuzz_mode: match option("fuzz-divefuzz-mode").as_deref() {
+                None => super::divefuzz::DiveFuzzMode::Off,
+                Some(value) => value.parse::<super::divefuzz::DiveFuzzMode>()?,
+            },
+            #[cfg(feature = "fuzz-mab")]
+            mab_mode: match option("fuzz-mab-mode").as_deref() {
+                None => super::mab::MabMode::Off,
+                Some(value) => value.parse::<super::mab::MabMode>()?,
+            },
+            #[cfg(feature = "fuzz-simfuzz")]
+            simfuzz_mode: match option("fuzz-simfuzz-mode").as_deref() {
+                None => super::simfuzz::SimFuzzMode::Off,
+                Some(value) => value.parse::<super::simfuzz::SimFuzzMode>()?,
+            },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,
             stop_on_bugs: threshold("fuzz-stop-on-bugs")?,
             stall_samples: threshold("fuzz-stall-samples")?,
             stall_seconds: threshold("fuzz-stall-seconds")?,
+            time_limit_seconds: threshold("fuzz-time-limit")?,
             known_bug_policy,
             difftest: match (executor.as_deref(), unified) {
                 (None | Some("difftest"), Some(config)) => {

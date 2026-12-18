@@ -73,6 +73,7 @@ pub(in crate::isarch::fuzz) fn sample(
         post_memory: Vec::new(),
         result,
         ret_val: String::new(),
+        shadow: None,
     }
 }
 

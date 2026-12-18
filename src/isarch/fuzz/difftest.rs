@@ -1,7 +1,10 @@
 //! 有界差分执行池；默认直接执行 Rust 构建与判定，取消时清理进程树。
 use super::{
     feedback::FeedbackSelection,
-    platform::{runners::feedback::read_dat, DifftestObservation, Platform},
+    platform::{
+        runners::feedback::{read_dat, read_dat_keep},
+        DifftestObservation, Platform,
+    },
 };
 use crossbeam::channel::{RecvTimeoutError, Select};
 use isla_lib::executor::{program_control, samples::Sample};
@@ -111,8 +114,18 @@ impl ExecutionResult {
         if self.observation.status == super::platform::observation::RunStatus::Cancelled && !path.exists() {
             return None;
         }
-        match read_dat(&path) {
-            Ok(points) => Some(points),
+        let parsed = if std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some() {
+            read_dat_keep(&path)
+        } else {
+            read_dat(&path)
+        };
+        match parsed {
+            Ok(mut points) => {
+                if std::env::var_os("ISLA_COV_FEEDBACK_LINE_ONLY").is_some() {
+                    points.retain(|key, _| !key.contains("v_toggle/") && !key.contains("\x01t\x02toggle"));
+                }
+                Some(points)
+            }
             Err(error) => {
                 self.observation.evidence.insert("coverage_errors".into(), json!([{"path":path,"error":error}]));
                 None

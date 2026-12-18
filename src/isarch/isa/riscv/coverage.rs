@@ -245,7 +245,7 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>, xle
     ];
     let mut feature = ValueCoverage::default();
     let pre = &sample.pre_registers;
-    let encoding = pre.get("$encoding").map(|_| instruction_encoding(sample).expect("认证机器码无效"));
+    let encoding = pre.get("$encoding").and_then(|_| instruction_encoding(sample).ok());
     let access =
         encoding.as_deref().and_then(|bytes| scalar_access(bytes, pre, xlen).expect("认证样本的标量访存前态不完整"));
     let entries = if xlen == 64 && access.is_some() {
@@ -378,4 +378,42 @@ pub(super) fn walked_ptes(
     }
 
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isla_lib::executor::samples::{ExpectedStateChecks, Sample};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn illegal_zero_encoding_does_not_panic_in_coverage_extract() {
+        let mut pre_registers = BTreeMap::new();
+        // 32-bit all-zero encoding (low 2 bits 00 != 11), as solved for zILLEGAL
+        pre_registers.insert("$encoding".into(), json!({"bits": "0".repeat(32)}));
+        pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+        let sample = Sample {
+            terminal: Default::default(),
+            schema_version: 1,
+            sample_id: 1,
+            mode: "fuzz".into(),
+            clause_id: "zILLEGAL".into(),
+            path_signature: 1,
+            class_id: Some(0),
+            truncated: false,
+            pre_registers,
+            pre_memory: Vec::new(),
+            post_registers: BTreeMap::new(),
+            post_memory: Vec::new(),
+            result: json!({"ctor": "RETIRE_FAIL"}),
+            ret_val: "RETIRE_FAIL".into(),
+            isa_state: BTreeMap::new(),
+            checks: ExpectedStateChecks::default(),
+            shadow: None,
+        };
+        let cov = extract(&sample, None, 64);
+        assert!(cov.potential > 0);
+        assert!(!cov.buckets.is_empty());
+    }
 }

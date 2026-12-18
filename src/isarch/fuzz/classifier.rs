@@ -42,6 +42,33 @@ fn order_paths_normal_first<T>(items: &[T], is_normal: impl Fn(&T) -> bool) -> V
     indices
 }
 
+fn group_paths_by_clause<T>(
+    items: &[T],
+    clause_of: impl Fn(&T) -> &str,
+    is_normal: impl Fn(&T) -> bool,
+) -> Vec<(Vec<usize>, usize)> {
+    let mut by_clause: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        by_clause.entry(clause_of(item).to_owned()).or_default().push(index);
+    }
+    let mut groups = by_clause
+        .into_iter()
+        .map(|(clause, indices)| {
+            let ordered = order_paths_normal_first(&indices, |&index| is_normal(&items[index]))
+                .into_iter()
+                .map(|i| indices[i])
+                .collect::<Vec<_>>();
+            let normal_count = ordered.iter().filter(|&&index| is_normal(&items[index])).count();
+            (clause, ordered, normal_count)
+        })
+        .collect::<Vec<_>>();
+    // 多子句共享 class_limit 时先枚举路径较少的子句，使未用满的配额自然顺延给大子句，避免 Normal 大子句饿死纯异常子句。
+    groups.sort_by(|(left_clause, left_indices, _), (right_clause, right_indices, _)| {
+        left_indices.len().cmp(&right_indices.len()).then_with(|| left_clause.cmp(right_clause))
+    });
+    groups.into_iter().map(|(_, indices, normal_count)| (indices, normal_count)).collect()
+}
+
 fn canonicalize_generated_class_ids(
     samples: &mut [Sample],
     rows: &[Option<Value>],
@@ -173,22 +200,25 @@ impl Classification {
     }
 }
 
-pub(super) fn classify_input<B: BV>(
+pub(super) fn classify_input<'ctx, B: BV>(
     input: &Sample,
     mode: Classification,
     paths: &[ResidentPath<B>],
-    solvers: &mut [Solver<B>],
+    context: &'ctx Context,
+    solvers: &mut [Option<Solver<'ctx, B>>],
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
 ) -> Result<Option<Value>, ExecError> {
     let mut accepted = None;
-    for ((path, solver), fact) in paths.iter().zip(solvers).zip(facts) {
+    for ((path, solver_slot), fact) in paths.iter().zip(solvers).zip(facts) {
         if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
             continue;
         }
+        let solver = solver_slot.get_or_insert_with(|| Solver::from_checkpoint(context, path.checkpoint.clone()));
         let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
             sample.clause_id.clone_from(&path.clause_id);
+            sample.shadow.clone_from(&input.shadow);
             sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
             Ok(())
         };
@@ -285,60 +315,75 @@ pub fn run<B: BV>(
         let mut exported = 0;
         let mut stopped_by_class_limit = false;
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
-        let ordered = order_paths_normal_first(&paths, |resident| {
-            resident.path.terminal == isla_lib::executor::samples::Terminal::Normal
-        });
-        let normal_count = paths
-            .iter()
-            .filter(|resident| resident.path.terminal == isla_lib::executor::samples::Terminal::Normal)
-            .count();
-        for (position, &path_index) in ordered.iter().enumerate() {
-            let resident = &paths[path_index];
-            if let Some(remaining) = remaining_class_limit(options.class_limit, exported) {
-                if remaining == 0 {
-                    stopped_by_class_limit = true;
-                    break;
+        let clause_groups = group_paths_by_clause(
+            &paths,
+            |resident| resident.clause_id.as_str(),
+            |resident| resident.path.terminal == isla_lib::executor::samples::Terminal::Normal,
+        );
+        let total_clauses = clause_groups.len();
+        'clauses: for (clause_position, (ordered, normal_count)) in clause_groups.into_iter().enumerate() {
+            let clause_budget = remaining_class_limit(options.class_limit, exported).map(|global_remaining| {
+                if global_remaining == 0 {
+                    0
+                } else {
+                    per_path_class_limit(global_remaining, total_clauses - clause_position)
                 }
-                let remaining_paths = remaining_tier_paths(position, normal_count, ordered.len());
-                limits.path_merge.merge_enumeration.path_cap = Some(per_path_class_limit(remaining, remaining_paths));
-            }
-            let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
-            let enumeration = match crate::isarch::samples::export_cached_path(
-                resident,
-                &mut solver,
-                shared,
-                target,
-                &limits,
-                Some(&writer),
-                None,
-                witness_seed,
-            ) {
-                Ok(Some(enumeration)) => enumeration,
-                Ok(None) => panic!("初始 corpus 必须开启枚举"),
-                Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
-                    drop(writer);
-                    std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
-                    return Err(format!(
-                        "初始 corpus 枚举因 {} 停止，未将未认证输出作为 corpus",
-                        isla_lib::executor::program_control::reason().unwrap_or("程序停止")
-                    ));
-                }
-                Err(error) => panic!("缓存初始 corpus 枚举失败：{error}"),
-            };
-            let exported_by_path =
-                enumeration["exported_samples"].as_u64().expect("初始 corpus 枚举必须记录导出样本数") as usize;
-            exported = exported.checked_add(exported_by_path).expect("初始 corpus 守卫类数溢出");
-            if let Some(limit) = options.class_limit {
-                assert!(exported <= limit, "初始 corpus 守卫类数不得超过上限");
-                if exported == limit {
-                    stopped_by_class_limit = true;
-                }
-            }
-            enumerations.push(
-                json!({"clause_id":resident.clause_id,"path_signature":resident.signature,"enumeration":enumeration}),
-            );
-            if exported == options.class_limit.unwrap_or(usize::MAX) {
+            });
+            if clause_budget == Some(0) {
+                stopped_by_class_limit = true;
                 break;
+            }
+            let mut clause_exported = 0usize;
+            for (position, &path_index) in ordered.iter().enumerate() {
+                let resident = &paths[path_index];
+                if let Some(budget) = clause_budget {
+                    let remaining = budget.checked_sub(clause_exported).expect("子句初始 corpus 守卫类数不得超过配额");
+                    if remaining == 0 {
+                        break;
+                    }
+                    let remaining_paths = remaining_tier_paths(position, normal_count, ordered.len());
+                    limits.path_merge.merge_enumeration.path_cap =
+                        Some(per_path_class_limit(remaining, remaining_paths));
+                }
+                let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
+                let enumeration = match crate::isarch::samples::export_cached_path(
+                    resident,
+                    &mut solver,
+                    shared,
+                    target,
+                    &limits,
+                    Some(&writer),
+                    None,
+                    witness_seed,
+                ) {
+                    Ok(Some(enumeration)) => enumeration,
+                    Ok(None) => panic!("初始 corpus 必须开启枚举"),
+                    Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+                        drop(writer);
+                        std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
+                        return Err(format!(
+                            "初始 corpus 枚举因 {} 停止，未将未认证输出作为 corpus",
+                            isla_lib::executor::program_control::reason().unwrap_or("程序停止")
+                        ));
+                    }
+                    Err(error) => panic!("缓存初始 corpus 枚举失败：{error}"),
+                };
+                let exported_by_path =
+                    enumeration["exported_samples"].as_u64().expect("初始 corpus 枚举必须记录导出样本数") as usize;
+                clause_exported = clause_exported.checked_add(exported_by_path).expect("子句初始 corpus 守卫类数溢出");
+                exported = exported.checked_add(exported_by_path).expect("初始 corpus 守卫类数溢出");
+                if let Some(limit) = options.class_limit {
+                    assert!(exported <= limit, "初始 corpus 守卫类数不得超过上限");
+                    if exported == limit {
+                        stopped_by_class_limit = true;
+                    }
+                }
+                enumerations.push(
+                    json!({"clause_id":resident.clause_id,"path_signature":resident.signature,"enumeration":enumeration}),
+                );
+                if exported == options.class_limit.unwrap_or(usize::MAX) {
+                    break 'clauses;
+                }
             }
         }
         writer.finish();
@@ -428,8 +473,7 @@ pub fn run<B: BV>(
         let mut config = Config::new();
         config.set_param_value("model", "true");
         let context = Context::new(config);
-        let mut solvers =
-            paths.iter().map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone())).collect::<Vec<_>>();
+        let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
         let mut rows = Vec::with_capacity(corpus.len());
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
         let mode = if options.corpus.is_some() { Classification::ExternalCorpus } else { Classification::Certified };
@@ -442,7 +486,7 @@ pub fn run<B: BV>(
                     ));
                 }
                 rows.push(
-                    classify_input(input, mode, &paths, &mut solvers, &facts, shared, target)
+                    classify_input(input, mode, &paths, &context, &mut solvers, &facts, shared, target)
                         .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?,
                 );
             }
@@ -572,16 +616,14 @@ pub fn run<B: BV>(
                     let mut config = Config::new();
                     config.set_param_value("model", "true");
                     let context = Context::new(config);
-                    let mut solvers = paths
-                        .iter()
-                        .map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone()))
-                        .collect::<Vec<_>>();
+                    let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
                     ready_tx.send(()).unwrap();
                     for (index, input, certified) in input_rx {
                         let accepted = classify_input(
                             &input,
                             Classification::for_mutant(certified),
                             paths,
+                            &context,
                             &mut solvers,
                             facts,
                             shared,
@@ -684,6 +726,11 @@ fn 初始_corpus_类数上限按剩余额度精确分配() {
     assert_eq!(remaining_tier_paths(2, 2, 14), 12);
     assert_eq!(remaining_tier_paths(0, 0, 14), 14);
     assert_eq!(order_paths_normal_first(&[false, true, false, true], |&normal| normal), vec![1, 3, 0, 2]);
+    let mixed = [("zRTYPE", true), ("zLOAD", false), ("zC_ADD", true), ("zLOAD", false), ("zRTYPE", true)];
+    assert_eq!(
+        group_paths_by_clause(&mixed, |(clause, _)| clause, |(_, normal)| *normal),
+        vec![(vec![2], 1), (vec![1, 3], 0), (vec![0, 4], 2)]
+    );
     assert!(!isla_lib::config::MergeEnumerationConfig::default().bounded_class_dfs);
 }
 
