@@ -468,9 +468,9 @@ pub(super) fn timeout_error(
     }
 }
 
-// 实测 pmp2/pmp32 LOAD/STORE 6h 直方图：74%–81% 的可选布尔恒值证明在 5s 内完成，
-// 5s–30s 仅占 19%–26% 调用却消耗 86%–93% 耗时。5s 截断同时避免在可选化简上启动 5s 延迟 Z3 竞速。
-const OPTIONAL_BOOL_PROOF_BUDGET: Duration = Duration::from_secs(5);
+// 一次 6 小时统计中，超过七成的可选布尔证明耗时花在触及 5 秒上限的调用上。
+// 1 秒内已能完成过半调用。子时限只用于可选反证，超时后保留符号值。
+const OPTIONAL_BOOL_PROOF_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub(super) struct QueryDeadline {
@@ -515,18 +515,17 @@ pub(super) struct ProbeBudget(Option<QueryDeadline>);
 
 #[cfg(has_bitwuzla)]
 impl ProbeBudget {
-    fn deadline(now: Instant) -> Option<QueryDeadline> {
-        query_deadline()
-            .map(|outer| QueryDeadline::new(now, outer.until.saturating_duration_since(now) / 2, outer.source))
+    fn deadline(&self, now: Instant) -> Option<QueryDeadline> {
+        let half = query_deadline()
+            .map(|outer| QueryDeadline::new(now, outer.until.saturating_duration_since(now) / 2, outer.source));
+        // 枚举下一组可以重算剩余时间，但不能越过包围整个试探的切换窗口。
+        self.0.filter(|limit| half.is_none_or(|b| limit.until < b.until)).or(half)
     }
 
     pub(super) fn half_remaining() -> Self {
-        let outer = PROBE_DEADLINE.get();
-        let mut budget = Self::deadline(Instant::now());
-        if outer.is_some_and(|limit| budget.is_none_or(|b| limit.until < b.until)) {
-            budget = outer;
-        }
-        Self(PROBE_DEADLINE.replace(budget))
+        let budget = Self(PROBE_DEADLINE.get());
+        PROBE_DEADLINE.set(budget.deadline(Instant::now()));
+        budget
     }
 
     pub(super) fn until(deadline: QueryDeadline) -> Self {
@@ -542,12 +541,12 @@ impl ProbeBudget {
 
     // 仅在上一组已完整反证、且局部求解器给出另一组取值时调用。
     // 当前组到期或整式先完成后，不得重新开启试探。
-    pub(super) fn next_group(now: Instant) -> Result<bool, SmtError> {
+    pub(super) fn next_group(&self, now: Instant) -> Result<bool, SmtError> {
         if !continue_probe_at(|| now)? {
             return Ok(false);
         }
         if partition_active() {
-            PROBE_DEADLINE.set(Self::deadline(now));
+            PROBE_DEADLINE.set(self.deadline(now));
         }
         Ok(true)
     }
@@ -1216,18 +1215,45 @@ mod tests {
 
     #[cfg(has_bitwuzla)]
     #[test]
+    fn partition_next_group_keeps_early_deadline() {
+        let start = Instant::now();
+        let info = SourceLoc::unknown();
+        let early = QueryDeadline::new(start, Duration::from_secs(5), info);
+        with_query_deadline(QueryDeadline::new(start, Duration::from_secs(600), info), || {
+            let window = ProbeBudget::until(early);
+            let group = ProbeBudget::half_remaining();
+            assert_eq!(group.next_group(start + Duration::from_secs(1)), Ok(true));
+            assert_eq!(PROBE_DEADLINE.get().unwrap().until, early.until);
+            assert_eq!(group.next_group(early.until), Ok(false));
+            drop(group);
+            assert_eq!(PROBE_DEADLINE.get().unwrap().until, early.until);
+            drop(window);
+            assert!(PROBE_DEADLINE.get().is_none());
+        });
+    }
+
+    #[test]
+    fn optional_bool_proof_has_one_second_budget() {
+        let proof = OptionalBoolProof::start(SourceLoc::unknown()).unwrap();
+        assert_eq!(query_deadline().unwrap().limit, Duration::from_secs(1));
+        drop(proof);
+        assert!(query_deadline().is_none());
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
     fn partition_next_group_shares_remaining_time_without_reviving_expired_work() {
         let start = Instant::now();
         let outer = QueryDeadline::new(start, Duration::from_secs(60), SourceLoc::unknown());
         with_query_deadline(outer, || {
-            let _budget = ProbeBudget::half_remaining();
+            let budget = ProbeBudget::half_remaining();
             let next = start + Duration::from_secs(20);
-            assert_eq!(ProbeBudget::next_group(next), Ok(true));
+            assert_eq!(budget.next_group(next), Ok(true));
             let local = PROBE_DEADLINE.get().unwrap();
             assert_eq!(local.started, next);
             assert_eq!(local.limit, Duration::from_secs(20));
             assert_eq!(local.until, start + Duration::from_secs(40));
-            assert_eq!(ProbeBudget::next_group(local.until), Ok(false));
+            assert_eq!(budget.next_group(local.until), Ok(false));
             assert_eq!(PROBE_DEADLINE.get().unwrap().until, local.until);
             assert_eq!(query_deadline().unwrap().until, outer.until);
         });
