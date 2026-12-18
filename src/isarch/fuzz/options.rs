@@ -118,6 +118,8 @@ pub struct Options {
     pub divefuzz_mode: super::divefuzz::DiveFuzzMode,
     #[cfg(feature = "fuzz-mab")]
     pub mab_mode: super::mab::MabMode,
+    #[cfg(feature = "fuzz-simfuzz")]
+    pub simfuzz_mode: super::simfuzz::SimFuzzMode,
     pub feedback: FeedbackSelection,
     pub max_rounds: Option<usize>,
     pub stop_on_bugs: Option<usize>,
@@ -236,6 +238,11 @@ impl Options {
             mab_mode: match option("fuzz-mab-mode").as_deref() {
                 None => super::mab::MabMode::Off,
                 Some(value) => value.parse::<super::mab::MabMode>()?,
+            },
+            #[cfg(feature = "fuzz-simfuzz")]
+            simfuzz_mode: match option("fuzz-simfuzz-mode").as_deref() {
+                None => super::simfuzz::SimFuzzMode::Off,
+                Some(value) => value.parse::<super::simfuzz::SimFuzzMode>()?,
             },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,

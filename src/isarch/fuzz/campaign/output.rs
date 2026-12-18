@@ -316,8 +316,16 @@ impl<'a> CampaignOutput<'a> {
         let divefuzz_weighted = options.divefuzz_mode.is_only();
         #[cfg(not(feature = "fuzz-divefuzz"))]
         let divefuzz_weighted = false;
-        let mut state =
-            Schedule::new(entries, feedback, selection != &FeedbackSelection::None || divefuzz_weighted, Instant::now());
+        #[cfg(feature = "fuzz-simfuzz")]
+        let simfuzz_weighted = options.simfuzz_mode.is_only();
+        #[cfg(not(feature = "fuzz-simfuzz"))]
+        let simfuzz_weighted = false;
+        let mut state = Schedule::new(
+            entries,
+            feedback,
+            selection != &FeedbackSelection::None || divefuzz_weighted || simfuzz_weighted,
+            Instant::now(),
+        );
         #[cfg(feature = "fuzz-divefuzz")]
         {
             state.divefuzz_mode = options.divefuzz_mode;
@@ -325,6 +333,10 @@ impl<'a> CampaignOutput<'a> {
         #[cfg(feature = "fuzz-mab")]
         {
             state.mab = crate::isarch::fuzz::mab::MabScheduler::new(options.mab_mode, options.random_seed);
+        }
+        #[cfg(feature = "fuzz-simfuzz")]
+        {
+            state.simfuzz_mode = options.simfuzz_mode;
         }
         let mut output = Self {
             directory,
@@ -438,8 +450,18 @@ impl<'a> CampaignOutput<'a> {
         let divefuzz_active = options.divefuzz_mode.is_enabled();
         #[cfg(not(feature = "fuzz-divefuzz"))]
         let divefuzz_active = false;
+        #[cfg(feature = "fuzz-simfuzz")]
+        let simfuzz_active = options.simfuzz_mode.is_enabled();
+        #[cfg(not(feature = "fuzz-simfuzz"))]
+        let simfuzz_active = false;
         let can_admit = regression
-            || (!known && (model.is_some() || points.is_some() || finding_reward || drvfuzz_active || divefuzz_active));
+            || (!known
+                && (model.is_some()
+                    || points.is_some()
+                    || finding_reward
+                    || drvfuzz_active
+                    || divefuzz_active
+                    || simfuzz_active));
         let certified_sample =
             input.certificate.as_ref().filter(|_| actual_class.is_some() && can_admit && effective).map(|row| {
                 let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
@@ -478,6 +500,14 @@ impl<'a> CampaignOutput<'a> {
                     new_coverage += outcome.novel_hashes;
                 }
                 outcome.novel_hashes
+            } else {
+                0
+            };
+            #[cfg(feature = "fuzz-simfuzz")]
+            let simfuzz_novel = if options.simfuzz_mode.is_enabled() && effective {
+                let outcome = state.simfuzz_tracker.observe(&input.sample, actual_class);
+                new_coverage = options.simfuzz_mode.combine_novelty(new_coverage, outcome.novel);
+                outcome.novel
             } else {
                 0
             };
@@ -527,6 +557,10 @@ impl<'a> CampaignOutput<'a> {
                     #[cfg(feature = "fuzz-divefuzz")]
                     if divefuzz_novel > 0 {
                         state.divefuzz_cache.record_admitted();
+                    }
+                    #[cfg(feature = "fuzz-simfuzz")]
+                    if simfuzz_novel > 0 {
+                        state.simfuzz_tracker.record_admitted();
                     }
                     (sample, id, origin)
                 })
@@ -680,6 +714,14 @@ impl<'a> CampaignOutput<'a> {
         if options.mab_mode.is_enabled() {
             if let Some(obj) = feedback_summary.as_object_mut() {
                 if let Value::Object(map) = state.mab.telemetry_json() {
+                    obj.extend(map);
+                }
+            }
+        }
+        #[cfg(feature = "fuzz-simfuzz")]
+        if options.simfuzz_mode.is_enabled() {
+            if let Some(obj) = feedback_summary.as_object_mut() {
+                if let Value::Object(map) = state.simfuzz_tracker.telemetry_json(options.simfuzz_mode) {
                     obj.extend(map);
                 }
             }

@@ -306,6 +306,10 @@ struct Schedule {
     divefuzz_cache: super::divefuzz::StatefulXORCache,
     #[cfg(feature = "fuzz-mab")]
     mab: super::mab::MabScheduler,
+    #[cfg(feature = "fuzz-simfuzz")]
+    simfuzz_mode: super::simfuzz::SimFuzzMode,
+    #[cfg(feature = "fuzz-simfuzz")]
+    simfuzz_tracker: super::simfuzz::SimFuzzTracker,
 }
 
 impl Schedule {
@@ -337,6 +341,10 @@ impl Schedule {
             divefuzz_cache: super::divefuzz::StatefulXORCache::new(),
             #[cfg(feature = "fuzz-mab")]
             mab: super::mab::MabScheduler::new(super::mab::MabMode::Off, 0),
+            #[cfg(feature = "fuzz-simfuzz")]
+            simfuzz_mode: super::simfuzz::SimFuzzMode::Off,
+            #[cfg(feature = "fuzz-simfuzz")]
+            simfuzz_tracker: super::simfuzz::SimFuzzTracker::default(),
         }
     }
 
@@ -349,12 +357,25 @@ impl Schedule {
             let divefuzz_only = self.divefuzz_mode.is_only();
             #[cfg(not(feature = "fuzz-divefuzz"))]
             let divefuzz_only = false;
+            #[cfg(feature = "fuzz-simfuzz")]
+            let simfuzz_only = self.simfuzz_mode.is_only();
+            #[cfg(not(feature = "fuzz-simfuzz"))]
+            let simfuzz_only = false;
             let scores = classes
                 .iter()
                 .zip(&self.findings)
                 .enumerate()
                 .map(|(index, (class, (known, unknown)))| {
-                    let score = if divefuzz_only {
+                    let score = if simfuzz_only {
+                        #[cfg(feature = "fuzz-simfuzz")]
+                        {
+                            self.simfuzz_tracker.class_energy(index)
+                        }
+                        #[cfg(not(feature = "fuzz-simfuzz"))]
+                        {
+                            1.0
+                        }
+                    } else if divefuzz_only {
                         #[cfg(feature = "fuzz-divefuzz")]
                         {
                             self.divefuzz_cache.class_energy(index)
@@ -377,14 +398,22 @@ impl Schedule {
                         };
                         #[cfg(not(feature = "fuzz-divefuzz"))]
                         let mult = 1.0;
-                        base * mult
+                        #[cfg(feature = "fuzz-simfuzz")]
+                        let sim_mult = if self.simfuzz_mode.is_hybrid() {
+                            self.simfuzz_tracker.class_energy_multiplier(index)
+                        } else {
+                            1.0
+                        };
+                        #[cfg(not(feature = "fuzz-simfuzz"))]
+                        let sim_mult = 1.0;
+                        base * mult * sim_mult
                     };
                     let reward = self.entries[index]
                         .iter()
                         .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
                         .sum::<usize>();
                     let flush_boost =
-                        if self.shadow_enabled && self.entries[index].iter().any(|e| e.flush_slots.is_some()) {
+                        if !simfuzz_only && self.shadow_enabled && self.entries[index].iter().any(|e| e.flush_slots.is_some()) {
                             2.5
                         } else {
                             1.0
@@ -892,8 +921,15 @@ pub(super) fn run<B: BV>(
     let drvfuzz_allow_shadow = !options.drvfuzz_mode.is_only();
     #[cfg(not(feature = "fuzz-drvfuzz"))]
     let drvfuzz_allow_shadow = true;
-    let shadow_enabled =
-        ablation_shadow && drvfuzz_allow_shadow && options.difftest.is_some() && shadow_catalog.has_candidates();
+    #[cfg(feature = "fuzz-simfuzz")]
+    let simfuzz_allow_shadow = !options.simfuzz_mode.is_only();
+    #[cfg(not(feature = "fuzz-simfuzz"))]
+    let simfuzz_allow_shadow = true;
+    let shadow_enabled = ablation_shadow
+        && drvfuzz_allow_shadow
+        && simfuzz_allow_shadow
+        && options.difftest.is_some()
+        && shadow_catalog.has_candidates();
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);
     if isa.is_some() {
@@ -943,7 +979,19 @@ pub(super) fn run<B: BV>(
     let drvfuzz_hybrid_possible = options.drvfuzz_mode.is_hybrid() && options.difftest.is_some();
     #[cfg(not(feature = "fuzz-drvfuzz"))]
     let drvfuzz_hybrid_possible = false;
-    let allow_non_smt_parents = concrete_only_mode || drvfuzz_only_mode || drvfuzz_hybrid_possible;
+    #[cfg(feature = "fuzz-simfuzz")]
+    let simfuzz_only_mode = options.simfuzz_mode.is_only();
+    #[cfg(not(feature = "fuzz-simfuzz"))]
+    let simfuzz_only_mode = false;
+    #[cfg(feature = "fuzz-simfuzz")]
+    let simfuzz_hybrid_possible = options.simfuzz_mode.is_hybrid() && options.difftest.is_some();
+    #[cfg(not(feature = "fuzz-simfuzz"))]
+    let simfuzz_hybrid_possible = false;
+    let allow_non_smt_parents = concrete_only_mode
+        || drvfuzz_only_mode
+        || drvfuzz_hybrid_possible
+        || simfuzz_only_mode
+        || simfuzz_hybrid_possible;
     let quota =
         options.budget.filter(|_| selection == FeedbackSelection::None).map(|budget| budget.div_ceil(classes.len()));
     let refresh_round = |state: &mut Schedule| {
@@ -1084,6 +1132,7 @@ pub(super) fn run<B: BV>(
                             if !use_control && options.control_percent < 100 {
                                 let feedback_none = selection == &FeedbackSelection::None;
                                 let drvfuzz_hybrid_sdmodel_slot = drvfuzz_hybrid_possible && attempt % 3 == 0;
+                                let simfuzz_hybrid_block_slot = simfuzz_hybrid_possible && attempt % 3 == 0;
                                 for &parent in &order {
                                     let base = &classes[parent];
                                     let targets = &targets_by_path[&base.path_key()];
@@ -1176,21 +1225,22 @@ pub(super) fn run<B: BV>(
                                     #[cfg(feature = "fuzz-mab")]
                                     let picked = if options.mab_mode.is_enabled() {
                                         mab_selection
-                                    } else if concrete_only_mode || drvfuzz_only_mode {
+                                    } else if concrete_only_mode || drvfuzz_only_mode || simfuzz_only_mode {
                                         any_entry.map(|e| (e, None))
-                                    } else if drvfuzz_hybrid_sdmodel_slot {
+                                    } else if drvfuzz_hybrid_sdmodel_slot || simfuzz_hybrid_block_slot {
                                         smt_entry.or(any_entry).map(|e| (e, None))
                                     } else {
                                         smt_entry.map(|e| (e, None))
                                     };
                                     #[cfg(not(feature = "fuzz-mab"))]
-                                    let picked: Option<(usize, Option<()>)> = if concrete_only_mode || drvfuzz_only_mode {
-                                        any_entry.map(|e| (e, None))
-                                    } else if drvfuzz_hybrid_sdmodel_slot {
-                                        smt_entry.or(any_entry).map(|e| (e, None))
-                                    } else {
-                                        smt_entry.map(|e| (e, None))
-                                    };
+                                    let picked: Option<(usize, Option<()>)> =
+                                        if concrete_only_mode || drvfuzz_only_mode || simfuzz_only_mode {
+                                            any_entry.map(|e| (e, None))
+                                        } else if drvfuzz_hybrid_sdmodel_slot || simfuzz_hybrid_block_slot {
+                                            smt_entry.or(any_entry).map(|e| (e, None))
+                                        } else {
+                                            smt_entry.map(|e| (e, None))
+                                        };
 
                                     if let Some((mut entry, mab_chosen)) = picked {
                                         #[cfg(not(feature = "fuzz-mab"))]
@@ -1267,13 +1317,15 @@ pub(super) fn run<B: BV>(
                                             ));
                                             break;
                                         }
-                                        // In non-MAB hybrid SDModel slot, once Shadow is not chosen, we can
-                                        // select from `any_entry` (including SDModel-mutated corpus entries).
+                                        // In non-MAB hybrid SDModel/SimFuzz slot, once Shadow is not chosen, we can
+                                        // select from `any_entry` (including hardware-only mutated corpus entries).
                                         #[cfg(feature = "fuzz-mab")]
-                                        let non_mab_sdmodel_slot = !options.mab_mode.is_enabled() && drvfuzz_hybrid_sdmodel_slot;
+                                        let non_mab_concrete_slot = !options.mab_mode.is_enabled()
+                                            && (drvfuzz_hybrid_sdmodel_slot || simfuzz_hybrid_block_slot);
                                         #[cfg(not(feature = "fuzz-mab"))]
-                                        let non_mab_sdmodel_slot = drvfuzz_hybrid_sdmodel_slot;
-                                        if non_mab_sdmodel_slot {
+                                        let non_mab_concrete_slot =
+                                            drvfuzz_hybrid_sdmodel_slot || simfuzz_hybrid_block_slot;
+                                        if non_mab_concrete_slot {
                                             if let Some(ae) = any_entry {
                                                 entry = ae;
                                             }
@@ -1667,6 +1719,89 @@ pub(super) fn run<B: BV>(
                             }
                         }
                     }
+                    #[cfg(feature = "fuzz-simfuzz")]
+                    {
+                        let use_simfuzz_block_mut = options.simfuzz_mode.is_only()
+                            || (options.simfuzz_mode.is_hybrid()
+                                && options.difftest.is_some()
+                                && matches!(
+                                    &scheduled,
+                                    Scheduled::Mutation { job, .. }
+                                        if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == 0
+                                ));
+                        if use_simfuzz_block_mut {
+                            if let Scheduled::Mutation {
+                                mut job,
+                                parent_entry,
+                                target_index,
+                                #[cfg(feature = "fuzz-mab")]
+                                mab_arm,
+                            } = scheduled
+                            {
+                                let generate_started = Instant::now();
+                                let mut claimed = None;
+                                for _ in 0..4 {
+                                    let mut candidate = job.parent.clone();
+                                    let (changes, mut_stats) = super::simfuzz::apply_simfuzz_block_mutation(
+                                        &mut candidate,
+                                        &mut job.rng,
+                                        super::simfuzz::DEFAULT_SIMILARITY_THRESHOLD,
+                                        super::simfuzz::DEFAULT_BLOCK_RETRIES,
+                                        true,
+                                    );
+                                    if schedule.claim_candidate(&candidate, classes[target_index].path_signature) {
+                                        claimed = Some((candidate, changes, mut_stats));
+                                        break;
+                                    }
+                                }
+                                preparation.mutate.record(generate_started.elapsed());
+                                reservation.generated(None);
+                                let Some((mut candidate, changes, mut_stats)) = claimed else {
+                                    preparation.duplicates += 1;
+                                    continue;
+                                };
+                                {
+                                    let mut state = schedule.state.lock().unwrap();
+                                    state.simfuzz_tracker.record_mutation_stats(mut_stats);
+                                }
+                                let identity = classes[target_index].clone();
+                                candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
+                                let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
+                                    schema_version: 1,
+                                    sample_id: candidate.sample_id,
+                                    path_signature: identity.path_signature,
+                                    guard_order: Vec::new(),
+                                    guard_vector: identity.guard_vector.clone(),
+                                    guard_assignment: BTreeMap::new(),
+                                    guard_unique: true,
+                                    post_unique: true,
+                                    sample: candidate.clone(),
+                                })
+                                .unwrap();
+                                row["clause_id"] = json!(identity.clause_id);
+                                super::io::canonical_coordinates(&mut row);
+                                job.record["changes"] = changes;
+                                job.record["actual_identity"] = json!(&identity);
+                                job.record["actual_certified"] = json!(false);
+                                let input = Prepared {
+                                    sample: candidate,
+                                    record: job.record,
+                                    judged: Some(row.clone()),
+                                    certificate: Some(row),
+                                    feature: None,
+                                    extraction: std::time::Duration::ZERO,
+                                    parent_entry: Some(parent_entry),
+                                    #[cfg(feature = "fuzz-mab")]
+                                    mab_arm,
+                                };
+                                if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule)
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     #[cfg(feature = "fuzz-mab")]
                     let mut chosen_mab_arm: Option<super::mab::MutationArm> = None;
                     let (sample, mut record, parent_entry) = match scheduled {
@@ -1783,8 +1918,16 @@ pub(super) fn run<B: BV>(
                     let divefuzz_needs_cert = options.divefuzz_mode.is_enabled();
                     #[cfg(not(feature = "fuzz-divefuzz"))]
                     let divefuzz_needs_cert = false;
+                    #[cfg(feature = "fuzz-simfuzz")]
+                    let simfuzz_needs_cert = options.simfuzz_mode.is_enabled();
+                    #[cfg(not(feature = "fuzz-simfuzz"))]
+                    let simfuzz_needs_cert = false;
                     let needs_certificate = judged.is_some()
-                        && (options.certify_all || options.difftest.is_some() || novel || divefuzz_needs_cert);
+                        && (options.certify_all
+                            || options.difftest.is_some()
+                            || novel
+                            || divefuzz_needs_cert
+                            || simfuzz_needs_cert);
                     let mut certificate = if needs_certificate {
                         let certified = if direct_certified { judged.clone() } else {
                             let started = Instant::now();

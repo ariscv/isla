@@ -210,6 +210,8 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         divefuzz_mode: Default::default(),
         #[cfg(feature = "fuzz-mab")]
         mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -398,6 +400,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         divefuzz_mode: Default::default(),
         #[cfg(feature = "fuzz-mab")]
         mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
@@ -650,6 +654,8 @@ fn test_options(output: &Path) -> Options {
         divefuzz_mode: Default::default(),
         #[cfg(feature = "fuzz-mab")]
         mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -980,6 +986,8 @@ sys.exit(7)
         divefuzz_mode: Default::default(),
         #[cfg(feature = "fuzz-mab")]
         mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,

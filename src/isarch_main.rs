@@ -596,6 +596,13 @@ fn isla_main() -> i32 {
         "ReFuzzRTL (2026) 多臂老虎机变异算子调度：off（默认）、ucb1 或 eps-greedy",
         "<off|ucb1|eps-greedy>",
     );
+    #[cfg(feature = "fuzz-simfuzz")]
+    opts.optopt(
+        "",
+        "fuzz-simfuzz-mode",
+        "SimFuzz (DATE'26) 无覆盖相似度引导块级变异：off（默认）、only（纯相似度变异与调度）、hybrid（IsArchFuzz+SimFuzz 协同）",
+        "<off|only|hybrid>",
+    );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");

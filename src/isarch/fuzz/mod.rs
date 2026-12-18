@@ -15,6 +15,8 @@ pub mod generic_mut;
 mod io;
 #[cfg(feature = "fuzz-mab")]
 pub(crate) mod mab;
+#[cfg(feature = "fuzz-simfuzz")]
+pub(crate) mod simfuzz;
 mod mutator;
 mod options;
 mod oracle;
@@ -88,6 +90,8 @@ pub use divefuzz::DiveFuzzMode;
 pub use drvfuzz::DrvFuzzMode;
 #[cfg(feature = "fuzz-mab")]
 pub use mab::MabMode;
+#[cfg(feature = "fuzz-simfuzz")]
+pub use simfuzz::SimFuzzMode;
 pub use options::{KnownBugPolicy, Mode, Options};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
