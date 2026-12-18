@@ -70,6 +70,7 @@ pub(super) unsafe fn solve<'ctx, B: BV>(
     fragment: &SatLoweringFragment<'_>,
     root: &Ast<'ctx>,
     info: SourceLoc,
+    budget: &z3_timeout::ProbeBudget,
 ) -> Result<Outcome<'ctx>, SmtError> {
     if !continue_probe()? || !root.rewrite_kind(AND) {
         return Ok(Outcome::Unknown);
@@ -168,7 +169,7 @@ pub(super) unsafe fn solve<'ctx, B: BV>(
             _ => unreachable!(),
         }
         // 同一组的所有守卫分支共用一个局部截止时间。下一组仅使用当时剩余时间的一半。
-        if !first_group && !z3_timeout::ProbeBudget::next_group(Instant::now())? {
+        if !first_group && !budget.next_group(Instant::now())? {
             return Ok(Outcome::Unknown);
         }
         first_group = false;
