@@ -345,6 +345,33 @@ impl Options {
         if matches!(options.mode, Mode::ReplayLog) && options.mutations.is_none() {
             return Err("replay-log 需要 --fuzz-mutations mutations.json".into());
         }
+        #[cfg(feature = "fuzz-ablation")]
+        if options.ablation.generic_mut && options.difftest.is_none() {
+            return Err("--fuzz-generic-mut 为硬件专用差分变异模式，需要 --executor difftest".into());
+        }
+        #[cfg(feature = "fuzz-drvfuzz")]
+        if options.drvfuzz_mode.is_only() && options.difftest.is_none() {
+            return Err("--fuzz-drvfuzz-mode only 为硬件专用差分变异模式，需要 --executor difftest".into());
+        }
+        #[cfg(feature = "fuzz-simfuzz")]
+        if options.simfuzz_mode.is_only() && options.difftest.is_none() {
+            return Err("--fuzz-simfuzz-mode only 为硬件专用差分变异模式，需要 --executor difftest".into());
+        }
+        #[cfg(feature = "fuzz-mab")]
+        if options.mab_mode.is_enabled() {
+            #[cfg(feature = "fuzz-ablation")]
+            if options.ablation.generic_mut {
+                return Err("--fuzz-mab 不得与 --fuzz-generic-mut 同时启用".into());
+            }
+            #[cfg(feature = "fuzz-drvfuzz")]
+            if options.drvfuzz_mode.is_only() {
+                return Err("--fuzz-mab 不得与 --fuzz-drvfuzz-mode only 同时启用".into());
+            }
+            #[cfg(feature = "fuzz-simfuzz")]
+            if options.simfuzz_mode.is_only() {
+                return Err("--fuzz-mab 不得与 --fuzz-simfuzz-mode only 同时启用".into());
+            }
+        }
         for flag in [
             "check-samples",
             "check-samples-judge",

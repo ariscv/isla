@@ -42,6 +42,7 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
         record: json!({"sample_id":sample_id}),
         judged: Some(row.clone()),
         certificate: Some(row),
+        hardware_only: false,
         extraction: Duration::ZERO,
         feature: None,
         parent_entry: None,
@@ -73,6 +74,7 @@ fn test_schedule(pending: usize) -> CampaignSchedule {
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: Instant::now(),
     }
 }
@@ -593,6 +595,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         &selection,
         (None, false),
         Instant::now(),
+        false,
     );
     state.pending = samples.len();
     state.rounds.in_flight[0] = samples.len();
@@ -600,6 +603,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: Instant::now(),
     });
     let classes = [identity.clone()];
@@ -611,6 +615,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
             record: json!({"operator":"given","actual_certified":true,"actual_identity":identity}),
             judged: Some(row.clone()),
             certificate: Some(row),
+            hardware_only: false,
             extraction: Duration::ZERO,
             feature: None,
             parent_entry: None,
@@ -1272,6 +1277,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         &options.feedback,
         (None, false),
         Instant::now(),
+        false,
     );
     let initial = state.feedback.snapshot();
     state.pending = 7;
@@ -1280,6 +1286,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: Instant::now(),
     });
     let (sender, receiver) = crossbeam::channel::bounded(7);
@@ -1304,6 +1311,7 @@ fn check_stub_campaign(stop_on_round: bool) {
                     record,
                     judged: Some(row.clone()),
                     certificate: Some(row),
+                    hardware_only: false,
                     extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, parent_index)),
@@ -1422,6 +1430,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         &options.feedback,
         session.campaign_history(),
         Instant::now(),
+        false,
     );
     assert_eq!(resumed.keys.len(), 6);
     assert_eq!(samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(), [0, 1, 7, 5, 4, 3]);
@@ -1611,6 +1620,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         &options.feedback,
         (None, false),
         Instant::now(),
+        false,
     );
     let initial = state.feedback.snapshot();
     state.pending = cases.len();
@@ -1619,6 +1629,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
         state: Mutex::new(state),
         changed: Condvar::new(),
         producer_stop: ProducerStop::default(),
+        deadline_reached: std::sync::atomic::AtomicBool::new(false),
         campaign_started: Instant::now(),
     });
     for (sample, result) in cases {
@@ -1640,6 +1651,7 @@ pub(in crate::isarch::fuzz) fn record_sample_feedback(
                     record,
                     judged: Some(row.clone()),
                     certificate: Some(row),
+                    hardware_only: false,
                     extraction: Duration::ZERO,
                     feature,
                     parent_entry: Some((0, 0)),
@@ -1706,12 +1718,17 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     let mut sd_sample = certified_sample.clone();
     #[cfg(feature = "fuzz-drvfuzz")]
     {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
         let mut rng = super::super::random_stream(7, "sdmodel-isolation-test", 0);
-        super::super::drvfuzz::apply_sdmodel_mutation(&mut sd_sample, &mut rng, true);
+        super::super::drvfuzz::apply_sdmodel_mutation(&mut sd_sample, &isa, &mut rng, true);
     }
     #[cfg(not(feature = "fuzz-drvfuzz"))]
     {
-        sd_sample.ret_val = "Ext_CSR_Check_Failure(())".to_owned();
+        sd_sample.terminal = isla_lib::executor::samples::Terminal::SailException {
+            throw_location: "hardware_only".to_owned(),
+        };
+        sd_sample.result = serde_json::Value::Null;
+        sd_sample.ret_val.clear();
         sd_sample.post_registers.clear();
     }
     assert!(is_hardware_only_sample(&sd_sample));

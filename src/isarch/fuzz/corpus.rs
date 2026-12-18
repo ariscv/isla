@@ -316,6 +316,7 @@ pub(super) fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
         if let Some(shadow) = &sample.shadow {
             true.hash(&mut hash);
             shadow.topology.hash(&mut hash);
+            shadow.prelude.hash(&mut hash);
             shadow.fallthrough.hash(&mut hash);
             shadow.untaken_target.hash(&mut hash);
         } else {

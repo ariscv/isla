@@ -2,7 +2,11 @@
 set -euo pipefail
 
 # 编译带通用顺序流水线微架构探针与 toggle 覆盖率的 VexRiscv Verilator 仿真器。
-VEX_DIR="${1:-${VEX_DIR:-/data2/baiyifan/workplace/platforms/vexriscv}}"
+VEX_DIR="${1:-${VEX_DIR:-${PLATFORMS_DIR:+${PLATFORMS_DIR}/vexriscv}}}"
+if [[ -z "${VEX_DIR}" ]]; then
+  echo "用法: $0 <VEX_DIR>（或设置 VEX_DIR / PLATFORMS_DIR 环境变量）" >&2
+  exit 1
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 cd "${VEX_DIR}/src/test/cpp/regression"

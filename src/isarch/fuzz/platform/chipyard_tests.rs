@@ -755,6 +755,91 @@ fn blank_pmp_preserves_access_faults() {
 }
 
 #[test]
+fn zero_slot_pmp_model_allows_data_access_fault_permissive_pmp_but_preserves_fetch_fault() {
+    let mut cfg = config("xiangshan");
+    cfg.architecture["const_primops"]["sys_pmp_count"] = "0 : %i64".into();
+    cfg.architecture["const_primops"]["sys_pmp_usable_count"] = "0 : %i64".into();
+    let platform = Platform::from_config(cfg, &CliOverrides::default()).unwrap();
+
+    for (word, instruction, exception, cause) in [
+        (0x0000c183, "lbu x3, 0(x1)", "E_Load_Access_Fault", 5),
+        (0x00008023, "sb x0, 0(x1)", "E_SAMO_Access_Fault", 7),
+    ] {
+        let mut sample = user_instruction(word, instruction);
+        sample.pre_registers.remove("pmpaddr_n");
+        sample.pre_registers.remove("pmpcfg_n");
+        sample.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}",0x80100000u64)}));
+        sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+            "tuple#%bv64_%union zExceptionType0":{"bits":format!("{:064b}",0x80100000u64)},
+            "tuple#%bv64_%union zExceptionType1":{"ctor":exception,"value":{"unit":true}}
+        }}});
+        let case = platform.isa().generate_case(&sample).unwrap();
+        assert_eq!(case.expected.trap_cause(), Some(cause));
+        let assembly = platform.runner.emit_case(&case).unwrap().assembly;
+        assert!(assembly.contains("li t0, 0x1f\n    csrw pmpcfg0, t0"));
+    }
+
+    // 即使模型零 PMP 槽，取指访问异常 cause 1 也不得使用此次数据访存例外放行。
+    let mut fetch_fault = user_instruction(0x0000c183, "lbu x3, 0(x1)");
+    fetch_fault.pre_registers.remove("pmpaddr_n");
+    fetch_fault.pre_registers.remove("pmpcfg_n");
+    fetch_fault.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}",0x80100000u64)}));
+    fetch_fault.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+        "tuple#%bv64_%union zExceptionType0":{"bits":format!("{:064b}",0x80001000u64)},
+        "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Fetch_Access_Fault","value":{"unit":true}}
+    }}});
+    let case = platform.isa().generate_case(&fetch_fault).unwrap();
+    assert_eq!(case.expected.trap_cause(), Some(1));
+    match platform.runner.emit_case(&case) {
+        Ok(prepared) => assert!(
+            !prepared.assembly.contains("li t0, 0x1f\n    csrw pmpcfg0, t0"),
+            "取指访问异常 cause 1 绝不允许安装放行 PMP"
+        ),
+        Err(CaseGenerationError::UnobservableState(reason)) => assert!(reason.contains("PMP")),
+        Err(other) => panic!("意外错误：{other}"),
+    }
+}
+
+#[test]
+fn external_prelude_requires_architectural_transparency_and_privilege_legality() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+
+    // 1. 修改 GPR 的前导指令（addi x1, x1, 1）必须被 ISA 层拒绝。
+    let mut gpr_mut = addi();
+    gpr_mut.shadow = Some(ShadowSpec {
+        topology: "prelude_barrier".into(),
+        prelude: vec![0x0010_8093u32.to_le_bytes().to_vec()],
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+    });
+    assert!(platform.isa().generate_case(&gpr_mut).is_err());
+
+    // 2. U 态下的 sfence.vma 必须被拒绝。
+    let mut u_sfence = user_instruction(0x0000_0013, "nop");
+    u_sfence.shadow = Some(ShadowSpec {
+        topology: "prelude_barrier".into(),
+        prelude: vec![0x1200_0073u32.to_le_bytes().to_vec()],
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+    });
+    assert!(platform.isa().generate_case(&u_sfence).is_err());
+
+    // 3. 合法 fence.i：启用 fuzz-prelude 时接受，未启用时拒绝。
+    let mut legal = addi();
+    legal.shadow = Some(ShadowSpec {
+        topology: "prelude_barrier".into(),
+        prelude: vec![0x0000_100fu32.to_le_bytes().to_vec()],
+        fallthrough: Vec::new(),
+        untaken_target: Vec::new(),
+    });
+    #[cfg(feature = "fuzz-prelude")]
+    assert!(platform.isa().generate_case(&legal).is_ok());
+    #[cfg(not(feature = "fuzz-prelude"))]
+    assert!(platform.isa().generate_case(&legal).is_err());
+}
+
+#[test]
 fn blank_pmp_never_overrides_pmp_csr_access_or_fetch_fault() {
     let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
     for (word, instruction) in [

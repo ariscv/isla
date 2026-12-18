@@ -512,6 +512,12 @@ fn isla_main() -> i32 {
     opts.optflag("", "init-isa-with-config", "使用配置默认值初始化ISA");
     opts.optflag("g", "graphviz", "输出 Graphviz 格式");
     opts.optopt("", "program-timeout", "solve-state 或 fuzz campaign 整场墙钟限时，0 表示不限", "<duration>");
+    opts.optopt(
+        "",
+        "program-cpu-timeout",
+        "可选的进程累计 CPU 时间预算（按线程数折算），0 表示不限；未设置时仅使用墙钟 --program-timeout",
+        "<duration>",
+    );
     opts.optopt("", "timeout", "超时时间，默认秒；支持 s/m/h 后缀", "<n[s|m|h]>");
     add_smt_timeout_options(&mut opts);
     opts.optmulti("", "clause", "指定要符号执行的clause名", "<name>");
@@ -710,11 +716,21 @@ fn isla_main() -> i32 {
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
 
     if let Some(control) = &mut control {
-        match program_timeout(matches.opt_str("program-timeout"), merged_config.get("run_control")) {
-            Ok(limit) => control.set_cpu_timeout(program_started, limit, num_threads),
-            Err(error) => {
-                eprintln!("{error}");
-                return 1;
+        if let Some(cpu_raw) = matches.opt_str("program-cpu-timeout") {
+            match program_timeout(Some(cpu_raw), None) {
+                Ok(limit) => control.set_cpu_timeout(program_started, limit, num_threads),
+                Err(error) => {
+                    eprintln!("{error}");
+                    return 1;
+                }
+            }
+        } else {
+            match program_timeout(matches.opt_str("program-timeout"), merged_config.get("run_control")) {
+                Ok(limit) => control.set_timeout(program_started, limit),
+                Err(error) => {
+                    eprintln!("{error}");
+                    return 1;
+                }
             }
         }
     }

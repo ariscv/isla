@@ -1,8 +1,9 @@
 //! 基于 Sail/Isla 原生 `$instruction` 符号操作数识别的投机冲刷阴影依赖图合成。
 //! 不做任何机器码 5-bit 手工位域替换；所有阴影指令均经 `ResidentPath` 的 Sail `encdec` 约束物化。
-use super::platform::runners::riscv;
+//! 所有具体 ISA 寄存器域、退休判定、编码合法性与冲刷槽位均通过 `Isa` trait 查询，保持模型无关。
+pub use crate::isarch::isa::RegBank;
 use crate::isarch::{
-    isa::{ExpectedOutcome, Isa},
+    isa::Isa,
     resident::ResidentPath,
 };
 use isla_lib::{
@@ -15,7 +16,7 @@ use isla_lib::{
     primop_util::smt_value,
     smt::{
         smtlib::{Def, Exp, Ty},
-        Checkpoint, Context, Event, Model, Solver, Sym,
+        Checkpoint, Context, Event, Model, SmtResult, Solver, Sym,
     },
     source_loc::SourceLoc,
     zencode,
@@ -27,13 +28,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Mutex,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum RegBank {
-    Gpr,
-    Fpr,
-    Vr,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FieldStep {
@@ -83,15 +77,33 @@ pub struct ShadowGrowthConfig {
     pub max_len: usize,
     pub initial_max_prefix: usize,
     pub max_prefix: usize,
+    pub allow_incremental_grow: bool,
 }
 
 impl Default for ShadowGrowthConfig {
     fn default() -> Self {
-        Self { initial_max_len: 6, max_len: 24, initial_max_prefix: 4, max_prefix: 16 }
+        Self {
+            initial_max_len: 6,
+            max_len: 24,
+            initial_max_prefix: 4,
+            max_prefix: 16,
+            allow_incremental_grow: true,
+        }
     }
 }
 
 impl ShadowGrowthConfig {
+    /// 冻结当前配置初值并关闭增量生长（用于 `--fuzz-no-auto-grow` 消融）。
+    pub fn frozen_initial(self) -> Self {
+        Self {
+            initial_max_len: self.initial_max_len,
+            max_len: self.initial_max_len,
+            initial_max_prefix: self.initial_max_prefix,
+            max_prefix: self.initial_max_prefix,
+            allow_incremental_grow: false,
+        }
+    }
+
     pub fn from_harness(harness: &toml::Value) -> Self {
         let mut cfg = Self::default();
         let Some(table) = harness.get("shadow").and_then(toml::Value::as_table) else {
@@ -137,22 +149,6 @@ pub struct FlushSlots {
     pub fallthrough: bool,
     pub untaken_target: bool,
     pub is_sync_trap: bool,
-}
-
-pub fn classify_register(name: &str) -> Option<(RegBank, u8)> {
-    if let Some(rest) = name.strip_prefix("vr") {
-        let idx = rest.parse::<u8>().ok()?;
-        return (idx < 32 && rest == idx.to_string()).then_some((RegBank::Vr, idx));
-    }
-    let first = name.as_bytes().first().copied()?;
-    let bank = match first {
-        b'x' => RegBank::Gpr,
-        b'f' => RegBank::Fpr,
-        _ => return None,
-    };
-    let rest = &name[1..];
-    let idx = rest.parse::<u8>().ok()?;
-    (idx < 32 && rest == idx.to_string()).then_some((bank, idx))
 }
 
 fn extract_json_node<'a>(root: &'a Value, path: &[FieldStep]) -> Option<&'a Value> {
@@ -240,9 +236,12 @@ fn collect_instruction_leaves<B: BV>(
             if let Some(ty) = types.get(sym) {
                 all_leaves.push((prefix.clone(), *sym, ty.clone()));
                 if let Ty::BitVec(width) = ty {
-                    if matches!(*width, 3 | 5) {
+                    // 不按具体架构位宽猜测角色；将可枚举的小位宽叶子（1..=6 位）作为候选，
+                    // 最终必须由 IR 读写数据流证明为寄存器槽位，未证实者绝不当作寄存器。
+                    if (1..=6).contains(width) {
                         reg_leaves.push(InstructionLeaf { field_path: prefix.clone(), sym: *sym, width: *width });
-                    } else if (4..=32).contains(width) {
+                    }
+                    if (4..=32).contains(width) {
                         imm_leaves.push((*sym, *width));
                     }
                 }
@@ -280,18 +279,14 @@ fn top_ctor_name<B: BV>(val: &Val<B>, decode_name: &impl Fn(Name) -> String) -> 
     }
 }
 
-fn val_can_retire<B: BV>(val: &Val<B>, decode_name: &impl Fn(Name) -> String) -> bool {
+fn val_can_retire<B: BV>(val: &Val<B>, decode_name: &impl Fn(Name) -> String, isa: &dyn Isa) -> bool {
     match val {
         Val::Unit | Val::Bool(true) | Val::Symbolic(_) => true,
-        Val::Ctor(name, _) => {
-            let decoded = decode_name(*name);
-            decoded == "Retire_Success" || (!decoded.contains("Exception") && !decoded.contains("Trap"))
+        Val::Ctor(name, _) => isa.outcome_ctor_can_retire(&decode_name(*name)),
+        Val::Guarded(_, pair) => {
+            val_can_retire(&pair.0, decode_name, isa) || val_can_retire(&pair.1, decode_name, isa)
         }
-        Val::Guarded(_, pair) => val_can_retire(&pair.0, decode_name) || val_can_retire(&pair.1, decode_name),
-        Val::SymbolicCtor(_, choices) => choices.iter().any(|(name, _)| {
-            let decoded = decode_name(*name);
-            decoded == "Retire_Success" || (!decoded.contains("Exception") && !decoded.contains("Trap"))
-        }),
+        Val::SymbolicCtor(_, choices) => choices.iter().any(|(name, _)| isa.outcome_ctor_can_retire(&decode_name(*name))),
         _ => true,
     }
 }
@@ -651,6 +646,7 @@ fn analyze_single_path<B: BV>(
     path_index: usize,
     resident: &ResidentPath<B>,
     shared: &SharedState<B>,
+    isa: &dyn Isa,
 ) -> ClauseIoSignature {
     let decode_name = |name: Name| zencode::decode(shared.symtab.to_str(name));
     let mut definitions = HashMap::new();
@@ -687,7 +683,7 @@ fn analyze_single_path<B: BV>(
     let ctor_name = inst_val.and_then(|v| top_ctor_name(v, &decode_name));
     let encoding_bits = encoding_bit_width(resident.path.pre.get("$encoding"), &types);
     let is_normal_terminal = resident.path.terminal == Terminal::Normal;
-    let can_retire = is_normal_terminal && val_can_retire(&resident.path.result, &decode_name);
+    let can_retire = is_normal_terminal && val_can_retire(&resident.path.result, &decode_name, isa);
 
     let mut reg_leaves = Vec::new();
     let mut imm_leaves = Vec::new();
@@ -783,7 +779,7 @@ fn analyze_single_path<B: BV>(
         if *guard == Exp::Bool(false) {
             continue;
         }
-        if let Some((bank, idx)) = classify_register(name) {
+        if let Some((bank, idx)) = isa.classify_register(name) {
             let atoms = support.collect(guard, None);
             guards_by_bank.entry(bank).or_default().push((idx, name.clone(), guard.clone(), atoms));
         }
@@ -820,8 +816,10 @@ fn analyze_single_path<B: BV>(
                 if active.len() == 1 || (bank == RegBank::Vr && !active.is_empty()) {
                     let reg_name = &active[0].1;
                     domain.entry(reg_name.clone()).or_insert(bits_str);
-                } else if active.is_empty() && bank == RegBank::Gpr && leaf.width == 5 && v == 0 {
-                    domain.insert("x0".into(), bits_str);
+                } else if active.is_empty() && bank == RegBank::Gpr && v == 0 {
+                    if let Some(zero_reg) = isa.zero_register_name() {
+                        domain.insert(zero_reg.into(), bits_str);
+                    }
                 }
             }
             if domain.len() >= 2 {
@@ -857,7 +855,7 @@ fn analyze_single_path<B: BV>(
     // 步骤 2：建立每个架构寄存器前态符号原子 -> 寄存器名的反向索引，识别显式源槽位（srcs）与隐式读寄存器。
     let mut atom_to_pre_reg: HashMap<(u32, Option<u32>), String> = HashMap::new();
     for (name, val) in &resident.path.pre {
-        if classify_register(name).is_some() {
+        if isa.classify_register(name).is_some() {
             for sym in val.symbolic_variables() {
                 for atom in support.collect(&Exp::Var(sym), None) {
                     atom_to_pre_reg.insert(atom, name.clone());
@@ -1003,7 +1001,7 @@ fn analyze_single_path<B: BV>(
         if let Some(dst_role) = dsts.iter().find(|d| d.sym == leaf.sym) {
             // 读改写（RMW）槽位判定：固定该槽位为具体目的寄存器 R_i，其余叶子避开 R_i，检查新值是否仍读取 pre[R_i]。
             let non_zero_candidates: Vec<_> =
-                dst_role.domain.iter().filter(|(reg, _)| reg.as_str() != "x0").take(2).collect();
+                dst_role.domain.iter().filter(|(reg, _)| !isa.is_zero_register(reg)).take(2).collect();
             if non_zero_candidates.is_empty() {
                 continue;
             }
@@ -1058,9 +1056,9 @@ fn analyze_single_path<B: BV>(
             let regs_ref = active_read_regs(&b_ref);
 
             let mut diff: Vec<_> = regs_v.difference(&regs_ref).cloned().collect();
-            diff.sort_by_key(|r| classify_register(r).map(|(_, i)| i).unwrap_or(u8::MAX));
+            diff.sort_by_key(|r| isa.classify_register(r).map(|(_, i)| i).unwrap_or(u8::MAX));
             if let Some(first_reg) = diff.first() {
-                if let Some((bank, _)) = classify_register(first_reg) {
+                if let Some((bank, _)) = isa.classify_register(first_reg) {
                     if diff.len() == 1 || bank == RegBank::Vr {
                         *bank_votes.entry(bank).or_default() += 1;
                         domain
@@ -1072,11 +1070,14 @@ fn analyze_single_path<B: BV>(
         }
         if let Some((&bank, &votes)) = bank_votes.iter().max_by_key(|(_, count)| *count) {
             if votes >= 2 {
-                // 对 5-bit GPR 源槽位补齐 x0 -> "00000"（rX(0) 恒为零常量，不读取 pre["x0"]）。
-                if bank == RegBank::Gpr && leaf.width == 5 && allowed.contains(&0) {
-                    domain.entry("x0".into()).or_insert_with(|| "00000".into());
+                // 对 GPR 源槽位，若存在硬连线零寄存器且 0 在合法值域内，补齐零寄存器编码映射。
+                if bank == RegBank::Gpr && allowed.contains(&0) {
+                    if let Some(zero_reg) = isa.zero_register_name() {
+                        let zero_bits = format!("{:0width$b}", 0, width = leaf.width as usize);
+                        domain.entry(zero_reg.into()).or_insert(zero_bits);
+                    }
                 }
-                domain.retain(|reg, _| classify_register(reg).map(|(b, _)| b) == Some(bank));
+                domain.retain(|reg, _| isa.classify_register(reg).map(|(b, _)| b) == Some(bank));
                 if domain.len() >= 2 {
                     let reverse_domain = domain.iter().map(|(k, v)| (v.clone(), k.clone())).collect();
                     srcs.push(OperandRole {
@@ -1103,10 +1104,14 @@ fn analyze_single_path<B: BV>(
                 if role.sym == leaf.sym {
                     if let Some(reg) = role.reverse_domain.get(&bits_str) {
                         chosen_explicit_regs.insert(reg.clone());
-                        // 向量多寄存器组（LMUL > 1）一并排除相邻组内寄存器。
-                        if let Some((RegBank::Vr, base_idx)) = classify_register(reg) {
-                            for offset in 1..8 {
-                                chosen_explicit_regs.insert(format!("vr{}", base_idx + offset));
+                        // 向量多寄存器组（LMUL > 1）一并排除同 bank 相邻寄存器。
+                        if let Some((RegBank::Vr, base_idx)) = isa.classify_register(reg) {
+                            for candidate_reg in resident.path.pre.keys() {
+                                if let Some((RegBank::Vr, idx)) = isa.classify_register(candidate_reg) {
+                                    if idx > base_idx && idx < base_idx.saturating_add(8) {
+                                        chosen_explicit_regs.insert(candidate_reg.clone());
+                                    }
+                                }
                             }
                         }
                     }
@@ -1118,26 +1123,21 @@ fn analyze_single_path<B: BV>(
     let implicit_srcs: BTreeSet<String> =
         residual_reads.into_iter().filter(|r| !chosen_explicit_regs.contains(r)).collect();
 
-    let guard_may_fire =
-        |name: &str| resident.path.register_write_guards.get(name).is_some_and(|g| *g != Exp::Bool(false));
     let touches_mem_or_control = !resident.path.memory.is_empty()
         || resident.path.register_write_guards.iter().any(|(name, g)| {
-            *g != Exp::Bool(false) && classify_register(name).is_none() && name != "PC" && name != "nextPC"
+            *g != Exp::Bool(false) && isa.classify_register(name).is_none() && name != "PC" && name != "nextPC"
         })
         || !resident.records.is_empty();
     let uses_float = srcs.iter().chain(dsts.iter()).any(|r| r.bank == RegBank::Fpr)
         || implicit_srcs
             .iter()
             .chain(implicit_dsts.iter())
-            .any(|r| classify_register(r).map(|(b, _)| b) == Some(RegBank::Fpr))
-        || guard_may_fire("fcsr");
+            .any(|r| isa.classify_register(r).map(|(b, _)| b) == Some(RegBank::Fpr));
     let uses_vector = srcs.iter().chain(dsts.iter()).any(|r| r.bank == RegBank::Vr)
         || implicit_srcs
             .iter()
             .chain(implicit_dsts.iter())
-            .any(|r| classify_register(r).map(|(b, _)| b) == Some(RegBank::Vr))
-        || guard_may_fire("vtype")
-        || guard_may_fire("vl");
+            .any(|r| isa.classify_register(r).map(|(b, _)| b) == Some(RegBank::Vr));
 
     ClauseIoSignature {
         path_index,
@@ -1160,10 +1160,15 @@ fn analyze_single_path<B: BV>(
 }
 
 /// 跨同子句/同构造子的退休路径与 `SyncTrap` 路径共享语法 `dst` / `src` 槽位。
-pub fn analyze_paths<B: BV>(paths: &[ResidentPath<B>], shared: &SharedState<B>, threads: usize) -> Vec<ClauseIoSignature> {
+pub fn analyze_paths<B: BV>(
+    paths: &[ResidentPath<B>],
+    shared: &SharedState<B>,
+    threads: usize,
+    isa: &dyn Isa,
+) -> Vec<ClauseIoSignature> {
     let workers = threads.max(1).min(paths.len().max(1));
     let mut signatures: Vec<ClauseIoSignature> = if workers <= 1 {
-        paths.iter().enumerate().map(|(index, path)| analyze_single_path(index, path, shared)).collect()
+        paths.iter().enumerate().map(|(index, path)| analyze_single_path(index, path, shared, isa)).collect()
     } else {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let slots: Vec<Mutex<Option<ClauseIoSignature>>> = (0..paths.len()).map(|_| Mutex::new(None)).collect();
@@ -1177,7 +1182,7 @@ pub fn analyze_paths<B: BV>(paths: &[ResidentPath<B>], shared: &SharedState<B>, 
                         if idx >= paths.len() {
                             break;
                         }
-                        let sig = analyze_single_path(idx, &paths[idx], shared);
+                        let sig = analyze_single_path(idx, &paths[idx], shared, isa);
                         *slots_ref[idx].lock().unwrap() = Some(sig);
                     })
                 })
@@ -1263,35 +1268,8 @@ pub fn analyze_paths<B: BV>(paths: &[ResidentPath<B>], shared: &SharedState<B>, 
                         sig.dsts.push(inherited);
                     }
                 }
-            } else if !sig.can_retire {
-                // 单路径隔离兜底：若仅加载了某陷入子句而无同子句退休路径，未参与 src 的 %bv5/%bv3 叶子为早陷入未写回的语法目的槽位。
-                for leaf in &reg_leaves {
-                    if sig.srcs.iter().any(|s| s.field_path == leaf.field_path) {
-                        continue;
-                    }
-                    let mut domain = BTreeMap::new();
-                    if leaf.width == 5 {
-                        for idx in 0..32u8 {
-                            domain.insert(format!("x{idx}"), format!("{idx:05b}"));
-                        }
-                    } else if leaf.width == 3 {
-                        for idx in 0..8u8 {
-                            domain.insert(format!("x{}", idx + 8), format!("{idx:03b}"));
-                        }
-                    }
-                    if !domain.is_empty() {
-                        let reverse_domain = domain.iter().map(|(k, v)| (v.clone(), k.clone())).collect();
-                        sig.dsts.push(OperandRole {
-                            field_path: leaf.field_path.clone(),
-                            sym: leaf.sym,
-                            width: leaf.width,
-                            bank: RegBank::Gpr,
-                            domain,
-                            reverse_domain,
-                        });
-                    }
-                }
             }
+            // 禁止在无同构退休路径证明时按位宽猜测目的寄存器：未证实的操作数保持未知。
         }
         if sig.srcs.is_empty() {
             if let Some(donors) = donor_srcs.get(&key) {
@@ -1340,9 +1318,9 @@ impl<B: BV> ShadowCatalog<B> {
         }
     }
 
-    pub fn from_paths(paths: &[ResidentPath<B>], shared: &SharedState<B>, threads: usize) -> Self {
+    pub fn from_paths(paths: &[ResidentPath<B>], shared: &SharedState<B>, threads: usize, isa: &dyn Isa) -> Self {
         let t_start = std::time::Instant::now();
-        let signatures = analyze_paths(paths, shared, threads);
+        let signatures = analyze_paths(paths, shared, threads, isa);
         let analyze_ms = t_start.elapsed().as_millis();
         let mut by_key = BTreeMap::new();
         let mut candidate_nodes = Vec::new();
@@ -1441,14 +1419,12 @@ impl<B: BV> ShadowCatalog<B> {
 pub fn flush_slots(sample: &Sample, isa: Option<&dyn Isa>) -> Option<FlushSlots> {
     let isa = isa?;
     let case = isa.generate_case(sample).ok()?;
-    let is_sync_trap = matches!(case.expected, ExpectedOutcome::SyncTrap { .. });
-    let fallthrough = is_sync_trap || riscv::branch_target(&case).is_some();
-    let untaken_target = !fallthrough && riscv::untaken_branch_target(&case).is_some();
+    let (fallthrough, untaken_target, is_sync_trap) = isa.flush_slots_for_case(&case);
     (fallthrough || untaken_target).then_some(FlushSlots { fallthrough, untaken_target, is_sync_trap })
 }
 
 impl<B: BV> ShadowCatalog<B> {
-    fn extract_main_io(&self, sample: &Sample) -> MainIo {
+    fn extract_main_io(&self, sample: &Sample, isa: &dyn Isa) -> MainIo {
         let mut srcs = Vec::new();
         let mut dsts = Vec::new();
         if let Some(sig) = self.signature_for(&sample.clause_id, sample.path_signature) {
@@ -1456,7 +1432,7 @@ impl<B: BV> ShadowCatalog<B> {
                 for role in &sig.dsts {
                     if let Some(bits) = extract_json_bits(inst, &role.field_path) {
                         if let Some(reg) = role.reverse_domain.get(bits) {
-                            if reg != "x0" {
+                            if !isa.is_zero_register(reg) {
                                 dsts.push((role.bank, reg.clone()));
                             }
                         }
@@ -1465,7 +1441,7 @@ impl<B: BV> ShadowCatalog<B> {
                 for role in &sig.srcs {
                     if let Some(bits) = extract_json_bits(inst, &role.field_path) {
                         if let Some(reg) = role.reverse_domain.get(bits) {
-                            if reg != "x0" {
+                            if !isa.is_zero_register(reg) {
                                 srcs.push((role.bank, reg.clone()));
                             }
                         }
@@ -1473,41 +1449,28 @@ impl<B: BV> ShadowCatalog<B> {
                 }
             }
             for reg in &sig.implicit_dsts {
-                if let Some((bank, _)) = classify_register(reg) {
-                    if reg != "x0" && !dsts.iter().any(|(_, r)| r == reg) {
+                if let Some((bank, _)) = isa.classify_register(reg) {
+                    if !isa.is_zero_register(reg) && !dsts.iter().any(|(_, r)| r == reg) {
                         dsts.push((bank, reg.clone()));
                     }
                 }
             }
             for reg in &sig.implicit_srcs {
-                if let Some((bank, _)) = classify_register(reg) {
-                    if reg != "x0" && !srcs.iter().any(|(_, r)| r == reg) {
+                if let Some((bank, _)) = isa.classify_register(reg) {
+                    if !isa.is_zero_register(reg) && !srcs.iter().any(|(_, r)| r == reg) {
                         srcs.push((bank, reg.clone()));
                     }
                 }
             }
         }
         for reg in &sample.checks.written_registers {
-            if let Some((bank, _)) = classify_register(reg) {
-                if reg != "x0" && !dsts.iter().any(|(_, r)| r == reg) {
+            if let Some((bank, _)) = isa.classify_register(reg) {
+                if !isa.is_zero_register(reg) && !dsts.iter().any(|(_, r)| r == reg) {
                     dsts.push((bank, reg.clone()));
                 }
             }
         }
-        let misa_bits =
-            sample.pre_registers.get("misa").and_then(|v| v.get("struct")?.get("bits")?.get("bits")?.as_str());
-        let allow_compressed = misa_bits.map_or(true, |b| b.len() >= 3 && b.as_bytes()[b.len() - 3] == b'1');
-        let mstatus_bits =
-            sample.pre_registers.get("mstatus").and_then(|v| v.get("struct")?.get("bits")?.get("bits")?.as_str());
-        let slice_nonzero = |bits: Option<&str>, hi: usize, lo: usize| -> bool {
-            let Some(b) = bits else { return false };
-            if b.len() <= hi {
-                return false;
-            }
-            b[b.len() - 1 - hi..b.len() - lo].bytes().any(|c| c == b'1')
-        };
-        let allow_float = slice_nonzero(mstatus_bits, 14, 13);
-        let allow_vector = slice_nonzero(mstatus_bits, 10, 9);
+        let (allow_compressed, allow_float, allow_vector) = isa.shadow_bank_enablement(sample);
         let bank_enabled = |bank: RegBank| match bank {
             RegBank::Gpr => true,
             RegBank::Fpr => allow_float,
@@ -1515,8 +1478,8 @@ impl<B: BV> ShadowCatalog<B> {
         };
         let mut preserved = Vec::new();
         for reg in &sample.checks.preserved_registers {
-            if let Some((bank, _)) = classify_register(reg) {
-                if reg != "x0" && bank_enabled(bank) {
+            if let Some((bank, _)) = isa.classify_register(reg) {
+                if !isa.is_zero_register(reg) && bank_enabled(bank) {
                     preserved.push((bank, reg.clone()));
                 }
             }
@@ -1545,6 +1508,7 @@ impl<B: BV> ShadowCatalog<B> {
         avoid_dsts: &[&str],
         bank_hint: RegBank,
         imm_variant: u8,
+        isa: &dyn Isa,
         rng: &mut impl RngCore,
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
@@ -1576,14 +1540,14 @@ impl<B: BV> ShadowCatalog<B> {
                 let pool: Vec<_> = dst_role
                     .domain
                     .keys()
-                    .filter(|r| r.as_str() != "x0" && !avoid_dsts.contains(&r.as_str()))
+                    .filter(|r| !isa.is_zero_register(r) && !avoid_dsts.contains(&r.as_str()))
                     .cloned()
                     .collect();
                 if pool.is_empty() {
                     dst_role
                         .domain
                         .keys()
-                        .find(|r| r.as_str() != "x0")
+                        .find(|r| !isa.is_zero_register(r))
                         .cloned()
                         .or_else(|| dst_role.domain.keys().next().cloned())?
                 } else {
@@ -1621,7 +1585,7 @@ impl<B: BV> ShadowCatalog<B> {
                 }
                 (*want).to_owned()
             } else {
-                let pool: Vec<_> = src_role.domain.keys().filter(|r| r.as_str() != "x0").cloned().collect();
+                let pool: Vec<_> = src_role.domain.keys().filter(|r| !isa.is_zero_register(r)).cloned().collect();
                 if pool.is_empty() {
                     src_role.domain.keys().next()?.clone()
                 } else {
@@ -1666,9 +1630,20 @@ impl<B: BV> ShadowCatalog<B> {
             Solver::from_checkpoint(context, ckpt)
         });
         let bindings_vec: Vec<(Sym, u32, u64)> = bound_by_sym.into_values().collect();
-        let materialized = materialize_on_solver(&resident.path, solver, &bindings_vec, imm_hint);
-        self.encoding_cache.lock().unwrap().insert(cache_key, materialized.clone());
-        materialized.map(|bytes| (bytes, chosen_dst))
+        match materialize_on_solver(&resident.path, solver, &bindings_vec, imm_hint, isa) {
+            MaterializeOutcome::Sat(bytes) => {
+                self.encoding_cache.lock().unwrap().insert(cache_key, Some(bytes.clone()));
+                Some((bytes, chosen_dst))
+            }
+            MaterializeOutcome::Unsat => {
+                self.encoding_cache.lock().unwrap().insert(cache_key, None);
+                None
+            }
+            MaterializeOutcome::TransientFailure => {
+                // 暂时性 UNKNOWN / 求解异常不得写入缓存，防止永久抑制合法候选。
+                None
+            }
+        }
     }
 
     fn pick_and_materialize<'ctx>(
@@ -1679,6 +1654,7 @@ impl<B: BV> ShadowCatalog<B> {
         avoid_dsts: &[&str],
         bank: RegBank,
         prefer_mem_or_control: bool,
+        isa: &dyn Isa,
         rng: &mut impl RngCore,
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
@@ -1754,6 +1730,7 @@ impl<B: BV> ShadowCatalog<B> {
                 avoid_dsts,
                 bank,
                 imm_variant,
+                isa,
                 rng,
                 paths,
                 context,
@@ -1765,14 +1742,13 @@ impl<B: BV> ShadowCatalog<B> {
         None
     }
 
-    /// 对早陷入路径（`!can_retire` 且存在继承的语法目的寄存器槽位），若当前 `dst == x0`，
-    /// 通过父路径的纯编码隔离求解器将其原生重求解为合法非 `x0` 寄存器并同步 `$instruction` / `$encoding`。
-    /// 由于早陷入路径不读取也不写回目的寄存器，该操作严格保持原架构等价类与前后态不变，
-    /// 同时激活处理器对目的寄存器的物理寄存器分配、重命名与操作数缓存取消路径。
+    /// 对早陷入路径（`!can_retire` 且存在继承的语法目的寄存器槽位），若当前 `dst` 为硬连线零寄存器，
+    /// 通过父路径的纯编码隔离求解器将其原生重求解为合法非零寄存器并同步 `$instruction` / `$encoding`。
     fn rematerialize_early_trap_dst<'ctx>(
         &self,
         candidate: &mut Sample,
         slots: FlushSlots,
+        isa: &dyn Isa,
         rng: &mut impl RngCore,
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
@@ -1781,7 +1757,8 @@ impl<B: BV> ShadowCatalog<B> {
         let Some(sig) = self.signature_for(&candidate.clause_id, candidate.path_signature) else {
             return false;
         };
-        let sample_wrote_arch_reg = candidate.checks.written_registers.iter().any(|r| classify_register(r).is_some());
+        let sample_wrote_arch_reg =
+            candidate.checks.written_registers.iter().any(|r| isa.classify_register(r).is_some());
         if !slots.is_sync_trap || sample_wrote_arch_reg {
             return false;
         }
@@ -1797,11 +1774,11 @@ impl<B: BV> ShadowCatalog<B> {
         let Some(cur_bits) = extract_json_bits(inst_json, &dst_role.field_path) else {
             return false;
         };
-        if dst_role.reverse_domain.get(cur_bits).map(String::as_str) != Some("x0") {
+        if !dst_role.reverse_domain.get(cur_bits).is_some_and(|r| isa.is_zero_register(r)) {
             return false;
         }
         let non_zero: Vec<(&String, &String)> =
-            dst_role.domain.iter().filter(|(reg, _)| reg.as_str() != "x0").collect();
+            dst_role.domain.iter().filter(|(reg, _)| !isa.is_zero_register(reg)).collect();
         if non_zero.is_empty() {
             return false;
         }
@@ -1850,10 +1827,10 @@ impl<B: BV> ShadowCatalog<B> {
         for e in exprs {
             solver.assert(e);
         }
-        let new_enc = if solver.check_sat(SourceLoc::unknown()).is_sat().ok() == Some(true) {
-            extract_encoding_bytes(&resident.path, solver)
-        } else {
-            None
+        let new_enc = match solver.check_sat(SourceLoc::unknown()) {
+            SmtResult::Sat => extract_encoding_bytes(&resident.path, solver, isa),
+            SmtResult::Unsat => None,
+            SmtResult::Unproven(_) | SmtResult::Error(_) => None,
         };
         solver.rollback_transaction(tx);
         let Some(enc_bytes) = new_enc else {
@@ -1880,6 +1857,7 @@ impl<B: BV> ShadowCatalog<B> {
         slots: FlushSlots,
         novelty_credit: usize,
         config: ShadowGrowthConfig,
+        isa: &dyn Isa,
         rng: &mut impl RngCore,
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
@@ -1890,9 +1868,23 @@ impl<B: BV> ShadowCatalog<B> {
         }
         let mut candidate = parent.clone();
         let rematerialized =
-            self.rematerialize_early_trap_dst(&mut candidate, slots, rng, paths, context, shadow_solvers);
-        let io = self.extract_main_io(&candidate);
+            self.rematerialize_early_trap_dst(&mut candidate, slots, isa, rng, paths, context, shadow_solvers);
+        let io = self.extract_main_io(&candidate, isa);
 
+        let fallback_anchor = || -> Option<(RegBank, String)> {
+            for &idx in &self.candidate_nodes {
+                let sig = &self.signatures[idx];
+                if !self.node_allowed(sig, &io) {
+                    continue;
+                }
+                for role in sig.dsts.iter().chain(sig.srcs.iter()) {
+                    if let Some(reg) = role.domain.keys().find(|r| !isa.is_zero_register(r)) {
+                        return Some((role.bank, reg.clone()));
+                    }
+                }
+            }
+            None
+        };
         let (anchor_bank, anchor_reg) = io
             .dsts
             .first()
@@ -1900,105 +1892,115 @@ impl<B: BV> ShadowCatalog<B> {
             .or_else(|| io.srcs.first().cloned())
             .or_else(|| io.preserved.iter().find(|(b, _)| *b == RegBank::Gpr).cloned())
             .or_else(|| io.preserved.first().cloned())
-            .unwrap_or_else(|| (RegBank::Gpr, format!("x{}", (rng.next_u64() % 31) + 1)));
+            .or_else(fallback_anchor)?;
 
-        let max_len = (config.initial_max_len + novelty_credit.saturating_mul(2)).min(config.max_len).max(2);
-        let max_prefix = (config.initial_max_prefix + novelty_credit.saturating_mul(2)).min(config.max_prefix);
+        let max_len = if config.allow_incremental_grow {
+            (config.initial_max_len + novelty_credit.saturating_mul(2)).min(config.max_len).max(2)
+        } else {
+            config.initial_max_len.min(config.max_len).max(2)
+        };
+        let max_prefix = if config.allow_incremental_grow {
+            (config.initial_max_prefix + novelty_credit.saturating_mul(2)).min(config.max_prefix)
+        } else {
+            config.initial_max_prefix.min(config.max_prefix)
+        };
 
-        // 若父本已带阴影且未触达上限，优先按 2/3 概率在原阴影上做反馈驱动的增量生长（加前导间距 / 延长依赖链 / 追加多源节点）。
-        if let Some(prev) = parent.shadow.as_ref() {
-            let base_seq = if slots.fallthrough && !prev.fallthrough.is_empty() {
-                prev.fallthrough.clone()
-            } else if slots.untaken_target && !prev.untaken_target.is_empty() {
-                prev.untaken_target.clone()
-            } else {
-                Vec::new()
-            };
-            if !base_seq.is_empty() && base_seq.len() < config.max_len && rng.next_u64() & 1 == 0 {
-                let mut grown = base_seq;
-                let grow_cap = (grown.len() + 2 + ((rng.next_u64() & 1) as usize)).min(config.max_len);
-                match rng.next_u64() % 3 {
-                    0 => {
-                        // 前置 1..=2 条独立非覆写前导指令，拉大发射/取消相位窗口。
-                        let add = 1 + ((rng.next_u64() & 1) as usize);
-                        let mut prefix = Vec::with_capacity(add);
-                        for _ in 0..add {
-                            if grown.len() + prefix.len() >= grow_cap {
-                                break;
+        // 若父本已带阴影、允许增量生长且未触达上限，优先按 1/2 概率在原阴影上做反馈驱动的增量生长。
+        if config.allow_incremental_grow {
+            if let Some(prev) = parent.shadow.as_ref() {
+                let base_seq = if slots.fallthrough && !prev.fallthrough.is_empty() {
+                    prev.fallthrough.clone()
+                } else if slots.untaken_target && !prev.untaken_target.is_empty() {
+                    prev.untaken_target.clone()
+                } else {
+                    Vec::new()
+                };
+                if !base_seq.is_empty() && base_seq.len() < config.max_len && rng.next_u64() & 1 == 0 {
+                    let mut grown = base_seq;
+                    let grow_cap = (grown.len() + 2 + ((rng.next_u64() & 1) as usize)).min(config.max_len);
+                    match rng.next_u64() % 3 {
+                        0 => {
+                            let add = 1 + ((rng.next_u64() & 1) as usize);
+                            let mut prefix = Vec::with_capacity(add);
+                            for _ in 0..add {
+                                if grown.len() + prefix.len() >= grow_cap {
+                                    break;
+                                }
+                                if let Some((bytes, _)) = self.pick_and_materialize(
+                                    &io,
+                                    &[],
+                                    None,
+                                    &[anchor_reg.as_str()],
+                                    anchor_bank,
+                                    false,
+                                    isa,
+                                    rng,
+                                    paths,
+                                    context,
+                                    shadow_solvers,
+                                ) {
+                                    prefix.push(bytes);
+                                }
                             }
+                            if !prefix.is_empty() {
+                                prefix.extend(grown);
+                                grown = prefix;
+                            }
+                        }
+                        1 => {
+                            let mut current = anchor_reg.clone();
+                            let add = 1 + ((rng.next_u64() & 1) as usize);
+                            for _ in 0..add {
+                                if grown.len() >= grow_cap {
+                                    break;
+                                }
+                                if let Some((bytes, next_dst)) = self.pick_and_materialize(
+                                    &io,
+                                    &[Some(current.as_str())],
+                                    None,
+                                    &[current.as_str()],
+                                    anchor_bank,
+                                    false,
+                                    isa,
+                                    rng,
+                                    paths,
+                                    context,
+                                    shadow_solvers,
+                                ) {
+                                    grown.push(bytes);
+                                    if let Some(next) = next_dst.filter(|r| !isa.is_zero_register(r)) {
+                                        current = next;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
                             if let Some((bytes, _)) = self.pick_and_materialize(
                                 &io,
-                                &[],
+                                &[Some(anchor_reg.as_str()), None],
                                 None,
                                 &[anchor_reg.as_str()],
                                 anchor_bank,
-                                false,
-                                rng,
-                                paths,
-                                context,
-                                shadow_solvers,
-                            ) {
-                                prefix.push(bytes);
-                            }
-                        }
-                        if !prefix.is_empty() {
-                            prefix.extend(grown);
-                            grown = prefix;
-                        }
-                    }
-                    1 => {
-                        // 末尾追加 1..=2 级消费 anchor_reg 的链式 RAW 节点。
-                        let mut current = anchor_reg.clone();
-                        let add = 1 + ((rng.next_u64() & 1) as usize);
-                        for _ in 0..add {
-                            if grown.len() >= grow_cap {
-                                break;
-                            }
-                            if let Some((bytes, next_dst)) = self.pick_and_materialize(
-                                &io,
-                                &[Some(current.as_str())],
-                                None,
-                                &[current.as_str()],
-                                anchor_bank,
-                                false,
+                                rng.next_u64() & 1 == 0,
+                                isa,
                                 rng,
                                 paths,
                                 context,
                                 shadow_solvers,
                             ) {
                                 grown.push(bytes);
-                                if let Some(next) = next_dst.filter(|r| r != "x0") {
-                                    current = next;
-                                }
                             }
                         }
                     }
-                    _ => {
-                        // 末尾追加双源菱形或访存/控制压力节点。
-                        if let Some((bytes, _)) = self.pick_and_materialize(
-                            &io,
-                            &[Some(anchor_reg.as_str()), None],
-                            None,
-                            &[anchor_reg.as_str()],
-                            anchor_bank,
-                            rng.next_u64() & 1 == 0,
-                            rng,
-                            paths,
-                            context,
-                            shadow_solvers,
-                        ) {
-                            grown.push(bytes);
-                        }
-                    }
+                    grown.truncate(config.max_len);
+                    let spec = ShadowSpec {
+                        topology: prev.topology.clone(),
+                        prelude: prev.prelude.clone(),
+                        fallthrough: if slots.fallthrough { grown.clone() } else { Vec::new() },
+                        untaken_target: if slots.untaken_target { grown } else { Vec::new() },
+                    };
+                    return Some((candidate, spec, rematerialized));
                 }
-                grown.truncate(config.max_len);
-                let spec = ShadowSpec {
-                    topology: prev.topology.clone(),
-                    prelude: prev.prelude.clone(),
-                    fallthrough: if slots.fallthrough { grown.clone() } else { Vec::new() },
-                    untaken_target: if slots.untaken_target { grown } else { Vec::new() },
-                };
-                return Some((candidate, spec, rematerialized));
             }
         }
 
@@ -2025,6 +2027,7 @@ impl<B: BV> ShadowCatalog<B> {
                 &[anchor_reg.as_str()],
                 anchor_bank,
                 false,
+                isa,
                 rng,
                 paths,
                 context,
@@ -2036,7 +2039,6 @@ impl<B: BV> ShadowCatalog<B> {
 
         match topology {
             HazardTopology::LinearRaw => {
-                // I1(anchor -> r1) -> I2(r1 -> r2) -> ...（随剩余配额与反馈自动加深）
                 let remaining = max_len.saturating_sub(sequence.len()).max(2);
                 let depth_span = remaining.min(6).saturating_sub(1).max(1);
                 let depth = 2 + ((rng.next_u64() as usize) % depth_span);
@@ -2049,20 +2051,20 @@ impl<B: BV> ShadowCatalog<B> {
                         &[current.as_str()],
                         anchor_bank,
                         false,
+                        isa,
                         rng,
                         paths,
                         context,
                         shadow_solvers,
                     ) {
                         sequence.push(bytes);
-                        if let Some(next) = next_dst.filter(|r| r != "x0") {
+                        if let Some(next) = next_dst.filter(|r| !isa.is_zero_register(r)) {
                             current = next;
                         }
                     }
                 }
             }
             HazardTopology::DiamondRaw => {
-                // I1(anchor -> r1)，随后 I2 同时消费 (anchor, r1)（或反向 (r1, anchor)）并按需接尾随消费链。
                 let first = self.pick_and_materialize(
                     &io,
                     &[Some(anchor_reg.as_str())],
@@ -2070,6 +2072,7 @@ impl<B: BV> ShadowCatalog<B> {
                     &[anchor_reg.as_str()],
                     anchor_bank,
                     false,
+                    isa,
                     rng,
                     paths,
                     context,
@@ -2078,7 +2081,7 @@ impl<B: BV> ShadowCatalog<B> {
                 let mut mid_reg = anchor_reg.clone();
                 if let Some((bytes, dst)) = first {
                     sequence.push(bytes);
-                    if let Some(r1) = dst.filter(|r| r != "x0") {
+                    if let Some(r1) = dst.filter(|r| !isa.is_zero_register(r)) {
                         mid_reg = r1;
                     }
                 }
@@ -2094,6 +2097,7 @@ impl<B: BV> ShadowCatalog<B> {
                     &[anchor_reg.as_str(), mid_reg.as_str()],
                     anchor_bank,
                     false,
+                    isa,
                     rng,
                     paths,
                     context,
@@ -2101,7 +2105,7 @@ impl<B: BV> ShadowCatalog<B> {
                 ) {
                     sequence.push(bytes);
                     let extra_tails = 1 + ((rng.next_u64() & 1) as usize);
-                    let mut tail = dst2.filter(|r| r != "x0").unwrap_or_else(|| mid_reg.clone());
+                    let mut tail = dst2.filter(|r| !isa.is_zero_register(r)).unwrap_or_else(|| mid_reg.clone());
                     for _ in 0..extra_tails {
                         if sequence.len() >= max_len {
                             break;
@@ -2113,19 +2117,19 @@ impl<B: BV> ShadowCatalog<B> {
                             &[],
                             anchor_bank,
                             false,
+                            isa,
                             rng,
                             paths,
                             context,
                             shadow_solvers,
                         ) {
                             sequence.push(b3);
-                            if let Some(next) = next_dst.filter(|r| r != "x0") {
+                            if let Some(next) = next_dst.filter(|r| !isa.is_zero_register(r)) {
                                 tail = next;
                             }
                         }
                     }
                 } else {
-                    // 单源子句集合优雅退化为两条分别消费 mid_reg 与 anchor_reg 的节点。
                     for reg in [mid_reg.as_str(), anchor_reg.as_str()] {
                         if let Some((bytes, _)) = self.pick_and_materialize(
                             &io,
@@ -2134,6 +2138,7 @@ impl<B: BV> ShadowCatalog<B> {
                             &[],
                             anchor_bank,
                             false,
+                            isa,
                             rng,
                             paths,
                             context,
@@ -2145,7 +2150,6 @@ impl<B: BV> ShadowCatalog<B> {
                 }
             }
             HazardTopology::PreservedWaw => {
-                // 覆写主指令目的寄存器及 check_result 受检保持寄存器，专门检验重命名表/PRF 冲刷回滚完整性。
                 let mut targets = vec![(anchor_bank, anchor_reg.clone())];
                 if !io.preserved.is_empty() {
                     let count = 1 + ((rng.next_u64() % 3) as usize);
@@ -2167,6 +2171,7 @@ impl<B: BV> ShadowCatalog<B> {
                         &[],
                         *bank,
                         false,
+                        isa,
                         rng,
                         paths,
                         context,
@@ -2177,7 +2182,6 @@ impl<B: BV> ShadowCatalog<B> {
                 }
             }
             HazardTopology::WarAndControl => {
-                // 先读后写主指令源寄存器（WAR 反依赖），并穿插访存/控制/状态节点。
                 let war_target = io.srcs.first().cloned().unwrap_or((anchor_bank, anchor_reg.clone()));
                 if let Some((bytes, _)) = self.pick_and_materialize(
                     &io,
@@ -2186,6 +2190,7 @@ impl<B: BV> ShadowCatalog<B> {
                     &[war_target.1.as_str()],
                     war_target.0,
                     false,
+                    isa,
                     rng,
                     paths,
                     context,
@@ -2200,6 +2205,7 @@ impl<B: BV> ShadowCatalog<B> {
                     &[],
                     war_target.0,
                     false,
+                    isa,
                     rng,
                     paths,
                     context,
@@ -2214,6 +2220,7 @@ impl<B: BV> ShadowCatalog<B> {
                     &[],
                     anchor_bank,
                     true,
+                    isa,
                     rng,
                     paths,
                     context,
@@ -2234,7 +2241,7 @@ impl<B: BV> ShadowCatalog<B> {
                 continue;
             }
             if let Some((bytes, _)) =
-                self.materialize_node(pick, &[], None, &[], anchor_bank, 0, rng, paths, context, shadow_solvers)
+                self.materialize_node(pick, &[], None, &[], anchor_bank, 0, isa, rng, paths, context, shadow_solvers)
             {
                 sequence.push(bytes);
             }
@@ -2253,8 +2260,8 @@ impl<B: BV> ShadowCatalog<B> {
         Some((candidate, spec, rematerialized))
     }
 
-    /// 消融对照（RandomShadow）：保留相同的阴影长度与槽位分布，但不用 Sail 原生操作数依赖图与早陷入 rd 重求解，
-    /// 仅从合法退休指令目录中随机物化等长阴影指令序列。
+    /// 消融对照（RandomShadow）：严格复用相同的节点合法性筛选（`node_allowed`）、槽位与长度分布，
+    /// 仅去掉 Sail 原生操作数依赖图与早陷入目的寄存器重求解，以纯随机合法节点作为对照。
     #[cfg(feature = "fuzz-ablation")]
     pub fn synthesize_random<'ctx>(
         &self,
@@ -2262,6 +2269,7 @@ impl<B: BV> ShadowCatalog<B> {
         slots: FlushSlots,
         novelty_credit: usize,
         config: ShadowGrowthConfig,
+        isa: &dyn Isa,
         rng: &mut impl RngCore,
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
@@ -2270,11 +2278,25 @@ impl<B: BV> ShadowCatalog<B> {
         if !(slots.fallthrough || slots.untaken_target) || self.candidate_nodes.is_empty() {
             return None;
         }
-        let allowed_len = (config.initial_max_len + novelty_credit * 2).min(config.max_len).max(2);
+        let io = self.extract_main_io(parent, isa);
+        let allowed_nodes: Vec<usize> = self
+            .candidate_nodes
+            .iter()
+            .copied()
+            .filter(|&idx| self.node_allowed(&self.signatures[idx], &io))
+            .collect();
+        if allowed_nodes.is_empty() {
+            return None;
+        }
+        let allowed_len = if config.allow_incremental_grow {
+            (config.initial_max_len + novelty_credit.saturating_mul(2)).min(config.max_len).max(2)
+        } else {
+            config.initial_max_len.min(config.max_len).max(2)
+        };
         let target_len = 2 + ((rng.next_u64() as usize) % (allowed_len - 1).max(1));
         let mut sequence = Vec::with_capacity(target_len);
         for _ in 0..target_len {
-            let sig_idx = self.candidate_nodes[(rng.next_u64() as usize) % self.candidate_nodes.len()];
+            let sig_idx = allowed_nodes[(rng.next_u64() as usize) % allowed_nodes.len()];
             let imm_variant = (rng.next_u64() % 4) as u8;
             if let Some((bytes, _)) = self.materialize_node(
                 sig_idx,
@@ -2283,6 +2305,7 @@ impl<B: BV> ShadowCatalog<B> {
                 &[],
                 RegBank::Gpr,
                 imm_variant,
+                isa,
                 rng,
                 paths,
                 context,
@@ -2309,28 +2332,37 @@ impl<B: BV> ShadowCatalog<B> {
         &self,
         parent: &Sample,
         slots: FlushSlots,
+        isa: &dyn Isa,
         rng: &mut impl RngCore,
         paths: &[ResidentPath<B>],
         context: &'ctx Context,
         shadow_solvers: &mut [Option<Solver<'ctx, B>>],
     ) -> Option<ShadowSpec> {
-        self.synthesize_or_grow(parent, slots, 0, ShadowGrowthConfig::default(), rng, paths, context, shadow_solvers)
-            .map(|(_, spec, _)| spec)
+        self.synthesize_or_grow(
+            parent,
+            slots,
+            0,
+            ShadowGrowthConfig::default(),
+            isa,
+            rng,
+            paths,
+            context,
+            shadow_solvers,
+        )
+        .map(|(_, spec, _)| spec)
     }
 }
 
-fn bits_to_le_bytes(word: u64, width: u32) -> Option<Vec<u8>> {
-    match width {
-        16 if word != 0 && (word & 3) != 3 => Some((word as u16).to_le_bytes().to_vec()),
-        32 if (word & 3) == 3 && (word & 31) != 31 => Some((word as u32).to_le_bytes().to_vec()),
-        _ => None,
-    }
+enum MaterializeOutcome {
+    Sat(Vec<u8>),
+    Unsat,
+    TransientFailure,
 }
 
-fn extract_encoding_bytes<B: BV>(path: &SamplePath<B>, solver: &mut Solver<B>) -> Option<Vec<u8>> {
+fn extract_encoding_bytes<B: BV>(path: &SamplePath<B>, solver: &mut Solver<B>, isa: &dyn Isa) -> Option<Vec<u8>> {
     let enc_val = path.pre.get("$encoding")?;
     if let Val::Bits(bits) = enc_val {
-        return bits_to_le_bytes(bits.lower_u64(), bits.len());
+        return isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len());
     }
     let mut model = Model::new(solver);
     model.set_complete_model(true);
@@ -2338,17 +2370,17 @@ fn extract_encoding_bytes<B: BV>(path: &SamplePath<B>, solver: &mut Solver<B>) -
         Val::Guarded(..) | Val::SymBits { .. } => {
             let concrete = model.get_val(enc_val).ok()?;
             if let Val::Bits(bits) = concrete {
-                return bits_to_le_bytes(bits.lower_u64(), bits.len());
+                return isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len());
             }
             model.get_exp(&smt_value(&concrete, SourceLoc::unknown()).ok()?).ok()?.unwrap_exp()
         }
         _ => model.get_exp(&smt_value(enc_val, SourceLoc::unknown()).ok()?).ok()?.unwrap_exp(),
     };
     match &exp {
-        Exp::Bits64(bits) => bits_to_le_bytes(bits.lower_u64(), bits.len()),
+        Exp::Bits64(bits) => isa.encoding_word_to_le_bytes(bits.lower_u64(), bits.len()),
         Exp::Bits(bits) if matches!(bits.len(), 16 | 32) => {
             let word = bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i));
-            bits_to_le_bytes(word, bits.len() as u32)
+            isa.encoding_word_to_le_bytes(word, bits.len() as u32)
         }
         _ => None,
     }
@@ -2359,27 +2391,34 @@ fn materialize_on_solver<B: BV>(
     solver: &mut Solver<B>,
     bindings: &[(Sym, u32, u64)],
     imm_hint: Option<(Sym, u32, u64)>,
-) -> Option<Vec<u8>> {
+    isa: &dyn Isa,
+) -> MaterializeOutcome {
     assert_eq!(solver.transaction_depth(), 0, "阴影指令物化必须在顶层求解器事务外发起");
     let tx = solver.start_transaction();
     for &(sym, width, val) in bindings {
         solver.assert(Exp::Eq(Box::new(Exp::Var(sym)), Box::new(Exp::Bits64(B64::new(val, width)))));
     }
-    let result = (|| -> Option<Vec<u8>> {
+    let result = (|| -> MaterializeOutcome {
         if let Some((imm_sym, imm_w, imm_v)) = imm_hint {
             let sub = solver.start_transaction();
             solver.assert(Exp::Eq(Box::new(Exp::Var(imm_sym)), Box::new(Exp::Bits64(B64::new(imm_v, imm_w)))));
-            let sat = solver.check_sat(SourceLoc::unknown()).is_sat().ok() == Some(true);
-            let out = sat.then(|| extract_encoding_bytes(path, solver)).flatten();
+            let out = match solver.check_sat(SourceLoc::unknown()) {
+                SmtResult::Sat => extract_encoding_bytes(path, solver, isa),
+                SmtResult::Unsat | SmtResult::Unproven(_) | SmtResult::Error(_) => None,
+            };
             solver.rollback_transaction(sub);
-            if out.is_some() {
-                return out;
+            if let Some(bytes) = out {
+                return MaterializeOutcome::Sat(bytes);
             }
         }
-        if solver.check_sat(SourceLoc::unknown()).is_sat().ok() != Some(true) {
-            return None;
+        match solver.check_sat(SourceLoc::unknown()) {
+            SmtResult::Sat => match extract_encoding_bytes(path, solver, isa) {
+                Some(bytes) => MaterializeOutcome::Sat(bytes),
+                None => MaterializeOutcome::TransientFailure,
+            },
+            SmtResult::Unsat => MaterializeOutcome::Unsat,
+            SmtResult::Unproven(_) | SmtResult::Error(_) => MaterializeOutcome::TransientFailure,
         }
-        extract_encoding_bytes(path, solver)
     })();
     solver.rollback_transaction(tx);
     result
@@ -2724,8 +2763,9 @@ mod tests {
 
     #[test]
     fn native_operand_analysis_covers_bv5_compressed_bv3_implicit_x1_and_trap_dst_inheritance() {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
         let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2);
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2, &isa);
 
         // 0: zRTYPE
         let rtype = catalog.signature_for("zRTYPE", 101).unwrap();
@@ -2765,8 +2805,9 @@ mod tests {
 
     #[test]
     fn synthesize_materializes_valid_sail_encodings_across_all_four_topologies() {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
         let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2);
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2, &isa);
         let mut cfg = Config::new();
         cfg.set_param_value("model", "true");
         let ctx = Context::new(cfg);
@@ -2793,6 +2834,7 @@ mod tests {
                 .synthesize(
                     &parent,
                     FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+                    &isa,
                     &mut rng,
                     &paths,
                     &ctx,
@@ -2840,7 +2882,7 @@ mod tests {
                 p
             })
             .collect();
-        let restored_catalog = ShadowCatalog::from_paths(&restored_paths, &shared, 2);
+        let restored_catalog = ShadowCatalog::from_paths(&restored_paths, &shared, 2, &isa);
         let mut restored_solvers = restored_catalog.new_solver_cache();
         let mut ecall_parent = crate::isarch::fuzz::tests::example_sample();
         ecall_parent.clause_id = "zECALL".into();
@@ -2856,6 +2898,7 @@ mod tests {
                 .synthesize(
                     &ecall_parent,
                     FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+                    &isa,
                     &mut rng,
                     &restored_paths,
                     &ctx,
@@ -2868,8 +2911,9 @@ mod tests {
 
     #[test]
     fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
         let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2);
+        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2, &isa);
         let mut cfg = Config::new();
         cfg.set_param_value("model", "true");
         let ctx = Context::new(cfg);
@@ -2889,13 +2933,20 @@ mod tests {
         );
         trap_x0.pre_registers.insert("$encoding".into(), json!({"bits": "00000000010001001010000000000011"}));
         let mut rng = ChaCha8Rng::seed_from_u64(20261216);
-        let grow_cfg = ShadowGrowthConfig { initial_max_len: 6, max_len: 14, initial_max_prefix: 4, max_prefix: 10 };
+        let grow_cfg = ShadowGrowthConfig {
+            initial_max_len: 6,
+            max_len: 14,
+            initial_max_prefix: 4,
+            max_prefix: 10,
+            allow_incremental_grow: true,
+        };
         let (mut evolved, mut spec, rematerialized) = catalog
             .synthesize_or_grow(
                 &trap_x0,
                 FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
                 0,
                 grow_cfg,
+                &isa,
                 &mut rng,
                 &paths,
                 &ctx,
@@ -2923,6 +2974,7 @@ mod tests {
                     FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
                     round,
                     grow_cfg,
+                    &isa,
                     &mut rng,
                     &paths,
                     &ctx,

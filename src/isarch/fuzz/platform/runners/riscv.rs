@@ -55,7 +55,7 @@ fn payload(case: &GeneratedCase) -> String {
     }
 }
 
-pub(in crate::isarch::fuzz) fn branch_target(case: &GeneratedCase) -> Option<u64> {
+pub(in crate::isarch) fn branch_target(case: &GeneratedCase) -> Option<u64> {
     let sys = case.riscv();
     let width = case.instruction_bytes.len();
     let next_pc = match case.expected {
@@ -86,7 +86,7 @@ pub(in crate::isarch::fuzz) fn branch_target(case: &GeneratedCase) -> Option<u64
 }
 
 /// 识别顺序退休的条件分支（B-type / C.BEQZ / C.BNEZ）的未成立跳转目标虚拟地址。
-pub(in crate::isarch::fuzz) fn untaken_branch_target(case: &GeneratedCase) -> Option<u64> {
+pub(in crate::isarch) fn untaken_branch_target(case: &GeneratedCase) -> Option<u64> {
     let sys = case.riscv();
     let width = case.instruction_bytes.len();
     let seq_next = sys.pc.wrapping_add(width as u64);
@@ -158,14 +158,22 @@ fn mstatus_after_ecall(status: u64, source: Privilege, set_mask: u64) -> u64 {
 
 // 初态约束会为未访问 PMP 的指令补齐全零条目。显式访存前态、PMP CSR 和
 // 取指、加载、存储访问异常都可能依赖原权限，不能用测试桩的 RWX 配置替换。
+// 仅当已证明模型本身零 PMP 槽（sys_pmp_count == 0）且需要复现数据访问异常
+// （cause 5/7）时，允许为具备 PMP 的回放硬件安装放行 PMP，以暴露 PMA/总线异常。
 fn can_install_permissive_pmp(case: &GeneratedCase) -> bool {
     let sys = case.riscv();
+    let model_has_zero_pmp = sys.replay.pmp.as_ref().is_some_and(|pmp| pmp.entries == 0);
     let blank_pmp =
         sys.pmp_entries.is_empty() || sys.pmp_entries.iter().all(|entry| entry.cfg == 0 && entry.address == 0);
+    let allows_access_fault = match case.expected.trap_cause() {
+        Some(1) => false,
+        Some(5 | 7) => model_has_zero_pmp,
+        _ => true,
+    };
     blank_pmp
         && (sys.scalar_access.is_none() || sys.pmp_entries.is_empty())
         && !matches!(instruction_csr(&case.instruction_bytes), Some((0x3a0..=0x3ef, _)))
-        && (sys.pmp_entries.is_empty() || !matches!(case.expected.trap_cause(), Some(1 | 5 | 7)))
+        && allows_access_fault
 }
 
 // S 态的取指窗口使用恒等映射，保留样本已有的高层指针。
@@ -597,7 +605,8 @@ pub(in crate::isarch::fuzz) fn prepare(
     }
     let pmp = sys.replay.pmp.as_ref();
     let needs_non_m_fetch = uses_mret || (!mprv_proxy && post_privilege != Privilege::Machine);
-    let needs_non_m_data = effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
+    let needs_non_m_data = (sys.scalar_access.is_some() || sys.vector.is_some())
+        && effective_data_privilege(sys.privilege, sys.status) != Privilege::Machine;
     let install_permissive_pmp =
         pmp.is_some() && (needs_non_m_fetch || needs_non_m_data) && can_install_permissive_pmp(case);
     if let Some(pmp) = pmp.filter(|_| !install_permissive_pmp) {

@@ -778,6 +778,38 @@ fn corpus_input_key_distinguishes_shadow_variants_of_same_parent_sample() {
     assert_ne!(k0, k1);
     assert_ne!(k1, k2);
     assert_ne!(k1, k3);
+
+    // P1-14: 输入去重键必须区分不同 prelude、prelude 顺序以及空 prelude 与无 shadow。
+    let fence_i = 0x0000_100fu32.to_le_bytes().to_vec();
+    let fence_rw = 0x0330_000fu32.to_le_bytes().to_vec();
+    let mut with_prelude_a = with_raw.clone();
+    with_prelude_a.shadow.as_mut().unwrap().prelude = vec![fence_i.clone()];
+    let mut with_prelude_b = with_raw.clone();
+    with_prelude_b.shadow.as_mut().unwrap().prelude = vec![fence_rw.clone()];
+    let mut with_prelude_ab = with_raw.clone();
+    with_prelude_ab.shadow.as_mut().unwrap().prelude = vec![fence_i.clone(), fence_rw.clone()];
+    let mut with_prelude_ba = with_raw.clone();
+    with_prelude_ba.shadow.as_mut().unwrap().prelude = vec![fence_rw, fence_i];
+
+    let ka = super::corpus::input_key(&with_prelude_a);
+    let kb = super::corpus::input_key(&with_prelude_b);
+    let kab = super::corpus::input_key(&with_prelude_ab);
+    let kba = super::corpus::input_key(&with_prelude_ba);
+    assert_ne!(k1, ka);
+    assert_ne!(ka, kb);
+    assert_ne!(kab, kba);
+    assert_ne!(k0, ka);
+}
+
+#[test]
+fn verilator_line_only_filter_positively_selects_line_points() {
+    use super::difftest::is_verilator_line_point;
+    assert!(is_verilator_line_point("v_line/top"));
+    assert!(is_verilator_line_point("\x01t\x02line\x01page\x02v_line/top"));
+    assert!(!is_verilator_line_point("v_branch/top"));
+    assert!(!is_verilator_line_point("v_user/top"));
+    assert!(!is_verilator_line_point("v_toggle/top"));
+    assert!(!is_verilator_line_point("\x01t\x02toggle\x01page\x02v_toggle/top"));
 }
 
 #[cfg(feature = "fuzz-simfuzz")]
@@ -820,7 +852,7 @@ fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
     let parsed_default = Options::parse(&m_default).unwrap();
     assert_eq!(parsed_default.simfuzz_mode, SimFuzzMode::Off);
 
-    for (flag, expected) in [("off", SimFuzzMode::Off), ("only", SimFuzzMode::Only), ("hybrid", SimFuzzMode::Hybrid)] {
+    for (flag, expected) in [("off", SimFuzzMode::Off), ("hybrid", SimFuzzMode::Hybrid)] {
         let args = [
             "--fuzz-mode",
             "campaign",
@@ -835,6 +867,21 @@ fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
         let parsed = Options::parse(&matches).unwrap();
         assert_eq!(parsed.simfuzz_mode, expected);
     }
+
+    // P1-9: 硬件专用变异模式 `only` 在缺少 --executor difftest 时必须被拒绝。
+    let only_no_diff = [
+        "--fuzz-mode",
+        "campaign",
+        "--fuzz-scenario",
+        "test-scen",
+        "--fuzz-output",
+        "/tmp/simfuzz-cli-test",
+        "--fuzz-simfuzz-mode",
+        "only",
+    ];
+    let only_matches = opts.parse(&only_no_diff).unwrap();
+    let only_err = Options::parse(&only_matches).unwrap_err();
+    assert!(only_err.contains("difftest"), "unexpected error: {only_err}");
 
     let bad_args = [
         "--fuzz-mode",

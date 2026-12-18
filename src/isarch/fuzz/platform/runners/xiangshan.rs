@@ -273,7 +273,7 @@ SECTIONS {{
                     "elf_sha256":expected_hash,"build_command":built.build_command,"host":self.host,"entry_mode":self.entry_mode}),
             );
             let verilator_cov = request.feedback.enabled("verilator_cov");
-            let always_dump = std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+            let always_dump = crate::isarch::fuzz::difftest::env_flag_enabled("ISLA_ALWAYS_DUMP_COV");
             let coverage_dump = (self.verilator_coverage
                 && matches!(self.host, EmuHost::Local)
                 && (verilator_cov || always_dump))
@@ -363,6 +363,8 @@ SECTIONS {{
                     } else if bucket == "agree"
                         && matches!(case.expected, crate::isarch::isa::ExpectedOutcome::UnmodeledSailException { .. })
                         && observation.status == RunStatus::Completed
+                        && observation.dut.failed_check.is_none()
+                        && observation.reference.failed_check.is_none()
                         && matches!(
                             observation.dut.outcome,
                             super::super::observation::ObservedSideOutcome::Retired
@@ -452,8 +454,7 @@ mod classify {
         let false_good = good && reason.is_some();
         let hash_matches = elf_sha256.is_some() && elf_sha256 == expected_elf_sha256;
         let limit = Regex::new(r"EXCEEDING (?:CYCLE|INSTR|CYCLE/INSTR) LIMIT").unwrap().is_match(&text);
-        let assertion =
-            Regex::new(r"(?i)(?:Assertion failed|%Error:)").unwrap().is_match(&text) || returncode == Some(-6);
+        let assertion = Regex::new(r"(?i)Assertion failed(?::| in |\s|\r?$)").unwrap().is_match(&text);
         let abort = text.contains("ABORT");
         let agree = hash_matches
             && returncode == Some(0)
@@ -469,10 +470,10 @@ mod classify {
             && !limit;
         let bucket = if returncode.is_none() {
             "timeout"
-        } else if limit {
-            "limit"
         } else if !hash_matches {
             "other-failure"
+        } else if limit {
+            "limit"
         } else if l2 {
             "framework-abort"
         } else if assertion {

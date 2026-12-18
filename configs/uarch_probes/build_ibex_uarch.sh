@@ -2,7 +2,11 @@
 set -euo pipefail
 
 # 编译带通用顺序流水线微架构探针与 toggle 覆盖率的 Ibex Simple System Verilator 仿真器。
-IBEX_DIR="${1:-${IBEX_DIR:-/data2/baiyifan/workplace/platforms/ibex}}"
+IBEX_DIR="${1:-${IBEX_DIR:-${PLATFORMS_DIR:+${PLATFORMS_DIR}/ibex}}}"
+if [[ -z "${IBEX_DIR}" ]]; then
+  echo "用法: $0 <IBEX_DIR>（或设置 IBEX_DIR / PLATFORMS_DIR 环境变量）" >&2
+  exit 1
+fi
 JOBS="${JOBS:-16}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 

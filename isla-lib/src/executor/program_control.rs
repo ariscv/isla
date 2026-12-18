@@ -281,13 +281,15 @@ impl ProgramControl {
     }
 
     /// 按进程累计 CPU 时间片（`CLOCK_PROCESS_CPUTIME_ID`，按并发线程数折算预算）触发程序超时，
-    /// 避免大规模并行抢核误截断，同时保留 6 倍墙钟上限作为零 CPU 阻塞兜底。
+    /// 仅在显式请求 CPU 预算时启用；零限制时跳过轮询线程创建。
     pub fn set_cpu_timeout(&mut self, start: Instant, limit: Duration, threads: usize) {
+        if limit.is_zero() {
+            return;
+        }
         let cpu_start = process_cpu_time();
-        let cpu_budget =
-            (!limit.is_zero()).then(|| limit.saturating_mul(u32::try_from(threads.max(1)).unwrap_or(u32::MAX)));
-        let wall_ceiling = (!limit.is_zero()).then(|| start + limit.saturating_mul(6));
-        if wall_ceiling.is_some_and(|at| at <= Instant::now()) {
+        let cpu_budget = limit.saturating_mul(u32::try_from(threads.max(1)).unwrap_or(u32::MAX));
+        let wall_ceiling = start + limit.saturating_mul(6);
+        if wall_ceiling <= Instant::now() {
             request(TIMEOUT);
         }
         let (stop, receiver) = mpsc::channel();
@@ -295,11 +297,11 @@ impl ProgramControl {
             stop,
             std::thread::spawn(move || loop {
                 let now = Instant::now();
-                let cpu_exceeded = match (cpu_budget, cpu_start, process_cpu_time()) {
-                    (Some(budget), Some(t0), Some(t1)) => t1.saturating_sub(t0) >= budget,
+                let cpu_exceeded = match (cpu_start, process_cpu_time()) {
+                    (Some(t0), Some(t1)) => t1.saturating_sub(t0) >= cpu_budget,
                     _ => false,
                 };
-                if cpu_exceeded || wall_ceiling.is_some_and(|at| at <= now) {
+                if cpu_exceeded || wall_ceiling <= now {
                     request(TIMEOUT);
                 }
                 if reason().is_some() {
