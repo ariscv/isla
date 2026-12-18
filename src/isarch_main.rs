@@ -604,6 +604,12 @@ fn isla_main() -> i32 {
         "<off|only|hybrid>",
     );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
+    opts.optopt(
+        "",
+        "fuzz-feedback-mode",
+        "反馈聚合与微架构解掩蔽模式：scalar（默认）、vector_uarch 或 fcov_isa",
+        "<scalar|vector_uarch|fcov_isa>",
+    );
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");
     opts.optflag("", "judge-resident-fast", "");

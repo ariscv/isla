@@ -651,8 +651,8 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                 let mut dut = Command::new(&self.config.dut.executable);
                 self.dut.prepare(&mut dut, &dut_dir, stop)?;
                 if let Some(variable) = D::COVERAGE_ENV {
-                    let always_dump = self.config.dut.verilator_coverage
-                        && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+                    let always_dump =
+                        self.config.dut.verilator_coverage && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
                     if verilator_cov || always_dump {
                         let path = dut_dir.join("coverage.dat");
                         dut.env(variable, &path);
@@ -1080,7 +1080,16 @@ pub(super) fn run_side(
         }
         Err(error) => (Outcome::Unobserved(Failure::Spawn), json!({"spawn_error":error})),
     };
-    let (counters, gauges) = capture_perf.then(|| parse_perf(&log)).unwrap_or_default();
+    let (counters, gauges) = if capture_perf {
+        if stderr.is_empty() {
+            parse_perf(&log)
+        } else {
+            let combined = format!("{log}\n{stderr}");
+            parse_perf(&combined)
+        }
+    } else {
+        Default::default()
+    };
     let hardware_evidence = match &serial {
         Some(file) => file.as_deref().ok().and_then(parse_hardware_evidence),
         None => parse_hardware_evidence(&log),

@@ -159,6 +159,7 @@ fn p1b_path_aliases_start_at_one() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -429,6 +430,7 @@ fn replay_按源类号定位父样本后记录本地类号() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -514,6 +516,7 @@ fn session_rejects_old_corpus_missing_isa_state() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -593,6 +596,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -659,6 +663,7 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -815,7 +820,8 @@ fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
         opts.optflag("", flag, "");
     }
 
-    let base_args = ["--fuzz-mode", "campaign", "--fuzz-scenario", "test-scen", "--fuzz-output", "/tmp/simfuzz-cli-test"];
+    let base_args =
+        ["--fuzz-mode", "campaign", "--fuzz-scenario", "test-scen", "--fuzz-output", "/tmp/simfuzz-cli-test"];
     let m_default = opts.parse(&base_args).unwrap();
     let parsed_default = Options::parse(&m_default).unwrap();
     assert_eq!(parsed_default.simfuzz_mode, SimFuzzMode::Off);

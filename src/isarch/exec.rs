@@ -3759,6 +3759,7 @@ mod tests {
                 #[cfg(feature = "fuzz-simfuzz")]
                 simfuzz_mode: Default::default(),
                 feedback: fuzz::FeedbackSelection::All,
+                feedback_mode: Default::default(),
                 max_rounds: None,
                 stop_on_bugs: None,
                 stall_samples: None,

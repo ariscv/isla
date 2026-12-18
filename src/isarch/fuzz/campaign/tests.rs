@@ -213,6 +213,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -403,6 +404,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
+        feedback_mode: Default::default(),
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
         stall_samples: None,
@@ -657,6 +659,7 @@ fn test_options(output: &Path) -> Options {
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: FeedbackSelection::None,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -989,6 +992,7 @@ sys.exit(7)
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
+        feedback_mode: Default::default(),
         max_rounds: None,
         stop_on_bugs: None,
         stall_samples: None,
@@ -1766,12 +1770,8 @@ fn drvfuzz_only_scores_ignore_model_feedback_and_use_parent_credit() {
     e0.children_novel_buckets = 0;
     e1.children_novel_buckets = 4; // DRVFuzz transition credit
 
-    let mut state = Schedule::new(
-        vec![vec![e0], vec![e1]],
-        FeedbackState::new(&FeedbackSelection::All),
-        true,
-        Instant::now(),
-    );
+    let mut state =
+        Schedule::new(vec![vec![e0], vec![e1]], FeedbackState::new(&FeedbackSelection::All), true, Instant::now());
     state.drvfuzz_mode = super::super::drvfuzz::DrvFuzzMode::Only;
     // Mark class 0 as known-bug in findings (which model_semantic would penalize), and verify
     // drvfuzz_only still gives class 0 base=1.0 and class 1 base=1.0*(1+4/8)=1.5 purely from credit.
@@ -1780,4 +1780,68 @@ fn drvfuzz_only_scores_ignore_model_feedback_and_use_parent_credit() {
     let scores = &state.weighted.as_ref().unwrap().scores;
     assert_eq!(scores[0], 1.0);
     assert_eq!(scores[1], 1.5);
+}
+
+#[test]
+fn vector_uarch_schedule_weights_rare_subspaces_without_min8_saturation() {
+    use super::super::feedback::{FeedbackMode, UarchSubspace};
+    let classes = vec![
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_exu".into(),
+            path_signature: 1,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c_mmu".into(),
+            path_signature: 2,
+            guard_vector: "1".into(),
+        },
+    ];
+    let mut feedback = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+    // Exu dimension is heavily saturated (99 discoveries -> weight = 1/(1+sqrt(99)) ~= 0.0913),
+    // while MmuPtwPmp is rare (0 discoveries -> weight = 1.0).
+    feedback.global_dim_discoveries[UarchSubspace::ExuArithFpVec as usize] = 99;
+    feedback.global_dim_discoveries[UarchSubspace::MmuPtwPmp as usize] = 0;
+
+    let mut p_exu = CorpusEntry::new(super::super::tests::example_sample(), "p_exu".into(), "initial", None, true);
+    p_exu.selections = 2;
+    p_exu.children_novel_buckets = 12;
+    p_exu.children_vector_gain[UarchSubspace::ExuArithFpVec as usize] = 12.0;
+
+    let mut p_mmu = CorpusEntry::new(super::super::tests::example_sample(), "p_mmu".into(), "novel", None, true);
+    p_mmu.selections = 2;
+    p_mmu.children_novel_buckets = 3;
+    p_mmu.children_vector_gain[UarchSubspace::MmuPtwPmp as usize] = 3.0;
+
+    let e_c0 = p_exu.clone_for_test();
+    let e_c1 = p_mmu.clone_for_test();
+    let mut state = Schedule::new(vec![vec![p_exu, p_mmu], vec![e_c1]], feedback, true, Instant::now());
+    state.class_vector_gain[0] = e_c0.children_vector_gain;
+    state.class_vector_gain[1][UarchSubspace::MmuPtwPmp as usize] = 3.0;
+
+    // Within class 0, p_mmu (3 rare MMU discoveries, weighted 3.0) dominates p_exu (12 saturated Exu discoveries, weighted ~1.10).
+    assert_eq!(state.select_parent_entry(0, &[0, 1], None, false, true, false), Some(1));
+
+    // Across classes, class 1 (3 rare MMU discoveries) scores higher than if we replace it with 12 saturated Exu discoveries.
+    let mut state_cmp = Schedule::new(
+        vec![
+            vec![e_c0],
+            vec![CorpusEntry::new(super::super::tests::example_sample(), "m".into(), "initial", None, true)],
+        ],
+        {
+            let mut fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+            fb.global_dim_discoveries[UarchSubspace::ExuArithFpVec as usize] = 99;
+            fb
+        },
+        true,
+        Instant::now(),
+    );
+    state_cmp.class_vector_gain[0][UarchSubspace::ExuArithFpVec as usize] = 12.0;
+    state_cmp.entries[1][0].children_vector_gain[UarchSubspace::MmuPtwPmp as usize] = 3.0;
+    state_cmp.class_vector_gain[1][UarchSubspace::MmuPtwPmp as usize] = 3.0;
+    state_cmp.update_scores(&classes);
+    let scores = &state_cmp.weighted.as_ref().unwrap().scores;
+    assert!(scores[1] > scores[0], "MMU class score {} should exceed saturated Exu score {}", scores[1], scores[0]);
 }

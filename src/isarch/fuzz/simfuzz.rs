@@ -324,7 +324,21 @@ pub fn decode_rv32(word: u32) -> DecodedRv32 {
     };
 
     let imm20 = extract_imm20(word, format);
-    DecodedRv32 { raw: word, opcode, format, category, unit, sub_op, is_word_or_single, rd, funct3, rs1, rs2, funct7, imm20 }
+    DecodedRv32 {
+        raw: word,
+        opcode,
+        format,
+        category,
+        unit,
+        sub_op,
+        is_word_or_single,
+        rd,
+        funct3,
+        rs1,
+        rs2,
+        funct7,
+        imm20,
+    }
 }
 
 /// Type similarity $S_{tp}(I_a, I_b)$ via encoding layout field-mask Jaccard overlap.
@@ -531,12 +545,7 @@ fn synthesize_non_cti(rng: &mut impl RngCore) -> u32 {
     let imm = rng.next_u32();
     let word = match format {
         RiscvFormat::R => {
-            ((funct7 as u32) << 25)
-                | (rs2 << 20)
-                | (rs1 << 15)
-                | ((funct3 as u32) << 12)
-                | (rd << 7)
-                | (opcode as u32)
+            ((funct7 as u32) << 25) | (rs2 << 20) | (rs1 << 15) | ((funct3 as u32) << 12) | (rd << 7) | (opcode as u32)
         }
         RiscvFormat::I => {
             let imm12 = if opcode == 0x0f { 0x0ff } else { imm & 0xfff };
@@ -713,11 +722,7 @@ fn perturb_gpr_operands(sample: &mut Sample, rng: &mut impl RngCore) -> Vec<Valu
     let gprs: Vec<String> = sample
         .pre_registers
         .keys()
-        .filter(|k| {
-            k.strip_prefix('x')
-                .and_then(|n| n.parse::<u8>().ok())
-                .is_some_and(|idx| (1..=31).contains(&idx))
-        })
+        .filter(|k| k.strip_prefix('x').and_then(|n| n.parse::<u8>().ok()).is_some_and(|idx| (1..=31).contains(&idx)))
         .cloned()
         .collect();
     if gprs.is_empty() {
@@ -798,9 +803,7 @@ pub fn apply_simfuzz_block_mutation(
                 let new_word = mutated_stream[cursor];
                 cursor += 1;
                 if new_word as u64 != old_bits {
-                    sample
-                        .pre_registers
-                        .insert("$encoding".to_owned(), write_bitvec(new_word as u64, 32, wrapped));
+                    sample.pre_registers.insert("$encoding".to_owned(), write_bitvec(new_word as u64, 32, wrapped));
                     ops.push(json!({
                         "simfuzz_encoding": true,
                         "old": format!("0x{:08x}", old_bits as u32),
@@ -926,24 +929,17 @@ impl SimFuzzTracker {
             let class_max = class_idx
                 .and_then(|c| self.per_class.get(&c))
                 .map(|st| {
-                    st.anchors
-                        .iter()
-                        .map(|anchor| corpus_block_similarity(&block, anchor))
-                        .fold(0.0_f64, f64::max)
+                    st.anchors.iter().map(|anchor| corpus_block_similarity(&block, anchor)).fold(0.0_f64, f64::max)
                 })
                 .unwrap_or(0.0);
             if class_max > 0.0 {
                 class_max
             } else {
-                self.global_anchors
-                    .iter()
-                    .map(|anchor| corpus_block_similarity(&block, anchor))
-                    .fold(0.0_f64, f64::max)
+                self.global_anchors.iter().map(|anchor| corpus_block_similarity(&block, anchor)).fold(0.0_f64, f64::max)
             }
         };
 
-        let is_novel = !block.is_empty()
-            && (self.global_anchors.is_empty() || max_sim < self.threshold);
+        let is_novel = !block.is_empty() && (self.global_anchors.is_empty() || max_sim < self.threshold);
 
         self.sum_max_similarity += max_sim;
         let dissim = (1.0 - max_sim).clamp(0.0, 1.0);
@@ -1014,11 +1010,7 @@ impl SimFuzzTracker {
 
     /// Telemetry snapshot written to `feedback-summary.json`.
     pub fn telemetry_json(&self, mode: SimFuzzMode) -> Value {
-        let mean_max_sim = if self.evaluated == 0 {
-            0.0
-        } else {
-            self.sum_max_similarity / self.evaluated as f64
-        };
+        let mean_max_sim = if self.evaluated == 0 { 0.0 } else { self.sum_max_similarity / self.evaluated as f64 };
         json!({
             "simfuzz_mode": mode.as_str(),
             "simfuzz_threshold": self.threshold,
@@ -1158,8 +1150,13 @@ mod tests {
         let mut sample = sample_with_insns(addi, vec![auipc], vec![jalr]);
         let mut rng = ChaCha8Rng::seed_from_u64(0x51aF_u64);
 
-        let (_ops, stats) =
-            apply_simfuzz_block_mutation(&mut sample, &mut rng, DEFAULT_SIMILARITY_THRESHOLD, DEFAULT_BLOCK_RETRIES, true);
+        let (_ops, stats) = apply_simfuzz_block_mutation(
+            &mut sample,
+            &mut rng,
+            DEFAULT_SIMILARITY_THRESHOLD,
+            DEFAULT_BLOCK_RETRIES,
+            true,
+        );
 
         assert_eq!(stats.blocks_total, 1);
         assert_eq!(stats.cti_preserved, 1);

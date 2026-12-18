@@ -15,8 +15,6 @@ pub mod generic_mut;
 mod io;
 #[cfg(feature = "fuzz-mab")]
 pub(crate) mod mab;
-#[cfg(feature = "fuzz-simfuzz")]
-pub(crate) mod simfuzz;
 mod mutator;
 mod options;
 mod oracle;
@@ -27,6 +25,8 @@ mod replay;
 mod report;
 #[cfg(feature = "fuzz-shadow")]
 mod shadow;
+#[cfg(feature = "fuzz-simfuzz")]
+pub(crate) mod simfuzz;
 #[cfg(not(feature = "fuzz-shadow"))]
 mod shadow {
     use crate::isarch::resident::ResidentPath;
@@ -83,22 +83,22 @@ mod shadow {
 pub mod testcase;
 mod traits;
 
-pub use feedback::FeedbackSelection;
-use isla_lib::executor::samples::{Sample, SampleChecker};
-#[cfg(feature = "fuzz-ablation")]
-pub use options::{AblationOptions, ShadowMode};
 #[cfg(feature = "fuzz-divefuzz")]
 pub use divefuzz::DiveFuzzMode;
 #[cfg(feature = "fuzz-drvfuzz")]
 pub use drvfuzz::DrvFuzzMode;
+pub use feedback::{FeedbackMode, FeedbackSelection, UarchSubspace, CORE_SUBSPACE_COUNT};
+use isla_lib::executor::samples::{Sample, SampleChecker};
 #[cfg(feature = "fuzz-mab")]
 pub use mab::MabMode;
-#[cfg(feature = "fuzz-simfuzz")]
-pub use simfuzz::SimFuzzMode;
+#[cfg(feature = "fuzz-ablation")]
+pub use options::{AblationOptions, ShadowMode};
 pub use options::{KnownBugPolicy, Mode, Options};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "fuzz-simfuzz")]
+pub use simfuzz::SimFuzzMode;
 use std::{
     fs::File,
     os::fd::AsRawFd,

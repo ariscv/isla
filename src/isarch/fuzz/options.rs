@@ -1,6 +1,9 @@
 //! 公共命令选项与模式约束。
 use super::platform::{CliOverrides, Platform, PlatformConfig};
-use super::{difftest::Selection, feedback::FeedbackSelection};
+use super::{
+    difftest::Selection,
+    feedback::{FeedbackMode, FeedbackSelection},
+};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -121,6 +124,7 @@ pub struct Options {
     #[cfg(feature = "fuzz-simfuzz")]
     pub simfuzz_mode: super::simfuzz::SimFuzzMode,
     pub feedback: FeedbackSelection,
+    pub feedback_mode: FeedbackMode,
     pub max_rounds: Option<usize>,
     pub stop_on_bugs: Option<usize>,
     pub stall_samples: Option<usize>,
@@ -245,6 +249,7 @@ impl Options {
                 Some(value) => value.parse::<super::simfuzz::SimFuzzMode>()?,
             },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
+            feedback_mode: option("fuzz-feedback-mode").map_or(Ok(FeedbackMode::Scalar), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,
             stop_on_bugs: threshold("fuzz-stop-on-bugs")?,
             stall_samples: threshold("fuzz-stall-samples")?,

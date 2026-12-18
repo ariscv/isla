@@ -47,7 +47,11 @@ pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, 
         Regex::new(r"\[PERF\s*\]\s*(?:\[[^\]]*\]\s*)*([\w.$/\[\]-]+)\s*:\s*([\w.$/\[\]-]+)\s*[,=:]\s*([0-9][0-9.,]*(?:[eE][+-]?[0-9]+)?)").unwrap()
     });
     static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(instrCnt|cycleCnt|IPC|simCycles|sim_cycles|simulation cycles|Guest cycle spent)\s*[:=]\s*([0-9][0-9.,]*)")
+        Regex::new(r"\b(instrCnt|cycleCnt|mcycle|cycles|IPC|simCycles|sim_cycles|simulation cycles|Guest cycle spent)\s*[:=]\s*([0-9][0-9.,]*)")
+            .unwrap()
+    });
+    static COMPLETED_CYCLES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:Completed|\*\*\*\s*(?:PASSED|SUCCESS|FAILED)\s*\*\*\*[^\r\n]*?)\s+after\s+([0-9][0-9,]*)\s+(simulation\s+)?cycles\b")
             .unwrap()
     });
     let mut counters = BTreeMap::<String, u64>::new();
@@ -85,10 +89,20 @@ pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, 
         } else if let Ok(value) = value.parse() {
             let key = match name {
                 "instrCnt" => "instrCnt",
-                "cycleCnt" => "hardware_cycles",
+                "cycleCnt" | "mcycle" | "cycles" => "hardware_cycles",
                 _ => "simulation_cycles",
             };
             counters.insert(key.into(), value);
+        }
+    }
+    for captures in COMPLETED_CYCLES.captures_iter(log) {
+        let value = captures[1].replace(',', "");
+        if let Ok(value) = value.parse::<u64>() {
+            if captures.get(2).is_some() {
+                counters.entry("simulation_cycles".into()).or_insert(value);
+            } else {
+                counters.entry("hardware_cycles".into()).or_insert(value);
+            }
         }
     }
     (counters, gauges)

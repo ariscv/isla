@@ -60,10 +60,7 @@ fn process_tree_cpu_time(root_pid: i32, peak_threads: &mut u64) -> Option<Durati
 fn descendants(pid: i32, out: &mut Vec<i32>) {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ESRCH) =>
-        {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
             return;
         }
         Err(error) => panic!("读取所属进程的线程失败：{error}"),
@@ -79,9 +76,8 @@ fn descendants(pid: i32, out: &mut Vec<i32>) {
                     out.push(child);
                 }
             }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
+            }
             Err(error) => panic!("读取所属进程树失败：{error}"),
         }
     }

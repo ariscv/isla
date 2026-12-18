@@ -453,3 +453,191 @@ fn bare_and_machine_access_without_walk_have_address_feedback() {
         assert!(feature.buckets.contains("memory:zero"));
     }
 }
+
+#[test]
+fn uarch_subspace_classifies_verilator_hierarchies_and_perf_keys() {
+    let aplic_point =
+        "\x01f\x02/rtl/AXI4APLIC.sv\x01l\x02339\x01page\x02v_line/AXI4APLIC\x01h\x02TOP.SimTop.cpu.l_soc.socMisc.aplic";
+    assert_eq!(UarchSubspace::classify(aplic_point), UarchSubspace::UncoreIgnored);
+    assert_eq!(UarchSubspace::classify("AXI4APLIC"), UarchSubspace::UncoreIgnored);
+    assert_eq!(
+        UarchSubspace::classify("\x01page\x02v_line/LogPerfEndpoint\x01h\x02TOP.SimTop.logEndpoint"),
+        UarchSubspace::UncoreIgnored
+    );
+    assert_eq!(
+        UarchSubspace::classify("TOP.TestHarness.chiptop0.system.tile_prci_domain.prci_ctrl"),
+        UarchSubspace::UncoreIgnored
+    );
+    assert_eq!(
+        UarchSubspace::classify(
+            "TOP.TestHarness.chiptop0.system.tile_prci_domain.element_reset_domain_boom_tile.core.ptw"
+        ),
+        UarchSubspace::MmuPtwPmp
+    );
+    assert_eq!(UarchSubspace::classify("ALUUnit"), UarchSubspace::ExuArithFpVec);
+    assert_eq!(UarchSubspace::classify("ctrlBlock.dispatch.LoadVioReplayStall"), UarchSubspace::LsuMemQueue);
+    assert_eq!(UarchSubspace::classify("ctrlBlock.dispatch.FlushedInsts"), UarchSubspace::RenameDispatchRob);
+    assert_eq!(UarchSubspace::classify("PTW"), UarchSubspace::MmuPtwPmp);
+    assert_eq!(
+        UarchSubspace::classify("TOP.SimTop.cpu.l_soc.core_with_l2.core.frontend.inner_icache.mainPipe"),
+        UarchSubspace::FrontendBp
+    );
+    assert_eq!(
+        UarchSubspace::classify("TOP.SimTop.cpu.l_soc.core_with_l2.core.memBlock.inner.dcache.dcache.missQueue"),
+        UarchSubspace::CacheMshr
+    );
+    assert_eq!(
+        UarchSubspace::classify(
+            "TOP.SimTop.cpu.l_soc.core_with_l2.core.backend.inner_intExuBlock.exus_7.csr.csrMod.mtvec"
+        ),
+        UarchSubspace::DecodeCtrlCsr
+    );
+}
+
+#[test]
+fn perf_metrics_vector_filters_noise_and_rewards_hazard_tiers_pairs_and_stall_jumps() {
+    let mut state = FeedbackState::with_mode(&"dut_native_perf".parse().unwrap(), FeedbackMode::VectorUarch);
+
+    let noise_only = BTreeMap::from([
+        ("SimTop.core.backend.cpu_cycle".into(), 100),
+        ("hardware_cycles".into(), 100),
+        ("instrCnt".into(), 24),
+        ("SimTop.core.ctrlBlock.decode.in_fire_range_0_1".into(), 95),
+        ("SimTop.core.ctrlBlock.decode.in_fire_range_sampled".into(), 100),
+        ("SimTop.core.ctrlBlock.decode.in_valid_range_mean".into(), 1),
+        ("SimTop.core.fpScheduler.issue_hist_futype_fdiv_0_1".into(), 100),
+        ("SimTop.socMisc.axi4deint.stall".into(), 50),
+    ]);
+    // Baseline observation on path ("zDIV", 77) sets min_cycles = 100 without claiming novelty.
+    let out0 = state.record_observation(None, Some(("zDIV", 77)), None, Some(&noise_only));
+    assert_eq!(out0.admission_novelty, 0);
+    assert_eq!(out0.weighted_energy, 0.0);
+
+    // Small cycle jitter (+5 < 8) still yields zero novelty.
+    let mut jitter = noise_only.clone();
+    jitter.insert("hardware_cycles".into(), 105);
+    let out_jitter = state.record_observation(None, Some(("zDIV", 77)), None, Some(&jitter));
+    assert_eq!(out_jitter.admission_novelty, 0);
+
+    // Real per-path excess-stall jump (+40 cycles => excess=5 => stall_tier=2) yields novelty on RenameDispatchRob.
+    let mut stalled = noise_only.clone();
+    stalled.insert("hardware_cycles".into(), 140);
+    let out_stall = state.record_observation(None, Some(("zDIV", 77)), None, Some(&stalled));
+    assert_eq!(out_stall.admission_novelty, 1);
+    assert_eq!(out_stall.strict_subspace_novelty[UarchSubspace::RenameDispatchRob as usize], 1);
+    let out_stall_dup = state.record_observation(None, Some(("zDIV", 77)), None, Some(&stalled));
+    assert_eq!(out_stall_dup.admission_novelty, 0);
+
+    // Log2 hazard intensity tiers on LoadVioReplayStall: 1 (tier 1), repeat 1 (0), 3 (tier 2), 2 (dup tier 2 -> 0), 8 (tier 4).
+    for (val, expected_novel) in [(1, 1), (1, 0), (3, 1), (2, 0), (8, 1)] {
+        let perf = BTreeMap::from([("ctrlBlock.dispatch.LoadVioReplayStall".into(), val)]);
+        let out = state.record_observation(None, None, None, Some(&perf));
+        assert_eq!(out.admission_novelty, expected_novel, "val={val}");
+    }
+
+    // Concurrent active hazard pair across distinct subspaces (RenameDispatchRob + MmuPtwPmp, both tier >= 2).
+    let pair_perf =
+        BTreeMap::from([("core.ctrlBlock.rob.flush_num".into(), 4), ("core.memBlock.ptw.tlb_miss".into(), 6)]);
+    let out_pair = state.record_observation(None, None, None, Some(&pair_perf));
+    // 1 new hazard tier in rob + 1 new hazard tier in ptw + 2 (1 per dimension) from new concurrent pair = 4.
+    assert_eq!(out_pair.admission_novelty, 4);
+    let snap = state.snapshot();
+    assert_eq!(snap["vector_uarch"]["concurrent_hazard_pairs"], 1);
+    assert_eq!(snap["vector_uarch"]["stall_tiers_discovered"], 1);
+    assert_eq!(snap["vector_uarch"]["hazard_tiers_discovered"], 5);
+
+    // Repeating the exact same concurrent pair at the same tiers yields 0 novelty.
+    let out_pair_dup = state.record_observation(None, None, None, Some(&pair_perf));
+    assert_eq!(out_pair_dup.admission_novelty, 0);
+}
+
+#[test]
+fn vector_anti_masking_weights_rare_subspaces_and_ignores_uncore_admission() {
+    let mut state = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
+
+    // Uncore-only Verilator points are tracked in hits and uncore_filtered_points, but NEVER admit or add energy.
+    let uncore = BTreeMap::from([
+        ("\x01page\x02v_line/AXI4APLIC\x01h\x02TOP.SimTop.cpu.l_soc.socMisc.aplic".into(), 5),
+        ("\x01page\x02v_line/AXI4UART\x01h\x02TOP.SimTop.cpu.l_simMMIO.uart16550".into(), 2),
+        ("TOP.SimTop.timer.tick".into(), 10),
+    ]);
+    let uncore_out = state.record_observation(None, None, Some(&uncore), None);
+    assert_eq!(uncore_out.admission_novelty, 0);
+    assert_eq!(uncore_out.weighted_energy, 0.0);
+    assert_eq!(state.snapshot()["vector_uarch"]["uncore_filtered_points"], 3);
+
+    // Saturate ExuArithFpVec with 64 distinct ALU points (dim_weight drops to 1 / (1 + sqrt(64)) = 1/9).
+    let mut exu_batch = BTreeMap::new();
+    for i in 0..64 {
+        exu_batch.insert(format!("TOP.SimTop.core.exu.ALUUnit.line_{i}"), 1);
+    }
+    let batch_out = state.record_observation(None, None, Some(&exu_batch), None);
+    assert_eq!(batch_out.admission_novelty, 64);
+
+    // Compare 1 new Exu point vs 1 new MmuPtwPmp point: MmuPtwPmp receives 9x higher weighted energy.
+    let next_exu = BTreeMap::from([("TOP.SimTop.core.exu.ALUUnit.line_64".into(), 1)]);
+    let exu_out = state.record_observation(None, None, Some(&next_exu), None);
+    let first_ptw = BTreeMap::from([("TOP.SimTop.core.memBlock.PTW.walk_state_1".into(), 1)]);
+    let ptw_out = state.record_observation(None, None, Some(&first_ptw), None);
+
+    assert_eq!(exu_out.admission_novelty, 1);
+    assert_eq!(ptw_out.admission_novelty, 1);
+    assert!(
+        ptw_out.weighted_energy > 8.0 * exu_out.weighted_energy,
+        "ptw={} vs exu={}",
+        ptw_out.weighted_energy,
+        exu_out.weighted_energy
+    );
+
+    // Default Scalar mode remains 100% backwards-compatible (admits uncore points and returns 0 for perf).
+    let mut scalar = FeedbackState::new(&FeedbackSelection::All);
+    assert_eq!(scalar.record(None, Some(&uncore), Some(&BTreeMap::from([("core.rob.flush_num".into(), 4)]))), 3);
+    assert!(scalar.snapshot().get("vector_uarch").is_none());
+}
+
+#[test]
+fn fcov_isa_mode_rewards_unseen_combinatorial_signatures_even_when_1d_buckets_saturate() {
+    let id = ClassIdentity {
+        scenario_config_id: "scen".into(),
+        clause_id: "zLOAD".into(),
+        path_signature: 42,
+        guard_vector: "101".into(),
+    };
+    let f1 = Feature {
+        identity: id.clone(),
+        buckets: ["pre.x1:zero".into(), "access:aligned".into()].into_iter().collect(),
+        potential: 16,
+    };
+    let f2 = Feature {
+        identity: id.clone(),
+        buckets: ["pre.x1:ones".into(), "access:cross_page".into()].into_iter().collect(),
+        potential: 16,
+    };
+    // f3 recombines already-seen 1-D buckets ("pre.x1:zero" from f1 + "access:cross_page" from f2):
+    // 1-D scalar ModelCoverage treats f3 as 0 novelty, whereas fcov_isa rewards the unseen combination!
+    let f3 = Feature {
+        identity: id,
+        buckets: ["pre.x1:zero".into(), "access:cross_page".into()].into_iter().collect(),
+        potential: 16,
+    };
+
+    let mut scalar = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::Scalar);
+    assert!(scalar.record(Some(&f1), None, None) > 0);
+    assert!(scalar.record(Some(&f2), None, None) > 0);
+    assert_eq!(scalar.record(Some(&f3), None, None), 0);
+
+    let mut fcov = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::FcovIsa);
+    let o1 = fcov.record_observation(Some(&f1), None, None, None);
+    let o2 = fcov.record_observation(Some(&f2), None, None, None);
+    assert!(o1.admission_novelty > 0 && o2.admission_novelty > 0);
+    assert!(fcov.is_model_novel(&f3));
+    let o3 = fcov.record_observation(Some(&f3), None, None, None);
+    // f3 has 1 unseen full signature (1.0) + 1 unseen cross-category pair ("pre.x1:zero", "access:cross_page") (0.25) = 1.25!
+    assert_eq!(o3.admission_novelty, 2);
+    let gain_sum: f64 = o3.vector_gain.iter().sum();
+    assert!((gain_sum - 1.25).abs() < 1e-9, "gain_sum={gain_sum}");
+    // Exact duplicate of f3 produces 0 novelty and 0.0 gain.
+    let o3_dup = fcov.record_observation(Some(&f3), None, None, None);
+    assert_eq!(o3_dup.admission_novelty, 0);
+    assert_eq!(fcov.snapshot()["fcov_isa"]["unique_signatures"], 3);
+}
