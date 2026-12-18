@@ -124,6 +124,8 @@ impl PlatformRunner for ChipyardRunner {
     ) -> ExecutionResult {
         let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
         let verilator_cov = self.config.dut.verilator_coverage && request.feedback.enabled("verilator_cov");
+        let always_dump =
+            self.config.dut.verilator_coverage && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
         spike::execute_pair(
             &self.config,
             sample,
@@ -135,6 +137,7 @@ impl PlatformRunner for ChipyardRunner {
             Backend::TsiSpike { hardware_only },
             false,
             || {
+                let directory = directory.canonicalize().map_err(|e| e.to_string())?;
                 let dut_dir = directory.join("chipyard");
                 let spike_dir = directory.join("spike");
                 fs::create_dir(&dut_dir).and_then(|_| fs::create_dir(&spike_dir)).map_err(|e| e.to_string())?;
@@ -148,10 +151,10 @@ impl PlatformRunner for ChipyardRunner {
                     .arg(format!("+loadmem={}", elf.display()))
                     .arg("+permissive-off")
                     .arg(&elf);
-                let coverage_file = if verilator_cov {
+                let coverage_file = if verilator_cov || always_dump {
                     let path = dut_dir.join("coverage.dat");
                     dut.env("ISLA_COVERAGE_FILE", &path);
-                    Some(path)
+                    verilator_cov.then_some(path)
                 } else {
                     dut.env_remove("ISLA_COVERAGE_FILE");
                     None
