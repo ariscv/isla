@@ -510,7 +510,7 @@ pub(super) fn expired_bool_proof() -> Option<SmtError> {
 
 // 只在当前线程的分区试探内生效。整式仍使用原截止时间。
 #[cfg(has_bitwuzla)]
-pub(super) struct ProbeBudget;
+pub(super) struct ProbeBudget(Option<QueryDeadline>);
 
 #[cfg(has_bitwuzla)]
 impl ProbeBudget {
@@ -520,8 +520,16 @@ impl ProbeBudget {
     }
 
     pub(super) fn half_remaining() -> Self {
-        assert!(PROBE_DEADLINE.replace(Self::deadline(Instant::now())).is_none());
-        Self
+        let outer = PROBE_DEADLINE.get();
+        let mut budget = Self::deadline(Instant::now());
+        if outer.is_some_and(|limit| budget.is_none_or(|b| limit.until < b.until)) {
+            budget = outer;
+        }
+        Self(PROBE_DEADLINE.replace(budget))
+    }
+
+    pub(super) fn until(deadline: QueryDeadline) -> Self {
+        Self(PROBE_DEADLINE.replace(Some(deadline)))
     }
 
     #[cfg(test)]
@@ -547,7 +555,7 @@ impl ProbeBudget {
 #[cfg(has_bitwuzla)]
 impl Drop for ProbeBudget {
     fn drop(&mut self) {
-        PROBE_DEADLINE.set(None);
+        PROBE_DEADLINE.set(self.0);
     }
 }
 

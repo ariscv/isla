@@ -9,7 +9,6 @@ pub(super) unsafe fn preprocess<'ctx>(
     fragment: &SatLoweringFragment<'_>,
     terms: &[Z3_ast],
 ) -> Result<Option<Ast<'ctx>>, SmtError> {
-    let z3 = ctx.z3_ctx;
     if !continue_probe()? {
         return Ok(None);
     }
@@ -17,19 +16,30 @@ pub(super) unsafe fn preprocess<'ctx>(
     if !continue_probe()? {
         return Ok(None);
     }
+    let steps = sat_lowering_tactic_names(SMT_CONFIG.get().unwrap().backend)
+        .into_iter()
+        .take_while(|&name| name != c"bvarray2uf");
+    apply_steps(ctx, fragment, terms, narrowed.as_deref(), steps)
+}
+
+pub(super) unsafe fn apply_steps<'ctx>(
+    ctx: &'ctx Context,
+    fragment: &SatLoweringFragment<'_>,
+    terms: &[Z3_ast],
+    narrowed: Option<&[Ast<'ctx>]>,
+    steps: impl IntoIterator<Item = &'static CStr>,
+) -> Result<Option<Ast<'ctx>>, SmtError> {
+    let z3 = ctx.z3_ctx;
     let goal = sat::Goal::retain(z3, Z3_mk_goal(z3, false, false, false));
     for (i, &term) in terms.iter().enumerate() {
         if !continue_probe()? {
             return Ok(None);
         }
-        Z3_goal_assert(z3, goal.1, narrowed.as_ref().map_or(term, |v| v[i].z3_ast));
+        Z3_goal_assert(z3, goal.1, narrowed.map_or(term, |v| v[i].z3_ast));
     }
     if !continue_probe()? {
         return Ok(None);
     }
-    let steps = sat_lowering_tactic_names(SMT_CONFIG.get().unwrap().backend)
-        .into_iter()
-        .take_while(|&name| name != c"bvarray2uf");
     let tactic = sat_pipeline(z3, fragment.ackermann_pairs, steps);
     let Some(result) = z3_timeout::preprocess(ctx, terms, || sat::Applied::apply(z3, tactic.1, goal.1))? else {
         return Ok(None);
@@ -119,7 +129,7 @@ pub(super) unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Option<Vec<No
 }
 
 // 从给定的根反向标记可见符号，再向上计算哪些表达式只使用了这些符号。
-fn reachable(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Result<Vec<bool>, SmtError> {
+pub(super) fn reachable(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Result<Vec<bool>, SmtError> {
     let mut flags = vec![false; nodes.len()];
     for root in roots {
         flags[root] = true;
@@ -137,7 +147,7 @@ fn reachable(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Result<Vec<b
     Ok(flags)
 }
 
-fn supported(nodes: &[Node], mut flags: Vec<bool>, free: u32) -> Result<Vec<bool>, SmtError> {
+pub(super) fn supported(nodes: &[Node], mut flags: Vec<bool>, free: u32) -> Result<Vec<bool>, SmtError> {
     for (i, node) in nodes.iter().enumerate() {
         if stopping() {
             return Err(SmtError::ProgramStopped);

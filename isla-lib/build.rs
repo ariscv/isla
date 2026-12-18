@@ -218,7 +218,7 @@ int main(void) {{
         header.to_str().expect("Bitwuzla 头文件路径必须是 UTF-8")
     );
     for (prefix, names) in [
-        ("BITWUZLA_", "SAT UNSAT UNKNOWN OPT_SEED OPT_PRODUCE_MODELS"),
+        ("BITWUZLA_", "SAT UNSAT UNKNOWN OPT_SEED OPT_PRODUCE_MODELS OPT_ABSTRACTION"),
         (
             "BITWUZLA_KIND_",
             "AND OR XOR NOT IMPLIES IFF EQUAL DISTINCT ITE APPLY ARRAY_SELECT ARRAY_STORE CONST_ARRAY
