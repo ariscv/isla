@@ -41,6 +41,24 @@ pub struct Mutation {
     pub changes: Vec<Value>,
 }
 
+/// 模型无关的跨路径/守卫翻转目标约束。
+#[derive(Clone, Debug)]
+pub enum GuardTarget<'a> {
+    /// 精确命中指定守卫位串（长度等于路径守卫数）。
+    Exact(&'a str),
+    /// 在距离参考守卫位串 Hamming 距离 `min_dist..=max_dist` 的可满足子路径上合成。
+    /// 若 `only_unvisited` 为真，仅搜索不在 `avoid` 中的新守卫向量。
+    HammingRange { reference: &'a str, min_dist: usize, max_dist: usize, avoid: &'a [String], only_unvisited: bool },
+    /// 命中该路径上任意可满足守卫向量，优先未访问守卫向量。
+    Any { avoid: &'a [String] },
+}
+
+pub struct CrossPathMutation {
+    pub sample: Sample,
+    pub changes: Vec<Value>,
+    pub guard_vector: String,
+}
+
 /// 增量阻断历史中的符号只在创建变异器的求解器实例中有效。
 pub struct PathMutator<B: BV> {
     pub profile: MutationProfile,
@@ -49,10 +67,14 @@ pub struct PathMutator<B: BV> {
     solver_identity: Arc<()>,
     fields: Vec<Field>,
     guards: Vec<Exp<Sym>>,
+    guard_syms: Option<Vec<Sym>>,
+    guard_class_syms: HashMap<String, Sym>,
     guard_atoms: Vec<Atoms>,
     constraints: Vec<Atoms>,
+    constrained_atoms: Atoms,
     fields_by_name: Vec<Vec<usize>>,
     history: BTreeMap<String, History>,
+    exhausted_targets: HashSet<String>,
     records: Vec<super::super::RegionMergeRecord<B>>,
     order: Vec<usize>,
 }
@@ -262,7 +284,9 @@ impl<B: BV> PathMutator<B> {
                 }
             }
         }
-        let constraints = assertions.iter().map(|e| support.collect(e, None)).filter(|s| !s.is_empty()).collect();
+        let constraints: Vec<Atoms> =
+            assertions.iter().map(|e| support.collect(e, None)).filter(|s| !s.is_empty()).collect();
+        let constrained_atoms: Atoms = constraints.iter().chain(&guard_atoms).flatten().copied().collect();
         let mut values = Vec::new();
         fn leaves<B: BV>(
             name: String,
@@ -382,12 +406,20 @@ impl<B: BV> PathMutator<B> {
             fields_by_name: fields_by_name.into_values().collect(),
             fields,
             guards,
+            guard_syms: None,
+            guard_class_syms: HashMap::new(),
             guard_atoms,
             constraints,
+            constrained_atoms,
             history: BTreeMap::new(),
+            exhausted_targets: HashSet::new(),
             records: records.to_vec(),
             order,
         }
+    }
+
+    pub fn num_guards(&self) -> usize {
+        self.guards.len()
     }
 
     pub fn generate(
@@ -788,6 +820,811 @@ impl<B: BV> PathMutator<B> {
             return Ok(Some(Mutation { sample, changes }));
         }
         Ok(None)
+    }
+
+    pub fn generate_cross_path(
+        &mut self,
+        path: &SamplePath<B>,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        parent: &Sample,
+        target: GuardTarget<'_>,
+        random: &mut impl FnMut() -> u64,
+    ) -> Result<Option<CrossPathMutation>, ExecError> {
+        QUERY_PROFILE.with(|p| *p.borrow_mut() = MutationProfile::default());
+        let started = Instant::now();
+        let result = match self.generate_cross_path_inner(path, solver, shared, parent, target, random) {
+            Ok(v) => Ok(v),
+            Err(ExecError::Unproven(_) | ExecError::Smt(crate::error::SmtError::Z3Timeout(_))) => Ok(None),
+            Err(e) => Err(e),
+        };
+        self.profile = QUERY_PROFILE.with(|p| p.borrow().clone());
+        self.profile.total_seconds = started.elapsed().as_secs_f64();
+        result
+    }
+
+    fn ensure_guard_syms(&mut self, solver: &mut Solver<B>) -> &[Sym] {
+        if self.guard_syms.is_none() {
+            let syms = self.guards.iter().map(|g| solver.define_const(g.clone(), SourceLoc::unknown())).collect();
+            self.guard_syms = Some(syms);
+        }
+        self.guard_syms.as_deref().unwrap()
+    }
+
+    fn guard_class_sym(&mut self, solver: &mut Solver<B>, gv: &str) -> Sym {
+        if let Some(&sym) = self.guard_class_syms.get(gv) {
+            return sym;
+        }
+        if let Some(h) = self.history.get(gv) {
+            // Note: `h.remaining` accumulates blocking clauses, so keep pure class sym separate.
+            let _ = h;
+        }
+        let guard_syms = self.ensure_guard_syms(solver);
+        assert_eq!(gv.len(), guard_syms.len(), "目标守卫长度与路径不同");
+        let class = conjunction(guard_syms.iter().zip(gv.bytes()).map(|(&gsym, bit)| match bit {
+            b'1' => Exp::Var(gsym),
+            b'0' => Exp::Not(Box::new(Exp::Var(gsym))),
+            _ => panic!("目标守卫只能取 0 或 1"),
+        }));
+        let sym = solver.define_const(class, SourceLoc::unknown());
+        self.guard_class_syms.insert(gv.to_owned(), sym);
+        sym
+    }
+
+    fn exclude_guard_vectors(&mut self, solver: &mut Solver<B>, vectors: &[String]) -> Exp<Sym> {
+        let num_guards = self.guards.len();
+        let mut negs = Vec::with_capacity(vectors.len());
+        for gv in vectors {
+            if gv.len() == num_guards {
+                let sym = self.guard_class_sym(solver, gv);
+                negs.push(Exp::Not(Box::new(Exp::Var(sym))));
+            }
+        }
+        conjunction(negs)
+    }
+
+    fn hamming_distance_exp(&mut self, solver: &mut Solver<B>, reference: &str) -> Exp<Sym> {
+        let guard_syms = self.ensure_guard_syms(solver);
+        assert_eq!(reference.len(), guard_syms.len(), "参考守卫长度与路径不同");
+        let mut terms: Vec<Exp<Sym>> = guard_syms
+            .iter()
+            .zip(reference.bytes())
+            .map(|(&gsym, bit)| {
+                let diff = match bit {
+                    b'1' => Exp::Not(Box::new(Exp::Var(gsym))),
+                    b'0' => Exp::Var(gsym),
+                    _ => panic!("参考守卫只能取 0 或 1"),
+                };
+                Exp::Ite(Box::new(diff), Box::new(bits64(1, 16)), Box::new(bits64(0, 16)))
+            })
+            .collect();
+        if terms.is_empty() {
+            return bits64(0, 16);
+        }
+        while terms.len() > 1 {
+            let mut next = Vec::with_capacity(terms.len().div_ceil(2));
+            let mut iter = terms.into_iter();
+            while let Some(left) = iter.next() {
+                if let Some(right) = iter.next() {
+                    next.push(Exp::Bvadd(Box::new(left), Box::new(right)));
+                } else {
+                    next.push(left);
+                }
+            }
+            terms = next;
+        }
+        terms.pop().unwrap()
+    }
+
+    /// 针对超大合并路径（`num_guards > 24`，例如 1500+ 守卫的 CSR 合并路径），提取父轨迹上
+    /// 真实到达的活跃守卫及根层/近邻前沿守卫坐标，避免构造千位级 `Bvadd` 位爆破加法树。
+    fn frontier_guard_indices(&self, reference: &str) -> Vec<usize> {
+        let mut pos_by_record_id = HashMap::with_capacity(self.order.len());
+        for (pos, &rec_idx) in self.order.iter().enumerate() {
+            pos_by_record_id.insert(self.records[rec_idx].record_id, pos);
+        }
+        let ref_bytes = reference.as_bytes();
+        let mut frontier = Vec::new();
+        for (pos, &rec_idx) in self.order.iter().enumerate() {
+            let rec = &self.records[rec_idx];
+            let is_one = ref_bytes[pos] == b'1';
+            let is_root = rec.parent_record.is_none();
+            let parent_active = rec
+                .parent_record
+                .and_then(|pid| pos_by_record_id.get(&pid).copied())
+                .is_some_and(|ppos| ref_bytes[ppos] == b'1');
+            if is_one || is_root || parent_active {
+                frontier.push(pos);
+            }
+        }
+        if frontier.is_empty() {
+            (0..self.guards.len()).collect()
+        } else {
+            frontier
+        }
+    }
+
+    fn ensure_history_remaining(&mut self, solver: &mut Solver<B>, gv: &str) -> Sym {
+        if let Some(h) = self.history.get(gv) {
+            return h.remaining;
+        }
+        let class_sym = self.guard_class_sym(solver, gv);
+        let remaining = solver.define_const(Exp::Var(class_sym), SourceLoc::unknown());
+        let unseen = vec![None; self.fields.len()];
+        self.history.insert(gv.to_owned(), History { remaining, unseen });
+        remaining
+    }
+
+    fn resolve_guard_target(
+        &mut self,
+        solver: &mut Solver<B>,
+        target: GuardTarget<'_>,
+        random: &mut impl FnMut() -> u64,
+    ) -> Result<Option<(String, Sym)>, ExecError> {
+        let num_guards = self.guards.len();
+        match target {
+            GuardTarget::Exact(gv) => {
+                if gv.len() != num_guards || self.exhausted_targets.contains(gv) {
+                    return Ok(None);
+                }
+                let rem = self.ensure_history_remaining(solver, gv);
+                if query(solver, &Exp::Var(rem))? {
+                    Ok(Some((gv.to_owned(), rem)))
+                } else {
+                    self.exhausted_targets.insert(gv.to_owned());
+                    Ok(None)
+                }
+            }
+            GuardTarget::HammingRange { reference, min_dist, max_dist, avoid, only_unvisited } => {
+                if num_guards == 0
+                    || reference.len() != num_guards
+                    || min_dist == 0
+                    || min_dist > num_guards
+                    || min_dist > max_dist
+                {
+                    return Ok(None);
+                }
+                let not_avoid = self.exclude_guard_vectors(solver, avoid);
+                if num_guards <= 24 {
+                    let max_d = max_dist.min(num_guards);
+                    let hamming = self.hamming_distance_exp(solver, reference);
+                    let exact_min = Exp::Eq(Box::new(hamming.clone()), Box::new(bits64(min_dist as u64, 16)));
+                    let in_range = conjunction([
+                        Exp::Bvuge(Box::new(hamming.clone()), Box::new(bits64(min_dist as u64, 16))),
+                        Exp::Bvule(Box::new(hamming), Box::new(bits64(max_d as u64, 16))),
+                    ]);
+                    for _ in 0..4 {
+                        let exhausted_vec: Vec<String> = self.exhausted_targets.iter().cloned().collect();
+                        let not_exhausted = self.exclude_guard_vectors(solver, &exhausted_vec);
+                        let guard_syms = self.ensure_guard_syms(solver);
+                        let k = (random() as usize) % num_guards;
+                        let diff_k = if reference.as_bytes()[k] == b'1' {
+                            Exp::Not(Box::new(Exp::Var(guard_syms[k])))
+                        } else {
+                            Exp::Var(guard_syms[k])
+                        };
+                        let mut trials = vec![
+                            conjunction([exact_min.clone(), diff_k.clone(), not_avoid.clone(), not_exhausted.clone()]),
+                            conjunction([in_range.clone(), not_avoid.clone(), not_exhausted.clone()]),
+                        ];
+                        if !only_unvisited {
+                            trials.push(conjunction([in_range.clone(), diff_k, not_exhausted.clone()]));
+                            trials.push(conjunction([in_range.clone(), not_exhausted]));
+                        }
+                        let mut found_sat = false;
+                        for trial in &trials {
+                            if matches!(trial, Exp::Bool(false)) {
+                                continue;
+                            }
+                            if query(solver, trial)? {
+                                found_sat = true;
+                                break;
+                            }
+                        }
+                        if !found_sat {
+                            return Ok(None);
+                        }
+                        let gv: String = {
+                            let mut model = Model::new(solver);
+                            model.set_complete_model(true);
+                            model_guards(&mut model, &self.records, &self.order)?
+                                .values
+                                .into_iter()
+                                .map(|b| if b { '1' } else { '0' })
+                                .collect()
+                        };
+                        let rem = self.ensure_history_remaining(solver, &gv);
+                        if query(solver, &Exp::Var(rem))? {
+                            return Ok(Some((gv, rem)));
+                        }
+                        self.exhausted_targets.insert(gv);
+                    }
+                    Ok(None)
+                } else {
+                    // 超大守卫路径（>24 守卫）：使用纯布尔前沿坐标翻转，零 `Bvadd` 位爆破开销。
+                    let frontier = self.frontier_guard_indices(reference);
+                    let ref_class_sym = self.guard_class_sym(solver, reference);
+                    let not_ref = Exp::Not(Box::new(Exp::Var(ref_class_sym)));
+                    for _ in 0..4 {
+                        let exhausted_vec: Vec<String> = self.exhausted_targets.iter().cloned().collect();
+                        let not_exhausted = self.exclude_guard_vectors(solver, &exhausted_vec);
+                        let guard_syms = self.ensure_guard_syms(solver).to_vec();
+                        let diff_at = |idx: usize| -> Exp<Sym> {
+                            if reference.as_bytes()[idx] == b'1' {
+                                Exp::Not(Box::new(Exp::Var(guard_syms[idx])))
+                            } else {
+                                Exp::Var(guard_syms[idx])
+                            }
+                        };
+                        let pick1 = frontier[(random() as usize) % frontier.len()];
+                        let pick2 = frontier[(random() as usize) % frontier.len()];
+                        let flip_pref = if min_dist >= 3 {
+                            // Far: 强制离开当前活跃 1-守卫簇并翻转远程根/随机守卫
+                            let active_ones: Vec<Exp<Sym>> = reference
+                                .bytes()
+                                .enumerate()
+                                .filter(|&(_, b)| b == b'1')
+                                .take(16)
+                                .map(|(idx, _)| Exp::Var(guard_syms[idx]))
+                                .collect();
+                            if active_ones.is_empty() {
+                                diff_at((random() as usize) % num_guards)
+                            } else {
+                                conjunction([
+                                    Exp::Not(Box::new(conjunction(active_ones))),
+                                    Exp::Or(
+                                        Box::new(diff_at(pick1)),
+                                        Box::new(diff_at((random() as usize) % num_guards)),
+                                    ),
+                                ])
+                            }
+                        } else {
+                            // Near: 优先翻转父轨迹前沿上的 1 个活跃/邻近守卫，同时保持其余大部分活跃 1-守卫
+                            Exp::Or(Box::new(diff_at(pick1)), Box::new(diff_at(pick2)))
+                        };
+                        let mut trials = vec![
+                            conjunction([flip_pref.clone(), not_ref.clone(), not_avoid.clone(), not_exhausted.clone()]),
+                            conjunction([not_ref.clone(), not_avoid.clone(), not_exhausted.clone()]),
+                        ];
+                        if !only_unvisited {
+                            trials.push(conjunction([flip_pref, not_ref.clone(), not_exhausted.clone()]));
+                            trials.push(conjunction([not_ref.clone(), not_exhausted]));
+                        }
+                        let mut found_sat = false;
+                        for trial in &trials {
+                            if matches!(trial, Exp::Bool(false)) {
+                                continue;
+                            }
+                            if query(solver, trial)? {
+                                found_sat = true;
+                                break;
+                            }
+                        }
+                        if !found_sat {
+                            return Ok(None);
+                        }
+                        let gv: String = {
+                            let mut model = Model::new(solver);
+                            model.set_complete_model(true);
+                            model_guards(&mut model, &self.records, &self.order)?
+                                .values
+                                .into_iter()
+                                .map(|b| if b { '1' } else { '0' })
+                                .collect()
+                        };
+                        let rem = self.ensure_history_remaining(solver, &gv);
+                        if query(solver, &Exp::Var(rem))? {
+                            return Ok(Some((gv, rem)));
+                        }
+                        self.exhausted_targets.insert(gv);
+                    }
+                    Ok(None)
+                }
+            }
+            GuardTarget::Any { avoid } => {
+                if num_guards == 0 {
+                    if self.exhausted_targets.contains("") {
+                        return Ok(None);
+                    }
+                    let rem = self.ensure_history_remaining(solver, "");
+                    return if query(solver, &Exp::Var(rem))? {
+                        Ok(Some((String::new(), rem)))
+                    } else {
+                        self.exhausted_targets.insert(String::new());
+                        Ok(None)
+                    };
+                }
+                let not_avoid = self.exclude_guard_vectors(solver, avoid);
+                for _ in 0..4 {
+                    let exhausted_vec: Vec<String> = self.exhausted_targets.iter().cloned().collect();
+                    let not_exhausted = self.exclude_guard_vectors(solver, &exhausted_vec);
+                    let guard_syms = self.ensure_guard_syms(solver);
+                    let k = (random() as usize) % num_guards;
+                    let gsym_k = guard_syms[k];
+                    let polarity =
+                        if random() & 1 != 0 { Exp::Var(gsym_k) } else { Exp::Not(Box::new(Exp::Var(gsym_k))) };
+                    let trials = [
+                        conjunction([polarity.clone(), not_avoid.clone(), not_exhausted.clone()]),
+                        conjunction([not_avoid.clone(), not_exhausted.clone()]),
+                        conjunction([polarity, not_exhausted.clone()]),
+                        not_exhausted,
+                    ];
+                    let mut found_sat = false;
+                    for trial in &trials {
+                        if matches!(trial, Exp::Bool(false)) {
+                            continue;
+                        }
+                        if query(solver, trial)? {
+                            found_sat = true;
+                            break;
+                        }
+                    }
+                    if !found_sat {
+                        return Ok(None);
+                    }
+                    let gv: String = {
+                        let mut model = Model::new(solver);
+                        model.set_complete_model(true);
+                        model_guards(&mut model, &self.records, &self.order)?
+                            .values
+                            .into_iter()
+                            .map(|b| if b { '1' } else { '0' })
+                            .collect()
+                    };
+                    let rem = self.ensure_history_remaining(solver, &gv);
+                    if query(solver, &Exp::Var(rem))? {
+                        return Ok(Some((gv, rem)));
+                    }
+                    self.exhausted_targets.insert(gv);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn extract_parent_preferences(
+        &self,
+        path: &SamplePath<B>,
+        shared: &SharedState<B>,
+        parent: &Sample,
+    ) -> Vec<Option<Exp<Sym>>> {
+        fn leaf_json_to_exp<B: BV>(ty: &Ty, json_val: &Value, shared: &SharedState<B>) -> Option<Exp<Sym>> {
+            match ty {
+                Ty::BitVec(w) => {
+                    let bits_str = json_val.get("bits")?.as_str()?;
+                    if bits_str.len() != *w as usize || *w == 0 {
+                        return None;
+                    }
+                    let bv = crate::bitvector::bit_vector_from_str(&format!("#b{bits_str}"))?;
+                    Some(Exp::Bits(bv))
+                }
+                Ty::Bool => Some(Exp::Bool(json_val.get("bool")?.as_bool()?)),
+                Ty::Enum(enum_id) => {
+                    let member_str = json_val.get("enum")?.as_str()?;
+                    let sym_name = shared.symtab.get(&zencode::encode(member_str))?;
+                    let &(member_idx, _, enum_name) = shared.type_info.enum_members.get(&sym_name)?;
+                    (enum_id.to_name() == enum_name)
+                        .then_some(Exp::Enum(crate::smt::EnumMember { enum_id: *enum_id, member: member_idx }))
+                }
+                _ => None,
+            }
+        }
+
+        fn collect_leaves<B: BV>(
+            value: &Val<B>,
+            parent_json: Option<&Value>,
+            shared: &SharedState<B>,
+            fields: &[Field],
+            out: &mut Vec<Option<Exp<Sym>>>,
+        ) {
+            match value {
+                Val::Struct(struct_fields) => {
+                    let mut sorted = struct_fields.iter().collect::<Vec<_>>();
+                    sorted.sort_by_key(|(n, _)| **n);
+                    let obj = parent_json.and_then(|v| v.get("struct")).and_then(Value::as_object);
+                    for (field_name, field_val) in sorted {
+                        let decoded = zencode::decode(shared.symtab.to_str(*field_name));
+                        collect_leaves(field_val, obj.and_then(|o| o.get(&decoded)), shared, fields, out);
+                    }
+                }
+                Val::Ctor(n, inner) => {
+                    let decoded = zencode::decode(shared.symtab.to_str(*n));
+                    let sub = parent_json
+                        .filter(|v| v.get("ctor").and_then(Value::as_str) == Some(decoded.as_str()))
+                        .and_then(|v| v.get("value"));
+                    collect_leaves(inner, sub, shared, fields, out);
+                }
+                Val::SymbolicCtor(_, possibilities) => {
+                    let matched_ctor = parent_json
+                        .and_then(|v| v.get("ctor"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| shared.symtab.get(&zencode::encode(s)))
+                        .filter(|n| possibilities.contains_key(n));
+                    out.push(matched_ctor.map(|n| n.to_smt()));
+                    let mut sorted = possibilities.iter().collect::<Vec<_>>();
+                    sorted.sort_by_key(|(n, _)| **n);
+                    for (ctor, payload) in sorted {
+                        let sub =
+                            (matched_ctor == Some(*ctor)).then(|| parent_json.and_then(|v| v.get("value"))).flatten();
+                        collect_leaves(payload, sub, shared, fields, out);
+                    }
+                }
+                Val::Vector(items) | Val::List(items) => {
+                    let key = if matches!(value, Val::Vector(_)) { "vector" } else { "list" };
+                    let arr = parent_json.and_then(|v| v.get(key)).and_then(Value::as_array);
+                    for (i, item) in items.iter().enumerate() {
+                        collect_leaves(item, arr.and_then(|a| a.get(i)), shared, fields, out);
+                    }
+                }
+                Val::Guarded(_, values) => {
+                    out.push(None);
+                    collect_leaves(&values.0, parent_json, shared, fields, out);
+                    collect_leaves(&values.1, parent_json, shared, fields, out);
+                }
+                _ if !value.symbolic_variables().is_empty() => {
+                    let idx = out.len();
+                    let pref = parent_json.and_then(|j| leaf_json_to_exp(&fields[idx].ty, j, shared));
+                    out.push(pref);
+                }
+                _ => (),
+            }
+        }
+
+        let mut out = Vec::with_capacity(self.fields.len());
+        for (name, value) in &path.pre {
+            if name == "$encoding" {
+                continue;
+            }
+            collect_leaves(value, parent.pre_registers.get(name), shared, &self.fields, &mut out);
+        }
+        let concrete_bytes: Vec<u8> =
+            parent.pre_memory.iter().filter_map(|cell| (cell.bytes == 1).then_some(cell.value)?).collect();
+        let mut byte_cursor = 0usize;
+        for event in &path.memory {
+            if let Event::ReadMem { value, bytes, .. } = event {
+                if !value.symbolic_variables().is_empty() {
+                    let idx = out.len();
+                    let count = *bytes as usize;
+                    let pref = if count > 0
+                        && byte_cursor + count <= concrete_bytes.len()
+                        && self.fields[idx].ty == Ty::BitVec(*bytes * 8)
+                    {
+                        let mut bv = Vec::with_capacity(count * 8);
+                        for &byte in &concrete_bytes[byte_cursor..byte_cursor + count] {
+                            for bit in 0..8 {
+                                bv.push((byte >> bit) & 1 != 0);
+                            }
+                        }
+                        byte_cursor += count;
+                        Some(Exp::Bits(bv))
+                    } else {
+                        None
+                    };
+                    out.push(pref);
+                }
+            }
+        }
+        assert_eq!(out.len(), self.fields.len(), "父样本字段提取数量必须与目标路径字段表一致");
+        out
+    }
+
+    fn generate_cross_path_inner(
+        &mut self,
+        path: &SamplePath<B>,
+        solver: &mut Solver<B>,
+        shared: &SharedState<B>,
+        parent: &Sample,
+        target: GuardTarget<'_>,
+        random: &mut impl FnMut() -> u64,
+    ) -> Result<Option<CrossPathMutation>, ExecError> {
+        assert!(Arc::ptr_eq(&self.solver_identity, solver.identity()), "变异器必须复用创建时的求解器");
+        assert_eq!(solver.transaction_depth(), 0);
+        if matches!(path.terminal, Terminal::ExecutionError { .. }) {
+            return Ok(None);
+        }
+        let parent_started = Instant::now();
+        let parent_prefs = self.extract_parent_preferences(path, shared, parent);
+        QUERY_PROFILE.with(|p| p.borrow_mut().parent_seconds = parent_started.elapsed().as_secs_f64());
+
+        let Some((target_gv, remaining_sym)) = self.resolve_guard_target(solver, target, random)? else {
+            return Ok(None);
+        };
+        let mut condition = Exp::Var(remaining_sym);
+
+        let field_eq_exp = |field: &Field, val: &Exp<Sym>| -> Exp<Sym> {
+            let eq = Exp::Eq(Box::new(field.expression.clone()), Box::new(val.clone()));
+            if matches!(field.active, Exp::Bool(true)) {
+                eq
+            } else {
+                Exp::Or(Box::new(Exp::Not(Box::new(field.active.clone()))), Box::new(eq))
+            }
+        };
+
+        let mut accepted_parent = vec![false; self.fields.len()];
+        let mut unconstrained = Vec::new();
+        let mut non_mutable_constrained = Vec::new();
+        let mut mutable_constrained = Vec::new();
+        for (i, pref) in parent_prefs.iter().enumerate() {
+            if pref.is_none() {
+                continue;
+            }
+            let field = &self.fields[i];
+            if !field.mutable && field.atoms.iter().all(|a| a.is_disjoint(&self.constrained_atoms)) {
+                unconstrained.push(i);
+            } else if !field.mutable {
+                non_mutable_constrained.push(i);
+            } else {
+                mutable_constrained.push(i);
+            }
+        }
+        for i in (1..mutable_constrained.len()).rev() {
+            let j = (random() % (i as u64 + 1)) as usize;
+            mutable_constrained.swap(i, j);
+        }
+
+        if !unconstrained.is_empty() {
+            let trial = conjunction(std::iter::once(condition.clone()).chain(
+                unconstrained.iter().map(|&i| field_eq_exp(&self.fields[i], parent_prefs[i].as_ref().unwrap())),
+            ));
+            if query(solver, &trial)? {
+                condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+                for &i in &unconstrained {
+                    accepted_parent[i] = true;
+                }
+            } else {
+                non_mutable_constrained.extend(unconstrained);
+            }
+        }
+
+        let mut soft_order = non_mutable_constrained;
+        soft_order.extend(mutable_constrained);
+        if !soft_order.is_empty() {
+            let all_trial =
+                conjunction(std::iter::once(condition.clone()).chain(
+                    soft_order.iter().map(|&i| field_eq_exp(&self.fields[i], parent_prefs[i].as_ref().unwrap())),
+                ));
+            if query(solver, &all_trial)? {
+                condition = Exp::Var(solver.define_const(all_trial, SourceLoc::unknown()));
+                for &i in &soft_order {
+                    accepted_parent[i] = true;
+                }
+            } else {
+                fn accept_chunk<B: BV>(
+                    slice: &[usize],
+                    min_granularity: usize,
+                    fields: &[Field],
+                    prefs: &[Option<Exp<Sym>>],
+                    solver: &mut Solver<B>,
+                    condition: &mut Exp<Sym>,
+                    accepted: &mut [bool],
+                    field_eq_exp: &impl Fn(&Field, &Exp<Sym>) -> Exp<Sym>,
+                ) -> Result<(), ExecError> {
+                    if slice.is_empty() {
+                        return Ok(());
+                    }
+                    let trial = conjunction(
+                        std::iter::once(condition.clone())
+                            .chain(slice.iter().map(|&i| field_eq_exp(&fields[i], prefs[i].as_ref().unwrap()))),
+                    );
+                    if query(solver, &trial)? {
+                        *condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+                        for &i in slice {
+                            accepted[i] = true;
+                        }
+                        return Ok(());
+                    }
+                    if slice.len() <= min_granularity {
+                        return Ok(());
+                    }
+                    let (left, right) = slice.split_at(slice.len() / 2);
+                    accept_chunk(left, min_granularity, fields, prefs, solver, condition, accepted, field_eq_exp)?;
+                    accept_chunk(right, min_granularity, fields, prefs, solver, condition, accepted, field_eq_exp)
+                }
+                let min_granularity = if soft_order.len() <= 24 { 1 } else { 2 };
+                let chunk_size = if soft_order.len() <= 24 { 8 } else { 16 };
+                for chunk in soft_order.chunks(chunk_size) {
+                    accept_chunk(
+                        chunk,
+                        min_granularity,
+                        &self.fields,
+                        &parent_prefs,
+                        solver,
+                        &mut condition,
+                        &mut accepted_parent,
+                        &field_eq_exp,
+                    )?;
+                }
+            }
+        }
+
+        assert!(query(solver, &condition)?, "软父态松弛必须保持可满足性");
+        let (baseline_values, baseline_active) = {
+            let mut model = Model::new(solver);
+            model.set_complete_model(true);
+            let values = self
+                .fields
+                .iter()
+                .map(|f| model.get_exp(&f.expression).map(|v| v.unwrap_exp()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let active = self
+                .fields
+                .iter()
+                .map(|f| model.get_exp(&f.active).map(|v| matches!(v.unwrap_exp(), Exp::Bool(true))))
+                .collect::<Result<Vec<_>, _>>()?;
+            (values, active)
+        };
+
+        let passive_unfixed: Vec<Exp<Sym>> = self
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|&(i, f)| !accepted_parent[i] && !f.mutable && baseline_active[i])
+            .map(|(i, f)| field_eq_exp(f, &baseline_values[i]))
+            .collect();
+        if !passive_unfixed.is_empty() {
+            let trial = conjunction(std::iter::once(condition.clone()).chain(passive_unfixed));
+            if query(solver, &trial)? {
+                condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+            }
+        }
+
+        // 对至多 2 个随机选中的开放可变字段施加轻量结构化/单字节多样化偏好（上限 4 次 SAT 试探），
+        // 避免对耦合的 64 位页表项/浮点操作数逐 8-bit 分桶反解造成数十次退化求解查询。
+        let mut open_mutable: Vec<usize> = self
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|&(i, f)| !accepted_parent[i] && f.mutable && baseline_active[i])
+            .map(|(i, _)| i)
+            .collect();
+        for idx in (1..open_mutable.len()).rev() {
+            let j = (random() % (idx as u64 + 1)) as usize;
+            open_mutable.swap(idx, j);
+        }
+        for &i in open_mutable.iter().take(2) {
+            let field = &self.fields[i];
+            match field.ty {
+                Ty::BitVec(width) if width > 0 => {
+                    #[allow(unused_mut)]
+                    let mut diversified = false;
+                    #[cfg(feature = "fuzz-structured-mut")]
+                    {
+                        #[cfg(feature = "fuzz-ablation")]
+                        let enable_structured = self.structured_bitvec;
+                        #[cfg(not(feature = "fuzz-ablation"))]
+                        let enable_structured = true;
+                        if enable_structured {
+                            if let Some(preferred_exp) = structured_bitvec_preference(
+                                width,
+                                i,
+                                &self.fields,
+                                &baseline_values,
+                                &baseline_active,
+                                random,
+                            ) {
+                                let trial = conjunction([
+                                    condition.clone(),
+                                    Exp::Eq(Box::new(field.expression.clone()), Box::new(preferred_exp)),
+                                ]);
+                                if query(solver, &trial)? {
+                                    condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+                                    diversified = true;
+                                }
+                            }
+                        }
+                    }
+                    if !diversified {
+                        let num_buckets = width.div_ceil(8);
+                        let bucket_idx = (random() as u32) % num_buckets;
+                        let lo = bucket_idx * 8;
+                        let hi = (lo + 8).min(width);
+                        let slice_w = hi - lo;
+                        let pref_val = random() & ((1u64 << slice_w) - 1);
+                        let slice_eq = Exp::Eq(
+                            Box::new(Exp::Extract(hi - 1, lo, Box::new(field.expression.clone()))),
+                            Box::new(bits64(pref_val, slice_w)),
+                        );
+                        let trial = conjunction([condition.clone(), slice_eq]);
+                        if query(solver, &trial)? {
+                            condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+                        }
+                    }
+                }
+                Ty::Bool => {
+                    let preference =
+                        Exp::Eq(Box::new(field.expression.clone()), Box::new(Exp::Bool(random() & 1 != 0)));
+                    let trial = conjunction([condition.clone(), preference]);
+                    if query(solver, &trial)? {
+                        condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+                    }
+                }
+                Ty::Enum(enum_id) => {
+                    let count = shared.type_info.enums[&enum_id.to_name()].len();
+                    if count > 0 {
+                        let pick = (random() as usize) % count;
+                        let value = Exp::Enum(crate::smt::EnumMember { enum_id, member: pick });
+                        let trial = conjunction([
+                            condition.clone(),
+                            Exp::Eq(Box::new(field.expression.clone()), Box::new(value)),
+                        ]);
+                        if query(solver, &trial)? {
+                            condition = Exp::Var(solver.define_const(trial, SourceLoc::unknown()));
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+
+        assert!(query(solver, &condition)?, "取值偏好不得破坏可满足性");
+        let materialize_started = Instant::now();
+        let mut model = Model::new(solver);
+        model.set_complete_model(true);
+        let values = self
+            .fields
+            .iter()
+            .map(|f| model.get_exp(&f.expression).map(|v| v.unwrap_exp()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let active = self
+            .fields
+            .iter()
+            .map(|field| model.get_exp(&field.active).map(|value| matches!(value.unwrap_exp(), Exp::Bool(true))))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut changes = Vec::new();
+        for (i, field) in self.fields.iter().enumerate() {
+            if !active[i] {
+                continue;
+            }
+            match &parent_prefs[i] {
+                Some(prev) if values[i] != *prev => {
+                    changes.push(json!({"field":field.name,"before":format!("{prev:?}"),"after":format!("{:?}",values[i]),"cross_path":true}));
+                }
+                None if field.mutable => {
+                    changes.push(json!({"field":field.name,"before":Value::Null,"after":format!("{:?}",values[i]),"cross_path":true}));
+                }
+                _ => (),
+            }
+        }
+        let mode = if self.records.is_empty() { "fork" } else { "merge" };
+        let sample = path.materialize(&mut model, shared, mode, parent.path_signature, None)?;
+        drop(model);
+        QUERY_PROFILE.with(|p| p.borrow_mut().materialize_seconds = materialize_started.elapsed().as_secs_f64());
+
+        let same = conjunction(self.fields_by_name.iter().filter_map(|fields| {
+            let matches = |current: usize, selected: usize| {
+                let field = &self.fields[current];
+                let inactive = Exp::Not(Box::new(field.active.clone()));
+                if field.ty != self.fields[selected].ty {
+                    return inactive;
+                }
+                Exp::Or(
+                    Box::new(inactive),
+                    Box::new(Exp::Eq(Box::new(field.expression.clone()), Box::new(values[selected].clone()))),
+                )
+            };
+            if let [only] = fields.as_slice() {
+                return self.fields[*only].mutable.then(|| matches(*only, *only));
+            }
+            Some(conjunction(
+                fields
+                    .iter()
+                    .copied()
+                    .filter(|index| active[*index])
+                    .flat_map(|selected| fields.iter().map(move |current| matches(*current, selected))),
+            ))
+        }));
+        let history = self.history.get_mut(&target_gv).expect("目标守卫历史必须已初始化");
+        history.remaining = solver
+            .define_const(conjunction([Exp::Var(history.remaining), Exp::Not(Box::new(same))]), SourceLoc::unknown());
+        for (index, field) in self.fields.iter().enumerate().filter(|(_, field)| field.mutable) {
+            let different = different(field.expression.clone(), values[index].clone());
+            let unseen = match history.unseen[index] {
+                Some(previous) => conjunction([Exp::Var(previous), different]),
+                None => different,
+            };
+            history.unseen[index] = Some(solver.define_const(unseen, SourceLoc::unknown()));
+        }
+        Ok(Some(CrossPathMutation { sample, changes, guard_vector: target_gv }))
     }
 }
 

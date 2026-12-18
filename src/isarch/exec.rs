@@ -3758,6 +3758,8 @@ mod tests {
                 mab_mode: Default::default(),
                 #[cfg(feature = "fuzz-simfuzz")]
                 simfuzz_mode: Default::default(),
+                path_jump_mode: Default::default(),
+                shadow_prob: None,
                 feedback: fuzz::FeedbackSelection::All,
                 max_rounds: None,
                 stop_on_bugs: None,

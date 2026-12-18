@@ -603,6 +603,23 @@ fn isla_main() -> i32 {
         "SimFuzz (DATE'26) 无覆盖相似度引导块级变异：off（默认）、only（纯相似度变异与调度）、hybrid（IsArchFuzz+SimFuzz 协同）",
         "<off|only|hybrid>",
     );
+    opts.optopt(
+        "",
+        "fuzz-path-jump-mode",
+        "主动语义路径跳转模式：off（默认）、near75_far25 或 near75_far25_guided（附加 DAG 稀有度/邻域加权与历史节流）",
+        "<off|near75_far25|near75_far25_guided>",
+    );
+    opts.optflag(
+        "",
+        "fuzz-dag-guided-sched",
+        "开启 Sail-DAG 稀有度/邻域边界加权（FineGrainedFuzz）与局部跳转停滞节流（HScheduler）",
+    );
+    opts.optopt(
+        "",
+        "fuzz-shadow-prob",
+        "投机冲刷阴影算子在具备冲刷槽位父本上的触发概率百分比（0..=100，缺省沿用既有权重）",
+        "<0..100>",
+    );
     opts.optopt("", "fuzz-feedback", "campaign 反馈：all（默认）、none 或以逗号分隔的通道名", "<mode>");
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");

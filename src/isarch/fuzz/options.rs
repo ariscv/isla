@@ -120,6 +120,8 @@ pub struct Options {
     pub mab_mode: super::mab::MabMode,
     #[cfg(feature = "fuzz-simfuzz")]
     pub simfuzz_mode: super::simfuzz::SimFuzzMode,
+    pub path_jump_mode: super::path_jump::PathJumpMode,
+    pub shadow_prob: Option<u8>,
     pub feedback: FeedbackSelection,
     pub max_rounds: Option<usize>,
     pub stop_on_bugs: Option<usize>,
@@ -243,6 +245,27 @@ impl Options {
             simfuzz_mode: match option("fuzz-simfuzz-mode").as_deref() {
                 None => super::simfuzz::SimFuzzMode::Off,
                 Some(value) => value.parse::<super::simfuzz::SimFuzzMode>()?,
+            },
+            path_jump_mode: {
+                let parsed = match option("fuzz-path-jump-mode").as_deref() {
+                    None => super::path_jump::PathJumpMode::Off,
+                    Some(value) => value.parse::<super::path_jump::PathJumpMode>()?,
+                };
+                if matches.opt_defined("fuzz-dag-guided-sched") && matches.opt_present("fuzz-dag-guided-sched") {
+                    super::path_jump::PathJumpMode::Near75Far25Guided
+                } else {
+                    parsed
+                }
+            },
+            shadow_prob: match option("fuzz-shadow-prob") {
+                None => None,
+                Some(value) => {
+                    let pct = value.parse::<u8>().map_err(|_| "--fuzz-shadow-prob 必须在 0 到 100 之间".to_owned())?;
+                    if pct > 100 {
+                        return Err("--fuzz-shadow-prob 必须在 0 到 100 之间".into());
+                    }
+                    Some(pct)
+                }
             },
             feedback: option("fuzz-feedback").map_or(Ok(FeedbackSelection::All), |value| value.parse())?,
             max_rounds: threshold("fuzz-max-rounds")?,

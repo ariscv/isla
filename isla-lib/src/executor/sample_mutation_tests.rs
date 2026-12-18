@@ -765,3 +765,316 @@ fn mutation_prefers_structural_boundary_bitvectors() {
     }
     assert!(saw_boundary, "结构化边界变异应在有限步内命中经典 64 位边界值");
 }
+
+#[test]
+fn cross_path_soft_parent_inheritance_preserves_non_conflicting_state_and_deduplicates() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut shared = SharedState::empty(crate::ir::Symtab::new());
+    let priv_enum = shared.symtab.intern("zPrivilege");
+    let members = ["zUser", "zSupervisor", "zMachine"].map(|n| shared.symtab.intern(n));
+    shared.type_info.enums.insert(priv_enum, members.to_vec());
+    for (index, member) in members.iter().enumerate() {
+        shared.type_info.enum_members.insert(*member, (index, members.len(), priv_enum));
+    }
+    let context = Context::new(Config::new());
+
+    // Parent comes from Path A (opcode == 0x13, align == 0, cur_privilege == Supervisor, satp == 0x8000_0000_0008_0200, base == 0x8000_4000).
+    let mut solver_a = Solver::<B64>::new(&context);
+    let enum_a = solver_a.get_enum(priv_enum, members.len());
+    let opcode_a = solver_a.declare_bitvector(7, SourceLoc::unknown());
+    let align_a = solver_a.declare_bitvector(2, SourceLoc::unknown());
+    let priv_a = solver_a.declare_const(Ty::Enum(enum_a), SourceLoc::unknown());
+    let satp_a = solver_a.declare_bitvector(64, SourceLoc::unknown());
+    let base_a = solver_a.declare_bitvector(64, SourceLoc::unknown());
+    solver_a.assert_eq(Exp::Var(opcode_a), bits64(0x13, 7));
+    solver_a.assert_eq(Exp::Var(align_a), bits64(0, 2));
+    solver_a.assert_eq(Exp::Var(priv_a), Exp::Enum(crate::smt::EnumMember { enum_id: enum_a, member: 1 }));
+    solver_a.assert_eq(Exp::Var(satp_a), bits64(0x8000_0000_0008_0200, 64));
+    solver_a.assert_eq(Exp::Var(base_a), bits64(0x0000_0000_8000_4000, 64));
+    let path_a = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([
+            ("opcode".into(), Val::Symbolic(opcode_a)),
+            ("align".into(), Val::Symbolic(align_a)),
+            ("cur_privilege".into(), Val::Symbolic(priv_a)),
+            ("satp".into(), Val::Symbolic(satp_a)),
+            ("base".into(), Val::Symbolic(base_a)),
+        ]),
+        post: BTreeMap::new(),
+        result: Val::Symbolic(base_a),
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(solver_a.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+    let parent = path_a.materialize(&mut Model::new(&solver_a), &shared, "merge", 101, Some(0)).unwrap();
+
+    // Target Path B requires opcode == 0x03 (conflicts with parent's 0x13!) and align != 0 (conflicts with parent's 0!),
+    // allows cur_privilege != User (compatible with parent's Supervisor!), and leaves satp/base unconstrained or active.
+    // Also includes 1 bit free operand `variant` (2 distinct models per guard value).
+    let mut solver_b = Solver::<B64>::new(&context);
+    let enum_b = solver_b.get_enum(priv_enum, members.len());
+    let opcode_b = solver_b.declare_bitvector(7, SourceLoc::unknown());
+    let align_b = solver_b.declare_bitvector(2, SourceLoc::unknown());
+    let priv_b = solver_b.declare_const(Ty::Enum(enum_b), SourceLoc::unknown());
+    let satp_b = solver_b.declare_bitvector(64, SourceLoc::unknown());
+    let base_b = solver_b.declare_bitvector(64, SourceLoc::unknown());
+    let variant_b = solver_b.declare_bitvector(1, SourceLoc::unknown());
+    solver_b.assert_eq(Exp::Var(opcode_b), bits64(0x03, 7));
+    solver_b.assert_eq(Exp::Var(align_b), bits64(1, 2));
+    solver_b.assert(Exp::Neq(Box::new(Exp::Var(priv_b)), Box::new(Exp::Enum(enum_b.first_member()))));
+    let guard_b = solver_b.define_const(
+        Exp::Eq(Box::new(Exp::Var(priv_b)), Box::new(Exp::Enum(crate::smt::EnumMember { enum_id: enum_b, member: 1 }))),
+        SourceLoc::unknown(),
+    );
+    let records_b = vec![super::tests::judge_record(7, guard_b)];
+    let path_b = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([
+            ("opcode".into(), Val::Symbolic(opcode_b)),
+            ("align".into(), Val::Symbolic(align_b)),
+            ("cur_privilege".into(), Val::Symbolic(priv_b)),
+            ("satp".into(), Val::Symbolic(satp_b)),
+            ("base".into(), Val::Symbolic(base_b)),
+            ("variant".into(), Val::Symbolic(variant_b)),
+        ]),
+        post: BTreeMap::from([("out_variant".into(), Val::Symbolic(variant_b))]),
+        result: Val::Unit,
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+
+    // Confirm `path_b.bind` rejects `parent` (so standard `generate` cannot accept it).
+    let tx = solver_b.start_transaction();
+    assert!(!path_b.bind(&mut solver_b, &shared, &parent).unwrap());
+    solver_b.rollback_transaction(tx);
+
+    let mut mutator_b = mutation::PathMutator::new(&path_b, &solver_b, &records_b);
+    let mut rng_state = 12345u64;
+    let mut next_rand = || {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        rng_state
+    };
+
+    let first = mutator_b
+        .generate_cross_path(
+            &path_b,
+            &mut solver_b,
+            &shared,
+            &parent,
+            mutation::GuardTarget::Exact("1"),
+            &mut next_rand,
+        )
+        .unwrap()
+        .expect("跨路径软父态继承应成功合成目标路径样本");
+    assert_eq!(first.guard_vector, "1");
+    assert_eq!(first.sample.pre_registers["opcode"], json!({"bits": format!("{:07b}", 0x03)}));
+    assert_eq!(first.sample.pre_registers["align"], json!({"bits": "01"}));
+    // Non-conflicting architectural state (Supervisor privilege, satp, base) MUST be preserved!
+    assert_eq!(first.sample.pre_registers["cur_privilege"], parent.pre_registers["cur_privilege"]);
+    assert_eq!(first.sample.pre_registers["satp"], parent.pre_registers["satp"]);
+    assert_eq!(first.sample.pre_registers["base"], parent.pre_registers["base"]);
+    let judged_first =
+        path_b.judge(&mut solver_b, &shared, &first.sample, &records_b, 202, |_, _| Ok(())).unwrap().unwrap();
+    assert_eq!(judged_first.guard_vector, "1");
+
+    // Second call on same ("1") guard vector must produce the other distinct 1-bit `variant` value without duplicating `first`.
+    let second = mutator_b
+        .generate_cross_path(
+            &path_b,
+            &mut solver_b,
+            &shared,
+            &parent,
+            mutation::GuardTarget::Exact("1"),
+            &mut next_rand,
+        )
+        .unwrap()
+        .expect("第二个不同变体样本必须可生成");
+    assert_ne!(second.sample.pre_registers["variant"], first.sample.pre_registers["variant"]);
+    assert_eq!(second.sample.pre_registers["satp"], parent.pre_registers["satp"]);
+
+    // Third call on ("1") has all 2 values of `variant` (only mutable field under guard="1" where priv_b==Supervisor) exhausted!
+    let third = mutator_b
+        .generate_cross_path(
+            &path_b,
+            &mut solver_b,
+            &shared,
+            &parent,
+            mutation::GuardTarget::Exact("1"),
+            &mut next_rand,
+        )
+        .unwrap();
+    assert!(third.is_none());
+    assert_eq!(solver_b.transaction_depth(), 0);
+}
+
+#[test]
+fn cross_path_hamming_range_discovers_unvisited_near_and_far_guard_vectors() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let x = solver.declare_bitvector(4, SourceLoc::unknown());
+    let passive = solver.declare_bitvector(32, SourceLoc::unknown());
+    // Forbid all-ones `1111` so `1111` is infeasible while Hamming 1, 2, and 3 vectors from `0000` are feasible.
+    solver.assert(Exp::Neq(Box::new(Exp::Var(x)), Box::new(bits64(0b1111, 4))));
+    let g0 = solver.define_const(
+        Exp::Eq(Box::new(Exp::Extract(0, 0, Box::new(Exp::Var(x)))), Box::new(bits64(1, 1))),
+        SourceLoc::unknown(),
+    );
+    let g1 = solver.define_const(
+        Exp::Eq(Box::new(Exp::Extract(1, 1, Box::new(Exp::Var(x)))), Box::new(bits64(1, 1))),
+        SourceLoc::unknown(),
+    );
+    let g2 = solver.define_const(
+        Exp::Eq(Box::new(Exp::Extract(2, 2, Box::new(Exp::Var(x)))), Box::new(bits64(1, 1))),
+        SourceLoc::unknown(),
+    );
+    let g3 = solver.define_const(
+        Exp::Eq(Box::new(Exp::Extract(3, 3, Box::new(Exp::Var(x)))), Box::new(bits64(1, 1))),
+        SourceLoc::unknown(),
+    );
+    let records = vec![
+        super::tests::judge_record(0, g0),
+        super::tests::judge_record(1, g1),
+        super::tests::judge_record(2, g2),
+        super::tests::judge_record(3, g3),
+    ];
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("x".into(), Val::Symbolic(x)), ("passive".into(), Val::Symbolic(passive))]),
+        post: BTreeMap::new(),
+        result: Val::Symbolic(x),
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
+    parent.pre_registers.insert("x".into(), json!({"bits": "0000"}));
+    parent.pre_registers.insert("passive".into(), json!({"bits": format!("{:032b}", 0xdead_beefu32)}));
+
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut rng_state = 99u64;
+    let mut next_rand = || {
+        rng_state = rng_state.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+        rng_state
+    };
+
+    // There are C(4,1) + C(4,2) = 4 + 6 = 10 feasible guard vectors at Hamming distance 1..=2 from "0000".
+    let mut discovered_near = vec!["0000".to_owned()];
+    for _ in 0..10 {
+        let m = mutator
+            .generate_cross_path(
+                &path,
+                &mut solver,
+                &shared,
+                &parent,
+                mutation::GuardTarget::HammingRange {
+                    reference: "0000",
+                    min_dist: 1,
+                    max_dist: 2,
+                    avoid: &discovered_near,
+                    only_unvisited: true,
+                },
+                &mut next_rand,
+            )
+            .unwrap()
+            .expect("应持续发现尚未访问的 1..=2 守卫翻转向量");
+        let dist = m.guard_vector.bytes().filter(|&b| b == b'1').count();
+        assert!((1..=2).contains(&dist));
+        assert!(!discovered_near.contains(&m.guard_vector));
+        assert_eq!(m.sample.pre_registers["passive"], parent.pre_registers["passive"]);
+        discovered_near.push(m.guard_vector);
+    }
+    assert_eq!(discovered_near.len(), 11);
+    // Once all 10 Hamming 1..=2 guard vectors are in `avoid`, `only_unvisited: true` must return None.
+    assert!(mutator
+        .generate_cross_path(
+            &path,
+            &mut solver,
+            &shared,
+            &parent,
+            mutation::GuardTarget::HammingRange {
+                reference: "0000",
+                min_dist: 1,
+                max_dist: 2,
+                avoid: &discovered_near,
+                only_unvisited: true,
+            },
+            &mut next_rand,
+        )
+        .unwrap()
+        .is_none());
+
+    // Far jump (`Hamming >= 3` from "0000"): since "1111" (dist 4) is UNSAT, Z3 must discover a feasible dist-3 vector!
+    let far = mutator
+        .generate_cross_path(
+            &path,
+            &mut solver,
+            &shared,
+            &parent,
+            mutation::GuardTarget::HammingRange {
+                reference: "0000",
+                min_dist: 3,
+                max_dist: 4,
+                avoid: &discovered_near,
+                only_unvisited: true,
+            },
+            &mut next_rand,
+        )
+        .unwrap()
+        .expect("Far 守卫翻转应跳过不可满足的 1111 并直接命中距离 3 的可行子树");
+    assert_eq!(far.guard_vector.bytes().filter(|&b| b == b'1').count(), 3);
+    assert_eq!(far.sample.pre_registers["passive"], parent.pre_registers["passive"]);
+
+    // Regression test: an unconstrained guard symbol (whose Z3 partial model would be `ModelVal::Arbitrary`
+    // unless `set_complete_model(true)` is set during `resolve_guard_target`) must never panic.
+    let mut solver2 = Solver::<B64>::new(&context);
+    let free_guard = solver2.declare_const(Ty::Bool, SourceLoc::unknown());
+    let constrained_guard = solver2.declare_const(Ty::Bool, SourceLoc::unknown());
+    let payload2 = solver2.declare_bitvector(8, SourceLoc::unknown());
+    solver2.assert(Exp::Var(constrained_guard));
+    let recs2 = vec![super::tests::judge_record(0, constrained_guard), super::tests::judge_record(1, free_guard)];
+    let path2 = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("payload".into(), Val::Symbolic(payload2))]),
+        post: BTreeMap::new(),
+        result: Val::Symbolic(payload2),
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    let mut mutator2 = mutation::PathMutator::new(&path2, &solver2, &recs2);
+    let any_res = mutator2
+        .generate_cross_path(
+            &path2,
+            &mut solver2,
+            &shared,
+            &parent,
+            mutation::GuardTarget::Any { avoid: &[] },
+            &mut next_rand,
+        )
+        .unwrap()
+        .expect("未受约束的布尔守卫符号在 Any 解析下必须安全完备化而不触发 ModelVal::Arbitrary panic");
+    assert_eq!(any_res.guard_vector.len(), 2);
+    let ham_res = mutator2
+        .generate_cross_path(
+            &path2,
+            &mut solver2,
+            &shared,
+            &parent,
+            mutation::GuardTarget::HammingRange {
+                reference: "10",
+                min_dist: 1,
+                max_dist: 1,
+                avoid: &[],
+                only_unvisited: false,
+            },
+            &mut next_rand,
+        )
+        .unwrap()
+        .expect("未受约束的布尔守卫符号在 HammingRange 解析下必须安全完备化");
+    assert_eq!(ham_res.guard_vector, "11");
+}

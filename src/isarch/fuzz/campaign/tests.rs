@@ -212,6 +212,8 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
+        path_jump_mode: Default::default(),
+        shadow_prob: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -402,6 +404,8 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
+        path_jump_mode: Default::default(),
+        shadow_prob: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::None,
         max_rounds: round_limit.then_some(1),
         stop_on_bugs: None,
@@ -656,6 +660,8 @@ fn test_options(output: &Path) -> Options {
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
+        path_jump_mode: Default::default(),
+        shadow_prob: None,
         feedback: FeedbackSelection::None,
         max_rounds: None,
         stop_on_bugs: None,
@@ -988,6 +994,8 @@ sys.exit(7)
         mab_mode: Default::default(),
         #[cfg(feature = "fuzz-simfuzz")]
         simfuzz_mode: Default::default(),
+        path_jump_mode: Default::default(),
+        shadow_prob: None,
         feedback: crate::isarch::fuzz::FeedbackSelection::All,
         max_rounds: None,
         stop_on_bugs: None,
@@ -1766,12 +1774,8 @@ fn drvfuzz_only_scores_ignore_model_feedback_and_use_parent_credit() {
     e0.children_novel_buckets = 0;
     e1.children_novel_buckets = 4; // DRVFuzz transition credit
 
-    let mut state = Schedule::new(
-        vec![vec![e0], vec![e1]],
-        FeedbackState::new(&FeedbackSelection::All),
-        true,
-        Instant::now(),
-    );
+    let mut state =
+        Schedule::new(vec![vec![e0], vec![e1]], FeedbackState::new(&FeedbackSelection::All), true, Instant::now());
     state.drvfuzz_mode = super::super::drvfuzz::DrvFuzzMode::Only;
     // Mark class 0 as known-bug in findings (which model_semantic would penalize), and verify
     // drvfuzz_only still gives class 0 base=1.0 and class 1 base=1.0*(1+4/8)=1.5 purely from credit.
@@ -1780,4 +1784,301 @@ fn drvfuzz_only_scores_ignore_model_feedback_and_use_parent_credit() {
     let scores = &state.weighted.as_ref().unwrap().scores;
     assert_eq!(scores[0], 1.0);
     assert_eq!(scores[1], 1.5);
+}
+
+#[test]
+fn path_jump_cli_options_parse_and_validate() {
+    use crate::isarch::fuzz::PathJumpMode;
+    assert_eq!("off".parse::<PathJumpMode>().unwrap(), PathJumpMode::Off);
+    assert_eq!("near75_far25".parse::<PathJumpMode>().unwrap(), PathJumpMode::Near75Far25);
+    assert_eq!("NEAR75_FAR25".parse::<PathJumpMode>().unwrap(), PathJumpMode::Near75Far25);
+    assert!("unknown".parse::<PathJumpMode>().is_err());
+
+    let mut opts = getopts::Options::new();
+    for name in [
+        "fuzz-mode",
+        "fuzz-scenario",
+        "fuzz-corpus",
+        "fuzz-inputs",
+        "fuzz-mutations",
+        "fuzz-output",
+        "fuzz-seed",
+        "fuzz-budget",
+        "fuzz-producers",
+        "fuzz-class-limit",
+        "fuzz-control-percent",
+        "fuzz-known-bug-policy",
+        "difftest-known-bugs",
+        "fuzz-path-jump-mode",
+        "fuzz-shadow-prob",
+    ] {
+        opts.optopt("", name, "", "");
+    }
+    for flag in [
+        "fuzz-certify-all",
+        "fuzz-dag-guided-sched",
+        "check-samples",
+        "check-samples-judge",
+        "judge-resident",
+        "judge-resident-out",
+        "judge-resident-fast",
+        "judge-resident-batch-size",
+    ] {
+        opts.optflag("", flag, "");
+    }
+    let base_args = ["--fuzz-mode", "campaign", "--fuzz-scenario", "s", "--fuzz-output", "/tmp/out"];
+    let default_matches = opts.parse(base_args).unwrap();
+    let parsed_default = Options::parse(&default_matches).unwrap();
+    assert_eq!(parsed_default.path_jump_mode, PathJumpMode::Off);
+    assert_eq!(parsed_default.shadow_prob, None);
+
+    let mut args = base_args.to_vec();
+    args.extend(["--fuzz-path-jump-mode", "near75_far25", "--fuzz-shadow-prob", "35"]);
+    let parsed = Options::parse(&opts.parse(args).unwrap()).unwrap();
+    assert_eq!(parsed.path_jump_mode, PathJumpMode::Near75Far25);
+    assert_eq!(parsed.shadow_prob, Some(35));
+
+    let mut guided_args = base_args.to_vec();
+    guided_args.extend(["--fuzz-path-jump-mode", "near75_far25_guided"]);
+    assert_eq!(
+        Options::parse(&opts.parse(guided_args).unwrap()).unwrap().path_jump_mode,
+        PathJumpMode::Near75Far25Guided
+    );
+
+    let mut flag_guided = base_args.to_vec();
+    flag_guided.extend(["--fuzz-path-jump-mode", "near75_far25", "--fuzz-dag-guided-sched"]);
+    assert_eq!(
+        Options::parse(&opts.parse(flag_guided).unwrap()).unwrap().path_jump_mode,
+        PathJumpMode::Near75Far25Guided
+    );
+
+    let mut bad = base_args.to_vec();
+    bad.extend(["--fuzz-shadow-prob", "101"]);
+    assert!(Options::parse(&opts.parse(bad).unwrap()).is_err());
+}
+
+#[test]
+fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_and_75_25_ratio"
+    )) {
+        return;
+    }
+    use crate::isarch::fuzz::PathJumpMode;
+    use isla_lib::{
+        executor::{
+            samples::{fast::FastFacts, ShadowSpec},
+            RegionMergeRecord, RegionRecordOutcome,
+        },
+        ir::{regions::RegionPoint, Name},
+        smt::smtlib::{bits64, Exp},
+    };
+    use std::collections::HashSet;
+
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+
+    let mk_record = |record_id: usize, condition: Sym| RegionMergeRecord::<B64> {
+        record_id,
+        parent_record: None,
+        arm: "root",
+        function: Name::from_u32(0),
+        branch_pc: record_id,
+        join: RegionPoint::Instruction(record_id + 1),
+        condition,
+        source_loc: SourceLoc::unknown(),
+        depth: 0,
+        outcome: RegionRecordOutcome::Merged,
+        value_symbols: Arc::new(HashSet::new()),
+        input_symbols: Arc::new(HashSet::new()),
+        single_arm_reads: Arc::from([]),
+        memory_reads: Arc::from([]),
+    };
+
+    let run_fixture = |mode: PathJumpMode, case_dir: &str| -> (Value, Value, Vec<Value>) {
+        let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit").join(case_dir);
+        let _ = std::fs::remove_dir_all(&output);
+        std::fs::create_dir_all(&output).unwrap();
+
+        let shared = SharedState::empty(Symtab::new());
+        let context = Context::new(Config::new());
+
+        // Build 3 solved ResidentPaths across 2 clauses, with ONLY 1 initial seed on (zLOAD, sig=10, guard="00"):
+        // 1) (zLOAD, sig=10): 2 guards (4 guard classes: "00", "01", "10", "11") + 6-bit operand + 64-bit passive `satp`
+        // 2) (zLOAD, sig=20): unseeded sibling path in same clause (1 guard: "0", "1")
+        // 3) (zSTORE, sig=30): unseeded path in another clause (1 guard: "0", "1")
+        let build_path = |clause: &str, sig: u64, sel: u64, num_guards: usize| -> (ResidentPath<B64>, FastFacts) {
+            let mut solver = Solver::<B64>::new(&context);
+            let selector = solver.declare_bitvector(4, SourceLoc::unknown());
+            let flags = solver.declare_bitvector(2, SourceLoc::unknown());
+            let operand = solver.declare_bitvector(6, SourceLoc::unknown());
+            let satp = solver.declare_bitvector(64, SourceLoc::unknown());
+            solver.assert_eq(Exp::Var(selector), bits64(sel, 4));
+            let mut recs = Vec::new();
+            for b in 0..num_guards {
+                let g = solver.define_const(
+                    Exp::Eq(
+                        Box::new(Exp::Extract(b as u32, b as u32, Box::new(Exp::Var(flags)))),
+                        Box::new(bits64(1, 1)),
+                    ),
+                    SourceLoc::unknown(),
+                );
+                recs.push(mk_record(b, g));
+            }
+            let path = SamplePath {
+                terminal: Default::default(),
+                pre: BTreeMap::from([
+                    ("selector".into(), Val::Symbolic(selector)),
+                    ("flags".into(), Val::Symbolic(flags)),
+                    ("x1".into(), Val::Symbolic(operand)),
+                    ("satp".into(), Val::Symbolic(satp)),
+                    ("PC".into(), Val::Bits(B64::new(0x8000_1000, 64))),
+                ]),
+                post: BTreeMap::from([
+                    ("nextPC".into(), Val::Bits(B64::new(0x8000_1004, 64))),
+                    ("x2".into(), Val::Symbolic(operand)),
+                ]),
+                result: Val::Unit,
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+            };
+            let fact = FastFacts::analyze(&path, &mut solver, &recs).unwrap();
+            let resident = ResidentPath {
+                clause_id: clause.to_owned(),
+                signature: sig,
+                checkpoint: checkpoint(&mut solver),
+                path,
+                records: recs.into(),
+                pure_definitions: Vec::new(),
+            };
+            (resident, fact)
+        };
+
+        let (p1, f1) = build_path("zLOAD", 10, 1, 2);
+        let (p2, f2) = build_path("zLOAD", 20, 2, 1);
+        let (p3, f3) = build_path("zSTORE", 30, 3, 1);
+        let paths = vec![p1, p2, p3];
+        let facts = vec![f1, f2, f3];
+
+        let mut seed = super::super::tests::example_sample();
+        seed.sample_id = 1;
+        seed.clause_id = "zLOAD".into();
+        seed.path_signature = 10;
+        seed.class_id = Some(0);
+        seed.pre_memory.clear();
+        seed.pre_registers = BTreeMap::from([
+            ("selector".into(), json!({"bits": "0001"})),
+            ("flags".into(), json!({"bits": "00"})),
+            ("x1".into(), json!({"bits": "000000"})),
+            ("satp".into(), json!({"bits": format!("{:064b}", 0x8000_0000_0008_0200u64)})),
+            ("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)})),
+        ]);
+        seed.post_registers = BTreeMap::from([
+            ("nextPC".into(), json!({"bits": format!("{:064b}", 0x8000_1004u64)})),
+            ("x2".into(), json!({"bits": "000000"})),
+        ]);
+        seed.shadow = Some(ShadowSpec {
+            topology: "linear_raw".into(),
+            prelude: vec![vec![0x0f, 0x10, 0x00, 0x00]],
+            fallthrough: vec![vec![0x13, 0x05, 0x15, 0x00]],
+            untaken_target: Vec::new(),
+        });
+
+        let seed_identity = ClassIdentity {
+            scenario_config_id: "dag-jump-test".into(),
+            clause_id: "zLOAD".into(),
+            path_signature: 10,
+            guard_vector: "00".into(),
+        };
+        let directory = Directory {
+            entries: BTreeMap::from([(seed.sample_id, seed_identity.clone())]),
+            classes: BTreeMap::from([(seed_identity, (0, seed.sample_id))]),
+        };
+
+        let mut options = test_options(&output);
+        options.scenario = "dag-jump-test".into();
+        options.random_seed = 42;
+        options.budget = Some(60);
+        options.fuzz_producers = Some(1);
+        options.path_jump_mode = mode;
+        options.feedback = FeedbackSelection::None;
+
+        run(
+            &options,
+            (None, false),
+            std::slice::from_ref(&seed),
+            std::slice::from_ref(&seed),
+            &directory,
+            &paths,
+            &facts,
+            &shared,
+            &crate::isarch::target::RV64::default(),
+            &mut NoModel,
+            1,
+            Duration::ZERO,
+        );
+
+        let fb: Value =
+            serde_json::from_reader(std::fs::File::open(output.join("feedback-summary.json")).unwrap()).unwrap();
+        let stats: Value =
+            serde_json::from_reader(std::fs::File::open(output.join("statistics.json")).unwrap()).unwrap();
+        let mutations: Vec<Value> = crate::isarch::fuzz::io::read_lines(&output.join("mutations.jsonl")).collect();
+        (fb, stats, mutations)
+    };
+
+    // Default `Off` stays strictly frozen on the single initial class (zLOAD, sig=10, guard="00").
+    let (fb_off, _stats_off, mutations_off) = run_fixture(PathJumpMode::Off, "path-jump-off");
+    assert_eq!(fb_off["path_jump"]["mode"], "off");
+    assert_eq!(fb_off["path_jump"]["newly_discovered_paths"], 0);
+    assert_eq!(fb_off["path_jump"]["dynamically_admitted_classes"], 0);
+    assert!(mutations_off
+        .iter()
+        .all(|m| m["actual_identity"]["path_signature"] == 10 && m["actual_identity"]["guard_vector"] == "00"));
+
+    // `Near75Far25` unlocks all 3 ResidentPaths, synthesizes unseeded guard vectors ("01", "10", "11"),
+    // dynamically admits them into the live Schedule, preserves parent `satp` + `ShadowSpec`,
+    // and schedules `near_jump` / `far_jump` at ~75% / ~25%!
+    let (fb_on, stats_on, mutations_on) = run_fixture(PathJumpMode::Near75Far25, "path-jump-near75-far25");
+    assert_eq!(fb_on["path_jump"]["mode"], "near75_far25");
+    assert_eq!(fb_on["path_jump"]["total_solved_paths"], 3);
+    assert_eq!(fb_on["path_jump"]["initial_seeded_paths"], 1);
+    assert_eq!(fb_on["path_jump"]["visited_paths_total"], 3);
+    assert_eq!(fb_on["path_jump"]["newly_discovered_paths"], 2);
+    // Total semantic classes across the 3 paths = 4 (on sig=10) + 2 (on sig=20) + 2 (on sig=30) = 8; initial was 1.
+    assert!(
+        fb_on["path_jump"]["dynamically_admitted_classes"].as_u64().unwrap() >= 5,
+        "应动态发现并接纳多个未在初始语料中的守卫类与跨路径类: {fb_on}"
+    );
+    assert!(fb_on["path_jump"]["shadow_inherits"].as_u64().unwrap() > 0);
+
+    let near_count = stats_on["dag-jump-test/near_jump"]["total"].as_u64().unwrap();
+    let far_count = stats_on["dag-jump-test/far_jump"]["total"].as_u64().unwrap();
+    assert_eq!(near_count + far_count, 60);
+    let near_ratio = (near_count as f64) / 60.0;
+    assert!(
+        (0.60..=0.88).contains(&near_ratio),
+        "60 次确定性抽样下 near_jump 占比应围绕 75%（实际 near={near_count}, far={far_count}, ratio={near_ratio:.3}）"
+    );
+    assert!(mutations_on
+        .iter()
+        .any(|m| m["actual_identity"]["clause_id"] == "zSTORE" && m["actual_identity"]["path_signature"] == 30));
+    assert!(mutations_on.iter().any(|m| m["actual_identity"]["path_signature"] == 20));
+    assert!(mutations_on.iter().any(|m| m["inherited_shadow"] == true));
+
+    // `Near75Far25Guided` (`FineGrainedFuzz` Sail-DAG rarity+proximity + `HScheduler` history throttling):
+    // unlocks all 3 paths and shifts stale Near parents toward 50/50 Far exploration once local guards saturate.
+    let (fb_guided, stats_guided, _mutations_guided) =
+        run_fixture(PathJumpMode::Near75Far25Guided, "path-jump-near75-far25-guided");
+    assert_eq!(fb_guided["path_jump"]["mode"], "near75_far25_guided");
+    assert_eq!(fb_guided["path_jump"]["visited_paths_total"], 3);
+    assert!(
+        fb_guided["path_jump"]["hscheduler_throttled_pulls"].as_u64().unwrap() > 0,
+        "局部守卫饱和后 HScheduler 应触发 75/25 -> 50/50 历史节流: {fb_guided}"
+    );
+    let far_guided = stats_guided["dag-jump-test/far_jump"]["total"].as_u64().unwrap();
+    assert!(
+        far_guided >= far_count,
+        "HScheduler 在局部停滞后应提升 Far 跨分支跳转次数 (guided far={far_guided} vs unguided far={far_count})"
+    );
 }

@@ -327,9 +327,15 @@ impl<'a> CampaignOutput<'a> {
         let mut state = Schedule::new(
             entries,
             feedback,
-            selection != &FeedbackSelection::None || drvfuzz_weighted || divefuzz_weighted || simfuzz_weighted,
+            selection != &FeedbackSelection::None
+                || drvfuzz_weighted
+                || divefuzz_weighted
+                || simfuzz_weighted
+                || options.path_jump_mode.is_dag_guided(),
             Instant::now(),
         );
+        state.dag_guided_sched = options.path_jump_mode.is_dag_guided();
+        state.init_classes(classes);
         #[cfg(feature = "fuzz-drvfuzz")]
         {
             state.drvfuzz_mode = options.drvfuzz_mode;
@@ -448,7 +454,7 @@ impl<'a> CampaignOutput<'a> {
             self.feedback_inputs(&input, result);
         let index = input.sample.sample_id as usize;
         let identity = input.judged.as_ref().map(|row| self.directory.identity(&options.scenario, row));
-        let actual_class = identity.as_ref().and_then(|class| classes.binary_search(class).ok());
+        let static_actual_class = identity.as_ref().and_then(|class| classes.binary_search(class).ok());
         let regression = finding.as_ref().is_some_and(|finding| {
             finding["mismatch_category"] == "known_bug" && finding["known_bug_policy"] == "seed"
         });
@@ -466,6 +472,7 @@ impl<'a> CampaignOutput<'a> {
         let simfuzz_active = options.simfuzz_mode.is_enabled();
         #[cfg(not(feature = "fuzz-simfuzz"))]
         let simfuzz_active = false;
+        let path_jump_active = options.path_jump_mode.is_enabled();
         let can_admit = regression
             || (!known
                 && (model.is_some()
@@ -473,9 +480,13 @@ impl<'a> CampaignOutput<'a> {
                     || finding_reward
                     || drvfuzz_active
                     || divefuzz_active
-                    || simfuzz_active));
-        let certified_sample =
-            input.certificate.as_ref().filter(|_| actual_class.is_some() && can_admit && effective).map(|row| {
+                    || simfuzz_active
+                    || path_jump_active));
+        let certified_sample = input
+            .certificate
+            .as_ref()
+            .filter(|_| (static_actual_class.is_some() || path_jump_active) && can_admit && effective)
+            .map(|row| {
                 let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
                 let key = corpus::input_key(&sample);
                 (sample, key)
@@ -483,6 +494,28 @@ impl<'a> CampaignOutput<'a> {
 
         let (added, new_coverage, scores) = {
             let mut state = schedule.state.lock().unwrap();
+            let mut was_new_dynamic_class = false;
+            let actual_class = if path_jump_active {
+                identity.as_ref().and_then(|id| {
+                    if effective {
+                        let (idx, newly_registered) = state.ensure_class(id);
+                        was_new_dynamic_class = newly_registered;
+                        Some(idx)
+                    } else {
+                        state.class_index.get(id).copied()
+                    }
+                })
+            } else {
+                static_actual_class
+            };
+            if effective {
+                if let Some(id) = &identity {
+                    if let Some(&pidx) = state.path_key_to_idx.get(&(id.clause_id.clone(), id.path_signature)) {
+                        state.path_hits[pidx] += 1;
+                        state.path_mutant_hits[pidx] += 1;
+                    }
+                }
+            }
             #[allow(unused_mut)]
             let mut new_coverage = state.feedback.record(model.as_ref(), points.as_ref(), Some(&perf));
             #[cfg(feature = "fuzz-drvfuzz")]
@@ -545,38 +578,51 @@ impl<'a> CampaignOutput<'a> {
                 entry.children_novel_buckets += new_coverage;
                 entry.children_known_bugs += usize::from(known);
                 entry.children_new_disagreements += usize::from(new_bug);
+                if new_coverage != 0 || new_bug || was_new_dynamic_class {
+                    entry.stale_near_streak = 0;
+                } else if input.record["operator"] == "near_jump" {
+                    entry.stale_near_streak = entry.stale_near_streak.saturating_add(1);
+                }
             }
             let credible = !known && (new_coverage != 0 || finding_reward);
-            let added = actual_class.filter(|_| (regression || credible) && effective).and_then(|class| {
-                let (sample, key) = certified_sample.as_ref().expect("新增语料必须先认证");
-                state.keys.insert(*key).then(|| {
-                    let origin = if regression { "known_bug_seed" } else { "novel" };
-                    let id = format!("mutant:{index}");
-                    let slots = crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa);
-                    let smt_parent_eligible =
-                        input.record["actual_certified"] == true && !super::is_hardware_only_sample(sample);
-                    state.entries[class].push(CorpusEntry::new(
-                        sample.clone(),
-                        id.clone(),
-                        origin,
-                        slots,
-                        smt_parent_eligible,
-                    ));
-                    if options.control_percent < 100 {
-                        state.rounds.active[class] = true;
-                    }
-                    state.admitted += 1;
-                    #[cfg(feature = "fuzz-divefuzz")]
-                    if divefuzz_novel > 0 {
-                        state.divefuzz_cache.record_admitted();
-                    }
-                    #[cfg(feature = "fuzz-simfuzz")]
-                    if simfuzz_novel > 0 {
-                        state.simfuzz_tracker.record_admitted();
-                    }
-                    (sample, id, origin)
+            let added = actual_class
+                .filter(|&class| {
+                    let dynamic_unseeded = path_jump_active
+                        && !known
+                        && class >= state.initial_classes_len
+                        && state.entries[class].is_empty();
+                    (regression || credible || dynamic_unseeded) && effective && certified_sample.is_some()
                 })
-            });
+                .and_then(|class| {
+                    let (sample, key) = certified_sample.as_ref().expect("新增语料必须先认证");
+                    state.keys.insert(*key).then(|| {
+                        let origin = if regression { "known_bug_seed" } else { "novel" };
+                        let id = format!("mutant:{index}");
+                        let slots = crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa);
+                        let smt_parent_eligible =
+                            input.record["actual_certified"] == true && !super::is_hardware_only_sample(sample);
+                        let mut new_entry =
+                            CorpusEntry::new(sample.clone(), id.clone(), origin, slots, smt_parent_eligible);
+                        new_entry.born_from_near = input.record["operator"] == "near_jump";
+                        state.entries[class].push(new_entry);
+                        if options.control_percent < 100 {
+                            state.rounds.active[class] = true;
+                        }
+                        if class >= state.initial_classes_len {
+                            state.dynamic_classes_admitted.insert(class);
+                        }
+                        state.admitted += 1;
+                        #[cfg(feature = "fuzz-divefuzz")]
+                        if divefuzz_novel > 0 {
+                            state.divefuzz_cache.record_admitted();
+                        }
+                        #[cfg(feature = "fuzz-simfuzz")]
+                        if simfuzz_novel > 0 {
+                            state.simfuzz_tracker.record_admitted();
+                        }
+                        (sample, id, origin)
+                    })
+                });
             if effective {
                 state.rounds.complete(cluster_id);
                 state.progress.record(new_coverage != 0, new_bug, Instant::now());
@@ -737,6 +783,27 @@ impl<'a> CampaignOutput<'a> {
                     obj.extend(map);
                 }
             }
+        }
+        if options.path_jump_mode.is_enabled() || state.total_solved_paths > 0 {
+            let visited_paths = state.path_hits.iter().filter(|&&h| h > 0).count();
+            let mutant_visited_paths = state.path_mutant_hits.iter().filter(|&&h| h > 0).count();
+            feedback_summary["path_jump"] = json!({
+                "mode": options.path_jump_mode.as_str(),
+                "shadow_prob": options.shadow_prob,
+                "total_solved_paths": state.total_solved_paths,
+                "initial_seeded_paths": state.seeded_paths_count,
+                "visited_paths_total": visited_paths,
+                "visited_paths_by_mutants": mutant_visited_paths,
+                "newly_discovered_paths": visited_paths.saturating_sub(state.seeded_paths_count),
+                "initial_semantic_classes": state.initial_classes_len,
+                "total_discovered_semantic_classes": state.classes.len(),
+                "dynamically_registered_classes": state.classes.len().saturating_sub(state.initial_classes_len),
+                "dynamically_admitted_classes": state.dynamic_classes_admitted.len(),
+                "near_jump_dispatches": state.near_jump_dispatches,
+                "far_jump_dispatches": state.far_jump_dispatches,
+                "hscheduler_throttled_pulls": state.hscheduler_throttled_pulls,
+                "shadow_inherits": state.shadow_inherits,
+            });
         }
         write_json(&options.output.join("feedback-summary.json"), &feedback_summary);
         stages

@@ -4,7 +4,10 @@ use crate::isarch::{resident::ResidentPath, target::Target};
 use isla_lib::{
     bitvector::BV,
     error::ExecError,
-    executor::samples::{mutation::PathMutator, Sample},
+    executor::samples::{
+        mutation::{GuardTarget, PathMutator},
+        Sample,
+    },
     ir::SharedState,
     smt::{Context, Model, Solver},
 };
@@ -74,8 +77,9 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         *self.changes.borrow_mut() = changed.changes;
         let mut sample = changed.sample;
         sample.clause_id.clone_from(&self.path.clause_id);
-        sample.isa_state =
-            crate::isarch::samples::isa_state(self.target, &sample, &mut Model::new(&solver), self.shared)?;
+        let mut model = Model::new(&solver);
+        model.set_complete_model(true);
+        sample.isa_state = crate::isarch::samples::isa_state(self.target, &sample, &mut model, self.shared)?;
         sample.sample_id = record["sample_id"].as_u64().unwrap();
         sample.path_signature = 0;
         sample.class_id = None;
@@ -84,6 +88,48 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         sample.result = Value::Null;
         sample.ret_val.clear();
         Ok(Some(sample))
+    }
+
+    pub(super) fn generate_cross_path(
+        &self,
+        parent: &Sample,
+        scenario: &str,
+        sample_id: u64,
+        target: GuardTarget<'_>,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<Option<(Sample, ClassIdentity)>, ExecError> {
+        let mut solver = self.solver.borrow_mut();
+        let mut mutator = self.mutator.borrow_mut();
+        let changed =
+            mutator.generate_cross_path(&self.path.path, &mut solver, self.shared, parent, target, &mut || {
+                rng.next_u64()
+            })?;
+        if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
+            eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
+        }
+        let Some(changed) = changed else {
+            return Ok(None);
+        };
+        *self.changes.borrow_mut() = changed.changes;
+        let mut sample = changed.sample;
+        sample.clause_id.clone_from(&self.path.clause_id);
+        let mut model = Model::new(&solver);
+        model.set_complete_model(true);
+        sample.isa_state = crate::isarch::samples::isa_state(self.target, &sample, &mut model, self.shared)?;
+        sample.sample_id = sample_id;
+        sample.path_signature = 0;
+        sample.class_id = None;
+        sample.post_registers.clear();
+        sample.post_memory.clear();
+        sample.result = Value::Null;
+        sample.ret_val.clear();
+        let realized = ClassIdentity {
+            scenario_config_id: scenario.to_owned(),
+            clause_id: self.path.clause_id.clone(),
+            path_signature: self.path.signature,
+            guard_vector: changed.guard_vector,
+        };
+        Ok(Some((sample, realized)))
     }
 }
 
