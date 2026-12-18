@@ -815,7 +815,8 @@ fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
         opts.optflag("", flag, "");
     }
 
-    let base_args = ["--fuzz-mode", "campaign", "--fuzz-scenario", "test-scen", "--fuzz-output", "/tmp/simfuzz-cli-test"];
+    let base_args =
+        ["--fuzz-mode", "campaign", "--fuzz-scenario", "test-scen", "--fuzz-output", "/tmp/simfuzz-cli-test"];
     let m_default = opts.parse(&base_args).unwrap();
     let parsed_default = Options::parse(&m_default).unwrap();
     assert_eq!(parsed_default.simfuzz_mode, SimFuzzMode::Off);

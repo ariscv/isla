@@ -395,11 +395,8 @@ impl Schedule {
                     } else if drvfuzz_only {
                         1.0
                     } else {
-                        let base = self
-                            .feedback
-                            .model
-                            .as_ref()
-                            .map_or(1.0, |model| model.score(class, *known, *unknown));
+                        let base =
+                            self.feedback.model.as_ref().map_or(1.0, |model| model.score(class, *known, *unknown));
                         #[cfg(feature = "fuzz-divefuzz")]
                         let mult = if self.divefuzz_mode.is_hybrid() {
                             self.divefuzz_cache.class_energy_multiplier(index)
@@ -607,8 +604,8 @@ impl Reservation {
             if let Some((targets, quota, has_control, shadow_enabled, allow_non_smt_parents)) = exhausted {
                 assert!(state.exhausted.insert(key));
                 let parent = key.0;
-                state.rounds.active[parent] = has_control
-                    || state.has_eligible(parent, targets, quota, shadow_enabled, allow_non_smt_parents);
+                state.rounds.active[parent] =
+                    has_control || state.has_eligible(parent, targets, quota, shadow_enabled, allow_non_smt_parents);
                 state.rounds.advance();
             }
             self.schedule.changed.notify_all();
@@ -837,9 +834,7 @@ fn consume(
                 drop(state);
                 Some(stall_rem)
             }
-            (None, Some(t)) => {
-                Some(Duration::from_secs(t as u64).saturating_sub(schedule.campaign_started.elapsed()))
-            }
+            (None, Some(t)) => Some(Duration::from_secs(t as u64).saturating_sub(schedule.campaign_started.elapsed())),
             (None, None) => None,
         };
         if let Some(remaining) = timeout {
@@ -937,11 +932,8 @@ pub(super) fn run<B: BV>(
     #[cfg(not(feature = "fuzz-simfuzz"))]
     let simfuzz_allow_shadow = true;
     let want_shadow = ablation_shadow && drvfuzz_allow_shadow && simfuzz_allow_shadow && options.difftest.is_some();
-    let shadow_catalog = if want_shadow {
-        ShadowCatalog::from_paths(paths, shared, threads)
-    } else {
-        ShadowCatalog::empty()
-    };
+    let shadow_catalog =
+        if want_shadow { ShadowCatalog::from_paths(paths, shared, threads) } else { ShadowCatalog::empty() };
     let shadow_enabled = want_shadow && shadow_catalog.has_candidates();
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);

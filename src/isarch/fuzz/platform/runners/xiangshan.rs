@@ -274,22 +274,14 @@ SECTIONS {{
             );
             let verilator_cov = request.feedback.enabled("verilator_cov");
             let always_dump = std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
-            let coverage_dump = (self.verilator_coverage
-                && matches!(self.host, EmuHost::Local)
-                && (verilator_cov || always_dump))
-            .then(|| directory.join("coverage.dat"));
+            let coverage_dump =
+                (self.verilator_coverage && matches!(self.host, EmuHost::Local) && (verilator_cov || always_dump))
+                    .then(|| directory.join("coverage.dat"));
             if verilator_cov {
                 coverage_file.clone_from(&coverage_dump);
             }
-            let probe = host::run(
-                &self.host,
-                &self.settings,
-                built,
-                &self.files,
-                directory,
-                stop,
-                coverage_dump.as_deref(),
-            )?;
+            let probe =
+                host::run(&self.host, &self.settings, built, &self.files, directory, stop, coverage_dump.as_deref())?;
             let mut evidence = probe.outcome.evidence().as_object().unwrap().clone();
             let log_path = directory.join("difftest.log");
             evidence.extend(
@@ -363,10 +355,7 @@ SECTIONS {{
                     } else if bucket == "agree"
                         && matches!(case.expected, crate::isarch::isa::ExpectedOutcome::UnmodeledSailException { .. })
                         && observation.status == RunStatus::Completed
-                        && matches!(
-                            observation.dut.outcome,
-                            super::super::observation::ObservedSideOutcome::Retired
-                        )
+                        && matches!(observation.dut.outcome, super::super::observation::ObservedSideOutcome::Retired)
                         && matches!(
                             observation.reference.outcome,
                             super::super::observation::ObservedSideOutcome::Retired

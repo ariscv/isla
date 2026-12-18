@@ -1766,12 +1766,8 @@ fn drvfuzz_only_scores_ignore_model_feedback_and_use_parent_credit() {
     e0.children_novel_buckets = 0;
     e1.children_novel_buckets = 4; // DRVFuzz transition credit
 
-    let mut state = Schedule::new(
-        vec![vec![e0], vec![e1]],
-        FeedbackState::new(&FeedbackSelection::All),
-        true,
-        Instant::now(),
-    );
+    let mut state =
+        Schedule::new(vec![vec![e0], vec![e1]], FeedbackState::new(&FeedbackSelection::All), true, Instant::now());
     state.drvfuzz_mode = super::super::drvfuzz::DrvFuzzMode::Only;
     // Mark class 0 as known-bug in findings (which model_semantic would penalize), and verify
     // drvfuzz_only still gives class 0 base=1.0 and class 1 base=1.0*(1+4/8)=1.5 purely from credit.

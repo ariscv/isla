@@ -136,15 +136,9 @@ fn hash_json_value(val: &Value) -> u64 {
 /// Extract a bitvector value as `u64` if `val` encodes a `{"bits": "..."}` or
 /// `{"struct": {"bits": {"bits": "..."}}}` bitstring (matching Isla's sample schema).
 fn read_bitvec_u64(val: &Value) -> Option<u64> {
-    let s = val
-        .get("bits")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            val.get("struct")
-                .and_then(|st| st.get("bits"))
-                .and_then(|b| b.get("bits"))
-                .and_then(Value::as_str)
-        })?;
+    let s = val.get("bits").and_then(Value::as_str).or_else(|| {
+        val.get("struct").and_then(|st| st.get("bits")).and_then(|b| b.get("bits")).and_then(Value::as_str)
+    })?;
     if s.is_empty() || s.len() > 64 || !s.bytes().all(|b| b == b'0' || b == b'1') {
         return None;
     }
@@ -168,25 +162,17 @@ fn extract_execution_observations(
 ) -> (u64, Vec<(u64, u64)>) {
     // Prefer the judged concrete sample if available, because uncertified samples clear
     // `post_registers` / `post_memory` / `result` prior to classification.
-    let concrete_sample: Option<Sample> = judged
-        .and_then(|row| row.get("sample"))
-        .and_then(|s| serde_json::from_value::<Sample>(s.clone()).ok());
+    let concrete_sample: Option<Sample> =
+        judged.and_then(|row| row.get("sample")).and_then(|s| serde_json::from_value::<Sample>(s.clone()).ok());
     let s = concrete_sample.as_ref().unwrap_or(sample);
 
     // 1. Instruction / clause / PC context hash
     let clause_h = fnv1a_64(s.clause_id.as_bytes());
-    let enc_h = s
-        .pre_registers
-        .get("$encoding")
-        .map(fingerprint_reg_value)
-        .unwrap_or(0);
-    let pre_pc = s
-        .pre_registers
-        .get("PC")
-        .or_else(|| s.pre_registers.get("pc"))
-        .map(fingerprint_reg_value)
-        .unwrap_or(0);
-    let context_hash = mix64(clause_h ^ s.path_signature.rotate_left(13) ^ enc_h.rotate_left(29) ^ pre_pc.rotate_left(7));
+    let enc_h = s.pre_registers.get("$encoding").map(fingerprint_reg_value).unwrap_or(0);
+    let pre_pc =
+        s.pre_registers.get("PC").or_else(|| s.pre_registers.get("pc")).map(fingerprint_reg_value).unwrap_or(0);
+    let context_hash =
+        mix64(clause_h ^ s.path_signature.rotate_left(13) ^ enc_h.rotate_left(29) ^ pre_pc.rotate_left(7));
 
     let mut obs: Vec<(u64, u64)> = Vec::new();
 
@@ -206,8 +192,7 @@ fn extract_execution_observations(
 
     // 3. Architectural memory writebacks
     if !s.post_memory.is_empty() {
-        let pre_mem: BTreeMap<u64, Option<u8>> =
-            s.pre_memory.iter().map(|c| (c.address, c.value)).collect();
+        let pre_mem: BTreeMap<u64, Option<u8>> = s.pre_memory.iter().map(|c| (c.address, c.value)).collect();
         for cell in &s.post_memory {
             let changed = pre_mem.get(&cell.address).copied().flatten() != cell.value;
             if changed {
@@ -566,11 +551,7 @@ mod tests {
 
     #[test]
     fn stateful_xor_cache_is_deterministic() {
-        let samples = [
-            make_sample("RTYPE", 0, 1, 2),
-            make_sample("RTYPE", 0, 1, 2),
-            make_sample("LOAD", 10, 20, 30),
-        ];
+        let samples = [make_sample("RTYPE", 0, 1, 2), make_sample("RTYPE", 0, 1, 2), make_sample("LOAD", 10, 20, 30)];
         let mut c1 = StatefulXORCache::new();
         let mut c2 = StatefulXORCache::new();
         for (i, s) in samples.iter().enumerate() {

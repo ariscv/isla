@@ -651,8 +651,8 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                 let mut dut = Command::new(&self.config.dut.executable);
                 self.dut.prepare(&mut dut, &dut_dir, stop)?;
                 if let Some(variable) = D::COVERAGE_ENV {
-                    let always_dump = self.config.dut.verilator_coverage
-                        && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+                    let always_dump =
+                        self.config.dut.verilator_coverage && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
                     if verilator_cov || always_dump {
                         let path = dut_dir.join("coverage.dat");
                         dut.env(variable, &path);
