@@ -1,6 +1,7 @@
 //! 按低位进位、共享移位和有限域守卫分区，反证或提取候选输入。
 //! 分区覆盖原式的所有模型，表只保留一致性，不能把表的模型当成原式见证。
 mod carry;
+mod tables;
 use super::*;
 use decl_kind::{AND, BADD, BMUL, BNUM, EQ, ITE, OR, ULEQ, ULT};
 use z3_timeout::continue_probe;
@@ -27,7 +28,8 @@ pub(super) unsafe fn carry<'ctx>(
     if !continue_probe()? || !root.rewrite_kind(AND) || sat::interrupted(Some(deadline.until)) {
         return Ok(Outcome::Unknown);
     }
-    let Some(carry::Grid { rows, field, values }) = carry::prepare(ctx, fragment, root, info)? else {
+    let Some(carry::Grid { all_boundaries_proven, rows, field, values }) = carry::prepare(ctx, fragment, root, info)?
+    else {
         return Ok(Outcome::Unknown);
     };
     let z3 = ctx.z3_ctx;
@@ -52,6 +54,20 @@ pub(super) unsafe fn carry<'ctx>(
             let reads = graph.iter().filter(|n| n.kind == decl_kind::SELECT).count();
             let choices = graph.iter().filter(|n| n.kind == ITE).count();
             cells.push(((reads, choices), formula));
+        }
+    }
+    // 先完成整个网格，避免新鲜表影响后续子格的化简。排序仍用原格代价。
+    if all_boundaries_proven {
+        for ((reads, _), formula) in &mut cells {
+            if !continue_probe()? {
+                return Ok(Outcome::Unknown);
+            }
+            if *reads > 0 {
+                let Some(relaxed) = tables::relax(ctx, fragment, formula, info)? else {
+                    return Ok(Outcome::Unknown);
+                };
+                *formula = relaxed;
+            }
         }
     }
     cells.sort_by_key(|(cost, _)| std::cmp::Reverse(*cost));
@@ -206,6 +222,41 @@ pub(super) unsafe fn solve<'ctx, B: BV>(
             result => return Ok(result),
         }
     }
+}
+
+// 只有高位相等时才使用表中的低位比较。
+fn compare_high<'ctx>(left: &Ast<'ctx>, right: &Ast<'ctx>, width: u32, common: u32, low: Ast<'ctx>) -> Ast<'ctx> {
+    if common == width {
+        return low;
+    }
+    let a = left.extract(width - 1, common);
+    let b = right.extract(width - 1, common);
+    a.mk_bvult(&b).mk_or(&a.mk_eq(&b).mk_and(&low))
+}
+
+unsafe fn rebuild<'ctx>(
+    ctx: &'ctx Context,
+    node: &guard_cut::Node,
+    graph: &[guard_cut::Node],
+    rewritten: &[Ast<'ctx>],
+    args: &mut Vec<Z3_ast>,
+) -> Result<Option<Ast<'ctx>>, SmtError> {
+    args.clear();
+    let mut changed = false;
+    for &child in &node.args {
+        if !continue_probe()? {
+            return Ok(None);
+        }
+        let term = rewritten[child].z3_ast;
+        changed |= term != graph[child].term;
+        args.push(term);
+    }
+    let term = if changed {
+        Z3_update_term(ctx.z3_ctx, node.term, args.len().try_into().unwrap(), args.as_ptr())
+    } else {
+        node.term
+    };
+    Ok(Some(witness_shadow::owned_ast(ctx, term)))
 }
 
 unsafe fn prove_cases<'ctx, B: BV>(
@@ -445,32 +496,14 @@ unsafe fn prove_cases<'ctx, B: BV>(
                     if strict {
                         value = value.mk_not();
                     }
-                    // 高位不等时由高位决定大小，只有相等时才使用表中的低位比较。
-                    if common < width {
-                        let a = rewritten[left].extract(width - 1, common);
-                        let b = rewritten[right].extract(width - 1, common);
-                        value = a.mk_bvult(&b).mk_or(&a.mk_eq(&b).mk_and(&value));
-                    }
-                    rewritten.push(value);
+                    rewritten.push(compare_high(&rewritten[left], &rewritten[right], width, common, value));
                     continue;
                 }
             }
-            args.clear();
-            let mut changed = false;
-            for &child in &node.args {
-                if !continue_probe()? {
-                    return Ok(Outcome::Unknown);
-                }
-                let term = rewritten[child].z3_ast;
-                changed |= term != graph[child].term;
-                args.push(term);
-            }
-            let term = if changed {
-                Z3_update_term(z3, node.term, args.len().try_into().unwrap(), args.as_ptr())
-            } else {
-                node.term
+            let Some(term) = rebuild(ctx, node, &graph, &rewritten, &mut args)? else {
+                return Ok(Outcome::Unknown);
             };
-            rewritten.push(owned(term));
+            rewritten.push(term);
         }
         if tables.is_empty() && !specialized {
             return Ok(Outcome::Unknown);

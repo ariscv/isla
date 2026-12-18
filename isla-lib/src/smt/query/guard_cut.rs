@@ -3,7 +3,7 @@ use super::*;
 use z3_timeout::continue_probe;
 
 // 逐节点代入和原生改写均可中途取消。只在试探仍有效时使用结果。
-fn probe_rewrite<T>(result: Option<T>) -> Result<Option<T>, SmtError> {
+pub(super) fn probe_rewrite<T>(result: Option<T>) -> Result<Option<T>, SmtError> {
     if !continue_probe()? {
         return Ok(None);
     }

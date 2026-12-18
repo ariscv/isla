@@ -5,7 +5,7 @@ use decl_kind::{BASHR, BLSHR, BSHL, NOT, UNINTERPRETED};
 
 type Bindings<'ctx> = Vec<(Ast<'ctx>, Ast<'ctx>)>;
 
-unsafe fn certificate(ctx: &Context) -> QuerySolver<'_> {
+pub(super) unsafe fn certificate(ctx: &Context) -> QuerySolver<'_> {
     let mut query = QuerySolver::lowered(ctx, 0, Z3Backend::Bitwuzla, None);
     query.lowering.as_mut().unwrap().bitwuzla_abstraction = false;
     query
@@ -43,6 +43,7 @@ unsafe fn prove<'ctx>(
 }
 
 pub(super) struct Grid<'ctx> {
+    pub(super) all_boundaries_proven: bool,
     pub(super) rows: Vec<Ast<'ctx>>,
     pub(super) field: Z3_ast,
     pub(super) values: Vec<Z3_ast>,
@@ -255,7 +256,8 @@ pub(super) unsafe fn prepare<'ctx>(
     let Some(mut body) = owned(sat::conjunction(z3, &outer)).substitute_bindings(&replacements) else {
         return Ok(None);
     };
-    if replacements.len() != proposed {
+    let all_boundaries_proven = replacements.len() == proposed;
+    if !all_boundaries_proven {
         body = body.mk_and(&owned(sat::conjunction(z3, &premises))).mk_and(&definition);
     }
     #[cfg(test)]
@@ -281,7 +283,7 @@ pub(super) unsafe fn prepare<'ctx>(
     if cert.check_probe(SmtOperation::CheckSat, info, &[])? != Z3_L_FALSE || !continue_probe()? {
         return Ok(None);
     }
-    Ok(Some(Grid { rows, field, values }))
+    Ok(Some(Grid { all_boundaries_proven, rows, field, values }))
 }
 
 // 只统计已证明的右侧共享子图。每个不同的偏移都贡献一个进位临界点。
