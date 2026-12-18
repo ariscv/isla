@@ -1743,3 +1743,41 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     assert!(!state.has_eligible(0, &targets, None, true, false));
     assert!(state.has_eligible(0, &targets, None, false, true));
 }
+
+#[cfg(feature = "fuzz-drvfuzz")]
+#[test]
+fn drvfuzz_only_scores_ignore_model_feedback_and_use_parent_credit() {
+    let classes = vec![
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c0".into(),
+            path_signature: 1,
+            guard_vector: "0".into(),
+        },
+        ClassIdentity {
+            scenario_config_id: "s".into(),
+            clause_id: "c1".into(),
+            path_signature: 2,
+            guard_vector: "1".into(),
+        },
+    ];
+    let mut e0 = CorpusEntry::new(super::super::tests::example_sample(), "initial:0".into(), "initial", None, true);
+    let mut e1 = CorpusEntry::new(super::super::tests::example_sample(), "initial:1".into(), "initial", None, true);
+    e0.children_novel_buckets = 0;
+    e1.children_novel_buckets = 4; // DRVFuzz transition credit
+
+    let mut state = Schedule::new(
+        vec![vec![e0], vec![e1]],
+        FeedbackState::new(&FeedbackSelection::All),
+        true,
+        Instant::now(),
+    );
+    state.drvfuzz_mode = super::super::drvfuzz::DrvFuzzMode::Only;
+    // Mark class 0 as known-bug in findings (which model_semantic would penalize), and verify
+    // drvfuzz_only still gives class 0 base=1.0 and class 1 base=1.0*(1+4/8)=1.5 purely from credit.
+    state.findings[0] = (true, false);
+    state.update_scores(&classes);
+    let scores = &state.weighted.as_ref().unwrap().scores;
+    assert_eq!(scores[0], 1.0);
+    assert_eq!(scores[1], 1.5);
+}

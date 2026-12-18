@@ -312,6 +312,10 @@ impl<'a> CampaignOutput<'a> {
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
             entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible));
         }
+        #[cfg(feature = "fuzz-drvfuzz")]
+        let drvfuzz_weighted = options.drvfuzz_mode.is_only();
+        #[cfg(not(feature = "fuzz-drvfuzz"))]
+        let drvfuzz_weighted = false;
         #[cfg(feature = "fuzz-divefuzz")]
         let divefuzz_weighted = options.divefuzz_mode.is_only();
         #[cfg(not(feature = "fuzz-divefuzz"))]
@@ -323,9 +327,13 @@ impl<'a> CampaignOutput<'a> {
         let mut state = Schedule::new(
             entries,
             feedback,
-            selection != &FeedbackSelection::None || divefuzz_weighted || simfuzz_weighted,
+            selection != &FeedbackSelection::None || drvfuzz_weighted || divefuzz_weighted || simfuzz_weighted,
             Instant::now(),
         );
+        #[cfg(feature = "fuzz-drvfuzz")]
+        {
+            state.drvfuzz_mode = options.drvfuzz_mode;
+        }
         #[cfg(feature = "fuzz-divefuzz")]
         {
             state.divefuzz_mode = options.divefuzz_mode;

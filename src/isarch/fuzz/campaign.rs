@@ -299,6 +299,8 @@ struct Schedule {
     admitted: usize,
     shadow_enabled: bool,
     #[cfg(feature = "fuzz-drvfuzz")]
+    drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
+    #[cfg(feature = "fuzz-drvfuzz")]
     drvfuzz_transitions: super::drvfuzz::TransitionTracker,
     #[cfg(feature = "fuzz-divefuzz")]
     divefuzz_mode: super::divefuzz::DiveFuzzMode,
@@ -334,6 +336,8 @@ impl Schedule {
             admitted: 0,
             shadow_enabled: false,
             #[cfg(feature = "fuzz-drvfuzz")]
+            drvfuzz_mode: super::drvfuzz::DrvFuzzMode::Off,
+            #[cfg(feature = "fuzz-drvfuzz")]
             drvfuzz_transitions: super::drvfuzz::TransitionTracker::new(),
             #[cfg(feature = "fuzz-divefuzz")]
             divefuzz_mode: super::divefuzz::DiveFuzzMode::Off,
@@ -353,6 +357,10 @@ impl Schedule {
             model.round = self.rounds.completed;
         }
         if let Some(weighted) = &mut self.weighted {
+            #[cfg(feature = "fuzz-drvfuzz")]
+            let drvfuzz_only = self.drvfuzz_mode.is_only();
+            #[cfg(not(feature = "fuzz-drvfuzz"))]
+            let drvfuzz_only = false;
             #[cfg(feature = "fuzz-divefuzz")]
             let divefuzz_only = self.divefuzz_mode.is_only();
             #[cfg(not(feature = "fuzz-divefuzz"))]
@@ -384,6 +392,8 @@ impl Schedule {
                         {
                             1.0
                         }
+                    } else if drvfuzz_only {
+                        1.0
                     } else {
                         let base = self
                             .feedback
@@ -412,12 +422,15 @@ impl Schedule {
                         .iter()
                         .map(|entry| entry.children_novel_buckets + entry.children_new_disagreements)
                         .sum::<usize>();
-                    let flush_boost =
-                        if !simfuzz_only && self.shadow_enabled && self.entries[index].iter().any(|e| e.flush_slots.is_some()) {
-                            2.5
-                        } else {
-                            1.0
-                        };
+                    let flush_boost = if !simfuzz_only
+                        && !drvfuzz_only
+                        && self.shadow_enabled
+                        && self.entries[index].iter().any(|e| e.flush_slots.is_some())
+                    {
+                        2.5
+                    } else {
+                        1.0
+                    };
                     score * (1.0 + (reward.min(8) as f64) / 8.0) * flush_boost
                 })
                 .collect();
@@ -979,6 +992,10 @@ pub(super) fn run<B: BV>(
     let drvfuzz_hybrid_possible = options.drvfuzz_mode.is_hybrid() && options.difftest.is_some();
     #[cfg(not(feature = "fuzz-drvfuzz"))]
     let drvfuzz_hybrid_possible = false;
+    #[cfg(feature = "fuzz-divefuzz")]
+    let divefuzz_only_mode = options.divefuzz_mode.is_only();
+    #[cfg(not(feature = "fuzz-divefuzz"))]
+    let divefuzz_only_mode = false;
     #[cfg(feature = "fuzz-simfuzz")]
     let simfuzz_only_mode = options.simfuzz_mode.is_only();
     #[cfg(not(feature = "fuzz-simfuzz"))]
@@ -987,13 +1004,16 @@ pub(super) fn run<B: BV>(
     let simfuzz_hybrid_possible = options.simfuzz_mode.is_hybrid() && options.difftest.is_some();
     #[cfg(not(feature = "fuzz-simfuzz"))]
     let simfuzz_hybrid_possible = false;
+    let external_only = drvfuzz_only_mode || divefuzz_only_mode || simfuzz_only_mode;
     let allow_non_smt_parents = concrete_only_mode
         || drvfuzz_only_mode
         || drvfuzz_hybrid_possible
         || simfuzz_only_mode
         || simfuzz_hybrid_possible;
-    let quota =
-        options.budget.filter(|_| selection == FeedbackSelection::None).map(|budget| budget.div_ceil(classes.len()));
+    let quota = options
+        .budget
+        .filter(|_| selection == FeedbackSelection::None && !external_only)
+        .map(|budget| budget.div_ceil(classes.len()));
     let refresh_round = |state: &mut Schedule| {
         if state.rounds.needs_refresh {
             for (parent, base) in classes.iter().enumerate() {
@@ -1130,9 +1150,11 @@ pub(super) fn run<B: BV>(
                                 || state.baseline.next_batch(classes.len()), FeedbackScheduler::order);
                             let mut selected = None;
                             if !use_control && options.control_percent < 100 {
-                                let feedback_none = selection == &FeedbackSelection::None;
+                                let feedback_none = selection == &FeedbackSelection::None && !external_only;
                                 let drvfuzz_hybrid_sdmodel_slot = drvfuzz_hybrid_possible && attempt % 3 == 0;
-                                let simfuzz_hybrid_block_slot = simfuzz_hybrid_possible && attempt % 3 == 0;
+                                let simfuzz_slot_rem = if drvfuzz_hybrid_possible { 1 } else { 0 };
+                                let simfuzz_hybrid_block_slot =
+                                    simfuzz_hybrid_possible && attempt % 3 == simfuzz_slot_rem;
                                 for &parent in &order {
                                     let base = &classes[parent];
                                     let targets = &targets_by_path[&base.path_key()];
@@ -1207,12 +1229,24 @@ pub(super) fn run<B: BV>(
                                                 }
                                             }
                                         }
+                                        if simfuzz_hybrid_possible {
+                                            if let Some(ae) = any_entry {
+                                                if is_available(&state, ae, parent)
+                                                    || neighbor_list.iter().any(|&t| is_available(&state, ae, t))
+                                                {
+                                                    eligible.push(super::mab::MutationArm::SimFuzz);
+                                                }
+                                            }
+                                        }
                                         if eligible.is_empty() {
                                             None
                                         } else {
                                             let arm = state.mab.select(&eligible);
-                                            let chosen_entry = if arm == super::mab::MutationArm::SdModel {
-                                                any_entry.expect("MAB SdModel 臂必须有可用父本")
+                                            let chosen_entry = if matches!(
+                                                arm,
+                                                super::mab::MutationArm::SdModel | super::mab::MutationArm::SimFuzz
+                                            ) {
+                                                any_entry.expect("MAB SdModel/SimFuzz 臂必须有可用父本")
                                             } else {
                                                 smt_entry.expect("MAB SMT/Shadow 臂必须有 SMT 可用父本")
                                             };
@@ -1343,7 +1377,8 @@ pub(super) fn run<B: BV>(
                                                     Some(super::mab::MutationArm::Neighbor) => {
                                                         neighbor.expect("MAB 选中邻近臂时必须存在可用邻近目标")
                                                     }
-                                                    Some(super::mab::MutationArm::SdModel) => {
+                                                    Some(super::mab::MutationArm::SdModel)
+                                                    | Some(super::mab::MutationArm::SimFuzz) => {
                                                         if within {
                                                             parent
                                                         } else {
@@ -1721,14 +1756,38 @@ pub(super) fn run<B: BV>(
                     }
                     #[cfg(feature = "fuzz-simfuzz")]
                     {
+                        let simfuzz_slot_rem = if drvfuzz_hybrid_possible { 1 } else { 0 };
                         let use_simfuzz_block_mut = options.simfuzz_mode.is_only()
                             || (options.simfuzz_mode.is_hybrid()
                                 && options.difftest.is_some()
-                                && matches!(
-                                    &scheduled,
-                                    Scheduled::Mutation { job, .. }
-                                        if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == 0
-                                ));
+                                && {
+                                    #[cfg(feature = "fuzz-mab")]
+                                    {
+                                        if options.mab_mode.is_enabled() {
+                                            matches!(
+                                                &scheduled,
+                                                Scheduled::Mutation {
+                                                    mab_arm: Some(super::mab::MutationArm::SimFuzz),
+                                                    ..
+                                                }
+                                            )
+                                        } else {
+                                            matches!(
+                                                &scheduled,
+                                                Scheduled::Mutation { job, .. }
+                                                    if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == simfuzz_slot_rem
+                                            )
+                                        }
+                                    }
+                                    #[cfg(not(feature = "fuzz-mab"))]
+                                    {
+                                        matches!(
+                                            &scheduled,
+                                            Scheduled::Mutation { job, .. }
+                                                if job.record["sample_id"].as_u64().unwrap_or(0) % 3 == simfuzz_slot_rem
+                                        )
+                                    }
+                                });
                         if use_simfuzz_block_mut {
                             if let Scheduled::Mutation {
                                 mut job,

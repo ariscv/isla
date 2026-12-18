@@ -78,10 +78,12 @@ pub enum MutationArm {
     PreludeWithinClass = 3,
     /// Operator SD: DRVFuzz SDModel sensitive data injection (when hybrid DRVFuzz is active).
     SdModel = 4,
+    /// Operator SF: SimFuzz similarity-guided block-level mutation (when hybrid SimFuzz is active).
+    SimFuzz = 5,
 }
 
 impl MutationArm {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     #[allow(dead_code)]
     pub const ALL: [Self; Self::COUNT] = [
@@ -90,6 +92,7 @@ impl MutationArm {
         Self::Shadow,
         Self::PreludeWithinClass,
         Self::SdModel,
+        Self::SimFuzz,
     ];
 
     #[inline]
@@ -104,6 +107,7 @@ impl MutationArm {
             Self::Shadow => "shadow",
             Self::PreludeWithinClass => "prelude_within_class",
             Self::SdModel => "sdmodel",
+            Self::SimFuzz => "simfuzz",
         }
     }
 }
@@ -163,6 +167,7 @@ impl MabScheduler {
             ArmStats::new(MutationArm::Shadow),
             ArmStats::new(MutationArm::PreludeWithinClass),
             ArmStats::new(MutationArm::SdModel),
+            ArmStats::new(MutationArm::SimFuzz),
         ];
 
         Self { mode, arms, total_pulls: 0, rng }
@@ -417,5 +422,30 @@ mod tests {
             }
             assert_eq!(m1.telemetry_json(), m2.telemetry_json());
         }
+    }
+
+    #[test]
+    fn ucb1_includes_simfuzz_and_sdmodel_arms_in_cold_start_and_telemetry() {
+        let mut mab = MabScheduler::new(MabMode::Ucb1, 42);
+        let eligible = [
+            MutationArm::WithinClass,
+            MutationArm::Shadow,
+            MutationArm::SdModel,
+            MutationArm::SimFuzz,
+        ];
+        let mut pulled = Vec::new();
+        for _ in 0..eligible.len() {
+            let arm = mab.select(&eligible);
+            pulled.push(arm);
+            mab.update(arm, arm == MutationArm::SimFuzz, false);
+        }
+        assert_eq!(pulled, eligible);
+        assert_eq!(mab.arm_stats(MutationArm::SimFuzz).pulls, 1);
+        assert_eq!(mab.arm_stats(MutationArm::SimFuzz).novelty_hits, 1);
+        let telem = mab.telemetry_json();
+        let arms = telem["mab_arms"].as_array().unwrap();
+        let find_arm = |name: &str| arms.iter().find(|a| a["name"] == name).unwrap();
+        assert_eq!(find_arm("simfuzz")["pulls"], 1);
+        assert_eq!(find_arm("sdmodel")["pulls"], 1);
     }
 }
