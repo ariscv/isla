@@ -1,13 +1,68 @@
-//! 对共享移位和有限域守卫分区，用对齐比较表反证或提取候选输入。
+//! 按低位进位、共享移位和有限域守卫分区，反证或提取候选输入。
 //! 分区覆盖原式的所有模型，表只保留一致性，不能把表的模型当成原式见证。
+mod carry;
 use super::*;
 use decl_kind::{AND, BADD, BMUL, BNUM, EQ, ITE, OR, ULEQ, ULT};
 use z3_timeout::continue_probe;
 
-pub(super) enum Outcome<'ctx> {
+pub(in crate::smt) enum Outcome<'ctx> {
     Unsat,
     Candidate(Vec<Ast<'ctx>>),
     Unknown,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_GRID: Cell<(usize,usize)> = const { Cell::new((0,0)) };
+}
+
+pub(super) unsafe fn carry<'ctx>(
+    ctx: &'ctx Context,
+    fragment: &SatLoweringFragment<'_>,
+    root: &Ast<'ctx>,
+    info: SourceLoc,
+    permit: QueryPermit<'static>,
+) -> Result<Outcome<'ctx>, SmtError> {
+    let Some(deadline) = z3_timeout::query_deadline() else { return Ok(Outcome::Unknown) };
+    if !continue_probe()? || !root.rewrite_kind(AND) || sat::interrupted(Some(deadline.until)) {
+        return Ok(Outcome::Unknown);
+    }
+    let Some(carry::Grid { rows, field, values }) = carry::prepare(ctx, fragment, root, info)? else {
+        return Ok(Outcome::Unknown);
+    };
+    let z3 = ctx.z3_ctx;
+    let owned = |term| witness_shadow::owned_ast(ctx, term);
+    #[cfg(test)]
+    TEST_GRID.set((rows.len(), values.len()));
+    let mut cells = Vec::new();
+    for row in rows {
+        for &v in &values {
+            if !continue_probe()? {
+                return Ok(Outcome::Unknown);
+            }
+            let Some(cell) = row.substitute_many(&[field], &[v]) else { return Ok(Outcome::Unknown) };
+            let guard = owned(field).mk_eq(&owned(v));
+            let steps =
+                [c"propagate-values", c"solve-eqs", c"simplify", c"propagate-values", c"solve-eqs", c"simplify"];
+            let Some(formula) = guard_cut::apply_steps(ctx, fragment, &[cell.z3_ast, guard.z3_ast], None, steps)?
+            else {
+                return Ok(Outcome::Unknown);
+            };
+            let Some(graph) = guard_cut::graph(z3, formula.z3_ast)? else { return Ok(Outcome::Unknown) };
+            let reads = graph.iter().filter(|n| n.kind == decl_kind::SELECT).count();
+            let choices = graph.iter().filter(|n| n.kind == ITE).count();
+            cells.push(((reads, choices), formula));
+        }
+    }
+    cells.sort_by_key(|(cost, _)| std::cmp::Reverse(*cost));
+    #[cfg(test)]
+    eprintln!("网格 {:?} 耗时 {:?}", cells.iter().map(|c| c.0).collect::<Vec<_>>(), deadline.started.elapsed());
+    let cells: Vec<_> = cells.into_iter().map(|(_, cell)| cell).collect();
+    let result = bitwuzla::refute_grid(ctx, &cells, deadline.until, info, permit);
+    if !continue_probe()? || Instant::now() >= deadline.until {
+        return Ok(Outcome::Unknown);
+    }
+    Ok(result)
 }
 
 pub(super) unsafe fn solve<'ctx, B: BV>(

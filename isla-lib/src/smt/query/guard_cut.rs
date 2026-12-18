@@ -2,6 +2,14 @@
 use super::*;
 use z3_timeout::continue_probe;
 
+// 逐节点代入和原生改写均可中途取消。只在试探仍有效时使用结果。
+fn probe_rewrite<T>(result: Option<T>) -> Result<Option<T>, SmtError> {
+    if !continue_probe()? {
+        return Ok(None);
+    }
+    Ok(Some(result.expect("未取消的守卫改写必须返回结果")))
+}
+
 /// 复用整式降低中消去等式之前的步骤，展开同一守卫在不同断言中的临时别名。
 /// 到自由数组转换为函数之前为止，结果仍在原有的布尔、位向量和数组片段中。
 pub(super) unsafe fn preprocess<'ctx>(
@@ -9,7 +17,6 @@ pub(super) unsafe fn preprocess<'ctx>(
     fragment: &SatLoweringFragment<'_>,
     terms: &[Z3_ast],
 ) -> Result<Option<Ast<'ctx>>, SmtError> {
-    let z3 = ctx.z3_ctx;
     if !continue_probe()? {
         return Ok(None);
     }
@@ -17,19 +24,30 @@ pub(super) unsafe fn preprocess<'ctx>(
     if !continue_probe()? {
         return Ok(None);
     }
+    let steps = sat_lowering_tactic_names(SMT_CONFIG.get().unwrap().backend)
+        .into_iter()
+        .take_while(|&name| name != c"bvarray2uf");
+    apply_steps(ctx, fragment, terms, narrowed.as_deref(), steps)
+}
+
+pub(super) unsafe fn apply_steps<'ctx>(
+    ctx: &'ctx Context,
+    fragment: &SatLoweringFragment<'_>,
+    terms: &[Z3_ast],
+    narrowed: Option<&[Ast<'ctx>]>,
+    steps: impl IntoIterator<Item = &'static CStr>,
+) -> Result<Option<Ast<'ctx>>, SmtError> {
+    let z3 = ctx.z3_ctx;
     let goal = sat::Goal::retain(z3, Z3_mk_goal(z3, false, false, false));
     for (i, &term) in terms.iter().enumerate() {
         if !continue_probe()? {
             return Ok(None);
         }
-        Z3_goal_assert(z3, goal.1, narrowed.as_ref().map_or(term, |v| v[i].z3_ast));
+        Z3_goal_assert(z3, goal.1, narrowed.map_or(term, |v| v[i].z3_ast));
     }
     if !continue_probe()? {
         return Ok(None);
     }
-    let steps = sat_lowering_tactic_names(SMT_CONFIG.get().unwrap().backend)
-        .into_iter()
-        .take_while(|&name| name != c"bvarray2uf");
     let tactic = sat_pipeline(z3, fragment.ackermann_pairs, steps);
     let Some(result) = z3_timeout::preprocess(ctx, terms, || sat::Applied::apply(z3, tactic.1, goal.1))? else {
         return Ok(None);
@@ -119,7 +137,7 @@ pub(super) unsafe fn graph(z3: Z3_context, root: Z3_ast) -> Result<Option<Vec<No
 }
 
 // 从给定的根反向标记可见符号，再向上计算哪些表达式只使用了这些符号。
-fn reachable(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Result<Vec<bool>, SmtError> {
+pub(super) fn reachable(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Result<Vec<bool>, SmtError> {
     let mut flags = vec![false; nodes.len()];
     for root in roots {
         flags[root] = true;
@@ -137,7 +155,7 @@ fn reachable(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Result<Vec<b
     Ok(flags)
 }
 
-fn supported(nodes: &[Node], mut flags: Vec<bool>, free: u32) -> Result<Vec<bool>, SmtError> {
+pub(super) fn supported(nodes: &[Node], mut flags: Vec<bool>, free: u32) -> Result<Vec<bool>, SmtError> {
     for (i, node) in nodes.iter().enumerate() {
         if stopping() {
             return Err(SmtError::ProgramStopped);
@@ -232,7 +250,8 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 break;
             }
             comparisons.clear();
-            formula = formula.substitute_bindings(&cuts).ok_or(SmtError::ProgramStopped)?;
+            let Some(projected) = probe_rewrite(formula.substitute_bindings(&cuts))? else { return Ok(false) };
+            formula = projected;
             let Some(projected) = graph(z3, formula.z3_ast)? else { return Ok(false) };
             nodes = projected;
         }
@@ -307,7 +326,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
                 bindings.push((owned(term), owned(fragment.fresh_const(z3, Z3_get_sort(z3, term))?)));
             }
         }
-        let relaxed = reduced.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        let Some(relaxed) = probe_rewrite(reduced.substitute_bindings(&bindings))? else { return Ok(false) };
         if relaxed.z3_ast == root.z3_ast {
             return Ok(false);
         }
@@ -327,22 +346,21 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         if changed > local_cost {
             let hidden_terms: Vec<_> = bindings.iter().map(|(term, _)| term.z3_ast).collect();
             let restore: Vec<_> = cuts.iter().map(|(term, atom)| (atom.clone(), term.clone())).collect();
-            let restored = owned(Z3_mk_and(z3, hidden_terms.len().try_into().unwrap(), hidden_terms.as_ptr()))
-                .substitute_bindings(&restore)
-                .ok_or(SmtError::ProgramStopped)?;
-            let hidden_terms: ahash::AHashSet<_> = flatten_connective(z3, &[restored.z3_ast], decl_kind::AND)
-                .ok_or(SmtError::ProgramStopped)?
-                .into_iter()
-                .collect();
+            let hidden = owned(Z3_mk_and(z3, hidden_terms.len().try_into().unwrap(), hidden_terms.as_ptr()));
+            let Some(restored) = probe_rewrite(hidden.substitute_bindings(&restore))? else { return Ok(false) };
+            let Some(terms) = probe_rewrite(flatten_connective(z3, &[restored.z3_ast], decl_kind::AND))? else {
+                return Ok(false);
+            };
+            let hidden_terms: ahash::AHashSet<_> = terms.into_iter().collect();
             if let Some(mixed) = comparison_congruence(ctx, fragment, root, &remaining, |t| hidden_terms.contains(&t))?
             {
-                let mixed = mixed.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+                let Some(mixed) = probe_rewrite(mixed.substitute_bindings(&bindings))? else { return Ok(false) };
                 if query(mixed.z3_ast)?.1 == Z3_L_FALSE {
                     return Ok(true);
                 }
             }
         }
-        let intact = root.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        let Some(intact) = probe_rewrite(root.substitute_bindings(&bindings))? else { return Ok(false) };
         if intact.z3_ast != root.z3_ast && intact.z3_ast != relaxed.z3_ast && query(intact.z3_ast)?.1 == Z3_L_FALSE {
             return Ok(true);
         }
@@ -378,7 +396,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
         // 取核只依赖布尔结构。即使不可见比较很少，残留的数组读和位向量等式也可能
         // 让原生求解器反复展开整条前缀。核内证明仍使用未放宽的局部前提。
         abstract_predicates(ctx, fragment, &nodes, &mut bindings)?;
-        let relaxed = formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        let Some(relaxed) = probe_rewrite(formula.substitute_bindings(&bindings))? else { return Ok(false) };
         // 只有提取假设核需要 Z3 的原生接口。核内各守卫的反证仍由所选后端执行。
         let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
         let mut cost = 0usize;
@@ -530,7 +548,7 @@ pub(super) unsafe fn proves_unsat<'ctx, B: BV>(
     }
     drop(base);
     if !bindings.is_empty() {
-        let reduced = formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+        let Some(reduced) = probe_rewrite(formula.substitute_bindings(&bindings))? else { return Ok(false) };
         if check_visible(&reduced)? {
             return Ok(true);
         }
@@ -632,7 +650,9 @@ unsafe fn paired_guards<'ctx, B: BV>(
     // 原式的布尔放宽已矛盾时，无需分组或构造任何等价假设。后续子句沿用同一套命题。
     let mut bindings = Vec::new();
     abstract_predicates(ctx, fragment, nodes, &mut bindings)?;
-    let relaxed = owned(nodes.last().unwrap().term).substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?;
+    let Some(relaxed) = probe_rewrite(owned(nodes.last().unwrap().term).substitute_bindings(&bindings))? else {
+        return Ok(false);
+    };
     let probe = solver.query_from_assertions(&[relaxed.z3_ast]);
     match probe.check_probe(SmtOperation::CheckSat, info, &[])? {
         Z3_L_FALSE => return Ok(true),
@@ -776,9 +796,8 @@ unsafe fn paired_guards<'ctx, B: BV>(
         clauses.push(clause);
     }
     check_running()?;
-    let relaxed = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()))
-        .substitute_bindings(&bindings)
-        .ok_or(SmtError::ProgramStopped)?;
+    let clauses = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
+    let Some(relaxed) = probe_rewrite(clauses.substitute_bindings(&bindings))? else { return Ok(false) };
     check_running()?;
     Z3_solver_assert(z3, probe.z3_solver, relaxed.z3_ast);
     if probe.check_probe(SmtOperation::CheckSatAssuming, info, &assumptions)? != Z3_L_FALSE {
@@ -890,7 +909,7 @@ unsafe fn comparison_congruence<'ctx>(
     let mut terms = vec![root.z3_ast];
     terms.extend(clauses.iter().map(|a| a.z3_ast));
     let formula = owned(Z3_mk_and(z3, terms.len().try_into().unwrap(), terms.as_ptr()));
-    Ok(Some(formula.substitute_bindings(&bindings).ok_or(SmtError::ProgramStopped)?))
+    probe_rewrite(formula.substitute_bindings(&bindings))
 }
 
 #[test]

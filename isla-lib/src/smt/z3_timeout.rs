@@ -32,6 +32,7 @@ thread_local! {
     static LAST_SOLVER_QUERY: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_BEFORE_ASSUMPTION_CHECK: Cell<Option<Box<dyn FnOnce(Z3_context, Z3_solver)>>> =
         const { Cell::new(None) };
+    pub(super) static TEST_ON_SUBSTITUTION: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -510,7 +511,7 @@ pub(super) fn expired_bool_proof() -> Option<SmtError> {
 
 // 只在当前线程的分区试探内生效。整式仍使用原截止时间。
 #[cfg(has_bitwuzla)]
-pub(super) struct ProbeBudget;
+pub(super) struct ProbeBudget(Option<QueryDeadline>);
 
 #[cfg(has_bitwuzla)]
 impl ProbeBudget {
@@ -520,8 +521,16 @@ impl ProbeBudget {
     }
 
     pub(super) fn half_remaining() -> Self {
-        assert!(PROBE_DEADLINE.replace(Self::deadline(Instant::now())).is_none());
-        Self
+        let outer = PROBE_DEADLINE.get();
+        let mut budget = Self::deadline(Instant::now());
+        if outer.is_some_and(|limit| budget.is_none_or(|b| limit.until < b.until)) {
+            budget = outer;
+        }
+        Self(PROBE_DEADLINE.replace(budget))
+    }
+
+    pub(super) fn until(deadline: QueryDeadline) -> Self {
+        Self(PROBE_DEADLINE.replace(Some(deadline)))
     }
 
     #[cfg(test)]
@@ -547,7 +556,7 @@ impl ProbeBudget {
 #[cfg(has_bitwuzla)]
 impl Drop for ProbeBudget {
     fn drop(&mut self) {
-        PROBE_DEADLINE.set(None);
+        PROBE_DEADLINE.set(self.0);
     }
 }
 
@@ -576,6 +585,10 @@ pub(super) fn partition_active() -> bool {
 
 // 分区以外的代入调用方仍将 None 解释为整场停止。
 pub(super) fn substitution_stopped() -> bool {
+    #[cfg(test)]
+    if let Some(run) = TEST_ON_SUBSTITUTION.take() {
+        run();
+    }
     if partition_active() {
         rewrite_stopped()
     } else {
@@ -726,20 +739,19 @@ fn checked_solver_call(
     let started = Instant::now();
     let deadline =
         deadline.or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(started, limit, source)));
-    let local = lowering
-        .and_then(|query| {
-            let global = super::z3_global_timeout_ms();
-            let global = (global != u32::MAX).then(|| Duration::from_millis(global.into()));
-            let remaining = PROBE_DEADLINE.get().map(|local| local.until.saturating_duration_since(started));
-            let limit = [global, query.ctx.config.native_timeout, query.probe_timeout.get(), remaining]
-                .into_iter()
-                .flatten()
-                .min();
-            query.timeout.set(limit);
-            limit
-        })
-        .map(|limit| QueryDeadline::new(started, limit, source))
-        .filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
+    let probe = PROBE_DEADLINE.get();
+    let local = if let Some(query) = lowering {
+        let global = super::z3_global_timeout_ms();
+        let global = (global != u32::MAX).then(|| Duration::from_millis(global.into()));
+        let remaining = probe.map(|local| local.until.saturating_duration_since(started));
+        let limit =
+            [global, query.ctx.config.native_timeout, query.probe_timeout.get(), remaining].into_iter().flatten().min();
+        query.timeout.set(limit);
+        limit.map(|limit| QueryDeadline::new(started, limit, source))
+    } else {
+        probe
+    };
+    let local = local.filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
     let effective = local.or(deadline);
     let (result, elapsed) = timed_call(
         context,
@@ -756,10 +768,9 @@ fn checked_solver_call(
             }
         },
     );
-    if local.is_some() && result == Ok(Some(z3_sys::Z3_L_UNDEF)) {
-        let reason = &lowering.unwrap().reason;
-        if reason.get() == "unknown" {
-            reason.set("timeout");
+    if let Some(query) = lowering {
+        if local.is_some() && result == Ok(Some(z3_sys::Z3_L_UNDEF)) && query.reason.get() == "unknown" {
+            query.reason.set("timeout");
         }
     }
     (result.map(|answer| answer.unwrap_or(z3_sys::Z3_L_UNDEF)), elapsed)
@@ -956,12 +967,13 @@ pub(super) fn assumption_core(
     }
     let deadline = query_deadline()
         .or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(Instant::now(), limit, source)));
+    let local = PROBE_DEADLINE.get().filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
     timed_call(
         context,
         SmtOperation::CheckSatAssuming,
         source,
         deadline,
-        None,
+        local.map(|limit| (limit, Ok(None))),
         || Some(formula_size(context, solver, assumptions.len())),
         || unsafe {
             let vector = Z3_solver_get_unsat_core(context, solver);
@@ -976,8 +988,8 @@ pub(super) fn assumption_core(
                 if stopping() {
                     return Err(Z3TimeoutError::ProgramStopped);
                 }
-                if probe_canceled() {
-                    break;
+                if probe_canceled() || local.is_some_and(|limit| Instant::now() >= limit.until) {
+                    return Ok(None);
                 }
                 if let Some(deadline) = deadline {
                     if Instant::now() >= deadline.until {
@@ -986,11 +998,11 @@ pub(super) fn assumption_core(
                 }
                 set.insert(Z3_ast_vector_get(context, core.1, i));
             }
-            Ok(set)
+            Ok(Some(set))
         },
     )
     .0?
-    .transpose()
+    .unwrap_or(Ok(None))
 }
 
 #[allow(non_snake_case)]

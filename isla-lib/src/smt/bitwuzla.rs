@@ -1,8 +1,13 @@
 //! 在共享 DAG 上直译。直译和模型恢复只在持有 Z3 上下文的线程执行。
 mod aligned;
+mod grid;
 pub(super) use aligned::alignment;
+pub(super) use grid::refute_grid;
+#[cfg(test)]
+pub(super) use grid::TEST_GRID_START;
 mod ffi;
 mod qfabv;
+pub(super) const DELAY: std::time::Duration = qfabv::DELAY;
 mod replay;
 use self::ffi::*;
 use super::{decl_kind, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
@@ -26,6 +31,7 @@ thread_local! {
     pub(super) static TEST_Z3_RESULTS: std::cell::Cell<Vec<(Z3_lbool, bool)>> = const { std::cell::Cell::new(Vec::new()) };
     pub(super) static TEST_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_ASSERTIONS: std::cell::Cell<(Z3_ast, usize)> = const { std::cell::Cell::new((ptr::null_mut(), 0)) };
+    static TEST_AFTER_TRANSLATE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static TEST_MODEL_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TEST_RACE: std::cell::Cell<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_START_SEARCH: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
@@ -164,9 +170,17 @@ pub(super) unsafe fn check(
         }
         return answer;
     }
-    let mut session = Session::new(query.seed, interrupt);
+    let mut session = Session::with_abstraction(query.seed, interrupt, query.bitwuzla_abstraction);
     if !session.assert_roots(z3, roots.clone()) {
         return Z3_L_UNDEF;
+    }
+    if !query.bitwuzla_abstraction {
+        // 局部证书和网格使用同一配置，不在证书内部发起其它竞速。
+        let answer = bitwuzla_check_sat(session.solver);
+        if answer == BITWUZLA_UNKNOWN {
+            return Z3_L_UNDEF;
+        }
+        return finish(query, &session, answer, &session.interrupt);
     }
     if session.interrupt.cancel.is_none()
         && query.timeout.get().is_none()
@@ -194,7 +208,7 @@ pub(super) unsafe fn compete<'ctx, T>(
     solver: Z3_solver,
     until: Instant,
     info: SourceLoc,
-    run: impl FnOnce() -> Result<Option<T>, SmtError>,
+    run: impl FnOnce(&[Z3_ast], &std::sync::mpsc::Receiver<()>) -> Result<Option<T>, SmtError>,
 ) -> Result<Outcome<T>, SmtError> {
     use crate::executor::program_control;
     let start = Instant::now();
@@ -305,7 +319,7 @@ pub(super) unsafe fn compete<'ctx, T>(
         }
         let reset = Reset(cancel);
         assert!(EXACT_DONE.replace(Some(done)).is_none());
-        let probe = run();
+        let probe = run(&roots, &wait);
         #[cfg(test)]
         if let Some(release) = TEST_AFTER_PROBE.take() {
             release.send(()).unwrap();
@@ -458,11 +472,18 @@ impl<'ctx> Prefix<'ctx> {
 
 impl Session {
     unsafe fn new(seed: Option<u32>, interrupt: Interrupt) -> Self {
+        Self::with_abstraction(seed, interrupt, true)
+    }
+
+    unsafe fn with_abstraction(seed: Option<u32>, interrupt: Interrupt, abstraction: bool) -> Self {
         #[cfg(test)]
         TEST_SESSIONS.set(TEST_SESSIONS.get() + 1);
         let tm = bitwuzla_term_manager_new();
         let options = bitwuzla_options_new();
         bitwuzla_set_option(options, BITWUZLA_OPT_PRODUCE_MODELS, 1);
+        if !abstraction {
+            bitwuzla_set_option(options, BITWUZLA_OPT_ABSTRACTION, 0);
+        }
         if let Some(seed) = seed {
             bitwuzla_set_option(options, BITWUZLA_OPT_SEED, u64::from(seed));
         }
@@ -483,7 +504,7 @@ impl Session {
         for root in roots {
             pending.push((root, false));
             while let Some((node, ready)) = pending.pop() {
-                if self.interrupt.stopped() {
+                if exact_done() || self.interrupt.stopped() {
                     return false;
                 }
                 if self.translated.terms.contains_key(&node) {
@@ -515,6 +536,10 @@ impl Session {
                     self.translated.bounds.push(node);
                 }
                 self.translated.terms.insert(node, term);
+                #[cfg(test)]
+                if let Some(run) = TEST_AFTER_TRANSLATE.take() {
+                    run();
+                }
             }
             bitwuzla_assert(self.solver, self.translated.terms[&root]);
             #[cfg(test)]
