@@ -2827,6 +2827,99 @@ pub(super) mod tests {
 
     #[cfg(has_bitwuzla)]
     #[test]
+    fn carry_resamples_constant_sum() {
+        if !default_tactic_child("smt::query::tests::carry_resamples_constant_sum") {
+            return;
+        }
+        // 换样发生在断言基项定义之前，此时只有一条局部前提。
+        z3_timeout::TEST_BEFORE_ASSUMPTION_CHECK.set(Some(Box::new(|ctx, solver| unsafe {
+            assert_eq!(Z3_ast_vector_size(ctx, Z3_solver_get_assertions(ctx, solver)), 1);
+        })));
+        // 首个局部模型选择零，重取样必须选择 x。原式只有选择零时才有见证。
+        check_carry_grid(
+            "(ite (= choice #b0) #x00 x)",
+            "(not (= ((_ extract 0 0) a) #b0))",
+            "(= choice #b0)",
+            Some((3, true)),
+        );
+        assert!(z3_timeout::TEST_BEFORE_ASSUMPTION_CHECK.take().is_none());
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
+    fn carry_splits_parity_and_excludes_unreachable_rows() {
+        if !default_tactic_child("smt::query::tests::carry_splits_parity_and_excludes_unreachable_rows") {
+            return;
+        }
+        for (arm, sat) in
+            [("false", false), ("(= ((_ extract 2 0) a) #b110)", true), ("(= ((_ extract 2 0) a) #b111)", true)]
+        {
+            check_carry_grid("x", "(not (= a #x04))", arm, Some((6, sat)));
+        }
+        // 偶数组的中间一行只含低三位为 4 的值。若放宽前提后仍保留该行，就会得到伪候选。
+        check_carry_grid(
+            "x",
+            "(not (= ((_ extract 2 0) a) #b100))",
+            "(= ((_ extract 2 0) a) (concat ((_ extract 0 0) tag) #b00))",
+            Some((5, false)),
+        );
+        // 偶数组能证明选择器为 1，奇数组无法证明。不能只交付偶数组的反证。
+        check_carry_grid(
+            "(bvadd x (ite (= choice #b0) #x00 #x02))",
+            "(not (and (= ((_ extract 0 0) a) #b0) (= choice #b0)))",
+            "(= choice #b0)",
+            None,
+        );
+    }
+
+    #[cfg(has_bitwuzla)]
+    fn check_carry_grid(addend: &str, premise: &str, arm: &str, expected: Option<(usize, bool)>) {
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        // 加 4 和加 2 把低三位分成三段。加 2 后低位回绕且高位不变的分支恒假。
+        let input = CString::new(format!(
+            "(declare-const x (_ BitVec 8)) (declare-const tag (_ BitVec 2))
+             (declare-const choice (_ BitVec 1)) (declare-const p Bool) (declare-const q Bool)
+             (define-fun a () (_ BitVec 8) (bvadd {addend} #x03))
+             (define-fun y () (_ BitVec 8) (bvadd a #x02))
+             (define-fun z () (_ BitVec 8) (bvadd a #x04))
+             (assert (and {premise} (or (= tag #b00) (= tag #b01))
+                          (or (and {arm} (or p q) (= tag #b01))
+                              (and (= tag #b00) (= ((_ extract 7 3) z) ((_ extract 7 3) a))
+                                   (= ((_ extract 7 3) y) ((_ extract 7 3) a))
+                                   (bvult ((_ extract 2 0) y) ((_ extract 2 0) a))))))"
+        ))
+        .unwrap();
+        let root = unsafe { parse_assertion(&ctx, &input) };
+        let deadline = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_secs(20), info);
+        z3_timeout::with_query_deadline(deadline, || unsafe {
+            let fragment = sat_lowering_fragment(&ctx, &[root.z3_ast], true).unwrap().unwrap();
+            let outcome = partition::carry(&ctx, &fragment, &root, info, HEAVY_QUERIES.try_acquire().unwrap()).unwrap();
+            assert_eq!(HEAVY_QUERIES.active(), 0);
+            let Some((rows, sat)) = expected else {
+                assert_eq!(partition::TEST_GRID.take(), (0, 0));
+                assert!(matches!(outcome, partition::Outcome::Unknown));
+                return;
+            };
+            assert_eq!(partition::TEST_GRID.take(), (rows, 2), "{premise} {arm}");
+            if !sat {
+                assert!(matches!(outcome, partition::Outcome::Unsat));
+                return;
+            }
+            let partition::Outcome::Candidate(locks) = outcome else { panic!("遗漏可满足分支 {arm}") };
+            let solver = Solver::<B64>::new(&ctx);
+            let exact = lower_assertion(&solver, &root);
+            for lock in locks {
+                Z3_solver_assert(ctx.z3_ctx, exact.z3_solver, lock.z3_ast);
+            }
+            assert_eq!(exact.check_lowered(SmtOperation::CheckSat, &[], info), Ok(Z3_L_TRUE));
+            assert!(witness_shadow::verify_complete_query(&ctx, exact.model(), &[root.z3_ast], None));
+        });
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
     fn carry_partition_requires_every_cell() {
         if !default_tactic_child("smt::query::tests::carry_partition_requires_every_cell") {
             return;
