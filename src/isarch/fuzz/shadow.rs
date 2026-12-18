@@ -768,9 +768,7 @@ fn analyze_single_path<B: BV>(
         for v in 0..(1u64 << leaf.width) {
             let bindings = HashMap::from([(leaf.sym, B64::new(v, leaf.width))]);
             let (subst, _) = build_leaf_subst(&bindings, &dependent_defs);
-            let ok = leaf_assertions
-                .iter()
-                .all(|assertion| substitute_and_fold(assertion, &subst) != Exp::Bool(false));
+            let ok = leaf_assertions.iter().all(|assertion| substitute_and_fold(assertion, &subst) != Exp::Bool(false));
             if ok {
                 valid.push(v);
             }
@@ -1160,7 +1158,11 @@ fn analyze_single_path<B: BV>(
 }
 
 /// 跨同子句/同构造子的退休路径与 `SyncTrap` 路径共享语法 `dst` / `src` 槽位。
-pub fn analyze_paths<B: BV>(paths: &[ResidentPath<B>], shared: &SharedState<B>, threads: usize) -> Vec<ClauseIoSignature> {
+pub fn analyze_paths<B: BV>(
+    paths: &[ResidentPath<B>],
+    shared: &SharedState<B>,
+    threads: usize,
+) -> Vec<ClauseIoSignature> {
     let workers = threads.max(1).min(paths.len().max(1));
     let mut signatures: Vec<ClauseIoSignature> = if workers <= 1 {
         paths.iter().enumerate().map(|(index, path)| analyze_single_path(index, path, shared)).collect()

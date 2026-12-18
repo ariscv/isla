@@ -86,14 +86,8 @@ impl MutationArm {
     pub const COUNT: usize = 6;
 
     #[allow(dead_code)]
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::WithinClass,
-        Self::Neighbor,
-        Self::Shadow,
-        Self::PreludeWithinClass,
-        Self::SdModel,
-        Self::SimFuzz,
-    ];
+    pub const ALL: [Self; Self::COUNT] =
+        [Self::WithinClass, Self::Neighbor, Self::Shadow, Self::PreludeWithinClass, Self::SdModel, Self::SimFuzz];
 
     #[inline]
     pub fn index(self) -> usize {
@@ -125,14 +119,7 @@ pub struct ArmStats {
 
 impl ArmStats {
     fn new(arm: MutationArm) -> Self {
-        Self {
-            name: arm.as_str(),
-            pulls: 0,
-            dispatches: 0,
-            total_reward: 0.0,
-            novelty_hits: 0,
-            bug_hits: 0,
-        }
+        Self { name: arm.as_str(), pulls: 0, dispatches: 0, total_reward: 0.0, novelty_hits: 0, bug_hits: 0 }
     }
 
     pub fn mean_reward(&self) -> f64 {
@@ -427,12 +414,7 @@ mod tests {
     #[test]
     fn ucb1_includes_simfuzz_and_sdmodel_arms_in_cold_start_and_telemetry() {
         let mut mab = MabScheduler::new(MabMode::Ucb1, 42);
-        let eligible = [
-            MutationArm::WithinClass,
-            MutationArm::Shadow,
-            MutationArm::SdModel,
-            MutationArm::SimFuzz,
-        ];
+        let eligible = [MutationArm::WithinClass, MutationArm::Shadow, MutationArm::SdModel, MutationArm::SimFuzz];
         let mut pulled = Vec::new();
         for _ in 0..eligible.len() {
             let arm = mab.select(&eligible);

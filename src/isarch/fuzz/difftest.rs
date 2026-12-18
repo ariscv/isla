@@ -114,11 +114,8 @@ impl ExecutionResult {
         if self.observation.status == super::platform::observation::RunStatus::Cancelled && !path.exists() {
             return None;
         }
-        let parsed = if std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some() {
-            read_dat_keep(&path)
-        } else {
-            read_dat(&path)
-        };
+        let parsed =
+            if std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some() { read_dat_keep(&path) } else { read_dat(&path) };
         match parsed {
             Ok(mut points) => {
                 if std::env::var_os("ISLA_COV_FEEDBACK_LINE_ONLY").is_some() {
