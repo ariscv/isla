@@ -255,14 +255,7 @@ fn decode_rv32_word(word: u32) -> DecodedInsn {
                 0x2 | 0x3 => InstructionClass::IntCompare,
                 _ => InstructionClass::IntArith,
             };
-            DecodedInsn {
-                class,
-                rs1: Some(rs1),
-                rs2: None,
-                mem_width: None,
-                mem_imm: 0,
-                is_word_op: opcode == 0x1b,
-            }
+            DecodedInsn { class, rs1: Some(rs1), rs2: None, mem_width: None, mem_imm: 0, is_word_op: opcode == 0x1b }
         }
         // STORE
         0x23 => {
@@ -367,11 +360,8 @@ fn decode_rv32_word(word: u32) -> DecodedInsn {
         },
         // SYSTEM (ECALL / EBREAK / CSR / SFENCE.VMA)
         0x73 => {
-            let class = if funct3 == 0 && (word >> 25) == 0x09 {
-                InstructionClass::Fence
-            } else {
-                InstructionClass::CsrSystem
-            };
+            let class =
+                if funct3 == 0 && (word >> 25) == 0x09 { InstructionClass::Fence } else { InstructionClass::CsrSystem };
             DecodedInsn {
                 class,
                 rs1: (funct3 != 0).then_some(rs1),
@@ -542,11 +532,7 @@ fn fpr_name(reg: Option<u8>) -> Option<String> {
 ///
 /// 当 `switch_hardware_only == true`（`DrvFuzzMode::Only` 或 `Hybrid` 中的 SDModel 旁路）时，
 /// 同步清理 `post_registers`/`checks`/`shadow` 并将结局切换为 `hardware_only`（DUT vs REF 差分）模式。
-pub fn apply_sdmodel_mutation(
-    sample: &mut Sample,
-    rng: &mut impl RngCore,
-    switch_hardware_only: bool,
-) -> Value {
+pub fn apply_sdmodel_mutation(sample: &mut Sample, rng: &mut impl RngCore, switch_hardware_only: bool) -> Value {
     let decoded = decode_sample_insn(sample);
     let gprs = mutable_gpr_names(sample);
     let fprs = mutable_fpr_names(sample);

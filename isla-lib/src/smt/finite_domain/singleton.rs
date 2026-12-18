@@ -1,5 +1,4 @@
 //! 从原生布尔查询的必真合取项中提取单值有限域和取余零测试。
-use crate::executor::program_control::stopping;
 use crate::smt::arithmetic::{bitvector_constant_operand, zero_remainder_operands};
 use crate::smt::prefix_range::{GuardedLeaves, Overlap, OverlapTarget, RotatedBounds};
 use crate::smt::rewrite::{
@@ -7,6 +6,7 @@ use crate::smt::rewrite::{
     Z3_get_numeral_binary_string,
 };
 use crate::smt::witness_shadow::owned_ast;
+use crate::smt::z3_timeout::rewrite_stopped as stopping;
 use crate::smt::*;
 use ahash::{AHashMap, AHashSet};
 use num_bigint::BigUint;
@@ -289,7 +289,6 @@ pub(in crate::smt) fn lower_zero_remainders_in_batch<'ctx, I: IntoIterator<Item 
     state: &mut DivisorDomains,
     prefix_from: impl FnOnce(usize) -> I,
 ) -> Option<Vec<Ast<'ctx>>> {
-    use z3_timeout::rewrite_stopped as stopping;
     if roots.is_empty()
         || !context.has_unbounded_rewriting()
         || context.config.proof

@@ -124,8 +124,7 @@ impl PlatformRunner for ChipyardRunner {
     ) -> ExecutionResult {
         let hardware_only = matches!(case.expected, ExpectedOutcome::UnmodeledSailException { .. });
         let verilator_cov = self.config.dut.verilator_coverage && request.feedback.enabled("verilator_cov");
-        let always_dump =
-            self.config.dut.verilator_coverage && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+        let always_dump = self.config.dut.verilator_coverage && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
         spike::execute_pair(
             &self.config,
             sample,

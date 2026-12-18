@@ -95,6 +95,7 @@ pub(in crate::smt) unsafe fn refute_grid<'ctx>(
                     // 子格可能已经消去等式、丢弃局部前提。这里只取自由常量的候选解释，
                     // 未出现的输入留给完整查询补全。数组的默认值和写链也必须一起保留。
                     cancel.store(true, Ordering::Release);
+                    let interrupt = Interrupt { until: Some(until), cancel: None };
                     let mut locks = Vec::new();
                     for &node in &session.0.translated.applications {
                         if exact_done() || sat::interrupted(Some(until)) {
@@ -102,7 +103,8 @@ pub(in crate::smt) unsafe fn refute_grid<'ctx>(
                         }
                         let app = rewrite::ast_as_app_unchecked(ctx.z3_ctx, node);
                         if Z3_get_app_num_args(ctx.z3_ctx, app) == 0 {
-                            locks.push(witness_shadow::owned_ast(ctx, node).mk_eq(&session.0.value(ctx, node)));
+                            let Some(value) = session.0.value(ctx, node, &interrupt) else { return Outcome::Unknown };
+                            locks.push(witness_shadow::owned_ast(ctx, node).mk_eq(&value));
                         }
                     }
                     return if locks.is_empty() { Outcome::Unknown } else { Outcome::Candidate(locks) };
