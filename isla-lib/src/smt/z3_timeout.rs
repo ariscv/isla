@@ -1064,7 +1064,7 @@ pub(super) fn timeout_Z3_model_eval(
         context,
         SmtOperation::ModelEval,
         source,
-        None,
+        query_deadline(),
         None,
         || None,
         || unsafe { model_eval(context, model, ast, completion, result) },

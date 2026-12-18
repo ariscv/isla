@@ -5596,14 +5596,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         let target = original_target.map(|target| target.z3_ast);
-        let flat_query = match self.flat_query(
-            &assumptions,
-            pending.len(),
-            &[],
-            original_target,
-            info,
-            query::FlatQueryMode::AllowSlices,
-        ) {
+        // 可选目标化简为恒真后仍须检查完整路径，并沿用布尔证明的原生搜索准入和截止时间。
+        let purpose = if z3_timeout::optional_bool_deadline().is_some() {
+            query::QueryPurpose::BooleanProof
+        } else {
+            query::QueryPurpose::General
+        };
+        let mode = purpose.flat_query_mode(self, true, &assumptions).expect("完整路径检查必须有扁平查询模式");
+        let flat_query = match self.flat_query(&assumptions, pending.len(), &[], original_target, info, mode) {
             Ok(Some(query::FlatQuery::ProvenUnsat)) => return Unsat,
             Ok(Some(query::FlatQuery::VerifiedSat)) => return Sat,
             Ok(Some(query::FlatQuery::Complete(query))) => Some(query),

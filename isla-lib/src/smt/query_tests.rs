@@ -3879,6 +3879,59 @@ fn optional_bool_proof_limits_simplification_after_cached_witness() {
 
 #[cfg(has_bitwuzla)]
 #[test]
+fn optional_bool_proof_checks_the_path_for_a_simplified_tautology() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::optional_bool_proof_checks_the_path_for_a_simplified_tautology"
+    )) {
+        return;
+    }
+    configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let word = flat_query_prefix(&mut solver, info);
+    let tautology = entry_eq(Var(word), Var(word));
+    let (release, gate) = std::sync::mpsc::channel();
+    bitwuzla::TEST_START_SEARCH.set(Some(gate));
+    let result = solver.check_sat_with_for_bool(&tautology, info);
+    release.send(()).unwrap();
+    assert_eq!(result, Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" }));
+    assert!(bitwuzla::TEST_START_SEARCH.take().is_none());
+    assert!(!solver.has_stashed_model());
+    z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::from_secs(5));
+    assert_eq!(solver.check_sat_with_for_bool(&tautology, info), Sat);
+    solver.assert_eq(Var(word), smtlib::bits64(514, 16));
+    assert_eq!(solver.check_sat_with_for_bool(&tautology, info), Unsat);
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn optional_bool_proof_cached_model_uses_the_outer_deadline() {
+    in_default_process("optional_bool_proof_cached_model_uses_the_outer_deadline", || {
+        configure_z3_timeout(Some(Duration::from_secs(1)));
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let goal = Var(solver.declare_const(Ty::Bool, info));
+        assert_eq!(solver.check_sat_with(&goal, info), Sat);
+        z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::ZERO);
+        z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.set(true);
+        let outer = z3_timeout::QueryDeadline::new(Instant::now(), Duration::from_millis(50), info);
+        let result = z3_timeout::with_query_deadline(outer, || solver.check_sat_with_for_bool(&goal, info));
+        let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) = result else {
+            panic!("缓存求值应报告外层超时，实际为 {result:?}");
+        };
+        assert_eq!(timeout.operation, SmtOperation::ModelEval);
+        assert_eq!(timeout.limit, Duration::from_millis(50));
+        assert!(!z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.get());
+        assert!(!solver.bool_proof_expired());
+        assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+    });
+}
+
+#[cfg(has_bitwuzla)]
+#[test]
 fn optional_bool_proof_interrupts_race_and_discards_prefix() {
     if !crate::run_in_test_process(concat!(module_path!(), "::optional_bool_proof_interrupts_race_and_discards_prefix"))
     {

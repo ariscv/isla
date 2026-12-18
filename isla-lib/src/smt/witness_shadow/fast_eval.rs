@@ -556,9 +556,7 @@ pub(super) unsafe fn recompute_witness<'ctx>(
     let z3 = ctx.z3_ctx;
     let mut definitions = AHashMap::new();
     for &term in premises {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         if let Some((decl, expr)) = scalar_definition(ctx, term) {
             // 多条等式可能约束同一个输入，不从中任选一条作为定义。
             definitions.entry(decl).and_modify(|binding| *binding = None).or_insert(Some(expr));
@@ -576,9 +574,7 @@ pub(super) unsafe fn recompute_witness<'ctx>(
         }
         let mut candidate = None;
         for (&decl, expr) in &definitions {
-            if program_control::stopping() {
-                return None;
-            }
+            z3_timeout::check_query().ok()?;
             let Some(expr) = *expr else { continue };
             let value = evaluator.eval(expr);
             let old = Z3_model_get_const_interp(z3, source, decl);
@@ -590,7 +586,10 @@ pub(super) unsafe fn recompute_witness<'ctx>(
                 EvalVal::Bv { width, val } => bv_literal(ctx, width, val),
                 _ => continue,
             };
-            let trial = candidate.get_or_insert_with(|| copy_model(ctx, source));
+            if candidate.is_none() {
+                candidate = Some(copy_witness_model(ctx, source)?);
+            }
+            let trial = candidate.as_ref().unwrap();
             Z3_add_const_interp(z3, trial.model, decl, concrete.z3_ast);
         }
         candidate

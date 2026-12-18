@@ -17,6 +17,7 @@ const WITNESS_COMPLETION_BUDGET: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 thread_local! {
+    static TEST_MODEL_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EXPIRE_AFTER_QUERY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -230,7 +231,8 @@ impl<'ctx> Bank<'ctx> {
                 return (data, None);
             }
             if current == Some(true) {
-                let model = verify_completed_model(copy_model(self.ctx, source), root.z3_ast);
+                let model =
+                    copy_witness_model(self.ctx, source).and_then(|copy| verify_completed_model(copy, root.z3_ast));
                 data["class"] =
                     serde_json::json!(if model.is_some() { "already_satisfied" } else { "unverified_model" });
                 return (data, model);
@@ -253,6 +255,10 @@ impl<'ctx> Bank<'ctx> {
             Z3_solver_set_params(self.ctx.z3_ctx, local.solver, params);
             Z3_params_dec_ref(self.ctx.z3_ctx, params);
             for i in 0..Z3_model_get_num_consts(self.ctx.z3_ctx, source) {
+                if z3_timeout::check_query().is_err() {
+                    data["class"] = serde_json::json!("stopped");
+                    return (data, None);
+                }
                 let decl = Z3_model_get_const_decl(self.ctx.z3_ctx, source, i);
                 let value = Z3_model_get_const_interp(self.ctx.z3_ctx, source, decl);
                 assert!(!value.is_null(), "已枚举的旧常量必须有解释");
@@ -267,7 +273,10 @@ impl<'ctx> Bank<'ctx> {
             data["check_milliseconds"] = serde_json::json!(check_started.elapsed().as_secs_f64() * 1000.0);
             data["milliseconds"] = serde_json::json!(started.elapsed().as_secs_f64() * 1000.0);
             if result == Z3_L_TRUE {
-                let model = copy_query_model(self.ctx, local.solver);
+                let Some(model) = copy_query_model(self.ctx, local.solver) else {
+                    data["class"] = serde_json::json!("stopped");
+                    return (data, None);
+                };
                 let verified = evaluate_bool(self.ctx, model.model, root.z3_ast, true);
                 assert_ne!(verified, Some(false), "局部SAT模型不得违反完整前提");
                 if verified != Some(true) {
@@ -304,16 +313,21 @@ impl<'ctx> Bank<'ctx> {
             let root = Z3_mk_and(self.ctx.z3_ctx, terms.len().try_into().expect("见证前提过多"), terms.as_ptr());
             Z3_inc_ref(self.ctx.z3_ctx, root);
             let root = Ast { ctx: self.ctx, z3_ast: root };
+            let stopped = || (serde_json::json!({"sat_claim":false,"reason":"stopped"}), None);
             for source in self.models.iter().rev() {
                 if z3_timeout::check_query().is_err() {
-                    return (serde_json::json!({"sat_claim":false,"reason":"stopped"}), None);
+                    return stopped();
                 }
                 attempts += 1;
                 let partial = evaluate_bool(self.ctx, *source, root.z3_ast, false);
+                if z3_timeout::check_query().is_err() {
+                    return stopped();
+                }
                 match partial {
                     Some(true) => {
                         // 补全会写入模型。见证池和事务保存点可能共享原模型。
-                        let Some(model) = verify_completed_model(copy_model(self.ctx, *source), root.z3_ast) else {
+                        let Some(copy) = copy_witness_model(self.ctx, *source) else { return stopped() };
+                        let Some(model) = verify_completed_model(copy, root.z3_ast) else {
                             continue;
                         };
                         return (
@@ -336,12 +350,15 @@ impl<'ctx> Bank<'ctx> {
                 if partial != Some(false) {
                     let declarations = std::cell::OnceCell::new();
                     for ones in [false, true] {
-                        let model = copy_model(self.ctx, *source);
+                        let Some(model) = copy_witness_model(self.ctx, *source) else { return stopped() };
                         if let Some(declarations) =
                             declarations.get_or_init(|| missing_scalars(self.ctx, *source, root.z3_ast))
                         {
                             missing += declarations.len();
                             for &decl in declarations {
+                                if z3_timeout::check_query().is_err() {
+                                    return stopped();
+                                }
                                 let sort = Z3_get_range(self.ctx.z3_ctx, decl);
                                 let value = match Z3_get_sort_kind(self.ctx.z3_ctx, sort) {
                                     SortKind::Bool => Ast::mk_bool(self.ctx, ones),
@@ -381,6 +398,9 @@ impl<'ctx> Bank<'ctx> {
                 if let Some(&target) = terms.last() {
                     let targets = repairs.get_or_init(|| repair_targets(self.ctx, target, try_disjuncts));
                     for target in targets {
+                        if z3_timeout::check_query().is_err() {
+                            return stopped();
+                        }
                         let field = BitfieldValue::from_target(target);
                         let model = repair_equality(target, *source, None, &mut 48, |model, budget| {
                             attempts += 1;
@@ -439,6 +459,50 @@ impl Drop for Bank<'_> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    #[test]
+    fn optional_bool_proof_stops_witness_repair_after_expiry() {
+        if !crate::run_in_test_process(concat!(
+            module_path!(),
+            "::optional_bool_proof_stops_witness_repair_after_expiry"
+        )) {
+            return;
+        }
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        let missing = solver.declare_const(Ty::Bool, info);
+        let target = solver.translate_exp(&Exp::Var(missing));
+        for value in [false, true] {
+            solver.remember_witness_inputs(&[(flag, ConstantValue::Bool(value))]);
+        }
+        assert_eq!(solver.shadow_witnesses.models.len(), 2);
+        // 首个模型缺少目标，快速求值无结论，原生求值期间到期。
+        z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.set(true);
+        let proof = z3_timeout::OptionalBoolProof::start(info).unwrap();
+        let (evaluation, saved) = solver.shadow_witnesses.prove(&[target.z3_ast], false);
+        assert_eq!(evaluation["reason"], "stopped");
+        assert!(saved.is_none());
+        assert_eq!(TEST_MODEL_COPIES.get(), 0);
+        drop(proof);
+        z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.set(true);
+        let proof = z3_timeout::OptionalBoolProof::start(info).unwrap();
+        assert!(!solver.repair_boolean_target_witness(&target, Some(&target), &[target.z3_ast]));
+        assert!(!z3_timeout::TEST_INTERRUPT_NEXT_MODEL_EVAL.get());
+        assert_eq!(TEST_MODEL_COPIES.get(), 0);
+        assert!(!solver.has_stashed_model());
+        drop(proof);
+        // 快速求值本身发现到期时，不应再登记原生模型核验。
+        z3_timeout::TEST_OPTIONAL_BOOL_PROOF_BUDGET.set(Duration::ZERO);
+        let proof = z3_timeout::OptionalBoolProof::start(info).unwrap();
+        let source = solver.shadow_witnesses.models[0];
+        assert_eq!(unsafe { evaluate_bool(&ctx, source, target.z3_ast, false) }, None);
+        assert!(z3_timeout::verification_error().is_none());
+        drop(proof);
+        assert!(solver.repair_boolean_target_witness(&target, Some(&target), &[target.z3_ast]));
+    }
 
     fn long_seed_premise<'ctx>(word: &Ast<'ctx>, expected: u64) -> Ast<'ctx> {
         let one = Ast::mk_bv_u64(word.ctx, 8, 1);
@@ -3090,11 +3154,22 @@ unsafe fn copy_model(ctx: &Context, source: Z3_model) -> ModelCopy<'_> {
     copy_model_while(ctx, source, || true).unwrap()
 }
 
+// 普通查询保留原来的复制路径。可选证明在复制常量、函数解释及其参数时均检查截止时间。
+unsafe fn copy_witness_model(ctx: &Context, source: Z3_model) -> Option<ModelCopy<'_>> {
+    if z3_timeout::optional_bool_deadline().is_none() {
+        return Some(copy_model(ctx, source));
+    }
+    z3_timeout::check_query().ok()?;
+    copy_model_while(ctx, source, || z3_timeout::check_query().is_ok())
+}
+
 unsafe fn copy_model_while(
     ctx: &Context,
     source: Z3_model,
     mut proceed: impl FnMut() -> bool,
 ) -> Option<ModelCopy<'_>> {
+    #[cfg(test)]
+    TEST_MODEL_COPIES.set(TEST_MODEL_COPIES.get() + 1);
     // Z3_mk_model 会使 Z3_solver_get_model 返回的借用句柄失效。
     let retained = ModelCopy::retain(ctx, source);
     let source = retained.model;
@@ -3180,9 +3255,9 @@ pub(super) fn verify_complete_query(
     }
 }
 
-unsafe fn copy_query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
+unsafe fn copy_query_model(ctx: &Context, query: Z3_solver) -> Option<ModelCopy<'_>> {
     let source = query_model(ctx, query);
-    copy_model(ctx, source.model)
+    copy_witness_model(ctx, source.model)
 }
 
 unsafe fn query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
@@ -3191,6 +3266,7 @@ unsafe fn query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
 }
 
 unsafe fn evaluate_ast(ctx: &Context, model: Z3_model, ast: Z3_ast, completion: bool) -> Option<Z3_ast> {
+    z3_timeout::check_query().ok()?;
     z3_timeout::verify_model_eval(ctx.z3_ctx, model, ast, z3_timeout::ModelEvalMode::Verify { completion }).ok()?
 }
 
@@ -3221,6 +3297,7 @@ unsafe fn missing_scalars(ctx: &Context, model: Z3_model, root: Z3_ast) -> Optio
     let mut seen = HashSet::new();
     let mut decls = Vec::new();
     while let Some(node) = pending.pop() {
+        z3_timeout::check_query().ok()?;
         if !seen.insert(node as usize) {
             continue;
         }
@@ -3457,11 +3534,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    fn repair_target_witness(&mut self, original: &Ast<'ctx>, target: &Ast<'ctx>) -> bool {
+    fn repair_candidates(&self) -> impl Iterator<Item = Z3_model> + '_ {
         let current = self.stashed_model;
-        let previous = self.shadow_witnesses.models.iter().rev().copied().filter(|&model| Some(model) != current);
-        let mut candidates = current.into_iter().chain(previous);
-        let model = candidates.find_map(|source| unsafe { repair_compound(original, source, target.z3_ast, true) });
+        let previous = self.shadow_witnesses.models.iter().rev().copied().filter(move |&model| Some(model) != current);
+        current.into_iter().chain(previous).take_while(|_| z3_timeout::check_query().is_ok())
+    }
+
+    fn repair_target_witness(&mut self, original: &Ast<'ctx>, target: &Ast<'ctx>) -> bool {
+        let model = self
+            .repair_candidates()
+            .find_map(|source| unsafe { repair_compound(original, source, target.z3_ast, true) });
         if let Some(model) = model {
             self.install_witness(model);
             true
@@ -3539,7 +3621,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         original_target: Option<&Ast<'ctx>>,
         assumptions: &[Z3_ast],
     ) -> bool {
-        if !self.allows_witness_search() || (self.stashed_model.is_none() && self.shadow_witnesses.models.is_empty()) {
+        if !self.allows_witness_search()
+            || (self.stashed_model.is_none() && self.shadow_witnesses.models.is_empty())
+            || z3_timeout::check_query().is_err()
+        {
             return false;
         }
         let original =
@@ -3555,14 +3640,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
 
         let Some(original_target) = original_target else { return false };
+        if z3_timeout::check_query().is_err() {
+            return false;
+        }
         let rotation = rotated_range::RotatedTarget::new(original_target);
         if rotation.is_empty() || z3_timeout::check_query().is_err() {
             return false;
         }
-        let current = self.stashed_model;
-        let previous = self.shadow_witnesses.models.iter().rev().copied().filter(|&model| Some(model) != current);
-        let mut sources = current.into_iter().chain(previous);
-        let model = sources.find_map(|source| unsafe { rotation.repair(&original, source) });
+        let model = self.repair_candidates().find_map(|source| unsafe { rotation.repair(&original, source) });
         if let Some(model) = model {
             self.install_witness(model);
             true
@@ -3675,7 +3760,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         premises: &Ast<'ctx>,
     ) -> Result<Option<ModelCopy<'ctx>>, SmtError> {
         unsafe {
-            let model = copy_query_model(self.ctx, query);
+            let Some(model) = copy_query_model(self.ctx, query) else { return Ok(None) };
             let verified = verify_or_complete_array_reads(self.ctx, model, premises.z3_ast);
             if program_control::stopping() {
                 return Err(SmtError::ProgramStopped);
@@ -4001,7 +4086,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if witness_time_left(deadline).is_zero() {
                 return Expired;
             }
-            let model = copy_query_model(self.ctx, query.z3_solver);
+            let Some(model) = copy_query_model(self.ctx, query.z3_solver) else { return Expired };
             let mode = z3_timeout::ModelEvalMode::Verify { completion: true };
             match z3_timeout::verify_model_eval(z3, model.model, divisor.z3_ast, mode) {
                 Err(error) => return Hit(Error(error)),
@@ -4125,7 +4210,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let depth0 = self.transaction_depth() == 0;
         if self.shadow_witnesses.models.is_empty()
             || (!depth0 && !entry_branch && !fast_enabled() && !self.allows_witness_search())
-            || program_control::stopping()
+            || z3_timeout::check_query().is_err()
         {
             return false;
         }
@@ -4136,7 +4221,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return false;
         };
         if unsafe { evaluate_bool(self.ctx, model.model, original.z3_ast, true) } != Some(true)
-            || program_control::stopping()
+            || z3_timeout::check_query().is_err()
         {
             return false;
         }
@@ -4225,7 +4310,7 @@ fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast
     let mut pending = vec![(target, true)];
     let mut seen = ahash::AHashSet::new();
     while let Some((term, positive)) = pending.pop() {
-        if program_control::stopping() {
+        if z3_timeout::check_query().is_err() {
             return Vec::new();
         }
         if !seen.insert((term.z3_ast, positive)) {
@@ -4301,7 +4386,7 @@ impl<'ctx> BitfieldValue<'ctx> {
         let mut memo = ahash::AHashMap::new();
         let mut conflict = false;
         while let Some(step) = pending.pop() {
-            if program_control::stopping() {
+            if z3_timeout::check_query().is_err() {
                 return false;
             }
             match step {
@@ -4379,9 +4464,7 @@ unsafe fn first_violated_premise(
     }
     let premises = premises.get().unwrap();
     for &premise in premises.iter().rev() {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         if evaluate_bool(root.ctx, model, premise, false) == Some(false) {
             return Some(premise);
         }
@@ -4402,9 +4485,7 @@ unsafe fn repairable_premise(
     let ctx = root.ctx;
     let z3 = ctx.z3_ctx;
     for &premise in premises.get()?.iter().rev() {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         let Some((app, kind)) = application(z3, premise) else { continue };
         if kind != decl_kind::EQ {
             continue;
@@ -4466,9 +4547,7 @@ unsafe fn repair_boolean_definitions<'ctx>(
     let z3 = ctx.z3_ctx;
     let mut definitions = Vec::new();
     for term in premises {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         if let Some((decl, expr)) = boolean_definition(ctx, term) {
             definitions.push((term, decl, expr));
         }
@@ -4482,14 +4561,15 @@ unsafe fn repair_boolean_definitions<'ctx>(
     for _ in 0..=definitions.len() {
         let mut changed = false;
         for &(term, decl, expr) in &definitions {
-            if program_control::stopping() {
-                return None;
-            }
+            z3_timeout::check_query().ok()?;
             let model = candidate.as_ref().map_or(source, |trial| trial.model);
             let Some(value) = evaluate_bool(ctx, model, expr, false) else { continue };
             let concrete = if value { &yes } else { &no };
             if Z3_model_get_const_interp(z3, model, decl) != concrete.z3_ast {
-                let trial = candidate.get_or_insert_with(|| copy_model(ctx, source));
+                if candidate.is_none() {
+                    candidate = Some(copy_witness_model(ctx, source)?);
+                }
+                let trial = candidate.as_ref().unwrap();
                 Z3_add_const_interp(z3, trial.model, decl, concrete.z3_ast);
                 if !changed_terms.contains(&term) {
                     changed_terms.push(term);
@@ -4513,7 +4593,7 @@ unsafe fn try_joint_bitfield<'ctx>(
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
-    if *budget == 0 || program_control::stopping() {
+    if *budget == 0 || z3_timeout::check_query().is_err() {
         return None;
     }
     let z3 = ctx.z3_ctx;
@@ -4524,7 +4604,7 @@ unsafe fn try_joint_bitfield<'ctx>(
     let mut pending = vec![(premise, true)];
     let mut seen = ahash::AHashSet::new();
     while let Some((term, positive)) = pending.pop() {
-        if *budget == 0 || program_control::stopping() {
+        if *budget == 0 || z3_timeout::check_query().is_err() {
             return None;
         }
         if !seen.insert((term, positive)) {
@@ -4533,9 +4613,7 @@ unsafe fn try_joint_bitfield<'ctx>(
         let Some((app, kind)) = application(z3, term) else { continue };
         let arg = |index| Z3_get_app_arg(z3, app, index);
         let mut push_arg = |index, side| {
-            if program_control::stopping() {
-                return None;
-            }
+            z3_timeout::check_query().ok()?;
             pending.push((arg(index), side));
             Some(())
         };
@@ -4570,13 +4648,11 @@ unsafe fn try_joint_bitfield<'ctx>(
                 [Some(first), None, None]
             };
             for flip in flips.into_iter().flatten() {
-                if program_control::stopping() {
-                    return None;
-                }
+                z3_timeout::check_query().ok()?;
                 *budget = budget.checked_sub(1)?;
                 let candidate = value.mk_bvxor(&flip);
                 let candidate = concretize_bv(ctx, model, candidate.z3_ast)?;
-                let copy = copy_model(ctx, model);
+                let copy = copy_witness_model(ctx, model)?;
                 Z3_add_const_interp(z3, copy.model, locked.decl, candidate.z3_ast);
                 if let Some(copy) = verify_or_complete_array_reads(ctx, copy, premise) {
                     if let Some(found) = accept(copy) {
@@ -4640,15 +4716,11 @@ unsafe fn repair_compound<'ctx>(
         None
     };
 
-    if program_control::stopping() {
-        return None;
-    }
+    z3_timeout::check_query().ok()?;
     // 池中的求解模型可能满足目标，却仍带有较旧的前提。只在副本上补全。
     let result = if repair_premises && evaluate_bool(ctx, source, target, false) != Some(false) {
-        if program_control::stopping() {
-            return None;
-        }
-        let copy = copy_model(ctx, source);
+        z3_timeout::check_query().ok()?;
+        let copy = copy_witness_model(ctx, source)?;
         if let Some(copy) = verify_or_complete_array_reads(ctx, copy, target) {
             verify(copy, &mut budget)
         } else {
@@ -4671,15 +4743,11 @@ unsafe fn repair_compound<'ctx>(
     let mut recomputed_definitions = false;
     while budget > 0 && z3_timeout::check_query().is_ok() {
         let premise = violated.take().or_else(|| repairable_premise(root, copy.model, &premises)).or_else(|| {
-            if program_control::stopping() {
-                return None;
-            }
+            z3_timeout::check_query().ok()?;
             // 留存模型可能缺少臂内声明的标量。只在副本上查出默认解释违反的前提。
-            let completed = copy_model(ctx, copy.model);
+            let completed = copy_witness_model(ctx, copy.model)?;
             for &premise in premises.get().expect("查询前提必须已展开").iter().rev() {
-                if program_control::stopping() {
-                    return None;
-                }
+                z3_timeout::check_query().ok()?;
                 if evaluate_bool(ctx, completed.model, premise, true) == Some(false) {
                     return Some(premise);
                 }
@@ -4689,7 +4757,7 @@ unsafe fn repair_compound<'ctx>(
         let preserves_premises = |model| {
             evaluate_bool(ctx, model, target, false) == Some(true)
                 && repaired_premises.iter().all(|&repaired| {
-                    !program_control::stopping() && evaluate_bool(ctx, model, repaired, false) == Some(true)
+                    z3_timeout::check_query().is_ok() && evaluate_bool(ctx, model, repaired, false) == Some(true)
                 })
         };
         let definition = boolean_definition(ctx, premise).is_some();
@@ -4808,9 +4876,7 @@ unsafe fn search<'ctx>(
                     // 已满足的分量留给完整前提验真，保留试值预算处理当前未满足的项。
                     // 改动若让已满足的分量变假，验真会拒绝此候选。
                     for (child, side) in children.rev() {
-                        if program_control::stopping() {
-                            return None;
-                        }
+                        z3_timeout::check_query().ok()?;
                         if evaluate_bool(ctx, model, child, false) != Some(side) {
                             pending.push((child, side));
                         }
@@ -4820,7 +4886,7 @@ unsafe fn search<'ctx>(
                 }
             } else {
                 for child in children {
-                    if *budget == 0 || program_control::stopping() {
+                    if *budget == 0 || z3_timeout::check_query().is_err() {
                         return None;
                     }
                     if locked.is_some_and(|field| field.conflicts(model, child.0, child.1)) {
@@ -4838,7 +4904,7 @@ unsafe fn search<'ctx>(
             let current = evaluate_bool(ctx, model, arg(0), false).unwrap_or(true);
             return [current, !current].into_iter().find_map(|side| {
                 let branch = arg(if side { 1 } else { 2 });
-                if program_control::stopping()
+                if z3_timeout::check_query().is_err()
                     || locked.is_some_and(|field| {
                         field.conflicts(model, arg(0), side) || field.conflicts(model, branch, positive)
                     })
@@ -4873,7 +4939,7 @@ unsafe fn search<'ctx>(
             });
         }
     }
-    accept(copy_model(ctx, model), budget)
+    accept(copy_witness_model(ctx, model)?, budget)
 }
 
 unsafe fn repair_leaf<'ctx>(
@@ -4887,7 +4953,7 @@ unsafe fn repair_leaf<'ctx>(
         .or_else(|| repair_zero_remainder(goal, source, locked, budget, &mut accept))
         .or_else(|| repair_bv_inequality(goal, source, locked, budget, &mut accept))
         .or_else(|| {
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
             let copy = repair_array_read_clause(goal, source)?;
@@ -4904,7 +4970,7 @@ unsafe fn repair_zero_remainder<'ctx>(
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
-    if *budget == 0 || program_control::stopping() {
+    if *budget == 0 || z3_timeout::check_query().is_err() {
         return None;
     }
     let ctx = goal.ctx;
@@ -4929,9 +4995,7 @@ unsafe fn repair_zero_remainder<'ctx>(
     }
     let low_width = u32::try_from(low_bits.len()).unwrap();
     while let Some((app, kind)) = application(z3, dividend) {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         if kind != decl_kind::ZERO_EXT && kind != decl_kind::SIGN_EXT {
             break;
         }
@@ -4965,7 +5029,7 @@ unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, max_
     let mut evaluation_model = None;
     for _ in 0..16 {
         let node_width = width(node);
-        if node_width > max_width || program_control::stopping() {
+        if node_width > max_width || z3_timeout::check_query().is_err() {
             return None;
         }
         let (app, kind) = application(z3, node)?;
@@ -4983,7 +5047,10 @@ unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, max_
             decl_kind::ZERO_EXT | decl_kind::SIGN_EXT => (arg(0), 0),
             decl_kind::ITE => {
                 // 模型补全可能添加解释，只在副本上完成。
-                let model = evaluation_model.get_or_insert_with(|| copy_model(ctx, source));
+                if evaluation_model.is_none() {
+                    evaluation_model = Some(copy_witness_model(ctx, source)?);
+                }
+                let model = evaluation_model.as_ref().unwrap();
                 let active = evaluate_bool(ctx, model.model, arg(0), true)?;
                 (arg(if active { 1 } else { 2 }), 0)
             }
@@ -5008,9 +5075,7 @@ unsafe fn scaled_bv_decl(ctx: &Context, source: Z3_model, mut node: Z3_ast, max_
                 let mut operand = None;
                 let mut offset = node_width;
                 for index in 0..Z3_get_app_num_args(z3, app) {
-                    if program_control::stopping() {
-                        return None;
-                    }
+                    z3_timeout::check_query().ok()?;
                     let part = arg(index);
                     offset -= width(part);
                     if !rewrite::is_bitvector_numeral(z3, part) && operand.replace((part, offset)).is_some() {
@@ -5041,7 +5106,7 @@ unsafe fn repair_bv_inequality<'ctx>(
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
-    if *budget == 0 || program_control::stopping() {
+    if *budget == 0 || z3_timeout::check_query().is_err() {
         return None;
     }
     let ctx = goal.ctx;
@@ -5069,9 +5134,7 @@ unsafe fn repair_bv_inequality<'ctx>(
     let mut seen = HashSet::new();
     let mut declarations = Vec::new();
     for _ in 0..256 {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         let Some(node) = pending.pop_front() else {
             break;
         };
@@ -5104,9 +5167,7 @@ unsafe fn repair_bv_inequality<'ctx>(
         declarations.sort_by_key(|decl| *decl == locked.decl);
     }
     let mut try_value = |decl, mut value: Ast<'ctx>, budget: &mut usize| {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         *budget = budget.checked_sub(1)?;
         if let Some(locked) = locked.filter(|field| field.decl == decl) {
             value = replace_bv_slice(&value, locked.lo, locked.value.clone());
@@ -5115,7 +5176,7 @@ unsafe fn repair_bv_inequality<'ctx>(
             return None;
         }
         assert!(Z3_is_numeral_ast(z3, value.z3_ast), "位向量试值化简后必须是数值");
-        let copy = copy_model(ctx, source);
+        let copy = copy_witness_model(ctx, source)?;
         Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
         accept(verify_or_complete_array_reads(ctx, copy, goal.z3_ast)?, budget)
     };
@@ -5139,7 +5200,7 @@ unsafe fn repair_bv_inequality<'ctx>(
             if let Some(result) = try_value(decl, value, budget) {
                 return Some(result);
             }
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
         }
@@ -5151,7 +5212,7 @@ unsafe fn repair_bv_inequality<'ctx>(
         scaled.sort_by_key(|(operand, _)| operand.is_some_and(|operand| operand.decl == locked.decl));
     }
     let mut try_scaled = |field: ScaledBvDecl, boundary: Ast<'ctx>, budget: &mut usize| {
-        if *budget == 0 || program_control::stopping() {
+        if *budget == 0 || z3_timeout::check_query().is_err() {
             return None;
         }
         let ScaledBvDecl { decl, input_lo, output_lo, field_width } = field;
@@ -5172,7 +5233,7 @@ unsafe fn repair_bv_inequality<'ctx>(
             None
         };
         for mut value in [boundary.clone(), boundary.mk_bvsub(&one), boundary.mk_bvadd(&one)] {
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
             if let Some(base) = &base {
@@ -5185,7 +5246,7 @@ unsafe fn repair_bv_inequality<'ctx>(
         None
     };
     for (operand, other) in scaled {
-        if *budget == 0 || program_control::stopping() {
+        if *budget == 0 || z3_timeout::check_query().is_err() {
             return None;
         }
         let Some(operand) = operand else { continue };
@@ -5199,7 +5260,7 @@ unsafe fn repair_bv_inequality<'ctx>(
         let mut seen = ahash::AHashSet::new();
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
-            if program_control::stopping() {
+            if z3_timeout::check_query().is_err() {
                 return false;
             }
             if !seen.insert(node) {
@@ -5214,7 +5275,7 @@ unsafe fn repair_bv_inequality<'ctx>(
             if let Some((app, _)) = application(z3, node) {
                 let arity = Z3_get_app_num_args(z3, app);
                 for i in 0..arity {
-                    if program_control::stopping() {
+                    if z3_timeout::check_query().is_err() {
                         return false;
                     }
                     pending.push(Z3_get_app_arg(z3, app, i));
@@ -5232,7 +5293,7 @@ unsafe fn repair_bv_inequality<'ctx>(
         let sign = if signed { 1u128 << (width - 1) } else { 0 };
         let mask = crate::bitvector::bzhi_u128(u128::MAX, width);
         for ((operand, other), less) in sides.into_iter().zip([less, !less]) {
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
             let Some((app, kind)) = application(z3, operand) else { continue };
@@ -5244,12 +5305,12 @@ unsafe fn repair_bv_inequality<'ctx>(
             let arg = |index| Z3_get_app_arg(z3, app, index);
             let mut desired = None;
             'operands: for index in 0..arity {
-                if *budget == 0 || program_control::stopping() {
+                if *budget == 0 || z3_timeout::check_query().is_err() {
                     return None;
                 }
                 *budget -= 1;
                 let Some(field) = scaled_bv_decl(ctx, source, arg(index), 128) else { continue };
-                if *budget == 0 || program_control::stopping() {
+                if *budget == 0 || z3_timeout::check_query().is_err() {
                     return None;
                 }
                 let boundary = if let Some(value) = desired {
@@ -5273,7 +5334,7 @@ unsafe fn repair_bv_inequality<'ctx>(
                 };
                 let mut offset = 0u128;
                 for other_index in (0..index).chain(index + 1..arity) {
-                    if *budget == 0 || program_control::stopping() {
+                    if *budget == 0 || z3_timeout::check_query().is_err() {
                         return None;
                     }
                     *budget -= 1;
@@ -5297,7 +5358,7 @@ unsafe fn repair_bv_inequality<'ctx>(
                 let inverse =
                     if subtract && index == 1 { offset.wrapping_sub(boundary) } else { boundary.wrapping_sub(offset) };
                 let inverse = inverse & mask;
-                if *budget == 0 || program_control::stopping() {
+                if *budget == 0 || z3_timeout::check_query().is_err() {
                     return None;
                 }
                 let boundary = if let Ok(value) = u64::try_from(inverse) {
@@ -5314,9 +5375,7 @@ unsafe fn repair_bv_inequality<'ctx>(
     }
 
     for decl in declarations {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         let current = Z3_model_get_const_interp(z3, source, decl);
         if current.is_null() || !Z3_is_numeral_ast(z3, current) {
             continue;
@@ -5343,7 +5402,7 @@ unsafe fn repair_bv_inequality<'ctx>(
             if let Some(result) = try_value(decl, value, budget) {
                 return Some(result);
             }
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
         }
@@ -5359,7 +5418,7 @@ unsafe fn repair_equality<'ctx>(
     budget: &mut usize,
     mut accept: impl FnMut(ModelCopy<'ctx>, &mut usize) -> Option<ModelCopy<'ctx>>,
 ) -> Option<ModelCopy<'ctx>> {
-    if *budget == 0 || program_control::stopping() {
+    if *budget == 0 || z3_timeout::check_query().is_err() {
         return None;
     }
     let ctx = target.ctx;
@@ -5368,9 +5427,7 @@ unsafe fn repair_equality<'ctx>(
     let mut positive = true;
     let (mut app, mut kind) = application(z3, goal)?;
     while kind == decl_kind::NOT {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         goal = Z3_get_app_arg(z3, app, 0);
         (app, kind) = application(z3, goal)?;
         positive = !positive;
@@ -5382,7 +5439,7 @@ unsafe fn repair_equality<'ctx>(
     }
     if boolean_constant {
         *budget = budget.checked_sub(1)?;
-        let copy = copy_model(ctx, source);
+        let copy = copy_witness_model(ctx, source)?;
         let value = Ast::mk_bool(ctx, positive);
         Z3_add_const_interp(z3, copy.model, Z3_get_app_decl(z3, app), value.z3_ast);
         return accept(copy, budget);
@@ -5391,7 +5448,7 @@ unsafe fn repair_equality<'ctx>(
     let b = Z3_get_app_arg(z3, app, 1);
     if Z3_get_sort_kind(z3, Z3_get_sort(z3, a)) == SortKind::Bool {
         for (symbol, expr) in [(a, b), (b, a)] {
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
             let Some((app, kind)) = application(z3, symbol) else { continue };
@@ -5400,7 +5457,7 @@ unsafe fn repair_equality<'ctx>(
             }
             let Some(value) = evaluate_bool(ctx, source, expr, false) else { continue };
             *budget = budget.checked_sub(1)?;
-            let copy = copy_model(ctx, source);
+            let copy = copy_witness_model(ctx, source)?;
             let desired = Ast::mk_bool(ctx, if positive { value } else { !value });
             Z3_add_const_interp(z3, copy.model, Z3_get_app_decl(z3, app), desired.z3_ast);
             if let Some(copy) = verify_or_complete_array_reads(ctx, copy, target.z3_ast) {
@@ -5426,7 +5483,7 @@ unsafe fn repair_equality<'ctx>(
         let current = evaluate_bool(ctx, source, condition, false).unwrap_or(true);
         let other = owned_ast(ctx, other);
         for side in [current, !current] {
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
             if locked.is_some_and(|field| field.conflicts(source, condition, side)) {
@@ -5472,9 +5529,7 @@ unsafe fn repair_equality<'ctx>(
             let mut end = literal.bv_width().expect("拼接等式的字面量必须是位向量");
             let mut parts = Vec::new();
             for index in 0..Z3_get_app_num_args(z3, app) {
-                if program_control::stopping() {
-                    return None;
-                }
+                z3_timeout::check_query().ok()?;
                 let part = owned_ast(ctx, Z3_get_app_arg(z3, app, index));
                 let lo = end - part.bv_width().expect("拼接项必须是位向量");
                 let mut desired = literal.extract(end - 1, lo);
@@ -5497,7 +5552,7 @@ unsafe fn repair_equality<'ctx>(
                 return search(ctx, source, pending, locked, budget, &mut verify_composite);
             }
             for part in parts {
-                if *budget == 0 || program_control::stopping() {
+                if *budget == 0 || z3_timeout::check_query().is_err() {
                     return None;
                 }
                 if let Some(model) =
@@ -5519,9 +5574,7 @@ unsafe fn repair_equality<'ctx>(
     let base = if base.is_null() { Ast::mk_bv_u64(ctx, width, 0) } else { owned_ast(ctx, base) };
     let locked = locked.filter(|field| field.decl == decl);
     let mut try_field = |value: Ast<'ctx>, budget: &mut usize| {
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         *budget = budget.checked_sub(1)?;
         let mut value = replace_bv_slice(&base, lo, value);
         if let Some(locked) = locked {
@@ -5531,7 +5584,7 @@ unsafe fn repair_equality<'ctx>(
             return None;
         }
         assert!(rewrite::is_bitvector_numeral(z3, value.z3_ast), "位段试值化简后必须是数值");
-        let copy = copy_model(ctx, source);
+        let copy = copy_witness_model(ctx, source)?;
         Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
         if locked.is_some() && evaluate_bool(ctx, copy.model, target.z3_ast, false) != Some(true) {
             return None;
@@ -5552,7 +5605,7 @@ unsafe fn repair_equality<'ctx>(
     }
     let one = Ast::mk_bv_u64(ctx, field_width, 1);
     for bit in 0..field_width {
-        if *budget == 0 || program_control::stopping() {
+        if *budget == 0 || z3_timeout::check_query().is_err() {
             break;
         }
         let mask = one.mk_bvshl(&Ast::mk_bv_u64(ctx, field_width, bit.into()));
@@ -5595,7 +5648,7 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
     if !subtract && kind != decl_kind::BADD {
         return None;
     }
-    if *budget == 0 || program_control::stopping() {
+    if *budget == 0 || z3_timeout::check_query().is_err() {
         return None;
     }
     let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, outer));
@@ -5612,7 +5665,7 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
         let mut sum = Ast::mk_bv_u64(ctx, width, 0);
         let mut unknown = None;
         for index in 0..arity {
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
             let operand = Z3_get_app_arg(z3, app, index);
@@ -5636,16 +5689,14 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
     };
     let mut outer_candidates = None;
     for (inner, concrete_operand, negative) in operands {
-        if *budget == 0 || program_control::stopping() {
+        if *budget == 0 || z3_timeout::check_query().is_err() {
             return None;
         }
         let inputs = affine_input_fields(ctx, source, inner, width);
         if inputs.is_empty() {
             continue;
         }
-        if program_control::stopping() {
-            return None;
-        }
+        z3_timeout::check_query().ok()?;
         // 只为当前可试值的操作数构造偏移。尚无具体值的操作数已从总和中排除。
         let offset = concrete_operand.as_ref().map(|value| {
             if negative {
@@ -5668,12 +5719,12 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
             (desired_outer, zero_low)
         });
         for desired_outer in std::iter::once(&*desired_outer).chain(zero_low.as_ref()) {
-            if *budget == 0 || program_control::stopping() {
+            if *budget == 0 || z3_timeout::check_query().is_err() {
                 return None;
             }
             let desired_inner = if negative { offset.mk_bvsub(desired_outer) } else { desired_outer.mk_bvsub(offset) };
             for &(decl, start, len, output_lo) in &inputs {
-                if *budget == 0 || program_control::stopping() {
+                if *budget == 0 || z3_timeout::check_query().is_err() {
                     return None;
                 }
                 let current = Z3_model_get_const_interp(z3, source, decl);
@@ -5692,7 +5743,7 @@ unsafe fn repair_affine_bitfield_equality<'ctx>(
                     continue;
                 }
                 *budget -= 1;
-                let copy = copy_model(ctx, source);
+                let copy = copy_witness_model(ctx, source)?;
                 Z3_add_const_interp(z3, copy.model, decl, value.z3_ast);
                 if let Some(copy) = verify_or_complete_array_reads(ctx, copy, target.z3_ast) {
                     if let Some(model) = accept(copy, budget) {
@@ -5718,7 +5769,7 @@ unsafe fn affine_input_fields(
     let mut pending = vec![(inner, 0, width, 0)];
     let mut seen = HashSet::new();
     while let Some((node, lo, len, output_lo)) = pending.pop() {
-        if program_control::stopping() {
+        if z3_timeout::check_query().is_err() {
             break;
         }
         if !seen.insert((node, lo, len, output_lo)) {
@@ -5756,7 +5807,7 @@ unsafe fn affine_input_fields(
         if kind == decl_kind::CONCAT {
             let mut offset = bv_width(node);
             for i in 0..Z3_get_app_num_args(z3, app) {
-                if program_control::stopping() {
+                if z3_timeout::check_query().is_err() {
                     return Vec::new();
                 }
                 let part = arg(i);
@@ -5782,7 +5833,7 @@ unsafe fn bitfield(ctx: &Context, mut ast: Z3_ast) -> Option<(Z3_func_decl, u32,
     let z3 = ctx.z3_ctx;
     let mut offset = 0;
     let mut width = None;
-    while !program_control::stopping() {
+    while z3_timeout::check_query().is_ok() {
         let (app, _) = application(z3, ast)?;
         let decl = Z3_get_app_decl(z3, app);
         if Z3_get_app_num_args(z3, app) == 0 {

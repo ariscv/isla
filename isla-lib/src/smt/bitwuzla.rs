@@ -159,17 +159,28 @@ pub(super) unsafe fn check(
         .map(|i| Z3_ast_vector_get(z3, assertions.1, i))
         .chain(assumptions.iter().copied());
     if let Some(incremental) = &query.incremental {
+        let optional = z3_timeout::optional_bool_deadline().is_some();
+        #[cfg(test)]
+        let optional = optional && !TEST_RACE_NOW.get();
+        let admission = if optional {
+            let until = until.expect("可选布尔证明必须有截止时间");
+            let permit = match optional::SEARCHES.acquire_until(Some(until)) {
+                Ok(Some(permit)) => permit,
+                Ok(None) | Err(SmtError::ProgramStopped) => return Z3_L_UNDEF,
+                Err(error) => panic!("可选搜索准入异常：{error:?}"),
+            };
+            Some((until, permit))
+        } else {
+            None
+        };
         let stable = incremental.stable.iter().map(|term| term.z3_ast);
         let roots = roots.collect::<Vec<_>>();
         let Some((mut prefix, permanent)) = Prefix::prepare(query, incremental.cache.take(), stable, &roots, interrupt)
         else {
             return Z3_L_UNDEF;
         };
-        let optional = z3_timeout::optional_bool_deadline().is_some();
-        #[cfg(test)]
-        let optional = optional && !TEST_RACE_NOW.get();
-        let (answer, reusable) = if optional {
-            let Some((session, result)) = optional::solve(prefix.session, until.unwrap()) else {
+        let (answer, reusable) = if let Some((until, permit)) = admission {
+            let Some((session, result)) = optional::solve(prefix.session, until, permit) else {
                 return Z3_L_UNDEF;
             };
             prefix.session = session;
