@@ -274,11 +274,13 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     ] {
         sample.post_registers.insert("a".into(), json!({"bits":a}));
         sample.post_registers.insert("b".into(), json!({"bits":b}));
+        let mut solver_slot = Some(Solver::from_checkpoint(&context, paths[0].checkpoint.clone()));
         let result = super::classifier::classify_input(
             &sample,
             super::classifier::Classification::ExternalCorpus,
             &paths,
-            std::slice::from_mut(&mut solver),
+            &context,
+            std::slice::from_mut(&mut solver_slot),
             &facts,
             &shared,
             &RV64::default(),

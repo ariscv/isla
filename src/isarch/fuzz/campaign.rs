@@ -1115,9 +1115,9 @@ pub(super) fn run<B: BV>(
                 config.set_param_value("model", "true");
                 let context = Context::new(config);
                 let mut mutators = BTreeMap::new();
-                let mut solvers = paths.iter().map(|path| Solver::from_checkpoint(&context, path.checkpoint.clone())).collect::<Vec<_>>();
+                let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
                 let mut shadow_solvers = shadow_catalog.new_solver_cache();
-                let classify = |solvers: &mut [Solver<B>], sample: &Sample, certified| {
+                let classify = |solvers: &mut _, sample: &Sample, certified| {
                     #[cfg(test)]
                     if paths.is_empty() {
                         let mut executor = test_executor.lock().unwrap();
@@ -1125,7 +1125,7 @@ pub(super) fn run<B: BV>(
                         return Ok(executor.drain().pop().unwrap().1);
                     }
                     let mode = super::classifier::Classification::for_mutant(certified);
-                    super::classifier::classify_input(sample, mode, paths, solvers, facts, shared, target)
+                    super::classifier::classify_input(sample, mode, paths, &context, solvers, facts, shared, target)
                 };
                 'produce: loop {
                     let (scheduled, cluster_id, mut reservation) = {

@@ -19,6 +19,11 @@ impl Support {
         Self { definitions, types, cache: HashMap::new() }
     }
 
+    pub fn reset_definitions(&mut self, definitions: HashMap<Sym, Formula<Sym>>) {
+        self.definitions = definitions;
+        self.cache.clear();
+    }
+
     fn width(&self, exp: &Formula<Sym>) -> Option<u32> {
         use Formula::*;
         match exp {

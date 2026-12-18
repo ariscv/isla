@@ -724,7 +724,7 @@ fn analyze_single_path<B: BV>(
         }
     }
     let mux_sym_ids: HashMap<u32, Sym> = mux_syms.iter().map(|&s| (s.as_u32(), s)).collect();
-    let mux_types = types.clone();
+    let mut mux_support = Support::new(HashMap::new(), types.clone());
     let mut static_defs = definitions.clone();
     for s in &mux_syms {
         static_defs.remove(s);
@@ -761,14 +761,15 @@ fn analyze_single_path<B: BV>(
     }
 
     let valid_leaf_values = |leaf: &InstructionLeaf| -> Vec<u64> {
+        let Some(leaf_assertions) = pure_leaf_assertions.get(&leaf.sym).filter(|v| !v.is_empty()) else {
+            return (0..(1u64 << leaf.width)).collect();
+        };
         let mut valid = Vec::new();
         for v in 0..(1u64 << leaf.width) {
             let bindings = HashMap::from([(leaf.sym, B64::new(v, leaf.width))]);
             let (subst, _) = build_leaf_subst(&bindings, &dependent_defs);
-            let ok = pure_leaf_assertions
-                .get(&leaf.sym)
-                .into_iter()
-                .flatten()
+            let ok = leaf_assertions
+                .iter()
                 .all(|assertion| substitute_and_fold(assertion, &subst) != Exp::Bool(false));
             if ok {
                 valid.push(v);
@@ -879,7 +880,13 @@ fn analyze_single_path<B: BV>(
         }
     }
 
+    let mut read_regs_cache: HashMap<Vec<(u32, u64)>, BTreeSet<String>> = HashMap::new();
     let mut active_read_regs = |bindings: &HashMap<Sym, B64>| -> BTreeSet<String> {
+        let mut cache_key: Vec<(u32, u64)> = bindings.iter().map(|(s, bv)| (s.as_u32(), bv.lower_u64())).collect();
+        cache_key.sort_unstable();
+        if let Some(cached) = read_regs_cache.get(&cache_key) {
+            return cached.clone();
+        }
         let (subst, folded_defs) = build_leaf_subst(bindings, &dependent_defs);
         let mux_defs: HashMap<Sym, Exp<Sym>> = folded_defs.into_iter().collect();
         let mut raw_atoms = base_static_record_atoms.clone();
@@ -965,7 +972,7 @@ fn analyze_single_path<B: BV>(
                 }
             }
         }
-        let mut mux_support = Support::new(mux_defs, mux_types.clone());
+        mux_support.reset_definitions(mux_defs);
         let mut expanded = Atoms::new();
         for (sym_id, bit) in raw_atoms {
             if let Some(&mux_sym) = mux_sym_ids.get(&sym_id) {
@@ -974,7 +981,10 @@ fn analyze_single_path<B: BV>(
                 expanded.insert((sym_id, bit));
             }
         }
-        expanded.into_iter().filter_map(|atom| atom_to_pre_reg.get(&atom).cloned()).collect()
+        let result: BTreeSet<String> =
+            expanded.into_iter().filter_map(|atom| atom_to_pre_reg.get(&atom).cloned()).collect();
+        read_regs_cache.insert(cache_key, result.clone());
+        result
     };
 
     let leaf_valid_map: Vec<(InstructionLeaf, Vec<u64>)> = reg_leaves
@@ -1155,24 +1165,28 @@ pub fn analyze_paths<B: BV>(paths: &[ResidentPath<B>], shared: &SharedState<B>, 
     let mut signatures: Vec<ClauseIoSignature> = if workers <= 1 {
         paths.iter().enumerate().map(|(index, path)| analyze_single_path(index, path, shared)).collect()
     } else {
-        let chunk_size = paths.len().div_ceil(workers);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<ClauseIoSignature>>> = (0..paths.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
-            let handles: Vec<_> = paths
-                .chunks(chunk_size)
-                .enumerate()
-                .map(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * chunk_size;
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .enumerate()
-                            .map(|(offset, path)| analyze_single_path(base + offset, path, shared))
-                            .collect::<Vec<_>>()
+            let next_ref = &next;
+            let slots_ref = &slots;
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= paths.len() {
+                            break;
+                        }
+                        let sig = analyze_single_path(idx, &paths[idx], shared);
+                        *slots_ref[idx].lock().unwrap() = Some(sig);
                     })
                 })
                 .collect();
-            handles.into_iter().flat_map(|h| h.join().expect("并行操作数分析线程异常")).collect()
-        })
+            for h in handles {
+                h.join().expect("并行操作数分析线程异常");
+            }
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap().expect("所有路径签名必须已生成")).collect()
     };
 
     // 收集同一 (clause_id, ctor_name) 下退休路径已证实的语法 dst / src 字段签名。
@@ -1327,7 +1341,9 @@ impl<B: BV> ShadowCatalog<B> {
     }
 
     pub fn from_paths(paths: &[ResidentPath<B>], shared: &SharedState<B>, threads: usize) -> Self {
+        let t_start = std::time::Instant::now();
         let signatures = analyze_paths(paths, shared, threads);
+        let analyze_ms = t_start.elapsed().as_millis();
         let mut by_key = BTreeMap::new();
         let mut candidate_nodes = Vec::new();
         let mut needs_encoding = vec![false; signatures.len()];
@@ -1340,6 +1356,7 @@ impl<B: BV> ShadowCatalog<B> {
                 }
             }
         }
+        let t_ckpt = std::time::Instant::now();
         let workers = threads.max(1).min(paths.len().max(1));
         let encoding_scope = |p: &ResidentPath<B>| -> Option<Checkpoint<B>> {
             let inst = p.path.pre.get("$instruction")?;
@@ -1375,14 +1392,17 @@ impl<B: BV> ShadowCatalog<B> {
                 handles.into_iter().flat_map(|h| h.join().expect("并行编码检查点提取线程异常")).collect()
             })
         };
+        let ckpt_ms = t_ckpt.elapsed().as_millis();
         let with_dst = signatures.iter().filter(|s| !s.dsts.is_empty() || !s.implicit_dsts.is_empty()).count();
         let with_src = signatures.iter().filter(|s| !s.srcs.is_empty() || !s.implicit_srcs.is_empty()).count();
         eprintln!(
-            "[SHADOW_CATALOG] {{\"paths\":{},\"candidates\":{},\"with_dst\":{},\"with_src\":{}}}",
+            "[SHADOW_CATALOG] {{\"paths\":{},\"candidates\":{},\"with_dst\":{},\"with_src\":{},\"analyze_ms\":{},\"ckpt_ms\":{}}}",
             signatures.len(),
             candidate_nodes.len(),
             with_dst,
-            with_src
+            with_src,
+            analyze_ms,
+            ckpt_ms
         );
         if std::env::var_os("ISARCH_DEBUG_SHADOW").is_some() {
             for sig in &signatures {

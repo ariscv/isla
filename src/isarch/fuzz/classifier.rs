@@ -200,20 +200,22 @@ impl Classification {
     }
 }
 
-pub(super) fn classify_input<B: BV>(
+pub(super) fn classify_input<'ctx, B: BV>(
     input: &Sample,
     mode: Classification,
     paths: &[ResidentPath<B>],
-    solvers: &mut [Solver<B>],
+    context: &'ctx Context,
+    solvers: &mut [Option<Solver<'ctx, B>>],
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
 ) -> Result<Option<Value>, ExecError> {
     let mut accepted = None;
-    for ((path, solver), fact) in paths.iter().zip(solvers).zip(facts) {
+    for ((path, solver_slot), fact) in paths.iter().zip(solvers).zip(facts) {
         if !input.clause_id.is_empty() && input.clause_id != path.clause_id {
             continue;
         }
+        let solver = solver_slot.get_or_insert_with(|| Solver::from_checkpoint(context, path.checkpoint.clone()));
         let consume = |sample: &mut Sample, model: &mut isla_lib::smt::Model<B>| {
             sample.clause_id.clone_from(&path.clause_id);
             sample.shadow.clone_from(&input.shadow);
@@ -471,8 +473,7 @@ pub fn run<B: BV>(
         let mut config = Config::new();
         config.set_param_value("model", "true");
         let context = Context::new(config);
-        let mut solvers =
-            paths.iter().map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone())).collect::<Vec<_>>();
+        let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
         let mut rows = Vec::with_capacity(corpus.len());
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
         let mode = if options.corpus.is_some() { Classification::ExternalCorpus } else { Classification::Certified };
@@ -485,7 +486,7 @@ pub fn run<B: BV>(
                     ));
                 }
                 rows.push(
-                    classify_input(input, mode, &paths, &mut solvers, &facts, shared, target)
+                    classify_input(input, mode, &paths, &context, &mut solvers, &facts, shared, target)
                         .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?,
                 );
             }
@@ -615,16 +616,14 @@ pub fn run<B: BV>(
                     let mut config = Config::new();
                     config.set_param_value("model", "true");
                     let context = Context::new(config);
-                    let mut solvers = paths
-                        .iter()
-                        .map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone()))
-                        .collect::<Vec<_>>();
+                    let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
                     ready_tx.send(()).unwrap();
                     for (index, input, certified) in input_rx {
                         let accepted = classify_input(
                             &input,
                             Classification::for_mutant(certified),
                             paths,
+                            &context,
                             &mut solvers,
                             facts,
                             shared,
