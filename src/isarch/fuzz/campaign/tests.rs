@@ -3574,3 +3574,355 @@ fn campaign_lazy_prestate_zero_startup_smt_concurrent_producers_admit_corpus_and
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn campaign_lazy_prestate_with_control_percent_terminates_without_deadlock() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_lazy_prestate_with_control_percent_terminates_without_deadlock"
+    )) {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-lazy-prestate-control-{nonce}"));
+
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let mut managed = ManagedContext::new(Config::for_model());
+    let paths: Vec<ResidentPath<B64>> = managed.with_context(|ctx| {
+        [("clause_a", 101u64, false), ("clause_b", 201u64, true)]
+            .into_iter()
+            .map(|(clause, sig, high_bit)| {
+                let mut solver = isla_lib::smt::Solver::<B64>::new(ctx);
+                let x = solver.declare_bitvector(4, SourceLoc::unknown());
+                let bit = isla_lib::smt::smtlib::Exp::Extract(3, 3, Box::new(isla_lib::smt::smtlib::Exp::Var(x)));
+                let expected = isla_lib::smt::smtlib::bits64(u64::from(high_bit), 1);
+                solver.assert_eq(bit, expected);
+                let point = checkpoint(&mut solver);
+                ResidentPath {
+                    coverage: Default::default(),
+                    clause_id: clause.into(),
+                    signature: sig,
+                    checkpoint: point,
+                    path: SamplePath {
+                        terminal: isla_lib::executor::samples::Terminal::Normal,
+                        pre: [("x".into(), Val::Symbolic(x))].into(),
+                        post: Default::default(),
+                        result: Val::Symbolic(x),
+                        memory: Vec::new(),
+                        memory_guards: Default::default(),
+                        register_write_guards: Default::default(),
+                    },
+                    records: Vec::new().into(),
+                    pure_definitions: Vec::new(),
+                }
+            })
+            .collect()
+    });
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
+    assert_eq!(lazy_seed_paths, vec![0, 1]);
+
+    // 1. control_percent = 50 且无对照样本时，不得被 use_control 误拦截死锁，应正常完成预算。
+    let run50_dir = root.join("control50");
+    std::fs::create_dir_all(&run50_dir).unwrap();
+    let empty_inputs = root.join("empty-controls.jsonl");
+    let empty_mutations = root.join("empty-controls.json");
+    std::fs::write(&empty_inputs, "").unwrap();
+    std::fs::write(&empty_mutations, "[]").unwrap();
+    let dir50 = Directory::reconfirm("lazy-control-50", &[], &[], &run50_dir, None).unwrap();
+    let opts50 = Options {
+        mode: Mode::Campaign,
+        scenario: "lazy-control-50".into(),
+        corpus: None,
+        inputs: Some(empty_inputs),
+        mutations: Some(empty_mutations),
+        output: run50_dir.clone(),
+        random_seed: 11,
+        budget: Some(4),
+        fuzz_producers: Some(2),
+        class_limit: None,
+        control_percent: 50,
+        certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
+        prior_table_mode: Default::default(),
+        shadow_prob: None,
+        mut_smt_timeout_secs: Some(5),
+        feedback: FeedbackSelection::None,
+        feedback_mode: Default::default(),
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
+        time_limit_seconds: None,
+        known_bug_policy: KnownBugPolicy::Filter,
+        difftest: None,
+    };
+    let timing50 = run(
+        &opts50,
+        (None, false),
+        &[],
+        &[],
+        &dir50,
+        &paths,
+        &facts,
+        &shared,
+        &target,
+        &lazy_seed_paths,
+        &mut NoModel,
+        2,
+        Duration::ZERO,
+    );
+    assert_eq!(timing50["stop_reason"], "budget-exhausted");
+    assert_eq!(timing50["completed_samples"], 4);
+    assert_eq!(timing50["lazy_prestate"]["succeeded"], 2);
+    assert_eq!(timing50["lazy_prestate"]["remaining_symbolic_paths"], 0);
+    assert_eq!(timing50["corpus_added"], 2);
+
+    // 2. control_percent = 100 且无对照样本时，不得在 lazy_seed_queue 非空时永久 wait 死锁，应以 candidates-exhausted 退出。
+    let run100_dir = root.join("control100");
+    std::fs::create_dir_all(&run100_dir).unwrap();
+    let dir100 = Directory::reconfirm("lazy-control-100", &[], &[], &run100_dir, None).unwrap();
+    let mut opts100 = opts50;
+    opts100.scenario = "lazy-control-100".into();
+    opts100.output = run100_dir;
+    opts100.control_percent = 100;
+    let timing100 = run(
+        &opts100,
+        (None, false),
+        &[],
+        &[],
+        &dir100,
+        &paths,
+        &facts,
+        &shared,
+        &target,
+        &lazy_seed_paths,
+        &mut NoModel,
+        2,
+        Duration::ZERO,
+    );
+    assert_eq!(timing100["stop_reason"], "candidates-exhausted");
+    assert_eq!(timing100["completed_samples"], 0);
+    assert_eq!(timing100["lazy_prestate"]["succeeded"], 0);
+    assert_eq!(timing100["lazy_prestate"]["remaining_symbolic_paths"], 2);
+    assert_eq!(timing100["corpus_added"], 0);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_lazy_prestate_unsat_path_marks_exhausted_and_continues_sat_paths"
+    )) {
+        return;
+    }
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-lazy-prestate-unsat-{nonce}"));
+    let run_dir = root.join("run1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let target = crate::isarch::target::RV64::default();
+    let mut managed = ManagedContext::new(Config::for_model());
+    let paths: Vec<ResidentPath<B64>> = managed.with_context(|ctx| {
+        [("clause_a", 101u64, Some(0u64)), ("clause_b", 201u64, None), ("clause_c", 301u64, Some(1u64))]
+            .into_iter()
+            .map(|(clause, sig, high_bit)| {
+                let mut solver = isla_lib::smt::Solver::<B64>::new(ctx);
+                let x = solver.declare_bitvector(4, SourceLoc::unknown());
+                let bit = isla_lib::smt::smtlib::Exp::Extract(3, 3, Box::new(isla_lib::smt::smtlib::Exp::Var(x)));
+                match high_bit {
+                    Some(v) => solver.assert_eq(bit, isla_lib::smt::smtlib::bits64(v, 1)),
+                    None => {
+                        solver.assert_eq(bit.clone(), isla_lib::smt::smtlib::bits64(0, 1));
+                        solver.assert_eq(bit, isla_lib::smt::smtlib::bits64(1, 1));
+                    }
+                }
+                let point = checkpoint(&mut solver);
+                ResidentPath {
+                    coverage: Default::default(),
+                    clause_id: clause.into(),
+                    signature: sig,
+                    checkpoint: point,
+                    path: SamplePath {
+                        terminal: isla_lib::executor::samples::Terminal::Normal,
+                        pre: [("x".into(), Val::Symbolic(x))].into(),
+                        post: Default::default(),
+                        result: Val::Symbolic(x),
+                        memory: Vec::new(),
+                        memory_guards: Default::default(),
+                        register_write_guards: Default::default(),
+                    },
+                    records: Vec::new().into(),
+                    pure_definitions: Vec::new(),
+                }
+            })
+            .collect()
+    });
+    let facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
+    let lazy_seed_paths = super::super::classifier::order_lazy_seed_paths(&paths, None);
+    assert_eq!(lazy_seed_paths, vec![0, 1, 2]);
+
+    let directory = Directory::reconfirm("lazy-unsat", &[], &[], &run_dir, None).unwrap();
+    let options = Options {
+        mode: Mode::Campaign,
+        scenario: "lazy-unsat".into(),
+        corpus: None,
+        inputs: None,
+        mutations: None,
+        output: run_dir.clone(),
+        random_seed: 13,
+        budget: Some(2),
+        fuzz_producers: Some(1),
+        class_limit: None,
+        control_percent: 0,
+        certify_all: false,
+        #[cfg(feature = "fuzz-ablation")]
+        ablation: Default::default(),
+        #[cfg(feature = "fuzz-drvfuzz")]
+        drvfuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-divefuzz")]
+        divefuzz_mode: Default::default(),
+        #[cfg(feature = "fuzz-mab")]
+        mab_mode: Default::default(),
+        #[cfg(feature = "fuzz-simfuzz")]
+        simfuzz_mode: Default::default(),
+        path_jump_mode: crate::isarch::fuzz::PathJumpMode::Off,
+        prior_table_mode: Default::default(),
+        shadow_prob: None,
+        mut_smt_timeout_secs: Some(5),
+        feedback: FeedbackSelection::None,
+        feedback_mode: Default::default(),
+        max_rounds: None,
+        stop_on_bugs: None,
+        stall_samples: None,
+        stall_seconds: None,
+        time_limit_seconds: None,
+        known_bug_policy: KnownBugPolicy::Filter,
+        difftest: None,
+    };
+
+    let timing = run(
+        &options,
+        (None, false),
+        &[],
+        &[],
+        &directory,
+        &paths,
+        &facts,
+        &shared,
+        &target,
+        &lazy_seed_paths,
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    );
+
+    assert_eq!(timing["stop_reason"], "budget-exhausted");
+    assert_eq!(timing["completed_samples"], 2);
+    assert_eq!(timing["lazy_prestate"]["symbolic_seed_paths"], 3);
+    assert_eq!(timing["lazy_prestate"]["remaining_symbolic_paths"], 0);
+    assert_eq!(timing["lazy_prestate"]["attempts"], 3);
+    assert_eq!(timing["lazy_prestate"]["succeeded"], 2);
+    assert_eq!(timing["lazy_prestate"]["unsat"], 1);
+    assert_eq!(timing["lazy_prestate"]["deferred"], 0);
+    assert_eq!(timing["exhausted_requests"], 1);
+    assert_eq!(timing["corpus_added"], 2);
+
+    let admitted_corpus: Vec<Sample> = super::super::io::read_lines(&run_dir.join("corpus.jsonl")).collect();
+    let admitted_keys: BTreeSet<(String, u64)> =
+        admitted_corpus.iter().map(|s| (s.clause_id.clone(), s.path_signature)).collect();
+    assert_eq!(admitted_keys, BTreeSet::from([("clause_a".to_owned(), 101), ("clause_c".to_owned(), 301)]));
+
+    // 校验 P2-1：仅由 lazy_prestate 命中的路径不计入 visited_paths_by_mutants。
+    let feedback_summary: Value =
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join("feedback-summary.json")).unwrap()).unwrap();
+    assert_eq!(feedback_summary["path_jump"]["visited_paths_total"], 2);
+    assert_eq!(feedback_summary["path_jump"]["visited_paths_by_mutants"], 0);
+
+    // 校验 path_exhausted 置位：开启 PathJumpMode::Near75Far25 且仅有 1 条 UNSAT + 1 条 SAT(单点 x==0) 时，
+    // 先求解 UNSAT 路径并标为 path_exhausted，再求解 SAT 路径，后续不再将 UNSAT 路径作为 far_jump 目标派发。
+    let jump_dir = root.join("run_jump");
+    std::fs::create_dir_all(&jump_dir).unwrap();
+    let jump_paths: Vec<ResidentPath<B64>> = managed.with_context(|ctx| {
+        [("clause_a_unsat", 401u64, false), ("clause_b_sat", 402u64, true)]
+            .into_iter()
+            .map(|(clause, sig, sat)| {
+                let mut solver = isla_lib::smt::Solver::<B64>::new(ctx);
+                let x = solver.declare_bitvector(4, SourceLoc::unknown());
+                if sat {
+                    solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(0, 4));
+                } else {
+                    solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(0, 4));
+                    solver.assert_eq(isla_lib::smt::smtlib::Exp::Var(x), isla_lib::smt::smtlib::bits64(1, 4));
+                }
+                let point = checkpoint(&mut solver);
+                ResidentPath {
+                    coverage: Default::default(),
+                    clause_id: clause.into(),
+                    signature: sig,
+                    checkpoint: point,
+                    path: SamplePath {
+                        terminal: isla_lib::executor::samples::Terminal::Normal,
+                        pre: [("x".into(), Val::Symbolic(x))].into(),
+                        post: Default::default(),
+                        result: Val::Symbolic(x),
+                        memory: Vec::new(),
+                        memory_guards: Default::default(),
+                        register_write_guards: Default::default(),
+                    },
+                    records: Vec::new().into(),
+                    pure_definitions: Vec::new(),
+                }
+            })
+            .collect()
+    });
+    let jump_facts: Vec<FastFacts> = crate::isarch::path_cache::analyze(&jump_paths, &mut Default::default());
+    let jump_seeds = super::super::classifier::order_lazy_seed_paths(&jump_paths, None);
+    assert_eq!(jump_seeds, vec![0, 1]);
+    let jump_directory = Directory::reconfirm("lazy-unsat-jump", &[], &[], &jump_dir, None).unwrap();
+    let mut jump_options = options;
+    jump_options.scenario = "lazy-unsat-jump".into();
+    jump_options.output = jump_dir.clone();
+    jump_options.budget = None;
+    jump_options.path_jump_mode = crate::isarch::fuzz::PathJumpMode::Near75Far25;
+    let jump_timing = run(
+        &jump_options,
+        (None, false),
+        &[],
+        &[],
+        &jump_directory,
+        &jump_paths,
+        &jump_facts,
+        &shared,
+        &target,
+        &jump_seeds,
+        &mut NoModel,
+        1,
+        Duration::ZERO,
+    );
+    assert_eq!(jump_timing["stop_reason"], "candidates-exhausted");
+    assert_eq!(jump_timing["completed_samples"], 1);
+    assert_eq!(jump_timing["lazy_prestate"]["succeeded"], 1);
+    assert_eq!(jump_timing["lazy_prestate"]["unsat"], 1);
+    let jump_summary: Value =
+        serde_json::from_str(&std::fs::read_to_string(jump_dir.join("feedback-summary.json")).unwrap()).unwrap();
+    assert_eq!(jump_summary["path_jump"]["far_jump_dispatches"], 0);
+
+    std::fs::remove_dir_all(root).unwrap();
+}

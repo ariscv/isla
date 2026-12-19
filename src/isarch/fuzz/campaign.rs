@@ -429,6 +429,7 @@ struct Schedule {
     path_exhausted: Vec<bool>,
     lazy_prestate: bool,
     lazy_seed_queue: VecDeque<usize>,
+    lazy_in_flight: usize,
     path_priors: Vec<SemanticPriorClass>,
     class_priors: Vec<SemanticPriorClass>,
     prior_tracker: SemanticPriorTracker,
@@ -502,6 +503,7 @@ impl Schedule {
             path_exhausted: Vec::new(),
             lazy_prestate: false,
             lazy_seed_queue: VecDeque::new(),
+            lazy_in_flight: 0,
             path_priors: Vec::new(),
             class_priors: vec![SemanticPriorClass::PlainAlu; classes],
             prior_tracker: SemanticPriorTracker::new(false),
@@ -1026,6 +1028,7 @@ impl CampaignSchedule {
         {
             self.trigger_deadline();
         }
+        let lazy_pending = !state.lazy_seed_queue.is_empty() || state.lazy_in_flight != 0;
         let reason = if options.budget.is_some_and(|budget| state.progress.completed >= budget) {
             Some("budget-exhausted")
         } else if self.deadline_reached.load(std::sync::atomic::Ordering::Acquire) {
@@ -1034,7 +1037,7 @@ impl CampaignSchedule {
             state
                 .progress
                 .reason(
-                    options.max_rounds,
+                    options.max_rounds.filter(|_| !lazy_pending),
                     options.stop_on_bugs,
                     options.stall_samples.filter(|_| feedback_enabled),
                     options.stall_seconds.filter(|_| feedback_enabled),
@@ -1043,8 +1046,7 @@ impl CampaignSchedule {
                 )
                 .or_else(|| {
                     let active_classes = if state.classes.is_empty() { classes } else { state.classes.as_slice() };
-                    let has_lazy_seeds = !state.lazy_seed_queue.is_empty();
-                    let all_paths_visited = !has_lazy_seeds
+                    let all_paths_visited = !lazy_pending
                         && (!options.effective_path_jump_mode().is_enabled()
                             || state
                                 .executable_paths
@@ -1076,6 +1078,8 @@ impl CampaignSchedule {
                 rounds.advance();
                 rounds.needs_refresh |= rounds.completed != previous;
             }
+        } else {
+            state.lazy_in_flight = state.lazy_in_flight.checked_sub(1).expect("按需前态结果必须先经过调度");
         }
         self.changed.notify_all();
     }
@@ -1791,10 +1795,11 @@ pub(super) fn run<B: BV>(
                                 break 'produce;
                             }
                             // 最后一圈只等待已经可能结算该圈的在途结果。
+                            let lazy_pending = !state.lazy_seed_queue.is_empty() || state.lazy_in_flight != 0;
                             let awaiting_final_round = options.max_rounds == Some(state.rounds.completed + 1)
                                 && state.pending != 0
                                 && !state.rounds.active.is_empty()
-                                && state.lazy_seed_queue.is_empty()
+                                && !lazy_pending
                                 && state.rounds.active.iter().enumerate().all(|(class, &active)| {
                                     !active || state.rounds.served[class] || state.rounds.in_flight[class] != 0
                                 });
@@ -1814,10 +1819,11 @@ pub(super) fn run<B: BV>(
                             }
                             let attempt = state.attempts;
                             let mut rng = random_stream(options.random_seed, &options.scenario, attempt);
-                            let use_control = guided_budget
-                                .map_or(attempt % 100 >= (100 - options.control_percent) as u64, |guided| {
-                                    state.progress.completed + state.pending >= guided
-                                });
+                            let use_control = !controls.is_empty()
+                                && guided_budget
+                                    .map_or(attempt % 100 >= (100 - options.control_percent) as u64, |guided| {
+                                        state.progress.completed + state.pending >= guided
+                                    });
                             let order = if state.classes.is_empty() {
                                 Vec::new()
                             } else {
@@ -2397,6 +2403,8 @@ pub(super) fn run<B: BV>(
                                     }
                                     state.baseline.advance_round_robin(parent);
                                     state.rounds.in_flight[parent] += 1;
+                                } else {
+                                    state.lazy_in_flight += 1;
                                 }
                                 state.attempts += 1;
                                 state.pending += 1;
@@ -2406,7 +2414,7 @@ pub(super) fn run<B: BV>(
                                     Reservation { schedule: schedule.clone(), class: parent, mutation },
                                 );
                             }
-                            if state.pending == 0 && state.lazy_seed_queue.is_empty() {
+                            if state.pending == 0 {
                                 schedule.producer_stop.stop(&schedule.changed, "candidates-exhausted");
                                 break 'produce;
                             }
@@ -2938,6 +2946,7 @@ pub(super) fn run<B: BV>(
                             match attempt {
                                 Attempt::Stopped => break 'produce,
                                 Attempt::Deferred => {
+                                    // 超时/未知不放回队尾，避免高难路径反复入队造成活锁。
                                     preparation.lazy_prestate.deferred += 1;
                                     continue;
                                 }

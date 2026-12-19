@@ -583,7 +583,9 @@ impl<'a> CampaignOutput<'a> {
                 if let Some(id) = &identity {
                     if let Some(&pidx) = state.path_key_to_idx.get(&(id.clause_id.clone(), id.path_signature)) {
                         state.path_hits[pidx] += 1;
-                        state.path_mutant_hits[pidx] += 1;
+                        if input.record["operator"] != "lazy_prestate" {
+                            state.path_mutant_hits[pidx] += 1;
+                        }
                     }
                 }
             }
