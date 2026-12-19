@@ -3,7 +3,7 @@ use super::{corpus::ClassIdentity, Mutator};
 use crate::isarch::{resident::ResidentPath, target::Target};
 use isla_lib::{
     bitvector::BV,
-    error::ExecError,
+    error::{ExecError, SmtError},
     executor::samples::{
         mutation::{ExhaustionReason, GuardTarget, MutationHistory, MutationOutcome, PathMutator},
         Sample,
@@ -17,18 +17,38 @@ use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::{cell::RefCell, time::Duration};
 
+/// 只有完整目标的不可满足证明允许调度器关闭任务。
+pub(super) enum Attempt<T, E> {
+    Generated(T),
+    ProvenExhausted(E),
+    Deferred,
+    Stopped,
+}
+
+pub(super) fn solve_attempt<T, E>(
+    limit: Duration,
+    solve: impl FnOnce() -> Result<Result<T, E>, ExecError>,
+) -> Attempt<T, E> {
+    match isla_lib::smt::with_interruptible_query(limit, || solve().map(Some)) {
+        Ok(Some(Ok(value))) => Attempt::Generated(value),
+        Ok(Some(Err(reason))) => Attempt::ProvenExhausted(reason),
+        Ok(None) => Attempt::Deferred,
+        Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => Attempt::Stopped,
+        Err(error) => panic!("求解器变异失败：{error}"),
+    }
+}
+
 type PathKey<'a> = (&'a str, u64);
 
-/// 同一条路径的持久历史只有一份。驻留时由 PathMutator 同步追加每个新投影，
-/// 驱逐或离开作用域时按所有权移回 histories，不复制投影或保留原生对象。
+/// 所有生产者共用路径历史表。热槽和隔离任务仅借用同一日志的句柄，求解器与符号留在各自上下文。
 pub(super) struct HotMutators<'a, 'ctx, 'ir, B: BV> {
-    histories: &'ctx mut BTreeMap<PathKey<'a>, MutationHistory>,
+    histories: &'ctx BTreeMap<PathKey<'a>, MutationHistory>,
     mutators: BTreeMap<PathKey<'a>, SolverMutator<'a, 'ctx, 'ir, B>>,
     order: VecDeque<PathKey<'a>>,
 }
 
 impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
-    pub(super) fn new(histories: &'ctx mut BTreeMap<PathKey<'a>, MutationHistory>) -> Self {
+    pub(super) fn new(histories: &'ctx BTreeMap<PathKey<'a>, MutationHistory>) -> Self {
         Self { histories, mutators: BTreeMap::new(), order: VecDeque::new() }
     }
 
@@ -41,26 +61,26 @@ impl<'a, 'ctx, 'ir, B: BV> HotMutators<'a, 'ctx, 'ir, B> {
         if !self.mutators.contains_key(&key) {
             if self.mutators.len() == CAPACITY {
                 let oldest = self.order.pop_front().unwrap();
-                self.release(oldest);
+                self.mutators.remove(&oldest).unwrap();
             }
-            let history = std::mem::take(self.histories.entry(key).or_default());
+            let history = self.histories[&key].clone();
             self.mutators.insert(key, create(history));
             self.order.push_back(key);
         }
         &self.mutators[&key]
     }
 
-    fn release(&mut self, key: PathKey<'a>) {
-        let slot = self.mutators.remove(&key).unwrap();
-        *self.histories.get_mut(&key).unwrap() = slot.mutator.into_inner().into_history();
-    }
-}
-
-impl<B: BV> Drop for HotMutators<'_, '_, '_, B> {
-    fn drop(&mut self) {
-        while let Some(key) = self.order.pop_front() {
-            self.release(key);
-        }
+    pub(super) fn with_isolated<R>(
+        &mut self,
+        path: &'a ResidentPath<B>,
+        ctx: &Context,
+        shared: &'a SharedState<'ir, B>,
+        target: &'a dyn Target<B>,
+        run: impl FnOnce(&SolverMutator<'a, '_, 'ir, B>) -> R,
+    ) -> R {
+        let key = (path.clause_id.as_str(), path.signature);
+        let slot = SolverMutator::new(path, ctx, self.histories[&key].clone(), shared, target);
+        run(&slot)
     }
 }
 
@@ -97,6 +117,18 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         self.mutator.borrow_mut().structured_bitvec = enabled;
     }
 
+    fn finish_sample(&self, sample: &mut Sample, model: &mut Model<B>) -> Result<(), ExecError> {
+        sample.clause_id.clone_from(&self.path.clause_id);
+        sample.isa_state = crate::isarch::samples::isa_state(self.target, sample, model, self.shared)?;
+        sample.path_signature = 0;
+        sample.class_id = None;
+        sample.post_registers.clear();
+        sample.post_memory.clear();
+        sample.result = Value::Null;
+        sample.ret_val.clear();
+        Ok(())
+    }
+
     pub(super) fn generate(
         &self,
         parent: &Sample,
@@ -120,7 +152,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         assert_eq!(parent.clause_id, identity.clause_id);
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
-        let outcome = mutator.generate_with_reason(
+        let outcome = mutator.generate_with_model(
             &self.path.path,
             &mut solver,
             self.shared,
@@ -128,6 +160,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
             &identity.guard_vector,
             record["operator"] == "B",
             &mut || rng.next_u64(),
+            |sample, model| self.finish_sample(sample, model),
         );
         if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
             eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
@@ -138,17 +171,7 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         };
         *self.changes.borrow_mut() = changed.changes;
         let mut sample = changed.sample;
-        sample.clause_id.clone_from(&self.path.clause_id);
-        let mut model = Model::new(&solver);
-        model.set_complete_model(true);
-        sample.isa_state = crate::isarch::samples::isa_state(self.target, &sample, &mut model, self.shared)?;
         sample.sample_id = record["sample_id"].as_u64().unwrap();
-        sample.path_signature = 0;
-        sample.class_id = None;
-        sample.post_registers.clear();
-        sample.post_memory.clear();
-        sample.result = Value::Null;
-        sample.ret_val.clear();
         Ok(Ok(sample))
     }
 
@@ -160,40 +183,35 @@ impl<'a, 'ctx, 'ir, B: BV> SolverMutator<'a, 'ctx, 'ir, B> {
         target: GuardTarget<'_>,
         smt_timeout: Duration,
         rng: &mut ChaCha8Rng,
-    ) -> Result<Option<(Sample, ClassIdentity)>, ExecError> {
+    ) -> Attempt<(Sample, ClassIdentity), ()> {
         let mut solver = self.solver.borrow_mut();
         let mut mutator = self.mutator.borrow_mut();
-        isla_lib::smt::with_interruptible_query(smt_timeout, || {
-            let changed =
-                mutator.generate_cross_path(&self.path.path, &mut solver, self.shared, parent, target, &mut || {
-                    rng.next_u64()
-                })?;
+        solve_attempt(smt_timeout, || {
+            let changed = mutator.generate_cross_path_with_model(
+                &self.path.path,
+                &mut solver,
+                self.shared,
+                parent,
+                target,
+                &mut || rng.next_u64(),
+                |sample, model| self.finish_sample(sample, model),
+            )?;
             if std::env::var_os("ISLA_MUTATION_PROFILE").is_some() {
                 eprintln!("[FUZZ_SOLVER_PROFILE] {}", serde_json::to_string(&mutator.profile).unwrap());
             }
             let Some(changed) = changed else {
-                return Ok(None);
+                return Ok(Err(()));
             };
             *self.changes.borrow_mut() = changed.changes;
             let mut sample = changed.sample;
-            sample.clause_id.clone_from(&self.path.clause_id);
-            let mut model = Model::new(&solver);
-            model.set_complete_model(true);
-            sample.isa_state = crate::isarch::samples::isa_state(self.target, &sample, &mut model, self.shared)?;
             sample.sample_id = sample_id;
-            sample.path_signature = 0;
-            sample.class_id = None;
-            sample.post_registers.clear();
-            sample.post_memory.clear();
-            sample.result = Value::Null;
-            sample.ret_val.clear();
             let realized = ClassIdentity {
                 scenario_config_id: scenario.to_owned(),
                 clause_id: self.path.clause_id.clone(),
                 path_signature: self.path.signature,
                 guard_vector: changed.guard_vector,
             };
-            Ok(Some((sample, realized)))
+            Ok(Ok((sample, realized)))
         })
     }
 }
@@ -252,12 +270,12 @@ fn 热槽命中不重建且仅驱逐最早插入的路径() {
     let record = serde_json::json!({"sample_id":1, "operator":"A", "target_identity":ClassIdentity {
         scenario_config_id:"测试".into(), clause_id:String::new(), path_signature:0, guard_vector:String::new()
     }});
-    let mut histories = std::collections::BTreeMap::new();
+    let histories = paths.iter().map(|p| (("", p.signature), MutationHistory::default())).collect();
     let mut values = std::collections::BTreeSet::new();
     let mut rounds = 0;
     let result = managed.run_scopes(|ctx, _| {
         rounds += 1;
-        let mut cache = HotMutators::new(&mut histories);
+        let mut cache = HotMutators::new(&histories);
         let mut get = |index: usize, cold: bool| {
             let mut created = false;
             let mutator = cache.get_or_insert_with(("", index as u64), |history| {
@@ -286,6 +304,21 @@ fn 热槽命中不重建且仅驱逐最早插入的路径() {
             ScopeAction::Recycle
         } else {
             get(0, true);
+            let cold = ManagedContext::new(Config::for_model());
+            let mut rng = super::random_stream(42, "测试", 1);
+            for step in 0..3 {
+                let outcome = cold.with_ephemeral_context(|isolated| {
+                    cache.with_isolated(&paths[0], isolated, &shared, &target, |slot| {
+                        let timeout = if step == 0 { Duration::ZERO } else { Duration::from_secs(3) };
+                        slot.generate_cross_path(&parent, "测试", 2, GuardTarget::Any { avoid: &[] }, timeout, &mut rng)
+                    })
+                });
+                match (step, outcome) {
+                    (0, Attempt::Deferred) | (2, Attempt::ProvenExhausted(())) => (),
+                    (1, Attempt::Generated((sample, _))) => assert_eq!(sample.pre_registers["x"]["bits"], "00"),
+                    _ => panic!("隔离任务没有延续同一路径的阻断历史"),
+                }
+            }
             ScopeAction::Done(())
         }
     });

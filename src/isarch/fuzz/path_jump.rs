@@ -283,6 +283,7 @@ impl DagCatalog {
         parent: &ClassIdentity,
         path_hits: &[usize],
         path_exhausted: &[bool],
+        all_far_exhausted: &BTreeSet<(usize, String)>,
         rng: &mut impl RngCore,
     ) -> Vec<PathJumpStep> {
         let mut plan = Vec::with_capacity(8);
@@ -291,8 +292,12 @@ impl DagCatalog {
             .map(|idx| (self.paths[idx].num_guards, self.paths[idx].is_normal_terminal))
             .unwrap_or((parent.guard_vector.len(), true));
 
-        let far_guard_flip =
-            parent_pidx.filter(|&pidx| self.paths[pidx].executable && parent_guards >= 3 && !path_exhausted[pidx]);
+        let far_guard_flip = parent_pidx.filter(|&pidx| {
+            self.paths[pidx].executable
+                && parent_guards >= 3
+                && !path_exhausted[pidx]
+                && !all_far_exhausted.contains(&(pidx, parent.guard_vector.clone()))
+        });
 
         let mut unvisited_same_clause: Vec<(bool, usize, u64, usize)> = Vec::new();
         let mut visited_same_clause: Vec<(usize, bool, usize, u64, usize)> = Vec::new();
@@ -417,27 +422,22 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
         return false;
     };
 
-    let misa_bits = child.pre_registers.get("misa").and_then(|v| v.get("struct")?.get("bits")?.get("bits")?.as_str());
-    let allow_compressed = misa_bits.map_or(true, |b| b.len() >= 3 && b.as_bytes()[b.len() - 3] == b'1');
     let filter_seq = |seq: &[Vec<u8>]| -> Vec<Vec<u8>> {
-        seq.iter().filter(|insn| allow_compressed || insn.len() != 2).cloned().collect()
+        let Some(isa) = isa else { return seq.to_vec() };
+        let (compressed, ..) = isa.shadow_bank_enablement(child);
+        seq.iter()
+            .filter(|insn| {
+                let width = u32::try_from(insn.len() * 8).unwrap();
+                isa.is_valid_shadow_encoding_width(width) && (compressed || !isa.is_compressed_encoding_width(width))
+            })
+            .cloned()
+            .collect()
     };
-
-    let priv_str = child
-        .pre_registers
-        .get("cur_privilege")
-        .and_then(|v| v.as_str().or_else(|| v.get("enum").and_then(Value::as_str)));
-    let mstatus_bits = child
-        .pre_registers
-        .get("mstatus")
-        .and_then(|v| v.get("struct")?.get("bits")?.get("bits")?.as_str())
-        .and_then(|s| (s.len() == 64).then(|| u64::from_str_radix(s, 2).ok()).flatten())
-        .unwrap_or(1 << 20);
-    let sfence_ok = matches!(priv_str, Some("Machine"))
-        || (matches!(priv_str, Some("Supervisor")) && (mstatus_bits & (1 << 20)) == 0);
-    let sfence_bytes = 0x1200_0073u32.to_le_bytes();
-    let prelude: Vec<Vec<u8>> =
-        filter_seq(&prev.prelude).into_iter().filter(|insn| sfence_ok || insn.as_slice() != sfence_bytes).collect();
+    let mut prelude = filter_seq(&prev.prelude);
+    if let Some(isa) = isa {
+        let candidates = isa.serialization_prelude_candidates(child);
+        prelude.retain(|insn| candidates.contains(insn));
+    }
 
     let (fallthrough, untaken_target) = if isa.is_none() {
         (filter_seq(&prev.fallthrough), filter_seq(&prev.untaken_target))
@@ -484,6 +484,26 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
             child.shadow = None;
             return false;
         }
+    }
+    true
+}
+
+/// 回放需要完整的执行结局和后态。校验通过后再同步提交输入与两档判定。
+pub(super) fn inherit_judged_shadow(
+    parent: &Sample,
+    input: &mut Sample,
+    judged: &mut Option<Value>,
+    certificate: &mut Option<Value>,
+    isa: Option<&dyn Isa>,
+) -> bool {
+    let row = certificate.as_ref().or(judged.as_ref()).expect("路径变异必须已判定");
+    let mut child: Sample = serde_json::from_value(row["sample"].clone()).unwrap();
+    if !inherit_compatible_shadow(parent, &mut child, isa) {
+        return false;
+    }
+    input.shadow = child.shadow;
+    for row in [judged, certificate].into_iter().flatten() {
+        row["sample"]["shadow"] = serde_json::to_value(&input.shadow).unwrap();
     }
     true
 }

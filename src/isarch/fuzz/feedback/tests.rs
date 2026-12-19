@@ -582,12 +582,7 @@ fn vector_anti_masking_weights_rare_subspaces_and_ignores_uncore_admission() {
 
     assert_eq!(exu_out.admission_novelty, 1);
     assert_eq!(ptw_out.admission_novelty, 1);
-    assert!(
-        ptw_out.weighted_energy > 8.0 * exu_out.weighted_energy,
-        "ptw={} vs exu={}",
-        ptw_out.weighted_energy,
-        exu_out.weighted_energy
-    );
+    assert_eq!((exu_out.weighted_energy, ptw_out.weighted_energy), (1.0 / 9.0, 1.0));
 
     // Default Scalar mode remains 100% backwards-compatible (admits uncore points and returns 0 for perf).
     let mut scalar = FeedbackState::new(&FeedbackSelection::All);
@@ -622,22 +617,31 @@ fn fcov_isa_mode_rewards_unseen_combinatorial_signatures_even_when_1d_buckets_sa
     };
 
     let mut scalar = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::Scalar);
-    assert!(scalar.record(Some(&f1), None, None) > 0);
-    assert!(scalar.record(Some(&f2), None, None) > 0);
+    assert_eq!(scalar.record(Some(&f1), None, None), 2);
+    assert_eq!(scalar.record(Some(&f2), None, None), 2);
     assert_eq!(scalar.record(Some(&f3), None, None), 0);
 
     let mut fcov = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::FcovIsa);
     let o1 = fcov.record_observation(Some(&f1), None, None, None);
     let o2 = fcov.record_observation(Some(&f2), None, None, None);
-    assert!(o1.admission_novelty > 0 && o2.admission_novelty > 0);
+    assert_eq!((o1.admission_novelty, o2.admission_novelty), (5, 4));
     assert!(fcov.is_model_novel(&f3));
     let o3 = fcov.record_observation(Some(&f3), None, None, None);
     // f3 has 1 unseen full signature (1.0) + 1 unseen cross-category pair ("pre.x1:zero", "access:cross_page") (0.25) = 1.25!
     assert_eq!(o3.admission_novelty, 2);
     let gain_sum: f64 = o3.vector_gain.iter().sum();
-    assert!((gain_sum - 1.25).abs() < 1e-9, "gain_sum={gain_sum}");
+    assert_eq!(gain_sum, 1.25);
     // Exact duplicate of f3 produces 0 novelty and 0.0 gain.
     let o3_dup = fcov.record_observation(Some(&f3), None, None, None);
     assert_eq!(o3_dup.admission_novelty, 0);
     assert_eq!(fcov.snapshot()["fcov_isa"]["unique_signatures"], 3);
+}
+
+#[test]
+fn 主维度只取决于语义事件() {
+    let mut feature = Feature::example("1", "pc:forward");
+    feature.identity.clause_id = "opaque".into();
+    assert_eq!(FcovIsaTracker::clause_primary_dim(&feature), UarchSubspace::FrontendBp as usize);
+    feature.buckets = ["cause:8".to_owned()].into();
+    assert_eq!(FcovIsaTracker::clause_primary_dim(&feature), UarchSubspace::DecodeCtrlCsr as usize);
 }

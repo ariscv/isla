@@ -137,6 +137,30 @@ pub struct Options {
     pub difftest: Option<Selection>,
 }
 impl Options {
+    pub(super) fn effective_path_jump_mode(&self) -> super::path_jump::PathJumpMode {
+        use super::path_jump::PathJumpMode;
+        if !matches!(self.mode, Mode::Campaign) || self.control_percent == 100 {
+            return PathJumpMode::Off;
+        }
+        #[cfg(feature = "fuzz-ablation")]
+        if self.ablation.generic_mut {
+            return PathJumpMode::Off;
+        }
+        #[cfg(feature = "fuzz-drvfuzz")]
+        if self.drvfuzz_mode.is_only() {
+            return PathJumpMode::Off;
+        }
+        #[cfg(feature = "fuzz-divefuzz")]
+        if self.divefuzz_mode.is_only() {
+            return PathJumpMode::Off;
+        }
+        #[cfg(feature = "fuzz-simfuzz")]
+        if self.simfuzz_mode.is_only() {
+            return PathJumpMode::Off;
+        }
+        self.path_jump_mode
+    }
+
     pub fn parse(matches: &getopts::Matches) -> Result<Self, String> {
         let mode = match matches.opt_str("fuzz-mode").as_deref() {
             Some("judge-only") => Mode::JudgeOnly,
@@ -251,17 +275,7 @@ impl Options {
                 None => super::simfuzz::SimFuzzMode::Off,
                 Some(value) => value.parse::<super::simfuzz::SimFuzzMode>()?,
             },
-            path_jump_mode: {
-                let parsed = match option("fuzz-path-jump-mode").as_deref() {
-                    None => super::path_jump::PathJumpMode::Off,
-                    Some(value) => value.parse::<super::path_jump::PathJumpMode>()?,
-                };
-                if matches.opt_defined("fuzz-dag-guided-sched") && matches.opt_present("fuzz-dag-guided-sched") {
-                    super::path_jump::PathJumpMode::Near75Far25Guided
-                } else {
-                    parsed
-                }
-            },
+            path_jump_mode: option("fuzz-path-jump-mode").map(|mode| mode.parse()).transpose()?.unwrap_or_default(),
             shadow_prob: match option("fuzz-shadow-prob") {
                 None => None,
                 Some(value) => {
@@ -356,6 +370,9 @@ impl Options {
                 _ => return Err("--executor 必须为 model 或 difftest".into()),
             },
         };
+        if options.path_jump_mode != options.effective_path_jump_mode() {
+            return Err("--fuzz-path-jump-mode 仅用于允许 SMT 变异的 campaign，不能与纯对照、通用具体变异或外部算子 only 模式同时启用".into());
+        }
         // 直接求解的 campaign 要等探索结束后才能确定是否需要初始 corpus。
         if !matches!(options.mode, Mode::Campaign)
             && options.corpus.is_none()

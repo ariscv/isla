@@ -509,7 +509,8 @@ thread_local! {
 /// and context cancellation is cleared automatically.
 pub fn with_interruptible_timeout<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
     let deadline = QueryDeadline::new(Instant::now(), limit, SourceLoc::unknown());
-    let prev = SOFT_QUERY_DEADLINE.replace(Some(deadline));
+    let prev = SOFT_QUERY_DEADLINE.get();
+    SOFT_QUERY_DEADLINE.set(Some(prev.filter(|outer| outer.until <= deadline.until).unwrap_or(deadline)));
     struct Reset(Option<QueryDeadline>);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -530,10 +531,9 @@ pub fn with_interruptible_query<T>(
     f: impl FnOnce() -> Result<Option<T>, crate::error::ExecError>,
 ) -> Result<Option<T>, crate::error::ExecError> {
     with_interruptible_timeout(limit, || match f() {
+        _ if crate::executor::program_control::stopping() => Err(crate::error::ExecError::ProgramStopped),
         Ok(v) => Ok(v),
-        Err(crate::error::ExecError::ProgramStopped | crate::error::ExecError::Smt(SmtError::ProgramStopped))
-            if !crate::executor::program_control::stopping() =>
-        {
+        Err(crate::error::ExecError::ProgramStopped | crate::error::ExecError::Smt(SmtError::ProgramStopped)) => {
             Ok(None)
         }
         Err(
@@ -803,6 +803,9 @@ fn checked_solver_call(
     complete: bool,
 ) -> (Result<Z3_lbool, Z3TimeoutError>, Duration) {
     let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
+    if crate::executor::program_control::stopping() {
+        return (Err(Z3TimeoutError::ProgramStopped), Duration::ZERO);
+    }
     if soft_deadline_expired() {
         return (Ok(z3_sys::Z3_L_UNDEF), Duration::ZERO);
     }
@@ -842,6 +845,9 @@ fn checked_solver_call(
         if local.is_some() && result == Ok(Some(z3_sys::Z3_L_UNDEF)) && query.reason.get() == "unknown" {
             query.reason.set("timeout");
         }
+    }
+    if crate::executor::program_control::stopping() {
+        return (Err(Z3TimeoutError::ProgramStopped), elapsed);
     }
     (result.map(|answer| answer.unwrap_or(z3_sys::Z3_L_UNDEF)), elapsed)
 }
@@ -1125,18 +1131,24 @@ pub(super) fn timeout_Z3_model_eval(
     completion: bool,
     result: &mut Z3_ast,
     source: SourceLoc,
-) -> Result<bool, Z3TimeoutError> {
-    timed_call(
+) -> Result<Option<bool>, Z3TimeoutError> {
+    let deadline = query_deadline()
+        .or_else(|| configured_operation_timeout().map(|limit| QueryDeadline::new(Instant::now(), limit, source)));
+    let local = effective_local_deadline().filter(|local| deadline.is_none_or(|outer| local.until < outer.until));
+    let evaluated = timed_call(
         context,
         SmtOperation::ModelEval,
         source,
-        query_deadline(),
-        None,
+        deadline,
+        local.map(|limit| (limit, None)),
         || None,
-        || unsafe { model_eval(context, model, ast, completion, result) },
+        || Some(unsafe { model_eval(context, model, ast, completion, result) }),
     )
-    .0
-    .map(|evaluated| evaluated.expect("直接模型求值不能参与整式竞速"))
+    .0;
+    if matches!(evaluated, Ok(Some(None))) && crate::executor::program_control::stopping() {
+        return Err(Z3TimeoutError::ProgramStopped);
+    }
+    evaluated.map(|value| value.expect("直接模型求值不能参与整式竞速"))
 }
 
 pub(super) enum ModelEvalMode {

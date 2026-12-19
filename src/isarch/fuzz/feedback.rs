@@ -722,17 +722,16 @@ impl FcovIsaTracker {
     }
 
     fn clause_primary_dim(feature: &Feature) -> usize {
-        let cl = feature.identity.clause_id.to_ascii_lowercase();
-        if ["btype", "jal", "c_j", "c_b"].iter().any(|k| cl.contains(k)) {
-            UarchSubspace::FrontendBp as usize
-        } else if ["csr", "ecall", "ebreak", "mret", "sret", "illegal"].iter().any(|k| cl.contains(k)) {
+        // 使用架构提取器记录的实际语义事件，顺序执行和静态特权级不代表控制流变化。
+        let has = |prefix: &str| feature.buckets.iter().any(|bucket| bucket.starts_with(prefix));
+        if has("cause:") || has("csr:") || has("priv:") {
             UarchSubspace::DecodeCtrlCsr as usize
-        } else if ["load", "store", "amo", "lr", "sc"].iter().any(|k| cl.contains(k)) {
-            if feature.buckets.iter().any(|b| b.starts_with('[')) {
-                UarchSubspace::MmuPtwPmp as usize
-            } else {
-                UarchSubspace::LsuMemQueue as usize
-            }
+        } else if feature.buckets.iter().any(|b| b.starts_with("pc:") && b != "pc:sequential") {
+            UarchSubspace::FrontendBp as usize
+        } else if has("[") {
+            UarchSubspace::MmuPtwPmp as usize
+        } else if has("access:") || has("address:") || has("memory:") {
+            UarchSubspace::LsuMemQueue as usize
         } else {
             UarchSubspace::ExuArithFpVec as usize
         }

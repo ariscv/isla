@@ -342,11 +342,11 @@ impl<'a> CampaignOutput<'a> {
                 || drvfuzz_weighted
                 || divefuzz_weighted
                 || simfuzz_weighted
-                || options.path_jump_mode.is_dag_guided(),
+                || options.effective_path_jump_mode().is_dag_guided(),
             Instant::now(),
         );
-        state.dag_guided_sched = options.path_jump_mode.is_dag_guided();
-        state.init_classes(classes);
+        state.dag_guided_sched = options.effective_path_jump_mode().is_dag_guided();
+        state.init_classes(classes, directory);
         #[cfg(feature = "fuzz-drvfuzz")]
         {
             state.drvfuzz_mode = options.drvfuzz_mode;
@@ -463,7 +463,7 @@ impl<'a> CampaignOutput<'a> {
         result: Option<super::ExecutionResult>,
     ) {
         let started = Instant::now();
-        let Submission { input, cluster_id, reservation } = submission;
+        let Submission { mut input, cluster_id, reservation } = submission;
         // 纯模型模式按模型试验计数。差分模式只接受取得完整观测的结果。
         let effective = match &result {
             Some(result) => {
@@ -494,7 +494,7 @@ impl<'a> CampaignOutput<'a> {
         let simfuzz_active = options.simfuzz_mode.is_enabled();
         #[cfg(not(feature = "fuzz-simfuzz"))]
         let simfuzz_active = false;
-        let path_jump_active = options.path_jump_mode.is_enabled();
+        let path_jump_active = options.effective_path_jump_mode().is_enabled();
         let dut_perf_ready = self.selection.enabled("dut_native_perf") && !perf.is_empty();
         let can_admit = regression
             || (!known
@@ -506,7 +506,7 @@ impl<'a> CampaignOutput<'a> {
                     || divefuzz_active
                     || simfuzz_active
                     || path_jump_active));
-        let certified_sample = if input.hardware_only {
+        let mut certified_sample = if input.hardware_only {
             None
         } else {
             input
@@ -545,6 +545,16 @@ impl<'a> CampaignOutput<'a> {
             } else {
                 static_actual_class
             };
+            if let Some(class) = actual_class.filter(|_| path_jump_active && !input.hardware_only) {
+                let id = state.class_ids[class];
+                input.sample.class_id = Some(id);
+                for row in [&mut input.judged, &mut input.certificate].into_iter().flatten() {
+                    row["sample"]["class_id"] = json!(id);
+                }
+                if let Some((sample, _)) = &mut certified_sample {
+                    sample.class_id = Some(id);
+                }
+            }
             if effective {
                 if let Some(id) = &identity {
                     if let Some(&pidx) = state.path_key_to_idx.get(&(id.clause_id.clone(), id.path_signature)) {
@@ -861,11 +871,11 @@ impl<'a> CampaignOutput<'a> {
                 }
             }
         }
-        if options.path_jump_mode.is_enabled() || state.total_solved_paths > 0 {
+        if options.effective_path_jump_mode().is_enabled() || state.total_solved_paths > 0 {
             let visited_paths = state.path_hits.iter().filter(|&&h| h > 0).count();
             let mutant_visited_paths = state.path_mutant_hits.iter().filter(|&&h| h > 0).count();
             feedback_summary["path_jump"] = json!({
-                "mode": options.path_jump_mode.as_str(),
+                "mode": options.effective_path_jump_mode().as_str(),
                 "shadow_prob": options.shadow_prob,
                 "total_solved_paths": state.total_solved_paths,
                 "initial_seeded_paths": state.seeded_paths_count,

@@ -191,7 +191,7 @@ impl<'a> ReportWriter<'a> {
             "parent_class_id":record["parent_class_id"],
             "actual_path":actual.as_ref().map(|k|k.path_signature),
             "actual_path_alias":actual.as_ref().and_then(|k|self.aliases.get(&k.path_key())),
-            "actual_class_id":actual.as_ref().and_then(|k|self.directory.classes.get(k).map(|(c,_)|c)),
+            "actual_class_id":row.and_then(|r| r["sample"]["class_id"].as_u64()).or_else(||actual.as_ref().and_then(|k|self.directory.classes.get(k).map(|(c,_)|*c as u64))),
             "guard_vector":actual.as_ref().map(|k|&k.guard_vector),"status":status,"result":result,
             "judge_cause":cause,"parent_identity":parent,"actual_identity":actual});
 

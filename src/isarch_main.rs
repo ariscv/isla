@@ -615,11 +615,6 @@ fn isla_main() -> i32 {
         "主动语义路径跳转模式：off（默认）、near75_far25 或 near75_far25_guided（附加 DAG 稀有度/邻域加权与历史节流）",
         "<off|near75_far25|near75_far25_guided>",
     );
-    opts.optflag(
-        "",
-        "fuzz-dag-guided-sched",
-        "开启 Sail-DAG 稀有度/邻域边界加权（FineGrainedFuzz）与局部跳转停滞节流（HScheduler）",
-    );
     opts.optopt(
         "",
         "fuzz-shadow-prob",

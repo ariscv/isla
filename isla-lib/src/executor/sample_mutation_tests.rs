@@ -1146,6 +1146,10 @@ fn cross_path_soft_parent_inheritance_preserves_non_conflicting_state_and_dedupl
         .unwrap()
         .expect("跨路径软父态继承应成功合成目标路径样本");
     assert_eq!(first.guard_vector, "1");
+    assert_eq!(
+        first.changes.iter().map(|v| v["field"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["pre.align", "pre.opcode", "pre.variant"]
+    );
     assert_eq!(first.sample.pre_registers["opcode"], json!({"bits": format!("{:07b}", 0x03)}));
     assert_eq!(first.sample.pre_registers["align"], json!({"bits": "01"}));
     // Non-conflicting architectural state (Supervisor privilege, satp, base) MUST be preserved!
@@ -1168,7 +1172,13 @@ fn cross_path_soft_parent_inheritance_preserves_non_conflicting_state_and_dedupl
         )
         .unwrap()
         .expect("第二个不同变体样本必须可生成");
-    assert_ne!(second.sample.pre_registers["variant"], first.sample.pre_registers["variant"]);
+    assert_eq!(
+        [&first, &second]
+            .map(|m| m.sample.pre_registers["variant"]["bits"].as_str().unwrap())
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["0", "1"])
+    );
     assert_eq!(second.sample.pre_registers["satp"], parent.pre_registers["satp"]);
 
     // Third call on ("1") has all 2 values of `variant` (only mutable field under guard="1" where priv_b==Supervisor) exhausted!
@@ -1259,13 +1269,15 @@ fn cross_path_hamming_range_discovers_unvisited_near_and_far_guard_vectors() {
             )
             .unwrap()
             .expect("应持续发现尚未访问的 1..=2 守卫翻转向量");
-        let dist = m.guard_vector.bytes().filter(|&b| b == b'1').count();
-        assert!((1..=2).contains(&dist));
-        assert!(!discovered_near.contains(&m.guard_vector));
+
         assert_eq!(m.sample.pre_registers["passive"], parent.pre_registers["passive"]);
         discovered_near.push(m.guard_vector);
     }
-    assert_eq!(discovered_near.len(), 11);
+    discovered_near.sort();
+    assert_eq!(
+        discovered_near,
+        ["0000", "0001", "0010", "0011", "0100", "0101", "0110", "1000", "1001", "1010", "1100"]
+    );
     // Once all 10 Hamming 1..=2 guard vectors are in `avoid`, `only_unvisited: true` must return None.
     assert!(mutator
         .generate_cross_path(
@@ -1407,4 +1419,139 @@ fn 托管跨驻留路径逐步释放上下文并重放投影() {
     });
     assert_eq!(result, Some(()));
     assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (3, 3));
+}
+
+#[test]
+fn mutation_耦合字段需要同时改变且未知不能证明耗尽() {
+    let (mut path, shared, mut parent, point) = two_bit_fixture::<B64>();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&ctx, point);
+    let Val::Symbolic(x) = path.pre["x"] else { unreachable!() };
+    let y = solver.declare_bitvector(2, SourceLoc::unknown());
+    solver.assert_eq(Exp::Var(x), Exp::Var(y));
+    path.pre.insert("y".into(), Val::Symbolic(y));
+    parent.pre_registers.insert("y".into(), json!({"bits":"00"}));
+    let mut m = mutation::PathMutator::new(&path, &solver, &[]);
+    let result = solver.with_deferred_region_queries(|solver| {
+        m.generate_cross_path(&path, solver, &shared, &parent, mutation::GuardTarget::Any { avoid: &[] }, &mut || 0)
+    });
+    assert!(matches!(result, Err(ExecError::Unproven(_))));
+    let mut values = BTreeSet::new();
+    for _ in 0..2 {
+        let sample = m.generate(&path, &mut solver, &shared, &parent, "", false, &mut || 0).unwrap().unwrap().sample;
+        assert_eq!(sample.pre_registers["x"], sample.pre_registers["y"]);
+        values.insert(sample.pre_registers["x"]["bits"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(values, BTreeSet::from(["01".to_owned(), "10".to_owned()]));
+    assert!(matches!(
+        m.generate_with_reason(&path, &mut solver, &shared, &parent, "", false, &mut || 0).unwrap(),
+        mutation::MutationOutcome::Exhausted(mutation::ExhaustionReason::HistoryExhausted)
+    ));
+}
+
+#[test]
+fn cross_path_大守卫严格区分近跳远跳() {
+    let (path, shared, parent, point) = two_bit_fixture::<B64>();
+    for (ones, min_dist, max_dist, expected) in
+        [(3, 1, 2, None), (2, 3, 25, None), (2, 1, 2, Some(2)), (3, 3, 25, Some(3))]
+    {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::from_checkpoint(&ctx, point.clone());
+        let records = (0..25)
+            .map(|i| {
+                let guard = solver.define_const(Exp::Bool(i < ones), SourceLoc::unknown());
+                super::tests::judge_record(i, guard)
+            })
+            .collect::<Vec<_>>();
+        let mut m = mutation::PathMutator::new(&path, &solver, &records);
+        let result = m
+            .generate_cross_path(
+                &path,
+                &mut solver,
+                &shared,
+                &parent,
+                mutation::GuardTarget::HammingRange {
+                    reference: &"0".repeat(25),
+                    min_dist,
+                    max_dist,
+                    avoid: &[],
+                    only_unvisited: false,
+                },
+                &mut || 0,
+            )
+            .unwrap();
+        assert_eq!(result.map(|v| v.guard_vector.matches('1').count()), expected);
+    }
+}
+
+#[test]
+fn cross_path_跨生产者重放且四次重试用尽只暂缓() {
+    let (path, shared, parent, _) = two_bit_fixture::<B64>();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = solver.declare_bitvector(2, SourceLoc::unknown());
+    assert!(matches!(path.pre["x"],Val::Symbolic(v) if v == x));
+    let records = (0..2)
+        .map(|i| {
+            let bit = Exp::Extract(i, i, Box::new(Exp::Var(x)));
+            let guard = solver.define_const(Exp::Eq(Box::new(bit), Box::new(bits64(1, 1))), SourceLoc::unknown());
+            super::tests::judge_record(i as usize, guard)
+        })
+        .collect::<Vec<_>>();
+    let history = mutation::MutationHistory::default();
+    let mut hot = mutation::PathMutator::from_history(&path, &solver, &records, history.clone());
+    let point = crate::smt::checkpoint(&mut solver);
+    let cold = crate::smt::ManagedContext::new(Config::for_model());
+    for gv in ["00", "01", "10", "11"] {
+        let exact = mutation::GuardTarget::Exact(gv);
+        cold.with_isolated_solver(&point, |isolated| {
+            let mut m = mutation::PathMutator::from_history(&path, isolated, &records, history.clone());
+            let sample =
+                m.generate_cross_path(&path, isolated, &shared, &parent, exact.clone(), &mut || 0).unwrap().unwrap();
+            assert_eq!(sample.guard_vector, gv);
+        });
+        assert!(hot.generate_cross_path(&path, &mut solver, &shared, &parent, exact, &mut || 0).unwrap().is_none());
+    }
+    let mut any = || {
+        hot.generate_cross_path(
+            &path,
+            &mut solver,
+            &shared,
+            &parent,
+            mutation::GuardTarget::Any { avoid: &[] },
+            &mut || 0,
+        )
+    };
+    assert!(matches!(
+        any(),
+        Err(ExecError::Unproven(crate::error::SmtError::DeferredQuery { purpose: "guard_retry_budget", .. }))
+    ));
+    assert!(any().unwrap().is_none());
+}
+
+#[test]
+fn cross_path_最终模型读取暂缓不阻断唯一候选() {
+    let (path, shared, parent, point) = two_bit_fixture::<B64>();
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::from_checkpoint(&ctx, point);
+    let Val::Symbolic(x) = path.pre["x"] else { unreachable!() };
+    solver.assert_eq(Exp::Var(x), bits64(1, 2));
+    let mut m = mutation::PathMutator::new(&path, &solver, &[]);
+    let target = mutation::GuardTarget::Any { avoid: &[] };
+    let result = m.generate_cross_path_with_model(
+        &path,
+        &mut solver,
+        &shared,
+        &parent,
+        target.clone(),
+        &mut || 0,
+        |_, model| {
+            crate::smt::with_interruptible_timeout(std::time::Duration::ZERO, || model.get_exp(&Exp::Var(x)).map(drop))
+        },
+    );
+    assert!(matches!(result, Err(ExecError::Smt(crate::error::SmtError::DeferredQuery { .. }))));
+    let candidate =
+        m.generate_cross_path(&path, &mut solver, &shared, &parent, target.clone(), &mut || 0).unwrap().unwrap();
+    assert_eq!(candidate.sample.pre_registers["x"]["bits"], "01");
+    assert!(m.generate_cross_path(&path, &mut solver, &shared, &parent, target, &mut || 0).unwrap().is_none());
 }

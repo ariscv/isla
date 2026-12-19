@@ -1885,7 +1885,7 @@ fn path_jump_cli_options_parse_and_validate() {
     }
     for flag in [
         "fuzz-certify-all",
-        "fuzz-dag-guided-sched",
+        "fuzz-generic-mut",
         "check-samples",
         "check-samples-judge",
         "judge-resident",
@@ -1914,12 +1914,19 @@ fn path_jump_cli_options_parse_and_validate() {
         PathJumpMode::Near75Far25Guided
     );
 
-    let mut flag_guided = base_args.to_vec();
-    flag_guided.extend(["--fuzz-path-jump-mode", "near75_far25", "--fuzz-dag-guided-sched"]);
-    assert_eq!(
-        Options::parse(&opts.parse(flag_guided).unwrap()).unwrap().path_jump_mode,
-        PathJumpMode::Near75Far25Guided
-    );
+    for (mode, control) in [("campaign", "100"), ("judge-only", "0"), ("replay-log", "0")] {
+        let mut conflict = base_args.to_vec();
+        conflict[1] = mode;
+        conflict.extend(["--fuzz-path-jump-mode", "guided", "--fuzz-control-percent", control]);
+        assert!(Options::parse(&opts.parse(conflict).unwrap()).err().unwrap().contains("--fuzz-path-jump-mode"));
+    }
+
+    #[cfg(feature = "fuzz-ablation")]
+    {
+        let mut conflict = base_args.to_vec();
+        conflict.extend(["--fuzz-path-jump-mode", "near75_far25", "--fuzz-generic-mut"]);
+        assert!(Options::parse(&opts.parse(conflict).unwrap()).err().unwrap().contains("--fuzz-path-jump-mode"));
+    }
 
     let mut bad = base_args.to_vec();
     bad.extend(["--fuzz-shadow-prob", "101"]);
@@ -2081,6 +2088,20 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
         options.path_jump_mode = mode;
         options.feedback = FeedbackSelection::None;
 
+        let target = crate::isarch::target::RV64::default();
+        use super::super::classifier::{with_campaign_classifier, Classification};
+        let certify = |samples: &[Sample]| {
+            with_campaign_classifier(&paths, &facts, &shared, &target, |classify| {
+                samples
+                    .iter()
+                    .map(|sample| classify(sample, Classification::ExternalCorpus).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let initial = certify(std::slice::from_ref(&seed)).pop().unwrap().unwrap();
+        seed = serde_json::from_value(initial["sample"].clone()).unwrap();
+        seed.class_id = Some(0);
+
         run(
             &options,
             (None, false),
@@ -2096,6 +2117,29 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
             Duration::ZERO,
         );
 
+        if mode.is_enabled() {
+            let corpus: Vec<Sample> = super::super::io::read_lines(&output.join("corpus.jsonl")).collect();
+            assert_eq!(corpus.len(), 8);
+            let rows = certify(&corpus);
+            let restored = Directory::reconfirm(&options.scenario, &corpus, &rows, &output, None).unwrap();
+            assert_eq!(restored.classes.len(), 8);
+            for sample in &corpus {
+                assert_eq!(sample.class_id, Some(restored.local_class_id(sample.sample_id)));
+            }
+            let ids = corpus.iter().map(|s| (s.path_signature, s.class_id.unwrap())).collect::<BTreeSet<_>>();
+            assert_eq!(ids, BTreeSet::from([(10, 0), (10, 1), (10, 2), (10, 3), (20, 0), (20, 1), (30, 0), (30, 1)]));
+            let certs: Vec<Value> = super::super::io::read_lines(&output.join("certified.jsonl")).collect();
+            let ledger: Vec<Value> = super::super::io::read_lines(&output.join("ledger.jsonl")).collect();
+            for row in ledger {
+                let identity: ClassIdentity = serde_json::from_value(row["actual_identity"].clone()).unwrap();
+                assert_eq!(row["actual_class_id"], restored.classes[&identity].0);
+            }
+            for sample in corpus.iter().skip(1) {
+                let cert = certs.iter().find(|row| row["sample"]["sample_id"] == sample.sample_id).unwrap();
+                assert_eq!(cert["sample"], json!(sample));
+            }
+        }
+
         let fb: Value =
             serde_json::from_reader(std::fs::File::open(output.join("feedback-summary.json")).unwrap()).unwrap();
         let stats: Value =
@@ -2105,7 +2149,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
     };
 
     // Default `Off` stays strictly frozen on the single initial class (zLOAD, sig=10, guard="00").
-    let (fb_off, _stats_off, mutations_off) = run_fixture(PathJumpMode::Off, "path-jump-off");
+    let (fb_off, _, mutations_off) = run_fixture(PathJumpMode::Off, "path-jump-off");
     assert_eq!(fb_off["path_jump"]["mode"], "off");
     assert_eq!(fb_off["path_jump"]["newly_discovered_paths"], 0);
     assert_eq!(fb_off["path_jump"]["dynamically_admitted_classes"], 0);
@@ -2136,41 +2180,32 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
     assert_eq!(fb_on["path_jump"]["visited_paths_total"], 3);
     assert_eq!(fb_on["path_jump"]["newly_discovered_paths"], 2);
     // Total semantic classes across the 3 paths = 4 (on sig=10) + 2 (on sig=20) + 2 (on sig=30) = 8; initial was 1.
-    assert!(
-        fb_on["path_jump"]["dynamically_admitted_classes"].as_u64().unwrap() >= 5,
-        "应动态发现并接纳多个未在初始语料中的守卫类与跨路径类: {fb_on}"
-    );
-    assert!(fb_on["path_jump"]["shadow_inherits"].as_u64().unwrap() > 0);
+    assert_eq!(fb_on["path_jump"]["dynamically_admitted_classes"], 7);
+    assert_eq!(fb_on["path_jump"]["shadow_inherits"], 60);
 
     let near_count = stats_on["dag-jump-test/near_jump"]["total"].as_u64().unwrap();
     let far_count = stats_on["dag-jump-test/far_jump"]["total"].as_u64().unwrap();
-    assert_eq!(near_count + far_count, 60);
-    let near_ratio = (near_count as f64) / 60.0;
-    assert!(
-        (0.60..=0.88).contains(&near_ratio),
-        "60 次确定性抽样下 near_jump 占比应围绕 75%（实际 near={near_count}, far={far_count}, ratio={near_ratio:.3}）"
+    assert_eq!((near_count, far_count), (50, 10));
+    assert_eq!(mutations_on.iter().filter(|m| m["inherited_shadow"] == true).count(), 60);
+    assert_eq!(
+        mutations_on
+            .iter()
+            .map(|m| (
+                m["actual_identity"]["clause_id"].as_str().unwrap(),
+                m["actual_identity"]["path_signature"].as_u64().unwrap()
+            ))
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([("zLOAD", 10), ("zLOAD", 20), ("zSTORE", 30)])
     );
-    assert!(mutations_on
-        .iter()
-        .any(|m| m["actual_identity"]["clause_id"] == "zSTORE" && m["actual_identity"]["path_signature"] == 30));
-    assert!(mutations_on.iter().any(|m| m["actual_identity"]["path_signature"] == 20));
-    assert!(mutations_on.iter().any(|m| m["inherited_shadow"] == true));
 
     // `Near75Far25Guided` (`FineGrainedFuzz` Sail-DAG rarity+proximity + `HScheduler` history throttling):
     // unlocks all 3 paths and shifts stale Near parents toward 50/50 Far exploration once local guards saturate.
-    let (fb_guided, stats_guided, _mutations_guided) =
-        run_fixture(PathJumpMode::Near75Far25Guided, "path-jump-near75-far25-guided");
+    let (fb_guided, stats_guided, _) = run_fixture(PathJumpMode::Near75Far25Guided, "path-jump-near75-far25-guided");
     assert_eq!(fb_guided["path_jump"]["mode"], "near75_far25_guided");
     assert_eq!(fb_guided["path_jump"]["visited_paths_total"], 3);
-    assert!(
-        fb_guided["path_jump"]["hscheduler_throttled_pulls"].as_u64().unwrap() > 0,
-        "局部守卫饱和后 HScheduler 应触发 75/25 -> 50/50 历史节流: {fb_guided}"
-    );
-    let far_guided = stats_guided["dag-jump-test/far_jump"]["total"].as_u64().unwrap();
-    assert!(
-        far_guided >= far_count,
-        "HScheduler 在局部停滞后应提升 Far 跨分支跳转次数 (guided far={far_guided} vs unguided far={far_count})"
-    );
+    assert_eq!(fb_guided["path_jump"]["hscheduler_throttled_pulls"], 48);
+    assert_eq!(stats_guided["dag-jump-test/near_jump"]["total"], 37);
+    assert_eq!(stats_guided["dag-jump-test/far_jump"]["total"], 23);
 }
 
 #[test]
@@ -2234,7 +2269,7 @@ fn vector_uarch_schedule_weights_rare_subspaces_without_min8_saturation() {
     state_cmp.class_vector_gain[1][UarchSubspace::MmuPtwPmp as usize] = 3.0;
     state_cmp.update_scores(&classes);
     let scores = &state_cmp.weighted.as_ref().unwrap().scores;
-    assert!(scores[1] > scores[0], "MMU class score {} should exceed saturated Exu score {}", scores[1], scores[0]);
+    assert_eq!(scores.as_slice(), &[1.0 + (1.0 + 12.0 / (1.0 + 99.0_f64.sqrt())).ln(), 1.0 + 4.0_f64.ln()]);
 }
 
 #[test]
@@ -2256,7 +2291,8 @@ fn ensure_class_grows_vector_gain_and_round_tracking_in_lockstep() {
     let e0 = CorpusEntry::new(super::super::tests::example_sample(), "seed:0".into(), "initial", None, true);
     let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
     let mut state = Schedule::new(vec![vec![e0]], fb, true, Instant::now());
-    state.init_classes(std::slice::from_ref(&c0));
+    let directory = Directory { classes: BTreeMap::from([(c0.clone(), (7, 10))]), entries: BTreeMap::new() };
+    state.init_classes(std::slice::from_ref(&c0), &directory);
     state.rounds.completed = 3;
 
     let (idx, newly_registered) = state.ensure_class(&c1);
@@ -2279,7 +2315,11 @@ fn ensure_class_grows_vector_gain_and_round_tracking_in_lockstep() {
     state.update_scores(&[c0]);
     let scores = &state.weighted.as_ref().unwrap().scores;
     assert_eq!(scores.len(), 2);
-    assert!(scores[1] > scores[0], "dynamically admitted class with vector gain should score higher");
+    assert_eq!(scores.as_slice(), &[(-0.75_f64).exp(), 1.0 + 3.0_f64.ln()]);
+    let sibling = ClassIdentity { guard_vector: "1".into(), ..state.classes[0].clone() };
+    assert_eq!(state.ensure_class(&sibling), (2, true));
+    assert_eq!(state.ensure_class(&sibling), (2, false));
+    assert_eq!(state.class_ids, [7, 0, 8]);
 }
 
 #[test]
@@ -2305,4 +2345,119 @@ fn shadow_born_entry_stays_smt_eligible_and_passes_shadow_spec_across_path_jump(
     let spec = jumped_child.shadow.as_ref().expect("child must inherit ShadowSpec");
     assert_eq!(spec.prelude, vec![0x0000_000fu32.to_le_bytes().to_vec()]);
     assert_eq!(spec.fallthrough, vec![0x0000_0013u32.to_le_bytes().to_vec()]);
+}
+
+#[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+#[test]
+fn 跨路径阴影使用认证后态和真实回放配置() {
+    use super::super::{golden_regression::certify_fixture, platform::PlatformConfig};
+    use crate::isarch::isa::{riscv::Riscv64Isa, SampleCodec};
+    use isla_lib::executor::samples::ShadowSpec;
+    let config =
+        PlatformConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/riscv64_xiangshan.toml"), None)
+            .unwrap()
+            .unwrap();
+    let replay = Riscv64Isa::replay_config(&config.architecture, &config.harness).unwrap();
+    let isa = Riscv64Isa::with_replay(replay);
+    let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
+    let mut child: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    certify_fixture(&mut child, 0x0000b103);
+    let mut parent = child.clone();
+    parent.shadow = Some(ShadowSpec {
+        topology: "linear_raw".into(),
+        prelude: vec![0x0330_000fu32.to_le_bytes().to_vec()],
+        fallthrough: vec![0x0000_0013u32.to_le_bytes().to_vec()],
+        untaken_target: vec![],
+    });
+    let mut raw = child.clone();
+    raw.post_registers.clear();
+    raw.result = Value::Null;
+    let schedule = test_schedule(0);
+    let original = schedule.claim_candidate(&child, child.path_signature);
+    let mut judged = Some(json!({"sample":child}));
+    let mut certificate = judged.clone();
+    assert!(super::super::path_jump::inherit_judged_shadow(
+        &parent,
+        &mut raw,
+        &mut judged,
+        &mut certificate,
+        Some(&isa)
+    ));
+    assert_eq!(raw.shadow, parent.shadow);
+    assert_eq!(judged, certificate);
+    child.shadow = parent.shadow;
+    assert_eq!(judged.unwrap()["sample"], json!(child));
+    assert_eq!(corpus::input_key(&raw), corpus::input_key(&child));
+    assert_eq!(
+        [
+            original,
+            schedule.claim_candidate(&raw, child.path_signature),
+            schedule.claim_candidate(&child, child.path_signature)
+        ],
+        [true, true, false]
+    );
+    isa.generate_case(&child).unwrap();
+}
+
+#[test]
+fn 类内耗尽只关闭任务且软超时释放预约() {
+    let schedule = Arc::new(test_schedule(2));
+    let key = (0, 0, 0, MutationOperator::Smt);
+    {
+        let mut state = schedule.state.lock().unwrap();
+        state.path_exhausted = vec![false];
+        state.entries[0].push(CorpusEntry::new(
+            super::super::tests::example_sample(),
+            "父本".into(),
+            "initial",
+            None,
+            true,
+        ));
+        state.generating.insert(key);
+    }
+    let request = || Reservation { schedule: schedule.clone(), class: 0, mutation: Some(key) };
+    let first = request();
+    let timed_out: Attempt<(), ()> = solve_attempt(Duration::ZERO, || {
+        Err(ExecError::Unproven(SmtError::DeferredQuery {
+            source_loc: SourceLoc::unknown(),
+            purpose: "interruptible_timeout",
+        }))
+    });
+    assert!(matches!(timed_out, Attempt::Deferred));
+    drop(first);
+    {
+        let mut state = schedule.state.lock().unwrap();
+        assert_eq!((state.generating.len(), state.exhausted.len()), (0, 0));
+        state.generating.insert(key);
+    }
+    let mut second = request();
+    second.generated(Some((&[0], None, false, false, &[MutationOperator::Smt])));
+    drop(second);
+    let state = schedule.state.lock().unwrap();
+    assert_eq!(state.exhausted, BTreeSet::from([key]));
+    assert_eq!(state.path_exhausted, [false]);
+    assert_eq!((state.unvisited_near_exhausted.len(), state.all_near_exhausted.len()), (0, 0));
+}
+
+#[test]
+fn 两种字长按架构能力选择阴影指令() {
+    use crate::isarch::isa::{
+        riscv::{Riscv32Isa, Riscv64Isa},
+        FuzzIsa,
+    };
+    let mut sample = super::super::tests::example_sample();
+    let rv32 = Riscv32Isa::new();
+    let rv64 = Riscv64Isa::new();
+    for (width, isa) in [(32, &rv32 as &dyn FuzzIsa), (64, &rv64 as &dyn FuzzIsa)] {
+        for (value, enabled) in [(0, false), (4, true)] {
+            sample.pre_registers.insert("misa".into(), json!({"struct":{"bits":{"bits":format!("{value:0width$b}")}}}));
+            assert_eq!(isa.shadow_bank_enablement(&sample), (enabled, false, false));
+        }
+        assert_eq!([16, 32, 64].map(|bits| isa.is_valid_shadow_encoding_width(bits)), [true, true, false]);
+        assert_eq!([16, 32].map(|bits| isa.is_compressed_encoding_width(bits)), [true, false]);
+        assert_eq!(
+            isa.serialization_prelude_candidates(&sample),
+            [0x0330_000fu32, 0x0000_100f].map(|word| word.to_le_bytes().to_vec())
+        );
+    }
 }
