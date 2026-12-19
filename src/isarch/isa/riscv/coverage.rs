@@ -245,7 +245,12 @@ pub(super) fn extract(sample: &Sample, platform: Option<&RiscvReplayConfig>, xle
     ];
     let mut feature = ValueCoverage::default();
     let pre = &sample.pre_registers;
-    let encoding = pre.get("$encoding").and_then(|_| instruction_encoding(sample).ok());
+    let encoding = pre.get("$encoding").and_then(|_| match instruction_encoding(sample) {
+        Ok(bytes) => Some(bytes),
+        // 明确允许非法指令编码长度标记不匹配（如全零 32 位编码 0x00000000），其余格式/位宽损坏继续报错。
+        Err(ref err) if err == "$encoding 的指令长度标记不一致" => None,
+        Err(err) => panic!("认证样本的 $encoding 格式无效: {err}"),
+    });
     let access =
         encoding.as_deref().and_then(|bytes| scalar_access(bytes, pre, xlen).expect("认证样本的标量访存前态不完整"));
     let entries = if xlen == 64 && access.is_some() {

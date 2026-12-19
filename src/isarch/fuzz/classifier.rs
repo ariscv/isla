@@ -210,6 +210,13 @@ pub(super) fn classify_input<'ctx, B: BV>(
     shared: &SharedState<B>,
     target: &dyn Target<B>,
 ) -> Result<Option<Value>, ExecError> {
+    #[cfg(not(feature = "fuzz-prelude"))]
+    if input.shadow.as_ref().is_some_and(|s| !s.prelude.is_empty()) {
+        return Err(ExecError::Type(
+            "当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into(),
+            SourceLoc::unknown(),
+        ));
+    }
     let mut accepted = None;
     for ((path, solver_slot), fact) in paths.iter().zip(solvers).zip(facts) {
         if !input.clause_id.is_empty() && input.clause_id != path.clause_id {

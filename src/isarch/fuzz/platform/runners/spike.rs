@@ -651,8 +651,8 @@ impl<D: Dut> PlatformRunner for SpikeRunner<D> {
                 let mut dut = Command::new(&self.config.dut.executable);
                 self.dut.prepare(&mut dut, &dut_dir, stop)?;
                 if let Some(variable) = D::COVERAGE_ENV {
-                    let always_dump =
-                        self.config.dut.verilator_coverage && std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some();
+                    let always_dump = self.config.dut.verilator_coverage
+                        && crate::isarch::fuzz::difftest::env_flag_enabled("ISLA_ALWAYS_DUMP_COV");
                     if verilator_cov || always_dump {
                         let path = dut_dir.join("coverage.dat");
                         dut.env(variable, &path);
@@ -1111,8 +1111,11 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
     static SPIKE_EXIT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^\*\*\* (FAILED) \*\*\* \(tohost = (\d+)\)\r?$").unwrap());
     static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:|Assertion failed(?::| in |\r?$))")
+        Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:[^\r\n]*Assertion failed|Assertion failed(?::| in |\r?$))")
             .unwrap()
+    });
+    static RUNTIME_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?%Error(?:-[A-Z][A-Z0-9_]*)?:").unwrap()
     });
     if matches!(backend, Backend::Ara)
         && log.lines().any(|line| {
@@ -1148,6 +1151,9 @@ pub(super) fn decode_exit(log: &str, stderr: &str, status: i64, backend: Backend
     let log = stop.as_ref().map_or(log, |suffix| &log[..suffix.start()]);
     if ASSERTION.is_match(log) || ASSERTION.is_match(stderr) {
         return Outcome::Unobserved(Failure::Assertion);
+    }
+    if RUNTIME_ERROR.is_match(log) || RUNTIME_ERROR.is_match(stderr) {
+        return Outcome::Unobserved(Failure::InvalidExit);
     }
     if status < 0 {
         return Outcome::Unobserved(Failure::Signal);

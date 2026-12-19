@@ -390,6 +390,21 @@ impl<B: BV> PathMutator<B> {
         }
     }
 
+    fn structured_mut_enabled(&self) -> bool {
+        #[cfg(all(feature = "fuzz-structured-mut", feature = "fuzz-ablation"))]
+        {
+            self.structured_bitvec
+        }
+        #[cfg(all(feature = "fuzz-structured-mut", not(feature = "fuzz-ablation")))]
+        {
+            true
+        }
+        #[cfg(not(feature = "fuzz-structured-mut"))]
+        {
+            false
+        }
+    }
+
     pub fn generate(
         &mut self,
         path: &SamplePath<B>,
@@ -443,6 +458,7 @@ impl<B: BV> PathMutator<B> {
         solver.rollback_transaction(tx);
         let (baseline, active, parent_vector) = baseline?;
         QUERY_PROFILE.with(|p| p.borrow_mut().parent_seconds = parent_started.elapsed().as_secs_f64());
+        let structured_enabled = self.structured_mut_enabled();
         let history = self.history.entry(target.into()).or_insert_with(|| {
             let class = conjunction(self.guards.iter().zip(target.bytes()).map(|(guard, bit)| match bit {
                 b'1' => guard.clone(),
@@ -525,7 +541,8 @@ impl<B: BV> PathMutator<B> {
                         candidates.push((Some(i), masks));
                     }
                     // 对宽位向量增加整字段候选，使类内变异能以稳定概率一步跳至跨字段别名或结构化边界值。
-                    if width > 8 && field.atoms.iter().any(|a| !a.is_empty()) {
+                    // 严格受编译期 fuzz-structured-mut 与运行时 structured_bitvec 双重门控保护。
+                    if structured_enabled && width > 8 && field.atoms.iter().any(|a| !a.is_empty()) {
                         let mut masks = self.fields.iter().map(|f| vec![false; f.atoms.len()]).collect::<Vec<_>>();
                         for (b, atoms) in field.atoms.iter().enumerate() {
                             if !atoms.is_empty() {
@@ -603,11 +620,7 @@ impl<B: BV> PathMutator<B> {
                     let mut open = (0..width as usize).filter(|b| masks[i][*b] || !active[i]).collect::<Vec<_>>();
                     #[cfg(feature = "fuzz-structured-mut")]
                     {
-                        #[cfg(feature = "fuzz-ablation")]
-                        let enable_structured = self.structured_bitvec;
-                        #[cfg(not(feature = "fuzz-ablation"))]
-                        let enable_structured = true;
-                        if enable_structured && open.len() == width as usize {
+                        if structured_enabled && open.len() == width as usize {
                             if let Some(preferred_exp) =
                                 structured_bitvec_preference(width, i, &self.fields, &baseline, &active, random)
                             {

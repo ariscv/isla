@@ -92,6 +92,16 @@ pub struct ExecutionResult {
     pub perf_counters: BTreeMap<String, u64>,
 }
 
+pub(in crate::isarch::fuzz) fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value.trim() == "1")
+}
+
+pub(in crate::isarch::fuzz) fn is_verilator_line_point(key: &str) -> bool {
+    (key.contains("v_line/") || key.contains("\x01t\x02line"))
+        && !key.contains("v_toggle/")
+        && !key.contains("\x01t\x02toggle")
+}
+
 impl ExecutionResult {
     pub fn new(submit_index: usize, observation: DifftestObservation) -> Self {
         Self {
@@ -114,12 +124,11 @@ impl ExecutionResult {
         if self.observation.status == super::platform::observation::RunStatus::Cancelled && !path.exists() {
             return None;
         }
-        let parsed =
-            if std::env::var_os("ISLA_ALWAYS_DUMP_COV").is_some() { read_dat_keep(&path) } else { read_dat(&path) };
+        let parsed = if env_flag_enabled("ISLA_ALWAYS_DUMP_COV") { read_dat_keep(&path) } else { read_dat(&path) };
         match parsed {
             Ok(mut points) => {
-                if std::env::var_os("ISLA_COV_FEEDBACK_LINE_ONLY").is_some() {
-                    points.retain(|key, _| !key.contains("v_toggle/") && !key.contains("\x01t\x02toggle"));
+                if env_flag_enabled("ISLA_COV_FEEDBACK_LINE_ONLY") {
+                    points.retain(|key, _| is_verilator_line_point(key));
                 }
                 Some(points)
             }

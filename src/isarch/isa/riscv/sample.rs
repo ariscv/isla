@@ -920,13 +920,40 @@ pub(super) fn generate_case(
         }
         Ok(seq.to_vec())
     };
+    let validate_prelude_seq = |seq: &[Vec<u8>]| -> Result<Vec<Vec<u8>>, CaseGenerationError> {
+        #[cfg(not(feature = "fuzz-prelude"))]
+        if !seq.is_empty() {
+            return Err("当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into());
+        }
+        for insn in seq {
+            if insn.len() != 4 {
+                return Err("前导指令必须为 4 字节架构透明序列化屏障".into());
+            }
+            let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
+            let is_fence_i = word == 0x0000_100f;
+            // fence pred, succ (fm=0, rs1=0, funct3=0, rd=0, opcode=0x0f)
+            let is_fence = (word & 0xf00f_ffff) == 0x0000_000f;
+            let is_sfence_vma = word == 0x1200_0073;
+            if is_sfence_vma {
+                let s_mode_ok = platform.paging.is_some()
+                    && (privilege == Privilege::Machine
+                        || (privilege == Privilege::Supervisor && (status & (1 << 20)) == 0));
+                if !s_mode_ok {
+                    return Err("当前特权级或分页扩展配置下不允许 sfence.vma 前导".into());
+                }
+            } else if !is_fence_i && !is_fence {
+                return Err(format!("前导指令 0x{word:08x} 非架构透明序列化屏障，禁止进入回放").into());
+            }
+        }
+        Ok(seq.to_vec())
+    };
     let next_seq_pc = pc.wrapping_add(instruction_bytes.len() as u64);
     let redirects_or_traps = matches!(expected, ExpectedOutcome::SyncTrap { .. })
         || matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc != next_seq_pc);
     let sequential_retired = matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc == next_seq_pc);
     let (prelude, fallthrough_shadow, target_shadow) = if let Some(shadow) = &sample.shadow {
         let pre = if !shadow.prelude.is_empty() {
-            let validated = validate_shadow_seq(&shadow.prelude)?;
+            let validated = validate_prelude_seq(&shadow.prelude)?;
             let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
             let start = pc.checked_sub(total_bytes);
             if start.is_some_and(|s| {
@@ -936,7 +963,7 @@ pub(super) fn generate_case(
             }) {
                 validated
             } else {
-                Vec::new()
+                return Err(CaseGenerationError::UnobservableState("前导安装地址窗口不可用".into()));
             }
         } else {
             Vec::new()

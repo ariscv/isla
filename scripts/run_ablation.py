@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """
-IsArchFuzz 顶会标准消融实验调度、精确度量与统计分析脚本。
+IsArchFuzz 消融实验调度、精确度量与统计分析脚本。
 
-改进要点（对标 USENIX Security / CCS / MICRO 2024-2026 CPU Fuzzing 范式）：
-1. 精确 TTB：优先读取 difftest-results.jsonl 中首次命中目标 bug 的 `campaign_elapsed_seconds`
-   （彻底剔除 IR/缓存加载的固定启动开销与 --fuzz-stop-on-bugs 后的并发 worker drain 耗时）；
-2. 精确 MTB：按 difftest-results.jsonl 实际完成顺序统计有效评估数 `first_hit_valid_mtb`
-   （排除 unreplayable / infra_error / cancelled），同时保留 `first_hit_total_mtb`；
-3. 支持固定墙钟时间协议（--time-limit -> --fuzz-time-limit）与固定预算协议；
-4. 完整实现双侧 Mann-Whitney U 精确检验（小样本精确组合枚举，大样本带 tie 校正正态近似）
-   与 Vargha-Delaney A12 效应量，并对未命中样本做右删失（right-censored）处理；
-5. 原生解析标准 Verilator RTL 覆盖率（line / toggle / total points）随墙钟时间的累计增长曲线。
+核心纪律：
+1. 路径可复现：从脚本位置解析仓库根（REPO_ROOT），禁止硬编码历史工作树或个人目录；
+   外部资产通过 --assets-manifest / --assets-root / --platforms-dir 或环境变量注入，
+   并在运行前核验二进制、Git 提交及关键输入摘要。
+2. 精确 TTB/MTB：按 difftest-results.jsonl 实际完成顺序统计有效评估数，
+   仅有效评估进入 RTL 覆盖率时间序列；失败运行（exit_code != 0 或缺少结果）单独列出，
+   不混入正常零命中统计。
+3. 正向覆盖点分类：仅将 Verilator v_line 归入 line，v_toggle 归入 toggle，
+   显式排除 v_branch / v_user 等非 line 通道。
+4. 防误删保护：先完成全部参数与资产校验再执行；默认拒绝覆盖已有运行目录（除非
+   显式传 --overwrite），默认保留原始 coverage.dat（除非显式传 --cleanup-cov）。
 """
 
 import argparse
 import glob
+import hashlib
 import itertools
 import json
 import math
@@ -28,190 +31,202 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
-WT = pathlib.Path("/data2/baiyifan/workplace/isla-runner/isla/.worktree/fuzz-bug-coverage-20261214")
-ISARCH = WT / "target/release/isarch"
-FROZEN_IR = "/data2/baiyifan/workplace/isla-runner/output/frozen-v3-atomic-20261202/rv64d.ir"
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-VEXII_DAG = "/data2/baiyifan/workplace/isla-runner/output/multi-cpu-20261216/vexriscv/dag_vexiiriscv"
-ARA_CACHES = "/data2/baiyifan/workplace/isla-runner/output/multi-cpu-20261216/ara/caches"
-ABLA_ROOT = "/data2/baiyifan/workplace/isla-runner/output/ablation-20261217"
 
-BENCHMARKS: Dict[str, dict] = {
-    "xs_7215": {
-        "issue": "XiangShan#7215 (MemRegCache cancelled load)",
-        "ir": FROZEN_IR,
-        "config": "/data2/baiyifan/workplace/isla-runner/output/verify-bug-coverage-20261215/xs_v2_uarch.toml",
-        "platform_dir": "/data2/baiyifan/workplace/xiangshan-v2/platform-bundle",
-        "path_caches": [
-            "/data2/baiyifan/workplace/isla-runner/output/verify-bug-coverage-20261215/xs-v2-caches/LOAD",
-            f"{ABLA_ROOT}/xs7215-fresh-caches/zMUL",
-            f"{ABLA_ROOT}/xs7215-fresh-caches/zRTYPE",
-            f"{ABLA_ROOT}/xs7215-fresh-caches/zC_ADDW",
-        ],
-        "cache_encoding": "bin",
-        "clauses": ["zLOAD", "zMUL", "zRTYPE", "zC_ADDW"],
-        "source_corpus": f"{ABLA_ROOT}/xs7215-v2-corpus/initial-corpus.jsonl",
-        "scenario": "xs7215-v2",
-        "default_seed": 0,
-        "budget": 300,
-        "workers": 48,
-        "program_timeout": 900,
-    },
-    "xs_7258": {
-        "issue": "XiangShan#7258 (fence.i + vsetvl)",
-        "ir": FROZEN_IR,
-        "config": f"{ABLA_ROOT}/xs_v3_ablation.toml",
-        "platform_dir": None,
-        "path_caches": [
-            "/data2/baiyifan/workplace/isla-runner/output/multi-cpu-20261216/xiangshan/caches/VSETVL_json",
-        ],
-        "cache_encoding": None,
-        "clauses": ["VSETVL"],
-        "source_corpus": "/data2/baiyifan/workplace/isla-runner/output/multi-cpu-20261216/xiangshan/verify_vsetvl_prelude_7258/initial-corpus.jsonl",
-        "scenario": "ablation-xs7258",
-        "default_seed": 0,
-        "budget": 64,
-        "workers": 32,
-        "program_timeout": 600,
-    },
-    "vexii_multi_cov": {
-        "issue": "VexiiRiscv 10-clause RTL Coverage & #235",
-        "ir": FROZEN_IR,
-        "config": f"{ABLA_ROOT}/sim-cov/vexiiriscv_cov.toml",
-        "platform_dir": "/data2/baiyifan/workplace/platforms",
-        "path_caches": [
-            f"{VEXII_DAG}/zBTYPE",
-            f"{VEXII_DAG}/zDIV",
-            f"{VEXII_DAG}/zECALL",
-            f"{VEXII_DAG}/zFENCEI",
-            f"{VEXII_DAG}/zITYPE",
-            f"{VEXII_DAG}/zJALR",
-            f"{VEXII_DAG}/zLOAD",
-            f"{VEXII_DAG}/zMUL",
-            f"{VEXII_DAG}/zRTYPE",
-            f"{VEXII_DAG}/zSTORE",
-        ],
-        "cache_encoding": "bin",
-        "clauses": [
-            "zBTYPE", "zDIV", "zECALL", "zFENCEI",
-            "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE",
-        ],
-        "source_corpus": f"{ABLA_ROOT}/vexii-multi10-corpus/initial-corpus.jsonl",
-        "scenario": "vexii-multi-10",
-        "default_seed": 0,
-        "budget": 10000,
-        "workers": 32,
-        "program_timeout": 600,
-        "collect_rtl_cov": True,
-        "runner_subdir": "vexiiriscv",
-    },
-    "difuzzrtl_vexii_cov": {
-        "issue": "DifuzzRTL 48-seed Baseline (VexiiRiscv 10-clause RTL Cov)",
-        "ir": FROZEN_IR,
-        "config": f"{ABLA_ROOT}/sim-cov/vexiiriscv_cov.toml",
-        "platform_dir": "/data2/baiyifan/workplace/platforms",
-        "path_caches": [
-            f"{VEXII_DAG}/zBTYPE",
-            f"{VEXII_DAG}/zDIV",
-            f"{VEXII_DAG}/zECALL",
-            f"{VEXII_DAG}/zFENCEI",
-            f"{VEXII_DAG}/zITYPE",
-            f"{VEXII_DAG}/zJALR",
-            f"{VEXII_DAG}/zLOAD",
-            f"{VEXII_DAG}/zMUL",
-            f"{VEXII_DAG}/zRTYPE",
-            f"{VEXII_DAG}/zSTORE",
-        ],
-        "cache_encoding": "bin",
-        "clauses": [
-            "zBTYPE", "zDIV", "zECALL", "zFENCEI",
-            "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE",
-        ],
-        "source_corpus": f"{ABLA_ROOT}/prior-work-corpora/difuzzrtl-vexii-48/initial-corpus.jsonl",
-        "scenario": "vexii-multi-10",
-        "default_seed": 0,
-        "budget": 10000,
-        "workers": 32,
-        "program_timeout": 600,
-        "collect_rtl_cov": True,
-        "runner_subdir": "vexiiriscv",
-    },
-    "drvfuzz_vexii_cov": {
-        "issue": "DRVFuzz (USENIX'26 SDModel) 48-seed Baseline (VexiiRiscv RTL Cov)",
-        "ir": FROZEN_IR,
-        "config": f"{ABLA_ROOT}/sim-cov/vexiiriscv_cov.toml",
-        "platform_dir": "/data2/baiyifan/workplace/platforms",
-        "path_caches": [
-            f"{VEXII_DAG}/zBTYPE",
-            f"{VEXII_DAG}/zDIV",
-            f"{VEXII_DAG}/zECALL",
-            f"{VEXII_DAG}/zFENCEI",
-            f"{VEXII_DAG}/zITYPE",
-            f"{VEXII_DAG}/zJALR",
-            f"{VEXII_DAG}/zLOAD",
-            f"{VEXII_DAG}/zMUL",
-            f"{VEXII_DAG}/zRTYPE",
-            f"{VEXII_DAG}/zSTORE",
-        ],
-        "cache_encoding": "bin",
-        "clauses": [
-            "zBTYPE", "zDIV", "zECALL", "zFENCEI",
-            "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE",
-        ],
-        "source_corpus": f"{ABLA_ROOT}/prior-work-corpora/drvfuzz-vexii-48/initial-corpus.jsonl",
-        "scenario": "vexii-multi-10",
-        "default_seed": 0,
-        "budget": 10000,
-        "workers": 32,
-        "program_timeout": 600,
-        "collect_rtl_cov": True,
-        "runner_subdir": "vexiiriscv",
-    },
-    "ara_multi_494": {
-        "issue": "Ara 8-clause Vector Pool (#494 vstart!=0)",
-        "ir": FROZEN_IR,
-        "config": str(WT / "configs/riscv64_ara_v128.toml"),
-        "platform_dir": "/home/baiyifan/workplace-local/isla-runner/ara/ara",
-        "path_caches": [
-            f"{ARA_CACHES}/VFUNARY1",
-            f"{ARA_CACHES}/VSETIVLI",
-            f"{ARA_CACHES}/VSETVLI",
-            f"{ARA_CACHES}/VSETVL",
-            f"{ARA_CACHES}/VFMVFS",
-            f"{ARA_CACHES}/VFMVSF",
-            f"{ARA_CACHES}/VCPOP_M",
-            f"{ARA_CACHES}/VFIRST_M",
-        ],
-        "cache_encoding": "bin",
-        "clauses": [
-            "VFUNARY1", "VSETIVLI", "VSETVLI", "VSETVL",
-            "VFMVFS", "VFMVSF", "VCPOP_M", "VFIRST_M",
-        ],
-        "source_corpus": f"{ABLA_ROOT}/ara-multi8-corpus/initial-corpus.jsonl",
-        "scenario": "ara-multi-8",
-        "default_seed": 0,
-        "budget": 300,
-        "workers": 24,
-        "program_timeout": 600,
-    },
-    "vexii_235": {
-        "issue": "VexiiRiscv#235 (LsuPlugin 40-bit mtval)",
-        "ir": FROZEN_IR,
-        "config": f"{ABLA_ROOT}/sim-cov/vexiiriscv_cov.toml",
-        "platform_dir": "/data2/baiyifan/workplace/platforms",
-        "path_caches": [f"{VEXII_DAG}/zSTORE"],
-        "cache_encoding": None,
-        "clauses": ["zSTORE"],
-        "source_corpus": "/data2/baiyifan/workplace/isla-runner/output/multi-cpu-20261216/vexriscv/repro_vexiiriscv_232_store/initial-corpus.jsonl",
-        "scenario": "ablation-vexii_235",
-        "default_seed": 42,
-        "budget": 120,
-        "workers": 32,
-        "program_timeout": 300,
-        "collect_rtl_cov": True,
-        "runner_subdir": "vexiiriscv",
-    },
-}
+def _default_isarch() -> pathlib.Path:
+    env_bin = os.environ.get("ISARCH_BIN")
+    if env_bin:
+        return pathlib.Path(env_bin)
+    return REPO_ROOT / "target" / "release" / "isarch"
+
+
+def _build_benchmarks(
+    assets_root: Optional[pathlib.Path],
+    platforms_dir: Optional[pathlib.Path],
+    frozen_ir: Optional[pathlib.Path],
+) -> Dict[str, dict]:
+    ar = str(assets_root) if assets_root else ""
+    pd = str(platforms_dir) if platforms_dir else ""
+    ir = str(frozen_ir) if frozen_ir else (f"{ar}/rv64d.ir" if ar else "")
+    vexii_dag = f"{ar}/vexriscv/dag_vexiiriscv" if ar else ""
+    ara_caches = f"{ar}/ara/caches" if ar else ""
+
+    return {
+        "xs_7215": {
+            "issue": "XiangShan#7215 (MemRegCache cancelled load)",
+            "ir": ir,
+            "config": f"{ar}/xs_v2_uarch.toml" if ar else str(REPO_ROOT / "configs/riscv64_xiangshan.toml"),
+            "platform_dir": f"{pd}/xiangshan-v2/platform-bundle" if pd else None,
+            "path_caches": [
+                f"{ar}/xs-v2-caches/LOAD",
+                f"{ar}/xs7215-fresh-caches/zMUL",
+                f"{ar}/xs7215-fresh-caches/zRTYPE",
+                f"{ar}/xs7215-fresh-caches/zC_ADDW",
+            ] if ar else [],
+            "cache_encoding": "bin",
+            "clauses": ["zLOAD", "zMUL", "zRTYPE", "zC_ADDW"],
+            "source_corpus": f"{ar}/xs7215-v2-corpus/initial-corpus.jsonl" if ar else "",
+            "scenario": "xs7215-v2",
+            "default_seed": 0,
+            "budget": 300,
+            "workers": 48,
+            "program_timeout": 900,
+        },
+        "xs_7258": {
+            "issue": "XiangShan#7258 (fence.i + vsetvl)",
+            "ir": ir,
+            "config": f"{ar}/xs_v3_ablation.toml" if ar else str(REPO_ROOT / "configs/riscv64_xiangshan.toml"),
+            "platform_dir": None,
+            "path_caches": [f"{ar}/xiangshan/caches/VSETVL_json"] if ar else [],
+            "cache_encoding": None,
+            "clauses": ["VSETVL"],
+            "source_corpus": f"{ar}/xiangshan/verify_vsetvl_prelude_7258/initial-corpus.jsonl" if ar else "",
+            "scenario": "ablation-xs7258",
+            "default_seed": 0,
+            "budget": 64,
+            "workers": 32,
+            "program_timeout": 600,
+        },
+        "vexii_multi_cov": {
+            "issue": "VexiiRiscv 10-clause RTL Coverage & #235",
+            "ir": ir,
+            "config": f"{ar}/sim-cov/vexiiriscv_cov.toml" if ar else str(REPO_ROOT / "configs/riscv64_vexiiriscv.toml"),
+            "platform_dir": pd or None,
+            "path_caches": [
+                f"{vexii_dag}/{cl}"
+                for cl in ["zBTYPE", "zDIV", "zECALL", "zFENCEI", "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE"]
+            ] if vexii_dag else [],
+            "cache_encoding": "bin",
+            "clauses": [
+                "zBTYPE", "zDIV", "zECALL", "zFENCEI",
+                "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE",
+            ],
+            "source_corpus": f"{ar}/vexii-multi10-corpus/initial-corpus.jsonl" if ar else "",
+            "scenario": "vexii-multi-10",
+            "default_seed": 0,
+            "budget": 10000,
+            "workers": 32,
+            "program_timeout": 600,
+            "collect_rtl_cov": True,
+            "runner_subdir": "vexiiriscv",
+        },
+        "difuzzrtl_vexii_cov": {
+            "issue": "DifuzzRTL 48-seed Initial-Corpus Control (VexiiRiscv 10-clause RTL Cov)",
+            "ir": ir,
+            "config": f"{ar}/sim-cov/vexiiriscv_cov.toml" if ar else str(REPO_ROOT / "configs/riscv64_vexiiriscv.toml"),
+            "platform_dir": pd or None,
+            "path_caches": [
+                f"{vexii_dag}/{cl}"
+                for cl in ["zBTYPE", "zDIV", "zECALL", "zFENCEI", "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE"]
+            ] if vexii_dag else [],
+            "cache_encoding": "bin",
+            "clauses": [
+                "zBTYPE", "zDIV", "zECALL", "zFENCEI",
+                "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE",
+            ],
+            "source_corpus": f"{ar}/prior-work-corpora/difuzzrtl-vexii-48/initial-corpus.jsonl" if ar else "",
+            "scenario": "vexii-multi-10",
+            "default_seed": 0,
+            "budget": 10000,
+            "workers": 32,
+            "program_timeout": 600,
+            "collect_rtl_cov": True,
+            "runner_subdir": "vexiiriscv",
+        },
+        "drvfuzz_corpus_vexii_cov": {
+            "issue": "DRVFuzz 48-seed Initial-Corpus Control (VexiiRiscv RTL Cov)",
+            "ir": ir,
+            "config": f"{ar}/sim-cov/vexiiriscv_cov.toml" if ar else str(REPO_ROOT / "configs/riscv64_vexiiriscv.toml"),
+            "platform_dir": pd or None,
+            "path_caches": [
+                f"{vexii_dag}/{cl}"
+                for cl in ["zBTYPE", "zDIV", "zECALL", "zFENCEI", "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE"]
+            ] if vexii_dag else [],
+            "cache_encoding": "bin",
+            "clauses": [
+                "zBTYPE", "zDIV", "zECALL", "zFENCEI",
+                "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE",
+            ],
+            "source_corpus": f"{ar}/prior-work-corpora/drvfuzz-vexii-48/initial-corpus.jsonl" if ar else "",
+            "scenario": "vexii-multi-10",
+            "default_seed": 0,
+            "budget": 10000,
+            "workers": 32,
+            "program_timeout": 600,
+            "collect_rtl_cov": True,
+            "runner_subdir": "vexiiriscv",
+        },
+        "drvfuzz_vexii_cov": {
+            "issue": "DRVFuzz (USENIX'26 SDModel) Algorithm Baseline (VexiiRiscv RTL Cov)",
+            "ir": ir,
+            "config": f"{ar}/sim-cov/vexiiriscv_cov.toml" if ar else str(REPO_ROOT / "configs/riscv64_vexiiriscv.toml"),
+            "platform_dir": pd or None,
+            "path_caches": [
+                f"{vexii_dag}/{cl}"
+                for cl in ["zBTYPE", "zDIV", "zECALL", "zFENCEI", "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE"]
+            ] if vexii_dag else [],
+            "cache_encoding": "bin",
+            "clauses": [
+                "zBTYPE", "zDIV", "zECALL", "zFENCEI",
+                "zITYPE", "zJALR", "zLOAD", "zMUL", "zRTYPE", "zSTORE",
+            ],
+            "source_corpus": f"{ar}/prior-work-corpora/drvfuzz-vexii-48/initial-corpus.jsonl" if ar else "",
+            "scenario": "vexii-multi-10",
+            "default_seed": 0,
+            "budget": 10000,
+            "workers": 32,
+            "program_timeout": 600,
+            "collect_rtl_cov": True,
+            "runner_subdir": "vexiiriscv",
+            "default_extra_args": ["--fuzz-drvfuzz-mode", "hybrid"],
+        },
+        "ara_multi_494": {
+            "issue": "Ara 8-clause Vector Pool (#494 vstart!=0)",
+            "ir": ir,
+            "config": str(REPO_ROOT / "configs/riscv64_ara_v128.toml"),
+            "platform_dir": f"{pd}/ara" if pd else None,
+            "path_caches": [
+                f"{ara_caches}/{cl}"
+                for cl in ["VFUNARY1", "VSETIVLI", "VSETVLI", "VSETVL", "VFMVFS", "VFMVSF", "VCPOP_M", "VFIRST_M"]
+            ] if ara_caches else [],
+            "cache_encoding": "bin",
+            "clauses": [
+                "VFUNARY1", "VSETIVLI", "VSETVLI", "VSETVL",
+                "VFMVFS", "VFMVSF", "VCPOP_M", "VFIRST_M",
+            ],
+            "source_corpus": f"{ar}/ara-multi8-corpus/initial-corpus.jsonl" if ar else "",
+            "scenario": "ara-multi-8",
+            "default_seed": 0,
+            "budget": 300,
+            "workers": 24,
+            "program_timeout": 600,
+        },
+        "vexii_235": {
+            "issue": "VexiiRiscv#235 (LsuPlugin 40-bit mtval)",
+            "ir": ir,
+            "config": f"{ar}/sim-cov/vexiiriscv_cov.toml" if ar else str(REPO_ROOT / "configs/riscv64_vexiiriscv.toml"),
+            "platform_dir": pd or None,
+            "path_caches": [f"{vexii_dag}/zSTORE"] if vexii_dag else [],
+            "cache_encoding": None,
+            "clauses": ["zSTORE"],
+            "source_corpus": f"{ar}/vexriscv/repro_vexiiriscv_232_store/initial-corpus.jsonl" if ar else "",
+            "scenario": "ablation-vexii_235",
+            "default_seed": 42,
+            "budget": 120,
+            "workers": 32,
+            "program_timeout": 300,
+            "collect_rtl_cov": True,
+            "runner_subdir": "vexiiriscv",
+        },
+    }
+
+
+BENCHMARKS: Dict[str, dict] = _build_benchmarks(
+    pathlib.Path(os.environ["ISLA_ASSETS_ROOT"]) if os.environ.get("ISLA_ASSETS_ROOT") else None,
+    pathlib.Path(os.environ["ISLA_PLATFORMS_DIR"]) if os.environ.get("ISLA_PLATFORMS_DIR") else None,
+    pathlib.Path(os.environ["ISLA_FROZEN_IR"]) if os.environ.get("ISLA_FROZEN_IR") else None,
+)
 
 VARIANTS: Dict[str, List[str]] = {
     "full": ["--fuzz-feedback", "all"],
@@ -223,15 +238,127 @@ VARIANTS: Dict[str, List[str]] = {
     "wo_prelude": ["--fuzz-no-prelude", "--fuzz-feedback", "all"],
     "isa_only_fb": ["--fuzz-feedback", "model_semantic"],
     "wo_fb": ["--fuzz-feedback", "none"],
+    "drvfuzz_hybrid": ["--fuzz-drvfuzz-mode", "hybrid", "--fuzz-feedback", "all"],
+    "drvfuzz_only": ["--fuzz-drvfuzz-mode", "only", "--fuzz-feedback", "all"],
 }
 
 
-def freeze_corpora(out_root: pathlib.Path, selected: List[str]) -> Dict[str, pathlib.Path]:
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_head_commit() -> Optional[str]:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return out.strip()
+    except Exception:
+        return None
+
+
+def load_assets_manifest(
+    manifest_path: Optional[pathlib.Path],
+    benchmarks: Dict[str, dict],
+) -> None:
+    if manifest_path is None:
+        return
+    data = json.loads(manifest_path.read_text())
+    for name, overrides in data.items():
+        if name in benchmarks:
+            benchmarks[name].update(overrides)
+        else:
+            benchmarks[name] = overrides
+
+
+def validate_inputs(
+    isarch_bin: pathlib.Path,
+    benchmarks: Dict[str, dict],
+    selected_benches: List[str],
+    selected_variants: List[str],
+    out_root: pathlib.Path,
+    seeds_arg: str,
+    overwrite: bool,
+    freeze_only: bool,
+) -> dict:
+    errors: List[str] = []
+    for b in selected_benches:
+        if b not in benchmarks:
+            errors.append(f"未知 benchmark: {b}")
+    for v in selected_variants:
+        if v not in VARIANTS:
+            errors.append(f"未知 variant: {v}")
+    if not freeze_only and not isarch_bin.is_file():
+        errors.append(f"缺少 isarch 可执行文件: {isarch_bin}")
+
+    provenance = {
+        "repo_root": str(REPO_ROOT),
+        "git_commit": git_head_commit(),
+        "isarch_bin": str(isarch_bin),
+        "isarch_sha256": sha256_file(isarch_bin) if isarch_bin.is_file() else None,
+        "benchmarks": {},
+    }
+
+    for b in selected_benches:
+        if b not in benchmarks:
+            continue
+        cfg = benchmarks[b]
+        src = pathlib.Path(cfg.get("source_corpus") or "")
+        if not cfg.get("source_corpus") or not src.is_file():
+            errors.append(f"[{b}] 缺少 source_corpus: {src}")
+        if not freeze_only:
+            ir_path = pathlib.Path(cfg.get("ir") or "")
+            cfg_path = pathlib.Path(cfg.get("config") or "")
+            if not cfg.get("ir") or not ir_path.is_file():
+                errors.append(f"[{b}] 缺少 IR 文件: {ir_path}")
+            if not cfg.get("config") or not cfg_path.is_file():
+                errors.append(f"[{b}] 缺少配置文件: {cfg_path}")
+            for pc in cfg.get("path_caches", []):
+                if not pathlib.Path(pc).exists():
+                    errors.append(f"[{b}] 缺少路径缓存: {pc}")
+            if not cfg.get("path_caches"):
+                errors.append(f"[{b}] path_caches 为空，请提供 --assets-root 或 --assets-manifest")
+            seeds = [int(s) for s in seeds_arg.split(",") if s.strip()] if seeds_arg else [cfg["default_seed"]]
+            if not overwrite:
+                for v in selected_variants:
+                    if v not in VARIANTS:
+                        continue
+                    for seed in seeds:
+                        run_dir = out_root / "runs" / b / v / f"seed-{seed}"
+                        if run_dir.exists():
+                            errors.append(f"目标目录已存在（拒绝覆盖，需显式 --overwrite）: {run_dir}")
+            provenance["benchmarks"][b] = {
+                "ir": str(ir_path),
+                "ir_sha256": sha256_file(ir_path) if ir_path.is_file() else None,
+                "config": str(cfg_path),
+                "config_sha256": sha256_file(cfg_path) if cfg_path.is_file() else None,
+                "source_corpus": str(src),
+                "source_corpus_sha256": sha256_file(src) if src.is_file() else None,
+                "path_caches": list(cfg.get("path_caches", [])),
+            }
+
+    if errors:
+        raise ValueError("参数或输入资产校验失败:\n  - " + "\n  - ".join(errors))
+    return provenance
+
+
+def freeze_corpora(
+    out_root: pathlib.Path,
+    selected: List[str],
+    benchmarks: Optional[Dict[str, dict]] = None,
+) -> Dict[str, pathlib.Path]:
+    bm = benchmarks if benchmarks is not None else BENCHMARKS
     frozen_dir = out_root / "frozen-corpora"
     frozen_dir.mkdir(parents=True, exist_ok=True)
     result = {}
     for name in selected:
-        src = pathlib.Path(BENCHMARKS[name]["source_corpus"])
+        src = pathlib.Path(bm[name]["source_corpus"])
         if not src.exists():
             raise FileNotFoundError(f"Missing source corpus for {name}: {src}")
         dst_dir = frozen_dir / name
@@ -248,13 +375,15 @@ def match_target_bug(bench_name: str, r: dict, run_sample_dir: pathlib.Path) -> 
     if bucket not in ("dut!=ref", "dut!=expected"):
         return False
     if bench_name == "xs_7215":
-        if r.get("assertion") is True:
-            return True
+        # 仅接受可复核的 MemRegCache 取消访存断言/日志签名，拒绝无关断言误报。
         log_path = run_sample_dir / "difftest.log"
-        if not log_path.exists():
-            return False
-        text = log_path.read_text(errors="ignore")
-        return ("MemRegCache" in text) or ("Invalid read" in text) or ("Assertion failed" in text)
+        text = log_path.read_text(errors="ignore") if log_path.exists() else ""
+        dut_ev = (r.get("dut") or {}).get("evidence") or {}
+        ev_text = json.dumps(dut_ev, ensure_ascii=False)
+        combined = text + "\n" + ev_text
+        return ("MemRegCache" in combined) or (
+            "Invalid read" in combined and ("RegCache" in combined or "MemBlock" in combined)
+        )
     if bench_name == "xs_7258":
         log_path = run_sample_dir / "difftest.log"
         return log_path.exists() and ("vtype different" in log_path.read_text(errors="ignore"))
@@ -269,7 +398,6 @@ def match_target_bug(bench_name: str, r: dict, run_sample_dir: pathlib.Path) -> 
             and dut_o.get("tval") != ref_o.get("tval")
         )
     if bench_name == "ara_multi_494":
-        # Ara#494: vstart != 0 causes illegal instruction trap on ref (cause=2) while Ara retires, or vice versa
         dut_o = (r.get("dut") or {}).get("outcome") or {}
         ref_o = (r.get("reference") or {}).get("outcome") or {}
         sample = r.get("sample") or {}
@@ -310,6 +438,15 @@ def rtl_root_cause_signature(r: dict, sample_dir: pathlib.Path) -> tuple:
     )
 
 
+def classify_verilator_cov_point(key: str) -> Optional[str]:
+    """正向分类 Verilator 覆盖点类型：仅返回 'line' / 'toggle'，排除 branch/user 等其他通道。"""
+    if "v_toggle/" in key or "\x01t\x02toggle" in key:
+        return "toggle"
+    if "v_line/" in key or "\x01t\x02line" in key:
+        return "line"
+    return None
+
+
 def parse_verilator_cov_file(path: pathlib.Path) -> Tuple[set, set]:
     """Parse Verilator coverage.dat into (hit_line_points, hit_toggle_points)."""
     lines_hit = set()
@@ -326,9 +463,10 @@ def parse_verilator_cov_file(path: pathlib.Path) -> Tuple[set, set]:
         if cnt <= 0:
             continue
         key = m.group(1)
-        if "v_toggle/" in key or "\x01t\x02toggle" in key:
+        kind = classify_verilator_cov_point(key)
+        if kind == "toggle":
             toggles_hit.add(key)
-        else:
+        elif kind == "line":
             lines_hit.add(key)
     return lines_hit, toggles_hit
 
@@ -338,6 +476,7 @@ def parse_rtl_coverage_curve(
     runner_subdir: str,
     ordered_samples: List[Tuple[int, float]],
     checkpoints: List[int],
+    cleanup_cov: bool = False,
 ) -> dict:
     """Compute cumulative Verilator RTL line/toggle coverage over wall-clock checkpoints."""
     cum_lines = set()
@@ -360,10 +499,11 @@ def parse_rtl_coverage_curve(
             lh, th = parse_verilator_cov_file(cov_path)
             cum_lines.update(lh)
             cum_toggles.update(th)
-            try:
-                cov_path.unlink()
-            except OSError:
-                pass
+            if cleanup_cov:
+                try:
+                    cov_path.unlink()
+                except OSError:
+                    pass
     while cp_idx < len(checkpoints):
         t = checkpoints[cp_idx]
         curve_time[str(t)] = {
@@ -387,8 +527,11 @@ def parse_run_result(
     wall_seconds: float,
     cov_checkpoints: Optional[List[int]] = None,
     time_limit: Optional[int] = None,
+    benchmarks: Optional[Dict[str, dict]] = None,
+    cleanup_cov: bool = False,
 ) -> dict:
-    b = BENCHMARKS[bench_name]
+    bm = benchmarks if benchmarks is not None else BENCHMARKS
+    b = bm[bench_name]
     runner_subdir = b.get("runner_subdir", "vexiiriscv")
     results_jsonl = run_dir / "difftest-results.jsonl"
     rows: List[Tuple[int, dict, pathlib.Path]] = []
@@ -429,7 +572,7 @@ def parse_run_result(
     for sid, r, sample_dir in rows:
         elapsed = r.get("campaign_elapsed_seconds")
         if time_limit is not None and time_limit > 0 and elapsed is not None and float(elapsed) > float(time_limit):
-            if b.get("collect_rtl_cov"):
+            if cleanup_cov and b.get("collect_rtl_cov"):
                 cov_path = sample_dir / runner_subdir / "coverage.dat"
                 if cov_path.is_file():
                     try:
@@ -440,6 +583,13 @@ def parse_run_result(
         total_evals += 1
         bucket = r.get("bucket")
         status_kind = (r.get("status") or {}).get("kind")
+        if status_kind == "infra_error":
+            infra += 1
+            continue
+        if status_kind in ("unreplayable", "cancelled"):
+            unreplayable += 1
+            continue
+        # 仅将有效评估纳入 RTL 覆盖率时间序列。
         if elapsed is not None:
             ordered_samples.append((sid, float(elapsed)))
         if bucket in ("dut!=ref", "dut!=expected") and match_target_bug(bench_name, r, sample_dir):
@@ -452,12 +602,6 @@ def parse_run_result(
                 first_total_mtb = total_evals
                 if elapsed is not None:
                     first_ttb = round(float(elapsed), 3)
-            continue
-        if status_kind == "infra_error":
-            infra += 1
-            continue
-        if status_kind in ("unreplayable", "cancelled"):
-            unreplayable += 1
             continue
         valid_evals += 1
         if bucket == "agree":
@@ -493,14 +637,19 @@ def parse_run_result(
         "campaign_seconds": campaign_seconds,
         "stop_reason": stop_reason,
         "wall_seconds": round(wall_seconds, 2),
+        "has_results": results_jsonl.is_file() or total_evals > 0,
     }
 
     if b.get("collect_rtl_cov"):
         cps = cov_checkpoints or [30, 60, 120, 180, 240, 300]
         out["rtl_cov"] = parse_rtl_coverage_curve(
-            run_dir, runner_subdir, ordered_samples, cps
+            run_dir, runner_subdir, ordered_samples, cps, cleanup_cov=cleanup_cov
         )
     return out
+
+
+def is_valid_run(r: dict) -> bool:
+    return r.get("exit_code", 0) == 0 and bool(r.get("has_results", True))
 
 
 def vargha_delaney_a12(xs: List[float], ys: List[float], higher_is_better: bool = False) -> Optional[float]:
@@ -523,7 +672,6 @@ def mann_whitney_u_pvalue(xs: List[float], ys: List[float]) -> Optional[float]:
         return None
     combined = [(v, 0) for v in xs] + [(v, 1) for v in ys]
     combined.sort(key=lambda t: t[0])
-    # Assign average midranks
     ranks = [0.0] * (n1 + n2)
     i = 0
     tie_counts: List[int] = []
@@ -576,15 +724,28 @@ def run_one(
     workers_override: Optional[int],
     stop_on_bugs: int,
     cov_checkpoints: Optional[List[int]],
+    isarch_bin: Optional[pathlib.Path] = None,
+    benchmarks: Optional[Dict[str, dict]] = None,
+    overwrite: bool = False,
+    cleanup_cov: bool = False,
 ) -> dict:
-    b = BENCHMARKS[bench_name]
+    bm = benchmarks if benchmarks is not None else BENCHMARKS
+    if bench_name not in bm:
+        raise KeyError(f"未知 benchmark: {bench_name}")
+    if variant_name not in VARIANTS:
+        raise KeyError(f"未知 variant: {variant_name}")
+
+    b = bm[bench_name]
     run_dir = out_root / "runs" / bench_name / variant_name / f"seed-{seed}"
     if run_dir.exists():
+        if not overwrite:
+            raise FileExistsError(f"目标运行目录已存在（拒绝覆盖，需传 --overwrite）: {run_dir}")
         shutil.rmtree(run_dir)
     run_dir.parent.mkdir(parents=True, exist_ok=True)
 
+    exe = isarch_bin if isarch_bin is not None else _default_isarch()
     cmd = [
-        str(ISARCH),
+        str(exe),
         "-T",
         "32",
         "-A",
@@ -592,11 +753,11 @@ def run_one(
         "-C",
         b["config"],
     ]
-    if b["platform_dir"]:
+    if b.get("platform_dir"):
         cmd += ["--platform-dir", b["platform_dir"]]
-    if b["cache_encoding"]:
+    if b.get("cache_encoding"):
         cmd += ["--path-cache-encoding", b["cache_encoding"]]
-    for pc in b["path_caches"]:
+    for pc in b.get("path_caches", []):
         cmd += ["--path-cache-read", pc]
 
     budget = budget_override or b["budget"]
@@ -627,7 +788,12 @@ def run_one(
         "--fuzz-output",
         str(run_dir),
     ]
-    cmd += VARIANTS[variant_name]
+    variant_args = list(VARIANTS[variant_name])
+    # 若 benchmark 定义了默认附加策略参数（如 DRVFuzz 算法基线），且 variant 未显式覆盖，则追加。
+    extra = list(b.get("default_extra_args", []))
+    if extra and "--fuzz-drvfuzz-mode" not in variant_args:
+        variant_args = extra + variant_args
+    cmd += variant_args
     cmd += ["fuzz"]
     for cl in b["clauses"]:
         cmd += ["--clause", cl]
@@ -640,15 +806,31 @@ def run_one(
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     elapsed = time.monotonic() - t0
     (run_dir.parent / f"seed-{seed}.log").write_text(proc.stdout[-25000:])
-    res = parse_run_result(bench_name, run_dir, elapsed, cov_checkpoints, time_limit=time_limit)
+    res = parse_run_result(
+        bench_name,
+        run_dir,
+        elapsed,
+        cov_checkpoints,
+        time_limit=time_limit,
+        benchmarks=bm,
+        cleanup_cov=cleanup_cov,
+    )
     res["exit_code"] = proc.returncode
+    res["run_valid"] = is_valid_run(res)
     res["seed"] = seed
     res["budget"] = budget
     res["time_limit"] = time_limit
+    res["cmd"] = cmd
     return res
 
 
-def format_tables(results: dict, benches: List[str], variants: List[str]) -> Tuple[str, str]:
+def format_tables(
+    results: dict,
+    benches: List[str],
+    variants: List[str],
+    benchmarks: Optional[Dict[str, dict]] = None,
+) -> Tuple[str, str]:
+    bm = benchmarks if benchmarks is not None else BENCHMARKS
     md = ["| Benchmark | " + " | ".join(variants) + " |"]
     md.append("| :--- | " + " | ".join([":---:"] * len(variants)) + " |")
     tex = [
@@ -660,15 +842,22 @@ def format_tables(results: dict, benches: List[str], variants: List[str]) -> Tup
         "Benchmark & " + " & ".join(v.replace("_", r"\_") for v in variants) + r" \\",
         r"\midrule",
     ]
+    failed_notes: List[str] = []
+
     for b in benches:
-        md_row = [BENCHMARKS[b]["issue"]]
-        tex_row = [BENCHMARKS[b]["issue"].replace("#", r"\#").replace("_", r"\_")]
-        is_cov = bool(BENCHMARKS[b].get("collect_rtl_cov"))
+        md_row = [bm[b]["issue"]]
+        tex_row = [bm[b]["issue"].replace("#", r"\#").replace("_", r"\_")]
+        is_cov = bool(bm[b].get("collect_rtl_cov"))
 
         if is_cov:
-            full_vals = [float((r.get("rtl_cov") or {}).get("final_total", 0)) for r in results[b].get("full", [])]
+            full_valid = [r for r in results[b].get("full", []) if is_valid_run(r)]
+            full_vals = [float((r.get("rtl_cov") or {}).get("final_total", 0)) for r in full_valid]
             for v in variants:
-                runs = results[b].get(v, [])
+                all_runs = results[b].get(v, [])
+                runs = [r for r in all_runs if is_valid_run(r)]
+                failed = len(all_runs) - len(runs)
+                if failed:
+                    failed_notes.append(f"- `{b}` / `{v}`: {failed}/{len(all_runs)} runs failed")
                 vals = [float((r.get("rtl_cov") or {}).get("final_total", 0)) for r in runs]
                 lines = [int((r.get("rtl_cov") or {}).get("final_line", 0)) for r in runs]
                 toggles = [int((r.get("rtl_cov") or {}).get("final_toggle", 0)) for r in runs]
@@ -683,20 +872,27 @@ def format_tables(results: dict, benches: List[str], variants: List[str]) -> Tup
                         a12 = vargha_delaney_a12(full_vals, vals, higher_is_better=True)
                         pval = mann_whitney_u_pvalue(full_vals, vals)
                         stat_str = f" (A12={a12}, p={pval})"
-                    cell = f"{med_tot} (L:{med_l}/T:{med_t}, n={med_e}){stat_str}"
+                    fail_suffix = f" [failed={failed}]" if failed else ""
+                    cell = f"{med_tot} (L:{med_l}/T:{med_t}, n={med_e}){stat_str}{fail_suffix}"
+                elif failed:
+                    cell = f"FAILED ({failed}/{len(all_runs)})"
                 else:
                     cell = "—"
                 md_row.append(cell)
                 tex_row.append(cell.replace("#", r"\#"))
         else:
-            full_runs = results[b].get("full", [])
+            full_runs = [r for r in results[b].get("full", []) if is_valid_run(r)]
             full_ttb = [
                 float(r["first_hit_ttb"]) if (r["hit"] and r["first_hit_ttb"] is not None)
                 else float(r.get("time_limit") or r.get("campaign_seconds") or r["wall_seconds"])
                 for r in full_runs
             ]
             for v in variants:
-                runs = results[b].get(v, [])
+                all_runs = results[b].get(v, [])
+                runs = [r for r in all_runs if is_valid_run(r)]
+                failed = len(all_runs) - len(runs)
+                if failed:
+                    failed_notes.append(f"- `{b}` / `{v}`: {failed}/{len(all_runs)} runs failed")
                 hits = [r for r in runs if r["hit"]]
                 n = len(runs)
                 v_ttb = [
@@ -709,26 +905,42 @@ def format_tables(results: dict, benches: List[str], variants: List[str]) -> Tup
                     a12 = vargha_delaney_a12(full_ttb, v_ttb, higher_is_better=False)
                     pval = mann_whitney_u_pvalue(full_ttb, v_ttb)
                     stat_str = f" (A12={a12}, p={pval})"
-                if hits:
+                fail_suffix = f" [failed={failed}]" if failed else ""
+                if n == 0 and failed:
+                    cell = f"FAILED ({failed}/{len(all_runs)})"
+                elif hits:
                     med_mtb = int(statistics.median(r["first_hit_valid_mtb"] for r in hits))
                     ttbs = [r["first_hit_ttb"] for r in hits if r["first_hit_ttb"] is not None]
                     med_ttb = round(statistics.median(ttbs), 1) if ttbs else round(
                         statistics.median(r["wall_seconds"] for r in hits), 1
                     )
-                    cell = f"{len(hits)}/{n} | #{med_mtb} ({med_ttb}s){stat_str}"
+                    cell = f"{len(hits)}/{n} | #{med_mtb} ({med_ttb}s){stat_str}{fail_suffix}"
                 else:
-                    cell = f"0/{n} (—){stat_str}"
+                    cell = f"0/{n} (—){stat_str}{fail_suffix}"
                 md_row.append(cell)
                 tex_row.append(cell.replace("#", r"\#"))
         md.append("| " + " | ".join(md_row) + " |")
         tex.append(" & ".join(tex_row) + r" \\")
     tex += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
+    if failed_notes:
+        md.append("")
+        md.append("### Failed Runs (Excluded from Statistics)")
+        md.extend(failed_notes)
     return "\n".join(md), "\n".join(tex)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-dir", default="/data2/baiyifan/workplace/isla-runner/output/ablation-20261217")
+    ap.add_argument(
+        "--out-dir",
+        default=os.environ.get("ISLA_OUT_DIR", ""),
+        help="Output directory (defaults to <repo>/ablation-runs/<timestamp>)",
+    )
+    ap.add_argument("--isarch", default=str(_default_isarch()), help="Path to isarch binary")
+    ap.add_argument("--assets-root", default=os.environ.get("ISLA_ASSETS_ROOT", ""), help="Root directory for external IR/cache/corpus assets")
+    ap.add_argument("--platforms-dir", default=os.environ.get("ISLA_PLATFORMS_DIR", ""), help="Root directory for hardware platforms")
+    ap.add_argument("--frozen-ir", default=os.environ.get("ISLA_FROZEN_IR", ""), help="Override frozen Sail IR path")
+    ap.add_argument("--assets-manifest", default="", help="Optional JSON manifest overriding benchmark asset paths")
     ap.add_argument("--benchmarks", default="xs_7258,xs_7215,vexii_multi_cov,ara_multi_494")
     ap.add_argument("--variants", default="full,generic_mut,wo_struct_mut,wo_shadow,random_shadow,wo_prelude,isa_only_fb,wo_fb")
     ap.add_argument("--seeds", default="", help="Comma-separated seeds; empty uses each benchmark's default_seed")
@@ -737,16 +949,45 @@ def main():
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--stop-on-bugs", type=int, default=1)
     ap.add_argument("--cov-checkpoints", default="30,60,120,180,240,300")
+    ap.add_argument("--overwrite", action="store_true", help="Explicitly allow overwriting existing run directories")
+    ap.add_argument("--cleanup-cov", action="store_true", help="Explicitly remove raw coverage.dat after parsing")
     ap.add_argument("--freeze-only", action="store_true")
     args = ap.parse_args()
 
-    out_root = pathlib.Path(args.out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
+    out_root = (
+        pathlib.Path(args.out_dir)
+        if args.out_dir
+        else REPO_ROOT / "ablation-runs" / time.strftime("%Y%m%d-%H%M%S")
+    )
+    isarch_bin = pathlib.Path(args.isarch)
+    benchmarks = _build_benchmarks(
+        pathlib.Path(args.assets_root) if args.assets_root else None,
+        pathlib.Path(args.platforms_dir) if args.platforms_dir else None,
+        pathlib.Path(args.frozen_ir) if args.frozen_ir else None,
+    )
+    if args.assets_manifest:
+        load_assets_manifest(pathlib.Path(args.assets_manifest), benchmarks)
+
     benches = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
     variants = [v.strip() for v in args.variants.split(",") if v.strip()]
     cov_cps = [int(x) for x in args.cov_checkpoints.split(",") if x.strip()]
 
-    frozen = freeze_corpora(out_root, benches)
+    # 在创建或触碰任何运行目录前一次性校验所有参数和外部资产。
+    provenance = validate_inputs(
+        isarch_bin,
+        benchmarks,
+        benches,
+        variants,
+        out_root,
+        args.seeds,
+        overwrite=args.overwrite,
+        freeze_only=args.freeze_only,
+    )
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    (out_root / "provenance.json").write_text(json.dumps(provenance, indent=2))
+
+    frozen = freeze_corpora(out_root, benches, benchmarks=benchmarks)
     print(f"[ablation] frozen corpora ready in {out_root / 'frozen-corpora'}")
     if args.freeze_only:
         return
@@ -754,7 +995,7 @@ def main():
     results: Dict[str, Dict[str, List[dict]]] = {}
     for b in benches:
         results[b] = {}
-        seeds = [int(s) for s in args.seeds.split(",") if s.strip()] if args.seeds else [BENCHMARKS[b]["default_seed"]]
+        seeds = [int(s) for s in args.seeds.split(",") if s.strip()] if args.seeds else [benchmarks[b]["default_seed"]]
         for v in variants:
             results[b][v] = []
             for seed in seeds:
@@ -762,12 +1003,16 @@ def main():
                 r = run_one(
                     b, v, seed, frozen[b], out_root,
                     args.budget, args.time_limit, args.workers, args.stop_on_bugs, cov_cps,
+                    isarch_bin=isarch_bin,
+                    benchmarks=benchmarks,
+                    overwrite=args.overwrite,
+                    cleanup_cov=args.cleanup_cov,
                 )
                 print(f"  -> {r}", flush=True)
                 results[b][v].append(r)
                 (out_root / "ablation-results.json").write_text(json.dumps(results, indent=2))
 
-    md, tex = format_tables(results, benches, variants)
+    md, tex = format_tables(results, benches, variants, benchmarks=benchmarks)
     (out_root / "ablation-table.md").write_text(md + "\n")
     (out_root / "ablation-table.tex").write_text(tex + "\n")
     print("\n=== Markdown Table ===\n" + md)

@@ -1,0 +1,679 @@
+//! RISC-V 专属的 Fuzz 能力接口实现（寄存器域、退休判定、屏障前导、指令解码与模板）。
+//! 所有 RISC-V 架构知识集中在此，通用 fuzz 引擎仅通过 `FuzzIsa` trait 访问。
+
+use super::{RiscvIsa, RiscvReplayConfig};
+use crate::isarch::isa::{DecodedFuzzInsn, DecodedSimInsn, ExpectedOutcome, FuzzInsnClass, GeneratedCase, RegBank};
+use isla_lib::executor::samples::Sample;
+use serde_json::Value;
+
+pub(crate) fn classify_register(name: &str) -> Option<(RegBank, u8)> {
+    if let Some(rest) = name.strip_prefix("vr") {
+        let idx = rest.parse::<u8>().ok()?;
+        return (idx < 32 && rest == idx.to_string()).then_some((RegBank::Vr, idx));
+    }
+    let first = name.as_bytes().first().copied()?;
+    let bank = match first {
+        b'x' => RegBank::Gpr,
+        b'f' => RegBank::Fpr,
+        _ => return None,
+    };
+    let rest = &name[1..];
+    let idx = rest.parse::<u8>().ok()?;
+    (idx < 32 && rest == idx.to_string()).then_some((bank, idx))
+}
+
+pub(crate) fn is_generically_mutable_register(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix('x') {
+        if let Ok(idx) = rest.parse::<u32>() {
+            return (1..=31).contains(&idx);
+        }
+    }
+    if let Some(rest) = name.strip_prefix('f') {
+        if let Ok(idx) = rest.parse::<u32>() {
+            return idx <= 31;
+        }
+    }
+    matches!(name, "fcsr" | "vl" | "vstart" | "vtype" | "vcsr" | "vxrm" | "vxsat")
+}
+
+pub(crate) fn outcome_ctor_can_retire(ctor: &str) -> bool {
+    // 严格匹配 Sail RISC-V 正常退休构造子，避免 Illegal_Instruction 等非 Exception/Trap 名称误判为可退休。
+    ctor == "Retire_Success"
+}
+
+fn parse_register_u64(val: &Value) -> Option<u64> {
+    let s = val
+        .as_str()
+        .or_else(|| val.get("struct").and_then(|s| s.get("bits")).and_then(|b| b.get("bits")).and_then(Value::as_str))
+        .or_else(|| val.get("bits").and_then(Value::as_str))?;
+    if !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b == b'0' || b == b'1') {
+        u64::from_str_radix(s, 2).ok()
+    } else if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn shadow_bank_enablement(sample: &Sample) -> (bool, bool, bool) {
+    let misa = sample.pre_registers.get("misa").and_then(parse_register_u64);
+    let allow_compressed = misa.map_or(true, |v| (v & (1 << 2)) != 0);
+    let mstatus = sample.pre_registers.get("mstatus").and_then(parse_register_u64).unwrap_or(0);
+    let allow_float = ((mstatus >> 13) & 0x3) != 0;
+    let allow_vector = ((mstatus >> 9) & 0x3) != 0;
+    (allow_compressed, allow_float, allow_vector)
+}
+
+pub(crate) fn flush_slots_for_case(case: &GeneratedCase) -> (bool, bool, bool) {
+    let is_sync_trap = matches!(case.expected, ExpectedOutcome::SyncTrap { .. });
+    let fallthrough = is_sync_trap || crate::isarch::fuzz::platform::runners::riscv::branch_target(case).is_some();
+    let untaken_target =
+        !fallthrough && crate::isarch::fuzz::platform::runners::riscv::untaken_branch_target(case).is_some();
+    (fallthrough, untaken_target, is_sync_trap)
+}
+
+pub(crate) fn encoding_word_to_le_bytes(word: u64, width: u32) -> Option<Vec<u8>> {
+    match width {
+        16 if word != 0 && (word & 3) != 3 => Some((word as u16).to_le_bytes().to_vec()),
+        32 if (word & 3) == 3 && (word & 31) != 31 => Some((word as u32).to_le_bytes().to_vec()),
+        _ => None,
+    }
+}
+
+pub(crate) fn serialization_prelude_candidates(
+    sample: &Sample,
+    replay: Option<&RiscvReplayConfig>,
+) -> Vec<Vec<u8>> {
+    let priv_str = sample
+        .pre_registers
+        .get("cur_privilege")
+        .and_then(|v| v.as_str().or_else(|| v.get("enum").and_then(Value::as_str)));
+    let is_machine = matches!(priv_str, Some("Machine"));
+    let mstatus = sample.pre_registers.get("mstatus").and_then(parse_register_u64).unwrap_or(1 << 20);
+    let is_supervisor_no_tvm = matches!(priv_str, Some("Supervisor")) && (mstatus & (1 << 20)) == 0;
+    let paging_supported = replay.is_some_and(|cfg| cfg.paging.is_some());
+
+    let mut choices = vec![
+        0x0000_100fu32.to_le_bytes().to_vec(), // fence.i
+        0x0330_000fu32.to_le_bytes().to_vec(), // fence rw, rw
+    ];
+    if paging_supported && (is_machine || is_supervisor_no_tvm) {
+        choices.push(0x1200_0073u32.to_le_bytes().to_vec()); // sfence.vma x0, x0
+    }
+    choices
+}
+
+fn sign_extend(val: u32, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((val as i64) << shift) >> shift
+}
+
+fn reg_name(idx: u8) -> Option<String> {
+    (idx != 0).then(|| format!("x{idx}"))
+}
+
+pub(crate) fn decode_rv32_drvfuzz(word: u32) -> DecodedFuzzInsn {
+    let opcode = word & 0x7f;
+    let funct3 = (word >> 12) & 0x7;
+    let rs1 = ((word >> 15) & 0x1f) as u8;
+    let rs2 = ((word >> 20) & 0x1f) as u8;
+    let funct7 = (word >> 25) & 0x7f;
+
+    match opcode {
+        // LOAD
+        0x03 => {
+            let width = match funct3 & 0x3 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
+            let imm = sign_extend((word >> 20) & 0xfff, 12);
+            DecodedFuzzInsn {
+                class: FuzzInsnClass::MemoryLoad,
+                rs1: reg_name(rs1),
+                rs2: None,
+                mem_width: Some(width),
+                mem_imm: imm,
+                is_word_op: false,
+            }
+        }
+        // LOAD-FP
+        0x07 => {
+            let width = match funct3 {
+                1 => 2,
+                2 => 4,
+                3 => 8,
+                _ => 4,
+            };
+            let imm = sign_extend((word >> 20) & 0xfff, 12);
+            DecodedFuzzInsn {
+                class: FuzzInsnClass::FloatMem,
+                rs1: reg_name(rs1),
+                rs2: None,
+                mem_width: Some(width),
+                mem_imm: imm,
+                is_word_op: false,
+            }
+        }
+        // MISC-MEM (FENCE / FENCE.I)
+        0x0f => DecodedFuzzInsn {
+            class: FuzzInsnClass::Fence,
+            rs1: None,
+            rs2: None,
+            mem_width: None,
+            mem_imm: 0,
+            is_word_op: false,
+        },
+        // OP-IMM / OP-IMM-32
+        0x13 | 0x1b => {
+            let class = match funct3 {
+                0x1 | 0x5 => FuzzInsnClass::IntShift,
+                0x2 | 0x3 => FuzzInsnClass::IntCompare,
+                _ => FuzzInsnClass::IntArith,
+            };
+            DecodedFuzzInsn {
+                class,
+                rs1: reg_name(rs1),
+                rs2: None,
+                mem_width: None,
+                mem_imm: 0,
+                is_word_op: opcode == 0x1b,
+            }
+        }
+        // STORE
+        0x23 => {
+            let width = match funct3 & 0x3 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
+            let imm_raw = (((word >> 25) & 0x7f) << 5) | ((word >> 7) & 0x1f);
+            let imm = sign_extend(imm_raw, 12);
+            DecodedFuzzInsn {
+                class: FuzzInsnClass::MemoryStore,
+                rs1: reg_name(rs1),
+                rs2: reg_name(rs2),
+                mem_width: Some(width),
+                mem_imm: imm,
+                is_word_op: false,
+            }
+        }
+        // STORE-FP
+        0x27 => {
+            let width = match funct3 {
+                1 => 2,
+                2 => 4,
+                3 => 8,
+                _ => 4,
+            };
+            let imm_raw = (((word >> 25) & 0x7f) << 5) | ((word >> 7) & 0x1f);
+            let imm = sign_extend(imm_raw, 12);
+            DecodedFuzzInsn {
+                class: FuzzInsnClass::FloatMem,
+                rs1: reg_name(rs1),
+                rs2: Some(format!("f{rs2}")),
+                mem_width: Some(width),
+                mem_imm: imm,
+                is_word_op: false,
+            }
+        }
+        // AMO
+        0x2f => {
+            let width = if funct3 == 3 { 8 } else { 4 };
+            DecodedFuzzInsn {
+                class: FuzzInsnClass::Atomic,
+                rs1: reg_name(rs1),
+                rs2: reg_name(rs2),
+                mem_width: Some(width),
+                mem_imm: 0,
+                is_word_op: funct3 == 2,
+            }
+        }
+        // OP / OP-32
+        0x33 | 0x3b => {
+            let class = if funct7 == 0x01 {
+                if funct3 < 4 {
+                    FuzzInsnClass::IntMul
+                } else {
+                    FuzzInsnClass::IntDivRem
+                }
+            } else {
+                match funct3 {
+                    0x1 | 0x5 => FuzzInsnClass::IntShift,
+                    0x2 | 0x3 => FuzzInsnClass::IntCompare,
+                    _ => FuzzInsnClass::IntArith,
+                }
+            };
+            DecodedFuzzInsn {
+                class,
+                rs1: reg_name(rs1),
+                rs2: reg_name(rs2),
+                mem_width: None,
+                mem_imm: 0,
+                is_word_op: opcode == 0x3b,
+            }
+        }
+        // OP-FP & FMA
+        0x43 | 0x47 | 0x4b | 0x4f | 0x53 => DecodedFuzzInsn {
+            class: FuzzInsnClass::FloatOp,
+            rs1: Some(format!("f{rs1}")),
+            rs2: Some(format!("f{rs2}")),
+            mem_width: None,
+            mem_imm: 0,
+            is_word_op: false,
+        },
+        // BRANCH
+        0x63 => DecodedFuzzInsn {
+            class: FuzzInsnClass::BranchJump,
+            rs1: reg_name(rs1),
+            rs2: reg_name(rs2),
+            mem_width: None,
+            mem_imm: 0,
+            is_word_op: false,
+        },
+        // JALR / JAL
+        0x67 | 0x6f => DecodedFuzzInsn {
+            class: FuzzInsnClass::BranchJump,
+            rs1: (opcode == 0x67).then(|| reg_name(rs1)).flatten(),
+            rs2: None,
+            mem_width: None,
+            mem_imm: 0,
+            is_word_op: false,
+        },
+        // SYSTEM
+        0x73 => {
+            let class = if funct3 == 0 && (word >> 25) == 0x09 {
+                FuzzInsnClass::Fence
+            } else {
+                FuzzInsnClass::CsrSystem
+            };
+            DecodedFuzzInsn {
+                class,
+                rs1: (funct3 != 0).then(|| reg_name(rs1)).flatten(),
+                rs2: None,
+                mem_width: None,
+                mem_imm: 0,
+                is_word_op: false,
+            }
+        }
+        // LUI / AUIPC
+        0x17 | 0x37 => DecodedFuzzInsn {
+            class: FuzzInsnClass::IntArith,
+            rs1: None,
+            rs2: None,
+            mem_width: None,
+            mem_imm: 0,
+            is_word_op: false,
+        },
+        _ => DecodedFuzzInsn {
+            class: FuzzInsnClass::Other,
+            rs1: None,
+            rs2: None,
+            mem_width: None,
+            mem_imm: 0,
+            is_word_op: false,
+        },
+    }
+}
+
+pub(crate) fn classify_riscv_clause(clause_id: &str) -> FuzzInsnClass {
+    let upper = clause_id.trim_start_matches('z').to_ascii_uppercase();
+    // 优先匹配分支/跳转，避免 C_JALR 因含 "LR" 被误归入 Atomic。
+    if upper.contains("BTYPE") || upper.contains("BRANCH") || upper.contains("JAL") || upper == "C_JR" || upper == "C_J" {
+        FuzzInsnClass::BranchJump
+    } else if upper.contains("FLOAD") || upper.contains("FSTORE") {
+        FuzzInsnClass::FloatMem
+    } else if upper.starts_with('F') && !upper.contains("FENCE") {
+        FuzzInsnClass::FloatOp
+    } else if upper.contains("FENCE") {
+        FuzzInsnClass::Fence
+    } else if upper.contains("LOAD") {
+        FuzzInsnClass::MemoryLoad
+    } else if upper.contains("STORE") {
+        FuzzInsnClass::MemoryStore
+    } else if upper.contains("AMO") || upper == "LOADRES" || upper == "STORECON" || upper.starts_with("LR_") || upper.starts_with("SC_") {
+        FuzzInsnClass::Atomic
+    } else if upper.contains("DIV") || upper.contains("REM") {
+        FuzzInsnClass::IntDivRem
+    } else if upper.contains("MUL") {
+        FuzzInsnClass::IntMul
+    } else if upper.contains("SHIFT") || upper.contains("SLL") || upper.contains("SRL") || upper.contains("SRA") {
+        FuzzInsnClass::IntShift
+    } else if upper.contains("SLT") {
+        FuzzInsnClass::IntCompare
+    } else if upper.contains("RTYPE") || upper.contains("ITYPE") || upper.contains("ADD") || upper.contains("SUB") {
+        FuzzInsnClass::IntArith
+    } else if upper.contains("CSR") || upper.contains("ECALL") || upper.contains("EBREAK") || upper.contains("RET") {
+        FuzzInsnClass::CsrSystem
+    } else {
+        FuzzInsnClass::Other
+    }
+}
+
+pub(crate) fn decode_drvfuzz_sample(sample: &Sample) -> DecodedFuzzInsn {
+    if let Some(bits) = sample.pre_registers.get("$encoding").and_then(parse_register_u64) {
+        let is_32 = sample
+            .pre_registers
+            .get("$encoding")
+            .and_then(|v| v.get("bits").and_then(Value::as_str))
+            .is_some_and(|s| s.len() == 32);
+        if is_32 && (bits & 0x3) == 0x3 {
+            let decoded = decode_rv32_drvfuzz(bits as u32);
+            if decoded.class != FuzzInsnClass::Other {
+                return decoded;
+            }
+        }
+    }
+    let class = classify_riscv_clause(&sample.clause_id);
+    let is_mem = matches!(class, FuzzInsnClass::MemoryLoad | FuzzInsnClass::MemoryStore | FuzzInsnClass::Atomic | FuzzInsnClass::FloatMem);
+    DecodedFuzzInsn {
+        class,
+        rs1: None,
+        rs2: None,
+        mem_width: is_mem.then_some(8),
+        mem_imm: 0,
+        is_word_op: false,
+    }
+}
+
+pub(crate) fn classify_raw_bytes(bytes: &[u8]) -> FuzzInsnClass {
+    if bytes.len() >= 4 {
+        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if (word & 0x3) == 0x3 {
+            return decode_rv32_drvfuzz(word).class;
+        }
+    }
+    FuzzInsnClass::Other
+}
+
+// SimFuzz RISC-V 32-bit decoder and non-CTI templates.
+const FMT_R: u8 = 0;
+const FMT_I: u8 = 1;
+const FMT_S: u8 = 2;
+const FMT_B: u8 = 3;
+const FMT_U: u8 = 4;
+const FMT_J: u8 = 5;
+const FMT_R4: u8 = 6;
+const FMT_OTHER: u8 = 7;
+
+fn format_field_mask(fmt: u8) -> u8 {
+    match fmt {
+        FMT_R => 0b01_1111,
+        FMT_I => 0b10_0111,
+        FMT_S => 0b10_1110,
+        FMT_B => 0b10_1110,
+        FMT_U => 0b10_0001,
+        FMT_J => 0b10_0001,
+        FMT_R4 => 0b01_1111,
+        _ => 0,
+    }
+}
+
+pub(crate) fn is_riscv_cti(word: u32) -> bool {
+    let opcode = (word & 0x7f) as u8;
+    matches!(opcode, 0x63 | 0x67 | 0x6f | 0x73)
+}
+
+fn extract_imm20(word: u32, fmt: u8) -> u32 {
+    match fmt {
+        FMT_I => (word >> 20) & 0xfff,
+        FMT_S => (((word >> 25) & 0x7f) << 5) | ((word >> 7) & 0x1f),
+        FMT_B => {
+            let b12 = (word >> 31) & 1;
+            let b10_5 = (word >> 25) & 0x3f;
+            let b4_1 = (word >> 8) & 0xf;
+            let b11 = (word >> 7) & 1;
+            (b12 << 11) | (b11 << 10) | (b10_5 << 4) | b4_1
+        }
+        FMT_U => (word >> 12) & 0x000f_ffff,
+        FMT_J => {
+            let b20 = (word >> 31) & 1;
+            let b10_1 = (word >> 21) & 0x3ff;
+            let b11 = (word >> 20) & 1;
+            let b19_12 = (word >> 12) & 0xff;
+            (b20 << 19) | (b19_12 << 11) | (b11 << 10) | b10_1
+        }
+        _ => 0,
+    }
+}
+
+pub(crate) fn decode_simfuzz_rv32(word: u32) -> DecodedSimInsn {
+    let opcode = (word & 0x7f) as u8;
+    let rd = ((word >> 7) & 0x1f) as u8;
+    let funct3 = ((word >> 12) & 0x7) as u8;
+    let rs1 = ((word >> 15) & 0x1f) as u8;
+    let rs2 = ((word >> 20) & 0x1f) as u8;
+    let funct7 = ((word >> 25) & 0x7f) as u8;
+
+    let (format_id, category_id, unit_id, sub_op_id, is_word_or_single) = match opcode {
+        0x33 | 0x3b => {
+            let is_w = opcode == 0x3b;
+            if funct7 == 0x01 {
+                let sub = if funct3 < 4 { 5 } else { 6 };
+                (FMT_R, 1, 2, sub, is_w)
+            } else {
+                let sub = match funct3 {
+                    0 => 1,
+                    1 | 5 => 2,
+                    2 | 3 => 3,
+                    _ => 4,
+                };
+                (FMT_R, 1, 1, sub, is_w)
+            }
+        }
+        0x13 | 0x1b => {
+            let is_w = opcode == 0x1b;
+            let sub = match funct3 {
+                0 => 1,
+                1 | 5 => 2,
+                2 | 3 => 3,
+                _ => 4,
+            };
+            (FMT_I, 1, 1, sub, is_w)
+        }
+        0x37 | 0x17 => (FMT_U, 1, 1, 7, false),
+        0x03 => (FMT_I, 2, 3, 8, (funct3 & 0x3) < 3),
+        0x23 => (FMT_S, 2, 3, 9, (funct3 & 0x3) < 3),
+        0x2f => (FMT_R, 2, 3, 10, funct3 == 2),
+        0x07 => (FMT_I, 2, 3, 11, funct3 == 2),
+        0x27 => (FMT_S, 2, 3, 12, funct3 == 2),
+        0x43 | 0x47 | 0x4b | 0x4f => (FMT_R4, 3, 4, 14, ((word >> 25) & 0x3) == 0),
+        0x53 => {
+            let sub = match funct7 >> 2 {
+                0x00..=0x03 | 0x0b => 13,
+                _ => 15,
+            };
+            (FMT_R, 3, 4, sub, (funct7 & 0x3) == 0)
+        }
+        0x63 => (FMT_B, 4, 5, 16, false),
+        0x67 => (FMT_I, 4, 5, 17, false),
+        0x6f => (FMT_J, 4, 5, 17, false),
+        0x0f => (FMT_I, 5, 6, 18, funct3 == 1),
+        0x73 => (FMT_I, 5, 7, if funct3 == 0 { 20 } else { 19 }, funct3 >= 4),
+        _ => (FMT_OTHER, 0, 0, 0, false),
+    };
+
+    DecodedSimInsn {
+        raw: word,
+        opcode,
+        format_id,
+        format_field_mask: format_field_mask(format_id),
+        category_id,
+        unit_id,
+        sub_op_id,
+        is_word_or_single,
+        is_cti: is_riscv_cti(word),
+        rd,
+        rs1,
+        rs2,
+        funct3,
+        funct7,
+        imm20: extract_imm20(word, format_id),
+    }
+}
+
+const NON_CTI_TEMPLATES: &[(u8, u8, u8, u8)] = &[
+    (0x33, 0, 0x00, FMT_R),
+    (0x33, 0, 0x20, FMT_R),
+    (0x33, 1, 0x00, FMT_R),
+    (0x33, 2, 0x00, FMT_R),
+    (0x33, 4, 0x00, FMT_R),
+    (0x33, 5, 0x20, FMT_R),
+    (0x33, 6, 0x00, FMT_R),
+    (0x33, 7, 0x00, FMT_R),
+    (0x3b, 0, 0x00, FMT_R),
+    (0x3b, 0, 0x20, FMT_R),
+    (0x3b, 1, 0x00, FMT_R),
+    (0x3b, 5, 0x20, FMT_R),
+    (0x33, 0, 0x01, FMT_R),
+    (0x33, 1, 0x01, FMT_R),
+    (0x33, 4, 0x01, FMT_R),
+    (0x33, 6, 0x01, FMT_R),
+    (0x3b, 0, 0x01, FMT_R),
+    (0x3b, 4, 0x01, FMT_R),
+    (0x13, 0, 0x00, FMT_I),
+    (0x13, 2, 0x00, FMT_I),
+    (0x13, 4, 0x00, FMT_I),
+    (0x13, 6, 0x00, FMT_I),
+    (0x13, 7, 0x00, FMT_I),
+    (0x1b, 0, 0x00, FMT_I),
+    (0x37, 0, 0x00, FMT_U),
+    (0x17, 0, 0x00, FMT_U),
+    (0x03, 0, 0x00, FMT_I),
+    (0x03, 2, 0x00, FMT_I),
+    (0x03, 3, 0x00, FMT_I),
+    (0x03, 6, 0x00, FMT_I),
+    (0x23, 0, 0x00, FMT_S),
+    (0x23, 2, 0x00, FMT_S),
+    (0x23, 3, 0x00, FMT_S),
+    (0x2f, 2, 0x00, FMT_R),
+    (0x2f, 3, 0x00, FMT_R),
+    (0x2f, 3, 0x04, FMT_R),
+    (0x07, 2, 0x00, FMT_I),
+    (0x07, 3, 0x00, FMT_I),
+    (0x27, 2, 0x00, FMT_S),
+    (0x27, 3, 0x00, FMT_S),
+    (0x53, 0, 0x00, FMT_R),
+    (0x53, 0, 0x01, FMT_R),
+    (0x53, 0, 0x09, FMT_R),
+    (0x53, 0, 0x0d, FMT_R),
+    (0x0f, 0, 0x00, FMT_I),
+];
+
+fn synthesize_non_cti_from_rng(rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
+    let idx = (rng_a as usize) % NON_CTI_TEMPLATES.len();
+    let (opcode, funct3, funct7, fmt) = NON_CTI_TEMPLATES[idx];
+    let rd = (((rng_b & 0xffff) % 31) + 1) as u32;
+    let rs1 = (((rng_b >> 16) & 0xffff) % 32) as u32;
+    let rs2 = (((rng_b >> 32) & 0xffff) % 32) as u32;
+    let imm = rng_c as u32;
+    match fmt {
+        FMT_R => {
+            ((funct7 as u32) << 25)
+                | (rs2 << 20)
+                | (rs1 << 15)
+                | ((funct3 as u32) << 12)
+                | (rd << 7)
+                | (opcode as u32)
+        }
+        FMT_I => {
+            let imm12 = if opcode == 0x0f { 0x0ff } else { imm & 0xfff };
+            (imm12 << 20) | (rs1 << 15) | ((funct3 as u32) << 12) | (rd << 7) | (opcode as u32)
+        }
+        FMT_S => {
+            let imm12 = imm & 0xfff;
+            let hi = (imm12 >> 5) & 0x7f;
+            let lo = imm12 & 0x1f;
+            (hi << 25) | (rs2 << 20) | (rs1 << 15) | ((funct3 as u32) << 12) | (lo << 7) | (opcode as u32)
+        }
+        FMT_U => (imm & 0xffff_f000) | (rd << 7) | (opcode as u32),
+        _ => ((funct7 as u32) << 25) | (rs2 << 20) | (rs1 << 15) | ((funct3 as u32) << 12) | (rd << 7) | 0x33,
+    }
+}
+
+pub(crate) fn mutate_simfuzz_rv32(word: u32, rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
+    if is_riscv_cti(word) {
+        return word;
+    }
+    let choice = rng_a % 10;
+    let candidate = if choice < 6 {
+        synthesize_non_cti_from_rng(rng_a.rotate_right(7), rng_b, rng_c)
+    } else if choice < 8 {
+        let decoded = decode_simfuzz_rv32(word);
+        let flip_mask = match decoded.format_id {
+            FMT_R => {
+                let rd = (((rng_b & 0xffff) % 31) + 1) as u32;
+                let rs1 = (((rng_b >> 16) & 0xffff) % 32) as u32;
+                let rs2 = (((rng_b >> 32) & 0xffff) % 32) as u32;
+                let f3 = ((rng_b >> 48) % 8) as u32;
+                return (word & 0xfe00_007f) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7);
+            }
+            FMT_I | FMT_S => 0xffff_f000 | (0x1f << 7),
+            _ => 0xffff_ff80,
+        };
+        let rand_bits = rng_c as u32;
+        (word & !flip_mask) | (rand_bits & flip_mask)
+    } else {
+        let rd = (((rng_b & 0xffff) % 31) + 1) as u32;
+        let rs1 = (((rng_b >> 16) & 0xffff) % 32) as u32;
+        let rs2 = (((rng_b >> 32) & 0xffff) % 32) as u32;
+        (word & 0xfe00_707f) | (rs2 << 20) | (rs1 << 15) | (rd << 7)
+    };
+    if is_riscv_cti(candidate) || candidate == word {
+        synthesize_non_cti_from_rng(rng_a.rotate_right(13), rng_b.rotate_right(11), rng_c)
+    } else {
+        candidate
+    }
+}
+
+impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
+    fn classify_register(&self, name: &str) -> Option<(RegBank, u8)> {
+        classify_register(name)
+    }
+
+    fn zero_register_name(&self) -> Option<&'static str> {
+        Some("x0")
+    }
+
+    fn is_generically_mutable_register(&self, name: &str) -> bool {
+        is_generically_mutable_register(name)
+    }
+
+    fn outcome_ctor_can_retire(&self, ctor: &str) -> bool {
+        outcome_ctor_can_retire(ctor)
+    }
+
+    fn shadow_bank_enablement(&self, sample: &Sample) -> (bool, bool, bool) {
+        shadow_bank_enablement(sample)
+    }
+
+    fn flush_slots_for_case(&self, case: &GeneratedCase) -> (bool, bool, bool) {
+        flush_slots_for_case(case)
+    }
+
+    fn encoding_word_to_le_bytes(&self, word: u64, width: u32) -> Option<Vec<u8>> {
+        encoding_word_to_le_bytes(word, width)
+    }
+
+    fn serialization_prelude_candidates(&self, sample: &Sample) -> Vec<Vec<u8>> {
+        serialization_prelude_candidates(sample, self.replay.as_deref())
+    }
+
+    fn decode_drvfuzz_insn(&self, sample: &Sample) -> DecodedFuzzInsn {
+        decode_drvfuzz_sample(sample)
+    }
+
+    fn classify_raw_insn_bytes(&self, bytes: &[u8]) -> FuzzInsnClass {
+        classify_raw_bytes(bytes)
+    }
+
+    fn decode_simfuzz_word(&self, word: u32) -> Option<DecodedSimInsn> {
+        Some(decode_simfuzz_rv32(word))
+    }
+
+    fn mutate_simfuzz_word(&self, word: u32, rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
+        mutate_simfuzz_rv32(word, rng_a, rng_b, rng_c)
+    }
+}

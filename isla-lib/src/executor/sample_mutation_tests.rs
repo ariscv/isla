@@ -672,6 +672,7 @@ fn dag_export_keeps_definition_order_guards_and_state_references() {
     assert_eq!(reread["state"]["post"]["flag"]["symbol"], format!("v{y}"));
 }
 
+#[cfg(feature = "fuzz-structured-mut")]
 #[test]
 fn mutation_prefers_same_width_cross_field_aliasing() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -716,6 +717,7 @@ fn mutation_prefers_same_width_cross_field_aliasing() {
     assert!(saw_alias, "整字段跨字段别名变异应在有限步内命中 a == b");
 }
 
+#[cfg(feature = "fuzz-structured-mut")]
 #[test]
 fn mutation_prefers_structural_boundary_bitvectors() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -764,4 +766,49 @@ fn mutation_prefers_structural_boundary_bitvectors() {
         }
     }
     assert!(saw_boundary, "结构化边界变异应在有限步内命中经典 64 位边界值");
+}
+
+#[cfg(any(not(feature = "fuzz-structured-mut"), feature = "fuzz-ablation"))]
+#[test]
+fn mutation_without_structured_mut_restores_byte_window_only_path() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let x = solver.declare_bitvector(64, SourceLoc::unknown());
+    let g = solver.define_const(Exp::Neq(Box::new(Exp::Var(x)), Box::new(bits64(0x1234, 64))), SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("x".into(), Val::Symbolic(x))]),
+        post: BTreeMap::from([("out".into(), Val::Symbolic(x))]),
+        result: Val::Unit,
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+        register_write_guards: BTreeMap::new(),
+    };
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+    let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
+    let base_val = 0x1122_3344_5566_7788u64;
+    parent.pre_registers.insert("x".into(), json!({"bits": format!("{base_val:064b}")}));
+    let records = vec![super::tests::judge_record(4, g)];
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    #[cfg(feature = "fuzz-ablation")]
+    {
+        mutator.structured_bitvec = false;
+    }
+    let mut state = 7u64;
+    for step in 0..16 {
+        let mut rng = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state ^ (state >> 32)
+        };
+        let changed = mutator.generate(&path, &mut solver, &shared, &parent, "1", false, &mut rng).unwrap().unwrap();
+        let bits_str = changed.sample.pre_registers["x"]["bits"].as_str().unwrap();
+        let val = u64::from_str_radix(bits_str, 2).unwrap();
+        let diff = val ^ base_val;
+        assert_ne!(diff, 0, "step {step} 必须产生变化");
+        // 关闭结构化变异后，64 位字段只能修改单个 8 位字节窗口，不得跨多字节跳变。
+        let changed_bytes = (0..8).filter(|byte| ((diff >> (byte * 8)) & 0xff) != 0).count();
+        assert_eq!(changed_bytes, 1, "step {step}: diff={diff:#018x} 不应跨越多个字节窗口");
+    }
 }
