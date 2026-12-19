@@ -915,6 +915,175 @@ mod tests {
             )
         );
     }
+
+    struct AdaptTestTarget {
+        payload_addr: Option<u64>,
+        csrs: Vec<isla_lib::config::SymbolicRegisterConfig>,
+        pre: super::super::target::PreStateCtx<B64>,
+    }
+
+    impl Target<B64> for AdaptTestTarget {
+        fn arch_name(&self) -> &'static str {
+            "riscv64"
+        }
+        fn xlen_name(&self) -> &'static str {
+            "xlen"
+        }
+        fn xlen(&self) -> &'static str {
+            "64"
+        }
+        fn reg_list(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn instruction_entry_registers(&self) -> Option<super::super::target::InstructionEntryRegisters> {
+            Some(super::super::target::InstructionEntryRegisters {
+                pc: "PC",
+                next_pc: "nextPC",
+                reset_address: "pc_reset_address",
+                payload_addr: self.payload_addr,
+            })
+        }
+        fn symbolic_csrs(&self) -> &[isla_lib::config::SymbolicRegisterConfig] {
+            &self.csrs
+        }
+        fn pre_state(&self) -> &super::super::target::PreStateCtx<B64> {
+            &self.pre
+        }
+        fn pre_state_mut(&mut self) -> &mut super::super::target::PreStateCtx<B64> {
+            &mut self.pre
+        }
+    }
+
+    #[test]
+    fn adapt_paths_relocates_independent_concrete_pc_and_keeps_pc_dependent_paths() {
+        use isla_lib::{
+            executor::samples::{SamplePath, Terminal},
+            ir::{SharedState, Val},
+            smt::{checkpoint, smtlib::Exp, Config, Event},
+        };
+        use std::collections::BTreeMap;
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let pc_enc = isla_lib::zencode::encode("PC");
+        let next_pc_enc = isla_lib::zencode::encode("nextPC");
+        let mut symtab = Symtab::new();
+        let pc_name = symtab.intern(&pc_enc);
+        symtab.intern(&next_pc_enc);
+        let shared = SharedState::<B64>::empty(symtab);
+        let ctx = Context::new(Config::new());
+
+        // 路径 0：入口后未读未写 PC/nextPC，应重定位到 0x80001000 / 0x80001004。
+        let mut solver0 = Solver::<B64>::new(&ctx);
+        solver0.add_event(Event::WriteReg(pc_name, Vec::new(), Val::Bits(B64::new(0x1000_0000, 64))));
+        let ckpt0 = checkpoint(&mut solver0);
+        let path0 = ResidentPath {
+            clause_id: "zLOAD".into(),
+            signature: 1,
+            checkpoint: ckpt0,
+            path: SamplePath {
+                pre: BTreeMap::from([
+                    ("PC".into(), Val::Bits(B64::new(0x1000_0000, 64))),
+                    ("nextPC".into(), Val::Bits(B64::new(0x1000_0004, 64))),
+                ]),
+                post: BTreeMap::from([
+                    ("PC".into(), Val::Bits(B64::new(0x1000_0000, 64))),
+                    ("nextPC".into(), Val::Bits(B64::new(0x1000_0004, 64))),
+                ]),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::from([
+                    ("PC".into(), Exp::Bool(false)),
+                    ("nextPC".into(), Exp::Bool(false)),
+                ]),
+                result: Val::Unit,
+                terminal: Terminal::Normal,
+            },
+            records: Default::default(),
+            pure_definitions: Vec::new(),
+            coverage: super::super::resident::ClauseCoverage {
+                complete: true,
+                filtered: false,
+                source_matches: true,
+                path_count: 2,
+                entry_events: 1,
+            },
+        };
+
+        // 路径 1：执行体读取了 PC（例如 AUIPC），绝不可静默重定位。
+        let mut solver1 = Solver::<B64>::new(&ctx);
+        solver1.add_event(Event::WriteReg(pc_name, Vec::new(), Val::Bits(B64::new(0x1000_0000, 64))));
+        solver1.add_event(Event::ReadReg(pc_name, Vec::new(), Val::Bits(B64::new(0x1000_0000, 64))));
+        let ckpt1 = checkpoint(&mut solver1);
+        let mut path1 = path0.clone();
+        path1.clause_id = "zUTYPE".into();
+        path1.signature = 2;
+        path1.checkpoint = ckpt1;
+
+        let target = AdaptTestTarget { payload_addr: Some(0x8000_1000), csrs: Vec::new(), pre: Default::default() };
+        let mut paths = vec![path0, path1];
+        adapt_paths_to_target(&mut paths, &shared, &target);
+
+        assert_eq!(paths[0].path.pre["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
+        assert_eq!(paths[0].path.pre["nextPC"], Val::Bits(B64::new(0x8000_1004, 64)));
+        assert_eq!(paths[0].path.post["PC"], Val::Bits(B64::new(0x8000_1000, 64)));
+        assert_eq!(paths[0].path.post["nextPC"], Val::Bits(B64::new(0x8000_1004, 64)));
+
+        assert_eq!(paths[1].path.pre["PC"], Val::Bits(B64::new(0x1000_0000, 64)));
+        assert_eq!(paths[1].path.pre["nextPC"], Val::Bits(B64::new(0x1000_0004, 64)));
+    }
+
+    #[test]
+    fn adapt_paths_constrains_symbolic_pc_to_payload_addr() {
+        use isla_lib::{
+            executor::samples::{SamplePath, Terminal},
+            ir::{SharedState, Val},
+            smt::{
+                checkpoint,
+                smtlib::{Exp, Ty},
+                Config, Model,
+            },
+            source_loc::SourceLoc,
+        };
+        use std::collections::BTreeMap;
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let pc_enc = isla_lib::zencode::encode("PC");
+        let next_pc_enc = isla_lib::zencode::encode("nextPC");
+        let mut symtab = Symtab::new();
+        symtab.intern(&pc_enc);
+        symtab.intern(&next_pc_enc);
+        let shared = SharedState::<B64>::empty(symtab);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let pc_sym = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
+        let ckpt = checkpoint(&mut solver);
+
+        let resident = ResidentPath {
+            clause_id: "zLOAD".into(),
+            signature: 7,
+            checkpoint: ckpt,
+            path: SamplePath {
+                pre: BTreeMap::from([("PC".into(), Val::Symbolic(pc_sym))]),
+                post: BTreeMap::new(),
+                memory: Vec::new(),
+                memory_guards: BTreeMap::new(),
+                register_write_guards: BTreeMap::new(),
+                result: Val::Unit,
+                terminal: Terminal::Normal,
+            },
+            records: Default::default(),
+            pure_definitions: Vec::new(),
+            coverage: Default::default(),
+        };
+
+        let target = AdaptTestTarget { payload_addr: Some(0x8000_1000), csrs: Vec::new(), pre: Default::default() };
+        let mut paths = vec![resident];
+        adapt_paths_to_target(&mut paths, &shared, &target);
+
+        let mut replayed = Solver::<B64>::from_checkpoint(&ctx, paths[0].checkpoint.clone());
+        assert!(replayed.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+        let mut model = Model::new(&replayed);
+        model.set_complete_model(true);
+        assert_eq!(model.get_var(pc_sym).unwrap().unwrap_exp(), Exp::Bits64(B64::new(0x8000_1000, 64)));
+    }
 }
 
 use super::{resident::ResidentPath, target::Target};
@@ -1745,6 +1914,129 @@ pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>)
     let bindings =
         manifest.model_bindings.iter().map(|(key, sym)| (key.clone(), Sym::from_u32(*sym))).collect::<Vec<_>>();
     target.restore_model_bindings(&bindings).expect("缓存模型绑定与当前 target 配置不匹配");
+}
+
+/// 将从通用缓存读回的路径按当前目标配置的 `payload_addr` 完成入口 PC 重定位或符号 PC 约束注入。
+/// 完全基于通用 IR/事件流数据流无关性，不硬编码任何 ISA 指令名或寄存器名。
+pub fn adapt_paths_to_target<B: BV>(paths: &mut [ResidentPath<B>], shared: &SharedState<B>, target: &dyn Target<B>) {
+    use isla_lib::{ir::Val, smt::smtlib::Exp};
+    let Some(entry) = target.instruction_entry_registers() else { return };
+    let Some(target_pc) = entry.payload_addr else { return };
+    let pc_id = shared.symtab.get(&isla_lib::zencode::encode(entry.pc));
+    let next_pc_id = shared.symtab.get(&isla_lib::zencode::encode(entry.next_pc));
+    let mut relocated_concrete_pc = 0usize;
+    let mut constrained_symbolic_pc = 0usize;
+
+    for resident in paths.iter_mut() {
+        let mut concrete_pc_candidate: Option<(u64, u32)> = None;
+        let mut symbolic_pc: Option<Sym> = None;
+
+        match resident.path.pre.get(entry.pc) {
+            Some(Val::Symbolic(sym)) => {
+                symbolic_pc = Some(*sym);
+            }
+            Some(Val::Bits(old_pc)) if old_pc.lower_u64() != target_pc => {
+                if let Some(Val::Bits(old_next)) = resident.path.pre.get(entry.next_pc) {
+                    let width = old_pc.len();
+                    let post_pc_unchanged =
+                        resident.path.post.get(entry.pc).is_none_or(|v| matches!(v, Val::Bits(b) if *b == *old_pc))
+                            && resident.path.register_write_guards.get(entry.pc).is_none_or(|g| *g == Exp::Bool(false));
+                    let post_next_unchanged = resident
+                        .path
+                        .post
+                        .get(entry.next_pc)
+                        .is_none_or(|v| matches!(v, Val::Bits(b) if *b == *old_next))
+                        && resident
+                            .path
+                            .register_write_guards
+                            .get(entry.next_pc)
+                            .is_none_or(|g| *g == Exp::Bool(false));
+                    if old_next.len() == width && post_pc_unchanged && post_next_unchanged {
+                        let step = old_next.lower_u64().wrapping_sub(old_pc.lower_u64());
+                        concrete_pc_candidate = Some((step, width));
+                    }
+                }
+            }
+            _ => (),
+        }
+
+        if concrete_pc_candidate.is_none() && symbolic_pc.is_none() {
+            continue;
+        }
+
+        let mut pc_touched_in_body = false;
+        let mut symbolic_pc_width: Option<u32> = None;
+        if let Some(trace) = resident.checkpoint.trace() {
+            let events = trace.to_vec();
+            let entry_events = resident.coverage.entry_events;
+            if concrete_pc_candidate.is_some() && entry_events > events.len() {
+                pc_touched_in_body = true;
+            }
+            for (idx, event) in events.iter().rev().enumerate() {
+                if concrete_pc_candidate.is_some() && !pc_touched_in_body && idx >= entry_events {
+                    if let (Some(pc_id), Some(next_pc_id)) = (pc_id, next_pc_id) {
+                        match event {
+                            isla_lib::smt::Event::ReadReg(name, ..)
+                            | isla_lib::smt::Event::WriteReg(name, ..)
+                            | isla_lib::smt::Event::AssumeReg(name, ..)
+                                if *name == pc_id || *name == next_pc_id =>
+                            {
+                                pc_touched_in_body = true;
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                if let Some(pc_sym) = symbolic_pc {
+                    if let isla_lib::smt::Event::Smt(
+                        isla_lib::smt::smtlib::Def::DeclareConst(sym, isla_lib::smt::smtlib::Ty::BitVec(w)),
+                        ..,
+                    ) = event
+                    {
+                        if *sym == pc_sym {
+                            symbolic_pc_width = Some(*w);
+                        }
+                    }
+                }
+            }
+        } else if concrete_pc_candidate.is_some() {
+            pc_touched_in_body = true;
+        }
+
+        if let Some((step, width)) = concrete_pc_candidate {
+            if !pc_touched_in_body {
+                let new_pc = Val::Bits(B::new(target_pc, width));
+                let new_next = Val::Bits(B::new(target_pc.wrapping_add(step), width));
+                resident.path.pre.insert(entry.pc.into(), new_pc.clone());
+                resident.path.pre.insert(entry.next_pc.into(), new_next.clone());
+                if resident.path.post.contains_key(entry.pc) {
+                    resident.path.post.insert(entry.pc.into(), new_pc);
+                }
+                if resident.path.post.contains_key(entry.next_pc) {
+                    resident.path.post.insert(entry.next_pc.into(), new_next);
+                }
+                relocated_concrete_pc += 1;
+            }
+        }
+
+        if let (Some(pc_sym), Some(width)) = (symbolic_pc, symbolic_pc_width) {
+            let assert_pc =
+                Exp::Eq(Box::new(Exp::Var(pc_sym)), Box::new(isla_lib::smt::smtlib::bits64(target_pc, width)));
+            resident.checkpoint = resident.checkpoint.with_extra_assertions(vec![assert_pc]);
+            constrained_symbolic_pc += 1;
+        }
+    }
+
+    if relocated_concrete_pc > 0 || constrained_symbolic_pc > 0 {
+        eprintln!(
+            "[PATH_CACHE_ADAPT] {}",
+            json!({
+                "paths": paths.len(),
+                "relocated_concrete_pc": relocated_concrete_pc,
+                "constrained_symbolic_pc": constrained_symbolic_pc,
+            })
+        );
+    }
 }
 
 mod publish;

@@ -8,10 +8,7 @@ pub use crate::isarch::isa::RegBank;
 use crate::isarch::{isa::Isa, resident::ResidentPath};
 use isla_lib::{
     bitvector::{b64::B64, BV},
-    executor::{
-        samples::{Sample, SamplePath, ShadowSpec, Terminal},
-        Atoms, Support,
-    },
+    executor::samples::{Sample, SamplePath, ShadowSpec, Terminal},
     ir::{BitsSegment, Name, SharedState, Val},
     primop_util::smt_value,
     smt::{
@@ -633,44 +630,137 @@ fn is_atomic_exp(exp: &Exp<Sym>) -> bool {
     matches!(exp, Exp::Bool(_) | Exp::Bits64(_) | Exp::Bits(_) | Exp::Enum(_) | Exp::Var(_))
 }
 
-/// 仅对具体常量与单变量别名做传播，保留复合算术/乘除子表达式的 SSA DAG 共享结构，杜绝树状内联爆炸。
-fn build_leaf_subst(
-    bindings: &HashMap<Sym, B64>,
-    dependent_defs: &[(Sym, Exp<Sym>)],
-) -> (HashMap<Sym, Exp<Sym>>, Vec<(Sym, Exp<Sym>)>) {
-    let mut subst: HashMap<Sym, Exp<Sym>> = bindings.iter().map(|(&sym, &bv)| (sym, Exp::Bits64(bv))).collect();
-    let mut folded_defs = Vec::with_capacity(dependent_defs.len());
-    for (sym, def_exp) in dependent_defs {
-        let evaluated = substitute_and_fold(def_exp, &subst);
-        if is_atomic_exp(&evaluated) {
-            subst.insert(*sym, evaluated.clone());
-        }
-        folded_defs.push((*sym, evaluated));
-    }
-    (subst, folded_defs)
+#[derive(Clone, Default)]
+struct SmallBitSet {
+    words: Vec<u64>,
 }
 
-fn collect_val_atoms_under<B: BV>(
+impl SmallBitSet {
+    fn new(bits: usize) -> Self {
+        Self { words: vec![0; bits.div_ceil(64)] }
+    }
+
+    fn set(&mut self, bit: usize) {
+        let word = bit / 64;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1u64 << (bit % 64);
+    }
+
+    fn contains(&self, bit: usize) -> bool {
+        let word = bit / 64;
+        word < self.words.len() && (self.words[word] & (1u64 << (bit % 64))) != 0
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        if other.words.len() > self.words.len() {
+            self.words.resize(other.words.len(), 0);
+        }
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            *dst |= src;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    fn single_bit(&self) -> Option<usize> {
+        let mut found = None;
+        for (word_idx, &word) in self.words.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            if found.is_some() || word.count_ones() != 1 {
+                return None;
+            }
+            found = Some(word_idx * 64 + word.trailing_zeros() as usize);
+        }
+        found
+    }
+
+    fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(word_idx, &word)| {
+            let mut rem = word;
+            std::iter::from_fn(move || {
+                if rem == 0 {
+                    None
+                } else {
+                    let tz = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    Some(word_idx * 64 + tz)
+                }
+            })
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct LeafDep {
+    leaves: SmallBitSet,
+    has_other: bool,
+}
+
+impl LeafDep {
+    fn union_with(&mut self, other: &Self) {
+        self.leaves.union_with(&other.leaves);
+        self.has_other |= other.has_other;
+    }
+}
+
+fn collect_direct_vars(exp: &Exp<Sym>) -> Vec<Sym> {
+    let mut vars = Vec::new();
+    for sub in exp.subexpressions() {
+        if let Exp::Var(s) = sub {
+            if !vars.contains(s) {
+                vars.push(*s);
+            }
+        }
+    }
+    vars
+}
+
+/// 仅对引用了已绑定符号的依赖定义做稀疏增量折叠，跳过未受影响的庞大下游子图。
+fn build_leaf_subst_sparse(
+    bindings: &HashMap<Sym, B64>,
+    dependent_defs: &[(Sym, Exp<Sym>, Vec<Sym>)],
+) -> HashMap<Sym, Exp<Sym>> {
+    let mut subst: HashMap<Sym, Exp<Sym>> = bindings.iter().map(|(&sym, &bv)| (sym, Exp::Bits64(bv))).collect();
+    for (sym, def_exp, direct_vars) in dependent_defs {
+        if !direct_vars.iter().any(|v| subst.contains_key(v)) {
+            continue;
+        }
+        let evaluated = substitute_and_fold(def_exp, &subst);
+        if is_atomic_exp(&evaluated) {
+            subst.insert(*sym, evaluated);
+        }
+    }
+    subst
+}
+
+fn collect_val_regs_under<B: BV>(
     val: &Val<B>,
     subst: &HashMap<Sym, Exp<Sym>>,
-    support: &mut Support,
-    out: &mut Atoms,
+    add_exp: &impl Fn(&Exp<Sym>, &mut SmallBitSet),
+    add_sym: &impl Fn(Sym, &mut SmallBitSet),
+    out: &mut SmallBitSet,
 ) {
     match val {
         Val::Symbolic(sym) => {
             if let Some(exp) = subst.get(sym) {
-                out.extend(support.collect(exp, None));
+                add_exp(exp, out);
             } else {
-                out.extend(support.collect(&Exp::Var(*sym), None));
+                add_sym(*sym, out);
             }
         }
         Val::MixedBits(segments) => {
             for seg in segments {
                 if let BitsSegment::Symbolic(sym) = seg {
                     if let Some(exp) = subst.get(sym) {
-                        out.extend(support.collect(exp, None));
+                        add_exp(exp, out);
                     } else {
-                        out.extend(support.collect(&Exp::Var(*sym), None));
+                        add_sym(*sym, out);
                     }
                 }
             }
@@ -678,21 +768,21 @@ fn collect_val_atoms_under<B: BV>(
         Val::SymBits { data, len, .. } => {
             for sym in [data, len] {
                 if let Some(exp) = subst.get(sym) {
-                    out.extend(support.collect(exp, None));
+                    add_exp(exp, out);
                 } else {
-                    out.extend(support.collect(&Exp::Var(*sym), None));
+                    add_sym(*sym, out);
                 }
             }
         }
         Val::Guarded(guard, pair) => {
             let guard_exp = subst.get(guard).cloned().unwrap_or(Exp::Var(*guard));
             match guard_exp {
-                Exp::Bool(true) => collect_val_atoms_under(&pair.0, subst, support, out),
-                Exp::Bool(false) => collect_val_atoms_under(&pair.1, subst, support, out),
+                Exp::Bool(true) => collect_val_regs_under(&pair.0, subst, add_exp, add_sym, out),
+                Exp::Bool(false) => collect_val_regs_under(&pair.1, subst, add_exp, add_sym, out),
                 other => {
-                    out.extend(support.collect(&other, None));
-                    collect_val_atoms_under(&pair.0, subst, support, out);
-                    collect_val_atoms_under(&pair.1, subst, support, out);
+                    add_exp(&other, out);
+                    collect_val_regs_under(&pair.0, subst, add_exp, add_sym, out);
+                    collect_val_regs_under(&pair.1, subst, add_exp, add_sym, out);
                 }
             }
         }
@@ -701,35 +791,35 @@ fn collect_val_atoms_under<B: BV>(
             if let Exp::Enum(member) = tag_exp {
                 for (ctor, payload) in choices {
                     if ctor.to_smt::<Sym>() == Exp::Enum(member) {
-                        collect_val_atoms_under(payload, subst, support, out);
+                        collect_val_regs_under(payload, subst, add_exp, add_sym, out);
                     }
                 }
             } else {
-                out.extend(support.collect(&tag_exp, None));
+                add_exp(&tag_exp, out);
                 for (_, payload) in choices {
-                    collect_val_atoms_under(payload, subst, support, out);
+                    collect_val_regs_under(payload, subst, add_exp, add_sym, out);
                 }
             }
         }
         Val::Struct(fields) => {
             for value in fields.values() {
-                collect_val_atoms_under(value, subst, support, out);
+                collect_val_regs_under(value, subst, add_exp, add_sym, out);
             }
         }
-        Val::Ctor(_, inner) => collect_val_atoms_under(inner, subst, support, out),
+        Val::Ctor(_, inner) => collect_val_regs_under(inner, subst, add_exp, add_sym, out),
         Val::Vector(items) | Val::List(items) => {
             for item in items {
-                collect_val_atoms_under(item, subst, support, out);
+                collect_val_regs_under(item, subst, add_exp, add_sym, out);
             }
         }
         Val::VectorPrefix { len, slots } => {
             if let Some(exp) = subst.get(len) {
-                out.extend(support.collect(exp, None));
+                add_exp(exp, out);
             } else {
-                out.extend(support.collect(&Exp::Var(*len), None));
+                add_sym(*len, out);
             }
             for item in slots {
-                collect_val_atoms_under(item, subst, support, out);
+                collect_val_regs_under(item, subst, add_exp, add_sym, out);
             }
         }
         _ => (),
@@ -797,7 +887,7 @@ fn analyze_single_path<B: BV>(
 
     let mut pure_reg_syms: HashSet<Sym> = reg_leaves.iter().map(|leaf| leaf.sym).collect();
     let mut mux_syms: HashSet<Sym> = pure_reg_syms.clone();
-    let mut dependent_defs = Vec::new();
+    let mut dependent_defs: Vec<(Sym, Exp<Sym>, Vec<Sym>)> = Vec::new();
     for (sym, exp) in &ordered_defs {
         let is_pure = !pure_reg_syms.is_empty() && exp_all_vars_in(exp, &pure_reg_syms);
         let is_bool_mux = types.get(sym) == Some(&Ty::Bool) && exp_mentions(exp, &mux_syms);
@@ -810,42 +900,44 @@ fn analyze_single_path<B: BV>(
                 pure_reg_syms.insert(*sym);
             }
             mux_syms.insert(*sym);
-            dependent_defs.push((*sym, exp.clone()));
+            let direct_vars = collect_direct_vars(exp);
+            dependent_defs.push((*sym, exp.clone(), direct_vars));
         }
     }
-    let mux_sym_ids: HashMap<u32, Sym> = mux_syms.iter().map(|&s| (s.as_u32(), s)).collect();
-    let mut mux_support = Support::new(HashMap::new(), types.clone());
-    let mut static_defs = definitions.clone();
-    for s in &mux_syms {
-        static_defs.remove(s);
-    }
-    let static_defs_ref = static_defs.clone();
-    let mut static_support = Support::new(static_defs, types.clone());
-    let mut support = Support::new(definitions, types);
+    let mux_index: HashMap<Sym, usize> =
+        dependent_defs.iter().enumerate().map(|(idx, (sym, ..))| (*sym, idx)).collect();
 
-    // 提取仅约束单个 $instruction 寄存器叶子的路径断言（例如目的槽位排除值、向量对齐约束）。
-    let mut pure_leaf_assertions: HashMap<Sym, Vec<Exp<Sym>>> = HashMap::new();
-    let leaf_by_id: HashMap<u32, Sym> = reg_leaves.iter().map(|l| (l.sym.as_u32(), l.sym)).collect();
-    for assertion in &assertions {
-        let atoms = support.collect(assertion, None);
-        if atoms.is_empty() {
-            continue;
-        }
-        let mut owner = None;
-        let mut single = true;
-        for (sym_id, _) in &atoms {
-            match (owner, leaf_by_id.get(sym_id)) {
-                (None, Some(&leaf_sym)) => owner = Some(leaf_sym),
-                (Some(prev), Some(&leaf_sym)) if prev == leaf_sym => (),
-                _ => {
-                    single = false;
-                    break;
+    // 一次 O(|DAG|) 拓扑扫描计算每个符号对 $instruction 寄存器叶子的依赖摘要，避免位级 BTreeSet 爆炸。
+    let num_leaves = reg_leaves.len();
+    let leaf_index: HashMap<Sym, usize> = reg_leaves.iter().enumerate().map(|(idx, l)| (l.sym, idx)).collect();
+    let mut leaf_deps: HashMap<Sym, LeafDep> = HashMap::with_capacity(ordered_defs.len());
+    let eval_leaf_dep = |exp: &Exp<Sym>, deps: &HashMap<Sym, LeafDep>| -> LeafDep {
+        let mut out = LeafDep { leaves: SmallBitSet::new(num_leaves), has_other: false };
+        for sub in exp.subexpressions() {
+            if let Exp::Var(v) = sub {
+                if let Some(d) = deps.get(v) {
+                    out.union_with(d);
+                } else if let Some(&idx) = leaf_index.get(v) {
+                    out.leaves.set(idx);
+                } else {
+                    out.has_other = true;
                 }
             }
         }
-        if single {
-            if let Some(leaf_sym) = owner {
-                pure_leaf_assertions.entry(leaf_sym).or_default().push(assertion.clone());
+        out
+    };
+    for (sym, exp) in &ordered_defs {
+        let dep = eval_leaf_dep(exp, &leaf_deps);
+        leaf_deps.insert(*sym, dep);
+    }
+
+    // 提取仅约束单个 $instruction 寄存器叶子的路径断言（例如目的槽位排除值、向量对齐约束）。
+    let mut pure_leaf_assertions: HashMap<Sym, Vec<Exp<Sym>>> = HashMap::new();
+    for assertion in &assertions {
+        let dep = eval_leaf_dep(assertion, &leaf_deps);
+        if !dep.has_other {
+            if let Some(idx) = dep.leaves.single_bit() {
+                pure_leaf_assertions.entry(reg_leaves[idx].sym).or_default().push(assertion.clone());
             }
         }
     }
@@ -857,7 +949,7 @@ fn analyze_single_path<B: BV>(
         let mut valid = Vec::new();
         for v in 0..(1u64 << leaf.width) {
             let bindings = HashMap::from([(leaf.sym, B64::new(v, leaf.width))]);
-            let (subst, _) = build_leaf_subst(&bindings, &dependent_defs);
+            let subst = build_leaf_subst_sparse(&bindings, &dependent_defs);
             let ok = leaf_assertions.iter().all(|assertion| substitute_and_fold(assertion, &subst) != Exp::Bool(false));
             if ok {
                 valid.push(v);
@@ -866,14 +958,14 @@ fn analyze_single_path<B: BV>(
         valid
     };
 
-    let mut guards_by_bank: BTreeMap<RegBank, Vec<(u8, String, Exp<Sym>, Atoms)>> = BTreeMap::new();
+    let mut guards_by_bank: BTreeMap<RegBank, Vec<(u8, String, Exp<Sym>, SmallBitSet)>> = BTreeMap::new();
     for (name, guard) in &resident.path.register_write_guards {
         if *guard == Exp::Bool(false) {
             continue;
         }
         if let Some((bank, idx)) = isa.classify_register(name) {
-            let atoms = support.collect(guard, None);
-            guards_by_bank.entry(bank).or_default().push((idx, name.clone(), guard.clone(), atoms));
+            let dep = eval_leaf_dep(guard, &leaf_deps);
+            guards_by_bank.entry(bank).or_default().push((idx, name.clone(), guard.clone(), dep.leaves));
         }
     }
     for list in guards_by_bank.values_mut() {
@@ -882,17 +974,14 @@ fn analyze_single_path<B: BV>(
 
     // 步骤 1：识别显式目的寄存器槽位（dsts）与隐式写寄存器（implicit_dsts）。
     let mut dsts = Vec::new();
-    let mut dst_syms_by_bank: BTreeMap<RegBank, HashSet<u32>> = BTreeMap::new();
-    for leaf in &reg_leaves {
+    let mut dst_leaf_indices_by_bank: BTreeMap<RegBank, SmallBitSet> = BTreeMap::new();
+    for (leaf_idx, leaf) in reg_leaves.iter().enumerate() {
         let allowed = valid_leaf_values(leaf);
         if allowed.is_empty() {
             continue;
         }
         for (&bank, entries) in &guards_by_bank {
-            let dependent_regs: Vec<_> = entries
-                .iter()
-                .filter(|(_, _, _, atoms)| atoms.iter().any(|(id, _)| *id == leaf.sym.as_u32()))
-                .collect();
+            let dependent_regs: Vec<_> = entries.iter().filter(|(_, _, _, leaves)| leaves.contains(leaf_idx)).collect();
             if dependent_regs.is_empty() {
                 continue;
             }
@@ -900,7 +989,7 @@ fn analyze_single_path<B: BV>(
             let mut inactive_bits = BTreeSet::new();
             for &v in &allowed {
                 let bindings = HashMap::from([(leaf.sym, B64::new(v, leaf.width))]);
-                let (subst, _) = build_leaf_subst(&bindings, &dependent_defs);
+                let subst = build_leaf_subst_sparse(&bindings, &dependent_defs);
                 let active: Vec<_> = dependent_regs
                     .iter()
                     .filter(|(_, _, guard, _)| substitute_and_fold(guard, &subst) != Exp::Bool(false))
@@ -924,7 +1013,7 @@ fn analyze_single_path<B: BV>(
             }
             if domain.len() >= 2 {
                 let reverse_domain = domain.iter().map(|(k, v)| (v.clone(), k.clone())).collect();
-                dst_syms_by_bank.entry(bank).or_default().insert(leaf.sym.as_u32());
+                dst_leaf_indices_by_bank.entry(bank).or_insert_with(|| SmallBitSet::new(num_leaves)).set(leaf_idx);
                 dsts.push(OperandRole {
                     field_path: leaf.field_path.clone(),
                     sym: leaf.sym,
@@ -940,43 +1029,88 @@ fn analyze_single_path<B: BV>(
 
     let mut implicit_dsts = BTreeSet::new();
     for (&bank, entries) in &guards_by_bank {
-        let explicit_ids = dst_syms_by_bank.get(&bank);
-        for (_, name, guard, atoms) in entries {
+        let explicit_leaves = dst_leaf_indices_by_bank.get(&bank);
+        for (_, name, guard, leaves) in entries {
             if *guard == Exp::Bool(false) {
                 continue;
             }
-            let controlled_by_explicit = explicit_ids.is_some_and(|ids| atoms.iter().any(|(id, _)| ids.contains(id)));
+            let controlled_by_explicit =
+                explicit_leaves.is_some_and(|exp_set| exp_set.iter_ones().any(|idx| leaves.contains(idx)));
             if !controlled_by_explicit {
                 implicit_dsts.insert(name.clone());
             }
         }
     }
 
-    // 步骤 2：建立每个架构寄存器前态符号原子 -> 寄存器名的反向索引，识别显式源槽位（srcs）与隐式读寄存器。
-    let mut atom_to_pre_reg: HashMap<(u32, Option<u32>), String> = HashMap::new();
+    // 步骤 2：建立架构寄存器前态的紧凑位图索引，并以 O(|DAG|) 拓扑扫描预计算静态依赖，
+    // 热循环中仅对受当前 bindings 影响的 mux 节点做稀疏增量折叠。
+    let mut pre_reg_names: Vec<String> = Vec::new();
+    let mut sym_to_pre_reg: HashMap<Sym, SmallBitSet> = HashMap::new();
     for (name, val) in &resident.path.pre {
         if isa.classify_register(name).is_some() {
+            let reg_idx = pre_reg_names.len();
+            pre_reg_names.push(name.clone());
             for sym in val.symbolic_variables() {
-                for atom in support.collect(&Exp::Var(sym), None) {
-                    atom_to_pre_reg.insert(atom, name.clone());
+                sym_to_pre_reg.entry(sym).or_default().set(reg_idx);
+            }
+        }
+    }
+    let num_regs = pre_reg_names.len();
+
+    let mut static_regs: HashMap<Sym, SmallBitSet> = HashMap::new();
+    let mut static_muxes: HashMap<Sym, Vec<usize>> = HashMap::new();
+    for (sym, exp) in &ordered_defs {
+        if mux_index.contains_key(sym) || sym_to_pre_reg.contains_key(sym) {
+            continue;
+        }
+        let mut regs = SmallBitSet::new(num_regs);
+        let mut muxes: Vec<usize> = Vec::new();
+        for sub in exp.subexpressions() {
+            if let Exp::Var(v) = sub {
+                if let Some(r) = sym_to_pre_reg.get(v) {
+                    regs.union_with(r);
+                } else if let Some(&m_idx) = mux_index.get(v) {
+                    muxes.push(m_idx);
+                } else {
+                    if let Some(r) = static_regs.get(v) {
+                        regs.union_with(r);
+                    }
+                    if let Some(ms) = static_muxes.get(v) {
+                        muxes.extend_from_slice(ms);
+                    }
                 }
             }
+        }
+        if !regs.is_empty() {
+            static_regs.insert(*sym, regs);
+        }
+        if !muxes.is_empty() {
+            muxes.sort_unstable();
+            muxes.dedup();
+            static_muxes.insert(*sym, muxes);
         }
     }
 
-    let mut base_static_record_atoms = Atoms::new();
+    let mut base_static_record_regs = SmallBitSet::new(num_regs);
+    let mut base_static_record_muxes: Vec<usize> = Vec::new();
     let mut mux_record_conditions = Vec::new();
     for record in &resident.records {
-        if mux_sym_ids.contains_key(&record.condition.as_u32()) {
-            mux_record_conditions.push(record.condition);
+        let cond = record.condition;
+        if mux_index.contains_key(&cond) {
+            mux_record_conditions.push(cond);
+        } else if let Some(r) = sym_to_pre_reg.get(&cond) {
+            base_static_record_regs.union_with(r);
         } else {
-            for atom in static_support.collect(&Exp::Var(record.condition), None) {
-                if mux_sym_ids.contains_key(&atom.0) || atom_to_pre_reg.contains_key(&atom) {
-                    base_static_record_atoms.insert(atom);
-                }
+            if let Some(r) = static_regs.get(&cond) {
+                base_static_record_regs.union_with(r);
+            }
+            if let Some(ms) = static_muxes.get(&cond) {
+                base_static_record_muxes.extend_from_slice(ms);
             }
         }
     }
+    base_static_record_muxes.sort_unstable();
+    base_static_record_muxes.dedup();
 
     // 入口已将顺序落点写入前态，只有程序计数器的变化才表示重定向。
     let redirects: Vec<_> = resident
@@ -998,9 +1132,67 @@ fn analyze_single_path<B: BV>(
         if let Some(cached) = read_regs_cache.get(&cache_key) {
             return cached.clone();
         }
-        let (subst, folded_defs) = build_leaf_subst(bindings, &dependent_defs);
-        let mux_defs: HashMap<Sym, Exp<Sym>> = folded_defs.into_iter().collect();
-        let mut raw_atoms = base_static_record_atoms.clone();
+        let mut subst: HashMap<Sym, Exp<Sym>> = bindings.iter().map(|(&sym, &bv)| (sym, Exp::Bits64(bv))).collect();
+        let mut mux_overrides: HashMap<Sym, Exp<Sym>> = HashMap::new();
+        let mut mux_regs: Vec<SmallBitSet> = vec![SmallBitSet::new(num_regs); dependent_defs.len()];
+
+        let add_sym = |sym: Sym, mux_regs: &[SmallBitSet], out: &mut SmallBitSet| {
+            if let Some(r) = sym_to_pre_reg.get(&sym) {
+                out.union_with(r);
+            } else if let Some(&m_idx) = mux_index.get(&sym) {
+                out.union_with(&mux_regs[m_idx]);
+            } else {
+                if let Some(r) = static_regs.get(&sym) {
+                    out.union_with(r);
+                }
+                if let Some(ms) = static_muxes.get(&sym) {
+                    for &m_idx in ms {
+                        out.union_with(&mux_regs[m_idx]);
+                    }
+                }
+            }
+        };
+        let add_exp =
+            |exp: &Exp<Sym>, subst: &HashMap<Sym, Exp<Sym>>, mux_regs: &[SmallBitSet], out: &mut SmallBitSet| {
+                for sub in exp.subexpressions() {
+                    if let Exp::Var(v) = sub {
+                        if let Some(rep) = subst.get(v) {
+                            for inner in rep.subexpressions() {
+                                if let Exp::Var(iv) = inner {
+                                    add_sym(*iv, mux_regs, out);
+                                }
+                            }
+                        } else {
+                            add_sym(*v, mux_regs, out);
+                        }
+                    }
+                }
+            };
+
+        for (k, (sym, def_exp, direct_vars)) in dependent_defs.iter().enumerate() {
+            let mut reg_set = SmallBitSet::new(num_regs);
+            if direct_vars.iter().any(|v| subst.contains_key(v)) {
+                let evaluated = substitute_and_fold(def_exp, &subst);
+                add_exp(&evaluated, &subst, &mux_regs, &mut reg_set);
+                if is_atomic_exp(&evaluated) {
+                    subst.insert(*sym, evaluated.clone());
+                }
+                mux_overrides.insert(*sym, evaluated);
+            } else {
+                for &v in direct_vars {
+                    add_sym(v, &mux_regs, &mut reg_set);
+                }
+            }
+            mux_regs[k] = reg_set;
+        }
+
+        let mut total_regs = base_static_record_regs.clone();
+        for &m_idx in &base_static_record_muxes {
+            total_regs.union_with(&mux_regs[m_idx]);
+        }
+        let add_sym_cur = |sym: Sym, out: &mut SmallBitSet| add_sym(sym, &mux_regs, out);
+        let add_exp_cur = |exp: &Exp<Sym>, out: &mut SmallBitSet| add_exp(exp, &subst, &mux_regs, out);
+
         // 1. 活动访存事件的地址与存储数据
         for (index, event) in resident.path.memory.iter().enumerate() {
             if let Some(guard) = resident.path.memory_guards.get(&index) {
@@ -1010,23 +1202,26 @@ fn analyze_single_path<B: BV>(
             }
             match event {
                 Event::ReadMem { address, .. } => {
-                    collect_val_atoms_under(address, &subst, &mut static_support, &mut raw_atoms)
+                    collect_val_regs_under(address, &subst, &add_exp_cur, &add_sym_cur, &mut total_regs);
                 }
                 Event::WriteMem { address, data, .. } => {
-                    collect_val_atoms_under(address, &subst, &mut static_support, &mut raw_atoms);
-                    collect_val_atoms_under(data, &subst, &mut static_support, &mut raw_atoms);
+                    collect_val_regs_under(address, &subst, &add_exp_cur, &add_sym_cur, &mut total_regs);
+                    collect_val_regs_under(data, &subst, &add_exp_cur, &add_sym_cur, &mut total_regs);
                 }
                 _ => (),
             }
         }
         // 2. 控制流与终态结果
-        collect_val_atoms_under(&resident.path.result, &subst, &mut static_support, &mut raw_atoms);
+        collect_val_regs_under(&resident.path.result, &subst, &add_exp_cur, &add_sym_cur, &mut total_regs);
         for value in &redirects {
-            collect_val_atoms_under(value, &subst, &mut static_support, &mut raw_atoms);
+            collect_val_regs_under(value, &subst, &add_exp_cur, &add_sym_cur, &mut total_regs);
         }
         for &cond_sym in &mux_record_conditions {
-            let cond = subst.get(&cond_sym).cloned().unwrap_or(Exp::Var(cond_sym));
-            raw_atoms.extend(static_support.collect(&cond, None));
+            if let Some(rep) = subst.get(&cond_sym) {
+                add_exp_cur(rep, &mut total_regs);
+            } else {
+                add_sym_cur(cond_sym, &mut total_regs);
+            }
         }
         // 3. 被写入寄存器的写入值（自动剪除未写入寄存器的透传分支！）
         for (name, guard) in &resident.path.register_write_guards {
@@ -1055,7 +1250,7 @@ fn analyze_single_path<B: BV>(
                         let mut peeled = false;
                         for _ in 0..8 {
                             let Some(def_exp) = (match &cur_exp {
-                                Exp::Var(s) => mux_defs.get(s).or_else(|| static_defs_ref.get(s)),
+                                Exp::Var(s) => mux_overrides.get(s).or_else(|| definitions.get(s)),
                                 _ => None,
                             }) else {
                                 break;
@@ -1073,25 +1268,15 @@ fn analyze_single_path<B: BV>(
                             }
                         }
                         if peeled {
-                            raw_atoms.extend(static_support.collect(&cur_exp, None));
+                            add_exp_cur(&cur_exp, &mut total_regs);
                             continue;
                         }
                     }
-                    collect_val_atoms_under(effective_val, &subst, &mut static_support, &mut raw_atoms);
+                    collect_val_regs_under(effective_val, &subst, &add_exp_cur, &add_sym_cur, &mut total_regs);
                 }
             }
         }
-        mux_support.reset_definitions(mux_defs);
-        let mut expanded = Atoms::new();
-        for (sym_id, bit) in raw_atoms {
-            if let Some(&mux_sym) = mux_sym_ids.get(&sym_id) {
-                expanded.extend(mux_support.collect(&Exp::Var(mux_sym), bit.map(|b| (b, b))));
-            } else {
-                expanded.insert((sym_id, bit));
-            }
-        }
-        let result: BTreeSet<String> =
-            expanded.into_iter().filter_map(|atom| atom_to_pre_reg.get(&atom).cloned()).collect();
+        let result: BTreeSet<String> = total_regs.iter_ones().map(|idx| pre_reg_names[idx].clone()).collect();
         read_regs_cache.insert(cache_key, result.clone());
         result
     };

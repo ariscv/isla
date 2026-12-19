@@ -319,7 +319,6 @@ pub(super) fn walked_ptes(
     let root = (satp & ((1 << 44) - 1)) << 12;
     let memory = memory(&sample.pre_memory).unwrap();
     let regions = pre.get("pma_regions").map(|pma| pma["list"].as_array().expect("PMA 区域必须为列表"));
-    let access_fault = if access.store { 7 } else { 5 };
     let mut entries = Vec::with_capacity(levels * 2);
     let trap = decode_trap(&sample.result, 64)?;
     let cause = trap.map(|(cause, _)| cause);
@@ -352,15 +351,14 @@ pub(super) fn walked_ptes(
                     .unwrap_or(false);
                 assert!(readable || no_bytes(), "PMA 拒绝读取的 PTE 地址出现在 pre_memory：{address:#x}");
             }
+            let non_ram_device = platform.is_some_and(|p| !p.ram(address));
             let value = match read_word(&memory, address) {
                 Ok(value) => value,
-                // 访问异常可以在实际读取之前结束遍历，例如 PTE 位于不能用于页表的设备区域。
-                Err(_)
-                    if no_bytes()
-                        && matches!(cause, Some(cause) if cause == access_fault || cause == 4 || cause == 6) =>
-                {
-                    break
-                }
+                // 页表遍历可能在读取本级 PTE 前终止（陷入样本被 PMP/PMA/更早异常拦截），或 PTE 地址落在
+                // 平台非 RAM 设备区（如 CLINT MMIO 0x3800bff8，Sail 走 mmio_read 不写入 pre_memory）。
+                // 仅当 8 字节全部缺失且满足陷入或非 RAM 设备区时正常终止本页遍历；正常退休缺 RAM PTE
+                // 或任意样本仅缺部分字节均按格式损坏报错。
+                Err(_) if no_bytes() && (cause.is_some() || non_ram_device) => break,
                 Err(error) => return Err(format!("无法读取 {level} 级 PTE：{error}")),
             };
             let pte = RiscvPte { bits: value };
@@ -421,5 +419,177 @@ mod tests {
         let cov = extract(&sample, None, 64);
         assert!(cov.potential > 0);
         assert!(!cov.buckets.is_empty());
+    }
+
+    fn sv48_load_sample(
+        satp_ppn: u64,
+        va: u64,
+        pre_memory: Vec<isla_lib::executor::samples::MemoryCell>,
+        exception_ctor: &str,
+    ) -> Sample {
+        let mut pre_registers = BTreeMap::new();
+        // ld x1, 0(x2): opcode=0x03, rd=1, funct3=3, rs1=2, imm=0 -> 0x00013083
+        pre_registers.insert("$encoding".into(), json!({"bits": format!("{:032b}", 0x0001_3083u32)}));
+        pre_registers.insert("PC".into(), json!({"bits": format!("{:064b}", 0x8000_1000u64)}));
+        pre_registers.insert("x2".into(), json!({"bits": format!("{:064b}", va)}));
+        pre_registers.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+        pre_registers.insert("mstatus".into(), json!({"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}}));
+        let satp = (9u64 << 60) | satp_ppn;
+        pre_registers.insert("satp".into(), json!({"bits": format!("{:064b}", satp)}));
+        Sample {
+            terminal: Default::default(),
+            schema_version: 1,
+            sample_id: 1,
+            mode: "merge".into(),
+            clause_id: "zLOAD".into(),
+            path_signature: 1,
+            class_id: Some(0),
+            truncated: false,
+            pre_registers,
+            pre_memory,
+            post_registers: BTreeMap::new(),
+            post_memory: Vec::new(),
+            result: json!({
+                "ctor": "Memory_Exception",
+                "value": {
+                    "struct": {
+                        "tuple#%bv64_%union zExceptionType0": {"bits": format!("{:064b}", va)},
+                        "tuple#%bv64_%union zExceptionType1": {"ctor": exception_ctor, "value": {"unit": true}},
+                    }
+                }
+            }),
+            ret_val: "Memory_Exception".into(),
+            isa_state: BTreeMap::new(),
+            checks: ExpectedStateChecks::default(),
+            shadow: None,
+        }
+    }
+
+    #[test]
+    fn sv48_level3_pte_blocked_by_pmp_or_mmio_terminates_without_panic() {
+        use isla_lib::executor::samples::MemoryCell;
+        // satp_ppn = 0x3800b, va = 0xffff_ffff_ffff_fff8 -> level 3 PTE 地址为 0x3800bff8。
+        // pre_memory 中仅有无关地址 0x8000_2000，确保进入 walked_ptes 且 0x3800bff8 的 8 字节全部缺失。
+        let unrelated = vec![MemoryCell { address: 0x8000_2000, bytes: 1, value: Some(0x11) }];
+        let va = 0xffff_ffff_ffff_fff8u64;
+        for (ctor, expected_cause) in [("E_Load_Access_Fault", "cause:5"), ("E_Load_Page_Fault", "cause:13")] {
+            let sample = sv48_load_sample(0x3800b, va, unrelated.clone(), ctor);
+            let access = scalar_access(&0x0001_3083u32.to_le_bytes(), &sample.pre_registers, 64).unwrap();
+            let walked = walked_ptes(&sample, None, access).unwrap();
+            assert_eq!(walked.len(), 0);
+            let cov = extract(&sample, None, 64);
+            assert!(cov.buckets.contains("outcome:Memory_Exception"));
+            assert!(cov.buckets.contains(expected_cause));
+            assert!(cov.buckets.contains("privilege:Supervisor"));
+        }
+    }
+
+    #[test]
+    fn sv48_level2_pte_missing_returns_walked_level3_and_partial_bytes_still_error() {
+        use isla_lib::executor::samples::MemoryCell;
+        let va = 0xffff_ffff_ffff_fff8u64;
+        // 3 级 PTE 位于 0x8000_2ff8，指向下一级页表 PPN = 0x3800b（2 级 PTE 地址为 0x3800bff8，缺失）。
+        let level3_pte = (0x3800bu64 << 10) | 1u64;
+        let mut pre_memory: Vec<MemoryCell> = level3_pte
+            .to_le_bytes()
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| MemoryCell { address: 0x8000_2ff8 + i as u64, bytes: 1, value: Some(b) })
+            .collect();
+        let sample = sv48_load_sample(0x80002, va, pre_memory.clone(), "E_Load_Page_Fault");
+        let access = scalar_access(&0x0001_3083u32.to_le_bytes(), &sample.pre_registers, 64).unwrap();
+        let walked = walked_ptes(&sample, None, access).unwrap();
+        assert_eq!(walked.len(), 1);
+        assert_eq!(walked[0].level, 3);
+        assert_eq!(walked[0].address, 0x8000_2ff8);
+        assert_eq!(walked[0].value, level3_pte);
+        let cov = extract(&sample, None, 64);
+        assert!(cov.buckets.contains(r#"[3,"V",1]"#));
+        assert!(cov.buckets.contains(r#"[3,"PPN","other"]"#));
+        assert!(!cov.buckets.iter().any(|b| b.starts_with("[2,")));
+
+        // 若 2 级 PTE 仅有部分字节存在，则属于样本损坏，必须继续返回 Err。
+        pre_memory.push(MemoryCell { address: 0x3800_bff8, bytes: 1, value: Some(0x01) });
+        let corrupt = sv48_load_sample(0x80002, va, pre_memory, "E_Load_Page_Fault");
+        let err = walked_ptes(&corrupt, None, access).err().expect("部分字节缺失的 PTE 必须报错");
+        assert!(err.contains("无法读取 2 级 PTE"));
+    }
+
+    #[test]
+    fn sv48_retired_load_with_level3_pte_in_non_ram_mmio_terminates_without_panic() {
+        use isla_lib::executor::samples::MemoryCell;
+        let va = 0xffff_ffff_ffff_fff8u64;
+        // 模拟 Sail 从 CLINT MMIO 0x3800bff8（非 RAM）读取 3 级叶 PTE 后正常退休，仅数据 RAM 字节在 pre_memory 中。
+        let mut sample = sv48_load_sample(
+            0x3800b,
+            va,
+            vec![MemoryCell { address: 0x8000_2000, bytes: 1, value: Some(0x55) }],
+            "E_Load_Page_Fault",
+        );
+        sample.result = json!({"ctor": "Retire_Success", "value": {"unit": true}});
+        sample.ret_val = "Retire_Success".into();
+        let platform = RiscvReplayConfig {
+            xlen: 64,
+            harness: super::super::sample::Harness {
+                reserved: [0x8000_0000, 0x8010_0000],
+                payload_addr: Some(0x8000_1000),
+                leaf_ppn_bits: Some(36),
+                vlen_bits: None,
+            },
+            regions: vec![
+                super::super::sample::Region {
+                    base: 0x3800_0000,
+                    size: 0x1_0000,
+                    attributes: super::super::pma::PmaAttributes {
+                        cacheable: false,
+                        coherent: false,
+                        executable: false,
+                        readable: true,
+                        writable: true,
+                        read_idempotent: false,
+                        write_idempotent: false,
+                        misaligned_fault: super::super::pma::PmaMisalignedFault::AccessFault,
+                        atomic_support: super::super::pma::PmaAtomicSupport::None,
+                        reservability: super::super::pma::PmaReservability::None,
+                        supports_cbo_zzero: false,
+                        include_in_device_tree: true,
+                    },
+                },
+                super::super::sample::Region {
+                    base: 0x8000_0000,
+                    size: 0x8000_0000,
+                    attributes: super::super::pma::PmaAttributes {
+                        cacheable: true,
+                        coherent: true,
+                        executable: true,
+                        readable: true,
+                        writable: true,
+                        read_idempotent: true,
+                        write_idempotent: true,
+                        misaligned_fault: super::super::pma::PmaMisalignedFault::NoFault,
+                        atomic_support: super::super::pma::PmaAtomicSupport::CasQ,
+                        reservability: super::super::pma::PmaReservability::Eventual,
+                        supports_cbo_zzero: true,
+                        include_in_device_tree: true,
+                    },
+                },
+            ],
+            pmp: None,
+            paging: None,
+            csr_init: Default::default(),
+            writable_misa_mask: 0,
+            mstatus_clear_mask: 0,
+            m_trap_mstatus_set_mask: 0,
+            misaligned_access: true,
+            menvcfg_reset_zero: false,
+            zifencei: true,
+            zmmul: true,
+        };
+        let access = scalar_access(&0x0001_3083u32.to_le_bytes(), &sample.pre_registers, 64).unwrap();
+        let walked = walked_ptes(&sample, Some(&platform), access).unwrap();
+        assert_eq!(walked.len(), 0);
+        let cov = extract(&sample, Some(&platform), 64);
+        assert!(cov.buckets.contains("outcome:Retire_Success"));
+        assert!(cov.buckets.contains("privilege:Supervisor"));
     }
 }

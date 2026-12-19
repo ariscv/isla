@@ -397,6 +397,37 @@ impl<B> Checkpoint<B> {
 }
 
 impl<B: BV> Checkpoint<B> {
+    /// 在保留既有共享前缀 trace 的前提下，O(1) 追加顶层 SMT 断言并清空旧见证缓存。
+    pub fn with_extra_assertions(&self, asserts: Vec<Exp<Sym>>) -> Self {
+        if asserts.is_empty() {
+            return self.clone();
+        }
+        let memory_events = self.trace.as_ref().as_ref().map_or(0, |t| t.memory_events);
+        let head = asserts
+            .into_iter()
+            .map(|exp| Event::Smt(Def::Assert(exp), DefAttrs::default(), SourceLoc::unknown()))
+            .collect();
+        Checkpoint {
+            num: self.num + 1,
+            next_var: self.next_var,
+            trace: Arc::new(Some(
+                Trace {
+                    checkpoints: self.num,
+                    head,
+                    event_guards: Vec::new(),
+                    sealed_head: None,
+                    head_prefix: None,
+                    projected: None,
+                    tail: self.trace.clone(),
+                    memory_events,
+                }
+                .seal(),
+            )),
+            cycles: self.cycles,
+            witnesses: WitnessPool::default(),
+        }
+    }
+
     /// 辅助编码仅保留由指令字段和常量定义得到的原路径断言。
     pub fn with_instruction_assertions(&self, instruction: &Val<B>) -> Self {
         fn only_instruction_symbols(exp: &mut Exp<Sym>, pure_symbols: &HashSet<Sym>) -> bool {
