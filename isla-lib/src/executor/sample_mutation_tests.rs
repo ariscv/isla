@@ -825,7 +825,7 @@ fn mutation_without_structured_mut_restores_byte_window_only_path() {
     }
 }
 
-fn two_bit_replay<B: BV>() {
+fn two_bit_fixture<B: BV>() -> (SamplePath<B>, SharedState<'static, B>, Sample, crate::smt::Checkpoint<B>) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B>::new(&context);
@@ -847,6 +847,11 @@ fn two_bit_replay<B: BV>() {
     let point = crate::smt::checkpoint(&mut solver);
     drop(solver);
     drop(context);
+    (path, shared, parent, point)
+}
+
+fn two_bit_replay<B: BV>() {
+    let (path, shared, parent, point) = two_bit_fixture::<B>();
     let mut config = Config::new();
     config.solver_options.memory.cache_jobs = 0;
     let mut managed = crate::smt::ManagedContext::new(config);
@@ -878,6 +883,49 @@ fn mutation_每次轮换后重建历史与异宽守卫() {
     two_bit_replay::<B129>();
     guarded_replay::<B64>();
     guarded_replay::<B129>();
+}
+
+#[test]
+fn mutation_run_scopes_热求解器生成两解后轮换仍保持耗尽() {
+    use crate::smt::{ManagedContext, ScopeAction};
+    fn check<B: BV>() {
+        let (path, shared, parent, point) = two_bit_fixture::<B>();
+        let mut config = Config::new();
+        config.solver_options.memory.cache_jobs = 2;
+        let mut managed = ManagedContext::new(config);
+        let mut history = mutation::MutationHistory::default();
+        let mut values = Vec::new();
+        let mut rounds = 0;
+        let result = managed.run_scopes(|ctx, budget| {
+            rounds += 1;
+            assert!(rounds <= 2);
+            let mut solver = Solver::from_checkpoint(ctx, point.clone());
+            let mut mutator = mutation::PathMutator::from_history(&path, &solver, &[], std::mem::take(&mut history));
+            loop {
+                let outcome =
+                    mutator.generate_with_reason(&path, &mut solver, &shared, &parent, "", false, &mut || 1).unwrap();
+                let recycle = budget.record_job();
+                match outcome {
+                    mutation::MutationOutcome::Mutated(changed) => {
+                        assert_eq!(rounds, 1);
+                        values.push(changed.sample.pre_registers["x"].clone());
+                    }
+                    mutation::MutationOutcome::Exhausted(reason) => {
+                        assert_eq!(rounds, 2);
+                        return ScopeAction::Done(reason);
+                    }
+                }
+                if recycle {
+                    history = mutator.into_history();
+                    return ScopeAction::Recycle;
+                }
+            }
+        });
+        assert_eq!(result, Some(mutation::ExhaustionReason::HistoryExhausted));
+        assert_eq!(values, [json!({"bits":"01"}), json!({"bits":"10"})]);
+    }
+    check::<B64>();
+    check::<crate::bitvector::b129::B129>();
 }
 
 fn guarded_replay<B: BV>() {

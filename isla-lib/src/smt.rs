@@ -339,7 +339,7 @@ pub use tactic::{Tactic, Z3Backend};
 mod dedup;
 mod deferred_assertions;
 mod managed;
-pub use managed::ManagedContext;
+pub use managed::{ManagedContext, ScopeAction, ScopeBudget};
 pub(crate) mod memory_reclaim;
 pub(crate) use deferred_assertions::DeferredArmAssertions;
 #[cfg(test)]

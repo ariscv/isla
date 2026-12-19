@@ -1,8 +1,38 @@
 //! 线程内按任务轮换上下文。回调只能带出与本次求解生命周期无关的结果。
 use super::{memory_reclaim, Checkpoint, Config, Context, Solver};
 use crate::bitvector::BV;
+use crate::executor::program_control;
 use std::cell::Cell;
 use std::rc::Rc;
+
+/// 回调结束时，所有借用本轮上下文的对象均已释放。
+pub enum ScopeAction<R> {
+    Done(R),
+    Recycle,
+}
+
+pub struct ScopeBudget<'ctx> {
+    context: &'ctx Context,
+    jobs: &'ctx mut usize,
+}
+
+impl ScopeBudget<'_> {
+    /// 在热求解器仍存活时记入一项任务。返回真时应结束本轮并请求轮换。
+    #[must_use]
+    pub fn record_job(&mut self) -> bool {
+        *self.jobs += 1;
+        self.should_recycle()
+    }
+
+    /// 仅采样，不消耗任务配额。本轮峰值不会因释放部分求解器而下降。
+    #[must_use]
+    pub fn should_recycle(&mut self) -> bool {
+        let peak = self.context.peak_bytes.as_ref().unwrap();
+        peak.set(peak.get().max(memory_reclaim::estimated_bytes()));
+        let memory = self.context.config.solver_options.memory;
+        memory.under_pressure(peak.get()) || *self.jobs >= memory.cache_jobs.max(1)
+    }
+}
 
 pub struct ManagedContext {
     config: Rc<Config>,
@@ -21,6 +51,26 @@ impl ManagedContext {
         context
     }
 
+    /// 每轮在独立的词法作用域内复用求解器。轮换、正常返回或异常展开时均释放上下文。
+    /// 若开始或轮换前已收到停止请求，直接返回 None，不再进入回调。
+    pub fn run_scopes<R>(
+        &mut self,
+        mut run: impl for<'ctx> FnMut(&'ctx Context, &mut ScopeBudget<'_>) -> ScopeAction<R>,
+    ) -> Option<R> {
+        // 接管单次任务留下的上下文和已用配额，异常展开时也不会留在管理器中。
+        let mut cached = self.context.take();
+        let mut jobs = std::mem::take(&mut self.jobs);
+        while program_control::reason().is_none() && !program_control::stopping() {
+            let context = cached.take().unwrap_or_else(|| Self::fresh(&self.config));
+            let mut budget = ScopeBudget { context: &context, jobs: &mut jobs };
+            match run(&context, &mut budget) {
+                ScopeAction::Done(result) => return Some(result),
+                ScopeAction::Recycle => jobs = 0,
+            }
+        }
+        None
+    }
+
     pub fn with_context<R>(&mut self, run: impl for<'ctx> FnOnce(&'ctx Context) -> R) -> R {
         // 先建立任务守卫，回调的求解器和模型均先于守卫析构。
         struct Job<'a>(&'a mut ManagedContext);
@@ -28,15 +78,8 @@ impl ManagedContext {
             fn drop(&mut self) {
                 let managed = &mut self.0;
                 let context = managed.context.as_ref().unwrap();
-                let peak = context.peak_bytes.as_ref().unwrap();
-                peak.set(peak.get().max(memory_reclaim::estimated_bytes()));
-                managed.jobs += 1;
-                let memory = managed.config.solver_options.memory;
-                if memory.under_pressure(peak.get())
-                    || managed.jobs >= memory.cache_jobs.max(1)
-                    || std::thread::panicking()
-                    || crate::executor::program_control::reason().is_some()
-                {
+                let mut budget = ScopeBudget { context, jobs: &mut managed.jobs };
+                if budget.record_job() || std::thread::panicking() || program_control::reason().is_some() {
                     managed.context = None;
                     managed.jobs = 0;
                 }
@@ -80,6 +123,76 @@ mod tests {
         config.solver_options.memory.budget_mb = 256;
         config.solver_options.memory.cache_jobs = jobs;
         ManagedContext::new(config)
+    }
+
+    #[test]
+    fn run_scopes_每轮独立计数且零上限每次轮换() {
+        for (limit, expected) in [(2, vec![2, 2, 1]), (0, vec![1, 1, 1, 1, 1])] {
+            let mut managed = session(limit);
+            let mut batches = Vec::new();
+            let mut jobs = 0;
+            let result = managed.run_scopes(|ctx, budget| {
+                assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (batches.len() + 1, batches.len()));
+                let solver = Solver::<B64>::new(ctx);
+                let start = jobs;
+                loop {
+                    assert!(!budget.should_recycle());
+                    jobs += 1;
+                    let rotate = budget.record_job();
+                    if rotate || jobs == 5 {
+                        batches.push(jobs - start);
+                        drop(solver);
+                        return if jobs == 5 { ScopeAction::Done(jobs) } else { ScopeAction::Recycle };
+                    }
+                }
+            });
+            assert_eq!(result, Some(5));
+            assert_eq!(batches, expected);
+            assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (expected.len(), expected.len()));
+        }
+    }
+
+    #[test]
+    fn run_scopes_热求解器水位达到预算后保留峰值() {
+        let mut managed = session(10);
+        let limit = 256 * 1024 * 1024;
+        let mut round = 0;
+        let result = managed.run_scopes(|ctx, budget| {
+            round += 1;
+            assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (round, round - 1));
+            assert!(!budget.should_recycle());
+            if round == 3 {
+                return ScopeAction::Done(17);
+            }
+            let solver = Solver::<B64>::new(ctx);
+            TEST_ESTIMATED_BYTES.set(Some(limit - 1));
+            assert!(!budget.record_job());
+            TEST_ESTIMATED_BYTES.set(Some(limit));
+            assert!(if round == 1 { budget.record_job() } else { budget.should_recycle() });
+            TEST_ESTIMATED_BYTES.set(Some(0));
+            assert!(budget.should_recycle());
+            drop(solver);
+            ScopeAction::Recycle
+        });
+        assert_eq!(result, Some(17));
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (3, 3));
+    }
+
+    #[test]
+    fn run_scopes_异常展开后可再次使用() {
+        let mut managed = session(10);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            managed.run_scopes::<()>(|ctx, budget| {
+                let solver = Solver::<B64>::new(ctx);
+                assert!(!budget.record_job());
+                assert!(std::ptr::eq(ctx, solver.context()));
+                panic!("批处理异常");
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (1, 1));
+        assert_eq!(managed.run_scopes(|_, _| ScopeAction::Done(23)), Some(23));
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (2, 2));
     }
 
     #[test]
