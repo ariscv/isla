@@ -21,6 +21,7 @@ use isla_lib::{
         samples::{fast::FastFacts, mutation::ExhaustionReason, Sample},
     },
     ir::SharedState,
+    log,
     smt::{Config, Context, ManagedContext, ScopeAction, ScopeBudget},
 };
 use rand::RngCore;
@@ -1189,6 +1190,10 @@ impl Drop for Reservation {
 struct Preparation {
     duplicates: usize,
     exhausted: usize,
+    deferred_smt: usize,
+    shadow_unknown: usize,
+    shadow_uninstallable: usize,
+    live_certify_rejected: usize,
     mutate: Stage,
     fast_seconds: f64,
     certify: Stage,
@@ -2554,7 +2559,17 @@ pub(super) fn run<B: BV>(
                                 let started = Instant::now();
                                 let judged = classify(&candidate, true);
                                 preparation.certify.record(started.elapsed());
-                                let Ok(Some(row)) = judged else { continue };
+                                let Ok(Some(row)) = judged else {
+                                    preparation.live_certify_rejected += 1;
+                                    isla_lib::log!(
+                                        isla_lib::log::SYM_EXEC,
+                                        &format!(
+                                            "fuzz discard: live_certify_rejected clause={} sig={}",
+                                            identity.clause_id, identity.path_signature
+                                        )
+                                    );
+                                    continue;
+                                };
                                 candidate = serde_json::from_value(row["sample"].clone()).unwrap();
                                 super::classifier::record_live_proof(&mut candidate, true);
                                 Some(row)
@@ -2563,6 +2578,14 @@ pub(super) fn run<B: BV>(
                             };
                             // 只有完整可安装的窗口才参与去重、调度和反馈。
                             if isa.unwrap().generate_case(&candidate).is_err() {
+                                preparation.shadow_uninstallable += 1;
+                                isla_lib::log!(
+                                    isla_lib::log::SYM_EXEC,
+                                    &format!(
+                                        "fuzz discard: shadow_uninstallable clause={} sig={}",
+                                        identity.clause_id, identity.path_signature
+                                    )
+                                );
                                 continue;
                             }
                             if schedule.claim_candidate(&candidate, identity.path_signature) {
@@ -2576,6 +2599,14 @@ pub(super) fn run<B: BV>(
                         }
                         if synth_unknown {
                             // UNKNOWN 为暂时性求解未决，不计入确定耗尽或重复。
+                            preparation.shadow_unknown += 1;
+                            isla_lib::log!(
+                                isla_lib::log::SYM_EXEC,
+                                &format!(
+                                    "fuzz discard: shadow_unknown clause={} sig={}",
+                                    identity.clause_id, identity.path_signature
+                                )
+                            );
                             continue;
                         }
                         let Some((mut candidate, spec, rematerialized, window, proof)) = claimed else {
@@ -2990,7 +3021,17 @@ pub(super) fn run<B: BV>(
                                                 stopped = true;
                                                 return true;
                                             }
-                                            Attempt::Deferred => break,
+                                            Attempt::Deferred => {
+                                                preparation.deferred_smt += 1;
+                                                isla_lib::log!(
+                                                    isla_lib::log::SYM_EXEC,
+                                                    &format!(
+                                                        "fuzz discard: deferred_smt(path_jump) clause={} sig={}",
+                                                        resident.clause_id, resident.signature
+                                                    )
+                                                );
+                                                break;
+                                            }
                                             Attempt::ProvenExhausted(()) => {
                                                 let mut state = schedule.state.lock().unwrap();
                                                 match *step {
@@ -3142,7 +3183,17 @@ pub(super) fn run<B: BV>(
                                 preparation.mutate.record(generate_started.elapsed());
                                 match candidate {
                                     Attempt::Stopped => break 'produce,
-                                    Attempt::Deferred => continue,
+                                    Attempt::Deferred => {
+                                        preparation.deferred_smt += 1;
+                                        isla_lib::log!(
+                                            isla_lib::log::SYM_EXEC,
+                                            &format!(
+                                                "fuzz discard: deferred_smt(fallback_within) clause={} sig={}",
+                                                resident.clause_id, resident.signature
+                                            )
+                                        );
+                                        continue;
+                                    }
                                     _ => (),
                                 }
                                 let exhausted = matches!(candidate, Attempt::ProvenExhausted(_));
@@ -3222,7 +3273,14 @@ pub(super) fn run<B: BV>(
                             preparation.mutate.record(generate_started.elapsed());
                             let candidate = match attempt {
                                 Attempt::Stopped => break 'produce,
-                                Attempt::Deferred => continue,
+                                Attempt::Deferred => {
+                                    preparation.deferred_smt += 1;
+                                    isla_lib::log!(
+                                        isla_lib::log::SYM_EXEC,
+                                        &format!("fuzz discard: deferred_smt(mutation) clause={} sig={}", key.0, key.1)
+                                    );
+                                    continue;
+                                }
                                 Attempt::Generated(generated) => Ok(generated),
                                 Attempt::ProvenExhausted(reason) => Err(reason),
                             };
@@ -3469,6 +3527,10 @@ pub(super) fn run<B: BV>(
                 Ok(local) => {
                     preparation.duplicates += local.duplicates;
                     preparation.exhausted += local.exhausted;
+                    preparation.deferred_smt += local.deferred_smt;
+                    preparation.shadow_unknown += local.shadow_unknown;
+                    preparation.shadow_uninstallable += local.shadow_uninstallable;
+                    preparation.live_certify_rejected += local.live_certify_rejected;
                     preparation.mutate.merge(local.mutate);
                     preparation.fast_seconds += local.fast_seconds;
                     preparation.certify.merge(local.certify);
@@ -3531,6 +3593,8 @@ pub(super) fn run<B: BV>(
         "fast_seconds":preparation.fast_seconds,"hardware_seconds":hardware_seconds,
         "certify_seconds":preparation.certify.total.as_secs_f64(),"solver_attempts":preparation.mutate.count,
         "duplicate_candidates":preparation.duplicates,"exhausted_requests":preparation.exhausted,
+        "deferred_smt":preparation.deferred_smt,"shadow_unknown":preparation.shadow_unknown,
+        "shadow_uninstallable":preparation.shadow_uninstallable,"live_certify_rejected":preparation.live_certify_rejected,
         "certified":writer.certified,"corpus_added":state.admitted,"hardware_only_corpus_added":state.hw_only_admitted,
         "completed_samples":state.progress.completed,
         "stalled":state.progress.stalled,"consecutive_invalid":state.progress.consecutive_invalid,

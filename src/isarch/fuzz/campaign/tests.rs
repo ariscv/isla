@@ -281,6 +281,10 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     let timing = execute();
     assert_eq!(timing["stop_reason"], "candidates-exhausted");
     assert_eq!(timing["exhausted_requests"], 1);
+    assert_eq!(timing["deferred_smt"], 0);
+    assert_eq!(timing["shadow_unknown"], 0);
+    assert_eq!(timing["shadow_uninstallable"], 0);
+    assert_eq!(timing["live_certify_rejected"], 0);
     assert_eq!(timing["cancelled"], false);
 
     let mut control = isla_lib::executor::program_control::ProgramControl::install();
