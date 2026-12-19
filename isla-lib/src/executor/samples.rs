@@ -172,11 +172,41 @@ pub struct ExpectedStateChecks {
 pub struct ShadowSpec {
     pub topology: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_prefix: Vec<Vec<u8>>,
+    #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
+    pub main_certified: bool,
+    #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
+    pub live_prefix_certified: bool,
+    #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
+    pub actual_certified: bool,
+    #[serde(default, deserialize_with = "discard_certificate", skip_serializing_if = "std::ops::Not::not")]
+    pub installed: bool,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prelude: Vec<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallthrough: Vec<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub untaken_target: Vec<Vec<u8>>,
+}
+
+// 认证只在当前进程内有效。兼容带自报状态的旧文件，但不恢复其结论。
+fn discard_certificate<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(input)?;
+    Ok(false)
+}
+
+impl ShadowSpec {
+    pub fn is_live_prefix(&self) -> bool {
+        !self.live_prefix.is_empty()
+    }
+    pub fn live_prefix_is_certified(&self) -> bool {
+        self.is_live_prefix()
+            && self.main_certified
+            && self.live_prefix_certified
+            && self.actual_certified
+            && self.installed
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -247,7 +277,7 @@ fn conjunction(parts: impl IntoIterator<Item = Exp<Sym>>) -> Exp<Sym> {
     combine(&mut parts.into_iter().collect::<Vec<_>>()).eval()
 }
 
-fn equal<B: BV>(
+pub fn equal<B: BV>(
     left: &Val<B>,
     right: &Value,
     shared: &SharedState<B>,

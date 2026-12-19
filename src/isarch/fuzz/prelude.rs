@@ -11,18 +11,20 @@ pub fn attach_serialization_prelude(sample: &mut Sample, isa: &dyn Isa, rng: &mu
         return;
     }
     let chosen = choices[(rng.next_u64() as usize) % choices.len()].clone();
+    let sequence = vec![chosen];
     match &mut sample.shadow {
         Some(spec) => {
-            if spec.prelude.is_empty() {
-                spec.prelude.push(chosen);
+            if spec.prelude.is_empty() && !spec.is_live_prefix() {
+                spec.prelude = sequence;
             }
         }
         None => {
             sample.shadow = Some(ShadowSpec {
                 topology: "prelude_barrier".to_owned(),
-                prelude: vec![chosen],
+                prelude: sequence,
                 fallthrough: Vec::new(),
                 untaken_target: Vec::new(),
+                ..Default::default()
             });
         }
     }

@@ -6,8 +6,8 @@ use super::{
     generation::Job,
     mutator::{solve_attempt, Attempt},
     random_stream,
-    shadow::{FlushSlots, ShadowCatalog},
-    Mode, Options, ReplayScheduler, Scheduler,
+    shadow::ShadowCatalog,
+    FlushSlots, Mode, Options, ReplayScheduler, Scheduler,
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
 use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
@@ -90,6 +90,43 @@ const SHADOW_EXHAUST_LIMIT: usize = 16;
 #[allow(dead_code)]
 const HW_MUTATION_DUPLICATE_LIMIT: usize = 32;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ShadowSlots {
+    Unreplayable,
+    LivePrefixOnly,
+    FlushSlots(FlushSlots),
+}
+
+impl ShadowSlots {
+    pub(super) fn inspect(sample: &Sample, isa: Option<&dyn crate::isarch::isa::Isa>) -> Self {
+        let Some(isa) = isa else { return Self::Unreplayable };
+        if is_hardware_only_sample(sample) {
+            return Self::Unreplayable;
+        }
+        let Ok(case) = isa.generate_case(sample) else { return Self::Unreplayable };
+        if cfg!(feature = "fuzz-shadow") {
+            let (fallthrough, untaken_target, is_sync_trap) = isa.flush_slots_for_case(&case);
+            if fallthrough || untaken_target {
+                return Self::FlushSlots(FlushSlots { fallthrough, untaken_target, is_sync_trap });
+            }
+        }
+        if cfg!(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))
+            && isa.live_prefix_pc(sample).is_some()
+            && sample.shadow.as_ref().is_none_or(|spec| spec.prelude.is_empty())
+        {
+            Self::LivePrefixOnly
+        } else {
+            Self::Unreplayable
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShadowAttempt {
+    Dead(FlushSlots),
+    Live,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum MutationOperator {
     Smt,
@@ -112,13 +149,16 @@ struct CorpusEntry {
     sample: Sample,
     input_id: String,
     origin: &'static str,
-    flush_slots: Option<FlushSlots>,
+    slots: ShadowSlots,
     smt_parent_eligible: bool,
     born_from_near: bool,
     last_jump_near: bool,
     stale_near_streak: usize,
     seed_direct_sent: bool,
     shadow_failures: usize,
+    live_failures: usize,
+    live_available: bool,
+    live_credit: usize,
     #[allow(dead_code)]
     hw_mut_failures: BTreeMap<MutationOperator, usize>,
     selections: usize,
@@ -138,24 +178,67 @@ pub(super) fn is_hardware_only_sample(sample: &Sample) -> bool {
 }
 
 impl CorpusEntry {
+    fn configure_shadow(&mut self, dead_enabled: bool, limit: usize, isa: Option<&dyn crate::isarch::isa::Isa>) {
+        if !dead_enabled && matches!(self.slots, ShadowSlots::FlushSlots(_)) {
+            self.slots = ShadowSlots::LivePrefixOnly;
+        }
+        self.live_available = limit > 0
+            && isa.is_some_and(|isa| isa.live_prefix_pc(&self.sample).is_some())
+            && self.sample.shadow.as_ref().is_none_or(|spec| {
+                spec.prelude.is_empty()
+                    && (!spec.is_live_prefix()
+                        || spec.live_prefix_is_certified() && self.live_credit > 0 && spec.live_prefix.len() < limit)
+            });
+    }
+
+    fn shadow_choices(&self) -> (bool, bool) {
+        if !self.smt_parent_eligible || matches!(self.slots, ShadowSlots::Unreplayable) {
+            return (false, false);
+        }
+        (
+            matches!(self.slots, ShadowSlots::FlushSlots(_)) && self.shadow_failures < SHADOW_EXHAUST_LIMIT,
+            self.live_available && self.live_failures < SHADOW_EXHAUST_LIMIT,
+        )
+    }
+
+    fn choose_shadow(&self, rng: &mut impl RngCore) -> ShadowAttempt {
+        match (self.slots, self.shadow_choices()) {
+            (ShadowSlots::FlushSlots(slots), (true, live)) if !live || rng.next_u64() % 2 == 0 => {
+                ShadowAttempt::Dead(slots)
+            }
+            (_, (_, true)) => ShadowAttempt::Live,
+            _ => panic!("没有可用阴影算子"),
+        }
+    }
+
+    fn failures(&mut self, attempt: ShadowAttempt) -> &mut usize {
+        match attempt {
+            ShadowAttempt::Dead(_) => &mut self.shadow_failures,
+            ShadowAttempt::Live => &mut self.live_failures,
+        }
+    }
+
     fn new(
         sample: Sample,
         input_id: String,
         origin: &'static str,
-        flush_slots: Option<FlushSlots>,
+        slots: ShadowSlots,
         smt_parent_eligible: bool,
     ) -> Self {
         Self {
             sample,
             input_id,
             origin,
-            flush_slots,
+            slots,
             smt_parent_eligible,
             born_from_near: false,
             last_jump_near: false,
             stale_near_streak: 0,
             seed_direct_sent: false,
             shadow_failures: 0,
+            live_failures: 0,
+            live_available: false,
+            live_credit: 0,
             hw_mut_failures: BTreeMap::new(),
             selections: 0,
             children_executed: 0,
@@ -372,6 +455,8 @@ struct Schedule {
     /// 硬件专用归档语料（hardware-only-corpus.jsonl）的接纳计数（不进入正式恢复）。
     hw_only_admitted: usize,
     shadow_enabled: bool,
+    dead_enabled: bool,
+    live_limit: usize,
     #[cfg(feature = "fuzz-drvfuzz")]
     drvfuzz_mode: super::drvfuzz::DrvFuzzMode,
     #[cfg(feature = "fuzz-drvfuzz")]
@@ -436,6 +521,8 @@ impl Schedule {
             admitted: 0,
             hw_only_admitted: 0,
             shadow_enabled: false,
+            dead_enabled: false,
+            live_limit: 0,
             #[cfg(feature = "fuzz-drvfuzz")]
             drvfuzz_mode: super::drvfuzz::DrvFuzzMode::Off,
             #[cfg(feature = "fuzz-drvfuzz")]
@@ -534,9 +621,14 @@ impl Schedule {
             .unwrap_or_else(|| vec![class_idx])
     }
 
-    fn select_path_jump_entry(&self, parent: usize, feedback_none: bool) -> Option<usize> {
-        let candidates =
-            (0..self.entries[parent].len()).filter(|&entry| self.entries[parent][entry].smt_parent_eligible);
+    fn select_path_jump_entry(&self, parent: usize, feedback_none: bool, dag_available: bool) -> Option<usize> {
+        let candidates = (0..self.entries[parent].len()).filter(|&entry| {
+            let key = (parent, entry, parent, MutationOperator::Smt);
+            self.entries[parent][entry].smt_parent_eligible
+                && (dag_available
+                    || self.shadow_eligible(parent, entry, self.shadow_enabled)
+                    || !self.exhausted.contains(&key) && !self.generating.contains(&key))
+        });
         if self.feedback.mode.is_vector() {
             let w = self.feedback.dim_weights();
             candidates.min_by(|&a, &b| {
@@ -679,7 +771,7 @@ impl Schedule {
                         && !drvfuzz_only
                         && !divefuzz_only
                         && self.shadow_enabled
-                        && self.entries[index].iter().any(|e| e.flush_slots.is_some())
+                        && self.entries[index].iter().any(|e| e.shadow_choices() != (false, false))
                     {
                         2.5
                     } else {
@@ -722,10 +814,7 @@ impl Schedule {
     }
 
     fn shadow_eligible(&self, parent: usize, entry: usize, shadow_enabled: bool) -> bool {
-        shadow_enabled
-            && self.entries[parent][entry].smt_parent_eligible
-            && self.entries[parent][entry].flush_slots.is_some()
-            && self.entries[parent][entry].shadow_failures < SHADOW_EXHAUST_LIMIT
+        shadow_enabled && self.entries[parent][entry].shadow_choices() != (false, false)
     }
 
     fn select_parent_entry(
@@ -1025,7 +1114,7 @@ enum Scheduled {
     },
     Shadow {
         job: Job,
-        slots: FlushSlots,
+        slots: ShadowAttempt,
         novelty_credit: usize,
         parent_entry: (usize, usize),
         identity: ClassIdentity,
@@ -1135,7 +1224,16 @@ fn consume(
                         match (hardware.as_mut(), &submission.input.judged, submission.input.hardware_only) {
                             (Some(hardware), Some(row), false) => {
                                 assert!(submission.input.certificate.is_some(), "正式 SMT 样本上硬件前必须认证");
-                                let sample = serde_json::from_value(row["sample"].clone()).unwrap();
+                                let mut sample: Sample = serde_json::from_value(row["sample"].clone()).unwrap();
+                                if sample.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                                    assert!(submission
+                                        .input
+                                        .sample
+                                        .shadow
+                                        .as_ref()
+                                        .is_some_and(|s| s.live_prefix_is_certified()));
+                                    sample.shadow.clone_from(&submission.input.sample.shadow);
+                                }
                                 let started = Instant::now();
                                 if hardware.submit_one(index, sample) {
                                     busy_since.get_or_insert(started);
@@ -1318,7 +1416,40 @@ pub(super) fn run<B: BV>(
     } else {
         ShadowCatalog::empty()
     };
-    let shadow_enabled = want_shadow && shadow_catalog.has_candidates();
+    #[cfg(feature = "fuzz-ablation")]
+    let shadow_growth = {
+        let mut g = options
+            .difftest
+            .as_ref()
+            .map(|d| super::shadow::ShadowGrowthConfig::from_harness(&d.platform.config().harness))
+            .unwrap_or_default();
+        if !options.ablation.auto_grow {
+            g = g.frozen_initial();
+        }
+        g
+    };
+    #[cfg(not(feature = "fuzz-ablation"))]
+    let shadow_growth = options
+        .difftest
+        .as_ref()
+        .map(|d| super::shadow::ShadowGrowthConfig::from_harness(&d.platform.config().harness))
+        .unwrap_or_default();
+
+    #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+    let live_limit = {
+        #[cfg(feature = "fuzz-ablation")]
+        let enabled = options.ablation.prelude_enabled;
+        #[cfg(not(feature = "fuzz-ablation"))]
+        let enabled = true;
+        if enabled && !shadow_catalog.live_candidates.is_empty() {
+            shadow_growth.max_live_prefix_len
+        } else {
+            0
+        }
+    };
+    #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
+    let live_limit = 0;
+    let shadow_enabled = want_shadow && (shadow_catalog.has_candidates() || live_limit > 0);
 
     let mut supported = options.difftest.as_ref().map_or_else(Vec::new, Selection::supported_feedback);
     if isa.is_some() {
@@ -1348,6 +1479,12 @@ pub(super) fn run<B: BV>(
     }
     state.init_dag(&dag_catalog, directory);
     state.shadow_enabled = shadow_enabled;
+    let dead_enabled = shadow_catalog.has_candidates();
+    state.dead_enabled = dead_enabled;
+    state.live_limit = live_limit;
+    for entry in state.entries.iter_mut().flatten() {
+        entry.configure_shadow(dead_enabled, live_limit, replay_isa);
+    }
     let next_id = usize::try_from(super::report::next_sample_id(&options.output, &difftest_path, corpus, history_max))
         .expect("样本编号超出平台范围");
     let initial_coverage = state.feedback.snapshot();
@@ -1481,24 +1618,6 @@ pub(super) fn run<B: BV>(
         let dag_catalog = &dag_catalog;
         let targets_by_path = &targets_by_path;
         let paths_by_key = &paths_by_key;
-        #[cfg(feature = "fuzz-ablation")]
-        let shadow_growth = {
-            let mut g = options
-                .difftest
-                .as_ref()
-                .map(|d| super::shadow::ShadowGrowthConfig::from_harness(&d.platform.config().harness))
-                .unwrap_or_default();
-            if !options.ablation.auto_grow {
-                g = g.frozen_initial();
-            }
-            g
-        };
-        #[cfg(not(feature = "fuzz-ablation"))]
-        let shadow_growth = options
-            .difftest
-            .as_ref()
-            .map(|d| super::shadow::ShadowGrowthConfig::from_harness(&d.platform.config().harness))
-            .unwrap_or_default();
         let shadow_catalog = &shadow_catalog;
         let selection = &selection;
         let schedule = &schedule;
@@ -1619,7 +1738,10 @@ pub(super) fn run<B: BV>(
                                 let feedback_none = selection == &FeedbackSelection::None && !external_only;
                                 if path_jump_active {
                                     for &parent in &order {
-                                        let Some(entry) = state.select_path_jump_entry(parent, feedback_none) else {
+                                        let dag_avail = dag_catalog.has_unexhausted_paths(&state.path_exhausted);
+                                        let Some(entry) =
+                                            state.select_path_jump_entry(parent, feedback_none, dag_avail)
+                                        else {
                                             continue;
                                         };
                                         let base = state.classes[parent].clone();
@@ -1632,7 +1754,6 @@ pub(super) fn run<B: BV>(
                                                     parent,
                                                     MutationOperator::Smt,
                                                 ));
-                                        let dag_avail = dag_catalog.has_unexhausted_paths(&state.path_exhausted);
                                         let has_path_move = dag_avail || within_avail;
                                         if !can_shadow && !has_path_move {
                                             continue;
@@ -1644,10 +1765,13 @@ pub(super) fn run<B: BV>(
                                         if pick_shadow {
                                             let item = &mut state.entries[parent][entry];
                                             item.selections += 1;
-                                            let slots = item.flush_slots.expect("可调度阴影算子必须具备冲刷槽位");
-                                            let novelty_credit = item.children_novel_buckets
-                                                + item.children_new_disagreements
-                                                + usize::from(item.sample.shadow.is_some());
+                                            let slots = item.choose_shadow(&mut rng);
+                                            let novelty_credit = match slots {
+                                                ShadowAttempt::Live => item.live_credit,
+                                                ShadowAttempt::Dead(_) => {
+                                                    item.children_novel_buckets + item.children_new_disagreements
+                                                }
+                                            };
                                             let sample = &item.sample;
                                             let record = json!({"sample_id":attempt,"operator":"S","form":"shadow_within_class",
                                                 "parent_sample_id":sample.sample_id,"parent_clause_id":base.clause_id,
@@ -1981,7 +2105,7 @@ pub(super) fn run<B: BV>(
                                                         arm == super::mab::MutationArm::Shadow
                                                     } else {
                                                         let entry_ref = &state.entries[parent][entry];
-                                                        let shadow_boosted = entry_ref.sample.shadow.is_some()
+                                                        let shadow_boosted = entry_ref.live_credit > 0
                                                             || entry_ref.children_novel_buckets > 0
                                                             || entry_ref.children_new_disagreements > 0;
                                                         can_shadow
@@ -1996,7 +2120,7 @@ pub(super) fn run<B: BV>(
                                                 #[cfg(not(feature = "fuzz-mab"))]
                                                 {
                                                     let entry_ref = &state.entries[parent][entry];
-                                                    let shadow_boosted = entry_ref.sample.shadow.is_some()
+                                                    let shadow_boosted = entry_ref.live_credit > 0
                                                         || entry_ref.children_novel_buckets > 0
                                                         || entry_ref.children_new_disagreements > 0;
                                                     can_shadow
@@ -2021,10 +2145,14 @@ pub(super) fn run<B: BV>(
                                                 });
                                                 let item = &mut state.entries[parent][entry];
                                                 item.selections += 1;
-                                                let slots = item.flush_slots.expect("可调度阴影算子必须具备冲刷槽位");
-                                                let novelty_credit = vec_credit.unwrap_or(item.children_novel_buckets)
-                                                    + item.children_new_disagreements
-                                                    + usize::from(item.sample.shadow.is_some());
+                                                let slots = item.choose_shadow(&mut rng);
+                                                let novelty_credit = match slots {
+                                                    ShadowAttempt::Live => item.live_credit,
+                                                    ShadowAttempt::Dead(_) => {
+                                                        vec_credit.unwrap_or(item.children_novel_buckets)
+                                                            + item.children_new_disagreements
+                                                    }
+                                                };
                                                 let sample = &item.sample;
                                                 #[allow(unused_mut)]
                                                 let mut record = json!({"sample_id":attempt,"operator":"S","form":"shadow_within_class",
@@ -2183,57 +2311,70 @@ pub(super) fn run<B: BV>(
                         let mut synth_unknown = false;
                         let mut synth_cancelled = false;
                         for _ in 0..4 {
-                            #[cfg(feature = "fuzz-ablation")]
-                            let synthesized = match options.ablation.shadow_mode {
-                                super::options::ShadowMode::Native => shadow_catalog.synthesize_or_grow(
-                                    &job.parent,
-                                    slots,
-                                    novelty_credit,
-                                    shadow_growth,
-                                    isa.expect("Shadow 需要 ISA 能力实现"),
-                                    &mut job.rng,
-                                    paths,
-                                    &mut context,
-                                ),
-                                super::options::ShadowMode::Random => shadow_catalog.synthesize_random(
-                                    &job.parent,
-                                    slots,
-                                    novelty_credit,
-                                    shadow_growth,
-                                    isa.expect("Shadow 需要 ISA 能力实现"),
-                                    &mut job.rng,
-                                    paths,
-                                    &mut context,
-                                ),
+                            let synthesized = match slots {
+                                ShadowAttempt::Live => {
+                                    #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+                                    {
+                                        shadow_catalog.synthesize_live_prefix(
+                                            &job.parent,
+                                            novelty_credit,
+                                            shadow_growth,
+                                            isa.unwrap(),
+                                            &mut job.rng,
+                                            paths,
+                                            &mut context,
+                                        )
+                                    }
+                                    #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
+                                    {
+                                        unreachable!("未启用活前导")
+                                    }
+                                }
+                                ShadowAttempt::Dead(slots) => {
+                                    #[cfg(feature = "fuzz-ablation")]
+                                    let synthesized = match options.ablation.shadow_mode {
+                                        super::options::ShadowMode::Native => shadow_catalog.synthesize_or_grow(
+                                            &job.parent,
+                                            slots,
+                                            novelty_credit,
+                                            shadow_growth,
+                                            isa.expect("Shadow 需要 ISA 能力实现"),
+                                            &mut job.rng,
+                                            paths,
+                                            &mut context,
+                                        ),
+                                        super::options::ShadowMode::Random => shadow_catalog.synthesize_random(
+                                            &job.parent,
+                                            slots,
+                                            novelty_credit,
+                                            shadow_growth,
+                                            isa.expect("Shadow 需要 ISA 能力实现"),
+                                            &mut job.rng,
+                                            paths,
+                                            &mut context,
+                                        ),
+                                    };
+                                    #[cfg(not(feature = "fuzz-ablation"))]
+                                    let synthesized = shadow_catalog.synthesize_or_grow(
+                                        &job.parent,
+                                        slots,
+                                        novelty_credit,
+                                        shadow_growth,
+                                        isa.expect("Shadow 需要 ISA 能力实现"),
+                                        &mut job.rng,
+                                        paths,
+                                        &mut context,
+                                    );
+                                    synthesized
+                                }
                             };
-                            #[cfg(not(feature = "fuzz-ablation"))]
-                            let synthesized = shadow_catalog.synthesize_or_grow(
-                                &job.parent,
-                                slots,
-                                novelty_credit,
-                                shadow_growth,
-                                isa.expect("Shadow 需要 ISA 能力实现"),
-                                &mut job.rng,
-                                paths,
-                                &mut context,
-                            );
-                            match synthesized {
+                            let (mut candidate, spec, rematerialized, window) = match synthesized {
                                 super::shadow::ShadowSynthesizeOutcome::Synthesized(
-                                    mut candidate,
+                                    candidate,
                                     spec,
                                     rematerialized,
                                     window,
-                                ) => {
-                                    candidate.shadow = Some(spec.clone());
-                                    // 只有完整可安装的窗口才参与去重、调度和反馈。
-                                    if isa.unwrap().generate_case(&candidate).is_err() {
-                                        continue;
-                                    }
-                                    if schedule.claim_candidate(&candidate, identity.path_signature) {
-                                        claimed = Some((candidate, spec, rematerialized, window));
-                                        break;
-                                    }
-                                }
+                                ) => (candidate, spec, rematerialized, window),
                                 super::shadow::ShadowSynthesizeOutcome::NoCandidate => break,
                                 super::shadow::ShadowSynthesizeOutcome::Unknown => {
                                     synth_unknown = true;
@@ -2246,6 +2387,27 @@ pub(super) fn run<B: BV>(
                                 super::shadow::ShadowSynthesizeOutcome::SolverError(err) => {
                                     panic!("Shadow 求解执行失败：{err}");
                                 }
+                            };
+                            candidate.shadow = Some(spec.clone());
+                            // 活前导和改写主指令的候选都必须重新走完整认证。
+                            let proof = if matches!(slots, ShadowAttempt::Live) || rematerialized {
+                                let started = Instant::now();
+                                let judged = classify(&candidate, true);
+                                preparation.certify.record(started.elapsed());
+                                let Ok(Some(row)) = judged else { continue };
+                                candidate = serde_json::from_value(row["sample"].clone()).unwrap();
+                                super::classifier::record_live_proof(&mut candidate, true);
+                                Some(row)
+                            } else {
+                                None
+                            };
+                            // 只有完整可安装的窗口才参与去重、调度和反馈。
+                            if isa.unwrap().generate_case(&candidate).is_err() {
+                                continue;
+                            }
+                            if schedule.claim_candidate(&candidate, identity.path_signature) {
+                                claimed = Some((candidate, spec, rematerialized, window, proof));
+                                break;
                             }
                         }
                         preparation.mutate.record(generate_started.elapsed());
@@ -2256,12 +2418,12 @@ pub(super) fn run<B: BV>(
                             // UNKNOWN 为暂时性求解未决，不计入确定耗尽或重复。
                             continue;
                         }
-                        let Some((mut candidate, spec, rematerialized, window)) = claimed else {
+                        let Some((mut candidate, spec, rematerialized, window, proof)) = claimed else {
                             {
                                 let mut state = schedule.state.lock().unwrap();
                                 let (p_idx, e_idx) = parent_entry;
-                                state.entries[p_idx][e_idx].shadow_failures += 1;
-                                if state.entries[p_idx][e_idx].shadow_failures >= SHADOW_EXHAUST_LIMIT {
+                                *state.entries[p_idx][e_idx].failures(slots) += 1;
+                                if *state.entries[p_idx][e_idx].failures(slots) >= SHADOW_EXHAUST_LIMIT {
                                     let targets = state.targets_for_class(p_idx);
                                     state.rounds.active[p_idx] = control_classes.contains(&p_idx)
                                         || state.has_eligible(p_idx, &targets, quota, shadow_enabled, enabled_ops);
@@ -2273,16 +2435,9 @@ pub(super) fn run<B: BV>(
                         };
                         {
                             let mut state = schedule.state.lock().unwrap();
-                            state.entries[parent_entry.0][parent_entry.1].shadow_failures = 0;
+                            *state.entries[parent_entry.0][parent_entry.1].failures(slots) = 0;
                         }
-                        let (actual_identity, row) = if rematerialized {
-                            let certify_started = Instant::now();
-                            let judged = until_program_stop(classify(&candidate, true), "早陷入重求解认证失败");
-                            preparation.certify.record(certify_started.elapsed());
-                            let Some(Some(mut row)) = judged else {
-                                preparation.duplicates += 1;
-                                continue;
-                            };
+                        let (actual_identity, row) = if let Some(mut row) = proof {
                             let actual_identity = directory.identity(&options.scenario, &row);
                             let class_id = directory.classes.get(&actual_identity).map(|(id, _)| *id);
                             candidate.class_id = class_id;
@@ -2290,6 +2445,7 @@ pub(super) fn run<B: BV>(
                             super::io::canonical_coordinates(&mut row);
                             (actual_identity, row)
                         } else {
+                            assert!(!spec.is_live_prefix(), "活前导不能走死路径快速认证");
                             let class_id = directory.classes.get(&identity).map(|(id, _)| *id);
                             candidate.class_id = class_id;
                             let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
@@ -2308,7 +2464,10 @@ pub(super) fn run<B: BV>(
                             super::io::canonical_coordinates(&mut row);
                             (identity.clone(), row)
                         };
-                        job.record["changes"] = json!([{"shadow_topology": spec.topology, "window": window, "fallthrough": spec.fallthrough.len(), "untaken_target": spec.untaken_target.len(), "rematerialized_dst": rematerialized}]);
+                        job.record["main_certified"] = json!(true);
+                        job.record["live_prefix_certified"] = json!(spec.is_live_prefix());
+                        job.record["installed"] = json!(true);
+                        job.record["changes"] = json!([{"live_prefix":spec.live_prefix.len(),"shadow_topology": spec.topology, "window": window, "fallthrough": spec.fallthrough.len(), "untaken_target": spec.untaken_target.len(), "rematerialized_dst": rematerialized}]);
                         job.record["actual_identity"] = json!(&actual_identity);
                         job.record["actual_certified"] = json!(true);
                         let extraction_started = Instant::now();
@@ -3035,6 +3194,9 @@ pub(super) fn run<B: BV>(
                     } else {
                         None
                     };
+                    if certificate.is_some() {
+                        super::classifier::record_live_proof(&mut sample, replay_isa.is_some());
+                    }
                     if let Some(parent) = shadow_parent {
                         let identity = actual.as_ref().expect("路径变异必须命中目标类");
                         let inherited = super::path_jump::inherit_judged_shadow(
@@ -3079,7 +3241,7 @@ pub(super) fn run<B: BV>(
             };
             let mut managed = ManagedContext::new(Config::for_model());
             managed.run_scopes(|ctx, budget| {
-                super::classifier::with_campaign_classifier(paths, facts, shared, target, isa, |scan| {
+                super::classifier::with_campaign_classifier(paths, facts, shared, target, replay_isa, |scan| {
                     batch(ctx, budget, scan)
                 })
             });

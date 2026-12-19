@@ -247,6 +247,7 @@ fn 热槽命中不重建且仅驱逐最早插入的路径() {
         let point = checkpoint(&mut solver);
         (0..9)
             .map(|signature| ResidentPath {
+                coverage: Default::default(),
                 clause_id: String::new(),
                 signature,
                 checkpoint: point.clone(),

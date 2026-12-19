@@ -131,6 +131,7 @@ mod tests {
             register_write_guards: Default::default(),
         };
         let paths = vec![ResidentPath {
+            coverage: Default::default(),
             clause_id: String::new(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
@@ -207,6 +208,7 @@ mod tests {
             "异常终态字段不得丢失"
         );
         let paths = vec![ResidentPath {
+            coverage: Default::default(),
             clause_id: String::new(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),
@@ -330,6 +332,7 @@ mod tests {
         let mut solver = Solver::new(&context);
         let paths: Vec<_> = (0..4)
             .map(|index| ResidentPath {
+                coverage: Default::default(),
                 clause_id: String::new(),
                 signature: index,
                 checkpoint: checkpoint(&mut solver),
@@ -441,6 +444,7 @@ mod tests {
             isla_lib::source_loc::SourceLoc::unknown(),
         ));
         let paths = vec![ResidentPath {
+            coverage: Default::default(),
             clause_id: String::new(),
             pure_definitions: vec![],
             signature: 42,
@@ -894,6 +898,9 @@ impl ExplorationSummary {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest<B> {
+    /// 旧缓存没有入口事件边界和异常过滤记录，仍可回放主指令。
+    #[serde(default)]
+    pub clause_coverage: Vec<super::resident::ClauseCoverage>,
     pub schema_version: u32,
     #[serde(default)]
     pub encoding_schema_version: u32,
@@ -954,6 +961,9 @@ impl<B: BV> Loaded<B> {
         shared: &SharedState<B>,
     ) -> super::solve_summary::SolveSummary {
         let mut summary = restored_summary(&self.manifest.errors);
+        for path in &mut self.paths {
+            path.coverage.filtered |= !names.is_empty();
+        }
         assert_eq!(self.paths.len(), self.facts.len(), "缓存路径与分析结果数量不同");
         let mut facts = std::mem::take(&mut self.facts).into_iter();
         self.paths.retain(|path| {
@@ -1008,6 +1018,44 @@ fn extension(encoding: Encoding) -> &'static str {
         Encoding::Bin => "bin",
     }
 }
+#[test]
+fn 活前导缓存要求完整来源和全部子句路径() {
+    let source: SourceRecord = serde_json::from_value(json!({"command":[],"inputs":{
+        "-A":{"path":"ir","sha256":"a"},"-C":{"path":"config","sha256":"b"}},
+        "binary":{"path":"test","sha256":"c"}}))
+    .unwrap();
+    let mut inputs = json!({"--arch":{"sha256":"a"},"--config":{"sha256":"b"}});
+    assert!(source_matches(&source, &inputs));
+    inputs["--arch"]["sha256"] = json!("d");
+    assert!(!source_matches(&source, &inputs));
+    inputs["--arch"]["sha256"] = json!("a");
+    inputs["--config"]["sha256"] = json!("e");
+    assert!(!source_matches(&source, &inputs));
+    assert!(!source_matches(&source, &json!({})));
+    let coverage = super::resident::ClauseCoverage::complete(2);
+    assert!(coverage.permits(2));
+    assert!(!coverage.permits(1));
+}
+
+fn source_matches(source: &SourceRecord, current: &Value) -> bool {
+    let normalize = |inputs: &Value| {
+        let mut hashes = std::collections::BTreeMap::new();
+        for (key, file) in inputs.as_object()? {
+            let key = match key.as_str() {
+                "-A" => "--arch",
+                "-C" => "--config",
+                other => other,
+            };
+            let hash = file["sha256"].as_str()?;
+            if hash.is_empty() || hashes.insert(key.to_owned(), hash.to_owned()).is_some() {
+                return None;
+            }
+        }
+        (hashes.contains_key("--arch") && hashes.contains_key("--config")).then_some(hashes)
+    };
+    normalize(current).is_some_and(|hashes| normalize(&json!(source.inputs)) == Some(hashes))
+}
+
 pub fn current_source() -> Value {
     use sha2::{Digest, Sha256};
     let mut source = super::solve_summary::input_manifest();
@@ -1228,11 +1276,31 @@ fn load_inner<B: BV>(
     let started = Instant::now();
     let reader = TraceReader::from_linked(&segments);
     let mut facts = Vec::new();
+    let current_inputs = super::solve_summary::input_manifest();
+    let source_matches = source_matches(&manifest.source, &current_inputs["inputs"]);
     let restored_paths: Vec<ResidentPath<B>> = paths
         .iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(index, p)| {
             facts.push(p.facts.clone());
+            let mut coverage = manifest.clause_coverage.get(index).copied().unwrap_or_default();
+            coverage.source_matches &= source_matches;
+            coverage.complete &= manifest.clause_coverage.len() == paths.len()
+                && manifest.completeness == "complete"
+                && manifest.errors.status == "finished"
+                && manifest.errors.stop_reason.is_none()
+                && !manifest.errors.uncertified
+                && manifest.errors.assertion_filtered_paths == 0
+                && manifest.errors.sampled_paths == 0
+                && manifest.errors.pending_batches == 0
+                && manifest.errors.omitted_cases == 0
+                && manifest.errors.execution_timeouts == 0
+                && manifest.errors.smt_timeouts == 0
+                && manifest.errors.model_query_timeouts == 0
+                && manifest.schema_version == CACHE_SCHEMA_VERSION
+                && manifest.encoding_schema_version == ENCODING_SCHEMA_VERSION;
             ResidentPath {
+                coverage,
                 clause_id: manifest.clause.clone(),
                 signature: p.signature,
                 pure_definitions: p.pure_definitions.clone(),

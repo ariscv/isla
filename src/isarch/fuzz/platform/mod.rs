@@ -219,6 +219,15 @@ impl Platform {
         let cancelled = || stop.load(Ordering::SeqCst) || cancelled_requested();
         let result = if cancelled() {
             failure("cancelled", "worker", "批次已取消".into(), RunStatus::Cancelled, None)
+        } else if sample.shadow.as_ref().is_some_and(|s| {
+            s.is_live_prefix()
+                && (!cfg!(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))
+                    || !s.live_prefix_is_certified()
+                    || !s.prelude.is_empty()
+                    || super::campaign::is_hardware_only_sample(sample))
+        }) {
+            let reason = "活前导缺少当前模型认证或有效安装状态".to_owned();
+            failure("unreplayable", "generate", reason.clone(), RunStatus::Unreplayable(reason), None)
         } else {
             match self.isa.generate_case(sample) {
                 Err(error) => {

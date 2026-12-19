@@ -100,6 +100,17 @@ pub(super) fn validate_sample_prelude(
     #[allow(unused_variables)] isa: Option<&dyn Isa>,
     #[allow(unused_variables)] allow_prelude: bool,
 ) -> Result<(), String> {
+    if let Some(spec) = sample.shadow.as_ref().filter(|s| s.is_live_prefix()) {
+        if !cfg!(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))
+            || !allow_prelude
+            || !spec.prelude.is_empty()
+            || !(2..=6).contains(&spec.live_prefix.len())
+            || !isa
+                .is_some_and(|isa| spec.live_prefix.iter().all(|bytes| isa.live_prefix_encoding_allowed(sample, bytes)))
+        {
+            return Err(incompatible(format!("样本 {} 活前导不合法", sample.sample_id)));
+        }
+    }
     let Some(prelude) = sample.shadow.as_ref().map(|s| s.prelude.as_slice()).filter(|p| !p.is_empty()) else {
         return Ok(());
     };
@@ -193,6 +204,58 @@ impl Directory {
             guard_vector: row["guard_vector"].as_str().unwrap().into(),
         }
     }
+    pub(super) fn checked_identity(
+        scenario: &str,
+        input: &Sample,
+        row: &Option<Value>,
+        isa: Option<&dyn Isa>,
+    ) -> Result<(ClassIdentity, usize), String> {
+        let invalid = |reason: &str| incompatible(format!("样本 {} {reason}", input.sample_id));
+        let row = row.as_ref().ok_or_else(|| invalid("未被任何路径接纳"))?;
+        if row["path_signature"] != json!(input.path_signature) {
+            return Err(invalid("的路径签名改变"));
+        }
+        let clause = row["clause_id"].as_str().unwrap_or_default();
+        if !input.clause_id.is_empty() && input.clause_id != clause {
+            return Err(invalid("的子句改变"));
+        }
+        if row["guard_unique"] != true || row["post_unique"] != true {
+            return Err(invalid("的守卫或后态不唯一"));
+        }
+        let expected = serde_json::to_value(input).unwrap();
+        for field in [
+            "terminal",
+            "result",
+            "checks",
+            "pre_registers",
+            "post_registers",
+            "pre_memory",
+            "post_memory",
+            "ret_val",
+            "isa_state",
+        ] {
+            let mut row_val = row["sample"][field].clone();
+            let mut exp_val = expected[field].clone();
+            if field.ends_with("_registers") {
+                for name in isa.into_iter().flat_map(|isa| isa.corpus_ignored_registers()) {
+                    row_val.as_object_mut().unwrap().remove(*name);
+                    exp_val.as_object_mut().unwrap().remove(*name);
+                }
+            }
+            if row_val != exp_val {
+                return Err(invalid(&format!("的 {field} 改变")));
+            }
+        }
+        let identity = ClassIdentity {
+            scenario_config_id: scenario.into(),
+            clause_id: clause.into(),
+            path_signature: input.path_signature,
+            guard_vector: row["guard_vector"].as_str().unwrap().into(),
+        };
+        let source_class_id = input.class_id.ok_or_else(|| invalid("缺少类号"))?;
+        Ok((identity, source_class_id))
+    }
+
     pub fn reconfirm(
         scenario: &str,
         corpus: &[Sample],
@@ -206,54 +269,12 @@ impl Directory {
         let mut entries = BTreeMap::new();
         let mut rows = Vec::new();
         for (input, row) in corpus.iter().zip(judged) {
-            let invalid = |reason: &str| incompatible(format!("样本 {} {reason}", input.sample_id));
-            let row = row.as_ref().ok_or_else(|| invalid("未被任何路径接纳"))?;
-            if row["path_signature"] != json!(input.path_signature) {
-                return Err(invalid("的路径签名改变"));
-            }
-            let clause = row["clause_id"].as_str().unwrap_or_default();
-            if !input.clause_id.is_empty() && input.clause_id != clause {
-                return Err(invalid("的子句改变"));
-            }
-            if row["guard_unique"] != true || row["post_unique"] != true {
-                return Err(invalid("的守卫或后态不唯一"));
-            }
-            let expected = serde_json::to_value(input).unwrap();
-            for field in [
-                "terminal",
-                "result",
-                "checks",
-                "pre_registers",
-                "post_registers",
-                "pre_memory",
-                "post_memory",
-                "ret_val",
-                "isa_state",
-            ] {
-                let mut row_val = row["sample"][field].clone();
-                let mut exp_val = expected[field].clone();
-                if field.ends_with("_registers") {
-                    for name in isa.into_iter().flat_map(|isa| isa.corpus_ignored_registers()) {
-                        row_val.as_object_mut().unwrap().remove(*name);
-                        exp_val.as_object_mut().unwrap().remove(*name);
-                    }
-                }
-                if row_val != exp_val {
-                    return Err(invalid(&format!("的 {field} 改变")));
-                }
-            }
-            let identity = ClassIdentity {
-                scenario_config_id: scenario.into(),
-                clause_id: clause.into(),
-                path_signature: input.path_signature,
-                guard_vector: row["guard_vector"].as_str().unwrap().into(),
-            };
-            let source_class_id = input.class_id.ok_or_else(|| invalid("缺少类号"))?;
+            let (identity, source_class_id) = Self::checked_identity(scenario, input, row, isa)?;
             let source = source_classes
                 .entry((identity.clause_id.clone(), input.path_signature, source_class_id))
                 .or_insert_with(|| identity.clone());
             if *source != identity {
-                return Err(invalid("的源类号重复"));
+                return Err(incompatible(format!("样本 {} 的源类号重复", input.sample_id)));
             }
             imported_classes.entry(identity.clone()).or_insert((source_class_id, input.sample_id));
             assert!(entries.insert(input.sample_id, identity.clone()).is_none());
@@ -349,9 +370,11 @@ pub(super) fn input_key_on_path(sample: &Sample, signature: u64) -> u128 {
         for cell in &sample.pre_memory {
             (cell.address, cell.bytes, cell.value).hash(&mut hash);
         }
-        if let Some(shadow) = &sample.shadow {
+        if let Some(shadow) = sample.shadow.as_ref().filter(|s| {
+            s.is_live_prefix() || !s.prelude.is_empty() || !s.fallthrough.is_empty() || !s.untaken_target.is_empty()
+        }) {
             true.hash(&mut hash);
-            shadow.topology.hash(&mut hash);
+            shadow.live_prefix.hash(&mut hash);
             shadow.prelude.hash(&mut hash);
             shadow.fallthrough.hash(&mut hash);
             shadow.untaken_target.hash(&mut hash);

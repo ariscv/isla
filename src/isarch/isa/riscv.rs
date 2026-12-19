@@ -208,6 +208,11 @@ impl<const XLEN: usize> RiscvIsa<XLEN> {
             menvcfg_reset_zero: harness.menvcfg_reset_zero,
             misaligned_access,
             zifencei,
+            zmmul: match primops.get("sys_enable_zmmul") {
+                Some(toml::Value::Boolean(flag)) => *flag,
+                None => false,
+                Some(_) => return Err("sys_enable_zmmul 必须为布尔值".into()),
+            },
         })
     }
 
@@ -262,7 +267,7 @@ impl<const XLEN: usize> SampleCodec for RiscvIsa<XLEN> {
 
     fn generate_case(&self, sample: &Sample) -> Result<GeneratedCase, CaseGenerationError> {
         let config = self.replay.as_ref().expect("生成用例需要 RISC-V 回放配置");
-        sample::generate_case(sample, config)
+        sample::generate_case(sample, config, false)
     }
 
     fn expected_outcome(&self, sample: &Sample) -> Result<ExpectedOutcome, CaseGenerationError> {

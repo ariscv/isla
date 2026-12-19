@@ -2,6 +2,7 @@
 use super::corpus::{incompatible, validate_input, Directory};
 use super::io::{canonical_coordinates, write_json, write_lines};
 use super::{Executor, Mode, ReplayScheduler, Scheduler, Session};
+use crate::isarch::isa::Isa;
 use crate::isarch::resident::ResidentPath;
 use crate::isarch::target::Target;
 use isla_lib::bitvector::BV;
@@ -235,18 +236,20 @@ pub(super) fn with_campaign_classifier<B: BV, R>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
-    #[allow(unused_variables)] isa: Option<&dyn crate::isarch::isa::Isa>,
+    replay: Option<&dyn Isa>,
     run: impl FnOnce(&mut Classify<'_>) -> R,
 ) -> R {
     let mut context = ManagedContext::new(Config::for_model());
     if let [path] = paths {
         with_path_solver(&mut context, path, |solver| {
             run(&mut |input, mode| {
-                classify_with(input, mode, paths, Solvers::Single(solver), facts, shared, target, isa)
+                classify_with(input, mode, paths, Solvers::Single(solver), facts, shared, target, replay)
             })
         })
     } else {
-        run(&mut |input, mode| classify_input(input, mode, paths, &mut context, facts, shared, target, isa))
+        run(&mut |input, mode| {
+            classify_with(input, mode, paths, Solvers::Scan(&mut context), facts, shared, target, replay)
+        })
     }
 }
 
@@ -255,6 +258,7 @@ enum Solvers<'a, 'ctx, B: BV> {
     Scan(&'a mut ManagedContext),
 }
 
+#[cfg(test)]
 pub(super) fn classify_input<B: BV>(
     input: &Sample,
     mode: Classification,
@@ -263,9 +267,9 @@ pub(super) fn classify_input<B: BV>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
-    #[allow(unused_variables)] isa: Option<&dyn crate::isarch::isa::Isa>,
+    replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target, isa)
+    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target, replay)
 }
 
 fn classify_with<B: BV>(
@@ -276,25 +280,17 @@ fn classify_with<B: BV>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
-    #[allow(unused_variables)] isa: Option<&dyn crate::isarch::isa::Isa>,
+    replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    if let Some(prelude) = input.shadow.as_ref().map(|s| s.prelude.as_slice()).filter(|p| !p.is_empty()) {
-        #[cfg(not(feature = "fuzz-prelude"))]
-        {
-            let _ = prelude;
-            return Err(ExecError::Type(
-                "当前构建未启用 fuzz-prelude，拒绝携带外部前导的样本".into(),
-                SourceLoc::unknown(),
-            ));
+    let live = input.shadow.as_ref().is_some_and(|s| s.is_live_prefix());
+    let isa = replay.or_else(|| target.sample_isa());
+    if live {
+        if super::corpus::validate_sample_prelude(input, isa, true).is_err() {
+            return Ok(None);
         }
-        #[cfg(feature = "fuzz-prelude")]
-        {
-            let isa = isa.or_else(|| target.sample_isa()).ok_or_else(|| {
-                ExecError::Type("当前目标缺少 ISA 前导校验能力，拒绝携带前导的样本".into(), SourceLoc::unknown())
-            })?;
-            isa.validate_prelude(input, prelude)
-                .map_err(|error| ExecError::Type(format!("样本前导校验失败：{error}"), SourceLoc::unknown()))?;
-        }
+    } else {
+        super::corpus::validate_sample_prelude(input, isa, true)
+            .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
     }
     let mut accepted = None;
     assert_eq!(paths.len(), facts.len());
@@ -310,7 +306,7 @@ fn classify_with<B: BV>(
                     sample.isa_state = crate::isarch::samples::isa_state(target, sample, model, shared)?;
                     Ok(())
                 };
-                let row = if mode != Classification::Fast {
+                let row = if live || mode != Classification::Fast {
                     path.path.judge(solver, shared, input, &path.records, path.signature, consume)
                 } else {
                     path.path.classify(solver, shared, input, &path.records, path.signature, fact, consume)
@@ -345,6 +341,28 @@ fn classify_with<B: BV>(
                             row.sample.post_registers.get_mut(name).unwrap().clone_from(&input.post_registers[name]);
                         }
                     }
+                    if live {
+                        #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
+                        return Ok(());
+                        #[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+                        {
+                            if !row.guard_unique
+                                || !row.post_unique
+                                || !super::shadow::prove_live_prefix(&row.sample, paths, shared, isa.unwrap())
+                            {
+                                return Ok(());
+                            }
+                            let spec = row.sample.shadow.as_mut().unwrap();
+                            spec.main_certified = true;
+                            spec.live_prefix_certified = true;
+                            spec.installed = false;
+                            spec.actual_certified = false;
+                            if replay.is_some_and(|isa| !isa.live_prefix_installable(&row.sample)) {
+                                return Ok(());
+                            }
+                            record_live_proof(&mut row.sample, replay.is_some());
+                        }
+                    }
                     let mut row = serde_json::to_value(row).unwrap();
                     row["clause_id"] = json!(path.clause_id);
                     canonical_coordinates(&mut row);
@@ -360,6 +378,57 @@ fn classify_with<B: BV>(
     Ok(accepted)
 }
 
+/// 只在当前分类器已返回完整证明后调用。跨 JSON 边界不复制任何认证位。
+pub(super) fn record_live_proof(sample: &mut Sample, installed: bool) {
+    if let Some(spec) = sample.shadow.as_mut().filter(|s| s.is_live_prefix()) {
+        spec.main_certified = true;
+        spec.live_prefix_certified = true;
+        spec.actual_certified = true;
+        spec.installed = installed;
+    }
+}
+
+// 只隔离外部活前导。保留原始行和编号，绝不去掉失效窗口后执行主指令。
+fn certify_corpus(
+    corpus: &mut Vec<Sample>,
+    isolate_live: bool,
+    rejected: &mut BTreeMap<u64, Value>,
+    mut certify: impl FnMut(&Sample) -> Result<Option<Value>, String>,
+) -> Result<Vec<Option<Value>>, String> {
+    let mut rows = Vec::with_capacity(corpus.len());
+    let mut skipped = 0;
+    for batch in corpus.chunks(MODEL_BATCH_SIZE) {
+        for input in batch {
+            let row = certify(input);
+            if isla_lib::executor::program_control::stopping() {
+                return Err(format!(
+                    "初始 corpus 认证因 {} 停止，未发布正式文件",
+                    isla_lib::executor::program_control::reason().unwrap_or("程序停止")
+                ));
+            }
+            match row {
+                Err(error) if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) => {
+                    skipped += 1;
+                    rejected.insert(input.sample_id, json!({"sample_id":input.sample_id,"reason":error}));
+                }
+                other => {
+                    rows.push(other?);
+                    // 续跑可能不再包含上轮隔离的样本。仅撤销本轮重新通过认证的记录。
+                    rejected.remove(&input.sample_id);
+                }
+            }
+        }
+        eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":true,"completed":rows.len()+skipped,"total":corpus.len()}));
+    }
+    if skipped > 0 {
+        corpus.retain(|s| !rejected.contains_key(&s.sample_id));
+    }
+    if corpus.is_empty() {
+        return Err(incompatible("重认证后没有可用的语料条目"));
+    }
+    Ok(rows)
+}
+
 pub fn run<B: BV>(
     session: &Session,
     mut paths: Vec<ResidentPath<B>>,
@@ -373,6 +442,8 @@ pub fn run<B: BV>(
 ) -> Result<(), String> {
     assert!(threads > 0);
     let options = &session.options;
+    let replay = options.difftest.as_ref().map(|d| d.platform.isa());
+    let effective_isa = replay.or_else(|| target.sample_isa());
     if paths.is_empty() {
         return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
     }
@@ -560,42 +631,35 @@ pub fn run<B: BV>(
     );
     let index_seconds = index_start.elapsed().as_secs_f64();
     let started = Instant::now();
-    let effective_isa =
-        options.difftest.as_ref().map(|selection| selection.platform.isa()).or_else(|| target.sample_isa());
-    let mut corpus_rows = match (|| -> Result<Vec<Option<Value>>, String> {
-        // 外部语料的兼容性及认证错误在主线程返回；变异工作线程接收的父本均已认证。
-        #[cfg(feature = "fuzz-ablation")]
-        let allow_prelude = options.ablation.prelude_enabled;
-        #[cfg(not(feature = "fuzz-ablation"))]
-        let allow_prelude = true;
-        for sample in &corpus {
-            for path in &paths {
-                if sample.clause_id.is_empty() || sample.clause_id == path.clause_id {
-                    validate_input(sample, &path.path.pre, shared, effective_isa, allow_prelude)?;
-                }
-            }
-        }
+    #[cfg(feature = "fuzz-ablation")]
+    let allow_prelude = options.ablation.prelude_enabled;
+    #[cfg(not(feature = "fuzz-ablation"))]
+    let allow_prelude = true;
+    let external = options.corpus.is_some();
+    let isolate_live = external && matches!(options.mode, Mode::Campaign);
+    let mut rejected = if isolate_live { super::report::rejected_live_prefixes(output) } else { BTreeMap::new() };
+    let result = {
         let mut context = ManagedContext::new(Config::for_model());
-        let mut rows = Vec::with_capacity(corpus.len());
         let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
-        let mode = if options.corpus.is_some() { Classification::ExternalCorpus } else { Classification::Certified };
-        for batch in corpus.chunks(MODEL_BATCH_SIZE) {
-            for input in batch {
-                if isla_lib::executor::program_control::stopping() {
-                    return Err(format!(
-                        "初始 corpus 认证因 {} 停止，未发布正式文件",
-                        isla_lib::executor::program_control::reason().unwrap_or("程序停止")
-                    ));
+        let mode = if external { Classification::ExternalCorpus } else { Classification::Certified };
+        certify_corpus(&mut corpus, isolate_live, &mut rejected, |input| {
+            for path in &paths {
+                if input.clause_id.is_empty() || input.clause_id == path.clause_id {
+                    validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
                 }
-                rows.push(
-                    classify_input(input, mode, &paths, &mut context, &facts, shared, target, effective_isa)
-                        .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?,
-                );
             }
-            eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":true,"completed":rows.len(),"total":corpus.len()}));
-        }
-        Ok(rows)
-    })() {
+            let row = classify_with(input, mode, &paths, Solvers::Scan(&mut context), &facts, shared, target, replay)
+                .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
+            if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                Directory::checked_identity(&options.scenario, input, &row, effective_isa)?;
+            }
+            Ok(row)
+        })
+    };
+    if isolate_live {
+        write_json(&output.join("rejected-live-prefix.json"), &rejected.into_values().collect::<Vec<_>>());
+    }
+    let mut corpus_rows = match result {
         Ok(rows) => rows,
         Err(error) => {
             if let Some((temporary_path, ..)) = &generated_initial_corpus {
@@ -629,6 +693,9 @@ pub fn run<B: BV>(
         }
     };
     // 外部语料的类号只用于定位其来源；认证后所有执行路径均使用本地连续类号。
+    for sample in &mut corpus {
+        record_live_proof(sample, replay.is_some());
+    }
     let source_corpus = corpus.clone();
     for sample in &mut corpus {
         sample.class_id = Some(directory.local_class_id(sample.sample_id));
@@ -718,15 +785,19 @@ pub fn run<B: BV>(
                     let mut context = ManagedContext::new(Config::for_model());
                     ready_tx.send(()).unwrap();
                     for (index, input, certified) in input_rx {
-                        let accepted = classify_input(
+                        if !allow_prelude && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                            output_tx.send(Ok((index, None))).unwrap();
+                            continue;
+                        }
+                        let accepted = classify_with(
                             &input,
                             Classification::for_mutant(certified),
                             paths,
-                            &mut context,
+                            Solvers::Scan(&mut context),
                             facts,
                             shared,
                             target,
-                            effective_isa,
+                            replay,
                         )
                         .expect("fuzz 判定失败");
                         if output_tx.send(Ok((index, accepted))).is_err() {
@@ -861,5 +932,46 @@ fn 初始_corpus_报告与正式语料共用规范类号() {
             json!({"path_signature":20,"enumeration":{"guard_classes":[{"class_id":0}]}}),
             json!({"path_signature":10,"enumeration":{"guard_classes":[{"class_id":2},{"class_id":0},{"class_id":1}]}}),
         ]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn 续跑隔离失效活前导并保留有效样本() {
+    let mut valid = super::tests::example_sample();
+    valid.sample_id = 98;
+    let mut invalid = valid.clone();
+    invalid.sample_id = 99;
+    invalid.shadow =
+        Some(isla_lib::executor::samples::ShadowSpec { live_prefix: vec![vec![0]; 2], ..Default::default() });
+    let mut corpus = vec![invalid.clone(), valid];
+    let mut rejected = BTreeMap::new();
+    let rows = certify_corpus(&mut corpus, true, &mut rejected, |sample| {
+        if sample.sample_id == 99 {
+            Err("拒绝签发".into())
+        } else {
+            Ok(Some(json!(1)))
+        }
+    })
+    .unwrap();
+    assert_eq!(rows, vec![Some(json!(1))]);
+    assert_eq!(corpus.iter().map(|s| s.sample_id).collect::<Vec<_>>(), [98]);
+    assert_eq!(rejected, BTreeMap::from([(99, json!({"sample_id":99,"reason":"拒绝签发"}))]));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let output = std::env::temp_dir().join(format!("rejected-live-prefix-{nonce}"));
+    std::fs::create_dir(&output).unwrap();
+    write_json(&output.join("rejected-live-prefix.json"), &rejected.values().collect::<Vec<_>>());
+    assert_eq!(super::report::next_sample_id(&output, &output.join("difftest"), &corpus, None), 100);
+    let mut previous = super::report::rejected_live_prefixes(&output);
+    certify_corpus(&mut corpus, true, &mut previous, |_| Ok(Some(json!(1)))).unwrap();
+    assert_eq!(previous, rejected);
+    corpus.push(invalid);
+    certify_corpus(&mut corpus, true, &mut previous, |_| Ok(Some(json!(1)))).unwrap();
+    assert!(previous.is_empty());
+    assert_eq!(corpus.iter().map(|s| s.sample_id).collect::<Vec<_>>(), [98, 99]);
+    std::fs::remove_dir_all(output).unwrap();
+    assert_eq!(
+        certify_corpus(&mut corpus, true, &mut rejected, |_| Err("主指令不兼容".into())),
+        Err("主指令不兼容".into())
     );
 }

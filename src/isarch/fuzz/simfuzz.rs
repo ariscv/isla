@@ -489,10 +489,20 @@ pub fn apply_simfuzz_block_mutation(
 
     if switch_hardware_only {
         // 硬件专用样本失去 Sail 结局，不能证明任何死路径冲刷条件；仅保留已经单独认证的前导屏障。
-        if let Some(shadow) = sample.shadow.as_mut() {
-            shadow.fallthrough.clear();
-            shadow.untaken_target.clear();
-            shadow.topology = "unverified_hardware_only".to_owned();
+        let choices = isa.serialization_prelude_candidates(sample);
+        if let Some(shadow) = sample.shadow.take() {
+            let mut prelude = shadow.prelude;
+            if !(1..=6).contains(&prelude.len())
+                || isa.validate_prelude(sample, &prelude).is_err()
+                || !prelude.iter().all(|bytes| choices.contains(bytes))
+            {
+                prelude.clear();
+            }
+            sample.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+                prelude,
+                topology: "unverified_hardware_only".to_owned(),
+                ..Default::default()
+            });
         }
         sample.sample_id = 0;
         sample.terminal = Terminal::SailException { throw_location: "hardware_only".to_owned() };
@@ -504,6 +514,15 @@ pub fn apply_simfuzz_block_mutation(
             if cell.value.is_none() {
                 cell.value = Some(0);
             }
+        }
+    } else if !ops.is_empty() {
+        // ops 只记录主指令编码和通用寄存器变异，两者都会使原活前导证明失效。
+        if let Some(spec) = &mut sample.shadow {
+            spec.live_prefix.clear();
+            spec.main_certified = false;
+            spec.live_prefix_certified = false;
+            spec.actual_certified = false;
+            spec.installed = false;
         }
     }
 
@@ -724,6 +743,7 @@ mod tests {
                 prelude: prelude.into_iter().map(|w| w.to_le_bytes().to_vec()).collect(),
                 fallthrough: fallthrough.into_iter().map(|w| w.to_le_bytes().to_vec()).collect(),
                 untaken_target: Vec::new(),
+                ..Default::default()
             });
         }
         sample
@@ -810,6 +830,12 @@ mod tests {
         let addi = 0x0010_8093;
         let jalr = 0x0000_8067;
         let mut sample = sample_with_insns(addi, vec![fence_i], vec![jalr]);
+        let spec = sample.shadow.as_mut().unwrap();
+        spec.live_prefix = vec![0x33u32.to_le_bytes().to_vec(); 2];
+        spec.main_certified = true;
+        spec.live_prefix_certified = true;
+        spec.actual_certified = true;
+        spec.installed = true;
         let mut rng = ChaCha8Rng::seed_from_u64(0x51aF_u64);
 
         // 转为硬件专用样本前，窗口里的控制流指令必须逐字保留。
@@ -839,7 +865,13 @@ mod tests {
         assert_eq!(stats.cti_preserved, 1);
         assert!(stats.blocks_mutated >= 1);
 
-        assert_eq!(sample.shadow.as_ref().unwrap().prelude, vec![fence_i.to_le_bytes().to_vec()]);
+        let spec = sample.shadow.as_ref().unwrap();
+        assert_eq!(spec.live_prefix, Vec::<Vec<u8>>::new());
+        assert_eq!(
+            (spec.main_certified, spec.live_prefix_certified, spec.actual_certified, spec.installed),
+            (false, false, false, false)
+        );
+        assert_eq!(spec.prelude, vec![fence_i.to_le_bytes().to_vec()]);
         assert!(sample.shadow.as_ref().unwrap().fallthrough.is_empty());
         assert!(sample.shadow.as_ref().unwrap().untaken_target.is_empty());
         let after = extract_sample_insns(&sample, &isa);
@@ -850,6 +882,38 @@ mod tests {
             matches!(sample.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only")
         );
         assert!(sample.post_registers.is_empty());
+    }
+
+    #[test]
+    fn 主指令或寄存器变异均清除活前导及认证() {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+        for (word, register_only) in [(0x0010_8093, false), (0x0000_8067, true)] {
+            let mut sample = sample_with_insns(word, vec![], vec![]);
+            if !register_only {
+                sample.pre_registers.retain(|name, _| name == "$encoding");
+            }
+            sample.shadow = Some(ShadowSpec {
+                live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+                main_certified: true,
+                live_prefix_certified: true,
+                actual_certified: true,
+                installed: true,
+                ..Default::default()
+            });
+            let before = sample.pre_registers.clone();
+            let mut rng = ChaCha8Rng::seed_from_u64(0x51af);
+            apply_simfuzz_block_mutation(
+                &mut sample,
+                &isa,
+                &mut rng,
+                DEFAULT_SIMILARITY_THRESHOLD,
+                DEFAULT_BLOCK_RETRIES,
+                false,
+            );
+            assert_ne!(sample.pre_registers, before);
+            assert_eq!(sample.pre_registers["$encoding"] == before["$encoding"], register_only);
+            assert_eq!(sample.shadow, Some(ShadowSpec::default()));
+        }
     }
 
     #[test]

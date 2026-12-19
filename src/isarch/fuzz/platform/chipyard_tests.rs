@@ -812,6 +812,7 @@ fn external_prelude_requires_architectural_transparency_and_privilege_legality()
         prelude: vec![0x0010_8093u32.to_le_bytes().to_vec()],
         fallthrough: Vec::new(),
         untaken_target: Vec::new(),
+        ..Default::default()
     });
     assert!(platform.isa().generate_case(&gpr_mut).is_err());
 
@@ -822,21 +823,40 @@ fn external_prelude_requires_architectural_transparency_and_privilege_legality()
         prelude: vec![0x1200_0073u32.to_le_bytes().to_vec()],
         fallthrough: Vec::new(),
         untaken_target: Vec::new(),
+        ..Default::default()
     });
     assert!(platform.isa().generate_case(&u_sfence).is_err());
 
-    // 3. 合法 fence.i：启用 fuzz-prelude 时接受，未启用时拒绝。
+    // 3. 合法的单条 fence.i 可独立安装，屏障最多六条。
     let mut legal = addi();
     legal.shadow = Some(ShadowSpec {
         topology: "prelude_barrier".into(),
         prelude: vec![0x0000_100fu32.to_le_bytes().to_vec()],
         fallthrough: Vec::new(),
         untaken_target: Vec::new(),
+        ..Default::default()
     });
     #[cfg(feature = "fuzz-prelude")]
-    assert!(platform.isa().generate_case(&legal).is_ok());
+    {
+        let fence_i = 0x0000_100fu32.to_le_bytes().to_vec();
+        assert_eq!(platform.isa().generate_case(&legal).unwrap().prelude, vec![fence_i.clone()]);
+        legal.shadow.as_mut().unwrap().prelude = vec![fence_i.clone(); 6];
+        assert_eq!(platform.isa().generate_case(&legal).unwrap().prelude, vec![fence_i.clone(); 6]);
+        legal.shadow.as_mut().unwrap().prelude.push(fence_i);
+        assert!(platform.isa().generate_case(&legal).is_err());
+    }
     #[cfg(not(feature = "fuzz-prelude"))]
     assert!(platform.isa().generate_case(&legal).is_err());
+}
+
+#[cfg(feature = "fuzz-prelude")]
+#[test]
+fn 序列化前导只生成一条屏障() {
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let mut sample = addi();
+    let mut rng = rand::rngs::mock::StepRng::new(1, 0);
+    crate::isarch::fuzz::prelude::attach_serialization_prelude(&mut sample, platform.isa(), &mut rng);
+    assert_eq!(sample.shadow.unwrap().prelude, vec![0x0000_100fu32.to_le_bytes().to_vec()]);
 }
 
 #[test]
@@ -949,4 +969,118 @@ wait "$child"
         }
     }
     fs::remove_dir_all(output).unwrap();
+}
+
+#[cfg(all(feature = "fuzz-prelude", feature = "fuzz-shadow"))]
+#[test]
+fn 活前导安装拒绝伪造混用计数器和保留编码() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let platform = Platform::from_config(config("rocket"), &CliOverrides::default()).unwrap();
+    let isa = platform.isa();
+    let mut sample = addi();
+    use crate::isarch::fuzz::campaign::ShadowSlots;
+    assert!(matches!(ShadowSlots::inspect(&sample, Some(isa)), ShadowSlots::LivePrefixOnly));
+    let mut misaligned = sample.clone();
+    misaligned.pre_registers.insert("PC".into(), json!({"bits":format!("{:064b}", 0x80001002u64)}));
+    misaligned.pre_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}", 0x80001006u64)}));
+    assert_eq!(isa.live_prefix_pc(&misaligned), None);
+    let valid = 0x00208033u32.to_le_bytes().to_vec();
+    assert!(isa.live_prefix_encoding_allowed(&sample, &valid));
+    for word in [0x17u32, 0x63, 0x6f, 0x73, 0x03, 0x53, 0x57, 0xb3, 0x40001033, 0x203b, 0x201b] {
+        assert!(!isa.live_prefix_encoding_allowed(&sample, &word.to_le_bytes()));
+    }
+    for word in [1u16, 0x2001] {
+        assert!(!isa.live_prefix_encoding_allowed(&sample, &word.to_le_bytes()));
+    }
+    for csr in [0xc00u32, 0xc01, 0xc02, 0xb00, 0xb02, 0xc80] {
+        let mut sensitive = sample.clone();
+        sensitive.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}",csr<<20 | 0x2073)}));
+        assert!(!isa.live_prefix_encoding_allowed(&sensitive, &valid));
+    }
+    sample.shadow = Some(ShadowSpec { live_prefix: vec![valid.clone(); 2], ..Default::default() });
+    assert!(isa.generate_case(&sample).is_err());
+    let spec = sample.shadow.as_mut().unwrap();
+    spec.main_certified = true;
+    spec.live_prefix_certified = true;
+    spec.actual_certified = true;
+    spec.installed = true;
+    assert_eq!(isa.generate_case(&sample).unwrap().prelude, vec![valid.clone(); 2]);
+    let mut hardware_only = sample.clone();
+    hardware_only.terminal =
+        isla_lib::executor::samples::Terminal::SailException { throw_location: "hardware_only".into() };
+    assert!(isa.generate_case(&hardware_only).is_err());
+    assert_eq!(isa.live_prefix_pc(&hardware_only), None);
+    let external: Sample = serde_json::from_value(serde_json::to_value(&sample).unwrap()).unwrap();
+    assert!(isa.generate_case(&external).is_err());
+    for len in [1, 7] {
+        sample.shadow.as_mut().unwrap().live_prefix = vec![valid.clone(); len];
+        assert_eq!(
+            isa.generate_case(&sample).unwrap_err(),
+            CaseGenerationError::UnobservableState("前导安装地址窗口不可用".into())
+        );
+    }
+    sample.shadow.as_mut().unwrap().live_prefix = vec![valid; 2];
+    sample.shadow.as_mut().unwrap().prelude = vec![0x100fu32.to_le_bytes().to_vec()];
+    assert!(isa.generate_case(&sample).is_err());
+}
+
+#[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+#[test]
+fn 活前导乘除扩展和地址边界() {
+    use crate::isarch::isa::{riscv::Riscv64Isa, FuzzIsa, SampleCodec};
+    use isla_lib::executor::samples::ShadowSpec;
+    let cfg = config("rocket");
+    let mut replay = Riscv64Isa::replay_config(&cfg.architecture, &cfg.harness).unwrap();
+    let mut sample = addi();
+    sample.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",256)}));
+    for (zmmul, expected) in [(false, false), (true, true)] {
+        replay.zmmul = zmmul;
+        let isa = Riscv64Isa::with_replay(replay.clone());
+        assert_eq!(isa.live_prefix_encoding_allowed(&sample, &0x02000033u32.to_le_bytes()), expected);
+        assert!(!isa.live_prefix_encoding_allowed(&sample, &0x02004033u32.to_le_bytes()));
+        assert!(!isa.live_prefix_encoding_allowed(&sample, &0x0200103bu32.to_le_bytes()));
+    }
+    sample.pre_registers.insert("misa".into(), json!({"bits":format!("{:064b}",256+4096)}));
+    assert!(Riscv64Isa::new().live_prefix_encoding_allowed(&sample, &0x02004033u32.to_le_bytes()));
+    sample = addi();
+    sample.shadow = Some(ShadowSpec {
+        live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+        main_certified: true,
+        live_prefix_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+    let mut branch = sample.clone();
+    branch.pre_registers.insert("$encoding".into(), json!({"bits":format!("{:032b}",0xfe001ee3u32)}));
+    let isa = Riscv64Isa::with_replay(replay.clone());
+    assert_eq!(
+        isa.generate_case(&branch).unwrap_err(),
+        CaseGenerationError::UnobservableState("前导覆盖未跳分支目标".into())
+    );
+    let mut overlap = sample.clone();
+    overlap.pre_memory.push(isla_lib::executor::samples::MemoryCell { address: 0x80000ff8, bytes: 1, value: Some(0) });
+    overlap.post_memory = overlap.pre_memory.clone();
+    assert_eq!(isa.generate_case(&overlap).unwrap_err(), CaseGenerationError::OutsideCommonRam(0x80000ff8));
+    let mut blocked = replay.clone();
+    for region in &mut blocked.regions {
+        region.attributes.executable = false;
+    }
+    assert!(Riscv64Isa::with_replay(blocked).generate_case(&sample).is_err());
+    let base = replay.harness.reserved[0];
+    replay.harness.payload_addr = None;
+    let mut underflow = sample.clone();
+    underflow.pre_registers.insert("PC".into(), json!({"bits":format!("{:064b}",4)}));
+    underflow.pre_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}",8)}));
+    assert_eq!(
+        Riscv64Isa::with_replay(replay.clone()).generate_case(&underflow).unwrap_err(),
+        CaseGenerationError::UnobservableState("前导安装地址窗口不可用".into())
+    );
+    for (offset, ok) in [(0x704, false), (0x708, true), (0x70a, false), (replay.harness.reserved[1] - base, false)] {
+        let pc = base + offset;
+        sample.pre_registers.insert("PC".into(), json!({"bits":format!("{pc:064b}")}));
+        sample.pre_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}",pc+4)}));
+        sample.post_registers.insert("nextPC".into(), json!({"bits":format!("{:064b}",pc+4)}));
+        assert_eq!(Riscv64Isa::with_replay(replay.clone()).generate_case(&sample).is_ok(), ok);
+    }
 }
