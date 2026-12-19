@@ -241,6 +241,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let path = ResidentPath {
+        coverage: Default::default(),
         clause_id: String::new(),
         signature: 123,
         checkpoint: checkpoint(&mut solver),
@@ -449,6 +450,7 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
         };
         facts.push(FastFacts::analyze(&path, &mut solver, &[]).unwrap());
         paths.push(ResidentPath {
+            coverage: Default::default(),
             clause_id: clause.into(),
             signature,
             checkpoint: checkpoint(&mut solver),
@@ -1749,10 +1751,11 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     }
     assert!(is_hardware_only_sample(&sd_sample));
 
-    let mut certified_entry = CorpusEntry::new(certified_sample, "initial:1".into(), "initial", None, true);
+    let mut certified_entry =
+        CorpusEntry::new(certified_sample, "initial:1".into(), "initial", ShadowSlots::Unreplayable, true);
     // Give the certified entry higher selection count so an unfiltered scheduler would prefer sd_entry.
     certified_entry.selections = 10;
-    let sd_entry = CorpusEntry::new(sd_sample, "mutant:99".into(), "novel", None, false);
+    let sd_entry = CorpusEntry::new(sd_sample, "mutant:99".into(), "novel", ShadowSlots::Unreplayable, false);
 
     let mut state = Schedule::new(
         vec![vec![certified_entry, sd_entry]],
@@ -1837,8 +1840,20 @@ fn drvfuzz_only_scores_ignore_model_feedback_and_use_parent_credit() {
             guard_vector: "1".into(),
         },
     ];
-    let mut e0 = CorpusEntry::new(super::super::tests::example_sample(), "initial:0".into(), "initial", None, true);
-    let mut e1 = CorpusEntry::new(super::super::tests::example_sample(), "initial:1".into(), "initial", None, true);
+    let mut e0 = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "initial:0".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
+    let mut e1 = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "initial:1".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
     e0.children_novel_buckets = 0;
     e1.children_novel_buckets = 4; // DRVFuzz transition credit
 
@@ -2029,6 +2044,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
             };
             let fact = FastFacts::analyze(&path, &mut solver, &recs).unwrap();
             let resident = ResidentPath {
+                coverage: Default::default(),
                 clause_id: clause.to_owned(),
                 signature: sig,
                 checkpoint: checkpoint(&mut solver),
@@ -2067,6 +2083,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
             prelude: if cfg!(feature = "fuzz-prelude") { vec![vec![0x0f, 0x10, 0x00, 0x00]] } else { Vec::new() },
             fallthrough: vec![vec![0x13, 0x05, 0x15, 0x00]],
             untaken_target: Vec::new(),
+            ..Default::default()
         });
 
         let seed_identity = ClassIdentity {
@@ -2091,7 +2108,7 @@ fn campaign_near75_far25_unlocks_unseeded_paths_guard_flips_dynamic_admission_an
         let target = crate::isarch::target::RV64::default();
         use super::super::classifier::{with_campaign_classifier, Classification};
         let certify = |samples: &[Sample]| {
-            with_campaign_classifier(&paths, &facts, &shared, &target, |classify| {
+            with_campaign_classifier(&paths, &facts, &shared, &target, None, |classify| {
                 samples
                     .iter()
                     .map(|sample| classify(sample, Classification::ExternalCorpus).unwrap())
@@ -2231,12 +2248,24 @@ fn vector_uarch_schedule_weights_rare_subspaces_without_min8_saturation() {
     feedback.global_dim_discoveries[UarchSubspace::ExuArithFpVec as usize] = 99;
     feedback.global_dim_discoveries[UarchSubspace::MmuPtwPmp as usize] = 0;
 
-    let mut p_exu = CorpusEntry::new(super::super::tests::example_sample(), "p_exu".into(), "initial", None, true);
+    let mut p_exu = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "p_exu".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
     p_exu.selections = 2;
     p_exu.children_novel_buckets = 12;
     p_exu.children_vector_gain[UarchSubspace::ExuArithFpVec as usize] = 12.0;
 
-    let mut p_mmu = CorpusEntry::new(super::super::tests::example_sample(), "p_mmu".into(), "novel", None, true);
+    let mut p_mmu = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "p_mmu".into(),
+        "novel",
+        ShadowSlots::Unreplayable,
+        true,
+    );
     p_mmu.selections = 2;
     p_mmu.children_novel_buckets = 3;
     p_mmu.children_vector_gain[UarchSubspace::MmuPtwPmp as usize] = 3.0;
@@ -2254,7 +2283,13 @@ fn vector_uarch_schedule_weights_rare_subspaces_without_min8_saturation() {
     let mut state_cmp = Schedule::new(
         vec![
             vec![e_c0],
-            vec![CorpusEntry::new(super::super::tests::example_sample(), "m".into(), "initial", None, true)],
+            vec![CorpusEntry::new(
+                super::super::tests::example_sample(),
+                "m".into(),
+                "initial",
+                ShadowSlots::Unreplayable,
+                true,
+            )],
         ],
         {
             let mut fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
@@ -2288,7 +2323,13 @@ fn ensure_class_grows_vector_gain_and_round_tracking_in_lockstep() {
         path_signature: 2,
         guard_vector: "1".into(),
     };
-    let e0 = CorpusEntry::new(super::super::tests::example_sample(), "seed:0".into(), "initial", None, true);
+    let e0 = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "seed:0".into(),
+        "initial",
+        ShadowSlots::Unreplayable,
+        true,
+    );
     let fb = FeedbackState::with_mode(&FeedbackSelection::All, FeedbackMode::VectorUarch);
     let mut state = Schedule::new(vec![vec![e0]], fb, true, Instant::now());
     let directory = Directory { classes: BTreeMap::from([(c0.clone(), (7, 10))]), entries: BTreeMap::new() };
@@ -2332,10 +2373,12 @@ fn shadow_born_entry_stays_smt_eligible_and_passes_shadow_spec_across_path_jump(
         prelude: vec![0x0000_000fu32.to_le_bytes().to_vec()],
         fallthrough: vec![0x0000_0013u32.to_le_bytes().to_vec()],
         untaken_target: Vec::new(),
+        ..Default::default()
     });
     assert!(!is_hardware_only_sample(&shadow_parent));
 
-    let entry = CorpusEntry::new(shadow_parent.clone(), "mutant:shadow".into(), "novel", None, true);
+    let entry =
+        CorpusEntry::new(shadow_parent.clone(), "mutant:shadow".into(), "novel", ShadowSlots::Unreplayable, true);
     assert!(entry.smt_parent_eligible);
 
     let mut jumped_child = super::super::tests::example_sample();
@@ -2370,10 +2413,13 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
     let mut parent = child.clone();
     parent.shadow = Some(ShadowSpec {
         topology: "linear_raw".into(),
-        prelude: vec![0x0330_000fu32.to_le_bytes().to_vec()],
+        prelude: vec![0x0330_000fu32.to_le_bytes().to_vec(); 2],
         fallthrough: vec![0x0000_0013u32.to_le_bytes().to_vec()],
         untaken_target: vec![],
+        ..Default::default()
     });
+    assert!(matches!(ShadowSlots::inspect(&child, None), ShadowSlots::Unreplayable));
+    assert!(matches!(ShadowSlots::inspect(&child, Some(&isa)), ShadowSlots::FlushSlots(_)));
     let mut no_room = child.clone();
     assert!(!super::super::path_jump::inherit_compatible_shadow(&parent, &mut no_room, Some(&small)));
     assert_eq!(no_room.shadow, None);
@@ -2391,9 +2437,11 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
         &mut certificate,
         Some(&isa)
     ));
-    assert_eq!(raw.shadow, parent.shadow);
+    let mut expected = parent.shadow.clone().unwrap();
+    expected.topology = "unverified_inherited".into();
+    assert_eq!(raw.shadow.as_ref(), Some(&expected));
     assert_eq!(judged, certificate);
-    child.shadow = parent.shadow;
+    child.shadow = Some(expected);
     assert_eq!(judged.unwrap()["sample"], json!(child));
     assert_eq!(corpus::input_key(&raw), corpus::input_key(&child));
     assert_eq!(
@@ -2405,6 +2453,26 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
         [true, true, false]
     );
     isa.generate_case(&child).unwrap();
+    let spec = parent.shadow.as_mut().unwrap();
+    spec.prelude.clear();
+    spec.live_prefix = vec![0x33u32.to_le_bytes().to_vec(); 2];
+    spec.main_certified = true;
+    spec.live_prefix_certified = true;
+    spec.actual_certified = true;
+    spec.installed = true;
+    let mut raw = parent.clone();
+    let mut judged = Some(json!({"sample":raw}));
+    let mut certificate = judged.clone();
+    assert!(!super::super::path_jump::inherit_judged_shadow(
+        &parent,
+        &mut raw,
+        &mut judged,
+        &mut certificate,
+        Some(&isa)
+    ));
+    assert_eq!(raw.shadow, None);
+    assert_eq!(judged, certificate);
+    assert_eq!(judged.unwrap()["sample"].get("shadow"), None);
 }
 
 #[test]
@@ -2418,7 +2486,7 @@ fn 类内耗尽只关闭任务且软超时释放预约() {
             super::super::tests::example_sample(),
             "父本".into(),
             "initial",
-            None,
+            ShadowSlots::Unreplayable,
             true,
         ));
         state.generating.insert(key);
@@ -2595,4 +2663,79 @@ fn 向量死路径仅在已恢复的有效配置下允许依赖配置的运算()
     assert!(isa.shadow_encoding_allowed(&sample, &dependent));
     sample.pre_registers.insert("vtype".into(), json!({"bits": format!("{:064b}", 1u64 << 63)}));
     assert!(!isa.shadow_encoding_allowed(&sample, &dependent));
+}
+
+#[cfg(all(feature = "fuzz-prelude", feature = "fuzz-shadow"))]
+#[test]
+fn 活前导和死路径分别耗尽() {
+    let slots = FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true };
+    let mut entry = CorpusEntry::new(
+        super::super::tests::example_sample(),
+        "fixture".into(),
+        "initial",
+        ShadowSlots::FlushSlots(slots),
+        true,
+    );
+    entry.live_available = true;
+    let mut no_dead = entry.clone();
+    no_dead.configure_shadow(false, 0, None);
+    assert_eq!(no_dead.shadow_choices(), (false, false));
+    assert_eq!(entry.shadow_choices(), (true, true));
+    let mut rng = rand::rngs::mock::StepRng::new(1, 0);
+    assert!(matches!(entry.choose_shadow(&mut rng), ShadowAttempt::Live));
+    for _ in 0..SHADOW_EXHAUST_LIMIT {
+        *entry.failures(ShadowAttempt::Live) += 1;
+    }
+    assert_eq!((entry.shadow_failures, entry.live_failures), (0, SHADOW_EXHAUST_LIMIT));
+    assert!(matches!(entry.choose_shadow(&mut rng), ShadowAttempt::Dead(_)));
+    assert_eq!(entry.shadow_choices(), (true, false));
+    entry.shadow_failures = SHADOW_EXHAUST_LIMIT;
+    assert_eq!(entry.shadow_choices(), (false, false));
+    entry.live_failures = 0;
+    entry.slots = ShadowSlots::LivePrefixOnly;
+    assert_eq!(entry.shadow_choices(), (false, true));
+    entry.slots = ShadowSlots::Unreplayable;
+    assert_eq!(entry.shadow_choices(), (false, false));
+}
+
+#[cfg(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))]
+#[test]
+fn 活前导只累计自身有效反馈并记录重复执行增量() {
+    use isla_lib::executor::samples::ShadowSpec;
+    let root = std::env::temp_dir().join(format!("live-credit-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    let mut child = parent.clone();
+    child.shadow = Some(ShadowSpec {
+        live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+        main_certified: true,
+        live_prefix_certified: true,
+        actual_certified: true,
+        installed: true,
+        ..Default::default()
+    });
+    let cases = [("cancelled", "A"), ("agree", "A"), ("agree", "B"), ("agree", "B")]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (bucket, point))| {
+            let id = i + 1;
+            child.sample_id = id as u64;
+            let mut result = ExecutionResult::new(id, difftest::tests::mock_comparison(id, child.sample_id, bucket));
+            let coverage = root.join(format!("{id}.dat"));
+            std::fs::write(&coverage, format!("COVERAGE-3\nC '{point}' 1\n")).unwrap();
+            result.coverage_file = Some(coverage);
+            (child.clone(), Some(result))
+        })
+        .collect();
+    record_sample_feedback(&root, &parent, cases, "verilator_cov".parse().unwrap());
+    let admitted = lines(&root.join("corpus-added.jsonl"));
+    assert_eq!(admitted.len(), 1);
+    assert_eq!((&admitted[0]["sample_id"], &admitted[0]["live_credit"]), (&json!(2), &json!(1)));
+    let journal = lines(&root.join("feedback-state.jsonl"));
+    assert_eq!(
+        journal.iter().map(|row| row["live_gain"].clone()).collect::<Vec<_>>(),
+        vec![Value::Null, Value::Null, json!([2, 1]), Value::Null]
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

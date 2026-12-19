@@ -257,6 +257,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     let facts = [FastFacts::analyze(&path, &mut solver, &[]).unwrap()];
     assert!(!facts[0].is_complete());
     let paths = [ResidentPath {
+        coverage: Default::default(),
         clause_id: String::new(),
         signature: 123,
         checkpoint: checkpoint(&mut solver),
@@ -307,7 +308,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     // 单路径在一批内只恢复一次检查点，快档和认证交替绑定不同的输入。
     TEST_SCAN.set((0, 0, 0));
     for round in 1..=2 {
-        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), |classify| {
+        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), None, |classify| {
             for bit in ["0", "1", "0"] {
                 sample.pre_registers.insert("high".into(), json!({"bits":bit}));
                 for mode in [Classification::Fast, Classification::Certified] {
@@ -345,6 +346,7 @@ fn 快档与认证档跨批次绑定确定的后态并逐路径释放求解器()
     assert!(facts.is_complete());
     let facts = [facts];
     let paths = [ResidentPath {
+        coverage: Default::default(),
         clause_id: String::new(),
         signature: 123,
         checkpoint: checkpoint(&mut solver),
@@ -359,7 +361,7 @@ fn 快档与认证档跨批次绑定确定的后态并逐路径释放求解器()
     sample.pre_memory.clear();
     TEST_SCAN.set((0, 0, 0));
     for (round, inputs) in [(1, [("00", "0"), ("10", "1")]), (2, [("01", "0"), ("11", "1")])] {
-        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), |classify| {
+        with_campaign_classifier(&paths, &facts, &shared, &RV64::default(), None, |classify| {
             for (bits, expected) in inputs {
                 sample.pre_registers.insert("x".into(), json!({"bits":bits}));
                 profile::reset();
@@ -388,6 +390,7 @@ fn check_duplicate_paths(
     // 两条路径都接纳此输入。第二次判定必须在第一个求解器释放后进行。
     let [first] = paths;
     let second = ResidentPath {
+        coverage: Default::default(),
         clause_id: first.clause_id.clone(),
         signature: 124,
         checkpoint: first.checkpoint.clone(),
@@ -408,7 +411,7 @@ fn check_duplicate_paths(
         );
         assert_eq!(TEST_SCAN.get(), (0, 1, 2));
         TEST_SCAN.set((0, 0, 0));
-        with_campaign_classifier(&paths, &facts, shared, &RV64::default(), |classify| {
+        with_campaign_classifier(&paths, &facts, shared, &RV64::default(), None, |classify| {
             assert!(
                 matches!(classify(sample, mode), Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
             );
@@ -895,6 +898,7 @@ fn corpus_input_key_distinguishes_shadow_variants_of_same_parent_sample() {
         prelude: Vec::new(),
         fallthrough: vec![vec![0x25, 0x9c]],
         untaken_target: Vec::new(),
+        ..Default::default()
     });
     let mut with_diamond = base.clone();
     with_diamond.shadow = Some(ShadowSpec {
@@ -902,6 +906,7 @@ fn corpus_input_key_distinguishes_shadow_variants_of_same_parent_sample() {
         prelude: Vec::new(),
         fallthrough: vec![vec![0x25, 0x9c]],
         untaken_target: Vec::new(),
+        ..Default::default()
     });
     let mut with_different_bytes = with_raw.clone();
     with_different_bytes.shadow.as_mut().unwrap().fallthrough.push(vec![0x33, 0x05, 0xf4, 0x02]);
@@ -911,7 +916,7 @@ fn corpus_input_key_distinguishes_shadow_variants_of_same_parent_sample() {
     let k2 = super::corpus::input_key(&with_diamond);
     let k3 = super::corpus::input_key(&with_different_bytes);
     assert_ne!(k0, k1);
-    assert_ne!(k1, k2);
+    assert_eq!(k1, k2); // 拓扑标签不改变执行输入。
     assert_ne!(k1, k3);
 
     // P1-14: 输入去重键必须区分不同 prelude、prelude 顺序以及空 prelude 与无 shadow。
@@ -1031,4 +1036,29 @@ fn simfuzz_mode_cli_flag_defaults_to_off_and_parses_all_modes() {
     ];
     let bad_matches = opts.parse(&bad_args).unwrap();
     assert!(Options::parse(&bad_matches).is_err());
+}
+
+#[test]
+fn 活前导外部标志一律失效且不参与输入去重() {
+    let mut sample = example_sample();
+    let mut raw = serde_json::to_value(&sample).unwrap();
+    raw["shadow"] = json!({"topology":"任意标签","live_prefix":[[1,2,3,4],[4,3,2,1]],
+        "main_certified":true,"live_prefix_certified":true,"actual_certified":true,"installed":true});
+    sample = serde_json::from_value(raw).unwrap();
+    let key = super::corpus::input_key(&sample);
+    let spec = sample.shadow.as_mut().unwrap();
+    assert_eq!(
+        (spec.main_certified, spec.live_prefix_certified, spec.actual_certified, spec.installed),
+        (false, false, false, false)
+    );
+    spec.main_certified = true;
+    spec.live_prefix_certified = true;
+    spec.actual_certified = true;
+    spec.installed = true;
+    assert_eq!(key, super::corpus::input_key(&sample));
+    let mut child = example_sample();
+    assert!(!super::path_jump::inherit_compatible_shadow(&sample, &mut child, Some(&Riscv64Isa::new())));
+    assert!(child.shadow.is_none());
+    sample.shadow.as_mut().unwrap().live_prefix.reverse();
+    assert_ne!(key, super::corpus::input_key(&sample));
 }

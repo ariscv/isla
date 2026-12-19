@@ -206,10 +206,10 @@ pub(super) fn verify(
         if payload.checked_sub(prelude_bytes.len() as u64) != Some(prep)
             || load(prep, prelude_bytes.len() as u64, ph::PF_X) != Some(prelude_bytes.as_slice())
         {
-            return Err("ELF 前导序列化屏障位置或机器码不一致".into());
+            return Err("ELF 前导位置或机器码不一致".into());
         }
     } else if artifact.symbols.contains_key("payload_prelude") {
-        return Err("ELF 包含未登记的前导序列化屏障".into());
+        return Err("ELF 包含未登记的前导".into());
     }
     let exit_jump_pc = shadow_end;
     for (&pc, &(word, width)) in &instructions {

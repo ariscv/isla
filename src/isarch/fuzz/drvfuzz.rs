@@ -792,7 +792,12 @@ mod tests {
         let mut saw_div_zero_or_overflow = false;
         for _ in 0..16 {
             let mut s = sample_with_insn("zDIV", div_enc);
+            s.shadow = Some(isla_lib::executor::samples::ShadowSpec {
+                live_prefix: vec![0x33u32.to_le_bytes().to_vec(); 2],
+                ..Default::default()
+            });
             let ops = apply_sdmodel_mutation(&mut s, &isa, &mut rng, true);
+            assert_eq!(s.shadow, None);
             assert!(
                 matches!(s.terminal, Terminal::SailException { ref throw_location } if throw_location == "hardware_only")
             );

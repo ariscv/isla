@@ -17,7 +17,29 @@ use std::time::Instant;
 #[path = "resident_fast.rs"]
 mod fast;
 
+/// 与每条路径一起搬移，合并多个缓存时不能借用首个子句的完整性。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClauseCoverage {
+    pub complete: bool,
+    pub filtered: bool,
+    pub source_matches: bool,
+    pub path_count: usize,
+    pub entry_events: usize,
+}
+
+impl ClauseCoverage {
+    pub fn complete(path_count: usize) -> Self {
+        Self { complete: true, filtered: false, source_matches: true, path_count, entry_events: 0 }
+    }
+
+    pub fn permits(self, count: usize) -> bool {
+        self.complete && !self.filtered && self.source_matches && count != 0 && self.path_count == count
+    }
+}
+
+#[derive(Clone)]
 pub struct ResidentPath<B: BV> {
+    pub coverage: ClauseCoverage,
     pub clause_id: String,
     pub checkpoint: Checkpoint<B>,
     pub path: SamplePath<B>,

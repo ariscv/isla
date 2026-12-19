@@ -2316,6 +2316,10 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                         // 驻留记录只持有共享检查点和重放所需的路径数据。
                         drop(solver);
                         let resident = super::resident::ResidentPath {
+                            coverage: super::resident::ClauseCoverage {
+                                entry_events: entry_event_counts[frame.encoding_root()],
+                                ..Default::default()
+                            },
                             clause_id: instruction_name.into(),
                             checkpoint: point,
                             path: sample_path,
@@ -2482,6 +2486,10 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     );
                                 }
                                 let resident = super::resident::ResidentPath {
+                                    coverage: super::resident::ClauseCoverage {
+                                        entry_events: entry_event_counts[frame.encoding_root()],
+                                        ..Default::default()
+                                    },
                                     clause_id: instruction_name.into(),
                                     checkpoint: checkpoint(&mut solver),
                                     path: sample_path.clone(),
@@ -3427,11 +3435,31 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     state.summary.solver_path_drops = shared_state.execution_stats.solver_path_drops_since(drop_start);
     let invalid_exploration = state.summary.solver_path_drops.count > 0;
     let start_consumers = !invalid_exploration && isla_lib::executor::program_control::reason().is_none();
+    let mut paths = resident_paths.into_inner().unwrap();
+    let count = paths.len();
+    for path in &mut paths {
+        path.coverage = super::resident::ClauseCoverage {
+            entry_events: path.coverage.entry_events,
+            complete: state.summary.status() == "finished"
+                && state.summary.assertion_filtered_paths == 0
+                && state.summary.execution_timeouts == 0
+                && state.summary.smt_timeouts == 0
+                && fixed_inputs.instruction.is_none()
+                && fixed_inputs.prestate.is_empty()
+                && hint_label.is_none()
+                && slice_label.is_none()
+                && case_limit.is_none()
+                && quota.is_none()
+                && start_consumers,
+            filtered: !samples.filter_model_exceptions.is_empty(),
+            ..super::resident::ClauseCoverage::complete(count)
+        };
+    }
     if let Some(session) = samples.fuzz.as_ref().filter(|_| start_consumers) {
         cache.summary = state.summary.clone();
         super::fuzz::run(
             session,
-            resident_paths.into_inner().unwrap(),
+            paths,
             shared_state,
             target,
             num_threads,
@@ -3442,7 +3470,6 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         )
         .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
     } else if samples.path_cache.write.is_some() {
-        let mut paths = resident_paths.into_inner().unwrap();
         paths.sort_by_key(|p| p.signature);
         let mut timing = super::path_cache::Timing::default();
         let facts_started = std::time::Instant::now();
@@ -3477,7 +3504,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         }
     } else if let Some(checker) = samples.resident.as_ref().filter(|_| start_consumers && encoding_roots != 0) {
         super::resident::run(
-            resident_paths.into_inner().unwrap(),
+            paths,
             checker,
             shared_state,
             target,
@@ -3686,6 +3713,7 @@ mod tests {
         }
         let mut target = RV64::default();
         let paths = vec![ResidentPath {
+            coverage: Default::default(),
             clause_id: clause.into(),
             signature: 42,
             checkpoint: checkpoint(&mut solver),

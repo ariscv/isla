@@ -1,5 +1,5 @@
 //! 流式发布 campaign 样本、差分证据与可重放的反馈记录。
-use super::{corpus, CampaignSchedule, ClassIdentity, CorpusEntry, Directory, Schedule, Submission};
+use super::{corpus, CampaignSchedule, ClassIdentity, CorpusEntry, Directory, Schedule, ShadowSlots, Submission};
 use crate::isarch::fuzz::{
     feedback::{self, Feature, FeedbackSelection, FeedbackState},
     io::{self, read_lines, write_json, JsonLines},
@@ -131,6 +131,9 @@ impl DifftestResults {
 struct FeedbackRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     sample_id: Option<u64>,
+    // 已接纳窗口再次执行时的增量，首次接纳的信用随语料接纳记录持久化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_gain: Option<(u64, usize)>,
     // 从每份输出的原始字节位置重放，重复启动不会追加重复行。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rows: BTreeMap<String, (u64, String)>,
@@ -296,7 +299,10 @@ impl<'a> CampaignOutput<'a> {
                     value => panic!("未知语料来源：{value}"),
                 };
                 let input_id = row["input_id"].as_str().expect("语料接纳缺少语料标识");
-                assert!(origins.insert(id, (origin, input_id)).is_none(), "语料接纳重复记录样本 {id}");
+                assert!(
+                    origins.insert(id, (origin, input_id, row["live_credit"].as_u64().unwrap_or(0) as usize)).is_none(),
+                    "语料接纳重复记录样本 {id}"
+                );
             }
         }
         let replay_isa = options.difftest.as_ref().map(|selection| selection.platform.isa());
@@ -314,14 +320,18 @@ impl<'a> CampaignOutput<'a> {
                     let _ = fcov.record_feature(&feat);
                 }
             }
-            let (origin, input_id) = origins.get(&sample.sample_id).map_or_else(
-                || ("initial", format!("initial:{}", sample.sample_id)),
-                |&(origin, input_id)| (origin, input_id.to_owned()),
+            let (origin, input_id, credit) = origins.get(&sample.sample_id).map_or_else(
+                || ("initial", format!("initial:{}", sample.sample_id), 0),
+                |&(origin, input_id, credit)| (origin, input_id.to_owned(), credit),
             );
             let slots =
-                if shadow_enabled { crate::isarch::fuzz::shadow::flush_slots(sample, replay_isa) } else { None };
+                if shadow_enabled { ShadowSlots::inspect(sample, replay_isa) } else { ShadowSlots::Unreplayable };
             let smt_parent_eligible = !super::is_hardware_only_sample(sample);
-            entries[index].push(CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible));
+            let mut entry = CorpusEntry::new(sample.clone(), input_id, origin, slots, smt_parent_eligible);
+            if sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified()) {
+                entry.live_credit = credit;
+            }
+            entries[index].push(entry);
         }
         #[cfg(feature = "fuzz-drvfuzz")]
         let drvfuzz_weighted = options.drvfuzz_mode.is_only();
@@ -400,8 +410,20 @@ impl<'a> CampaignOutput<'a> {
                 }
                 history_max = report::recorded_max_sample_id(source, &source.join("difftest"));
             }
+            let mut live_entries: BTreeMap<_, _> = state
+                .entries
+                .iter_mut()
+                .flatten()
+                .filter(|entry| entry.sample.shadow.as_ref().is_some_and(|s| s.live_prefix_is_certified()))
+                .map(|entry| (entry.sample.sample_id, entry))
+                .collect();
             for mut record in read_lines::<FeedbackRecord>(&source.join(JOURNAL)) {
                 journal_max = journal_max.max(record.sample_id);
+                if let Some((id, gain)) = record.live_gain {
+                    if let Some(entry) = live_entries.get_mut(&id) {
+                        entry.live_credit = entry.live_credit.saturating_add(gain);
+                    }
+                }
                 let saved_path = record
                     .difftest
                     .as_ref()
@@ -514,7 +536,17 @@ impl<'a> CampaignOutput<'a> {
                 .as_ref()
                 .filter(|_| (static_actual_class.is_some() || path_jump_active) && can_admit && effective)
                 .map(|row| {
-                    let sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
+                    let mut sample = serde_json::from_value::<Sample>(row["sample"].clone()).unwrap();
+                    if sample.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+                        assert!(input.sample.shadow.as_ref().is_some_and(|s| {
+                            s.is_live_prefix()
+                                && s.main_certified
+                                && s.live_prefix_certified
+                                && s.actual_certified
+                                && (self.replay_isa.is_none() || s.installed)
+                        }));
+                        sample.shadow.clone_from(&input.sample.shadow);
+                    }
                     let key = corpus::input_key(&sample);
                     (sample, key)
                 })
@@ -524,11 +556,12 @@ impl<'a> CampaignOutput<'a> {
         let admitted_flush_slots = if schedule.state.lock().unwrap().shadow_enabled {
             certified_sample
                 .as_ref()
-                .and_then(|(sample, _)| crate::isarch::fuzz::shadow::flush_slots(sample, self.replay_isa))
+                .map_or(ShadowSlots::Unreplayable, |(sample, _)| ShadowSlots::inspect(sample, self.replay_isa))
         } else {
-            None
+            ShadowSlots::Unreplayable
         };
 
+        let mut live_gain = None;
         let (added, new_coverage, scores) = {
             let mut state = schedule.state.lock().unwrap();
             let mut was_new_dynamic_class = false;
@@ -648,6 +681,23 @@ impl<'a> CampaignOutput<'a> {
                     entry.stale_near_streak = entry.stale_near_streak.saturating_add(1);
                 }
             }
+            if new_coverage != 0 {
+                if let (Some(class), Some((sample, key))) = (actual_class, &certified_sample) {
+                    if sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified())
+                        && state.keys.contains(key)
+                    {
+                        let (dead, limit) = (state.dead_enabled, state.live_limit);
+                        if let Some(entry) = state.entries[class].iter_mut().find(|e| {
+                            corpus::input_key(&e.sample) == *key
+                                && e.sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified())
+                        }) {
+                            entry.live_credit = entry.live_credit.saturating_add(new_coverage);
+                            entry.configure_shadow(dead, limit, self.replay_isa);
+                            live_gain = Some((entry.sample.sample_id, new_coverage));
+                        }
+                    }
+                }
+            }
             let credible = !known && (new_coverage != 0 || finding_reward);
             let added = actual_class
                 .filter(|&class| {
@@ -668,7 +718,7 @@ impl<'a> CampaignOutput<'a> {
                     state.keys.insert(*key).then(|| {
                         let origin = if regression { "known_bug_seed" } else { "novel" };
                         let id = format!("mutant:{index}");
-                        let slots = if is_hw_only { None } else { admitted_flush_slots };
+                        let slots = if is_hw_only { ShadowSlots::Unreplayable } else { admitted_flush_slots };
                         let parent_smt_eligible = input
                             .parent_entry
                             .and_then(|(p, e)| state.entries.get(p).and_then(|v| v.get(e)))
@@ -679,6 +729,10 @@ impl<'a> CampaignOutput<'a> {
                             && !super::is_hardware_only_sample(sample);
                         let mut new_entry =
                             CorpusEntry::new(sample.clone(), id.clone(), origin, slots, smt_parent_eligible);
+                        if sample.shadow.as_ref().is_some_and(|spec| spec.live_prefix_is_certified()) {
+                            new_entry.live_credit = new_coverage;
+                        }
+                        new_entry.configure_shadow(state.dead_enabled, state.live_limit, self.replay_isa);
                         new_entry.born_from_near = input.record["operator"] == "near_jump";
                         state.entries[class].push(new_entry);
                         if options.control_percent < 100 {
@@ -730,7 +784,8 @@ impl<'a> CampaignOutput<'a> {
                 rows.insert(
                     ADMISSIONS,
                     json!({"sample_id":sample.sample_id,"identity":identity,"input_id":id,
-                    "origin":origin,"parent":input.record["parent_corpus_entry"]}),
+                    "origin":origin,"parent":input.record["parent_corpus_entry"],
+                    "live_credit":if sample.shadow.as_ref().is_some_and(|spec|spec.live_prefix_is_certified()){new_coverage}else{0}}),
                 );
             }
         }
@@ -765,6 +820,7 @@ impl<'a> CampaignOutput<'a> {
             rows.insert("findings.jsonl", finding.clone());
         }
         let record = FeedbackRecord {
+            live_gain,
             sample_id: Some(input.sample.sample_id),
             model,
             points,

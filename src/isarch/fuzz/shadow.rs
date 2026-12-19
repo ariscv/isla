@@ -1,6 +1,9 @@
 //! 基于 Sail/Isla 原生 `$instruction` 符号操作数识别的投机冲刷阴影依赖图合成。
 //! 不做任何机器码 5-bit 手工位域替换；所有阴影指令均经 `ResidentPath` 的 Sail `encdec` 约束物化。
 //! 所有具体 ISA 寄存器域、退休判定、编码合法性与冲刷槽位均通过 `Isa` trait 查询，保持模型无关。
+#[cfg(feature = "fuzz-prelude")]
+mod live;
+use super::FlushSlots;
 pub use crate::isarch::isa::RegBank;
 use crate::isarch::{isa::Isa, resident::ResidentPath};
 use isla_lib::{
@@ -18,6 +21,10 @@ use isla_lib::{
     source_loc::SourceLoc,
     zencode,
 };
+#[cfg(feature = "fuzz-prelude")]
+pub(super) use live::prove_live_prefix;
+#[cfg(all(feature = "fuzz-prelude", test))]
+use live::val_must_retire;
 use rand::{seq::SliceRandom, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,7 +47,7 @@ pub struct OperandRole {
     pub sym: Sym,
     pub width: u32,
     pub bank: RegBank,
-    /// 架构寄存器名（如 `"x8"`、`"x31"`、`"f4"`、`"vr2"`） -> MSB 优先位串（如 `"000"`、`"11111"`）。
+    /// 架构寄存器名 -> MSB 优先位串（如 `"000"`、`"11111"`）。
     pub domain: BTreeMap<String, String>,
     /// MSB 优先位串 -> 架构寄存器名。
     pub reverse_domain: BTreeMap<String, String>,
@@ -137,12 +144,22 @@ pub struct ShadowGrowthConfig {
     pub max_len: usize,
     pub initial_max_prefix: usize,
     pub max_prefix: usize,
+    pub initial_live_prefix_len: usize,
+    pub max_live_prefix_len: usize,
     pub allow_incremental_grow: bool,
 }
 
 impl Default for ShadowGrowthConfig {
     fn default() -> Self {
-        Self { initial_max_len: 6, max_len: 24, initial_max_prefix: 4, max_prefix: 16, allow_incremental_grow: true }
+        Self {
+            initial_max_len: 6,
+            max_len: 24,
+            initial_max_prefix: 4,
+            max_prefix: 16,
+            initial_live_prefix_len: 2,
+            max_live_prefix_len: 6,
+            allow_incremental_grow: true,
+        }
     }
 }
 
@@ -154,6 +171,8 @@ impl ShadowGrowthConfig {
             max_len: self.initial_max_len,
             initial_max_prefix: self.initial_max_prefix,
             max_prefix: self.initial_max_prefix,
+            initial_live_prefix_len: self.initial_live_prefix_len,
+            max_live_prefix_len: self.initial_live_prefix_len,
             allow_incremental_grow: false,
         }
     }
@@ -174,6 +193,13 @@ impl ShadowGrowthConfig {
         }
         if let Some(v) = table.get("max_prefix").and_then(toml::Value::as_integer) {
             cfg.max_prefix = usize::try_from(v).unwrap_or(cfg.max_prefix).max(cfg.initial_max_prefix);
+        }
+        if let Some(v) = table.get("initial_live_prefix_len").and_then(toml::Value::as_integer) {
+            cfg.initial_live_prefix_len = usize::try_from(v).expect("活前导初始长度不能为负").clamp(2, 6);
+        }
+        if let Some(v) = table.get("max_live_prefix_len").and_then(toml::Value::as_integer) {
+            cfg.max_live_prefix_len =
+                usize::try_from(v).expect("活前导上限不能为负").clamp(cfg.initial_live_prefix_len, 6);
         }
         cfg
     }
@@ -196,13 +222,6 @@ impl HazardTopology {
             Self::WarAndControl => "war_and_control",
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlushSlots {
-    pub fallthrough: bool,
-    pub untaken_target: bool,
-    pub is_sync_trap: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -804,7 +823,7 @@ fn analyze_single_path<B: BV>(
     let mut static_support = Support::new(static_defs, types.clone());
     let mut support = Support::new(definitions, types);
 
-    // 提取仅约束单个 $instruction 寄存器叶子的路径断言（例如 rd != 0、rd != 2、向量对齐约束）。
+    // 提取仅约束单个 $instruction 寄存器叶子的路径断言（例如目的槽位排除值、向量对齐约束）。
     let mut pure_leaf_assertions: HashMap<Sym, Vec<Exp<Sym>>> = HashMap::new();
     let leaf_by_id: HashMap<u32, Sym> = reg_leaves.iter().map(|l| (l.sym.as_u32(), l.sym)).collect();
     for assertion in &assertions {
@@ -889,9 +908,11 @@ fn analyze_single_path<B: BV>(
                 if active.len() == 1 || (bank == RegBank::Vr && !active.is_empty()) {
                     let reg_name = &active[0].1;
                     domain.entry(reg_name.clone()).or_insert(bits_str);
-                } else if active.is_empty() && bank == RegBank::Gpr && v == 0 {
-                    if let Some(zero_reg) = isa.zero_register_name() {
-                        domain.insert(zero_reg.into(), bits_str);
+                } else if active.is_empty() {
+                    if let Some((zero, bits)) = isa.zero_register_encoding(bank, leaf.width, &domain) {
+                        if bits == bits_str && isa.zero_register_name() == Some(zero) {
+                            domain.insert(zero.into(), bits);
+                        }
                     }
                 }
             }
@@ -1177,7 +1198,7 @@ fn analyze_single_path<B: BV>(
         }
     }
 
-    // 步骤 3：固定所有显式 src/dst 槽位后，仍然保留在活动读取集中的架构寄存器即为隐式源寄存器（如 c.lwsp 的 x2、掩码向量的 vr0）。
+    // 步骤 3：固定所有显式 src/dst 槽位后，仍然保留在活动读取集中的架构寄存器即为隐式源寄存器。
     let mut fixed_bindings = HashMap::new();
     let mut chosen_explicit_regs = BTreeSet::new();
     for (leaf, allowed) in &leaf_valid_map {
@@ -1390,6 +1411,8 @@ pub fn analyze_paths<B: BV>(
 
 pub struct ShadowCatalog<B: BV = B64> {
     pub signatures: Vec<ClauseIoSignature>,
+    #[cfg(feature = "fuzz-prelude")]
+    pub(super) live_candidates: Vec<usize>,
     by_key: BTreeMap<(String, u64), usize>,
     cluster_index: BTreeMap<SemanticClusterKey, BTreeMap<String, Vec<usize>>>,
     encoding_checkpoints: Vec<Option<Checkpoint<B>>>,
@@ -1410,6 +1433,8 @@ impl<B: BV> ShadowCatalog<B> {
     pub fn empty() -> Self {
         Self {
             signatures: Vec::new(),
+            #[cfg(feature = "fuzz-prelude")]
+            live_candidates: Vec::new(),
             by_key: BTreeMap::new(),
             cluster_index: BTreeMap::new(),
             encoding_checkpoints: Vec::new(),
@@ -1450,7 +1475,7 @@ impl<B: BV> ShadowCatalog<B> {
             };
             Some(p.checkpoint.with_instruction_assertions(&scope_val))
         };
-        let encoding_checkpoints = if workers <= 1 || !needs_encoding.iter().any(|&v| v) {
+        let encoding_checkpoints: Vec<_> = if workers <= 1 || !needs_encoding.iter().any(|&v| v) {
             paths.iter().enumerate().map(|(idx, p)| needs_encoding[idx].then(|| encoding_scope(p)).flatten()).collect()
         } else {
             let chunk_size = paths.len().div_ceil(workers);
@@ -1505,7 +1530,30 @@ impl<B: BV> ShadowCatalog<B> {
                 );
             }
         }
-        Self { signatures, by_key, cluster_index, encoding_checkpoints, encoding_cache: Mutex::new(HashMap::new()) }
+        #[cfg(feature = "fuzz-prelude")]
+        let live_candidates = {
+            let complete = live::complete_clauses(paths);
+            signatures
+                .iter()
+                .enumerate()
+                .filter_map(|(i, sig)| {
+                    let path = &paths[i];
+                    (complete.contains(path.clause_id.as_str())
+                        && encoding_checkpoints[i].is_some()
+                        && live::LivePrefixProfile::new(path, shared, isa).candidate(sig, isa))
+                    .then_some(i)
+                })
+                .collect()
+        };
+        Self {
+            signatures,
+            #[cfg(feature = "fuzz-prelude")]
+            live_candidates,
+            by_key,
+            cluster_index,
+            encoding_checkpoints,
+            encoding_cache: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn has_candidates(&self) -> bool {
@@ -1515,14 +1563,6 @@ impl<B: BV> ShadowCatalog<B> {
     pub fn signature_for(&self, clause_id: &str, path_signature: u64) -> Option<&ClauseIoSignature> {
         self.by_key.get(&(clause_id.to_owned(), path_signature)).map(|&idx| &self.signatures[idx])
     }
-}
-
-/// 判定样本是否存在死路径流水线冲刷槽位（顺序落点 `fallthrough` 或未跳条件分支预测目标 `untaken_target`）。
-pub fn flush_slots(sample: &Sample, isa: Option<&dyn Isa>) -> Option<FlushSlots> {
-    let isa = isa?;
-    let case = isa.generate_case(sample).ok()?;
-    let (fallthrough, untaken_target, is_sync_trap) = isa.flush_slots_for_case(&case);
-    (fallthrough || untaken_target).then_some(FlushSlots { fallthrough, untaken_target, is_sync_trap })
 }
 
 impl<B: BV> ShadowCatalog<B> {
@@ -2133,6 +2173,7 @@ impl<B: BV> ShadowCatalog<B> {
             prelude: parent.shadow.as_ref().map(|s| s.prelude.clone()).unwrap_or_default(),
             fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
             untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
+            ..Default::default()
         };
         let full_window_len = spec.fallthrough.len().max(spec.untaken_target.len());
         let stats = window.stats(inherited, full_window_len);
@@ -2235,6 +2276,7 @@ impl<B: BV> ShadowCatalog<B> {
                         prelude: prev.prelude.clone(),
                         fallthrough: if slots.fallthrough { grown.clone() } else { Vec::new() },
                         untaken_target: if slots.untaken_target { grown } else { Vec::new() },
+                        ..Default::default()
                     };
                     return Some((parent.clone(), spec, false, Value::Null));
                 }
@@ -2255,6 +2297,7 @@ impl<B: BV> ShadowCatalog<B> {
             prelude: parent.shadow.as_ref().map(|s| s.prelude.clone()).unwrap_or_default(),
             fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
             untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
+            ..Default::default()
         };
         Some((parent.clone(), spec, false, Value::Null))
     }
@@ -2409,847 +2452,4 @@ fn materialize_on_solver<B: BV>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use isla_lib::{
-        ir::{SharedState, Symtab},
-        smt::{checkpoint, Config, Context},
-    };
-    use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
-    use serde_json::json;
-
-    /// 构造带真实 Sail 风格符号 `$instruction`、`$encoding`、寄存器读写守卫及 `Ite` 读多路器的 `ResidentPath` 测试集：
-    /// 0: 32-bit `ADD`（双 `%bv5` 源 `rs1`/`rs2` + `%bv5` 目的 `rd`）
-    /// 1: 16-bit `C_ADDW`（`%bv3` 读改写 `rsd` 映射 `x8..x15` + `%bv3` 源 `rs2` 映射 `x8..x15`）
-    /// 2: 16-bit `C_JALR`（`%bv5` 源 `rs1 != 0` + 隐式写 `x1`）
-    /// 3: 32-bit `LOAD` 退休路径（`%bv12` 立即数 + `%bv5` `rs1` + `%bv5` `rd`）
-    /// 4: 32-bit `LOAD` 同步异常路径（早陷入无寄存器写回，验证从同子句退休路径继承语法 `dst` `rd`）
-    fn build_fixture_paths() -> (SharedState<'static, B64>, Vec<ResidentPath<B64>>) {
-        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        let mut symtab = Symtab::new();
-        let intern = |symtab: &mut Symtab<'static>, raw: &str| {
-            let encoded: &'static str = Box::leak(zencode::encode(raw).into_boxed_str());
-            symtab.intern(encoded)
-        };
-        let ctor_add = intern(&mut symtab, "RTYPE");
-        let ctor_c_addw = intern(&mut symtab, "C_ADDW");
-        let ctor_c_jalr = intern(&mut symtab, "C_JALR");
-        let ctor_load = intern(&mut symtab, "LOAD");
-        let ctor_retire = intern(&mut symtab, "Retire_Success");
-        let ctor_mem_exc = intern(&mut symtab, "Memory_Exception");
-        let f_rs1 = intern(&mut symtab, "rs1");
-        let f_rs2 = intern(&mut symtab, "rs2");
-        let f_rd = intern(&mut symtab, "rd");
-        let f_rsd = intern(&mut symtab, "rsd");
-        let f_imm = intern(&mut symtab, "imm");
-        let shared = SharedState::<B64>::empty(symtab);
-
-        let mk_gpr_pre = |solver: &mut Solver<B64>| -> BTreeMap<String, (Sym, Val<B64>)> {
-            (1..32u8)
-                .map(|i| {
-                    let s = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
-                    (format!("x{i}"), (s, Val::Symbolic(s)))
-                })
-                .collect()
-        };
-        let mk_rx_mux =
-            |solver: &mut Solver<B64>, idx_exp: Exp<Sym>, gprs: &BTreeMap<String, (Sym, Val<B64>)>| -> Sym {
-                let mut mux = Exp::Bits64(B64::new(0, 64));
-                for i in 1..32u8 {
-                    let (pre_sym, _) = gprs[&format!("x{i}")];
-                    mux = Exp::Ite(
-                        Box::new(Exp::Eq(Box::new(idx_exp.clone()), Box::new(Exp::Bits64(B64::new(i as u64, 5))))),
-                        Box::new(Exp::Var(pre_sym)),
-                        Box::new(mux),
-                    );
-                }
-                solver.define_const(mux, SourceLoc::unknown())
-            };
-
-        let ctx = Context::new(Config::new());
-        let mut paths = Vec::new();
-
-        // 0: RTYPE ADD (opcode 0x33): [7'b0, rs2(5), rs1(5), 3'b0, rd(5), 7'b0110011]
-        {
-            let mut solver = Solver::<B64>::new(&ctx);
-            let gprs = mk_gpr_pre(&mut solver);
-            let rs1 = solver.declare_const(Ty::BitVec(5), SourceLoc::unknown());
-            let rs2 = solver.declare_const(Ty::BitVec(5), SourceLoc::unknown());
-            let rd = solver.declare_const(Ty::BitVec(5), SourceLoc::unknown());
-            let expected_enc = Exp::Concat(
-                Box::new(Exp::Bits64(B64::new(0, 7))),
-                Box::new(Exp::Concat(
-                    Box::new(Exp::Var(rs2)),
-                    Box::new(Exp::Concat(
-                        Box::new(Exp::Var(rs1)),
-                        Box::new(Exp::Concat(
-                            Box::new(Exp::Bits64(B64::new(0, 3))),
-                            Box::new(Exp::Concat(Box::new(Exp::Var(rd)), Box::new(Exp::Bits64(B64::new(0x33, 7))))),
-                        )),
-                    )),
-                )),
-            );
-            let enc = solver.define_const(expected_enc, SourceLoc::unknown());
-            let v1 = mk_rx_mux(&mut solver, Exp::Var(rs1), &gprs);
-            let v2 = mk_rx_mux(&mut solver, Exp::Var(rs2), &gprs);
-            let sum =
-                solver.define_const(Exp::Bvadd(Box::new(Exp::Var(v1)), Box::new(Exp::Var(v2))), SourceLoc::unknown());
-            let mut pre = BTreeMap::new();
-            let mut post = BTreeMap::new();
-            let mut guards = BTreeMap::new();
-            for i in 1..32u8 {
-                let name = format!("x{i}");
-                let (pre_s, pre_v) = gprs[&name].clone();
-                let g_sym = solver.define_const(
-                    Exp::Eq(Box::new(Exp::Var(rd)), Box::new(Exp::Bits64(B64::new(i as u64, 5)))),
-                    SourceLoc::unknown(),
-                );
-                pre.insert(name.clone(), pre_v);
-                post.insert(name.clone(), Val::Guarded(g_sym, Box::new((Val::Symbolic(sum), Val::Symbolic(pre_s)))));
-                guards.insert(name, Exp::Var(g_sym));
-            }
-            guards.insert("fcsr".into(), Exp::Bool(false));
-            guards.insert("vtype".into(), Exp::Bool(false));
-            guards.insert("vl".into(), Exp::Bool(false));
-            let inst = Val::Ctor(
-                ctor_add,
-                Box::new(Val::Struct(
-                    [(f_rs1, Val::Symbolic(rs1)), (f_rs2, Val::Symbolic(rs2)), (f_rd, Val::Symbolic(rd))]
-                        .into_iter()
-                        .collect(),
-                )),
-            );
-            pre.insert("$instruction".into(), inst);
-            pre.insert("$encoding".into(), Val::Symbolic(enc));
-            paths.push(ResidentPath {
-                clause_id: "zRTYPE".into(),
-                checkpoint: checkpoint(&mut solver),
-                path: SamplePath {
-                    terminal: Terminal::Normal,
-                    pre,
-                    post,
-                    result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
-                    memory: Vec::new(),
-                    memory_guards: BTreeMap::new(),
-                    register_write_guards: guards,
-                },
-                records: Vec::new().into(),
-                signature: 101,
-                pure_definitions: Vec::new(),
-            });
-        }
-
-        // 1: C_ADDW (%bv3 rsd, %bv3 rs2): [6'b100111, rsd(3), 2'b01, rs2(3), 2'b01]
-        {
-            let mut solver = Solver::<B64>::new(&ctx);
-            let gprs = mk_gpr_pre(&mut solver);
-            let rsd = solver.declare_const(Ty::BitVec(3), SourceLoc::unknown());
-            let rs2 = solver.declare_const(Ty::BitVec(3), SourceLoc::unknown());
-            let enc = solver.declare_const(Ty::BitVec(16), SourceLoc::unknown());
-            let expected_enc = Exp::Concat(
-                Box::new(Exp::Bits64(B64::new(0b100111, 6))),
-                Box::new(Exp::Concat(
-                    Box::new(Exp::Var(rsd)),
-                    Box::new(Exp::Concat(
-                        Box::new(Exp::Bits64(B64::new(0b01, 2))),
-                        Box::new(Exp::Concat(Box::new(Exp::Var(rs2)), Box::new(Exp::Bits64(B64::new(0b01, 2))))),
-                    )),
-                )),
-            );
-            solver.assert(Exp::Eq(Box::new(Exp::Var(enc)), Box::new(expected_enc)));
-            let rsd5 = Exp::Concat(Box::new(Exp::Bits64(B64::new(0b01, 2))), Box::new(Exp::Var(rsd)));
-            let rs25 = Exp::Concat(Box::new(Exp::Bits64(B64::new(0b01, 2))), Box::new(Exp::Var(rs2)));
-            let v1 = mk_rx_mux(&mut solver, rsd5.clone(), &gprs);
-            let v2 = mk_rx_mux(&mut solver, rs25, &gprs);
-            let sum =
-                solver.define_const(Exp::Bvadd(Box::new(Exp::Var(v1)), Box::new(Exp::Var(v2))), SourceLoc::unknown());
-            let mut pre = BTreeMap::new();
-            let mut post = BTreeMap::new();
-            let mut guards = BTreeMap::new();
-            for i in 1..32u8 {
-                let name = format!("x{i}");
-                let (pre_s, pre_v) = gprs[&name].clone();
-                pre.insert(name.clone(), pre_v.clone());
-                if (8..16).contains(&i) {
-                    let g_sym = solver.define_const(
-                        Exp::Eq(Box::new(rsd5.clone()), Box::new(Exp::Bits64(B64::new(i as u64, 5)))),
-                        SourceLoc::unknown(),
-                    );
-                    post.insert(
-                        name.clone(),
-                        Val::Guarded(g_sym, Box::new((Val::Symbolic(sum), Val::Symbolic(pre_s)))),
-                    );
-                    guards.insert(name, Exp::Var(g_sym));
-                } else {
-                    post.insert(name.clone(), pre_v);
-                    guards.insert(name, Exp::Bool(false));
-                }
-            }
-            let inst = Val::Ctor(
-                ctor_c_addw,
-                Box::new(Val::Struct([(f_rsd, Val::Symbolic(rsd)), (f_rs2, Val::Symbolic(rs2))].into_iter().collect())),
-            );
-            pre.insert("$instruction".into(), inst);
-            pre.insert("$encoding".into(), Val::Symbolic(enc));
-            paths.push(ResidentPath {
-                clause_id: "zC_ADDW".into(),
-                checkpoint: checkpoint(&mut solver),
-                path: SamplePath {
-                    terminal: Terminal::Normal,
-                    pre,
-                    post,
-                    result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
-                    memory: Vec::new(),
-                    memory_guards: BTreeMap::new(),
-                    register_write_guards: guards,
-                },
-                records: Vec::new().into(),
-                signature: 102,
-                pure_definitions: Vec::new(),
-            });
-        }
-
-        // 2: C_JALR (%bv5 rs1 != 0, 隐式写 x1): [4'b1001, rs1(5), 7'b0000010]
-        {
-            let mut solver = Solver::<B64>::new(&ctx);
-            let gprs = mk_gpr_pre(&mut solver);
-            let rs1 = solver.declare_const(Ty::BitVec(5), SourceLoc::unknown());
-            solver.assert(Exp::Neq(Box::new(Exp::Var(rs1)), Box::new(Exp::Bits64(B64::new(0, 5)))));
-            let enc = solver.declare_const(Ty::BitVec(16), SourceLoc::unknown());
-            let expected_enc = Exp::Concat(
-                Box::new(Exp::Bits64(B64::new(0b1001, 4))),
-                Box::new(Exp::Concat(Box::new(Exp::Var(rs1)), Box::new(Exp::Bits64(B64::new(0b0000010, 7))))),
-            );
-            solver.assert(Exp::Eq(Box::new(Exp::Var(enc)), Box::new(expected_enc)));
-            let target_pc = mk_rx_mux(&mut solver, Exp::Var(rs1), &gprs);
-            let link = solver.define_const(Exp::Bits64(B64::new(0x8000_1002, 64)), SourceLoc::unknown());
-            let mut pre = BTreeMap::new();
-            let mut post = BTreeMap::new();
-            let mut guards = BTreeMap::new();
-            for i in 1..32u8 {
-                let name = format!("x{i}");
-                let (_, pre_v) = gprs[&name].clone();
-                pre.insert(name.clone(), pre_v.clone());
-                if i == 1 {
-                    post.insert(name.clone(), Val::Symbolic(link));
-                    guards.insert(name, Exp::Bool(true));
-                } else {
-                    post.insert(name.clone(), pre_v);
-                    guards.insert(name, Exp::Bool(false));
-                }
-            }
-            let pre_npc = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
-            pre.insert("nextPC".into(), Val::Symbolic(pre_npc));
-            post.insert("nextPC".into(), Val::Symbolic(target_pc));
-            pre.insert("$instruction".into(), Val::Ctor(ctor_c_jalr, Box::new(Val::Symbolic(rs1))));
-            pre.insert("$encoding".into(), Val::Symbolic(enc));
-            paths.push(ResidentPath {
-                clause_id: "zC_JALR".into(),
-                checkpoint: checkpoint(&mut solver),
-                path: SamplePath {
-                    terminal: Terminal::Normal,
-                    pre,
-                    post,
-                    result: Val::Ctor(ctor_retire, Box::new(Val::Unit)),
-                    memory: Vec::new(),
-                    memory_guards: BTreeMap::new(),
-                    register_write_guards: guards,
-                },
-                records: Vec::new().into(),
-                signature: 103,
-                pure_definitions: Vec::new(),
-            });
-        }
-
-        // 3 & 4: zLOAD 退休路径 (sig 104) 与 zLOAD 同步异常路径 (sig 105)
-        for is_trap in [false, true] {
-            let mut solver = Solver::<B64>::new(&ctx);
-            let gprs = mk_gpr_pre(&mut solver);
-            let imm = solver.declare_const(Ty::BitVec(12), SourceLoc::unknown());
-            let rs1 = solver.declare_const(Ty::BitVec(5), SourceLoc::unknown());
-            let rd = solver.declare_const(Ty::BitVec(5), SourceLoc::unknown());
-            let enc = solver.declare_const(Ty::BitVec(32), SourceLoc::unknown());
-            let expected_enc = Exp::Concat(
-                Box::new(Exp::Var(imm)),
-                Box::new(Exp::Concat(
-                    Box::new(Exp::Var(rs1)),
-                    Box::new(Exp::Concat(
-                        Box::new(Exp::Bits64(B64::new(0b001, 3))),
-                        Box::new(Exp::Concat(Box::new(Exp::Var(rd)), Box::new(Exp::Bits64(B64::new(0x03, 7))))),
-                    )),
-                )),
-            );
-            solver.assert(Exp::Eq(Box::new(Exp::Var(enc)), Box::new(expected_enc)));
-            let base = mk_rx_mux(&mut solver, Exp::Var(rs1), &gprs);
-            let vaddr = solver.define_const(
-                Exp::Bvadd(Box::new(Exp::Var(base)), Box::new(Exp::SignExtend(52, Box::new(Exp::Var(imm))))),
-                SourceLoc::unknown(),
-            );
-            let mem_data = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
-            let mut pre = BTreeMap::new();
-            let mut post = BTreeMap::new();
-            let mut guards = BTreeMap::new();
-            for i in 1..32u8 {
-                let name = format!("x{i}");
-                let (pre_s, pre_v) = gprs[&name].clone();
-                pre.insert(name.clone(), pre_v.clone());
-                if !is_trap {
-                    let g_sym = solver.define_const(
-                        Exp::Eq(Box::new(Exp::Var(rd)), Box::new(Exp::Bits64(B64::new(i as u64, 5)))),
-                        SourceLoc::unknown(),
-                    );
-                    post.insert(
-                        name.clone(),
-                        Val::Guarded(g_sym, Box::new((Val::Symbolic(mem_data), Val::Symbolic(pre_s)))),
-                    );
-                    guards.insert(name, Exp::Var(g_sym));
-                } else {
-                    post.insert(name.clone(), pre_v);
-                    guards.insert(name, Exp::Bool(false));
-                }
-            }
-            let inst = Val::Ctor(
-                ctor_load,
-                Box::new(Val::Struct(
-                    [(f_imm, Val::Symbolic(imm)), (f_rs1, Val::Symbolic(rs1)), (f_rd, Val::Symbolic(rd))]
-                        .into_iter()
-                        .collect(),
-                )),
-            );
-            pre.insert("$instruction".into(), inst);
-            pre.insert("$encoding".into(), Val::Symbolic(enc));
-            let result = if is_trap {
-                Val::Ctor(ctor_mem_exc, Box::new(Val::Symbolic(vaddr)))
-            } else {
-                Val::Ctor(ctor_retire, Box::new(Val::Unit))
-            };
-            paths.push(ResidentPath {
-                clause_id: "zLOAD".into(),
-                checkpoint: checkpoint(&mut solver),
-                path: SamplePath {
-                    terminal: Terminal::Normal,
-                    pre,
-                    post,
-                    result,
-                    memory: Vec::new(),
-                    memory_guards: BTreeMap::new(),
-                    register_write_guards: guards,
-                },
-                records: Vec::new().into(),
-                signature: if is_trap { 105 } else { 104 },
-                pure_definitions: Vec::new(),
-            });
-        }
-
-        (shared, paths)
-    }
-
-    #[test]
-    fn 语义事实按有效访存和程序计数器变化独立分桶() {
-        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-        let (shared, mut paths) = build_fixture_paths();
-        let read = Event::ReadMem {
-            value: Val::Bits(B64::new(1, 16)),
-            read_kind: Val::Unit,
-            address: Val::Bits(B64::new(0, 64)),
-            bytes: 2,
-            tag_value: None,
-            opts: Default::default(),
-            region: "ram",
-        };
-        paths[0].path.memory.push(read.clone());
-        paths[0].path.memory_guards.insert(0, Exp::Bool(false));
-        paths[1].path.register_write_guards.insert("fcsr".into(), Exp::Bool(true));
-        paths[3].path.memory.push(read);
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2, &isa);
-        let facts: Vec<_> =
-            catalog.signatures.iter().map(|s| (s.has_memory, s.is_control_flow, s.has_system_effects)).collect();
-        assert_eq!(
-            facts,
-            [
-                (false, false, false),
-                (false, false, true),
-                (false, true, false),
-                (true, false, false),
-                (false, false, false)
-            ]
-        );
-        let key = |has_memory, is_control_flow| SemanticClusterKey {
-            primary_dst_bank: Some(RegBank::Gpr),
-            has_memory,
-            is_control_flow,
-        };
-        assert_eq!(
-            catalog.cluster_index,
-            BTreeMap::from([
-                (key(false, false), BTreeMap::from([("zRTYPE".into(), vec![0]), ("zC_ADDW".into(), vec![1])])),
-                (key(false, true), BTreeMap::from([("zC_JALR".into(), vec![2])])),
-                (key(true, false), BTreeMap::from([("zLOAD".into(), vec![3])])),
-            ])
-        );
-        assert_eq!(ShadowCatalog::from_paths(&paths, &shared, 1, &isa).cluster_index, catalog.cluster_index);
-    }
-
-    #[test]
-    fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
-        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-        let (shared, mut paths) = build_fixture_paths();
-        paths.truncate(2);
-        let mut fixed = |name: &str, signature, word, dst: &str| {
-            let mut path = paths[0].path.clone();
-            path.pre = BTreeMap::from([
-                ("$instruction".into(), Val::Unit),
-                ("$encoding".into(), Val::Bits(B64::new(word, 32))),
-            ]);
-            path.post.clear();
-            path.register_write_guards = BTreeMap::from([(dst.into(), Exp::Bool(true))]);
-            paths.push(ResidentPath {
-                clause_id: name.into(),
-                signature,
-                path,
-                checkpoint: paths[0].checkpoint.clone(),
-                records: Default::default(),
-                pure_definitions: vec![],
-            });
-        };
-        fixed("zRTYPE", 106, 0x0020_81b3, "x3");
-        fixed("zFADD", 107, 0x0031_00d3, "f1");
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
-        let gpr =
-            SemanticClusterKey { primary_dst_bank: Some(RegBank::Gpr), has_memory: false, is_control_flow: false };
-        let fpr = SemanticClusterKey { primary_dst_bank: Some(RegBank::Fpr), ..gpr };
-        assert_eq!(catalog.cluster_index[&gpr]["zRTYPE"], [0, 2]);
-        let mut sample = crate::isarch::fuzz::tests::example_sample();
-        sample.pre_registers.insert("misa".into(), json!("0x24"));
-        let mut ctx = ManagedContext::new(Config::for_model());
-
-        // 已使用的系统副作用 C.ADDW 不得抢占同簇尚未使用的普通 RTYPE。
-        sample.pre_registers.insert("mstatus".into(), json!("0x2000"));
-        let io = catalog.extract_main_io(&sample, &isa);
-        let mut priority_window = Window::new(WindowStrategy::SameClusterBurst, Some(gpr));
-        priority_window.paths.push(1);
-        priority_window.clusters.push(gpr);
-        priority_window.roles.push("independent");
-        catalog
-            .pick_and_materialize(
-                &sample,
-                &io,
-                &mut priority_window,
-                &[],
-                None,
-                &[],
-                true,
-                &isa,
-                &mut ChaCha8Rng::seed_from_u64(20261220),
-                &paths,
-                &mut ctx,
-            )
-            .unwrap();
-        assert_eq!(*priority_window.paths.last().unwrap(), 0);
-
-        for (strategy, status, expected) in [
-            (WindowStrategy::SameClusterBurst, "0x2000", [gpr, gpr, gpr]),
-            (WindowStrategy::CrossClusterMix, "0x2000", [fpr, gpr, fpr]),
-            (WindowStrategy::CrossClusterMix, "0x0", [gpr, gpr, gpr]),
-        ] {
-            sample.pre_registers.insert("mstatus".into(), json!(status));
-            let io = catalog.extract_main_io(&sample, &isa);
-            let mut window = Window::new(strategy, Some(gpr));
-            let mut rng = ChaCha8Rng::seed_from_u64(20261219);
-            for _ in 0..3 {
-                catalog
-                    .pick_and_materialize(
-                        &sample,
-                        &io,
-                        &mut window,
-                        &[],
-                        None,
-                        &[],
-                        false,
-                        &isa,
-                        &mut rng,
-                        &paths,
-                        &mut ctx,
-                    )
-                    .unwrap();
-            }
-            assert_eq!(window.clusters, expected);
-            if expected == [gpr, gpr, gpr] {
-                assert_eq!(window.paths.iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([0, 1, 2]));
-                assert_eq!(
-                    window.paths[..2].iter().map(|&i| paths[i].clause_id.as_str()).collect::<BTreeSet<_>>(),
-                    BTreeSet::from(["zRTYPE", "zC_ADDW"])
-                );
-            }
-            assert_eq!(
-                catalog.pick_and_materialize(
-                    &sample,
-                    &io,
-                    &mut window,
-                    &[Some("x5")],
-                    Some("f1"),
-                    &[],
-                    false,
-                    &isa,
-                    &mut rng,
-                    &paths,
-                    &mut ctx
-                ),
-                None
-            );
-            assert_eq!(window.paths.len(), 3);
-        }
-
-        // 即使混排希望切换到 FPR，也只有 GPR 的 ADD 能读取 x5。
-        sample.pre_registers.insert("mstatus".into(), json!("0x2000"));
-        let io = catalog.extract_main_io(&sample, &isa);
-        let mut window = Window::new(WindowStrategy::CrossClusterMix, Some(gpr));
-        let mut rng = ChaCha8Rng::seed_from_u64(19);
-        let (add, dst) = catalog
-            .pick_and_materialize(
-                &sample,
-                &io,
-                &mut window,
-                &[Some("x5")],
-                None,
-                &[],
-                false,
-                &isa,
-                &mut rng,
-                &paths,
-                &mut ctx,
-            )
-            .unwrap();
-        let word = u32::from_le_bytes(add.try_into().unwrap());
-        assert_eq!((word & 0x7f, (word >> 15) & 31), (0x33, 5));
-        assert_eq!(dst, Some(format!("x{}", (word >> 7) & 31)));
-        let (fp, _) = catalog
-            .pick_and_materialize(&sample, &io, &mut window, &[], None, &[], false, &isa, &mut rng, &paths, &mut ctx)
-            .unwrap();
-        assert_eq!(fp, 0x0031_00d3u32.to_le_bytes());
-        assert_eq!(window.clusters, [gpr, fpr]);
-        assert_eq!(window.roles, ["read", "independent"]);
-
-        // 无主指令操作数时，两种策略都只能生成独立节点。
-        sample.clause_id = "zRTYPE".into();
-        sample.path_signature = 101;
-        sample.pre_registers.insert("mstatus".into(), json!("0x2000"));
-        let mut strategies = BTreeSet::new();
-        let mut cross_cluster_mix_hits = 0;
-        for seed in 0..8 {
-            let (_, spec, _, stats) = catalog
-                .synthesize_or_grow(
-                    &sample,
-                    FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                    0,
-                    ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
-                    &isa,
-                    &mut ChaCha8Rng::seed_from_u64(seed),
-                    &paths,
-                    &mut ctx,
-                )
-                .unwrap();
-            assert_eq!(spec.topology, "independent");
-            assert_eq!(stats["roles"], json!(["independent", "independent"]));
-            let kinds: Vec<_> = spec.fallthrough.iter().map(|b| if b[0] & 127 == 0x53 { fpr } else { gpr }).collect();
-            match stats["strategy"].as_str().unwrap() {
-                "SameClusterBurst" => {
-                    assert_eq!(kinds, [gpr, gpr]);
-                    assert_eq!((stats["clusters"].as_u64(), stats["banks"].as_u64()), (Some(1), Some(1)));
-                }
-                "CrossClusterMix" => {
-                    assert_eq!(kinds, [fpr, gpr]);
-                    assert_eq!((stats["clusters"].as_u64(), stats["banks"].as_u64()), (Some(2), Some(2)));
-                }
-                other => panic!("未知窗口策略 {other}"),
-            }
-            strategies.insert(stats["strategy"].as_str().unwrap().to_owned());
-        }
-        assert_eq!(strategies, BTreeSet::from(["SameClusterBurst".to_owned(), "CrossClusterMix".to_owned()]));
-
-        // 两条指令的窗口也应能同时容纳独立浮点节点和真实的整数依赖。
-        sample.checks.written_registers.insert("x5".into());
-        for seed in 0..8 {
-            let (_, spec, _, stats) = catalog
-                .synthesize_or_grow(
-                    &sample,
-                    FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                    0,
-                    ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
-                    &isa,
-                    &mut ChaCha8Rng::seed_from_u64(seed),
-                    &paths,
-                    &mut ctx,
-                )
-                .unwrap();
-            if stats["strategy"] == "CrossClusterMix" {
-                cross_cluster_mix_hits += 1;
-                assert_eq!(stats["banks"], 2);
-                assert_eq!(stats["roles"][0], "independent");
-                assert_eq!(spec.fallthrough[0], 0x0031_00d3u32.to_le_bytes());
-                assert_eq!(spec.fallthrough[1][0] & 0x7f, 0x33);
-            }
-        }
-        assert_eq!(cross_cluster_mix_hits, 5);
-    }
-
-    #[test]
-    fn native_operand_analysis_covers_bv5_compressed_bv3_implicit_x1_and_trap_dst_inheritance() {
-        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-        let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2, &isa);
-
-        // 0: zRTYPE
-        let rtype = catalog.signature_for("zRTYPE", 101).unwrap();
-        assert_eq!(rtype.dsts.len(), 1);
-        assert_eq!(rtype.dsts[0].domain.len(), 32);
-        assert_eq!(rtype.dsts[0].domain["x0"], "00000");
-        assert_eq!(rtype.dsts[0].domain["x31"], "11111");
-        assert_eq!(rtype.srcs.len(), 2);
-        assert!(rtype.implicit_dsts.is_empty());
-
-        // 1: zC_ADDW (%bv3 RMW rsd + %bv3 rs2)
-        let c_addw = catalog.signature_for("zC_ADDW", 102).unwrap();
-        assert_eq!(c_addw.dsts.len(), 1);
-        assert_eq!(c_addw.dsts[0].domain.len(), 8);
-        assert_eq!(c_addw.dsts[0].domain["x8"], "000");
-        assert_eq!(c_addw.dsts[0].domain["x15"], "111");
-        assert_eq!(c_addw.srcs.len(), 2, "C_ADDW 的 rsd 必须同时识别为源与目的槽位");
-        assert_eq!(c_addw.srcs[0].domain["x8"], "000");
-        assert_eq!(c_addw.srcs[1].domain["x15"], "111");
-
-        // 2: zC_JALR (rs1 != 0 + 隐式写 x1)
-        let c_jalr = catalog.signature_for("zC_JALR", 103).unwrap();
-        assert!(c_jalr.dsts.is_empty());
-        assert_eq!(c_jalr.implicit_dsts, BTreeSet::from(["x1".to_owned()]));
-        assert_eq!(c_jalr.srcs.len(), 1);
-        assert!(!c_jalr.srcs[0].domain.contains_key("x0"), "C_JALR 路径约束排除了 rs1 = x0");
-        assert_eq!(c_jalr.srcs[0].domain.len(), 31);
-        assert_eq!(c_jalr.srcs[0].domain["x1"], "00001");
-
-        // 4: zLOAD SyncTrap 路径从同子句退休路径继承语法 dst `rd`
-        let load_trap = catalog.signature_for("zLOAD", 105).unwrap();
-        assert!(!load_trap.can_retire);
-        assert_eq!(load_trap.srcs.len(), 1);
-        assert_eq!(load_trap.dsts.len(), 1);
-        assert_eq!(load_trap.dsts[0].domain["x31"], "11111");
-    }
-
-    #[test]
-    fn 阴影编码求解失败后允许重试() {
-        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-        let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
-        let encode = |managed: &mut ManagedContext| {
-            catalog.materialize_node(
-                0,
-                &[Some("x1"), Some("x2")],
-                Some("x3"),
-                &[],
-                0,
-                &isa,
-                &mut ChaCha8Rng::seed_from_u64(42),
-                &paths,
-                managed,
-            )
-        };
-        let mut config = Config::for_model();
-        config.solver_options.no_smt = true;
-        assert_eq!(encode(&mut ManagedContext::new(config)), None);
-        assert_eq!(catalog.encoding_cache.lock().unwrap().len(), 0);
-        let result = encode(&mut ManagedContext::new(Config::for_model())).unwrap();
-        assert_eq!(result.1.as_deref(), Some("x3"));
-        assert_eq!(catalog.encoding_cache.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn synthesize_materializes_valid_sail_encodings_across_all_four_topologies() {
-        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-        let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2, &isa);
-        let mut cfg = Config::for_model();
-        cfg.solver_options.memory.cache_jobs = 0;
-        let mut ctx = ManagedContext::new(cfg);
-
-        // 构造一个陷入的 zLOAD 父样本（语法目的寄存器 rd = x31，源寄存器 rs1 = x9）
-        let mut parent = crate::isarch::fuzz::tests::example_sample();
-        parent.clause_id = "zLOAD".into();
-        parent.path_signature = 105;
-        parent.pre_registers.insert(
-            "$instruction".into(),
-            json!({"ctor": "LOAD", "value": {"struct": {
-                "imm": {"bits": "000000000100"},
-                "rs1": {"bits": "01001"},
-                "rd": {"bits": "11111"}
-            }}}),
-        );
-        parent.checks.preserved_registers = BTreeSet::from(["x10".into(), "x12".into()]);
-
-        let mut seen_topologies = BTreeSet::new();
-        let mut rng = ChaCha8Rng::seed_from_u64(20261215);
-        for _ in 0..32 {
-            let spec = catalog
-                .synthesize(
-                    &parent,
-                    FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                    &isa,
-                    &mut rng,
-                    &paths,
-                    &mut ctx,
-                )
-                .expect("必须成功合成阴影序列");
-            assert!((2..=6).contains(&spec.fallthrough.len()));
-            assert!(spec.untaken_target.is_empty());
-            for insn in &spec.fallthrough {
-                match insn.len() {
-                    2 => {
-                        let word = u16::from_le_bytes([insn[0], insn[1]]);
-                        assert!(word != 0 && (word & 3) != 3);
-                    }
-                    4 => {
-                        let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
-                        assert!((word & 3) == 3 && (word & 31) != 31);
-                    }
-                    other => panic!("非法机器码字节数：{other}"),
-                }
-            }
-            seen_topologies.insert(spec.topology);
-        }
-        assert_eq!(
-            seen_topologies,
-            BTreeSet::from([
-                "linear_raw".to_owned(),
-                "diamond_raw".to_owned(),
-                "preserved_waw".to_owned(),
-                "war_and_control".to_owned(),
-            ])
-        );
-
-        // 验证经 path_cache TracePlan/TraceReader 往返后的检查点，以及无操作数 zECALL（preserved 含 f0/vr0 且 FS=VS=00）父样本均可正常物化 GPR 阴影。
-        use isla_lib::executor::path_cache::{TracePlan, TraceReader};
-        let mut plan = TracePlan::default();
-        let captured: Vec<_> = paths.iter().map(|p| plan.capture(&p.checkpoint)).collect();
-        let linked: Vec<_> = plan.segments().collect();
-        let reader = TraceReader::from_linked(&linked);
-        let restored_paths: Vec<ResidentPath<B64>> = paths
-            .into_iter()
-            .zip(captured)
-            .map(|(mut p, cp)| {
-                p.checkpoint = reader.restore(&cp);
-                p
-            })
-            .collect();
-        let restored_catalog = ShadowCatalog::from_paths(&restored_paths, &shared, 2, &isa);
-        let mut ecall_parent = crate::isarch::fuzz::tests::example_sample();
-        ecall_parent.clause_id = "zECALL".into();
-        ecall_parent.path_signature = 999;
-        ecall_parent.pre_registers.insert("$instruction".into(), json!({"ctor": "ECALL", "value": {"unit": true}}));
-        ecall_parent
-            .pre_registers
-            .insert("mstatus".into(), json!({"struct": {"bits": {"bits": "00000000000000000000000000000000"}}}));
-        ecall_parent.checks.preserved_registers =
-            BTreeSet::from(["f0".into(), "vr0".into(), "x10".into(), "x12".into()]);
-        for _ in 0..8 {
-            let spec = restored_catalog
-                .synthesize(
-                    &ecall_parent,
-                    FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                    &isa,
-                    &mut rng,
-                    &restored_paths,
-                    &mut ctx,
-                )
-                .expect("无操作数 ECALL 父样本在 FS=VS=00 下必须避开 f0/vr0 并成功物化 GPR 阴影");
-            assert!((2..=6).contains(&spec.fallthrough.len()));
-        }
-    }
-
-    #[test]
-    fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
-        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
-        let (shared, paths) = build_fixture_paths();
-        let catalog = ShadowCatalog::from_paths(&paths, &shared, 2, &isa);
-        let mut cfg = Config::for_model();
-        cfg.solver_options.memory.cache_jobs = 0;
-        let mut ctx = ManagedContext::new(cfg);
-
-        // 早陷入 zLOAD（rd = x0），应被原生重求解为非 x0 目的寄存器且保持 imm/rs1 不变。
-        let mut trap_x0 = crate::isarch::fuzz::tests::example_sample();
-        trap_x0.clause_id = "zLOAD".into();
-        trap_x0.path_signature = 105;
-        trap_x0.pre_registers.insert(
-            "$instruction".into(),
-            json!({"ctor": "LOAD", "value": {"struct": {
-                "imm": {"bits": "000000000100"},
-                "rs1": {"bits": "01001"},
-                "rd": {"bits": "00000"}
-            }}}),
-        );
-        trap_x0.pre_registers.insert("$encoding".into(), json!({"bits": "00000000010001001010000000000011"}));
-        let mut rng = ChaCha8Rng::seed_from_u64(20261216);
-        let grow_cfg = ShadowGrowthConfig {
-            initial_max_len: 6,
-            max_len: 14,
-            initial_max_prefix: 4,
-            max_prefix: 10,
-            allow_incremental_grow: true,
-        };
-        let (mut evolved, mut spec, rematerialized, _) = catalog
-            .synthesize_or_grow(
-                &trap_x0,
-                FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                0,
-                grow_cfg,
-                &isa,
-                &mut rng,
-                &paths,
-                &mut ctx,
-            )
-            .expect("早陷入 rd=x0 父样本必须合成阴影");
-        assert!(rematerialized, "早陷入 rd=x0 父样本应标记已重求解主指令");
-        let new_rd = evolved.pre_registers["$instruction"]["value"]["struct"]["rd"]["bits"].as_str().unwrap();
-        assert_ne!(new_rd, "00000", "早陷入父本的 rd 必须重求解为非 x0 寄存器");
-        assert_eq!(evolved.pre_registers["$instruction"]["value"]["struct"]["rs1"]["bits"].as_str(), Some("01001"));
-        assert_eq!(
-            evolved.pre_registers["$instruction"]["value"]["struct"]["imm"]["bits"].as_str(),
-            Some("000000000100")
-        );
-        let new_enc = evolved.pre_registers["$encoding"]["bits"].as_str().unwrap();
-        assert_eq!(&new_enc[20..25], new_rd, "$encoding 的 rd 位域必须与重求解后的 $instruction.rd 一致");
-
-        // 连续多轮反馈驱动生长：阴影长度必须自动突破 6 条上限并受 max_len 约束。
-        let mut max_seen_len = spec.fallthrough.len();
-        let mut saw_unverified_incremental = false;
-        for round in 1..=10 {
-            evolved.shadow = Some(spec.clone());
-            let (next_sample, next_spec, _, stats) = catalog
-                .synthesize_or_grow(
-                    &evolved,
-                    FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                    round,
-                    grow_cfg,
-                    &isa,
-                    &mut rng,
-                    &paths,
-                    &mut ctx,
-                )
-                .expect("反馈驱动阴影自动生长必须成功");
-            assert!(next_spec.fallthrough.len() <= grow_cfg.max_len);
-            if next_spec.topology == "unverified_incremental" {
-                saw_unverified_incremental = true;
-                assert_eq!(stats["inherited_nodes"], evolved.shadow.as_ref().unwrap().fallthrough.len());
-                assert_eq!(stats["full_window_nodes"], next_spec.fallthrough.len());
-                assert_eq!(
-                    stats["added_nodes"].as_u64().unwrap() + stats["inherited_nodes"].as_u64().unwrap(),
-                    stats["full_window_nodes"].as_u64().unwrap()
-                );
-            }
-            max_seen_len = max_seen_len.max(next_spec.fallthrough.len());
-            evolved = next_sample;
-            spec = next_spec;
-        }
-        assert!(saw_unverified_incremental, "固定种子必须覆盖增量拼接后的未验证拓扑标签");
-        assert!(max_seen_len > 6, "自动生长后的阴影长度应突破初始 6 条上限，实际最大={max_seen_len}");
-    }
-}
+mod tests;

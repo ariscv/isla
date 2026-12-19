@@ -55,6 +55,7 @@ pub struct RiscvReplayConfig {
     pub misaligned_access: bool,
     /// 平台是否支持 Zifencei（允许 fence.i 序列化前导）。
     pub zifencei: bool,
+    pub zmmul: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -662,8 +663,8 @@ pub(super) fn expected_outcome(sample: &Sample, xlen: usize) -> Result<ExpectedO
                 return Err(CaseGenerationError::UnobservableState("cur_privilege".into()));
             }
             Ok(ExpectedOutcome::Retired {
-                next_pc: bits(&sample.post_registers["nextPC"], xlen)?,
-                post_privilege: privilege(&sample.post_registers["cur_privilege"])?,
+                next_pc: bits(sample.post_registers.get("nextPC").ok_or("缺少退休落点")?, xlen)?,
+                post_privilege: privilege(sample.post_registers.get("cur_privilege").ok_or("缺少退休特权级")?)?,
                 checks: sample.checks.clone(),
             })
         }
@@ -747,6 +748,7 @@ pub(crate) fn check_harness_controls(names: &BTreeSet<String>) -> Result<(), Cas
 pub(super) fn generate_case(
     sample: &Sample,
     platform: &Arc<RiscvReplayConfig>,
+    preflight: bool,
 ) -> Result<GeneratedCase, CaseGenerationError> {
     if sample.schema_version != 1 || sample.truncated {
         return Err("要求返回完整执行结果的 samples v1 样本".into());
@@ -754,9 +756,10 @@ pub(super) fn generate_case(
     let pre = &sample.pre_registers;
     let instruction_bytes = instruction_encoding(sample)?;
     let xlen = platform.xlen;
-    let pc = bits(&pre["PC"], xlen)?;
+    let required = |name: &str| pre.get(name).ok_or_else(|| format!("缺少入口寄存器 {name}"));
+    let pc = bits(required("PC")?, xlen)?;
     if platform.harness.payload_addr.is_some_and(|address| pc != address)
-        || bits(&pre["nextPC"], xlen)? != pc.wrapping_add(instruction_bytes.len() as u64)
+        || bits(required("nextPC")?, xlen)? != pc.wrapping_add(instruction_bytes.len() as u64)
     {
         return Err("样本的 PC/nextPC 与载荷地址或宽度不一致".into());
     }
@@ -774,9 +777,9 @@ pub(super) fn generate_case(
         // 未建模异常等结局不会将检查集合传入测试桩。
         check_harness_controls(&sample.checks.nondeterministic_registers)?;
     }
-    let privilege = privilege(&pre["cur_privilege"])?;
+    let privilege = privilege(required("cur_privilege")?)?;
     let satp = pre.get("satp").map(|v| bits(v, xlen)).transpose()?.unwrap_or(0);
-    let status = csr_value(&pre["mstatus"])?;
+    let status = csr_value(required("mstatus")?)?;
     let menvcfg = pre.get("menvcfg").map(csr_value).transpose()?.unwrap_or(0);
     let pmp_entries = pmp_entries(pre, platform.pmp.as_ref(), xlen)?;
     for (name, actual) in [("mstatus", status), ("menvcfg", menvcfg)] {
@@ -982,14 +985,33 @@ pub(super) fn generate_case(
         || matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc != next_seq_pc);
     let sequential_retired = matches!(expected, ExpectedOutcome::Retired { next_pc, .. } if next_pc == next_seq_pc);
     let (prelude, fallthrough_shadow, target_shadow) = if let Some(shadow) = &sample.shadow {
-        let pre = if !shadow.prelude.is_empty() {
-            let validated = validate_prelude_seq(&shadow.prelude)?;
+        let pre = if !shadow.prelude.is_empty() || shadow.is_live_prefix() {
+            let validated = if shadow.is_live_prefix() {
+                if !cfg!(all(feature = "fuzz-shadow", feature = "fuzz-prelude"))
+                    || !shadow.prelude.is_empty()
+                    || !shadow.main_certified
+                    || !shadow.live_prefix_certified
+                    || !preflight && !shadow.live_prefix_is_certified()
+                    || !shadow.live_prefix.iter().all(|bytes| {
+                        super::fuzz_support::live_prefix_encoding_allowed(sample, bytes, xlen, Some(platform))
+                    })
+                {
+                    return Err("活前导缺少独立证明、混入屏障或编码不合法".into());
+                }
+                shadow.live_prefix.clone()
+            } else {
+                validate_prelude_seq(&shadow.prelude)?
+            };
             let total_bytes: u64 = validated.iter().map(|i| i.len() as u64).sum();
             let start = pc.checked_sub(total_bytes);
             if start.is_some_and(|s| {
-                s >= platform.harness.reserved[0]
+                platform.harness.reserved[0].checked_add(0x700).is_some_and(|init_end| s >= init_end)
+                    && pc < end
+                    && s % 4 == 0
+                    && pc % 4 == 0
+                    && (2..=6).contains(&validated.len())
                     && platform.region(s, total_bytes).is_some_and(|r| r.is_ram() && r.attributes.executable)
-                    && !memory_writes.iter().any(|w| w.address < pc && w.address + 8 > s)
+                    && !memory_writes.iter().any(|w| w.address < pc && w.address.saturating_add(8) > s)
             }) {
                 validated
             } else {
@@ -1051,6 +1073,14 @@ pub(super) fn generate_case(
             replay: Arc::clone(platform),
         }),
     };
+    if !case.prelude.is_empty() {
+        let start = pc.checked_sub(case.prelude_bytes().len() as u64).unwrap();
+        if crate::isarch::fuzz::platform::runners::riscv::untaken_branch_target(&case)
+            .is_some_and(|target| (start..pc).contains(&target))
+        {
+            return Err(CaseGenerationError::UnobservableState("前导覆盖未跳分支目标".into()));
+        }
+    }
     // 条件分支不走 MPRV 数据访存代理，两种入口共用同一取指映射和落点检查。
     if !case.target_shadow.is_empty()
         && crate::isarch::fuzz::platform::runners::riscv::untaken_shadow_write(&case, EntryMode::S)?.is_none()

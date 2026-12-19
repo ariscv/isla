@@ -415,7 +415,10 @@ impl PathJumpStep {
 /// 在跨路径跳转后，将父样本已演化的 `ShadowSpec`（前导序列化屏障 + 投机冲刷死路径指令列）
 /// 适配并继承到新语义路径子样本上，并用 `isa.generate_case` 校验 100% 可重放。
 pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Option<&dyn Isa>) -> bool {
-    if child.shadow.is_some() {
+    if child.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
+        child.shadow = None;
+    }
+    if child.shadow.is_some() || parent.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
         return false;
     }
     let Some(prev) = parent.shadow.as_ref() else {
@@ -434,14 +437,8 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
 
     let (fallthrough, untaken_target) = if isa.is_none() {
         (filter_seq(&prev.fallthrough), filter_seq(&prev.untaken_target))
-    } else if let Some(slots) = super::shadow::flush_slots(child, isa) {
-        #[cfg(feature = "fuzz-shadow")]
+    } else if let super::campaign::ShadowSlots::FlushSlots(slots) = super::campaign::ShadowSlots::inspect(child, isa) {
         let (want_ft, want_ut) = (slots.fallthrough, slots.untaken_target);
-        #[cfg(not(feature = "fuzz-shadow"))]
-        let (want_ft, want_ut) = {
-            let _ = slots;
-            (false, false)
-        };
         let prev_ft = filter_seq(&prev.fallthrough);
         let prev_ut = filter_seq(&prev.untaken_target);
         let ft = if want_ft {
@@ -472,8 +469,13 @@ pub fn inherit_compatible_shadow(parent: &Sample, child: &mut Sample, isa: Optio
     }
 
     // 跨路径过滤和槽位迁移会丢失原节点的可验证依赖编号；绝不沿用 linear/diamond 等失真的标签。
-    child.shadow =
-        Some(ShadowSpec { topology: "unverified_inherited".to_owned(), prelude, fallthrough, untaken_target });
+    child.shadow = Some(ShadowSpec {
+        topology: "unverified_inherited".to_owned(),
+        prelude,
+        fallthrough,
+        untaken_target,
+        ..Default::default()
+    });
     if let Some(isa) = isa {
         if isa.generate_case(child).is_err() {
             child.shadow = None;
@@ -491,6 +493,17 @@ pub(super) fn inherit_judged_shadow(
     certificate: &mut Option<Value>,
     isa: Option<&dyn Isa>,
 ) -> bool {
+    if parent.shadow.as_ref().is_some_and(|spec| spec.is_live_prefix()) {
+        if input.shadow.as_ref().is_some_and(|spec| spec.is_live_prefix()) {
+            input.shadow = None;
+        }
+        for row in [judged, certificate].into_iter().flatten() {
+            if row["sample"]["shadow"]["live_prefix"].as_array().is_some_and(|bytes| !bytes.is_empty()) {
+                row["sample"].as_object_mut().unwrap().remove("shadow");
+            }
+        }
+        return false;
+    }
     let row = certificate.as_ref().or(judged.as_ref()).expect("路径变异必须已判定");
     let mut child: Sample = serde_json::from_value(row["sample"].clone()).unwrap();
     if !inherit_compatible_shadow(parent, &mut child, isa) {

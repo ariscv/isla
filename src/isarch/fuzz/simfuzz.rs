@@ -485,10 +485,20 @@ pub fn apply_simfuzz_block_mutation(
 
     if switch_hardware_only {
         // 硬件专用样本失去 Sail 结局，不能证明任何死路径冲刷条件；仅保留已经单独认证的前导屏障。
+        let choices = isa.serialization_prelude_candidates(sample);
         if let Some(shadow) = sample.shadow.as_mut() {
-            shadow.fallthrough.clear();
-            shadow.untaken_target.clear();
-            shadow.topology = "unverified_hardware_only".to_owned();
+            let mut prelude = std::mem::take(&mut shadow.prelude);
+            if !(2..=6).contains(&prelude.len())
+                || isa.validate_prelude(&prelude).is_err()
+                || !prelude.iter().all(|bytes| choices.contains(bytes))
+            {
+                prelude.clear();
+            }
+            *shadow = isla_lib::executor::samples::ShadowSpec {
+                prelude,
+                topology: "unverified_hardware_only".to_owned(),
+                ..Default::default()
+            };
         }
         sample.sample_id = 0;
         sample.terminal = Terminal::SailException { throw_location: "hardware_only".to_owned() };
@@ -720,6 +730,7 @@ mod tests {
                 prelude: prelude.into_iter().map(|w| w.to_le_bytes().to_vec()).collect(),
                 fallthrough: fallthrough.into_iter().map(|w| w.to_le_bytes().to_vec()).collect(),
                 untaken_target: Vec::new(),
+                ..Default::default()
             });
         }
         sample
@@ -805,7 +816,13 @@ mod tests {
         let fence_i = 0x0000_100f;
         let addi = 0x0010_8093;
         let jalr = 0x0000_8067;
-        let mut sample = sample_with_insns(addi, vec![fence_i], vec![jalr]);
+        let mut sample = sample_with_insns(addi, vec![fence_i, fence_i], vec![jalr]);
+        let spec = sample.shadow.as_mut().unwrap();
+        spec.live_prefix = vec![0x33u32.to_le_bytes().to_vec(); 2];
+        spec.main_certified = true;
+        spec.live_prefix_certified = true;
+        spec.actual_certified = true;
+        spec.installed = true;
         let mut rng = ChaCha8Rng::seed_from_u64(0x51aF_u64);
 
         let (_ops, stats) = apply_simfuzz_block_mutation(
@@ -821,7 +838,13 @@ mod tests {
         assert_eq!(stats.cti_preserved, 1);
         assert!(stats.blocks_mutated >= 1);
 
-        assert_eq!(sample.shadow.as_ref().unwrap().prelude, vec![fence_i.to_le_bytes().to_vec()]);
+        let spec = sample.shadow.as_ref().unwrap();
+        assert_eq!(spec.live_prefix, Vec::<Vec<u8>>::new());
+        assert_eq!(
+            (spec.main_certified, spec.live_prefix_certified, spec.actual_certified, spec.installed),
+            (false, false, false, false)
+        );
+        assert_eq!(sample.shadow.as_ref().unwrap().prelude, vec![fence_i.to_le_bytes().to_vec(); 2]);
         assert!(sample.shadow.as_ref().unwrap().fallthrough.is_empty());
         assert!(sample.shadow.as_ref().unwrap().untaken_target.is_empty());
         let after = extract_sample_insns(&sample, &isa);

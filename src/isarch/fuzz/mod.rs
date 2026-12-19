@@ -28,6 +28,13 @@ mod report;
 mod shadow;
 #[cfg(feature = "fuzz-simfuzz")]
 pub(crate) mod simfuzz;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlushSlots {
+    pub fallthrough: bool,
+    pub untaken_target: bool,
+    pub is_sync_trap: bool,
+}
+
 #[cfg(not(feature = "fuzz-shadow"))]
 mod shadow {
     use crate::isarch::resident::ResidentPath;
@@ -39,11 +46,7 @@ mod shadow {
     };
     use rand::RngCore;
 
-    #[derive(Clone, Copy, Debug, Default)]
-    pub struct FlushSlots;
-    pub fn flush_slots(_sample: &Sample, _isa: Option<&dyn crate::isarch::isa::Isa>) -> Option<FlushSlots> {
-        None
-    }
+    use super::FlushSlots;
     #[derive(Clone, Copy, Debug, Default)]
     pub struct ShadowGrowthConfig;
     impl ShadowGrowthConfig {

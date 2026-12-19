@@ -154,6 +154,61 @@ fn integer_immediate_encoding_allowed(word: u32, xlen: usize) -> bool {
     }
 }
 
+fn live_prefix_pc(sample: &Sample, xlen: usize) -> Option<u64> {
+    if matches!(&sample.terminal, isla_lib::executor::samples::Terminal::SailException { throw_location } if throw_location == "hardware_only")
+    {
+        return None;
+    }
+    let main = super::sample::instruction_encoding(sample).ok()?;
+    if matches!(
+        super::sample::instruction_csr(&main),
+        Some((0xb00..=0xb1f | 0xb80..=0xb9f | 0xc00..=0xc1f | 0xc80..=0xc9f, _))
+    ) {
+        return None;
+    }
+    let pc = super::sample::bits(sample.pre_registers.get("PC")?, xlen).ok()?;
+    let next = super::sample::bits(sample.pre_registers.get("nextPC")?, xlen).ok()?;
+    (pc % 4 == 0 && pc.checked_add(main.len() as u64)? == next).then_some(pc)
+}
+
+/// 仅接受基础整数计算和已启用的乘除子集。字长指令的保留组合单独检查。
+pub(super) fn live_prefix_encoding_allowed(
+    sample: &Sample,
+    bytes: &[u8],
+    xlen: usize,
+    replay: Option<&RiscvReplayConfig>,
+) -> bool {
+    let Ok(raw) = bytes.try_into() else { return false };
+    let word = u32::from_le_bytes(raw);
+    if word & 0xf80 != 0 || live_prefix_pc(sample, xlen).is_none() {
+        return false;
+    }
+    let funct3 = (word >> 12) & 7;
+    let funct7 = word >> 25;
+    let opcode = word & 0x7f;
+    match opcode {
+        0x13 => integer_immediate_encoding_allowed(word, xlen),
+        0x1b => xlen == 64 && matches!(funct3, 0 | 1 | 5) && integer_immediate_encoding_allowed(word, 32),
+        0x33 | 0x3b => {
+            let narrow = opcode == 0x3b;
+            if narrow && xlen != 64 {
+                return false;
+            }
+            match funct7 {
+                0 => !narrow || matches!(funct3, 0 | 1 | 5),
+                0x20 => matches!(funct3, 0 | 5),
+                1 => {
+                    (!narrow || matches!(funct3, 0 | 4..=7))
+                        && (shadow_misa(sample, replay) & misa_extension(b'M') != 0
+                            || funct3 <= 3 && replay.is_some_and(|cfg| cfg.zmmul))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Sail encdec 和退休路径负责指令语法，具体化后按实际机器码复查宽度和样本可用扩展。
 pub(super) fn shadow_encoding_allowed(
     sample: &Sample,
@@ -904,6 +959,22 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
 
     fn outcome_ctor_can_retire(&self, ctor: &str) -> bool {
         outcome_ctor_can_retire(ctor)
+    }
+
+    fn outcome_ctor_must_retire(&self, ctor: &str) -> bool {
+        outcome_ctor_can_retire(ctor)
+    }
+    fn live_prefix_pc(&self, sample: &Sample) -> Option<u64> {
+        live_prefix_pc(sample, XLEN)
+    }
+    fn live_prefix_entry_registers(&self) -> Option<(&'static str, &'static str)> {
+        Some(("PC", "nextPC"))
+    }
+    fn live_prefix_encoding_allowed(&self, sample: &Sample, bytes: &[u8]) -> bool {
+        live_prefix_encoding_allowed(sample, bytes, XLEN, self.replay.as_deref())
+    }
+    fn live_prefix_installable(&self, sample: &Sample) -> bool {
+        self.replay.as_ref().is_some_and(|config| super::sample::generate_case(sample, config, true).is_ok())
     }
 
     fn shadow_bank_enablement(&self, sample: &Sample) -> (bool, bool, bool) {

@@ -168,6 +168,27 @@ pub trait FuzzIsa {
         true
     }
 
+    /// 活前导要求必然退休。未声明该能力的模型不能签发证明。
+    fn outcome_ctor_must_retire(&self, ctor: &str) -> bool {
+        let _ = ctor;
+        false
+    }
+    fn live_prefix_pc(&self, sample: &Sample) -> Option<u64> {
+        let _ = sample;
+        None
+    }
+    fn live_prefix_encoding_allowed(&self, sample: &Sample, bytes: &[u8]) -> bool {
+        let _ = (sample, bytes);
+        false
+    }
+    fn live_prefix_installable(&self, sample: &Sample) -> bool {
+        let _ = sample;
+        false
+    }
+    fn live_prefix_entry_registers(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
+
     /// 返回 `(allow_compressed, allow_float, allow_vector)`。
     fn shadow_bank_enablement(&self, _sample: &Sample) -> (bool, bool, bool) {
         (true, false, false)
