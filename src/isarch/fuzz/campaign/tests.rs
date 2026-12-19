@@ -1634,7 +1634,9 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
             FeedbackMode::FcovIsa => {
                 snapshot["fcov_isa"] = json!({
                     "mode":"fcov_isa","unique_signatures":1,"unique_obligations":2,
-                    "total_observations":32,"semantic_subspace_discoveries":dims(0,2,1)
+                    "total_observations":32,"semantic_subspace_discoveries":dims(0,2,1),
+                    "hazard_tiers_discovered":0,"concurrent_hazard_pairs":0,
+                    "stall_tiers_discovered":2,"total_perf_observations":32
                 })
             }
         }

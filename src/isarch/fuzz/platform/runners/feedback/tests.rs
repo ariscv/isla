@@ -44,8 +44,17 @@ fn perf_parses_chipyard_spike_and_vexiiriscv_cycle_summaries() {
         ("*** PASSED *** Completed after 2,048 cycles\n", "hardware_cycles", 2048),
         ("[VEXIIRISCV] exit=0x40 cycles=962\n", "hardware_cycles", 962),
         ("*** FAILED *** (timeout) after 5000 simulation cycles\n", "simulation_cycles", 5000),
+        (
+            "*** FAILED *** (tohost = 73)\n[2571] %Error: TestHarness.sv:1: Assertion failed in TestDriver.testHarness: Assertion failed: *** FAILED *** (exit code = 73)\n",
+            "simulation_cycles",
+            2571,
+        ),
     ] {
         let (counters, _) = parse_perf(log);
         assert_eq!(counters.get(key), Some(&expected), "log={log:?}");
     }
+    let (crash_counters, _) = parse_perf(
+        "[999] %Error: TestHarness.sv:1: Assertion failed in TestDriver.testHarness: Assertion failed: *** FAILED *** (exit code = 1)\n",
+    );
+    assert_eq!(crash_counters.get("simulation_cycles"), None);
 }

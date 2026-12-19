@@ -54,6 +54,12 @@ pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, 
         Regex::new(r"(?:Completed|\*\*\*\s*(?:PASSED|SUCCESS|FAILED)\s*\*\*\*[^\r\n]*?)\s+after\s+([0-9][0-9,]*)\s+(simulation\s+)?cycles\b")
             .unwrap()
     });
+    static TSI_ASSERTION_CYCLES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^\[([0-9]+)\]\s+%Error:\s+TestHarness\.sv:\d+:\s+Assertion failed in TestDriver\.testHarness:\s+Assertion failed:\s+\*\*\*\s+FAILED\s+\*\*\*\s+\(exit code = +73\)",
+        )
+        .unwrap()
+    });
     let mut counters = BTreeMap::<String, u64>::new();
     let mut gauges = BTreeMap::<String, Vec<f64>>::new();
     for captures in COUNTER.captures_iter(log) {
@@ -102,6 +108,13 @@ pub(super) fn parse_perf(log: &str) -> (BTreeMap<String, u64>, BTreeMap<String, 
                 counters.entry("simulation_cycles".into()).or_insert(value);
             } else {
                 counters.entry("hardware_cycles".into()).or_insert(value);
+            }
+        }
+    }
+    if !counters.contains_key("simulation_cycles") {
+        if let Some(captures) = TSI_ASSERTION_CYCLES.captures(log) {
+            if let Ok(value) = captures[1].parse::<u64>() {
+                counters.insert("simulation_cycles".into(), value);
             }
         }
     }

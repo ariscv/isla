@@ -122,6 +122,7 @@ fn hardware_only_skips_console_for_interrupts_and_failures() {
             &EvidenceLayout { rv32: false, float: false, memory_words: 0 },
             true,
             tsi,
+            false,
             0xc000_0000,
         );
         let target = if tsi { "evidence_print" } else { "evidence_done" };

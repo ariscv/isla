@@ -645,3 +645,30 @@ fn 主维度只取决于语义事件() {
     feature.buckets = ["cause:8".to_owned()].into();
     assert_eq!(FcovIsaTracker::clause_primary_dim(&feature), UarchSubspace::DecodeCtrlCsr as usize);
 }
+
+#[test]
+fn fcov_isa_with_dut_native_perf_rewards_delta_cycle_stall_tiers_on_duplicate_isa_feature() {
+    let f = Feature::example("101", "pre.x1:zero");
+    let baseline_perf = BTreeMap::from([("simulation_cycles".to_owned(), 2500u64)]);
+    let jitter_perf = BTreeMap::from([("simulation_cycles".to_owned(), 2505u64)]);
+    let stalled_perf = BTreeMap::from([("simulation_cycles".to_owned(), 2560u64)]);
+
+    // Without dut_native_perf, a duplicate ISA feature (e.g. LivePrefix on same path) gets 0 novelty.
+    let mut no_perf = FeedbackState::with_mode(&"model_semantic".parse().unwrap(), FeedbackMode::FcovIsa);
+    assert_eq!(no_perf.record_observation(Some(&f), None, None, Some(&baseline_perf)).admission_novelty, 3);
+    assert_eq!(no_perf.record_observation(Some(&f), None, None, Some(&stalled_perf)).admission_novelty, 0);
+
+    // With dut_native_perf, Δcycle >= 8 triggers a new stall tier -> admission_novelty > 0 (drives window growth).
+    let mut with_perf =
+        FeedbackState::with_mode(&"model_semantic,dut_native_perf".parse().unwrap(), FeedbackMode::FcovIsa);
+    assert_eq!(with_perf.record_observation(Some(&f), None, None, Some(&baseline_perf)).admission_novelty, 3);
+    // Small jitter (+5 cycles) is filtered out.
+    assert_eq!(with_perf.record_observation(Some(&f), None, None, Some(&jitter_perf)).admission_novelty, 0);
+    // Meaningful stall (+60 cycles) triggers stall_tier -> novelty == 1.
+    let stall_out = with_perf.record_observation(Some(&f), None, None, Some(&stalled_perf));
+    assert_eq!(stall_out.admission_novelty, 1);
+    assert_eq!(stall_out.strict_subspace_novelty[UarchSubspace::RenameDispatchRob as usize], 1);
+    assert_eq!(with_perf.snapshot()["fcov_isa"]["stall_tiers_discovered"], 1);
+    // Repeated same stall tier does not re-trigger.
+    assert_eq!(with_perf.record_observation(Some(&f), None, None, Some(&stalled_perf)).admission_novelty, 0);
+}

@@ -24,6 +24,7 @@ pub struct ChipyardRunner {
     ram_size: u64,
     pmp_regions: usize,
     have_fs_dirty: bool,
+    tsi_putchar_evidence: bool,
 }
 
 impl RegisteredRunner for ChipyardRunner {
@@ -69,6 +70,10 @@ impl RegisteredRunner for ChipyardRunner {
         if pmp_regions != 8 || pmp.entries != 16 || pmp.address_bits != 30 || pmp.grain != 0 {
             return Err("Chipyard 需要 16 个 PMP 槽、8 个有效条目、30 位 pmpaddr 和 4 字节粒度".into());
         }
+        let tsi_putchar_evidence = match config.runner_config.get("tsi_putchar_evidence") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("Chipyard tsi_putchar_evidence 必须为布尔值")?,
+        };
         Ok(Self {
             config,
             entry_mode,
@@ -77,6 +82,7 @@ impl RegisteredRunner for ChipyardRunner {
             ram_size: ram.size,
             pmp_regions,
             have_fs_dirty: settings.have_fs_dirty,
+            tsi_putchar_evidence,
         })
     }
 }
@@ -104,7 +110,7 @@ impl PlatformRunner for ChipyardRunner {
             return Err(CaseGenerationError::UnobservableState("Chipyard 无法重放该 mstatus".into()));
         }
         let harness = riscv::prepare(case, self.entry_mode, None, true)?;
-        Ok(spike::prepare_case(case, harness, ExitProtocol::Tsi))
+        Ok(spike::prepare_case(case, harness, ExitProtocol::Tsi { putchar_evidence: self.tsi_putchar_evidence }))
     }
 
     fn verify_elf(&self, artifact: &BuiltArtifact, case: &GeneratedCase) -> Result<(), String> {
