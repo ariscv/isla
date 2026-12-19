@@ -18,7 +18,7 @@ use isla_lib::{
         samples::{fast::FastFacts, Sample},
     },
     ir::SharedState,
-    smt::{Config, ManagedContext},
+    smt::{Config, ManagedContext, ScopeAction},
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -1239,26 +1239,32 @@ pub(super) fn run<B: BV>(
             guard.disarm();
             result
         });
-        let mut producers = Vec::with_capacity(producer_threads);
-        for _ in 0..producer_threads {
-            let prepared_tx = prepared_tx.clone();
-            producers.push(scope.spawn(move || {
-                let guard = CampaignStopGuard::new(schedule, "producer-panic");
-                let _checks = program_control::CheckScope::enter(program_checks);
-                let mut preparation = Preparation::default();
-                let mut context = ManagedContext::new(Config::for_model());
-                let mut histories = BTreeMap::new();
-                let classify = |context: &mut ManagedContext, sample: &Sample, certified| {
-                    #[cfg(test)]
-                    if paths.is_empty() {
-                        let mut executor = test_executor.lock().unwrap();
-                        executor.submit(vec![(sample.sample_id as usize, sample.clone(), certified)]);
-                        return Ok(executor.drain().pop().unwrap().1);
-                    }
-                    let mode = super::classifier::Classification::for_mutant(certified);
-                    super::classifier::classify_input(sample, mode, paths, context, facts, shared, target)
-                };
+        let produce = move |prepared_tx: Sender<Submission>| {
+            let guard = CampaignStopGuard::new(schedule, "producer-panic");
+            let _checks = program_control::CheckScope::enter(program_checks);
+            let mut preparation = Preparation::default();
+            let mut context = ManagedContext::new(Config::for_model());
+            let mut histories = BTreeMap::new();
+            let classify = |context: &mut ManagedContext, sample: &Sample, certified| {
+                #[cfg(test)]
+                if paths.is_empty() {
+                    let mut executor = test_executor.lock().unwrap();
+                    executor.submit(vec![(sample.sample_id as usize, sample.clone(), certified)]);
+                    return Ok(executor.drain().pop().unwrap().1);
+                }
+                let mode = super::classifier::Classification::for_mutant(certified);
+                super::classifier::classify_input(sample, mode, paths, context, facts, shared, target)
+            };
+            let mut managed = ManagedContext::new(Config::for_model());
+            managed.run_scopes(|ctx, budget| {
+                let mut mutators = super::mutator::HotMutators::new(&mut histories);
+                let mut completed_job = false;
                 'produce: loop {
+                    // 在领取下一项任务前统一结算，覆盖重复候选、耗尽和提前 continue 的分支。
+                    if completed_job && budget.record_job() {
+                        return ScopeAction::Recycle;
+                    }
+                    completed_job = true;
                     let (scheduled, cluster_id, mut reservation) = {
                         let mut state = schedule.state.lock().unwrap();
                         loop {
@@ -2130,11 +2136,14 @@ pub(super) fn run<B: BV>(
                             }
                             let generate_started = Instant::now();
                             let key = classes[target_index].path_key();
-                            let mutator = super::mutator::SolverMutator::new(
-                                paths_by_key[&key], &mut context, histories.entry(key).or_default(), shared, target,
-                            );
-                            #[cfg(feature = "fuzz-ablation")]
-                            let mutator = mutator.set_structured_bitvec(options.ablation.structured_mut);
+                            let mutator = mutators.get_or_insert_with(key, |history| {
+                                let mutator = super::mutator::SolverMutator::new(
+                                    paths_by_key[&key], ctx, history, shared, target,
+                                );
+                                #[cfg(feature = "fuzz-ablation")]
+                                mutator.set_structured_bitvec(options.ablation.structured_mut);
+                                mutator
+                            });
                             assert!(
                                 !is_hardware_only_sample(&job.parent),
                                 "非 SMT 认证样本不得进入 Isla SMT 路径变异"
@@ -2298,9 +2307,15 @@ pub(super) fn run<B: BV>(
                     };
                     if !send_prepared(&prepared_tx, Submission { input, cluster_id, reservation }, schedule) { break; }
                 }
-                guard.disarm();
-                preparation
-            }));
+                ScopeAction::Done(())
+            });
+            guard.disarm();
+            preparation
+        };
+        let mut producers = Vec::with_capacity(producer_threads);
+        for _ in 0..producer_threads {
+            let prepared_tx = prepared_tx.clone();
+            producers.push(scope.spawn(move || produce(prepared_tx)));
         }
         drop(prepared_tx);
         let mut preparation = Preparation::default();
