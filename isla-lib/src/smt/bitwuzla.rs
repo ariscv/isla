@@ -12,6 +12,7 @@ pub(super) const DELAY: std::time::Duration = qfabv::DELAY;
 mod replay;
 use self::ffi::*;
 use super::{decl_kind, memory_reclaim, rewrite, sat, witness_shadow, z3_timeout, Ast, Context, SmtError};
+use crate::log;
 use crate::source_loc::SourceLoc;
 use crate::timeout::SmtOperation;
 use ahash::AHashMap;
@@ -262,9 +263,24 @@ pub(super) unsafe fn compete<'ctx, T>(
     // 一次断言原式的完整合取。两者使用相同的截止时间，均不得加入试片等式。
     // 只有作用域两侧都贡献了子图时，整式预处理才有机会利用额外的跨层关系。
     let nodes = prefix.session.translated.terms.len();
+    let permanent_nodes = permanent.terms.len();
     let permit = (nodes >= super::query::MIN_DAG_NODES
-        && (1..nodes).contains(&permanent.terms.len())
-        && !memory.under_pressure(memory_reclaim::estimated_bytes()))
+        && (1..nodes).contains(&permanent_nodes)
+        && (memory.budget_mb == 0 || {
+            let sample = memory_reclaim::MemorySample::current();
+            let pressure = memory.under_pressure(sample.estimated_bytes());
+            if pressure {
+                crate::log!(
+                    log::MEMORY,
+                    format_args!(
+                        "跳过整式重放 source=bitwuzla::compete reason=under_pressure dag_nodes={nodes} \
+                         permanent_nodes={permanent_nodes} rss_bytes={} z3_bytes={} budget_mib={}",
+                        sample.rss_bytes, sample.z3_bytes, memory.budget_mb,
+                    )
+                );
+            }
+            !pressure
+        }))
     .then(|| super::query::HEAVY_QUERIES.try_acquire())
     .flatten();
     enum Job<'a> {

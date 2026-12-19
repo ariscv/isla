@@ -3727,20 +3727,23 @@ pub(super) mod tests {
             return;
         }
         configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
-        let mut config = Config::new();
-        config.solver_options.memory.budget_mb = 1;
-        let ctx = Context::new(config);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let info = SourceLoc::unknown();
-        let premises: Vec<_> = (0..MIN_DAG_NODES)
-            .map(|_| {
-                let var = solver.declare_const(Ty::Bool, info);
-                solver.translate_exp(&Exp::Var(var))
-            })
-            .collect();
-        let stable: Vec<_> = premises.iter().map(|term| term.z3_ast).collect();
-        let goal = premises[0].mk_not();
-        for (bytes, sessions) in [(2 * 1024 * 1024, 1), (0, 2)] {
+        crate::log::set_flags(crate::log::MEMORY);
+        for (budget_mb, bytes, sessions, samples) in
+            [(1, 2 * 1024 * 1024, 1, 1), (1, 0, 2, 1), (0, 2 * 1024 * 1024, 2, 0)]
+        {
+            let mut config = Config::new();
+            config.solver_options.memory.budget_mb = budget_mb;
+            let ctx = Context::new(config);
+            let mut solver = Solver::<B64>::new(&ctx);
+            let info = SourceLoc::unknown();
+            let premises: Vec<_> = (0..MIN_DAG_NODES)
+                .map(|_| {
+                    let var = solver.declare_const(Ty::Bool, info);
+                    solver.translate_exp(&Exp::Var(var))
+                })
+                .collect();
+            let stable: Vec<_> = premises.iter().map(|term| term.z3_ast).collect();
+            let goal = premises[0].mk_not();
             memory_reclaim::TEST_ESTIMATED_BYTES.set(Some(bytes));
             let before = bitwuzla::TEST_SESSIONS.get();
             let (release, gate) = std::sync::mpsc::channel();
@@ -3749,14 +3752,18 @@ pub(super) mod tests {
                 let query = QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None);
                 assert!(rewrite::narrow::assert_all(&ctx, query.z3_solver, &stable));
                 Z3_solver_assert(ctx.z3_ctx, query.z3_solver, goal.z3_ast);
+                memory_reclaim::TEST_SAMPLES.set(0);
+                *memory_reclaim::TEST_RECLAIM_EVENTS.lock().unwrap() = Some(Vec::new());
+                let mut cache = None;
                 let answer = bitwuzla::compete(
                     query.lowering.as_ref().unwrap(),
-                    &mut None,
+                    &mut cache,
                     &stable,
                     query.z3_solver,
                     Instant::now() + Duration::from_secs(30),
                     info,
                     |_, finished| {
+                        assert_eq!(memory_reclaim::TEST_SAMPLES.get(), samples);
                         // 若已启动整式重放，等它完成再放行增量搜索，避免重放在创建会话前被撤销。
                         if HEAVY_QUERIES.active() == 1 {
                             finished.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3767,6 +3774,16 @@ pub(super) mod tests {
                 )
                 .unwrap();
                 assert!(matches!(answer, bitwuzla::Outcome::Exact(Z3_L_FALSE)));
+                // 退出时宿主堆回收仍需独立判断一次水位。
+                assert_eq!(memory_reclaim::TEST_SAMPLES.get(), samples + 1);
+                let events = memory_reclaim::TEST_RECLAIM_EVENTS.lock().unwrap().take().unwrap();
+                if sessions == 1 {
+                    assert!(cache.is_some());
+                    assert_eq!(events, ["bitwuzla::compete"]);
+                } else {
+                    assert!(cache.is_none());
+                    assert_eq!(events, ["session", "session", "bitwuzla::compete"]);
+                }
             }
             assert_eq!(bitwuzla::TEST_SESSIONS.get() - before, sessions);
             assert_eq!(HEAVY_QUERIES.active(), 0);
