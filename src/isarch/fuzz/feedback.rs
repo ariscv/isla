@@ -909,15 +909,22 @@ impl FeedbackState {
         }
 
         if self.mode == FeedbackMode::FcovIsa {
-            // Keep passive telemetry if verilator/perf channels are also enabled, but drive admission & energy
-            // purely from HDL-agnostic combinatorial ISA functional-bin & obligation signatures (FCovFuzz/Beak).
+            // Keep passive verilator telemetry if enabled; drive admission & energy from
+            // HDL-agnostic combinatorial ISA obligations plus optional dut_native_perf (Δcycle / [PERF]).
             let _ = record_scalar(&mut self.verilator, points);
-            let _ = record_scalar(&mut self.dut_perf, perf);
             let pre_weights = self.dim_weights();
-            let (strict_subspace_novelty, vector_gain) = match (self.fcov_isa.as_mut(), model) {
+            let (mut strict_subspace_novelty, mut vector_gain) = match (self.fcov_isa.as_mut(), model) {
                 (Some(fcov), Some(feat)) => fcov.record_feature(feat),
                 _ => ([0; CORE_SUBSPACE_COUNT], [0.0; CORE_SUBSPACE_COUNT]),
             };
+            let resolved_path_key = path_key.or_else(|| model.map(|m| m.identity.path_key()));
+            if let (Some(dut_perf), Some(counters)) = (self.dut_perf.as_mut(), perf) {
+                let (strict, gain) = dut_perf.record_vector(counters, resolved_path_key);
+                for d in 0..CORE_SUBSPACE_COUNT {
+                    strict_subspace_novelty[d] += strict[d];
+                    vector_gain[d] += gain[d];
+                }
+            }
             let weighted_energy: f64 = pre_weights.iter().zip(&vector_gain).map(|(w, g)| w * g).sum();
             for (d, &added) in strict_subspace_novelty.iter().enumerate() {
                 self.global_dim_discoveries[d] = self.global_dim_discoveries[d].saturating_add(added as u64);
@@ -1028,6 +1035,10 @@ impl FeedbackState {
                         "unique_obligations": fcov.seen_obligations.len(),
                         "total_observations": fcov.total_observations,
                         "semantic_subspace_discoveries": semantic_subspaces,
+                        "hazard_tiers_discovered": self.dut_perf.as_ref().map_or(0, |p| p.hazard_tiers_discovered),
+                        "concurrent_hazard_pairs": self.dut_perf.as_ref().map_or(0, |p| p.concurrent_hazard_pairs),
+                        "stall_tiers_discovered": self.dut_perf.as_ref().map_or(0, |p| p.stall_tiers_discovered),
+                        "total_perf_observations": self.dut_perf.as_ref().map_or(0, |p| p.total_observations),
                     }),
                 );
             }
