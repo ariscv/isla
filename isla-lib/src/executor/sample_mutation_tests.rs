@@ -1622,3 +1622,62 @@ fn cross_path_最终模型读取暂缓不阻断唯一候选() {
     assert_eq!(candidate.sample.pre_registers["x"]["bits"], "01");
     assert!(m.generate_cross_path(&path, &mut solver, &shared, &parent, target, &mut || 0).unwrap().is_none());
 }
+
+#[test]
+fn mutation_history_求解与物化期间不持锁且骨架可共享() {
+    let (path, shared, parent, point) = two_bit_fixture::<B64>();
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::from_checkpoint(&ctx, point.clone());
+    let schema = std::sync::Arc::new(mutation::PathMutationSchema::new(&path, &solver, &[]));
+    let history = mutation::MutationHistory::default();
+    let mut mutator = mutation::PathMutator::from_schema(std::sync::Arc::clone(&schema), &solver, history.clone());
+
+    let mut observed_locked_in_a = true;
+    let out_a = mutator
+        .generate_with_model(&path, &mut solver, &shared, &parent, "", false, &mut || 0, |_, _| {
+            observed_locked_in_a = history.is_locked();
+            Ok(())
+        })
+        .unwrap();
+    assert!(!observed_locked_in_a, "类内变异在求解与物化回调期间不得持有 MutationHistory 锁");
+    assert!(matches!(out_a, mutation::MutationOutcome::Mutated(_)));
+
+    let mut solver2 = Solver::from_checkpoint(&ctx, point);
+    let mut mutator2 = mutation::PathMutator::from_schema(schema, &solver2, history.clone());
+    let mut observed_locked_in_cross = true;
+    let out_cross = mutator2
+        .generate_cross_path_with_model(
+            &path,
+            &mut solver2,
+            &shared,
+            &parent,
+            mutation::GuardTarget::Any { avoid: &[] },
+            &mut || 0,
+            |_, _| {
+                observed_locked_in_cross = history.is_locked();
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!observed_locked_in_cross, "跨路径变异在求解与物化回调期间不得持有 MutationHistory 锁");
+    // 两个变异器共享同一 MutationHistory，第二次生成的值不能与第一次重复
+    assert_ne!(out_cross.sample.pre_registers["x"]["bits"], "01");
+    assert_eq!(history.projections("").len(), 2);
+}
+
+#[test]
+fn cross_path_无多余被动冻结与重复最终查询() {
+    let (mut path, shared, parent, point) = two_bit_fixture::<B64>();
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::from_checkpoint(&ctx, point);
+    // 添加一个不参与输出的只读字段 passive，验证不触发额外冻结查询
+    let passive = solver.declare_bitvector(4, SourceLoc::unknown());
+    path.pre.insert("passive".into(), Val::Symbolic(passive));
+    let mut m = mutation::PathMutator::new(&path, &solver, &[]);
+    let target = mutation::GuardTarget::Any { avoid: &[] };
+    let res = m.generate_cross_path(&path, &mut solver, &shared, &parent, target, &mut || 0).unwrap().unwrap();
+    assert_eq!(res.sample.pre_registers["x"]["bits"], "00");
+    // 1次 resolve_guard_target + 1次 soft_order(all_trial, 全部接受) = 2次查询；无 passive_unfixed 和重复 final query
+    assert_eq!(m.profile.queries, 2);
+}
