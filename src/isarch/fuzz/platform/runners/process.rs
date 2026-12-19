@@ -96,7 +96,7 @@ fn descendants(pid: i32, out: &mut Vec<i32>) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// RAII 进程组回收守卫：任何错误返回或异常展开时，确保杀死进程组并完成 `wait`。
+/// RAII 进程组回收守卫：任何错误返回或异常展开时，确保杀死已知后代、进程组并完成 `wait`。
 struct ChildGuard {
     child: Option<Child>,
 }
@@ -113,58 +113,113 @@ impl ChildGuard {
     fn disarm(&mut self) {
         self.child = None;
     }
+
+    /// 停止并回收子进程、已知后代与进程组；仅在确认直接子进程已回收后解除守卫。
+    fn stop_and_reap(&mut self) -> Result<ExitStatus, String> {
+        let child = self.child.as_mut().expect("子进程句柄已被回收");
+        let (result, reaped) = stop_process_inner(child);
+        if reaped {
+            self.disarm();
+        }
+        result
+    }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as i32;
+            let mut owned = Vec::new();
+            let _ = descendants(pid, &mut owned);
+            for dpid in &owned {
+                unsafe {
+                    libc::kill(*dpid, libc::SIGKILL);
+                }
+            }
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
                 libc::kill(pid, libc::SIGKILL);
             }
             let _ = child.wait();
+            let started = Instant::now();
+            for dpid in owned {
+                loop {
+                    let result = unsafe { libc::waitpid(dpid, std::ptr::null_mut(), libc::WNOHANG) };
+                    if result == dpid || result == -1 || started.elapsed() >= Duration::from_secs(2) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
     }
 }
 
-pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> Result<ExitStatus, String> {
+fn stop_process_inner(child: &mut std::process::Child) -> (Result<ExitStatus, String>, bool) {
+    let pid = child.id() as i32;
     let mut owned = Vec::new();
-    let enum_error = descendants(child.id() as i32, &mut owned).err();
+    let enum_error = descendants(pid, &mut owned).err();
     unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
+        libc::kill(pid, libc::SIGTERM);
     }
     let grace = Instant::now();
+    let mut reaped_status: Option<ExitStatus> = None;
+    let mut try_wait_error: Option<std::io::Error> = None;
     while grace.elapsed() < Duration::from_millis(500) {
-        if child.try_wait().map_err(|e| format!("查询子进程退出状态失败：{e}"))?.is_some() {
-            break;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                reaped_status = Some(status);
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                try_wait_error = Some(error);
+                break;
+            }
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
-    for pid in &owned {
+    for dpid in &owned {
         unsafe {
-            libc::kill(*pid, libc::SIGKILL);
+            libc::kill(*dpid, libc::SIGKILL);
         }
     }
     unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
+        libc::kill(-pid, libc::SIGKILL);
     }
-    let status = child.wait().map_err(|e| format!("回收差分子进程失败：{e}"))?;
+    let mut wait_error: Option<std::io::Error> = None;
+    if reaped_status.is_none() {
+        match child.wait() {
+            Ok(status) => reaped_status = Some(status),
+            Err(error) => wait_error = Some(error),
+        }
+    }
     let started = Instant::now();
-    for pid in owned {
+    for dpid in owned {
         loop {
-            let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-            if result == pid || result == -1 {
+            let result = unsafe { libc::waitpid(dpid, std::ptr::null_mut(), libc::WNOHANG) };
+            if result == dpid || result == -1 {
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(5), "子进程未能退出：{pid}");
+            assert!(started.elapsed() < Duration::from_secs(5), "子进程未能退出：{dpid}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    if let Some(error) = enum_error {
-        return Err(format!("停止子进程时枚举后代进程树失败（已完成直接子进程与进程组清理）：{error}"));
+    let reaped = reaped_status.is_some();
+    if let Some(error) = try_wait_error {
+        return (Err(format!("查询子进程退出状态失败（已完成已知后代与进程组清理）：{error}")), reaped);
     }
-    Ok(status)
+    if let Some(error) = wait_error {
+        return (Err(format!("回收差分子进程失败（已完成已知后代与进程组清理）：{error}")), reaped);
+    }
+    if let Some(error) = enum_error {
+        return (Err(format!("停止子进程时枚举后代进程树失败（已完成直接子进程与进程组清理）：{error}")), reaped);
+    }
+    (Ok(reaped_status.expect("已回收子进程必须具备退出状态")), true)
+}
+
+#[allow(dead_code)]
+pub(in crate::isarch::fuzz) fn stop_process(child: &mut std::process::Child) -> Result<ExitStatus, String> {
+    stop_process_inner(child).0
 }
 
 pub(in crate::isarch::fuzz) struct ProcessOutcome {
@@ -242,23 +297,23 @@ fn wait_for_child_with_mode(
             });
         }
         if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-            let status = stop_process(guard.as_mut());
-            guard.disarm();
-            let status = ProcessOutcome::signed_status(status?);
+            let status = ProcessOutcome::signed_status(guard.stop_and_reap()?);
             return Ok(ProcessOutcome { status: Some(status), cancelled: true, timed_out: false });
         }
         polls = polls.wrapping_add(1);
         let cpu_exceeded = if use_cpu_timeout && (polls % 5 == 0) {
-            process_tree_cpu_time(pid, &mut peak_threads)
-                .map_err(|e| format!("读取进程树 CPU 时间失败：{e}"))?
-                .is_some_and(|cpu| cpu > timeout)
+            match process_tree_cpu_time(pid, &mut peak_threads) {
+                Ok(cpu) => cpu.is_some_and(|cpu| cpu > timeout),
+                Err(error) => {
+                    let _ = guard.stop_and_reap();
+                    return Err(format!("读取进程树 CPU 时间失败：{error}"));
+                }
+            }
         } else {
             false
         };
         if cpu_exceeded || started.elapsed() > wall_limit {
-            let status = stop_process(guard.as_mut());
-            guard.disarm();
-            let status = ProcessOutcome::signed_status(status?);
+            let status = ProcessOutcome::signed_status(guard.stop_and_reap()?);
             return Ok(ProcessOutcome { status: Some(status), cancelled: false, timed_out: true });
         }
         std::thread::sleep(Duration::from_millis(10));

@@ -267,8 +267,9 @@ pub(super) fn classify_input<B: BV>(
     facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
+    replay: Option<&dyn Isa>,
 ) -> Result<Option<Value>, ExecError> {
-    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target, None)
+    classify_with(input, mode, paths, Solvers::Scan(context), facts, shared, target, replay)
 }
 
 fn classify_with<B: BV>(
@@ -442,6 +443,7 @@ pub fn run<B: BV>(
     assert!(threads > 0);
     let options = &session.options;
     let replay = options.difftest.as_ref().map(|d| d.platform.isa());
+    let effective_isa = replay.or_else(|| target.sample_isa());
     if paths.is_empty() {
         return super::campaign::finish_empty(options, &cache.summary, "no-paths", std::time::Duration::ZERO);
     }
@@ -643,19 +645,13 @@ pub fn run<B: BV>(
         certify_corpus(&mut corpus, isolate_live, &mut rejected, |input| {
             for path in &paths {
                 if input.clause_id.is_empty() || input.clause_id == path.clause_id {
-                    validate_input(
-                        input,
-                        &path.path.pre,
-                        shared,
-                        replay.or_else(|| target.sample_isa()),
-                        allow_prelude,
-                    )?;
+                    validate_input(input, &path.path.pre, shared, effective_isa, allow_prelude)?;
                 }
             }
             let row = classify_with(input, mode, &paths, Solvers::Scan(&mut context), &facts, shared, target, replay)
                 .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?;
             if isolate_live && input.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
-                Directory::checked_identity(&options.scenario, input, &row, target.sample_isa())?;
+                Directory::checked_identity(&options.scenario, input, &row, effective_isa)?;
             }
             Ok(row)
         })
@@ -687,7 +683,7 @@ pub fn run<B: BV>(
         write_lines(temporary_path, &corpus);
         canonicalize_enumeration_class_ids(enumerations, &class_ids);
     }
-    let directory = match Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output, target.sample_isa()) {
+    let directory = match Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output, effective_isa) {
         Ok(directory) => directory,
         Err(error) => {
             if let Some((temporary_path, ..)) = &generated_initial_corpus {
@@ -832,7 +828,7 @@ pub fn run<B: BV>(
         eprintln!("[PATH_CACHE_READY] {}", serde_json::to_string(&cache_timing).unwrap());
         cache.stages.record("campaign_start", 0.0, json!({"to_campaign_seconds":cache_timing.to_campaign_seconds}));
         let started = Instant::now();
-        let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus, target.sample_isa());
+        let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus, effective_isa);
         write_json(&output.join("input-audit.json"), &audit);
         let mut judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
         let judge_seconds = started.elapsed().as_secs_f64();
@@ -840,7 +836,7 @@ pub fn run<B: BV>(
             let identity = directory.identity(&options.scenario, row);
             row["sample"]["class_id"] = json!(directory.classes.get(&identity).map(|(class_id, _)| class_id));
         }
-        super::report::write(options, target.sample_isa(), &directory, &samples, &records, &judged);
+        super::report::write(options, effective_isa, &directory, &samples, &records, &judged);
         write_json(
             &output.join("timing.json"),
             &json!({"threads":threads,"exploration_seconds":exploration_seconds,"index_seconds":index_seconds,"restore_seconds":restore_seconds,"reconfirm_seconds":reconfirm_seconds,"judge_seconds":judge_seconds,"loop_seconds":started.elapsed().as_secs_f64()}),

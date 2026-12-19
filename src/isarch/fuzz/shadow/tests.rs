@@ -415,21 +415,21 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
     priority_window.paths.push(1);
     priority_window.clusters.push(gpr);
     priority_window.roles.push("independent");
-    catalog
-        .pick_and_materialize(
-            &sample,
-            &io,
-            &mut priority_window,
-            &[],
-            None,
-            &[],
-            true,
-            &isa,
-            &mut ChaCha8Rng::seed_from_u64(20261220),
-            &paths,
-            &mut ctx,
-        )
-        .unwrap();
+    let NodeOutcome::Ready(_) = catalog.pick_and_materialize(
+        &sample,
+        &io,
+        &mut priority_window,
+        &[],
+        None,
+        &[],
+        true,
+        &isa,
+        &mut ChaCha8Rng::seed_from_u64(20261220),
+        &paths,
+        &mut ctx,
+    ) else {
+        panic!("预期成功生成阴影指令");
+    };
     assert_eq!(*priority_window.paths.last().unwrap(), 0);
 
     for (strategy, status, expected) in [
@@ -442,21 +442,21 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
         let mut window = Window::new(strategy, Some(gpr));
         let mut rng = ChaCha8Rng::seed_from_u64(20261219);
         for _ in 0..3 {
-            catalog
-                .pick_and_materialize(
-                    &sample,
-                    &io,
-                    &mut window,
-                    &[],
-                    None,
-                    &[],
-                    false,
-                    &isa,
-                    &mut rng,
-                    &paths,
-                    &mut ctx,
-                )
-                .unwrap();
+            let NodeOutcome::Ready(_) = catalog.pick_and_materialize(
+                &sample,
+                &io,
+                &mut window,
+                &[],
+                None,
+                &[],
+                false,
+                &isa,
+                &mut rng,
+                &paths,
+                &mut ctx,
+            ) else {
+                panic!("预期成功生成阴影指令");
+            };
         }
         assert_eq!(window.clusters, expected);
         if expected == [gpr, gpr, gpr] {
@@ -466,7 +466,7 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
                 BTreeSet::from(["zRTYPE", "zC_ADDW"])
             );
         }
-        assert_eq!(
+        assert!(matches!(
             catalog.pick_and_materialize(
                 &sample,
                 &io,
@@ -480,8 +480,8 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
                 &paths,
                 &mut ctx
             ),
-            None
-        );
+            NodeOutcome::Unsat
+        ));
         assert_eq!(window.paths.len(), 3);
     }
 
@@ -490,27 +490,39 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
     let io = catalog.extract_main_io(&sample, &isa);
     let mut window = Window::new(WindowStrategy::CrossClusterMix, Some(gpr));
     let mut rng = ChaCha8Rng::seed_from_u64(19);
-    let (add, dst) = catalog
-        .pick_and_materialize(
-            &sample,
-            &io,
-            &mut window,
-            &[Some("x5")],
-            None,
-            &[],
-            false,
-            &isa,
-            &mut rng,
-            &paths,
-            &mut ctx,
-        )
-        .unwrap();
+    let NodeOutcome::Ready((add, dst)) = catalog.pick_and_materialize(
+        &sample,
+        &io,
+        &mut window,
+        &[Some("x5")],
+        None,
+        &[],
+        false,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut ctx,
+    ) else {
+        panic!("预期成功生成阴影指令");
+    };
     let word = u32::from_le_bytes(add.try_into().unwrap());
     assert_eq!((word & 0x7f, (word >> 15) & 31), (0x33, 5));
     assert_eq!(dst, Some(format!("x{}", (word >> 7) & 31)));
-    let (fp, _) = catalog
-        .pick_and_materialize(&sample, &io, &mut window, &[], None, &[], false, &isa, &mut rng, &paths, &mut ctx)
-        .unwrap();
+    let NodeOutcome::Ready((fp, _)) = catalog.pick_and_materialize(
+        &sample,
+        &io,
+        &mut window,
+        &[],
+        None,
+        &[],
+        false,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut ctx,
+    ) else {
+        panic!("预期成功生成阴影指令");
+    };
     assert_eq!(fp, 0x0031_00d3u32.to_le_bytes());
     assert_eq!(window.clusters, [gpr, fpr]);
     assert_eq!(window.roles, ["read", "independent"]);
@@ -522,18 +534,18 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
     let mut strategies = BTreeSet::new();
     let mut cross_cluster_mix_hits = 0;
     for seed in 0..8 {
-        let (_, spec, _, stats) = catalog
-            .synthesize_or_grow(
-                &sample,
-                FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                0,
-                ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
-                &isa,
-                &mut ChaCha8Rng::seed_from_u64(seed),
-                &paths,
-                &mut ctx,
-            )
-            .unwrap();
+        let ShadowSynthesizeOutcome::Synthesized(_, spec, _, stats) = catalog.synthesize_or_grow(
+            &sample,
+            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+            0,
+            ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
+            &isa,
+            &mut ChaCha8Rng::seed_from_u64(seed),
+            &paths,
+            &mut ctx,
+        ) else {
+            panic!("预期成功生成阴影指令");
+        };
         assert_eq!(spec.topology, "independent");
         assert_eq!(stats["roles"], json!(["independent", "independent"]));
         let kinds: Vec<_> = spec.fallthrough.iter().map(|b| if b[0] & 127 == 0x53 { fpr } else { gpr }).collect();
@@ -555,18 +567,18 @@ fn 固定种子同簇轮换子句和路径且跨堆混排不虚构依赖() {
     // 两条指令的窗口也应能同时容纳独立浮点节点和真实的整数依赖。
     sample.checks.written_registers.insert("x5".into());
     for seed in 0..8 {
-        let (_, spec, _, stats) = catalog
-            .synthesize_or_grow(
-                &sample,
-                FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                0,
-                ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
-                &isa,
-                &mut ChaCha8Rng::seed_from_u64(seed),
-                &paths,
-                &mut ctx,
-            )
-            .unwrap();
+        let ShadowSynthesizeOutcome::Synthesized(_, spec, _, stats) = catalog.synthesize_or_grow(
+            &sample,
+            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+            0,
+            ShadowGrowthConfig { initial_max_len: 2, ..Default::default() },
+            &isa,
+            &mut ChaCha8Rng::seed_from_u64(seed),
+            &paths,
+            &mut ctx,
+        ) else {
+            panic!("预期成功生成阴影指令");
+        };
         if stats["strategy"] == "CrossClusterMix" {
             cross_cluster_mix_hits += 1;
             assert_eq!(stats["banks"], 2);
@@ -621,6 +633,18 @@ fn native_operand_analysis_covers_bv5_compressed_bv3_implicit_x1_and_trap_dst_in
 }
 
 #[test]
+fn 压缩目的槽位没有写回时不得假定零编码代表零寄存器() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, mut paths) = build_fixture_paths();
+    let path = &mut paths[1].path;
+    path.register_write_guards.insert("x8".into(), Exp::Bool(false));
+    path.post.insert("x8".into(), path.pre["x8"].clone());
+    let sig = analyze_single_path(1, &paths[1], &shared, &isa);
+    assert_eq!(sig.dsts[0].domain["x9"], "001");
+    assert!(!sig.dsts[0].reverse_domain.contains_key("000"));
+}
+
+#[test]
 fn 阴影编码求解失败后允许重试() {
     let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (shared, paths) = build_fixture_paths();
@@ -640,11 +664,56 @@ fn 阴影编码求解失败后允许重试() {
     };
     let mut config = Config::for_model();
     config.solver_options.no_smt = true;
-    assert_eq!(encode(&mut ManagedContext::new(config)), None);
+    assert!(matches!(encode(&mut ManagedContext::new(config)), NodeOutcome::Unknown | NodeOutcome::SolverError(_)));
     assert_eq!(catalog.encoding_cache.lock().unwrap().len(), 0);
-    let result = encode(&mut ManagedContext::new(Config::for_model())).unwrap();
+    let NodeOutcome::Ready(result) = encode(&mut ManagedContext::new(Config::for_model())) else {
+        panic!("预期重试后编码成功");
+    };
     assert_eq!(result.1.as_deref(), Some("x3"));
     assert_eq!(catalog.encoding_cache.lock().unwrap().len(), 1);
+}
+
+#[cfg(feature = "fuzz-ablation")]
+#[test]
+fn 原生与随机阴影保留窗口统计且未决求解不报耗尽() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, paths) = build_fixture_paths();
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let mut parent = crate::isarch::fuzz::tests::example_sample();
+    parent.checks.written_registers.insert("x5".into());
+    let slots = FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: false };
+    let config = ShadowGrowthConfig { initial_max_len: 2, ..Default::default() };
+    let synthesize = |random, ctx: &mut ManagedContext| {
+        let mut rng = ChaCha8Rng::seed_from_u64(19);
+        if random {
+            catalog.synthesize_random(&parent, slots, 0, config, &isa, &mut rng, &paths, ctx)
+        } else {
+            catalog.synthesize_or_grow(&parent, slots, 0, config, &isa, &mut rng, &paths, ctx)
+        }
+    };
+    let mut no_smt = Config::for_model();
+    no_smt.solver_options.no_smt = true;
+    let mut ctx = ManagedContext::new(no_smt);
+    for random in [false, true] {
+        assert!(matches!(
+            synthesize(random, &mut ctx),
+            ShadowSynthesizeOutcome::Unknown | ShadowSynthesizeOutcome::SolverError(_)
+        ));
+    }
+    assert!(catalog.encoding_cache.lock().unwrap().is_empty());
+    let mut ctx = ManagedContext::new(Config::for_model());
+    for random in [false, true] {
+        let ShadowSynthesizeOutcome::Synthesized(_, spec, false, stats) = synthesize(random, &mut ctx) else {
+            panic!("恢复求解后应合成完整窗口");
+        };
+        assert_eq!(spec.fallthrough.len(), 2);
+        assert_eq!(stats["full_window_nodes"], 2);
+        assert_eq!(stats["added_nodes"], 2);
+        if random {
+            assert_eq!(spec.topology, "random_shadow");
+            assert_eq!(stats["roles"], json!(["independent", "independent"]));
+        }
+    }
 }
 
 #[test]
@@ -779,18 +848,18 @@ fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
         allow_incremental_grow: true,
         ..Default::default()
     };
-    let (mut evolved, mut spec, rematerialized, _) = catalog
-        .synthesize_or_grow(
-            &trap_x0,
-            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-            0,
-            grow_cfg,
-            &isa,
-            &mut rng,
-            &paths,
-            &mut ctx,
-        )
-        .expect("早陷入 rd=x0 父样本必须合成阴影");
+    let ShadowSynthesizeOutcome::Synthesized(mut evolved, mut spec, rematerialized, _) = catalog.synthesize_or_grow(
+        &trap_x0,
+        FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+        0,
+        grow_cfg,
+        &isa,
+        &mut rng,
+        &paths,
+        &mut ctx,
+    ) else {
+        panic!("早陷入 rd=x0 父样本必须合成阴影");
+    };
     assert!(rematerialized, "早陷入 rd=x0 父样本应标记已重求解主指令");
     let new_rd = evolved.pre_registers["$instruction"]["value"]["struct"]["rd"]["bits"].as_str().unwrap();
     assert_ne!(new_rd, "00000", "早陷入父本的 rd 必须重求解为非 x0 寄存器");
@@ -804,18 +873,18 @@ fn early_trap_x0_dst_rematerializes_and_shadow_auto_grows() {
     let mut saw_unverified_incremental = false;
     for round in 1..=10 {
         evolved.shadow = Some(spec.clone());
-        let (next_sample, next_spec, _, stats) = catalog
-            .synthesize_or_grow(
-                &evolved,
-                FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
-                round,
-                grow_cfg,
-                &isa,
-                &mut rng,
-                &paths,
-                &mut ctx,
-            )
-            .expect("反馈驱动阴影自动生长必须成功");
+        let ShadowSynthesizeOutcome::Synthesized(next_sample, next_spec, _, stats) = catalog.synthesize_or_grow(
+            &evolved,
+            FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: true },
+            round,
+            grow_cfg,
+            &isa,
+            &mut rng,
+            &paths,
+            &mut ctx,
+        ) else {
+            panic!("反馈驱动阴影自动生长必须成功");
+        };
         assert!(next_spec.fallthrough.len() <= grow_cfg.max_len);
         if next_spec.topology == "unverified_incremental" {
             saw_unverified_incremental = true;
@@ -881,10 +950,27 @@ fn 活前导独立严格退休与完整路径反例() {
         assert_eq!(profile.candidate(&sig, &isa), width == Some(32));
     }
     let mut rng = rand::rngs::mock::StepRng::new(1, 0);
+    let mut no_smt = Config::for_model();
+    no_smt.solver_options.no_smt = true;
+    assert!(matches!(
+        catalog.synthesize_live_prefix(
+            &sample,
+            1,
+            ShadowGrowthConfig::default(),
+            &isa,
+            &mut rng,
+            &paths,
+            &mut ManagedContext::new(no_smt)
+        ),
+        ShadowSynthesizeOutcome::Unknown | ShadowSynthesizeOutcome::SolverError(_)
+    ));
+    assert!(catalog.encoding_cache.lock().unwrap().is_empty());
     for expected in [2, 4, 6] {
-        let (child, spec, _, _) = catalog
-            .synthesize_live_prefix(&sample, 1, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx)
-            .unwrap();
+        let ShadowSynthesizeOutcome::Synthesized(child, spec, false, _) =
+            catalog.synthesize_live_prefix(&sample, 1, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx)
+        else {
+            panic!("应生成活前导");
+        };
         assert_eq!(child.checks, checks);
         assert_eq!(spec.live_prefix.len(), expected);
         assert!(!spec.live_prefix_is_certified());
@@ -898,9 +984,10 @@ fn 活前导独立严格退休与完整路径反例() {
         spec.live_prefix_certified = true;
         spec.actual_certified = true;
         spec.installed = true;
-        assert!(catalog
-            .synthesize_live_prefix(&sample, 0, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx)
-            .is_none());
+        assert!(matches!(
+            catalog.synthesize_live_prefix(&sample, 0, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx),
+            ShadowSynthesizeOutcome::NoCandidate
+        ));
     }
     let bytes = serde_json::to_vec(&sample).unwrap();
     let restored: Sample = serde_json::from_slice(&bytes).unwrap();
@@ -910,8 +997,17 @@ fn 活前导独立严格退休与完整路径反例() {
     let facts = crate::isarch::path_cache::analyze(&paths, &mut Default::default());
     let target = crate::isarch::target::RV64::default();
     let classify = |paths: &[ResidentPath<B64>], mode| {
-        classify_input(&restored, mode, paths, &mut ManagedContext::new(Config::for_model()), &facts, &shared, &target)
-            .unwrap()
+        classify_input(
+            &restored,
+            mode,
+            paths,
+            &mut ManagedContext::new(Config::for_model()),
+            &facts,
+            &shared,
+            &target,
+            None,
+        )
+        .unwrap()
     };
     for mode in [Classification::Fast, Classification::Certified, Classification::ExternalCorpus] {
         let row = classify(&paths, mode).unwrap();
@@ -1039,7 +1135,7 @@ fn 活前导跨子句生成与安装后逐轮重认证() {
     let mut rng = rand::rngs::mock::StepRng::new(1, 0);
     with_campaign_classifier(&paths, &facts, &shared, &target, Some(&isa), |classify| {
         for (size, credit) in [(2, 0), (4, 1), (6, 1)] {
-            let (mut candidate, spec, _, stats) = catalog
+            let ShadowSynthesizeOutcome::Synthesized(mut candidate, spec, false, stats) = catalog
                 .synthesize_live_prefix(
                     &sample,
                     credit,
@@ -1049,7 +1145,9 @@ fn 活前导跨子句生成与安装后逐轮重认证() {
                     &paths,
                     &mut ctx,
                 )
-                .unwrap();
+            else {
+                panic!("应生成活前导");
+            };
             assert_eq!(
                 stats["paths"]
                     .as_array()
@@ -1071,8 +1169,9 @@ fn 活前导跨子句生成与安装后逐轮重认证() {
             assert_eq!(case.prelude.len(), size);
             assert_eq!(case.prelude_bytes().len(), size * 4);
         }
-        assert!(catalog
-            .synthesize_live_prefix(&sample, 1, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx)
-            .is_none());
+        assert!(matches!(
+            catalog.synthesize_live_prefix(&sample, 1, ShadowGrowthConfig::default(), &isa, &mut rng, &paths, &mut ctx),
+            ShadowSynthesizeOutcome::NoCandidate
+        ));
     });
 }

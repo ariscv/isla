@@ -80,7 +80,7 @@ pub struct DrvFuzzMemoryProfile {
 #[cfg(feature = "fuzz-simfuzz")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimInsnField {
-    pub value: u32,
+    pub value: u64,
     pub bits: u8,
     pub weight_milli: u16,
 }
@@ -88,7 +88,7 @@ pub struct SimInsnField {
 #[cfg(feature = "fuzz-simfuzz")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedSimInsn {
-    pub raw: u32,
+    pub raw: u64,
     pub opcode: u8,
     pub format_id: u8,
     pub format_field_mask: u8,
@@ -136,9 +136,9 @@ pub trait FuzzIsa {
         false
     }
 
-    /// 判定给定编码位宽是否为当前架构合法的阴影指令编码宽度。
-    fn is_valid_shadow_encoding_width(&self, width: u32) -> bool {
-        width > 0 && width <= 64 && width % 8 == 0
+    /// 判定给定编码位宽是否为当前架构合法的阴影指令编码宽度。具体 ISA 必须显式提供。
+    fn is_valid_shadow_encoding_width(&self, _width: u32) -> bool {
+        false
     }
 
     /// 判定给定编码位宽是否为当前架构的压缩指令宽度。
@@ -203,20 +203,30 @@ pub trait FuzzIsa {
         (is_sync_trap, false, is_sync_trap)
     }
 
-    fn encoding_word_to_le_bytes(&self, word: u64, width: u32) -> Option<Vec<u8>> {
-        match width {
-            16 => Some((word as u16).to_le_bytes().to_vec()),
-            32 => Some((word as u32).to_le_bytes().to_vec()),
-            _ => None,
+    /// 将小端指令机器码字节序列解码为无符号编码字（与 `is_valid_shadow_encoding_width` 契约一致）。
+    fn encoding_le_bytes_to_word(&self, bytes: &[u8]) -> Option<u64> {
+        let width = u32::try_from(bytes.len().checked_mul(8)?).ok()?;
+        if !self.is_valid_shadow_encoding_width(width) || width == 0 || width > 64 {
+            return None;
         }
+        let mut buf = [0u8; 8];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(u64::from_le_bytes(buf))
+    }
+
+    fn encoding_word_to_le_bytes(&self, word: u64, width: u32) -> Option<Vec<u8>> {
+        if !self.is_valid_shadow_encoding_width(width) || width == 0 || width > 64 || width % 8 != 0 {
+            return None;
+        }
+        Some(word.to_le_bytes()[..(width / 8) as usize].to_vec())
     }
 
     fn serialization_prelude_candidates(&self, _sample: &Sample) -> Vec<Vec<u8>> {
         Vec::new()
     }
 
-    /// 在正式认证前校验样本携带的前导指令序列是否均为架构透明序列化屏障。
-    fn validate_prelude(&self, prelude: &[Vec<u8>]) -> Result<(), String> {
+    /// 在正式认证前校验样本携带的前导指令序列是否均为架构透明序列化屏障，并校验平台扩展与样本状态。
+    fn validate_prelude(&self, _sample: &Sample, prelude: &[Vec<u8>]) -> Result<(), String> {
         if prelude.is_empty() {
             Ok(())
         } else {
@@ -242,13 +252,8 @@ pub trait FuzzIsa {
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]
-    fn drvfuzz_memory_profile(&self) -> DrvFuzzMemoryProfile {
-        DrvFuzzMemoryProfile {
-            ram_base: 0,
-            default_anchor: 0x1000,
-            ram_edges: vec![0, 0x0fff, 0x1ff8],
-            non_canonical_addrs: vec![u64::MAX - 7],
-        }
+    fn drvfuzz_memory_profile(&self, _sample: &Sample) -> DrvFuzzMemoryProfile {
+        DrvFuzzMemoryProfile { ram_base: 0, default_anchor: 0, ram_edges: Vec::new(), non_canonical_addrs: Vec::new() }
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]
@@ -257,22 +262,22 @@ pub trait FuzzIsa {
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]
-    fn is_drvfuzz_non_canonical_addr(&self, _addr: u64) -> bool {
+    fn is_drvfuzz_non_canonical_addr(&self, _sample: &Sample, _addr: u64) -> bool {
         false
     }
 
     #[cfg(feature = "fuzz-simfuzz")]
-    fn simfuzz_insn_width_bits(&self) -> u32 {
-        32
-    }
-
-    #[cfg(feature = "fuzz-simfuzz")]
-    fn decode_simfuzz_word(&self, _word: u32) -> Option<DecodedSimInsn> {
+    fn simfuzz_insn_width_bits(&self) -> Option<u32> {
         None
     }
 
     #[cfg(feature = "fuzz-simfuzz")]
-    fn mutate_simfuzz_word(&self, word: u32, _rng_a: u64, _rng_b: u64, _rng_c: u64) -> u32 {
+    fn decode_simfuzz_word(&self, _word: u64) -> Option<DecodedSimInsn> {
+        None
+    }
+
+    #[cfg(feature = "fuzz-simfuzz")]
+    fn mutate_simfuzz_word(&self, word: u64, _rng_a: u64, _rng_b: u64, _rng_c: u64) -> u64 {
         word
     }
 }

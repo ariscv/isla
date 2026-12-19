@@ -130,7 +130,7 @@ pub(super) fn validate_sample_prelude(
                 sample.sample_id
             )));
         };
-        isa.validate_prelude(prelude)
+        isa.validate_prelude(sample, prelude)
             .map_err(|error| incompatible(format!("样本 {} 前导校验失败：{error}", sample.sample_id)))
     }
 }

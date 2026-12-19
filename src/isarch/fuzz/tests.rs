@@ -293,6 +293,7 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
             &facts,
             &shared,
             &RV64::default(),
+            None,
         );
         if valid {
             let row = result.unwrap().unwrap();
@@ -404,8 +405,16 @@ fn check_duplicate_paths(
     let mut managed = isla_lib::smt::ManagedContext::new(Config::for_model());
     for mode in [Classification::Fast, Classification::Certified, Classification::ExternalCorpus] {
         TEST_SCAN.set((0, 0, 0));
-        let result =
-            super::classifier::classify_input(sample, mode, &paths, &mut managed, &facts, shared, &RV64::default());
+        let result = super::classifier::classify_input(
+            sample,
+            mode,
+            &paths,
+            &mut managed,
+            &facts,
+            shared,
+            &RV64::default(),
+            None,
+        );
         assert!(
             matches!(result, Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
         );

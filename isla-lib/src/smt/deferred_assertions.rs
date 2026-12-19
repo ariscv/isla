@@ -924,7 +924,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .unwrap_or_else(Error);
         // 大型冻结求解器已销毁。此处归还空闲页不会阻塞程序限时的轮询线程。
         if check_seconds >= 1.0 {
-            memory_reclaim::trim_process_heap(self.ctx.config.solver_options.memory, memory_reclaim::estimated_bytes());
+            memory_reclaim::trim_process_heap(
+                self.ctx.config.solver_options.memory,
+                memory_reclaim::estimated_bytes(),
+                "deferred_assertions::check_obligation_batch",
+            );
         }
         // 仅显式诊断开关导出少量小检查；旧日志没有这些dump，不能冒充旧查询重放。
         if matches!(result, Sat) && dump_allowed {
@@ -979,7 +983,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
 #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 fn reclaim_after_large_verifier(last: &std::sync::Mutex<Option<Instant>>, now: Instant, native_bytes: u64) -> bool {
-    memory_reclaim::trim_if_due(last, now, native_bytes, Default::default())
+    memory_reclaim::trim_if_due(last, now, native_bytes, Default::default(), "reclaim_after_large_verifier")
 }
 
 #[cfg(test)]

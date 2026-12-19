@@ -909,8 +909,9 @@ fn analyze_single_path<B: BV>(
                     let reg_name = &active[0].1;
                     domain.entry(reg_name.clone()).or_insert(bits_str);
                 } else if active.is_empty() {
+                    // 未写回也可能是压缩槽位的守卫失效，只有 ISA 确认的编码才代表零寄存器。
                     if let Some((zero, bits)) = isa.zero_register_encoding(bank, leaf.width, &domain) {
-                        if bits == bits_str && isa.zero_register_name() == Some(zero) {
+                        if bits == bits_str && isa.is_zero_register(zero) {
                             domain.insert(zero.into(), bits);
                         }
                     }
@@ -1178,7 +1179,7 @@ fn analyze_single_path<B: BV>(
                 // 由 ISA 能力接口决定该寄存器槽位是否应补齐硬连线零寄存器映射
                 // （压缩寄存器域的零编码可能对应其他寄存器，绝不盲目补零寄存器）。
                 if let Some((zero_reg, zero_bits)) = isa.zero_register_encoding(bank, leaf.width, &domain) {
-                    if allowed.contains(&0) {
+                    if zero_bits.len() == leaf.width as usize && allowed.contains(&parse_msb_bits(&zero_bits)) {
                         domain.entry(zero_reg.into()).or_insert(zero_bits);
                     }
                 }
@@ -1404,6 +1405,9 @@ pub fn analyze_paths<B: BV>(
         // 同构子句补齐的语法槽位也须参与寄存器堆初筛。
         sig.uses_float |= sig.srcs.iter().chain(&sig.dsts).any(|role| role.bank == RegBank::Fpr);
         sig.uses_vector |= sig.srcs.iter().chain(&sig.dsts).any(|role| role.bank == RegBank::Vr);
+        // 角色继承完成后统一从 imm_leaves 排除已证明的寄存器叶子，避免继承的寄存器叶子残留为立即数候选。
+        let proven_reg_syms: HashSet<Sym> = sig.srcs.iter().chain(sig.dsts.iter()).map(|r| r.sym).collect();
+        sig.imm_leaves.retain(|(sym, _)| !proven_reg_syms.contains(sym));
     }
 
     signatures
@@ -1653,7 +1657,7 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
-    ) -> Option<(Vec<u8>, Option<String>)> {
+    ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
         let sig = &self.signatures[sig_index];
         let mut bound_by_sym: BTreeMap<u32, (Sym, u32, u64)> = BTreeMap::new();
         let mut chosen_dst: Option<String> = None;
@@ -1663,7 +1667,7 @@ impl<B: BV> ShadowCatalog<B> {
             let rmw_slot = sig.srcs.iter().position(|s| s.sym == dst_role.sym);
             let target_reg = if let Some(slot) = rmw_slot {
                 match (desired_dst, desired_srcs.get(slot).copied().flatten()) {
-                    (Some(d), Some(s)) if d != s => return None,
+                    (Some(d), Some(s)) if d != s => return NodeOutcome::Unsat,
                     (Some(d), _) => Some(d.to_owned()),
                     (None, Some(s)) => Some(s.to_owned()),
                     (None, None) => None,
@@ -1673,7 +1677,7 @@ impl<B: BV> ShadowCatalog<B> {
             };
             let picked_reg = if let Some(reg) = target_reg {
                 if !dst_role.domain.contains_key(&reg) {
-                    return None;
+                    return NodeOutcome::Unsat;
                 }
                 reg
             } else {
@@ -1683,7 +1687,8 @@ impl<B: BV> ShadowCatalog<B> {
                     .filter(|r| !isa.is_zero_register(r) && !avoid_dsts.contains(&r.as_str()))
                     .cloned()
                     .collect();
-                pool.choose(rng)?.clone()
+                let Some(reg) = pool.choose(rng) else { return NodeOutcome::Unsat };
+                reg.clone()
             };
             let bits = &dst_role.domain[&picked_reg];
             bound_by_sym.insert(dst_role.sym.as_u32(), (dst_role.sym, dst_role.width, parse_msb_bits(bits)));
@@ -1691,7 +1696,7 @@ impl<B: BV> ShadowCatalog<B> {
         } else if desired_dst.is_some() {
             let want = desired_dst.unwrap();
             if !sig.implicit_dsts.contains(want) {
-                return None;
+                return NodeOutcome::Unsat;
             }
             chosen_dst = Some(want.to_owned());
         } else if let Some(imp) = sig.implicit_dsts.iter().next() {
@@ -1705,20 +1710,23 @@ impl<B: BV> ShadowCatalog<B> {
                 if let Some(Some(want)) = desired_srcs.get(slot_idx) {
                     let existing_bits = format!("{existing_val:0width$b}", width = src_role.width as usize);
                     if src_role.reverse_domain.get(&existing_bits).map(String::as_str) != Some(*want) {
-                        return None;
+                        return NodeOutcome::Unsat;
                     }
                 }
                 continue;
             }
             let picked_reg = if let Some(Some(want)) = desired_srcs.get(slot_idx) {
                 if !src_role.domain.contains_key(*want) {
-                    return None;
+                    return NodeOutcome::Unsat;
                 }
                 (*want).to_owned()
             } else {
                 let pool: Vec<_> = src_role.domain.keys().filter(|r| !isa.is_zero_register(r)).cloned().collect();
                 if pool.is_empty() {
-                    src_role.domain.keys().next()?.clone()
+                    let Some(first) = src_role.domain.keys().next() else {
+                        return NodeOutcome::Unsat;
+                    };
+                    first.clone()
                 } else {
                     pool[(rng.next_u64() as usize) % pool.len()].clone()
                 }
@@ -1730,7 +1738,7 @@ impl<B: BV> ShadowCatalog<B> {
         // 若调用方要求消费特定寄存器，而当前子句的源槽位数不足且未隐式读取该寄存器，则不匹配。
         for want in desired_srcs.iter().skip(sig.srcs.len()).flatten() {
             if !sig.implicit_srcs.contains(*want) {
-                return None;
+                return NodeOutcome::Unsat;
             }
         }
 
@@ -1738,7 +1746,10 @@ impl<B: BV> ShadowCatalog<B> {
         let variant_tag = if sig.imm_leaves.is_empty() { 0 } else { imm_variant % 4 };
         let cache_key = (sig.path_index, cache_bindings, variant_tag);
         if let Some(cached) = self.encoding_cache.lock().unwrap().get(&cache_key).cloned() {
-            return cached.map(|bytes| (bytes, chosen_dst));
+            return match cached {
+                Some(bytes) => NodeOutcome::Ready((bytes, chosen_dst)),
+                None => NodeOutcome::Unsat,
+            };
         }
 
         let imm_hint = if variant_tag == 0 || sig.imm_leaves.is_empty() {
@@ -1768,16 +1779,15 @@ impl<B: BV> ShadowCatalog<B> {
         {
             MaterializeOutcome::Sat(bytes) => {
                 self.encoding_cache.lock().unwrap().insert(cache_key, Some(bytes.clone()));
-                Some((bytes, chosen_dst))
+                NodeOutcome::Ready((bytes, chosen_dst))
             }
             MaterializeOutcome::Unsat => {
                 self.encoding_cache.lock().unwrap().insert(cache_key, None);
-                None
+                NodeOutcome::Unsat
             }
-            MaterializeOutcome::Cancelled | MaterializeOutcome::Unknown | MaterializeOutcome::SolverError(_) => {
-                // 取消 / UNKNOWN / 求解执行错误不得写入 UNSAT 缓存，防止永久抑制合法候选。
-                None
-            }
+            MaterializeOutcome::Cancelled => NodeOutcome::Cancelled,
+            MaterializeOutcome::Unknown => NodeOutcome::Unknown,
+            MaterializeOutcome::SolverError(err) => NodeOutcome::SolverError(err),
         }
     }
 
@@ -1794,7 +1804,8 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
-    ) -> Option<(Vec<u8>, Option<String>)> {
+    ) -> NodeOutcome<(Vec<u8>, Option<String>)> {
+        let mut saw_unknown = false;
         let independent = desired_srcs.is_empty() && desired_dst.is_none();
         let matches = |idx: usize| {
             let sig = &self.signatures[idx];
@@ -1858,7 +1869,7 @@ impl<B: BV> ShadowCatalog<B> {
                                 continue;
                             }
                             let variant = (rng.next_u64() & 3) as u8;
-                            let Some((bytes, dst)) = self.materialize_node(
+                            let (bytes, dst) = match self.materialize_node(
                                 idx,
                                 desired_srcs,
                                 desired_dst,
@@ -1868,8 +1879,15 @@ impl<B: BV> ShadowCatalog<B> {
                                 rng,
                                 paths,
                                 context,
-                            ) else {
-                                continue;
+                            ) {
+                                NodeOutcome::Ready(done) => done,
+                                NodeOutcome::Unsat => continue,
+                                NodeOutcome::Unknown => {
+                                    saw_unknown = true;
+                                    continue;
+                                }
+                                NodeOutcome::Cancelled => return NodeOutcome::Cancelled,
+                                NodeOutcome::SolverError(err) => return NodeOutcome::SolverError(err),
                             };
                             // 缓存只含编码，不能复用上个样本的扩展判定。
                             if !isa.shadow_encoding_allowed(sample, &bytes) {
@@ -1887,13 +1905,17 @@ impl<B: BV> ShadowCatalog<B> {
                             } else {
                                 "read"
                             });
-                            return Some((bytes, dst));
+                            return NodeOutcome::Ready((bytes, dst));
                         }
                     }
                 }
             }
         }
-        None
+        if saw_unknown {
+            NodeOutcome::Unknown
+        } else {
+            NodeOutcome::Unsat
+        }
     }
 
     /// 对早陷入路径（`!can_retire` 且存在继承的语法目的寄存器槽位），若当前 `dst` 为硬连线零寄存器，
@@ -1906,34 +1928,34 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
-    ) -> bool {
+    ) -> NodeOutcome<bool> {
         let Some(sig) = self.signature_for(&candidate.clause_id, candidate.path_signature) else {
-            return false;
+            return NodeOutcome::Ready(false);
         };
         let sample_wrote_arch_reg =
             candidate.checks.written_registers.iter().any(|r| isa.classify_register(r).is_some());
         if !slots.is_sync_trap || sample_wrote_arch_reg {
-            return false;
+            return NodeOutcome::Ready(false);
         }
         let Some(dst_role) = sig.dsts.first() else {
-            return false;
+            return NodeOutcome::Ready(false);
         };
-        if dst_role.bank != RegBank::Gpr || sig.srcs.iter().any(|s| s.sym == dst_role.sym) {
-            return false;
+        if sig.srcs.iter().any(|s| s.sym == dst_role.sym) {
+            return NodeOutcome::Ready(false);
         }
         let Some(inst_json) = candidate.pre_registers.get("$instruction") else {
-            return false;
+            return NodeOutcome::Ready(false);
         };
         let Some(cur_bits) = extract_json_bits(inst_json, &dst_role.field_path) else {
-            return false;
+            return NodeOutcome::Ready(false);
         };
         if !dst_role.reverse_domain.get(cur_bits).is_some_and(|r| isa.is_zero_register(r)) {
-            return false;
+            return NodeOutcome::Ready(false);
         }
         let non_zero: Vec<(&String, &String)> =
             dst_role.domain.iter().filter(|(reg, _)| !isa.is_zero_register(reg)).collect();
         if non_zero.is_empty() {
-            return false;
+            return NodeOutcome::Ready(false);
         }
         let (_, new_bits) = non_zero[(rng.next_u64() as usize) % non_zero.len()];
         let mut exprs = Vec::with_capacity(sig.all_inst_leaves.len());
@@ -1946,15 +1968,15 @@ impl<B: BV> ShadowCatalog<B> {
                 continue;
             }
             let Some(node) = extract_json_node(inst_json, field_path) else {
-                return false;
+                return NodeOutcome::Ready(false);
             };
             match ty {
                 Ty::BitVec(w) => {
                     let Some(bits) = node.get("bits").and_then(Value::as_str) else {
-                        return false;
+                        return NodeOutcome::Ready(false);
                     };
                     if bits.len() != *w as usize || *w == 0 || *w > 64 {
-                        return false;
+                        return NodeOutcome::Ready(false);
                     }
                     exprs.push(Exp::Eq(
                         Box::new(Exp::Var(*sym)),
@@ -1963,11 +1985,11 @@ impl<B: BV> ShadowCatalog<B> {
                 }
                 Ty::Bool => {
                     let Some(flag) = node.get("bool").and_then(Value::as_bool) else {
-                        return false;
+                        return NodeOutcome::Ready(false);
                     };
                     exprs.push(Exp::Eq(Box::new(Exp::Var(*sym)), Box::new(Exp::Bool(flag))));
                 }
-                _ => return false,
+                _ => return NodeOutcome::Ready(false),
             }
         }
         let resident = &paths[sig.path_index];
@@ -1997,21 +2019,21 @@ impl<B: BV> ShadowCatalog<B> {
         });
         let enc_bytes = match new_enc {
             MaterializeOutcome::Sat(bytes) => bytes,
-            MaterializeOutcome::Unsat
-            | MaterializeOutcome::Cancelled
-            | MaterializeOutcome::Unknown
-            | MaterializeOutcome::SolverError(_) => return false,
+            MaterializeOutcome::Unsat => return NodeOutcome::Ready(false),
+            MaterializeOutcome::Cancelled => return NodeOutcome::Cancelled,
+            MaterializeOutcome::Unknown => return NodeOutcome::Unknown,
+            MaterializeOutcome::SolverError(err) => return NodeOutcome::SolverError(err),
         };
         let Some(enc_bits) = isa.encoding_le_bytes_to_bitstring(&enc_bytes) else {
-            return false;
+            return NodeOutcome::Ready(false);
         };
         if let Some(inst_mut) = candidate.pre_registers.get_mut("$instruction") {
             if set_json_bits(inst_mut, &dst_role.field_path, new_bits) {
                 candidate.pre_registers.insert("$encoding".into(), serde_json::json!({"bits": enc_bits}));
-                return true;
+                return NodeOutcome::Ready(true);
             }
         }
-        false
+        NodeOutcome::Ready(false)
     }
 
     /// 返回候选样本、阴影规格、是否重求解了主指令以及本次窗口的统计信息。
@@ -2025,12 +2047,54 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut R,
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
-    ) -> Option<(Sample, ShadowSpec, bool, Value)> {
+    ) -> ShadowSynthesizeOutcome {
+        self.synthesize_impl(parent, slots, novelty_credit, config, isa, rng, paths, context, false)
+    }
+
+    /// 消融对照（RandomShadow）：与原生 `synthesize_or_grow` 共享完全相同的四种拓扑、主体长度分布、
+    /// 前缀间距、增量生长决策与前导保留逻辑，仅在节点操作数依赖构造方式上退化为无约束随机合法节点。
+    #[cfg(feature = "fuzz-ablation")]
+    pub fn synthesize_random(
+        &self,
+        parent: &Sample,
+        slots: FlushSlots,
+        novelty_credit: usize,
+        config: ShadowGrowthConfig,
+        isa: &dyn Isa,
+        rng: &mut (impl RngCore + ?Sized),
+        paths: &[ResidentPath<B>],
+        context: &mut ManagedContext,
+    ) -> ShadowSynthesizeOutcome {
+        self.synthesize_impl(parent, slots, novelty_credit, config, isa, rng, paths, context, true)
+    }
+
+    fn synthesize_impl<R: RngCore + ?Sized>(
+        &self,
+        parent: &Sample,
+        slots: FlushSlots,
+        novelty_credit: usize,
+        config: ShadowGrowthConfig,
+        isa: &dyn Isa,
+        rng: &mut R,
+        paths: &[ResidentPath<B>],
+        context: &mut ManagedContext,
+        random_operands: bool,
+    ) -> ShadowSynthesizeOutcome {
         if !(slots.fallthrough || slots.untaken_target) || self.cluster_index.is_empty() {
-            return None;
+            return ShadowSynthesizeOutcome::NoCandidate;
         }
         let mut candidate = parent.clone();
-        let rematerialized = self.rematerialize_early_trap_dst(&mut candidate, slots, isa, rng, paths, context);
+        let rematerialized = if random_operands {
+            false
+        } else {
+            match self.rematerialize_early_trap_dst(&mut candidate, slots, isa, rng, paths, context) {
+                NodeOutcome::Ready(done) => done,
+                NodeOutcome::Unsat => false,
+                NodeOutcome::Cancelled => return ShadowSynthesizeOutcome::Cancelled,
+                NodeOutcome::Unknown => return ShadowSynthesizeOutcome::Unknown,
+                NodeOutcome::SolverError(err) => return ShadowSynthesizeOutcome::SolverError(err),
+            }
+        };
         let io = self.extract_main_io(&candidate, isa);
         let main = self.signature_for(&candidate.clause_id, candidate.path_signature).map(|s| s.cluster_key(isa));
         let strategy =
@@ -2038,9 +2102,26 @@ impl<B: BV> ShadowCatalog<B> {
         let mut window = Window::new(strategy, main);
         let anchor =
             io.dsts.first().or_else(|| io.srcs.first()).or_else(|| io.preserved.first()).map(|(_, reg)| reg.as_str());
+        let mut saw_unknown = false;
         let mut pick = |srcs: &[Option<&str>], dst: Option<&str>, avoid: &[&str], special: bool, rng: &mut R| {
+            let (srcs, dst, avoid) = if random_operands { (&[][..], None, &[][..]) } else { (srcs, dst, avoid) };
             self.pick_and_materialize(&candidate, &io, &mut window, srcs, dst, avoid, special, isa, rng, paths, context)
         };
+        macro_rules! try_pick {
+            ($expr:expr) => {
+                match $expr {
+                    NodeOutcome::Ready(val) => Some(val),
+                    NodeOutcome::Unsat => None,
+                    NodeOutcome::Unknown => {
+                        saw_unknown = true;
+                        None
+                    }
+                    NodeOutcome::Cancelled => return ShadowSynthesizeOutcome::Cancelled,
+                    NodeOutcome::SolverError(err) => return ShadowSynthesizeOutcome::SolverError(err),
+                }
+            };
+        }
+
         let (max_len, max_prefix) = compute_growth_limits(config, novelty_credit);
         let length_plan = plan_window_length(rng, max_len, max_prefix, strategy == WindowStrategy::CrossClusterMix);
         let mut sequence = Vec::with_capacity(max_len);
@@ -2063,7 +2144,7 @@ impl<B: BV> ShadowCatalog<B> {
                         Some(reg) if mode != 0 => pick(&[Some(reg)], None, &[reg], mode == 2, rng),
                         _ => pick(&[], None, anchor.as_slice(), false, rng),
                     };
-                    let Some((bytes, dst)) = node else { break };
+                    let Some((bytes, dst)) = try_pick!(node) else { break };
                     sequence.push(bytes);
                     current = dst.filter(|r| !isa.is_zero_register(r));
                 }
@@ -2088,7 +2169,7 @@ impl<B: BV> ShadowCatalog<B> {
                 _ => HazardTopology::WarAndControl,
             };
             for _ in 0..length_plan.prefix_spacing {
-                let Some((bytes, _)) = pick(&[], None, anchor.as_slice(), false, rng) else { break };
+                let Some((bytes, _)) = try_pick!(pick(&[], None, anchor.as_slice(), false, rng)) else { break };
                 sequence.push(bytes);
             }
 
@@ -2105,7 +2186,9 @@ impl<B: BV> ShadowCatalog<B> {
                                 pair.swap(0, 1);
                             }
                             let srcs = if diamond { &pair[..] } else { &pair[..1] };
-                            let Some((bytes, dst)) = pick(srcs, None, &[reg, &current], false, rng) else { break };
+                            let Some((bytes, dst)) = try_pick!(pick(srcs, None, &[reg, &current], false, rng)) else {
+                                break;
+                            };
                             sequence.push(bytes);
                             if diamond {
                                 topology = HazardTopology::DiamondRaw.as_str();
@@ -2130,7 +2213,7 @@ impl<B: BV> ShadowCatalog<B> {
                             if sequence.len() == max_len {
                                 break;
                             }
-                            if let Some((bytes, _)) = pick(&[], Some(target), &[], false, rng) {
+                            if let Some((bytes, _)) = try_pick!(pick(&[], Some(target), &[], false, rng)) {
                                 sequence.push(bytes);
                                 topology = plan.as_str();
                             }
@@ -2138,20 +2221,20 @@ impl<B: BV> ShadowCatalog<B> {
                     }
                     HazardTopology::WarAndControl => {
                         let target = io.srcs.first().map_or(reg, |(_, src)| src.as_str());
-                        if let Some((bytes, _)) = pick(&[Some(target)], None, &[target], false, rng) {
+                        if let Some((bytes, _)) = try_pick!(pick(&[Some(target)], None, &[target], false, rng)) {
                             sequence.push(bytes);
                             if io.dsts.iter().any(|(_, reg)| reg == target) {
                                 topology = HazardTopology::LinearRaw.as_str();
                             }
                             if sequence.len() < max_len {
-                                if let Some((bytes, _)) = pick(&[], Some(target), &[], false, rng) {
+                                if let Some((bytes, _)) = try_pick!(pick(&[], Some(target), &[], false, rng)) {
                                     sequence.push(bytes);
                                     topology = plan.as_str();
                                 }
                             }
                         }
                         if sequence.len() < max_len {
-                            if let Some((bytes, _)) = pick(&[], None, &[], true, rng) {
+                            if let Some((bytes, _)) = try_pick!(pick(&[], None, &[], true, rng)) {
                                 sequence.push(bytes);
                             }
                         }
@@ -2161,15 +2244,15 @@ impl<B: BV> ShadowCatalog<B> {
 
             // 约束不满足时仅补独立节点，不把独立节点计为依赖边。
             while sequence.len() < length_plan.target_len {
-                let Some((bytes, _)) = pick(&[], None, &[], false, rng) else { break };
+                let Some((bytes, _)) = try_pick!(pick(&[], None, &[], false, rng)) else { break };
                 sequence.push(bytes);
             }
         }
         if sequence.is_empty() {
-            return None;
+            return if saw_unknown { ShadowSynthesizeOutcome::Unknown } else { ShadowSynthesizeOutcome::NoCandidate };
         }
         let spec = ShadowSpec {
-            topology: topology.to_owned(),
+            topology: if random_operands { "random_shadow" } else { topology }.to_owned(),
             prelude: parent.shadow.as_ref().map(|s| s.prelude.clone()).unwrap_or_default(),
             fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
             untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
@@ -2177,129 +2260,7 @@ impl<B: BV> ShadowCatalog<B> {
         };
         let full_window_len = spec.fallthrough.len().max(spec.untaken_target.len());
         let stats = window.stats(inherited, full_window_len);
-        Some((candidate, spec, rematerialized, stats))
-    }
-
-    /// 消融对照（RandomShadow）：严格复用相同的节点合法性筛选（`node_allowed`）、槽位、增量生长决策、
-    /// 前导保留与长度分布，仅去掉 Sail 原生操作数依赖图与早陷入目的寄存器重求解，以纯随机合法节点作为对照。
-    #[cfg(feature = "fuzz-ablation")]
-    pub fn synthesize_random(
-        &self,
-        parent: &Sample,
-        slots: FlushSlots,
-        novelty_credit: usize,
-        config: ShadowGrowthConfig,
-        isa: &dyn Isa,
-        rng: &mut impl RngCore,
-        paths: &[ResidentPath<B>],
-        context: &mut ManagedContext,
-    ) -> Option<(Sample, ShadowSpec, bool, Value)> {
-        if !(slots.fallthrough || slots.untaken_target) || self.cluster_index.is_empty() {
-            return None;
-        }
-        let io = self.extract_main_io(parent, isa);
-        let allowed_nodes: Vec<usize> = self
-            .cluster_index
-            .values()
-            .flat_map(|clauses| clauses.values().flatten())
-            .copied()
-            .filter(|&idx| self.node_allowed(&self.signatures[idx], &io, isa))
-            .collect();
-        if allowed_nodes.is_empty() {
-            return None;
-        }
-        let (max_len, max_prefix) = compute_growth_limits(config, novelty_credit);
-        let cross_cluster = rng.next_u64() & 1 != 0;
-        let length_plan = plan_window_length(rng, max_len, max_prefix, cross_cluster);
-        let pick_random_node = |rng: &mut dyn RngCore, context: &mut ManagedContext| -> Option<Vec<u8>> {
-            let sig_idx = allowed_nodes[(rng.next_u64() as usize) % allowed_nodes.len()];
-            let imm_variant = (rng.next_u64() % 4) as u8;
-            self.materialize_node(sig_idx, &[], None, &[], imm_variant, isa, rng, paths, context)
-                .filter(|(bytes, _)| isa.shadow_encoding_allowed(parent, bytes))
-                .map(|(bytes, _)| bytes)
-        };
-
-        // 与原生 synthesize_or_grow 共享相同的增量生长决策与前导保留逻辑。
-        if config.allow_incremental_grow {
-            if let Some(prev) = parent.shadow.as_ref() {
-                let base_seq = if slots.fallthrough && !prev.fallthrough.is_empty() {
-                    prev.fallthrough.clone()
-                } else if slots.untaken_target && !prev.untaken_target.is_empty() {
-                    prev.untaken_target.clone()
-                } else {
-                    Vec::new()
-                };
-                if !base_seq.is_empty()
-                    && base_seq.len() < config.max_len
-                    && rng.next_u64() & 1 == 0
-                    && base_seq.iter().all(|bytes| isa.shadow_encoding_allowed(parent, bytes))
-                {
-                    let mut grown = base_seq;
-                    let grow_cap = (grown.len() + 2 + ((rng.next_u64() & 1) as usize)).min(config.max_len);
-                    match rng.next_u64() % 3 {
-                        0 => {
-                            let add = 1 + ((rng.next_u64() & 1) as usize);
-                            let mut prefix = Vec::with_capacity(add);
-                            for _ in 0..add {
-                                if grown.len() + prefix.len() >= grow_cap {
-                                    break;
-                                }
-                                if let Some(bytes) = pick_random_node(rng, context) {
-                                    prefix.push(bytes);
-                                }
-                            }
-                            if !prefix.is_empty() {
-                                prefix.extend(grown);
-                                grown = prefix;
-                            }
-                        }
-                        1 => {
-                            let add = 1 + ((rng.next_u64() & 1) as usize);
-                            for _ in 0..add {
-                                if grown.len() >= grow_cap {
-                                    break;
-                                }
-                                if let Some(bytes) = pick_random_node(rng, context) {
-                                    grown.push(bytes);
-                                }
-                            }
-                        }
-                        _ => {
-                            if let Some(bytes) = pick_random_node(rng, context) {
-                                grown.push(bytes);
-                            }
-                        }
-                    }
-                    grown.truncate(config.max_len);
-                    let spec = ShadowSpec {
-                        topology: "random_shadow".to_owned(),
-                        prelude: prev.prelude.clone(),
-                        fallthrough: if slots.fallthrough { grown.clone() } else { Vec::new() },
-                        untaken_target: if slots.untaken_target { grown } else { Vec::new() },
-                        ..Default::default()
-                    };
-                    return Some((parent.clone(), spec, false, Value::Null));
-                }
-            }
-        }
-
-        let mut sequence = Vec::with_capacity(length_plan.target_len);
-        for _ in 0..length_plan.target_len {
-            if let Some(bytes) = pick_random_node(rng, context) {
-                sequence.push(bytes);
-            }
-        }
-        if sequence.is_empty() {
-            return None;
-        }
-        let spec = ShadowSpec {
-            topology: "random_shadow".to_owned(),
-            prelude: parent.shadow.as_ref().map(|s| s.prelude.clone()).unwrap_or_default(),
-            fallthrough: if slots.fallthrough { sequence.clone() } else { Vec::new() },
-            untaken_target: if slots.untaken_target { sequence } else { Vec::new() },
-            ..Default::default()
-        };
-        Some((parent.clone(), spec, false, Value::Null))
+        ShadowSynthesizeOutcome::Synthesized(candidate, spec, rematerialized, stats)
     }
 
     /// 兼容入口：以默认自动生长配置为具备冲刷槽位的父样本合成原生数据冒险阴影序列。
@@ -2313,9 +2274,27 @@ impl<B: BV> ShadowCatalog<B> {
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
     ) -> Option<ShadowSpec> {
-        self.synthesize_or_grow(parent, slots, 0, ShadowGrowthConfig::default(), isa, rng, paths, context)
-            .map(|(_, spec, _, _)| spec)
+        match self.synthesize_or_grow(parent, slots, 0, ShadowGrowthConfig::default(), isa, rng, paths, context) {
+            ShadowSynthesizeOutcome::Synthesized(_, spec, _, _) => Some(spec),
+            _ => None,
+        }
     }
+}
+
+pub enum ShadowSynthesizeOutcome {
+    Synthesized(Sample, ShadowSpec, bool, Value),
+    NoCandidate,
+    Cancelled,
+    Unknown,
+    SolverError(String),
+}
+
+enum NodeOutcome<T> {
+    Ready(T),
+    Unsat,
+    Cancelled,
+    Unknown,
+    SolverError(String),
 }
 
 fn compute_growth_limits(config: ShadowGrowthConfig, novelty_credit: usize) -> (usize, usize) {

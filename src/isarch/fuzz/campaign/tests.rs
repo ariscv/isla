@@ -648,7 +648,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     writer.finish(&options, &selection, &json!({}), &schedule.state.lock().unwrap());
 }
 
-fn test_options(output: &Path) -> Options {
+pub(super) fn test_options(output: &Path) -> Options {
     Options {
         mode: Mode::Campaign,
         scenario: "场景".into(),
@@ -1398,6 +1398,8 @@ fn check_stub_campaign(stop_on_round: bool) {
         "corpus.jsonl",
         "corpus-added.jsonl",
         "feedback-state.jsonl",
+        "coverage-points.dict.jsonl",
+        "hardware-only-corpus.jsonl",
         "mutants.jsonl",
         "mutations.jsonl",
         "ledger.jsonl",
@@ -1418,12 +1420,10 @@ fn check_stub_campaign(stop_on_round: bool) {
     std::os::unix::fs::symlink("../corpus.jsonl", &link).unwrap();
     options.corpus = Some(link);
     for (name, complete) in logs.iter().zip(&history) {
-        let text = if *name == "feedback-state.jsonl" {
-            format!("{complete}{{\"sample_id\":")
-        } else if let Some((prefix, _)) = complete.trim_end_matches('\n').rsplit_once('\n') {
-            format!("{prefix}\n{{\"sample_id\":")
-        } else {
-            continue;
+        let text = match *name {
+            "feedback-state.jsonl" => format!("{complete}{{\"sample_id\":"),
+            "coverage-points.dict.jsonl" => format!("{complete}[1,\"孤立点\"]\n[2,"),
+            _ => format!("{complete}{{\"sample_id\":8}}\n{{\"sample_id\":"),
         };
         std::fs::write(root.join(name), text).unwrap();
     }
@@ -1460,6 +1460,12 @@ fn check_stub_campaign(stop_on_round: bool) {
     assert_eq!(resumed.feedback.dut_perf.unwrap().snapshot(), json!({"counters":{"hardware_cycles":16}}));
     drop(writer);
     drop(session);
+    // 单独模拟只有完整输出、尚未开始写提交行的中断。
+    std::fs::write(
+        root.join("ledger.jsonl"),
+        format!("{}{{}}\n", std::fs::read_to_string(root.join("ledger.jsonl")).unwrap()),
+    )
+    .unwrap();
     for _ in 0..2 {
         Session::new(&options).unwrap();
         for (name, expected) in logs.iter().zip(&history) {
@@ -1467,6 +1473,205 @@ fn check_stub_campaign(stop_on_round: bool) {
             assert!(actual.lines().eq(expected.lines()), "{name} 历史逐行恢复结果不同");
             assert_eq!(&actual, expected, "{name} 历史原始字节发生变化");
         }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compact_journal_rolls_back_first_write_and_rejects_committed_damage() {
+    let root = std::env::temp_dir().join(format!("compact-crash-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    let mut child = parent.clone();
+    child.sample_id = 1;
+    record_sample_feedback(&root, &parent, vec![(child, None)], FeedbackSelection::None);
+    let journal = root.join("feedback-state.jsonl");
+    let history = std::fs::read_to_string(&journal).unwrap();
+    let (initial, commit) = history.split_once('\n').unwrap();
+    let ledger = root.join("ledger.jsonl");
+    let original = std::fs::read_to_string(&ledger).unwrap();
+    let corpus = root.join("corpus.jsonl");
+    let seed = std::fs::read_to_string(&corpus).unwrap();
+    let identity = json!({"scenario_config_id":"场景","clause_id":"","path_signature":123,"guard_vector":"0"});
+    let ledger_line = |id| {
+        format!(
+            "{}\n",
+            json!({
+                "scene":"场景","sample_id":id,"mutant":"mutant-0001","operator":"A","parent_sample_id":0,
+                "parent_path":123,"parent_path_alias":"P01","parent_class_id":null,
+                "actual_path":123,"actual_path_alias":"P01","actual_class_id":0,"guard_vector":"0",
+                "status":"stay","result":{"unit":true},"judge_cause":null,"parent_identity":identity,"actual_identity":identity
+            })
+        )
+    };
+    assert_eq!(original, ledger_line(1));
+    for damaged in [String::new(), ledger_line(9)] {
+        std::fs::write(&ledger, &damaged).unwrap();
+        assert!(std::panic::catch_unwind(|| recover_history(&root)).is_err());
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), damaged);
+    }
+    std::fs::write(&ledger, original).unwrap();
+    // 提交行即使已经是合法 JSON，缺少换行也必须撤回本次样本。
+    std::fs::write(&journal, format!("{initial}\n{}", commit.trim_end())).unwrap();
+    std::fs::write(&corpus, format!("{seed}{{}}\n")).unwrap();
+    for _ in 0..2 {
+        recover_history(&root);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), format!("{initial}\n"));
+        assert_eq!(std::fs::read_to_string(&corpus).unwrap(), seed);
+        assert_eq!(std::fs::read(&ledger).unwrap(), b"");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
+    use super::super::{feedback::FeedbackMode, io};
+    let root = std::env::temp_dir().join(format!("compact-legacy-{}", std::process::id()));
+    let source = root.join("old");
+    let output = root.join("new");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir(&output).unwrap();
+    let selection = FeedbackSelection::All;
+    let feature = Feature::example("0", "cause:2");
+    let classes = [feature.identity.clone()];
+    let directory = Directory { classes: BTreeMap::from([(classes[0].clone(), (0, 0))]), entries: BTreeMap::new() };
+    let modes = [FeedbackMode::Scalar, FeedbackMode::VectorUarch, FeedbackMode::FcovIsa];
+    let mut expected = modes.map(|mode| FeedbackState::with_mode(&selection, mode));
+    let name = |id| {
+        format!(
+            "\x01f\x02../rtl/encarsia_boom_all30.sv\x01l\x02{id:05}\x01h\x02TOP.core.frontend.{}",
+            "level.".repeat(23)
+        )
+    };
+    let base: BTreeMap<_, _> = (0..2048).map(|id| (name(id), 3u64)).collect();
+    let mut legacy = io::JsonLines::open(&source.join("feedback-state.jsonl"), false);
+    let mut rows = String::new();
+    for id in 0..32u64 {
+        let mut points = base.clone();
+        if id != 0 {
+            points.remove(&name(id));
+            points.insert(name(0), id + 3);
+            points.insert(name(2048 + id % 2), id);
+        }
+        let perf = BTreeMap::from([("hardware_cycles".to_owned(), id + 1)]);
+        for state in &mut expected {
+            state.record_observation(Some(&feature), None, Some(&points), Some(&perf));
+        }
+        let row = json!({"sample_id":id,"text":"历史记录"}).to_string();
+        legacy.record(&json!({"sample_id":id,"model":feature,"points":points,"perf":perf,
+            "rows":{"mutants.jsonl":[rows.len(),row]}}));
+        rows.push_str(&row);
+        rows.push('\n');
+    }
+    let old_bytes = legacy.len();
+    drop(legacy);
+    let mutants = source.join("mutants.jsonl");
+    std::fs::write(&mutants, &rows[..rows.len() - 2]).unwrap();
+    for _ in 0..2 {
+        recover_history(&source);
+        assert_eq!(std::fs::read_to_string(&mutants).unwrap(), rows);
+    }
+    let options = test_options(&output);
+    let open = |mode, source: &Path, resume| {
+        let (writer, state, last) = CampaignOutput::open(
+            &options,
+            None,
+            &directory,
+            &[],
+            &classes,
+            FeedbackState::with_mode(&selection, mode),
+            &selection,
+            (Some(source), resume),
+            Instant::now(),
+            false,
+        );
+        assert_eq!(last, Some(31));
+        drop(writer);
+        state.feedback.snapshot()
+    };
+    // 32 轮中 1..=31 各缺席一次，两个新增点分别累加偶数和奇数。
+    let hits: BTreeMap<_, _> = (0..2050)
+        .map(|id| {
+            (
+                name(id),
+                match id {
+                    0 => 592,
+                    1..=31 => 93,
+                    32..=2047 => 96,
+                    2048 => 240,
+                    2049 => 256,
+                    _ => unreachable!(),
+                },
+            )
+        })
+        .collect();
+    let fixed = |mode| {
+        let mut snapshot = json!({
+            "model_semantic":{"rounds":0,"class_value_buckets":1,"classes":[{
+                "identity":{"scenario_config_id":"场景","clause_id":"","path_signature":1,"guard_vector":"0"},
+                "buckets":["cause:2"],"potential":9,"last_new_round":0
+            }]},
+            "verilator_cov":{"hits":hits},"dut_native_perf":{"counters":{"hardware_cycles":528}}
+        });
+        let dims = |front, decode, rename| {
+            json!({"frontend_bp":front,"decode_ctrl_csr":decode,
+            "rename_dispatch_rob":rename,"exu_arith_fp_vec":0,"lsu_mem_queue":0,"mmu_ptw_pmp":0,
+            "cache_mshr":0,"core_other":0})
+        };
+        match mode {
+            FeedbackMode::Scalar => (),
+            FeedbackMode::VectorUarch => {
+                snapshot["vector_uarch"] = json!({
+                    "mode":"vector_uarch","subspace_discoveries":dims(2050,0,2),
+                    "verilator_subspace_points":dims(2050,0,0),"perf_subspace_hazard_tiers":dims(0,0,0),
+                    "dim_weights":{"frontend_bp":0.021609,"decode_ctrl_csr":1.0,"rename_dispatch_rob":0.414214,
+                        "exu_arith_fp_vec":1.0,"lsu_mem_queue":1.0,"mmu_ptw_pmp":1.0,"cache_mshr":1.0,"core_other":1.0},
+                    "hazard_tiers_discovered":0,"concurrent_hazard_pairs":0,"stall_tiers_discovered":2,
+                    "uncore_filtered_points":0,"total_point_observations":32,"total_perf_observations":32
+                })
+            }
+            FeedbackMode::FcovIsa => {
+                snapshot["fcov_isa"] = json!({
+                    "mode":"fcov_isa","unique_signatures":1,"unique_obligations":2,
+                    "total_observations":32,"semantic_subspace_discoveries":dims(0,2,1)
+                })
+            }
+        }
+        snapshot
+    };
+    let imported = open(modes[0], &source, false);
+    assert_eq!(imported, expected[0].snapshot());
+    assert_eq!(imported, fixed(modes[0]));
+    let journal = output.join("feedback-state.jsonl");
+    let dict = output.join("coverage-points.dict.jsonl");
+    let records = lines(&journal);
+    assert_eq!(records[0]["point_baseline"].as_array().unwrap().len(), 2048);
+    assert_eq!(records[1]["point_set"], json!([[0, 4], [2048, 1]]));
+    assert_eq!(records[1]["point_drop"], json!([1]));
+    assert_eq!(lines(&dict).len(), 2050);
+    assert!(records.iter().all(|row| row.get("rows").is_none() && row.get("points").is_none()));
+    for (mode, state) in modes.into_iter().zip(expected) {
+        recover_history(&output);
+        let resumed = open(mode, &output, true);
+        assert_eq!(resumed, state.snapshot());
+        assert_eq!(resumed, fixed(mode));
+        assert_eq!(std::fs::read(output.join("mutants.jsonl")).unwrap(), b"");
+    }
+    assert_eq!(
+        (old_bytes, journal.metadata().unwrap().len(), dict.metadata().unwrap().len()),
+        (15_344_340, 25_337, 488_840)
+    );
+    for (path, from, to) in
+        [(&journal, r#""point_set":[[0,4],[2048,1]]"#, r#""point_set":[[0,9],[2048,1]]"#), (&dict, "00000", "90000")]
+    {
+        let original = std::fs::read_to_string(path).unwrap();
+        assert_eq!(original.matches(from).count(), 1);
+        let damaged = original.replace(from, to);
+        std::fs::write(path, &damaged).unwrap();
+        assert!(std::panic::catch_unwind(|| recover_history(&output)).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), damaged);
+        std::fs::write(path, original).unwrap();
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1741,6 +1946,80 @@ fn stage_totals_merge_and_zero_counts_are_well_defined() {
     other.record(Duration::from_nanos(5));
     stage.merge(other);
     assert_eq!(stage.snapshot(), json!({"total_ns":7,"count":2,"mean_ns":3.5}));
+}
+
+#[test]
+fn 硬件专用样本只奖励父条目且不写入模型认证账本() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("isla-hardware-only-{nonce}"));
+    std::fs::create_dir(&root).unwrap();
+    let mut options = test_options(&root);
+    options.feedback = "verilator_cov".parse().unwrap();
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    let identity = ClassIdentity {
+        scenario_config_id: options.scenario.clone(),
+        clause_id: parent.clause_id.clone(),
+        path_signature: parent.path_signature,
+        guard_vector: "0".into(),
+    };
+    let directory = Directory {
+        classes: BTreeMap::from([(identity.clone(), (0, 0))]),
+        entries: BTreeMap::from([(0, identity.clone())]),
+    };
+    let classes = [identity.clone()];
+    let (mut writer, mut state, _) = CampaignOutput::open(
+        &options,
+        None,
+        &directory,
+        std::slice::from_ref(&parent),
+        &classes,
+        FeedbackState::new(&options.feedback),
+        &options.feedback,
+        (None, false),
+        Instant::now(),
+        false,
+    );
+    state.pending = 1;
+    state.rounds.in_flight[0] = 1;
+    let schedule = Arc::new(CampaignSchedule { state: Mutex::new(state), ..test_schedule(1) });
+    let mut input = prepared_for_reassignment(1);
+    input.hardware_only = true;
+    input.judged = None;
+    input.certificate = None;
+    input.parent_entry = Some((0, 0));
+    input.record = json!({"operator":"generic_mut","parent_corpus_entry":{"identity":identity,"input_id":"initial:0"},"actual_identity":null});
+    input.sample.class_id = None;
+    input.sample.pre_registers.insert("test".into(), json!({"i64":"1"}));
+    input.sample.terminal =
+        isla_lib::executor::samples::Terminal::SailException { throw_location: "hardware_only".into() };
+    let mut result = ExecutionResult::new(1, difftest::tests::mock_comparison(1, 1, "agree"));
+    let coverage = root.join("coverage.dat");
+    std::fs::write(&coverage, "COVERAGE-3\nC 'point' 5\n").unwrap();
+    result.coverage_file = Some(coverage);
+    writer.record(
+        &options,
+        &classes,
+        &schedule,
+        Submission {
+            input,
+            cluster_id: 0,
+            reservation: Reservation { schedule: schedule.clone(), class: 0, mutation: None },
+        },
+        Some(result),
+    );
+    let state = schedule.state.lock().unwrap();
+    writer.finish(&options, &options.feedback, &json!({}), &state);
+    assert_eq!((state.admitted, state.hw_only_admitted, state.hits[0]), (0, 1, 0));
+    assert_eq!(state.entries[0][0].children_executed, 1);
+    assert!(!state.entries[0][1].smt_parent_eligible);
+    let ledger = lines(&root.join("ledger.jsonl"));
+    assert_eq!(ledger.len(), 1);
+    assert!(ledger[0]["actual_identity"].is_null() && ledger[0]["actual_class_id"].is_null());
+    assert_eq!(lines(&root.join("hardware-only-corpus.jsonl")).len(), 1);
+    assert!(lines(&root.join("certified.jsonl")).is_empty());
+    assert!(lines(&root.join("judged.jsonl")).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2451,6 +2730,7 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
         &mut certificate,
         Some(&isa)
     ));
+    // 保留继承字节，原路径的依赖拓扑在新路径上尚未验证。
     let mut expected = parent.shadow.clone().unwrap();
     expected.topology = "unverified_inherited".into();
     assert_eq!(raw.shadow.as_ref(), Some(&expected));
@@ -2796,9 +3076,42 @@ fn 活前导只累计自身有效反馈并记录重复执行增量() {
     assert_eq!(admitted.len(), 1);
     assert_eq!((&admitted[0]["sample_id"], &admitted[0]["live_credit"]), (&json!(2), &json!(1)));
     let journal = lines(&root.join("feedback-state.jsonl"));
+    assert!(journal[0].get("sample_id").is_none() && journal[0]["stream_ends"].is_object());
+    assert_eq!(journal[3]["sample_id"], 3);
+    assert!(journal[3]["point_set"].is_array());
     assert_eq!(
-        journal.iter().map(|row| row["live_gain"].clone()).collect::<Vec<_>>(),
+        journal[1..].iter().map(|row| row["live_gain"].clone()).collect::<Vec<_>>(),
         vec![Value::Null, Value::Null, json!([2, 1]), Value::Null]
     );
+
+    // 续跑和跨目录导入都应恰好恢复一次首次接纳信用和后续增量。
+    let identity: ClassIdentity = serde_json::from_value(admitted[0]["identity"].clone()).unwrap();
+    child.sample_id = 2;
+    let directory = Directory {
+        classes: BTreeMap::from([(identity.clone(), (0, parent.sample_id))]),
+        entries: BTreeMap::from([(parent.sample_id, identity.clone()), (child.sample_id, identity.clone())]),
+    };
+    let imported = root.join("imported");
+    std::fs::create_dir(&imported).unwrap();
+    for (source, output, resume) in [(&root, &root, true), (&root, &imported, false), (&imported, &imported, true)] {
+        recover_history(source);
+        let mut options = test_options(output);
+        options.feedback = "verilator_cov".parse().unwrap();
+        let (writer, state, last) = CampaignOutput::open(
+            &options,
+            None,
+            &directory,
+            &[parent.clone(), child.clone()],
+            std::slice::from_ref(&identity),
+            FeedbackState::new(&options.feedback),
+            &options.feedback,
+            (Some(source), resume),
+            Instant::now(),
+            false,
+        );
+        assert_eq!(last, Some(4));
+        assert_eq!((state.entries[0][0].live_credit, state.entries[0][1].live_credit), (0, 2));
+        drop(writer);
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

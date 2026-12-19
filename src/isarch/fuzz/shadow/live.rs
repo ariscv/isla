@@ -204,17 +204,19 @@ impl<B: BV> ShadowCatalog<B> {
         rng: &mut (impl RngCore + ?Sized),
         paths: &[ResidentPath<B>],
         context: &mut ManagedContext,
-    ) -> Option<(Sample, ShadowSpec, bool, Value)> {
-        let zero = isa.zero_register_name()?;
-        isa.live_prefix_pc(parent)?;
+    ) -> ShadowSynthesizeOutcome {
+        let Some(zero) = isa.zero_register_name() else { return ShadowSynthesizeOutcome::NoCandidate };
+        if isa.live_prefix_pc(parent).is_none() {
+            return ShadowSynthesizeOutcome::NoCandidate;
+        }
         let mut prefix = Vec::new();
         if let Some(previous) = &parent.shadow {
             if !previous.prelude.is_empty() {
-                return None;
+                return ShadowSynthesizeOutcome::NoCandidate;
             }
             if previous.is_live_prefix() {
                 if !previous.live_prefix_is_certified() || !config.allow_incremental_grow || credit == 0 {
-                    return None;
+                    return ShadowSynthesizeOutcome::NoCandidate;
                 }
                 prefix.clone_from(&previous.live_prefix);
             }
@@ -226,7 +228,7 @@ impl<B: BV> ShadowCatalog<B> {
             (inherited + 1 + (rng.next_u64() & 1) as usize).min(config.max_live_prefix_len)
         };
         if target <= inherited || !(2..=6).contains(&target) {
-            return None;
+            return ShadowSynthesizeOutcome::NoCandidate;
         }
         let strategy =
             if rng.next_u64() & 1 == 0 { WindowStrategy::SameClusterBurst } else { WindowStrategy::CrossClusterMix };
@@ -252,12 +254,30 @@ impl<B: BV> ShadowCatalog<B> {
                     window.paths.contains(&idx),
                 )
             });
-            let (index, bytes) = order.iter().find_map(|&index| {
+            let mut selected = None;
+            let mut saw_unknown = false;
+            for &index in &order {
                 let variant = rng.next_u32() as u8;
-                let (bytes, _) =
-                    self.materialize_node(index, &[], Some(zero), &[], variant, isa, rng, paths, context)?;
-                isa.live_prefix_encoding_allowed(parent, &bytes).then_some((index, bytes))
-            })?;
+                match self.materialize_node(index, &[], Some(zero), &[], variant, isa, rng, paths, context) {
+                    NodeOutcome::Ready((bytes, _)) => {
+                        if isa.live_prefix_encoding_allowed(parent, &bytes) {
+                            selected = Some((index, bytes));
+                            break;
+                        }
+                    }
+                    NodeOutcome::Unsat => (),
+                    NodeOutcome::Unknown => saw_unknown = true,
+                    NodeOutcome::Cancelled => return ShadowSynthesizeOutcome::Cancelled,
+                    NodeOutcome::SolverError(err) => return ShadowSynthesizeOutcome::SolverError(err),
+                }
+            }
+            let Some((index, bytes)) = selected else {
+                return if saw_unknown {
+                    ShadowSynthesizeOutcome::Unknown
+                } else {
+                    ShadowSynthesizeOutcome::NoCandidate
+                };
+            };
             let key = self.signatures[index].cluster_key(isa);
             window.burst.get_or_insert(key);
             window.paths.push(index);
@@ -277,11 +297,11 @@ impl<B: BV> ShadowCatalog<B> {
             .collect::<Vec<_>>());
         let mut child = parent.clone();
         child.shadow = None;
-        Some((
+        ShadowSynthesizeOutcome::Synthesized(
             child,
             ShadowSpec { topology: "live_prefix".into(), live_prefix: prefix, ..Default::default() },
             false,
             stats,
-        ))
+        )
     }
 }

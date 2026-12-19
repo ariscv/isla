@@ -292,6 +292,77 @@ def sha256_path(path: pathlib.Path) -> Optional[str]:
     return None
 
 
+U64_MAX = (1 << 64) - 1
+
+
+def is_valid_u64_seed(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= U64_MAX
+
+
+def is_valid_program_timeout(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def build_variant_args(bench_cfg: dict, variant_name: str) -> List[str]:
+    variant_args = list(VARIANTS[variant_name])
+    extra = list(bench_cfg.get("default_extra_args", []))
+    if not extra:
+        return variant_args
+    # 若 variant 已启用互斥单一策略（generic_mut 或任意 only 模式），不得强行叠加 benchmark 默认 hybrid 参数。
+    has_exclusive = "--fuzz-generic-mut" in variant_args
+    for flag in ("--fuzz-drvfuzz-mode", "--fuzz-divefuzz-mode", "--fuzz-simfuzz-mode"):
+        if flag in variant_args:
+            idx = variant_args.index(flag)
+            if idx + 1 < len(variant_args) and variant_args[idx + 1].lower() == "only":
+                has_exclusive = True
+    if has_exclusive or "--fuzz-drvfuzz-mode" in variant_args:
+        return variant_args
+    return extra + variant_args
+
+
+def validate_cli_strategy_args(cli_args: List[str]) -> List[str]:
+    errors: List[str] = []
+    generic_mut = "--fuzz-generic-mut" in cli_args
+    mab_enabled = "--fuzz-mab" in cli_args
+
+    def _mode_value(flag: str) -> Optional[str]:
+        val: Optional[str] = None
+        for idx, tok in enumerate(cli_args):
+            if tok == flag and idx + 1 < len(cli_args):
+                val = cli_args[idx + 1].strip().lower()
+            elif tok.startswith(flag + "="):
+                val = tok.split("=", 1)[1].strip().lower()
+        return val
+
+    drvfuzz_mode = _mode_value("--fuzz-drvfuzz-mode")
+    divefuzz_mode = _mode_value("--fuzz-divefuzz-mode")
+    simfuzz_mode = _mode_value("--fuzz-simfuzz-mode")
+
+    exclusive: List[str] = []
+    if generic_mut:
+        exclusive.append("--fuzz-generic-mut")
+    if drvfuzz_mode == "only":
+        exclusive.append("--fuzz-drvfuzz-mode only")
+    if divefuzz_mode == "only":
+        exclusive.append("--fuzz-divefuzz-mode only")
+    if simfuzz_mode == "only":
+        exclusive.append("--fuzz-simfuzz-mode only")
+
+    if len(exclusive) > 1:
+        errors.append(f"互斥的单一策略模式不得同时启用: {' / '.join(exclusive)}")
+    if exclusive:
+        only_mode = exclusive[0]
+        if drvfuzz_mode == "hybrid":
+            errors.append(f"{only_mode} 不得与 --fuzz-drvfuzz-mode hybrid 同时启用")
+        if divefuzz_mode == "hybrid":
+            errors.append(f"{only_mode} 不得与 --fuzz-divefuzz-mode hybrid 同时启用")
+        if simfuzz_mode == "hybrid":
+            errors.append(f"{only_mode} 不得与 --fuzz-simfuzz-mode hybrid 同时启用")
+    if mab_enabled and exclusive:
+        errors.append(f"--fuzz-mab 不得与 {exclusive[0]} 同时启用")
+    return errors
+
+
 def validate_inputs(
     isarch_bin: pathlib.Path,
     benchmarks: Dict[str, dict],
@@ -310,17 +381,21 @@ def validate_inputs(
     errors: List[str] = []
     if not selected_benches:
         errors.append("benchmarks 列表不能为空")
+    elif len(set(selected_benches)) != len(selected_benches):
+        errors.append(f"benchmarks 列表含重复项: {selected_benches}")
     if not freeze_only and not selected_variants:
         errors.append("variants 列表不能为空")
-    if budget_override is not None and budget_override <= 0:
+    elif not freeze_only and len(set(selected_variants)) != len(selected_variants):
+        errors.append(f"variants 列表含重复项: {selected_variants}")
+    if budget_override is not None and (isinstance(budget_override, bool) or budget_override <= 0):
         errors.append(f"--budget 必须为正整数: {budget_override}")
-    if time_limit is not None and time_limit < 0:
+    if time_limit is not None and (isinstance(time_limit, bool) or time_limit < 0):
         errors.append(f"--time-limit 不能为负数: {time_limit}")
-    if workers_override is not None and workers_override <= 0:
+    if workers_override is not None and (isinstance(workers_override, bool) or workers_override <= 0):
         errors.append(f"--workers 必须为正整数: {workers_override}")
-    if stop_on_bugs < 0:
+    if isinstance(stop_on_bugs, bool) or stop_on_bugs < 0:
         errors.append(f"--stop-on-bugs 不能为负数: {stop_on_bugs}")
-    if cov_checkpoints is not None and any(cp <= 0 for cp in cov_checkpoints):
+    if cov_checkpoints is not None and any(isinstance(cp, bool) or cp <= 0 for cp in cov_checkpoints):
         errors.append(f"--cov-checkpoints 必须全为正整数: {cov_checkpoints}")
     parsed_seeds: Optional[List[int]] = None
     if seeds_arg:
@@ -328,6 +403,11 @@ def validate_inputs(
             parsed_seeds = [int(s) for s in seeds_arg.split(",") if s.strip()]
             if not parsed_seeds:
                 errors.append("--seeds 不能为空")
+            else:
+                if any(not is_valid_u64_seed(s) for s in parsed_seeds):
+                    errors.append(f"--seeds 超出 u64 范围 [0, {U64_MAX}]: {parsed_seeds}")
+                if len(set(parsed_seeds)) != len(parsed_seeds):
+                    errors.append(f"--seeds 含重复值: {parsed_seeds}")
         except ValueError:
             errors.append(f"--seeds 含非法整数: {seeds_arg}")
     for b in selected_benches:
@@ -336,8 +416,11 @@ def validate_inputs(
     for v in selected_variants:
         if v not in VARIANTS:
             errors.append(f"未知 variant: {v}")
-    if not freeze_only and not isarch_bin.is_file():
-        errors.append(f"缺少 isarch 可执行文件: {isarch_bin}")
+    if not freeze_only:
+        if not isarch_bin.is_file():
+            errors.append(f"缺少 isarch 可执行文件: {isarch_bin}")
+        elif not os.access(isarch_bin, os.X_OK):
+            errors.append(f"isarch 文件缺少可执行权限: {isarch_bin}")
 
     provenance = {
         "repo_root": str(REPO_ROOT),
@@ -354,58 +437,68 @@ def validate_inputs(
         src = pathlib.Path(cfg.get("source_corpus") or "")
         if not cfg.get("source_corpus") or not src.is_file():
             errors.append(f"[{b}] 缺少 source_corpus: {src}")
-        if not freeze_only:
-            ir_path = pathlib.Path(cfg.get("ir") or "")
-            cfg_path = pathlib.Path(cfg.get("config") or "")
-            if not cfg.get("ir") or not ir_path.is_file():
-                errors.append(f"[{b}] 缺少 IR 文件: {ir_path}")
-            if not cfg.get("config") or not cfg_path.is_file():
-                errors.append(f"[{b}] 缺少配置文件: {cfg_path}")
-            if cfg.get("platform_dir") and not pathlib.Path(cfg["platform_dir"]).is_dir():
-                errors.append(f"[{b}] 缺少 platform_dir: {cfg['platform_dir']}")
-            if not cfg.get("clauses"):
-                errors.append(f"[{b}] clauses 不能为空")
-            eff_budget = budget_override if budget_override is not None else cfg.get("budget")
-            eff_workers = workers_override if workers_override is not None else cfg.get("workers")
-            prog_timeout = cfg.get("program_timeout")
-            if not isinstance(eff_budget, int) or eff_budget <= 0:
-                errors.append(f"[{b}] budget 必须为正整数: {eff_budget}")
-            if not isinstance(eff_workers, int) or eff_workers <= 0:
-                errors.append(f"[{b}] workers 必须为正整数: {eff_workers}")
-            if not isinstance(prog_timeout, (int, float)) or prog_timeout <= 0:
-                errors.append(f"[{b}] program_timeout 必须为正数: {prog_timeout}")
-            if cfg.get("collect_rtl_cov") and cov_checkpoints is not None and not cov_checkpoints:
-                errors.append(f"[{b}] 启用 RTL 覆盖采集时 cov_checkpoints 不能为空")
-            path_cache_digests: Dict[str, Optional[str]] = {}
-            for pc in cfg.get("path_caches", []):
-                pc_path = pathlib.Path(pc)
-                if not pc_path.exists():
-                    errors.append(f"[{b}] 缺少路径缓存: {pc}")
-                else:
-                    path_cache_digests[str(pc_path)] = sha256_path(pc_path)
-            if not cfg.get("path_caches"):
-                errors.append(f"[{b}] path_caches 为空，请提供 --assets-root 或 --assets-manifest")
-            seeds = parsed_seeds if parsed_seeds is not None else [cfg.get("default_seed")]
-            if not seeds or any(not isinstance(s, int) for s in seeds):
-                errors.append(f"[{b}] 缺少有效 seed: {seeds}")
-            if not overwrite and all(isinstance(s, int) for s in seeds):
-                for v in selected_variants:
-                    if v not in VARIANTS:
-                        continue
-                    for seed in seeds:
-                        run_dir = out_root / "runs" / b / v / f"seed-{seed}"
-                        if run_dir.exists():
-                            errors.append(f"目标目录已存在（拒绝覆盖，需显式 --overwrite）: {run_dir}")
+        if freeze_only:
             provenance["benchmarks"][b] = {
-                "ir": str(ir_path),
-                "ir_sha256": sha256_file(ir_path) if ir_path.is_file() else None,
-                "config": str(cfg_path),
-                "config_sha256": sha256_file(cfg_path) if cfg_path.is_file() else None,
                 "source_corpus": str(src),
                 "source_corpus_sha256": sha256_file(src) if src.is_file() else None,
-                "path_caches": list(cfg.get("path_caches", [])),
-                "path_cache_digests": path_cache_digests,
             }
+            continue
+        ir_path = pathlib.Path(cfg.get("ir") or "")
+        cfg_path = pathlib.Path(cfg.get("config") or "")
+        if not cfg.get("ir") or not ir_path.is_file():
+            errors.append(f"[{b}] 缺少 IR 文件: {ir_path}")
+        if not cfg.get("config") or not cfg_path.is_file():
+            errors.append(f"[{b}] 缺少配置文件: {cfg_path}")
+        if cfg.get("platform_dir") and not pathlib.Path(cfg["platform_dir"]).is_dir():
+            errors.append(f"[{b}] 缺少 platform_dir: {cfg['platform_dir']}")
+        if not cfg.get("clauses"):
+            errors.append(f"[{b}] clauses 不能为空")
+        eff_budget = budget_override if budget_override is not None else cfg.get("budget")
+        eff_workers = workers_override if workers_override is not None else cfg.get("workers")
+        prog_timeout = cfg.get("program_timeout")
+        if not isinstance(eff_budget, int) or isinstance(eff_budget, bool) or eff_budget <= 0:
+            errors.append(f"[{b}] budget 必须为正整数: {eff_budget}")
+        if not isinstance(eff_workers, int) or isinstance(eff_workers, bool) or eff_workers <= 0:
+            errors.append(f"[{b}] workers 必须为正整数: {eff_workers}")
+        if not is_valid_program_timeout(prog_timeout):
+            errors.append(f"[{b}] program_timeout 必须为正整数秒: {prog_timeout}")
+        if cfg.get("collect_rtl_cov") and cov_checkpoints is not None and not cov_checkpoints:
+            errors.append(f"[{b}] 启用 RTL 覆盖采集时 cov_checkpoints 不能为空")
+        path_cache_digests: Dict[str, Optional[str]] = {}
+        for pc in cfg.get("path_caches", []):
+            pc_path = pathlib.Path(pc)
+            if not pc_path.exists():
+                errors.append(f"[{b}] 缺少路径缓存: {pc}")
+            else:
+                path_cache_digests[str(pc_path)] = sha256_path(pc_path)
+        if not cfg.get("path_caches"):
+            errors.append(f"[{b}] path_caches 为空，请提供 --assets-root 或 --assets-manifest")
+        seeds = parsed_seeds if parsed_seeds is not None else [cfg.get("default_seed")]
+        if not seeds or any(not is_valid_u64_seed(s) for s in seeds):
+            errors.append(f"[{b}] 缺少有效 u64 seed: {seeds}")
+        elif len(set(seeds)) != len(seeds):
+            errors.append(f"[{b}] seed 列表含重复值: {seeds}")
+        for v in selected_variants:
+            if v not in VARIANTS:
+                continue
+            merged_variant_args = build_variant_args(cfg, v)
+            for cli_err in validate_cli_strategy_args(merged_variant_args):
+                errors.append(f"[{b}/{v}] {cli_err}")
+            if not overwrite and all(is_valid_u64_seed(s) for s in seeds):
+                for seed in seeds:
+                    run_dir = out_root / "runs" / b / v / f"seed-{seed}"
+                    if run_dir.exists():
+                        errors.append(f"目标目录已存在（拒绝覆盖，需显式 --overwrite）: {run_dir}")
+        provenance["benchmarks"][b] = {
+            "ir": str(ir_path),
+            "ir_sha256": sha256_file(ir_path) if ir_path.is_file() else None,
+            "config": str(cfg_path),
+            "config_sha256": sha256_file(cfg_path) if cfg_path.is_file() else None,
+            "source_corpus": str(src),
+            "source_corpus_sha256": sha256_file(src) if src.is_file() else None,
+            "path_caches": list(cfg.get("path_caches", [])),
+            "path_cache_digests": path_cache_digests,
+        }
 
     if errors:
         raise ValueError("参数或输入资产校验失败:\n  - " + "\n  - ".join(errors))
@@ -450,27 +543,35 @@ def match_target_bug(bench_name: str, r: dict, run_sample_dir: pathlib.Path) -> 
     if bucket not in ("dut!=ref", "dut!=expected"):
         return False
     if bench_name == "xs_7215":
-        # 仅接受可复核的 MemRegCache 取消访存断言/非法读失败签名，拒绝仅含初始化等无关日志。
+        # 必须具备独立有效参考观测，且仅在具体断言行或断言原因中匹配目标根因，
+        # 拒绝无参考观测以及“无关 FIFO 断言 + MemRegCache initialized”误报。
         dut_o = (r.get("dut") or {}).get("outcome") or {}
         ref_o = (r.get("reference") or {}).get("outcome") or {}
-        if ref_o and ref_o.get("kind") not in ("retired", "sync_trap", "interrupt"):
+        if not isinstance(ref_o, dict) or ref_o.get("kind") not in ("retired", "sync_trap", "interrupt"):
             return False
         log_path = run_sample_dir / "difftest.log"
-        text = log_path.read_text(errors="ignore") if log_path.exists() else ""
+        log_text = log_path.read_text(errors="ignore") if log_path.exists() else ""
         dut_ev = (r.get("dut") or {}).get("evidence") or {}
         reason_text = str(dut_o.get("reason") or "")
-        ev_text = json.dumps(dut_ev, ensure_ascii=False)
-        combined = "\n".join([reason_text, text, ev_text])
-        has_assertion_failure = (
-            dut_o.get("kind") == "assertion_crash"
-            or "Assertion failed" in combined
-            or "Invalid read" in combined
-        )
-        has_mem_regcache_root = (
-            ("MemRegCache" in combined and ("Assertion failed" in combined or "Invalid read" in combined or dut_o.get("kind") == "assertion_crash"))
-            or ("Invalid read" in combined and ("RegCache" in combined or "MemBlock" in combined))
-        )
-        return has_assertion_failure and has_mem_regcache_root
+        ev_assertion = str(dut_ev.get("assertion_line") or "")
+        assertion_lines: List[str] = []
+        for candidate in (reason_text, ev_assertion):
+            if candidate and ("Assertion failed" in candidate or "Invalid read" in candidate):
+                assertion_lines.append(candidate)
+        for line in log_text.splitlines():
+            if "Assertion failed" in line or "Invalid read" in line:
+                assertion_lines.append(line)
+        if not assertion_lines:
+            return False
+
+        def _line_matches_7215(line: str) -> bool:
+            if "MemRegCache" in line and ("Assertion failed" in line or "Invalid read" in line):
+                return True
+            if "Invalid read" in line and ("RegCache" in line or "MemBlock" in line):
+                return True
+            return False
+
+        return any(_line_matches_7215(line) for line in assertion_lines)
     if bench_name == "xs_7258":
         log_path = run_sample_dir / "difftest.log"
         return log_path.exists() and ("vtype different" in log_path.read_text(errors="ignore"))
@@ -534,18 +635,30 @@ def classify_verilator_cov_point(key: str) -> Optional[str]:
     return None
 
 
-def parse_verilator_cov_file(path: pathlib.Path) -> Tuple[set, set]:
-    """Parse Verilator coverage.dat into (hit_line_points, hit_toggle_points)."""
+def parse_verilator_cov_file(path: pathlib.Path) -> Tuple[bool, set, set]:
+    """Parse Verilator coverage.dat into (valid, hit_line_points, hit_toggle_points).
+    区分合法零覆盖文件与空文件/损坏文件：空文件或含不可解析行均返回 valid=False。
+    """
     lines_hit = set()
     toggles_hit = set()
     try:
-        text = path.read_text(errors="ignore")
+        text = path.read_text(errors="strict")
     except Exception:
-        return lines_hit, toggles_hit
-    for row in text.splitlines():
+        return False, lines_hit, toggles_hit
+    non_empty = [row for row in text.splitlines() if row.strip()]
+    if not non_empty:
+        return False, lines_hit, toggles_hit
+    saw_header = False
+    saw_entry = False
+    for row in non_empty:
+        if row.startswith("#"):
+            if "SystemC::Coverage" in row:
+                saw_header = True
+            continue
         m = _COV_LINE_RE.match(row)
         if not m:
-            continue
+            return False, set(), set()
+        saw_entry = True
         cnt = int(m.group(2))
         if cnt <= 0:
             continue
@@ -555,7 +668,9 @@ def parse_verilator_cov_file(path: pathlib.Path) -> Tuple[set, set]:
             toggles_hit.add(key)
         elif kind == "line":
             lines_hit.add(key)
-    return lines_hit, toggles_hit
+    if not (saw_header or saw_entry):
+        return False, set(), set()
+    return True, lines_hit, toggles_hit
 
 
 def parse_rtl_coverage_curve(
@@ -571,6 +686,7 @@ def parse_rtl_coverage_curve(
     curve_time: Dict[str, dict] = {}
     cp_idx = 0
     files_found = 0
+    files_corrupt = 0
     for sample_id, elapsed in ordered_samples:
         while cp_idx < len(checkpoints) and elapsed > checkpoints[cp_idx]:
             t = checkpoints[cp_idx]
@@ -582,10 +698,13 @@ def parse_rtl_coverage_curve(
             cp_idx += 1
         cov_path = run_dir / "difftest" / f"input-{sample_id:06d}" / runner_subdir / "coverage.dat"
         if cov_path.is_file():
-            files_found += 1
-            lh, th = parse_verilator_cov_file(cov_path)
-            cum_lines.update(lh)
-            cum_toggles.update(th)
+            ok, lh, th = parse_verilator_cov_file(cov_path)
+            if ok:
+                files_found += 1
+                cum_lines.update(lh)
+                cum_toggles.update(th)
+            else:
+                files_corrupt += 1
             if cleanup_cov:
                 try:
                     cov_path.unlink()
@@ -601,11 +720,22 @@ def parse_rtl_coverage_curve(
         cp_idx += 1
     return {
         "cov_files": files_found,
+        "cov_files_corrupt": files_corrupt,
         "final_line": len(cum_lines),
         "final_toggle": len(cum_toggles),
         "final_total": len(cum_lines) + len(cum_toggles),
         "by_seconds": curve_time,
     }
+
+
+def _valid_side_observation(side: object) -> bool:
+    if not isinstance(side, dict):
+        return False
+    outcome = side.get("outcome")
+    if not isinstance(outcome, dict):
+        return False
+    kind = outcome.get("kind")
+    return isinstance(kind, str) and bool(kind.strip())
 
 
 def parse_run_result(
@@ -664,6 +794,8 @@ def parse_run_result(
     first_ttb: Optional[float] = None
     valid_evals = 0
     total_evals = 0
+    duplicate_rows = 0
+    seen_sample_ids = set()
     target_hits = 0
     any_bugs = 0
     unique_rtl_bug_sigs = set()
@@ -673,8 +805,19 @@ def parse_run_result(
     ordered_samples: List[Tuple[int, float]] = []
 
     for sid, r, sample_dir in rows:
+        if sid in seen_sample_ids:
+            duplicate_rows += 1
+            continue
+        seen_sample_ids.add(sid)
         elapsed = r.get("campaign_elapsed_seconds")
-        if time_limit is not None and time_limit > 0 and elapsed is not None and float(elapsed) > float(time_limit):
+        elapsed_valid = (
+            elapsed is not None
+            and not isinstance(elapsed, bool)
+            and isinstance(elapsed, (int, float))
+            and math.isfinite(float(elapsed))
+            and float(elapsed) >= 0.0
+        )
+        if time_limit is not None and time_limit > 0 and elapsed_valid and float(elapsed) > float(time_limit):
             if cleanup_cov and b.get("collect_rtl_cov"):
                 cov_path = sample_dir / runner_subdir / "coverage.dat"
                 if cov_path.is_file():
@@ -693,11 +836,17 @@ def parse_run_result(
         if status_kind in ("unreplayable", "cancelled"):
             unreplayable += 1
             continue
-        if status_kind != "completed" or bucket not in ("agree", "dut!=ref", "dut!=expected"):
+        if (
+            status_kind != "completed"
+            or bucket not in ("agree", "dut!=ref", "dut!=expected")
+            or not elapsed_valid
+            or not _valid_side_observation(r.get("dut"))
+            or not _valid_side_observation(r.get("reference"))
+        ):
             invalid_rows += 1
             continue
         # 仅将有效评估纳入 RTL 覆盖率时间序列。
-        ordered_samples.append((sid, float(elapsed) if elapsed is not None else 0.0))
+        ordered_samples.append((sid, float(elapsed)))
         if bucket in ("dut!=ref", "dut!=expected") and match_target_bug(bench_name, r, sample_dir):
             valid_evals += 1
             any_bugs += 1
@@ -706,8 +855,7 @@ def parse_run_result(
             if first_valid_mtb is None:
                 first_valid_mtb = valid_evals
                 first_total_mtb = total_evals
-                if elapsed is not None:
-                    first_ttb = round(float(elapsed), 3)
+                first_ttb = round(float(elapsed), 3)
             continue
         valid_evals += 1
         if bucket == "agree":
@@ -719,13 +867,17 @@ def parse_run_result(
     campaign_stop = run_dir / "campaign-stop.json"
     campaign_seconds = None
     stop_reason = None
+    stop_file_corrupt = False
     if campaign_stop.is_file():
         try:
             cs = json.loads(campaign_stop.read_text())
-            campaign_seconds = round(float(cs.get("campaign_seconds", 0.0)), 3)
-            stop_reason = cs.get("stop_reason")
+            if not isinstance(cs, dict):
+                stop_file_corrupt = True
+            else:
+                campaign_seconds = round(float(cs.get("campaign_seconds", 0.0)), 3)
+                stop_reason = cs.get("stop_reason")
         except Exception:
-            pass
+            stop_file_corrupt = True
 
     rtl_cov = None
     coverage_evidence_valid = True
@@ -734,24 +886,33 @@ def parse_run_result(
         rtl_cov = parse_rtl_coverage_curve(
             run_dir, runner_subdir, ordered_samples, cps, cleanup_cov=cleanup_cov
         )
-        coverage_evidence_valid = valid_evals > 0 and rtl_cov["cov_files"] >= valid_evals
+        coverage_evidence_valid = (
+            valid_evals > 0
+            and rtl_cov["cov_files_corrupt"] == 0
+            and rtl_cov["cov_files"] >= valid_evals
+        )
 
     invalid_reason = None
     if corrupt_rows > 0:
         invalid_reason = "corrupt-results"
+    elif duplicate_rows > 0:
+        invalid_reason = "duplicate-sample-id"
     elif invalid_rows > 0:
         invalid_reason = "invalid-record"
+    elif stop_file_corrupt:
+        invalid_reason = "corrupt-campaign-stop"
     elif total_evals == 0:
         invalid_reason = "no-valid-results"
     elif valid_evals == 0:
         invalid_reason = "no-valid-evals"
     elif not coverage_evidence_valid:
-        invalid_reason = "missing-coverage-evidence"
+        invalid_reason = "missing-or-corrupt-coverage-evidence"
 
     out = {
         "total_evals": total_evals,
         "valid_evals": valid_evals,
         "corrupt_rows": corrupt_rows,
+        "duplicate_rows": duplicate_rows,
         "invalid_rows": invalid_rows,
         "agree": agree,
         "any_bugs": any_bugs,
@@ -766,7 +927,7 @@ def parse_run_result(
         "campaign_seconds": campaign_seconds,
         "stop_reason": stop_reason,
         "wall_seconds": round(wall_seconds, 2),
-        "has_results": total_evals > 0 and corrupt_rows == 0 and invalid_rows == 0,
+        "has_results": total_evals > 0 and corrupt_rows == 0 and duplicate_rows == 0 and invalid_rows == 0,
         "coverage_evidence_valid": coverage_evidence_valid,
         "invalid_reason": invalid_reason,
     }
@@ -782,6 +943,7 @@ def is_valid_run(r: dict) -> bool:
         and bool(r.get("has_results", False))
         and int(r.get("valid_evals", 0)) > 0
         and int(r.get("corrupt_rows", 0)) == 0
+        and int(r.get("duplicate_rows", 0)) == 0
         and int(r.get("invalid_rows", 0)) == 0
         and bool(r.get("coverage_evidence_valid", True))
         and r.get("invalid_reason") is None
@@ -875,9 +1037,13 @@ def run_one(
     exe = isarch_bin if isarch_bin is not None else _default_isarch()
     budget = budget_override if budget_override is not None else b.get("budget")
     workers = workers_override if workers_override is not None else b.get("workers")
-    # 显式覆盖删除旧目录前，先完成所有参数与资产预检。
+    # 显式覆盖删除旧目录前，先完成所有参数、资产与最终合并 CLI 策略组合校验。
     if not exe.is_file():
         raise FileNotFoundError(f"缺少 isarch 可执行文件: {exe}")
+    if not os.access(exe, os.X_OK):
+        raise PermissionError(f"isarch 文件缺少可执行权限: {exe}")
+    if not is_valid_u64_seed(seed):
+        raise ValueError(f"[{bench_name}] seed 超出 u64 范围 [0, {U64_MAX}]: {seed}")
     if not frozen_corpus.is_file():
         raise FileNotFoundError(f"缺少冻结 corpus 文件: {frozen_corpus}")
     if not b.get("ir") or not pathlib.Path(b["ir"]).is_file():
@@ -886,27 +1052,21 @@ def run_one(
         raise FileNotFoundError(f"[{bench_name}] 缺少配置文件: {b.get('config')}")
     if not b.get("clauses"):
         raise ValueError(f"[{bench_name}] clauses 不能为空")
-    if not isinstance(budget, int) or budget <= 0:
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
         raise ValueError(f"[{bench_name}] budget 必须为正整数: {budget}")
-    if not isinstance(workers, int) or workers <= 0:
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers <= 0:
         raise ValueError(f"[{bench_name}] workers 必须为正整数: {workers}")
-    if time_limit is not None and time_limit < 0:
+    if time_limit is not None and (isinstance(time_limit, bool) or time_limit < 0):
         raise ValueError(f"[{bench_name}] time_limit 不能为负数: {time_limit}")
-    if stop_on_bugs < 0:
+    if isinstance(stop_on_bugs, bool) or stop_on_bugs < 0:
         raise ValueError(f"[{bench_name}] stop_on_bugs 不能为负数: {stop_on_bugs}")
-    if not isinstance(b.get("program_timeout"), (int, float)) or b["program_timeout"] <= 0:
-        raise ValueError(f"[{bench_name}] program_timeout 必须为正数: {b.get('program_timeout')}")
+    if not is_valid_program_timeout(b.get("program_timeout")):
+        raise ValueError(f"[{bench_name}] program_timeout 必须为正整数秒: {b.get('program_timeout')}")
     for pc in b.get("path_caches", []):
         if not pathlib.Path(pc).exists():
             raise FileNotFoundError(f"[{bench_name}] 缺少路径缓存: {pc}")
 
     run_dir = out_root / "runs" / bench_name / variant_name / f"seed-{seed}"
-    if run_dir.exists():
-        if not overwrite:
-            raise FileExistsError(f"目标运行目录已存在（拒绝覆盖，需传 --overwrite）: {run_dir}")
-        shutil.rmtree(run_dir)
-    run_dir.parent.mkdir(parents=True, exist_ok=True)
-
     cmd = [
         str(exe),
         "-T",
@@ -948,15 +1108,20 @@ def run_one(
         "--fuzz-output",
         str(run_dir),
     ]
-    variant_args = list(VARIANTS[variant_name])
-    # 若 benchmark 定义了默认附加策略参数（如 DRVFuzz 算法基线），且 variant 未显式覆盖，则追加。
-    extra = list(b.get("default_extra_args", []))
-    if extra and "--fuzz-drvfuzz-mode" not in variant_args:
-        variant_args = extra + variant_args
+    variant_args = build_variant_args(b, variant_name)
+    cli_errors = validate_cli_strategy_args(variant_args)
+    if cli_errors:
+        raise ValueError(f"[{bench_name}/{variant_name}] CLI 策略组合冲突: " + "; ".join(cli_errors))
     cmd += variant_args
     cmd += ["fuzz"]
     for cl in b["clauses"]:
         cmd += ["--clause", cl]
+
+    if run_dir.exists():
+        if not overwrite:
+            raise FileExistsError(f"目标运行目录已存在（拒绝覆盖，需传 --overwrite）: {run_dir}")
+        shutil.rmtree(run_dir)
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
     if b.get("collect_rtl_cov"):

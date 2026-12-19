@@ -1221,25 +1221,28 @@ fn consume(
                     if !schedule.producer_stop.requested() && !difftest::cancelled_requested() {
                         let index = next_id;
                         submission.input.assign_sample_id(index as u64);
-                        match (hardware.as_mut(), &submission.input.judged) {
-                            (Some(hardware), Some(row)) => {
-                                assert!(
-                                    submission.input.certificate.is_some() || submission.input.hardware_only,
-                                    "正式 SMT 样本上硬件前必须认证"
-                                );
+                        match (hardware.as_mut(), &submission.input.judged, submission.input.hardware_only) {
+                            (Some(hardware), Some(row), false) => {
+                                assert!(submission.input.certificate.is_some(), "正式 SMT 样本上硬件前必须认证");
                                 let mut sample: Sample = serde_json::from_value(row["sample"].clone()).unwrap();
                                 if sample.shadow.as_ref().is_some_and(|s| s.is_live_prefix()) {
-                                    assert!(
-                                        !submission.input.hardware_only
-                                            && submission
-                                                .input
-                                                .sample
-                                                .shadow
-                                                .as_ref()
-                                                .is_some_and(|s| s.live_prefix_is_certified())
-                                    );
+                                    assert!(submission
+                                        .input
+                                        .sample
+                                        .shadow
+                                        .as_ref()
+                                        .is_some_and(|s| s.live_prefix_is_certified()));
                                     sample.shadow.clone_from(&submission.input.sample.shadow);
                                 }
+                                let started = Instant::now();
+                                if hardware.submit_one(index, sample) {
+                                    busy_since.get_or_insert(started);
+                                    assert!(in_flight.insert(index, submission).is_none());
+                                    next_id = next_id.checked_add(1).expect("样本编号耗尽");
+                                }
+                            }
+                            (Some(hardware), None, true) => {
+                                let sample = submission.input.sample.clone();
                                 let started = Instant::now();
                                 if hardware.submit_one(index, sample) {
                                     busy_since.get_or_insert(started);
@@ -2305,6 +2308,8 @@ pub(super) fn run<B: BV>(
                     {
                         let generate_started = Instant::now();
                         let mut claimed = None;
+                        let mut synth_unknown = false;
+                        let mut synth_cancelled = false;
                         for _ in 0..4 {
                             let synthesized = match slots {
                                 ShadowAttempt::Live => {
@@ -2363,8 +2368,25 @@ pub(super) fn run<B: BV>(
                                     synthesized
                                 }
                             };
-                            let Some((mut candidate, spec, rematerialized, window)) = synthesized else {
-                                break;
+                            let (mut candidate, spec, rematerialized, window) = match synthesized {
+                                super::shadow::ShadowSynthesizeOutcome::Synthesized(
+                                    candidate,
+                                    spec,
+                                    rematerialized,
+                                    window,
+                                ) => (candidate, spec, rematerialized, window),
+                                super::shadow::ShadowSynthesizeOutcome::NoCandidate => break,
+                                super::shadow::ShadowSynthesizeOutcome::Unknown => {
+                                    synth_unknown = true;
+                                    break;
+                                }
+                                super::shadow::ShadowSynthesizeOutcome::Cancelled => {
+                                    synth_cancelled = true;
+                                    break;
+                                }
+                                super::shadow::ShadowSynthesizeOutcome::SolverError(err) => {
+                                    panic!("Shadow 求解执行失败：{err}");
+                                }
                             };
                             candidate.shadow = Some(spec.clone());
                             // 活前导和改写主指令的候选都必须重新走完整认证。
@@ -2389,6 +2411,13 @@ pub(super) fn run<B: BV>(
                             }
                         }
                         preparation.mutate.record(generate_started.elapsed());
+                        if synth_cancelled {
+                            break 'produce;
+                        }
+                        if synth_unknown {
+                            // UNKNOWN 为暂时性求解未决，不计入确定耗尽或重复。
+                            continue;
+                        }
                         let Some((mut candidate, spec, rematerialized, window, proof)) = claimed else {
                             {
                                 let mut state = schedule.state.lock().unwrap();
@@ -2521,21 +2550,7 @@ pub(super) fn run<B: BV>(
                             }
                             reservation.generated(None);
                             let identity = classes[target_index].clone();
-                            candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
-                            let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
-                                schema_version: 1,
-                                sample_id: candidate.sample_id,
-                                path_signature: identity.path_signature,
-                                guard_order: Vec::new(),
-                                guard_vector: identity.guard_vector.clone(),
-                                guard_assignment: BTreeMap::new(),
-                                guard_unique: false,
-                                post_unique: false,
-                                sample: candidate.clone(),
-                            })
-                            .unwrap();
-                            row["clause_id"] = json!(identity.clause_id);
-                            super::io::canonical_coordinates(&mut row);
+                            candidate.class_id = None;
                             job.record["changes"] = changes;
                             job.record["target_identity"] = json!(&identity);
                             job.record["actual_identity"] = Value::Null;
@@ -2545,7 +2560,7 @@ pub(super) fn run<B: BV>(
                             let input = Prepared {
                                 sample: candidate,
                                 record: job.record,
-                                judged: Some(row),
+                                judged: None,
                                 certificate: None,
                                 hardware_only: true,
                                 feature: None,
@@ -2621,21 +2636,7 @@ pub(super) fn run<B: BV>(
                             }
                             reservation.generated(None);
                             let identity = classes[target_index].clone();
-                            candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
-                            let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
-                                schema_version: 1,
-                                sample_id: candidate.sample_id,
-                                path_signature: identity.path_signature,
-                                guard_order: Vec::new(),
-                                guard_vector: identity.guard_vector.clone(),
-                                guard_assignment: BTreeMap::new(),
-                                guard_unique: false,
-                                post_unique: false,
-                                sample: candidate.clone(),
-                            })
-                            .unwrap();
-                            row["clause_id"] = json!(identity.clause_id);
-                            super::io::canonical_coordinates(&mut row);
+                            candidate.class_id = None;
                             job.record["changes"] = changes;
                             job.record["target_identity"] = json!(&identity);
                             job.record["actual_identity"] = Value::Null;
@@ -2647,7 +2648,7 @@ pub(super) fn run<B: BV>(
                             let input = Prepared {
                                 sample: candidate,
                                 record: job.record,
-                                judged: Some(row),
+                                judged: None,
                                 certificate: None,
                                 hardware_only: true,
                                 feature: None,
@@ -2731,21 +2732,7 @@ pub(super) fn run<B: BV>(
                             }
                             reservation.generated(None);
                             let identity = classes[target_index].clone();
-                            candidate.class_id = directory.classes.get(&identity).map(|(id, _)| *id);
-                            let mut row = serde_json::to_value(isla_lib::executor::samples::JudgedSample {
-                                schema_version: 1,
-                                sample_id: candidate.sample_id,
-                                path_signature: identity.path_signature,
-                                guard_order: Vec::new(),
-                                guard_vector: identity.guard_vector.clone(),
-                                guard_assignment: BTreeMap::new(),
-                                guard_unique: false,
-                                post_unique: false,
-                                sample: candidate.clone(),
-                            })
-                            .unwrap();
-                            row["clause_id"] = json!(identity.clause_id);
-                            super::io::canonical_coordinates(&mut row);
+                            candidate.class_id = None;
                             job.record["changes"] = changes;
                             job.record["target_identity"] = json!(&identity);
                             job.record["actual_identity"] = Value::Null;
@@ -2757,7 +2744,7 @@ pub(super) fn run<B: BV>(
                             let input = Prepared {
                                 sample: candidate,
                                 record: job.record,
-                                judged: Some(row),
+                                judged: None,
                                 certificate: None,
                                 hardware_only: true,
                                 feature: None,

@@ -162,6 +162,13 @@ impl<B: BV> Solver<'_, B> {
         Some((range.min, range.max))
     }
 
+    /// 容量只需覆盖所有值臂。读取原始绑定，避免首次读值时化简整个守卫。
+    pub(crate) fn capacity_int_bounds(&self, exp: &Exp<Sym>) -> Option<(i128, i128)> {
+        let value = self.translate_exp_with_replay(exp, true);
+        let range = unsafe { bitvector_range_with(self.ctx, value.z3_ast, |_, _| None, RangeMode::Capacity)? };
+        Some((range.min, range.max))
+    }
+
     /// 共享常量选择的两条位宽可按偏移判等，前提是符号扩展前的偏移不会回绕。
     pub(crate) fn prove_equal_bit_width(&mut self, left: &Exp<Sym>, right: &Exp<Sym>) -> bool {
         let prove = || {
@@ -449,7 +456,8 @@ impl Ast<'_> {
         &self,
         known: impl Fn(Z3_ast, u32) -> Option<(i128, i128)>,
     ) -> Option<(i128, i128)> {
-        unsafe { bitvector_range_with(self.ctx, self.z3_ast, known) }.map(|range| (range.min, range.max))
+        unsafe { bitvector_range_with(self.ctx, self.z3_ast, known, RangeMode::Structural) }
+            .map(|range| (range.min, range.max))
     }
 }
 
@@ -477,13 +485,19 @@ unsafe fn bv_width(z3: Z3_context, ast: Z3_ast) -> Option<u32> {
 }
 
 unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange> {
-    bitvector_range_with(ctx, root, |_, _| None)
+    bitvector_range_with(ctx, root, |_, _| None, RangeMode::Structural)
+}
+
+enum RangeMode {
+    Structural,
+    Capacity,
 }
 
 unsafe fn bitvector_range_with(
     ctx: &Context,
     root: Z3_ast,
     known: impl Fn(Z3_ast, u32) -> Option<(i128, i128)>,
+    mode: RangeMode,
 ) -> Option<BitvectorRange> {
     enum Visit {
         Enter(Z3_ast),
@@ -496,6 +510,9 @@ unsafe fn bitvector_range_with(
     let mut pending = vec![Visit::Enter(root)];
     // Z3 在本次查询持有整棵 AST；共享子式可直接用 AST 指针为键。
     while let Some(visit) = pending.pop() {
+        if matches!(mode, RangeMode::Capacity) && crate::executor::program_control::stopping() {
+            return None;
+        }
         let (ast, children_ready, sign_base) = match visit {
             Visit::Enter(ast) => (ast, false, None),
             Visit::OperandsReady(ast) => (ast, true, None),
@@ -527,6 +544,9 @@ unsafe fn bitvector_range_with(
             continue;
         }
         let Some((app, kind)) = rewrite::application(z3, ast) else {
+            if matches!(mode, RangeMode::Capacity) {
+                return None;
+            }
             bounds.insert(ast, Some(full));
             continue;
         };
@@ -535,7 +555,11 @@ unsafe fn bitvector_range_with(
         if !children_ready && kind == decl_kind::CONCAT && bitvector_numeral_u128(z3, arg(0)).is_none() {
             Z3_inc_ref(z3, ast);
             let concat = Ast { ctx, z3_ast: ast };
-            if let Some((base, _)) = concat.sign_extension_parts() {
+            let base = match mode {
+                RangeMode::Capacity => concat.syntactic_sign_extension_base(),
+                RangeMode::Structural => concat.sign_extension_parts().map(|(base, _)| base),
+            };
+            if let Some(base) = base {
                 // base 由根 AST 保活。原生化简可中断，回访时沿用首次识别的依赖。
                 pending.push(Visit::SignBaseReady { ast, base: base.z3_ast });
                 pending.push(Visit::Enter(base.z3_ast));
@@ -553,6 +577,11 @@ unsafe fn bitvector_range_with(
             decl_kind::BAND | decl_kind::CONCAT | decl_kind::BADD | decl_kind::BSUB => 0..arity,
             decl_kind::BMUL | decl_kind::BSHL => 0..arity,
             _ => {
+                // 自由变量可以取遍本身的位宽。未知运算的全域只是占位，
+                // 不能经零扩展变成看似可用的载荷容量。
+                if matches!(mode, RangeMode::Capacity) && !(arity == 0 && kind == decl_kind::UNINTERPRETED) {
+                    return None;
+                }
                 bounds.insert(ast, Some(full));
                 continue;
             }
@@ -587,7 +616,13 @@ unsafe fn bitvector_range_with(
                 decl_kind::EXTRACT => {
                     let decl = Z3_get_app_decl(z3, app);
                     let low = u32::try_from(Z3_get_decl_int_parameter(z3, decl, 1)).unwrap();
-                    Some(operand(0).map_or(full, |value| from_upper((value.unsigned_upper >> low).min(mask))))
+                    let value = operand(0)?;
+                    // 截取低位且两端都能用目标有符号位宽表示时，负数也保持原值。
+                    if matches!(mode, RangeMode::Capacity) && low == 0 && value.min >= full.min && value.max <= full.max
+                    {
+                        return Some(with_signed((value.min, value.max)));
+                    }
+                    Some(from_upper((value.unsigned_upper >> low).min(mask)))
                 }
                 decl_kind::BAND => {
                     let upper =
@@ -607,18 +642,15 @@ unsafe fn bitvector_range_with(
                         .clone()
                         .map(operand)
                         .try_fold(0u128, |upper, value| upper.checked_add(value?.unsigned_upper))
-                        .filter(|&upper| upper <= mask)
-                        .unwrap_or(mask);
-                    let unsigned = from_upper(upper);
+                        .filter(|&upper| upper <= mask);
                     let signed = args.map(operand).try_fold((0i128, 0i128), |(min, max), value| {
                         let value = value?;
                         Some((min.checked_add(value.min)?, max.checked_add(value.max)?))
                     });
-                    Some(
-                        signed
-                            .filter(|&(min, max)| min >= full.min && max <= full.max)
-                            .map_or(unsigned, |(min, max)| unsigned.intersect_signed(min, max, mask)),
-                    )
+                    match signed.filter(|&(min, max)| min >= full.min && max <= full.max) {
+                        Some((min, max)) => Some(from_upper(upper.unwrap_or(mask)).intersect_signed(min, max, mask)),
+                        None => upper.map(from_upper),
+                    }
                 }
                 decl_kind::BMUL => {
                     let (min, max) = args.map(operand).try_fold((1i128, 1i128), |(min, max), value| {
@@ -652,7 +684,11 @@ unsafe fn bitvector_range_with(
             }
         })();
         // 位向量越过本身的有符号边界时会回绕，未经证明不能沿用数学区间。
-        bounds.insert(ast, Some(range.unwrap_or(full)));
+        let range = match mode {
+            RangeMode::Structural => range.unwrap_or(full),
+            RangeMode::Capacity => range?,
+        };
+        bounds.insert(ast, Some(range));
     }
     bounds[&root]
 }
@@ -898,6 +934,33 @@ mod tests {
         assert_eq!(CACHED_AST_REFERENCES.get(), 32_768);
         cache.clear(context.z3_ctx);
         assert_eq!(CACHED_AST_REFERENCES.get(), 0);
+    }
+
+    #[test]
+    fn capacity_bounds_follow_signed_values_and_wraparound() {
+        use Exp::*;
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let guard = solver.declare_const(Ty::Bool, info);
+        let product = |left, right| {
+            let choice = Ite(Box::new(Var(guard)), Box::new(bits64(left, 16)), Box::new(bits64(right, 16)));
+            Bvmul(Box::new(choice), Box::new(bits64(3, 16)))
+        };
+        for (left, right, expected) in [(0xfffe, 3, (-6, 9)), (0, 0, (0, 0)), (42, 43, (-128, 127))] {
+            let low = Extract(7, 0, Box::new(product(left, right)));
+            let sign = Extract(7, 7, Box::new(low.clone()));
+            let word = Concat(Box::new(sign), Box::new(low));
+            let len = solver.define_const(SignExtend(119, Box::new(word)), info);
+            let before = AST_SIMPLIFY_CALLS.get();
+            assert_eq!(solver.capacity_int_bounds(&Var(len)), Some(expected));
+            assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0);
+        }
+        let small = Ite(Box::new(Var(guard)), Box::new(bits64(42, 8)), Box::new(bits64(43, 8)));
+        let wrapped = Bvmul(Box::new(small), Box::new(bits64(3, 8)));
+        assert_eq!(solver.capacity_int_bounds(&wrapped), None);
+        assert_eq!(solver.structural_int_bounds(&wrapped), Some((-128, 127)));
     }
 
     #[test]

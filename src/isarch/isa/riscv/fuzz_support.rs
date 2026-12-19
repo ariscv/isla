@@ -339,8 +339,73 @@ pub(crate) fn validate_riscv_prelude_instructions(seq: &[Vec<u8>]) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn validate_riscv_prelude_with_state(
+    sample: &Sample,
+    seq: &[Vec<u8>],
+    xlen: usize,
+    replay: Option<&RiscvReplayConfig>,
+) -> Result<(), String> {
+    validate_riscv_prelude_instructions(seq)?;
+    let zifencei = replay.is_none_or(|p| p.zifencei);
+    let paging_enabled = replay.is_none_or(|p| p.paging.is_some());
+    let cur_priv = sample.pre_registers.get("cur_privilege").and_then(|v| super::sample::privilege(v).ok());
+    let mstatus = sample
+        .pre_registers
+        .get("mstatus")
+        .and_then(|v| {
+            super::sample::bits(&v["struct"]["bits"], xlen).ok().or_else(|| super::sample::bits(v, xlen).ok())
+        })
+        .unwrap_or(0);
+    for insn in seq {
+        let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
+        if word == 0x0000_100f && !zifencei {
+            return Err("当前平台未启用 Zifencei 扩展，禁止使用 fence.i 前导".into());
+        }
+        if word == 0x1200_0073 {
+            let priv_ok = match cur_priv {
+                Some(crate::isarch::isa::Privilege::Machine) => true,
+                Some(crate::isarch::isa::Privilege::Supervisor) => (mstatus & (1 << 20)) == 0,
+                Some(crate::isarch::isa::Privilege::User) | None => false,
+            };
+            if !paging_enabled || !priv_ok {
+                return Err("当前特权级或分页扩展配置下不允许 sfence.vma 前导".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "fuzz-drvfuzz")]
-fn drvfuzz_memory_profile(replay: Option<&RiscvReplayConfig>, xlen: usize) -> DrvFuzzMemoryProfile {
+fn active_satp_va_bits(sample: &Sample, xlen: usize) -> Option<usize> {
+    if xlen != 64 {
+        return None;
+    }
+    let pre = &sample.pre_registers;
+    if let Some(priv_val) = pre.get("cur_privilege") {
+        let cur_priv = super::sample::privilege(priv_val).ok()?;
+        let status = pre
+            .get("mstatus")
+            .and_then(|v| {
+                super::sample::bits(&v["struct"]["bits"], 64).ok().or_else(|| super::sample::bits(v, 64).ok())
+            })
+            .unwrap_or(0);
+        if super::sample::effective_data_privilege(cur_priv, status) == crate::isarch::isa::Privilege::Machine {
+            return None;
+        }
+    }
+    let satp = pre.get("satp").and_then(|v| super::sample::bits(v, 64).ok())?;
+    let levels = match satp >> 60 {
+        0 => return None, // Bare
+        8 => 3,           // Sv39
+        9 => 4,           // Sv48
+        10 => 5,          // Sv57
+        _ => return None,
+    };
+    Some(12 + 9 * levels)
+}
+
+#[cfg(feature = "fuzz-drvfuzz")]
+fn drvfuzz_memory_profile(sample: &Sample, replay: Option<&RiscvReplayConfig>, xlen: usize) -> DrvFuzzMemoryProfile {
     let ram = replay.and_then(|cfg| cfg.regions.iter().find(|r| r.attributes.readable && r.attributes.writable));
     let (ram_base, ram_size) = ram.map_or((0x8000_0000u64, 0x0800_0000u64), |r| (r.base, r.size));
     let ram_end_word = ram_base.saturating_add(ram_size).saturating_sub(8);
@@ -351,10 +416,11 @@ fn drvfuzz_memory_profile(replay: Option<&RiscvReplayConfig>, xlen: usize) -> Dr
         ram_base.saturating_add(0x3ff8),
         ram_end_word,
     ];
-    let non_canonical_addrs = if xlen == 64 {
-        vec![0x0000_8000_0000_0000, 0x7fff_ffff_ffff_fff8, 0xffff_7fff_ffff_fff8, 0xffff_ffff_ffff_fff8]
-    } else {
-        vec![0x7fff_fff8, 0xffff_fff8]
+    let non_canonical_addrs = match active_satp_va_bits(sample, xlen) {
+        Some(39) => vec![0x0000_0040_0000_0000, 0x0000_8000_0000_0000, 0xffff_ffbf_ffff_fff8],
+        Some(48) => vec![0x0000_8000_0000_0000, 0x7fff_ffff_ffff_fff8, 0xffff_7fff_ffff_fff8],
+        Some(57) => vec![0x0100_0000_0000_0000, 0x7fff_ffff_ffff_fff8, 0xfeff_ffff_ffff_fff8],
+        _ => Vec::new(),
     };
     DrvFuzzMemoryProfile { ram_base, default_anchor: ram_base.saturating_add(0x1000), ram_edges, non_canonical_addrs }
 }
@@ -368,12 +434,8 @@ fn is_drvfuzz_memory_edge(addr: u64, replay: Option<&RiscvReplayConfig>) -> bool
 }
 
 #[cfg(feature = "fuzz-drvfuzz")]
-fn is_drvfuzz_non_canonical_addr(addr: u64, xlen: usize) -> bool {
-    if xlen == 64 {
-        addr >= 0x0000_8000_0000_0000 && addr < 0xffff_8000_0000_0000
-    } else {
-        false
-    }
+fn is_drvfuzz_non_canonical_addr(sample: &Sample, addr: u64, xlen: usize) -> bool {
+    active_satp_va_bits(sample, xlen).is_some_and(|va_bits| !super::sample::is_canonical(addr, va_bits))
 }
 
 #[cfg(feature = "fuzz-drvfuzz")]
@@ -786,7 +848,7 @@ pub(crate) fn decode_simfuzz_rv32(word: u32) -> DecodedSimInsn {
     };
 
     DecodedSimInsn {
-        raw: word,
+        raw: u64::from(word),
         opcode,
         format_id,
         format_field_mask: format_field_mask(format_id),
@@ -796,12 +858,12 @@ pub(crate) fn decode_simfuzz_rv32(word: u32) -> DecodedSimInsn {
         is_word_or_single,
         is_cti: is_riscv_cti(word),
         fields: vec![
-            SimInsnField { value: funct3 as u32, bits: 3, weight_milli: 200 },
-            SimInsnField { value: funct7 as u32, bits: 7, weight_milli: 200 },
-            SimInsnField { value: rd as u32, bits: 5, weight_milli: 150 },
-            SimInsnField { value: rs1 as u32, bits: 5, weight_milli: 150 },
-            SimInsnField { value: rs2 as u32, bits: 5, weight_milli: 150 },
-            SimInsnField { value: extract_imm20(word, format_id), bits: 20, weight_milli: 150 },
+            SimInsnField { value: u64::from(funct3), bits: 3, weight_milli: 200 },
+            SimInsnField { value: u64::from(funct7), bits: 7, weight_milli: 200 },
+            SimInsnField { value: u64::from(rd), bits: 5, weight_milli: 150 },
+            SimInsnField { value: u64::from(rs1), bits: 5, weight_milli: 150 },
+            SimInsnField { value: u64::from(rs2), bits: 5, weight_milli: 150 },
+            SimInsnField { value: u64::from(extract_imm20(word, format_id)), bits: 20, weight_milli: 150 },
         ],
     }
 }
@@ -997,16 +1059,8 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
         serialization_prelude_candidates(sample, self.replay.as_deref())
     }
 
-    fn validate_prelude(&self, prelude: &[Vec<u8>]) -> Result<(), String> {
-        validate_riscv_prelude_instructions(prelude)?;
-        if let Some(replay) = self.replay.as_deref() {
-            if !replay.zifencei
-                && prelude.iter().any(|b| b.len() == 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0x0000_100f)
-            {
-                return Err("当前平台未启用 Zifencei 扩展，禁止使用 fence.i 前导".into());
-            }
-        }
-        Ok(())
+    fn validate_prelude(&self, sample: &Sample, prelude: &[Vec<u8>]) -> Result<(), String> {
+        validate_riscv_prelude_with_state(sample, prelude, XLEN, self.replay.as_deref())
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]
@@ -1020,8 +1074,8 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]
-    fn drvfuzz_memory_profile(&self) -> DrvFuzzMemoryProfile {
-        drvfuzz_memory_profile(self.replay.as_deref(), XLEN)
+    fn drvfuzz_memory_profile(&self, sample: &Sample) -> DrvFuzzMemoryProfile {
+        drvfuzz_memory_profile(sample, self.replay.as_deref(), XLEN)
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]
@@ -1030,22 +1084,74 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]
-    fn is_drvfuzz_non_canonical_addr(&self, addr: u64) -> bool {
-        is_drvfuzz_non_canonical_addr(addr, XLEN)
+    fn is_drvfuzz_non_canonical_addr(&self, sample: &Sample, addr: u64) -> bool {
+        is_drvfuzz_non_canonical_addr(sample, addr, XLEN)
     }
 
     #[cfg(feature = "fuzz-simfuzz")]
-    fn simfuzz_insn_width_bits(&self) -> u32 {
-        32
+    fn simfuzz_insn_width_bits(&self) -> Option<u32> {
+        Some(32)
     }
 
     #[cfg(feature = "fuzz-simfuzz")]
-    fn decode_simfuzz_word(&self, word: u32) -> Option<DecodedSimInsn> {
-        Some(decode_simfuzz_rv32(word))
+    fn decode_simfuzz_word(&self, word: u64) -> Option<DecodedSimInsn> {
+        u32::try_from(word).ok().map(decode_simfuzz_rv32)
     }
 
     #[cfg(feature = "fuzz-simfuzz")]
-    fn mutate_simfuzz_word(&self, word: u32, rng_a: u64, rng_b: u64, rng_c: u64) -> u32 {
-        mutate_simfuzz_rv32(word, rng_a, rng_b, rng_c)
+    fn mutate_simfuzz_word(&self, word: u64, rng_a: u64, rng_b: u64, rng_c: u64) -> u64 {
+        u64::from(mutate_simfuzz_rv32(word as u32, rng_a, rng_b, rng_c))
+    }
+}
+
+#[cfg(all(test, feature = "fuzz-drvfuzz"))]
+mod tests {
+    use super::*;
+    use crate::isarch::isa::FuzzIsa;
+    use serde_json::json;
+
+    fn sample_with_satp(satp_mode: u64, priv_mode: &str) -> Sample {
+        let satp = satp_mode << 60;
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "sample_id": 1,
+            "mode": "merge",
+            "path_signature": 1,
+            "class_id": 0,
+            "truncated": false,
+            "pre_registers": {
+                "cur_privilege": {"enum": priv_mode},
+                "mstatus": {"struct": {"bits": {"bits": format!("{:064b}", 0u64)}}},
+                "satp": {"bits": format!("{:064b}", satp)}
+            },
+            "post_registers": {},
+            "isa_state": {},
+            "pre_memory": [],
+            "post_memory": [],
+            "result": {"unit": true},
+            "ret_val": "()"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn drvfuzz_non_canonical_addr_respects_satp_mode() {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+        let sv39_sample = sample_with_satp(8, "Supervisor");
+        let sv48_sample = sample_with_satp(9, "Supervisor");
+        let sv57_sample = sample_with_satp(10, "Supervisor");
+        let bare_sample = sample_with_satp(0, "Supervisor");
+        let machine_sample = sample_with_satp(8, "Machine");
+
+        let sv39_non_canon = 0x0000_0040_0000_0000u64;
+        assert!(isa.is_drvfuzz_non_canonical_addr(&sv39_sample, sv39_non_canon));
+        assert!(!isa.is_drvfuzz_non_canonical_addr(&sv48_sample, sv39_non_canon));
+        assert!(!isa.is_drvfuzz_non_canonical_addr(&sv57_sample, sv39_non_canon));
+        assert!(!isa.is_drvfuzz_non_canonical_addr(&bare_sample, sv39_non_canon));
+        assert!(!isa.is_drvfuzz_non_canonical_addr(&machine_sample, sv39_non_canon));
+
+        assert!(isa.is_drvfuzz_non_canonical_addr(&sv48_sample, 0x0000_8000_0000_0000));
+        assert!(!isa.is_drvfuzz_non_canonical_addr(&sv57_sample, 0x0000_8000_0000_0000));
+        assert!(isa.is_drvfuzz_non_canonical_addr(&sv57_sample, 0x0100_0000_0000_0000));
     }
 }

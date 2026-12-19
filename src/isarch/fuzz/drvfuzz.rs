@@ -300,7 +300,7 @@ pub fn apply_sdmodel_mutation(
             }
         }
         InstructionClass::MemoryLoad | InstructionClass::MemoryStore | InstructionClass::Atomic => {
-            let mem_profile = isa.drvfuzz_memory_profile();
+            let mem_profile = isa.drvfuzz_memory_profile(sample);
             if let Some(base_reg) = pick_gpr(decoded.rs1.as_deref(), &gprs, rng) {
                 let cur = sample.pre_registers.get(&base_reg).and_then(read_bitvec).map(|(v, _, _)| v);
                 let (addr, op_name) = match rng.next_u64() % 3 {
@@ -341,7 +341,7 @@ pub fn apply_sdmodel_mutation(
         }
         InstructionClass::FloatOp | InstructionClass::FloatMem => {
             if decoded.class == InstructionClass::FloatMem {
-                let mem_profile = isa.drvfuzz_memory_profile();
+                let mem_profile = isa.drvfuzz_memory_profile(sample);
                 if let Some(base_reg) = pick_gpr(decoded.rs1.as_deref(), &gprs, rng) {
                     let offset = *pick_from(SD_MISALIGNED_OFFSETS, rng);
                     let addr = mem_profile.default_anchor.wrapping_add(offset).wrapping_sub(decoded.mem_imm as u64);
@@ -602,7 +602,7 @@ pub fn label_sample_state(sample: &Sample, isa: &dyn Isa) -> ExecutionState {
             if isa.is_drvfuzz_memory_edge(eff) {
                 predicates.insert("boundary_value:memory-edge".to_owned());
             }
-            if isa.is_drvfuzz_non_canonical_addr(eff) {
+            if isa.is_drvfuzz_non_canonical_addr(sample, eff) {
                 predicates.insert("exception_trigger:non-canonical-addr".to_owned());
             }
         }
