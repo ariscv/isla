@@ -162,7 +162,76 @@ fn parse_hardware_evidence_supports_sparse_encoding() {
         Some(vec![0x82, 0xff])
     );
     assert_eq!(parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0002000200000000000000000082\n")), None);
+    // Zero-valued sparse entry rejected: declared non-zero entry with val == 0 must return None
+    assert_eq!(
+        parse_hardware_evidence(&format!("{EVIDENCE_PREFIX}S0004000100010000000000000000\n")),
+        None
+    );
     // Highest bit (MSB=1) preserved losslessly
     let msb = format!("{EVIDENCE_PREFIX}S00030002000080000000000000000002ffffffffffffffff\n");
     assert_eq!(parse_hardware_evidence(&msb), Some(vec![0x8000_0000_0000_0000, 0, u64::MAX]));
+}
+
+#[test]
+fn tsi_evidence_write_fail_is_infra_error_not_dut_assertion_mismatch() {
+    const TSI: Backend = Backend::Tsi { hardware_only: false };
+    let write_fail_stop = r#"[38165000] %Error: TestHarness.sv:99: Assertion failed in TestDriver.testHarness: Assertion failed: *** FAILED *** (exit code =      32767)
+
+    at SimTSI.scala:21 assert(!error, "*** FAILED *** (exit code = %%d)\n", exit >> 1.U)
+
+%Error: /rtl/TestHarness.sv:99: Verilog $stop
+Aborting...
+"#;
+    let marker = "*** FAILED *** (tohost = 32767)\n";
+    let log = format!("[UART] UART0 is here (stdin/stdout).\n{marker}{write_fail_stop}");
+    let dut_outcome = decode_exit(&log, "", 255, TSI, None);
+    assert_eq!(dut_outcome, Outcome::Unobserved(Failure::EvidenceWriteFail));
+
+    // 配对判定：DUT 写出失败而参考端正常完成时，必须归类为基础设施错误而非 Completed / dut!=ref。
+    let ref_outcome = Outcome::Observed { code: 64, failed_check: None };
+    let dut_failure = dut_outcome.failure();
+    let ref_failure = ref_outcome.failure();
+    let asymmetric_dut_fault =
+        ref_failure.is_none() && matches!(dut_failure, Some(Failure::CycleLimit | Failure::Assertion));
+    assert!(!asymmetric_dut_fault, "写出失败码 0x7fff 不得被当作单侧 DUT 断言差异");
+    let failure =
+        if asymmetric_dut_fault { None } else { [dut_outcome, ref_outcome].into_iter().filter_map(Outcome::failure).min() };
+    assert_eq!(failure, Some(Failure::EvidenceWriteFail));
+    let expected =
+        ExpectedOutcome::Retired { next_pc: 0x8000_0004, post_privilege: Privilege::Machine, checks: Default::default() };
+    let dut_side = dut_outcome.observation("dut", &expected, Privilege::Machine, json!({}), None);
+    let ref_side = ref_outcome.observation("ref", &expected, Privilege::Machine, json!({}), None);
+    let obs = DifftestObservation::from_sides(
+        1,
+        String::new(),
+        Some(&expected),
+        dut_side,
+        ref_side,
+        RunStatus::InfraError(failure.unwrap().label().into()),
+    );
+    assert_eq!(obs.status, RunStatus::InfraError("evidence-write-fail".into()));
+    assert_ne!(obs.bucket, "dut!=ref");
+}
+
+#[test]
+fn merged_stdout_stderr_marks_assertion_source_as_merged() {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("spike-merged-src-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    let mut command = Command::new("sh");
+    command.args(["-c", "echo '%Error: Assertion failed: demo' >&2; exit 1"]);
+    let (outcome, evidence, _) = run_side(
+        &mut command,
+        &directory,
+        &AtomicBool::new(false),
+        Duration::from_secs(5),
+        Backend::Tsi { hardware_only: false },
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome, Outcome::Unobserved(Failure::Assertion));
+    assert_eq!(evidence["assertion_source"], json!("merged"));
+    fs::remove_dir_all(directory).unwrap();
 }

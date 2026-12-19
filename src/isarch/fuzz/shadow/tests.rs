@@ -1175,3 +1175,37 @@ fn 活前导跨子句生成与安装后逐轮重认证() {
         ));
     });
 }
+
+#[test]
+fn incremental_grow_returns_unknown_when_no_node_added_under_no_smt() {
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+    let (shared, paths) = build_fixture_paths();
+    let catalog = ShadowCatalog::from_paths(&paths, &shared, 1, &isa);
+    let mut parent = crate::isarch::fuzz::tests::example_sample();
+    parent.checks.written_registers.insert("x5".into());
+    parent.shadow = Some(ShadowSpec {
+        topology: "linear_raw".into(),
+        prelude: vec![],
+        fallthrough: vec![0x0011_0093u32.to_le_bytes().to_vec()],
+        untaken_target: vec![],
+        ..Default::default()
+    });
+    let slots = FlushSlots { fallthrough: true, untaken_target: false, is_sync_trap: false };
+    let grow_cfg = ShadowGrowthConfig { allow_incremental_grow: true, max_len: 8, ..Default::default() };
+    let mut no_smt = Config::for_model();
+    no_smt.solver_options.no_smt = true;
+    let mut ctx = ManagedContext::new(no_smt);
+    let mut saw_unproven_or_err = false;
+    for seed in 0..32u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let outcome = catalog.synthesize_or_grow(&parent, slots, 1, grow_cfg, &isa, &mut rng, &paths, &mut ctx);
+        assert!(
+            !matches!(outcome, ShadowSynthesizeOutcome::Synthesized(..) | ShadowSynthesizeOutcome::NoCandidate),
+            "增量生长在 no_smt 未新增节点时绝不能原样返回 Synthesized 或误报 NoCandidate"
+        );
+        if matches!(outcome, ShadowSynthesizeOutcome::Unknown | ShadowSynthesizeOutcome::SolverError(_)) {
+            saw_unproven_or_err = true;
+        }
+    }
+    assert!(saw_unproven_or_err, "应观察到增量生长返回 Unknown 或 SolverError");
+}

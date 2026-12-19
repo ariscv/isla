@@ -293,14 +293,23 @@ def sha256_path(path: pathlib.Path) -> Optional[str]:
 
 
 U64_MAX = (1 << 64) - 1
+PROGRAM_TIMEOUT_MAX_SECS = U64_MAX // 1000
 
 
-def is_valid_u64_seed(value: object) -> bool:
+def is_valid_u64(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= U64_MAX
 
 
+def is_valid_positive_u64(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= U64_MAX
+
+
+def is_valid_u64_seed(value: object) -> bool:
+    return is_valid_u64(value)
+
+
 def is_valid_program_timeout(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= PROGRAM_TIMEOUT_MAX_SECS
 
 
 def build_variant_args(bench_cfg: dict, variant_name: str) -> List[str]:
@@ -323,13 +332,17 @@ def build_variant_args(bench_cfg: dict, variant_name: str) -> List[str]:
 def validate_cli_strategy_args(cli_args: List[str]) -> List[str]:
     errors: List[str] = []
     generic_mut = "--fuzz-generic-mut" in cli_args
-    mab_enabled = "--fuzz-mab" in cli_args
+    if "--fuzz-mab" in cli_args:
+        errors.append("无效参数 --fuzz-mab，请使用 --fuzz-mab-mode <off|ucb1|eps-greedy>")
 
     def _mode_value(flag: str) -> Optional[str]:
         val: Optional[str] = None
         for idx, tok in enumerate(cli_args):
-            if tok == flag and idx + 1 < len(cli_args):
-                val = cli_args[idx + 1].strip().lower()
+            if tok == flag:
+                if idx + 1 >= len(cli_args):
+                    errors.append(f"{flag} 缺少参数值")
+                else:
+                    val = cli_args[idx + 1].strip().lower()
             elif tok.startswith(flag + "="):
                 val = tok.split("=", 1)[1].strip().lower()
         return val
@@ -337,6 +350,24 @@ def validate_cli_strategy_args(cli_args: List[str]) -> List[str]:
     drvfuzz_mode = _mode_value("--fuzz-drvfuzz-mode")
     divefuzz_mode = _mode_value("--fuzz-divefuzz-mode")
     simfuzz_mode = _mode_value("--fuzz-simfuzz-mode")
+    mab_mode = _mode_value("--fuzz-mab-mode")
+    shadow_mode = _mode_value("--fuzz-shadow-mode")
+    path_jump_mode = _mode_value("--fuzz-path-jump-mode")
+
+    valid_modes = {
+        "--fuzz-drvfuzz-mode": (drvfuzz_mode, {"off", "only", "hybrid"}),
+        "--fuzz-divefuzz-mode": (divefuzz_mode, {"off", "only", "hybrid"}),
+        "--fuzz-simfuzz-mode": (simfuzz_mode, {"off", "only", "hybrid"}),
+        "--fuzz-mab-mode": (mab_mode, {"off", "ucb1", "eps-greedy", "eps_greedy"}),
+        "--fuzz-shadow-mode": (shadow_mode, {"native", "random"}),
+        "--fuzz-path-jump-mode": (path_jump_mode, {"off", "near75_far25", "near75_far25_guided", "guided"}),
+    }
+    for flag, (val, allowed) in valid_modes.items():
+        if val is not None and val not in allowed:
+            errors.append(f"{flag} 模式非法: {val!r}，允许值为 {sorted(allowed)}")
+
+    mab_enabled = mab_mode in ("ucb1", "eps-greedy", "eps_greedy")
+    path_jump_enabled = path_jump_mode in ("near75_far25", "near75_far25_guided", "guided")
 
     exclusive: List[str] = []
     if generic_mut:
@@ -359,7 +390,9 @@ def validate_cli_strategy_args(cli_args: List[str]) -> List[str]:
         if simfuzz_mode == "hybrid":
             errors.append(f"{only_mode} 不得与 --fuzz-simfuzz-mode hybrid 同时启用")
     if mab_enabled and exclusive:
-        errors.append(f"--fuzz-mab 不得与 {exclusive[0]} 同时启用")
+        errors.append(f"--fuzz-mab-mode {mab_mode} 不得与 {exclusive[0]} 同时启用")
+    if path_jump_enabled and exclusive:
+        errors.append(f"--fuzz-path-jump-mode {path_jump_mode} 不得与 {exclusive[0]} 同时启用")
     return errors
 
 
@@ -387,16 +420,16 @@ def validate_inputs(
         errors.append("variants 列表不能为空")
     elif not freeze_only and len(set(selected_variants)) != len(selected_variants):
         errors.append(f"variants 列表含重复项: {selected_variants}")
-    if budget_override is not None and (isinstance(budget_override, bool) or budget_override <= 0):
-        errors.append(f"--budget 必须为正整数: {budget_override}")
-    if time_limit is not None and (isinstance(time_limit, bool) or time_limit < 0):
-        errors.append(f"--time-limit 不能为负数: {time_limit}")
-    if workers_override is not None and (isinstance(workers_override, bool) or workers_override <= 0):
-        errors.append(f"--workers 必须为正整数: {workers_override}")
-    if isinstance(stop_on_bugs, bool) or stop_on_bugs < 0:
-        errors.append(f"--stop-on-bugs 不能为负数: {stop_on_bugs}")
-    if cov_checkpoints is not None and any(isinstance(cp, bool) or cp <= 0 for cp in cov_checkpoints):
-        errors.append(f"--cov-checkpoints 必须全为正整数: {cov_checkpoints}")
+    if budget_override is not None and not is_valid_positive_u64(budget_override):
+        errors.append(f"--budget 必须为 u64 正整数 [1, {U64_MAX}]: {budget_override}")
+    if time_limit is not None and not is_valid_u64(time_limit):
+        errors.append(f"--time-limit 必须为 u64 非负整数 [0, {U64_MAX}]: {time_limit}")
+    if workers_override is not None and not is_valid_positive_u64(workers_override):
+        errors.append(f"--workers 必须为 u64 正整数 [1, {U64_MAX}]: {workers_override}")
+    if not is_valid_u64(stop_on_bugs):
+        errors.append(f"--stop-on-bugs 必须为 u64 非负整数 [0, {U64_MAX}]: {stop_on_bugs}")
+    if cov_checkpoints is not None and any(not is_valid_positive_u64(cp) for cp in cov_checkpoints):
+        errors.append(f"--cov-checkpoints 必须全为 u64 正整数 [1, {U64_MAX}]: {cov_checkpoints}")
     parsed_seeds: Optional[List[int]] = None
     if seeds_arg:
         try:
@@ -456,12 +489,12 @@ def validate_inputs(
         eff_budget = budget_override if budget_override is not None else cfg.get("budget")
         eff_workers = workers_override if workers_override is not None else cfg.get("workers")
         prog_timeout = cfg.get("program_timeout")
-        if not isinstance(eff_budget, int) or isinstance(eff_budget, bool) or eff_budget <= 0:
-            errors.append(f"[{b}] budget 必须为正整数: {eff_budget}")
-        if not isinstance(eff_workers, int) or isinstance(eff_workers, bool) or eff_workers <= 0:
-            errors.append(f"[{b}] workers 必须为正整数: {eff_workers}")
+        if not is_valid_positive_u64(eff_budget):
+            errors.append(f"[{b}] budget 必须为 u64 正整数 [1, {U64_MAX}]: {eff_budget}")
+        if not is_valid_positive_u64(eff_workers):
+            errors.append(f"[{b}] workers 必须为 u64 正整数 [1, {U64_MAX}]: {eff_workers}")
         if not is_valid_program_timeout(prog_timeout):
-            errors.append(f"[{b}] program_timeout 必须为正整数秒: {prog_timeout}")
+            errors.append(f"[{b}] program_timeout 必须为整数秒 [1, {PROGRAM_TIMEOUT_MAX_SECS}]: {prog_timeout}")
         if cfg.get("collect_rtl_cov") and cov_checkpoints is not None and not cov_checkpoints:
             errors.append(f"[{b}] 启用 RTL 覆盖采集时 cov_checkpoints 不能为空")
         path_cache_digests: Dict[str, Optional[str]] = {}
@@ -543,35 +576,49 @@ def match_target_bug(bench_name: str, r: dict, run_sample_dir: pathlib.Path) -> 
     if bucket not in ("dut!=ref", "dut!=expected"):
         return False
     if bench_name == "xs_7215":
-        # 必须具备独立有效参考观测，且仅在具体断言行或断言原因中匹配目标根因，
-        # 拒绝无参考观测以及“无关 FIFO 断言 + MemRegCache initialized”误报。
+        # 必须 DUT 结局为 assertion_crash 且具备独立有效参考观测，
+        # 优先匹配结构化断言原因并使用明确目标断言格式，拒绝调试日志或非断言态误报。
         dut_o = (r.get("dut") or {}).get("outcome") or {}
         ref_o = (r.get("reference") or {}).get("outcome") or {}
-        if not isinstance(ref_o, dict) or ref_o.get("kind") not in ("retired", "sync_trap", "interrupt"):
+        if not isinstance(dut_o, dict) or dut_o.get("kind") != "assertion_crash":
             return False
-        log_path = run_sample_dir / "difftest.log"
-        log_text = log_path.read_text(errors="ignore") if log_path.exists() else ""
-        dut_ev = (r.get("dut") or {}).get("evidence") or {}
-        reason_text = str(dut_o.get("reason") or "")
-        ev_assertion = str(dut_ev.get("assertion_line") or "")
-        assertion_lines: List[str] = []
-        for candidate in (reason_text, ev_assertion):
-            if candidate and ("Assertion failed" in candidate or "Invalid read" in candidate):
-                assertion_lines.append(candidate)
-        for line in log_text.splitlines():
-            if "Assertion failed" in line or "Invalid read" in line:
-                assertion_lines.append(line)
-        if not assertion_lines:
+        if not _valid_side_observation(r.get("reference"), allow_dut_fault=False):
             return False
+        if ref_o.get("kind") not in ("retired", "sync_trap", "interrupt"):
+            return False
+        dut_obj = r.get("dut") or {}
+        dut_ev = dut_obj.get("evidence") or {}
+        reason_text = str(dut_o.get("reason") or "").strip()
+        ev_assertion = str(dut_obj.get("assertion_line") or dut_ev.get("assertion_line") or "").strip()
+
+        def _is_assertion_line(line: str) -> bool:
+            return bool(
+                re.search(
+                    r"(?:^|\s)(?:%Error(?:-[A-Z][A-Z0-9_]*)?:[^\r\n]*Assertion failed|Assertion failed(?::| in ))",
+                    line,
+                )
+            )
 
         def _line_matches_7215(line: str) -> bool:
-            if "MemRegCache" in line and ("Assertion failed" in line or "Invalid read" in line):
+            if not _is_assertion_line(line):
+                return False
+            if "MemRegCache" in line and "read a invalid entry" in line:
                 return True
             if "Invalid read" in line and ("RegCache" in line or "MemBlock" in line):
                 return True
             return False
 
-        return any(_line_matches_7215(line) for line in assertion_lines)
+        structured = [
+            line.strip()
+            for raw in (reason_text, ev_assertion)
+            for line in raw.splitlines()
+            if line.strip() and line.strip().lower() != "assertion"
+        ]
+        if structured:
+            return any(_line_matches_7215(c) for c in structured)
+        log_path = run_sample_dir / "difftest.log"
+        log_text = log_path.read_text(errors="ignore") if log_path.exists() else ""
+        return any(_line_matches_7215(line) for line in log_text.splitlines())
     if bench_name == "xs_7258":
         log_path = run_sample_dir / "difftest.log"
         return log_path.exists() and ("vtype different" in log_path.read_text(errors="ignore"))
@@ -728,14 +775,23 @@ def parse_rtl_coverage_curve(
     }
 
 
-def _valid_side_observation(side: object) -> bool:
+def _valid_side_observation(side: object, allow_dut_fault: bool = True) -> bool:
     if not isinstance(side, dict):
         return False
     outcome = side.get("outcome")
     if not isinstance(outcome, dict):
         return False
     kind = outcome.get("kind")
-    return isinstance(kind, str) and bool(kind.strip())
+    if kind == "retired":
+        return True
+    if kind in ("sync_trap", "interrupt"):
+        return is_valid_u64(outcome.get("cause"))
+    if allow_dut_fault and kind == "hang":
+        return True
+    if allow_dut_fault and kind == "assertion_crash":
+        reason = outcome.get("reason")
+        return isinstance(reason, str) and bool(reason.strip())
+    return False
 
 
 def parse_run_result(
@@ -767,7 +823,7 @@ def parse_run_result(
                 corrupt_rows += 1
                 continue
             sid_raw = r.get("sample_id")
-            if not isinstance(sid_raw, int) or isinstance(sid_raw, bool):
+            if not is_valid_u64(sid_raw):
                 invalid_rows += 1
                 continue
             sample_dir = run_dir / "difftest" / f"input-{sid_raw:06d}"
@@ -784,7 +840,7 @@ def parse_run_result(
                 corrupt_rows += 1
                 continue
             sid_raw = r.get("sample_id")
-            if not isinstance(sid_raw, int) or isinstance(sid_raw, bool):
+            if not is_valid_u64(sid_raw):
                 invalid_rows += 1
                 continue
             rows.append((sid_raw, r, p.parent))
@@ -840,8 +896,8 @@ def parse_run_result(
             status_kind != "completed"
             or bucket not in ("agree", "dut!=ref", "dut!=expected")
             or not elapsed_valid
-            or not _valid_side_observation(r.get("dut"))
-            or not _valid_side_observation(r.get("reference"))
+            or not _valid_side_observation(r.get("dut"), allow_dut_fault=True)
+            or not _valid_side_observation(r.get("reference"), allow_dut_fault=False)
         ):
             invalid_rows += 1
             continue
@@ -874,8 +930,20 @@ def parse_run_result(
             if not isinstance(cs, dict):
                 stop_file_corrupt = True
             else:
-                campaign_seconds = round(float(cs.get("campaign_seconds", 0.0)), 3)
-                stop_reason = cs.get("stop_reason")
+                raw_sec = cs.get("campaign_seconds")
+                raw_reason = cs.get("stop_reason")
+                sec_ok = (
+                    isinstance(raw_sec, (int, float))
+                    and not isinstance(raw_sec, bool)
+                    and math.isfinite(float(raw_sec))
+                    and float(raw_sec) >= 0.0
+                )
+                reason_ok = isinstance(raw_reason, str) and bool(raw_reason.strip())
+                if not sec_ok or not reason_ok:
+                    stop_file_corrupt = True
+                else:
+                    campaign_seconds = round(float(raw_sec), 3)
+                    stop_reason = raw_reason
         except Exception:
             stop_file_corrupt = True
 
@@ -1052,16 +1120,20 @@ def run_one(
         raise FileNotFoundError(f"[{bench_name}] 缺少配置文件: {b.get('config')}")
     if not b.get("clauses"):
         raise ValueError(f"[{bench_name}] clauses 不能为空")
-    if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
-        raise ValueError(f"[{bench_name}] budget 必须为正整数: {budget}")
-    if not isinstance(workers, int) or isinstance(workers, bool) or workers <= 0:
-        raise ValueError(f"[{bench_name}] workers 必须为正整数: {workers}")
-    if time_limit is not None and (isinstance(time_limit, bool) or time_limit < 0):
-        raise ValueError(f"[{bench_name}] time_limit 不能为负数: {time_limit}")
-    if isinstance(stop_on_bugs, bool) or stop_on_bugs < 0:
-        raise ValueError(f"[{bench_name}] stop_on_bugs 不能为负数: {stop_on_bugs}")
+    if not is_valid_positive_u64(budget):
+        raise ValueError(f"[{bench_name}] budget 必须为 u64 正整数 [1, {U64_MAX}]: {budget}")
+    if not is_valid_positive_u64(workers):
+        raise ValueError(f"[{bench_name}] workers 必须为 u64 正整数 [1, {U64_MAX}]: {workers}")
+    if time_limit is not None and not is_valid_u64(time_limit):
+        raise ValueError(f"[{bench_name}] time_limit 必须为 u64 非负整数 [0, {U64_MAX}]: {time_limit}")
+    if not is_valid_u64(stop_on_bugs):
+        raise ValueError(f"[{bench_name}] stop_on_bugs 必须为 u64 非负整数 [0, {U64_MAX}]: {stop_on_bugs}")
     if not is_valid_program_timeout(b.get("program_timeout")):
-        raise ValueError(f"[{bench_name}] program_timeout 必须为正整数秒: {b.get('program_timeout')}")
+        raise ValueError(
+            f"[{bench_name}] program_timeout 必须为整数秒 [1, {PROGRAM_TIMEOUT_MAX_SECS}]: {b.get('program_timeout')}"
+        )
+    if cov_checkpoints is not None and any(not is_valid_positive_u64(cp) for cp in cov_checkpoints):
+        raise ValueError(f"[{bench_name}] cov_checkpoints 必须全为 u64 正整数 [1, {U64_MAX}]: {cov_checkpoints}")
     for pc in b.get("path_caches", []):
         if not pathlib.Path(pc).exists():
             raise FileNotFoundError(f"[{bench_name}] 缺少路径缓存: {pc}")

@@ -342,20 +342,14 @@ pub(crate) fn validate_riscv_prelude_instructions(seq: &[Vec<u8>]) -> Result<(),
 pub(crate) fn validate_riscv_prelude_with_state(
     sample: &Sample,
     seq: &[Vec<u8>],
-    xlen: usize,
+    _xlen: usize,
     replay: Option<&RiscvReplayConfig>,
+    parsed_mstatus: Option<u64>,
 ) -> Result<(), String> {
     validate_riscv_prelude_instructions(seq)?;
     let zifencei = replay.is_none_or(|p| p.zifencei);
     let paging_enabled = replay.is_none_or(|p| p.paging.is_some());
     let cur_priv = sample.pre_registers.get("cur_privilege").and_then(|v| super::sample::privilege(v).ok());
-    let mstatus = sample
-        .pre_registers
-        .get("mstatus")
-        .and_then(|v| {
-            super::sample::bits(&v["struct"]["bits"], xlen).ok().or_else(|| super::sample::bits(v, xlen).ok())
-        })
-        .unwrap_or(0);
     for insn in seq {
         let word = u32::from_le_bytes([insn[0], insn[1], insn[2], insn[3]]);
         if word == 0x0000_100f && !zifencei {
@@ -364,7 +358,20 @@ pub(crate) fn validate_riscv_prelude_with_state(
         if word == 0x1200_0073 {
             let priv_ok = match cur_priv {
                 Some(crate::isarch::isa::Privilege::Machine) => true,
-                Some(crate::isarch::isa::Privilege::Supervisor) => (mstatus & (1 << 20)) == 0,
+                Some(crate::isarch::isa::Privilege::Supervisor) => {
+                    let mstatus = match parsed_mstatus {
+                        Some(status) => status,
+                        None => {
+                            let raw = sample
+                                .pre_registers
+                                .get("mstatus")
+                                .ok_or_else(|| "检查 sfence.vma 前导 TVM 位时缺少 mstatus".to_owned())?;
+                            super::sample::csr_value(raw)
+                                .map_err(|e| format!("检查 sfence.vma 前导 TVM 位时解析 mstatus 失败：{e}"))?
+                        }
+                    };
+                    (mstatus & (1 << 20)) == 0
+                }
                 Some(crate::isarch::isa::Privilege::User) | None => false,
             };
             if !paging_enabled || !priv_ok {
@@ -1060,7 +1067,7 @@ impl<const XLEN: usize> crate::isarch::isa::FuzzIsa for RiscvIsa<XLEN> {
     }
 
     fn validate_prelude(&self, sample: &Sample, prelude: &[Vec<u8>]) -> Result<(), String> {
-        validate_riscv_prelude_with_state(sample, prelude, XLEN, self.replay.as_deref())
+        validate_riscv_prelude_with_state(sample, prelude, XLEN, self.replay.as_deref(), None)
     }
 
     #[cfg(feature = "fuzz-drvfuzz")]
@@ -1153,5 +1160,56 @@ mod tests {
         assert!(isa.is_drvfuzz_non_canonical_addr(&sv48_sample, 0x0000_8000_0000_0000));
         assert!(!isa.is_drvfuzz_non_canonical_addr(&sv57_sample, 0x0000_8000_0000_0000));
         assert!(isa.is_drvfuzz_non_canonical_addr(&sv57_sample, 0x0100_0000_0000_0000));
+    }
+}
+
+#[cfg(test)]
+mod prelude_tvm_tests {
+    use super::*;
+    use crate::isarch::isa::FuzzIsa;
+    use serde_json::json;
+
+    fn supervisor_sample(mstatus: Option<Value>) -> Sample {
+        let mut pre = serde_json::Map::new();
+        pre.insert("cur_privilege".into(), json!({"enum": "Supervisor"}));
+        if let Some(val) = mstatus {
+            pre.insert("mstatus".into(), val);
+        }
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "sample_id": 1,
+            "mode": "merge",
+            "path_signature": 1,
+            "class_id": 0,
+            "truncated": false,
+            "pre_registers": pre,
+            "post_registers": {},
+            "isa_state": {},
+            "pre_memory": [],
+            "post_memory": [],
+            "result": {"unit": true},
+            "ret_val": "()"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rv64_rejects_sfence_vma_prelude_with_32bit_tvm_or_missing_mstatus() {
+        let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
+        let sfence_vma = vec![0x1200_0073u32.to_le_bytes().to_vec()];
+
+        // RV64 下提供 32 位且 TVM=1（bit 20）的 mstatus，必须被拒收而非因宽度不等于 64 视为 0 放行。
+        let tvm_32bit = supervisor_sample(Some(json!({"struct": {"bits": {"bits": format!("{:032b}", 1u32 << 20)}}})));
+        assert!(isa.validate_prelude(&tvm_32bit, &sfence_vma).is_err());
+
+        // 缺少或不可解析的 mstatus 在需要检查 TVM 时必须返回错误。
+        let missing = supervisor_sample(None);
+        assert!(isa.validate_prelude(&missing, &sfence_vma).is_err());
+        let malformed = supervisor_sample(Some(json!({"bits": "not-bits"})));
+        assert!(isa.validate_prelude(&malformed, &sfence_vma).is_err());
+
+        // 32 位且 TVM=0 时应合法放行。
+        let clear_32bit = supervisor_sample(Some(json!({"struct": {"bits": {"bits": format!("{:032b}", 0u32)}}})));
+        assert!(isa.validate_prelude(&clear_32bit, &sfence_vma).is_ok());
     }
 }
