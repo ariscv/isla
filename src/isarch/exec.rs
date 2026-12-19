@@ -1495,7 +1495,8 @@ pub fn solve_state_main<'ir, B: BV>(
             );
         }
         combined_pairs.sort_by(|(a, _), (b, _)| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
-        let (paths, facts): (Vec<_>, Vec<_>) = combined_pairs.into_iter().unzip();
+        let (mut paths, facts): (Vec<_>, Vec<_>) = combined_pairs.into_iter().unzip();
+        super::path_cache::adapt_paths_to_target(&mut paths, shared_state, target);
         let mut master = first_loaded.expect("多子句缓存至少包含两项");
         master.path_signatures = paths.iter().map(|p| p.signature).collect();
         master.facts = facts;
@@ -1858,6 +1859,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         );
         super::path_cache::restore_target(&loaded.manifest, target);
         let mut summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
+        super::path_cache::adapt_paths_to_target(&mut loaded.paths, shared_state, target);
         for path in &loaded.paths {
             summary.path_count.add_path(path.records.iter());
         }
