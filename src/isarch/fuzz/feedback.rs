@@ -672,6 +672,38 @@ impl PerfMetrics {
             }
         }
 
+        self.record_cycle_delta_inner(counters, path_key, &mut strict_novel, &mut gain);
+
+        (strict_novel, gain)
+    }
+
+    /// 零 RTL 插桩被动总周期偏差 `Δcycle` 反馈（仅追踪同路径执行周期跃升档位，不解析白盒 RTL `[PERF]` 计数器）。
+    pub fn record_cycle_delta(
+        &mut self,
+        counters: &BTreeMap<String, u64>,
+        path_key: Option<(&str, u64)>,
+    ) -> ([usize; CORE_SUBSPACE_COUNT], [f64; CORE_SUBSPACE_COUNT]) {
+        for (name, value) in counters {
+            let total = self.counters.entry(name.clone()).or_default();
+            *total = total.saturating_add(*value);
+        }
+        let mut strict_novel = [0usize; CORE_SUBSPACE_COUNT];
+        let mut gain = [0.0f64; CORE_SUBSPACE_COUNT];
+        if counters.is_empty() {
+            return (strict_novel, gain);
+        }
+        self.total_observations += 1;
+        self.record_cycle_delta_inner(counters, path_key, &mut strict_novel, &mut gain);
+        (strict_novel, gain)
+    }
+
+    fn record_cycle_delta_inner(
+        &mut self,
+        counters: &BTreeMap<String, u64>,
+        path_key: Option<(&str, u64)>,
+        strict_novel: &mut [usize; CORE_SUBSPACE_COUNT],
+        gain: &mut [f64; CORE_SUBSPACE_COUNT],
+    ) {
         if let (Some((clause_id, path_sig)), Some(cycles)) = (path_key, extract_execution_cycles(counters)) {
             let key = (clause_id.to_owned(), path_sig);
             match self.path_cycles.get_mut(&key) {
@@ -696,8 +728,6 @@ impl PerfMetrics {
                 }
             }
         }
-
-        (strict_novel, gain)
     }
 }
 
@@ -1000,9 +1030,8 @@ impl FeedbackState {
         }
 
         if self.mode == FeedbackMode::FcovData {
-            // Zero-RTL-instrumentation Full default: fcov_isa + concrete data/state diversity.
+            // Zero-RTL-instrumentation Full default: fcov_isa + concrete data/state diversity + passive Δcycle.
             let _ = record_scalar(&mut self.verilator, points);
-            let _ = record_scalar(&mut self.dut_perf, perf);
             let pre_weights = self.dim_weights();
             let (fcov_strict, fcov_gain) = match (self.fcov_isa.as_mut(), model) {
                 (Some(fcov), Some(feat)) => fcov.record_feature(feat),
@@ -1012,19 +1041,25 @@ impl FeedbackState {
                 (Some(dd), Some(obs)) => dd.record_observation(obs),
                 _ => ([0; CORE_SUBSPACE_COUNT], [0.0; CORE_SUBSPACE_COUNT]),
             };
+            let resolved_path_key = path_key.or_else(|| model.map(|m| m.identity.path_key()));
+            let (cycle_strict, cycle_gain) = match (self.dut_perf.as_mut(), perf) {
+                (Some(dut_perf), Some(counters)) => dut_perf.record_cycle_delta(counters, resolved_path_key),
+                _ => ([0; CORE_SUBSPACE_COUNT], [0.0; CORE_SUBSPACE_COUNT]),
+            };
             let mut strict_subspace_novelty = [0usize; CORE_SUBSPACE_COUNT];
             let mut vector_gain = [0.0f64; CORE_SUBSPACE_COUNT];
             for d in 0..CORE_SUBSPACE_COUNT {
-                strict_subspace_novelty[d] = fcov_strict[d] + data_strict[d];
-                vector_gain[d] = fcov_gain[d] + data_gain[d];
+                strict_subspace_novelty[d] = fcov_strict[d] + data_strict[d] + cycle_strict[d];
+                vector_gain[d] = fcov_gain[d] + data_gain[d] + cycle_gain[d];
                 self.global_dim_discoveries[d] =
                     self.global_dim_discoveries[d].saturating_add(strict_subspace_novelty[d] as u64);
             }
             let weighted_energy: f64 = pre_weights.iter().zip(&vector_gain).map(|(w, g)| w * g).sum();
             let fcov_novelty: usize = fcov_strict.iter().sum();
             let data_novelty: usize = data_strict.iter().sum();
+            let cycle_novelty: usize = cycle_strict.iter().sum();
             return FeedbackOutcome {
-                admission_novelty: model_novelty.max(fcov_novelty) + data_novelty,
+                admission_novelty: model_novelty.max(fcov_novelty) + data_novelty + cycle_novelty,
                 strict_subspace_novelty,
                 vector_gain,
                 weighted_energy,
@@ -1120,16 +1155,18 @@ impl FeedbackState {
                         .map(|(&name, &v)| (name.to_owned(), json!(v)))
                         .collect(),
                 );
-                obj.insert(
-                    "fcov_isa".into(),
-                    json!({
-                        "mode": if self.mode == FeedbackMode::FcovData { "fcov_data" } else { "fcov_isa" },
-                        "unique_signatures": fcov.seen_signatures.len(),
-                        "unique_obligations": fcov.seen_obligations.len(),
-                        "total_observations": fcov.total_observations,
-                        "semantic_subspace_discoveries": semantic_subspaces,
-                    }),
-                );
+                let mut fcov_val = json!({
+                    "mode": if self.mode == FeedbackMode::FcovData { "fcov_data" } else { "fcov_isa" },
+                    "unique_signatures": fcov.seen_signatures.len(),
+                    "unique_obligations": fcov.seen_obligations.len(),
+                    "total_observations": fcov.total_observations,
+                    "semantic_subspace_discoveries": semantic_subspaces,
+                });
+                if self.mode == FeedbackMode::FcovData {
+                    fcov_val["stall_tiers_discovered"] =
+                        json!(self.dut_perf.as_ref().map_or(0, |p| p.stall_tiers_discovered));
+                }
+                obj.insert("fcov_isa".into(), fcov_val);
             }
         }
         if let Some(dd) = &self.data_diversity {

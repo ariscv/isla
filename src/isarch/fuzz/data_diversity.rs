@@ -8,7 +8,7 @@
 
 use super::feedback::{UarchSubspace, CORE_SUBSPACE_COUNT};
 use isla_lib::executor::samples::{Sample, Terminal};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,6 +173,22 @@ pub struct RegDataObs {
     pub transition_code: u64,
 }
 
+mod hex_u128 {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("{value:032x}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        let hex = String::deserialize(deserializer)?;
+        if hex.len() != 32 {
+            return Err(serde::de::Error::custom(format!("expected 32-char hex u128, got len {}", hex.len())));
+        }
+        u128::from_str_radix(&hex, 16).map_err(serde::de::Error::custom)
+    }
+}
+
 /// 可序列化的执行后具体数据与状态迁移观测（可随紧凑日志持久化重放）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataObservation {
@@ -182,6 +198,7 @@ pub struct DataObservation {
     pub reg_writes: Vec<RegDataObs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_write_fingerprint: Option<u64>,
+    #[serde(with = "hex_u128")]
     pub state_transition_fingerprint: u128,
 }
 
@@ -616,5 +633,15 @@ mod tests {
         let (strict3, gain3) = tracker.record_observation(&obs3);
         assert_eq!(strict3[UarchSubspace::LsuMemQueue as usize], 2);
         assert_eq!(gain3[UarchSubspace::LsuMemQueue as usize], 1.75);
+    }
+
+    #[test]
+    fn data_observation_u128_fingerprint_roundtrips_losslessly_through_serde_json_value() {
+        let mut obs = DataObservation::from_sample(&sample_with_regs(3, 5));
+        obs.state_transition_fingerprint = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        let val = serde_json::to_value(&obs).expect("serde_json::to_value must succeed for u128 hex");
+        assert_eq!(val["state_transition_fingerprint"], json!("0123456789abcdeffedcba9876543210"));
+        let decoded: DataObservation = serde_json::from_value(val).expect("serde_json::from_value must succeed");
+        assert_eq!(decoded, obs);
     }
 }

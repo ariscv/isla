@@ -496,9 +496,12 @@ impl<'a> CampaignOutput<'a> {
         let simfuzz_active = false;
         let path_jump_active = options.effective_path_jump_mode().is_enabled();
         let dut_perf_ready = self.selection.enabled("dut_native_perf") && !perf.is_empty();
+        let data_div_ready =
+            self.selection.enabled("data_diversity") && (input.judged.is_some() || input.hardware_only);
         let can_admit = regression
             || (!known
                 && (model.is_some()
+                    || data_div_ready
                     || points.is_some()
                     || dut_perf_ready
                     || finding_reward
@@ -583,7 +586,9 @@ impl<'a> CampaignOutput<'a> {
                 .map(ClassIdentity::path_key)
                 .or_else(|| model.as_ref().map(|m| m.identity.path_key()));
             let sample_for_obs = certified_sample.as_ref().map(|(s, _)| s).unwrap_or(&input.sample);
-            let data_obs = (effective && state.feedback.data_diversity.is_some())
+            let finding_ok =
+                finding.as_ref().is_none_or(|finding| finding["filtered"] != true && finding["duplicate"] != true);
+            let data_obs = (effective && finding_ok && state.feedback.data_diversity.is_some())
                 .then(|| DataObservation::from_sample(sample_for_obs));
             let outcome = state.feedback.record_observation_with_data(
                 model.as_ref(),
@@ -648,14 +653,16 @@ impl<'a> CampaignOutput<'a> {
                 state.hits[class] += usize::from(effective);
                 if effective {
                     state.record_class_vector_gain(class, &outcome.vector_gain, new_bug);
-                    let sample_prior =
-                        SemanticPriorClass::classify_sample(sample_for_obs, model.as_ref(), self.replay_isa);
-                    if let Some(slot) = state.class_priors.get_mut(class) {
-                        *slot = slot.combine(sample_prior);
+                    if state.prior_tracker.is_enabled() {
+                        let sample_prior =
+                            SemanticPriorClass::classify_sample(sample_for_obs, model.as_ref(), self.replay_isa);
+                        if let Some(slot) = state.class_priors.get_mut(class) {
+                            *slot = slot.combine(sample_prior);
+                        }
+                        let marginal_gain = if new_bug { 3.0 } else { 0.0 } + if new_coverage != 0 { 1.0 } else { 0.0 };
+                        let cat = state.class_priors.get(class).copied().unwrap_or_default();
+                        state.prior_tracker.record(cat, marginal_gain);
                     }
-                    let marginal_gain = if new_bug { 3.0 } else { 0.0 } + if new_coverage != 0 { 1.0 } else { 0.0 };
-                    let cat = state.class_priors.get(class).copied().unwrap_or_default();
-                    state.prior_tracker.record(cat, marginal_gain);
                 }
                 if effective
                     && state.weighted.is_none()

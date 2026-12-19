@@ -1296,7 +1296,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         &directory,
         &parents,
         &classes,
-        FeedbackState::new(&options.feedback),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
         &options.feedback,
         (None, false),
         Instant::now(),
@@ -1449,7 +1449,7 @@ fn check_stub_campaign(stop_on_round: bool) {
         &directory,
         samples,
         &classes,
-        FeedbackState::new(&options.feedback),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
         &options.feedback,
         session.campaign_history(),
         Instant::now(),
@@ -1540,7 +1540,13 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
     let feature = Feature::example("0", "cause:2");
     let classes = [feature.identity.clone()];
     let directory = Directory { classes: BTreeMap::from([(classes[0].clone(), (0, 0))]), entries: BTreeMap::new() };
-    let modes = [FeedbackMode::Scalar, FeedbackMode::VectorUarch, FeedbackMode::FcovIsa];
+    let modes = [
+        FeedbackMode::Scalar,
+        FeedbackMode::VectorUarch,
+        FeedbackMode::FcovIsa,
+        FeedbackMode::DataDiversity,
+        FeedbackMode::FcovData,
+    ];
     let mut expected = modes.map(|mode| FeedbackState::with_mode(&selection, mode));
     let name = |id| {
         format!(
@@ -1641,8 +1647,24 @@ fn compact_journal_imports_legacy_rows_and_replays_all_feedback_modes() {
                     "total_observations":32,"semantic_subspace_discoveries":dims(0,2,1)
                 })
             }
-            FeedbackMode::DataDiversity | FeedbackMode::FcovData => {
-                unreachable!("compact legacy journal replay tests scalar/vector_uarch/fcov_isa")
+            FeedbackMode::DataDiversity => {
+                snapshot["data_diversity"] = json!({
+                    "unique_state_fingerprints":0,"unique_boundary_buckets":0,"unique_reg_transitions":0,
+                    "unique_mem_fingerprints":0,"tracked_reg_bitmaps":0,"total_observations":0,
+                    "subspace_discoveries":dims(0,0,0)
+                })
+            }
+            FeedbackMode::FcovData => {
+                snapshot["fcov_isa"] = json!({
+                    "mode":"fcov_data","unique_signatures":1,"unique_obligations":2,
+                    "total_observations":32,"semantic_subspace_discoveries":dims(0,2,1),
+                    "stall_tiers_discovered":2
+                });
+                snapshot["data_diversity"] = json!({
+                    "unique_state_fingerprints":0,"unique_boundary_buckets":0,"unique_reg_transitions":0,
+                    "unique_mem_fingerprints":0,"tracked_reg_bitmaps":0,"total_observations":0,
+                    "subspace_discoveries":dims(0,0,0)
+                });
             }
         }
         snapshot
@@ -1859,7 +1881,7 @@ fn record_feedback_cases(
         &directory,
         std::slice::from_ref(parent),
         &classes,
-        FeedbackState::new(&options.feedback),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
         &options.feedback,
         (None, false),
         Instant::now(),
@@ -1981,7 +2003,7 @@ fn 硬件专用样本只奖励父条目且不写入模型认证账本() {
         &directory,
         std::slice::from_ref(&parent),
         &classes,
-        FeedbackState::new(&options.feedback),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
         &options.feedback,
         (None, false),
         Instant::now(),
@@ -3110,7 +3132,7 @@ fn 活前导只累计自身有效反馈并记录重复执行增量() {
             &directory,
             &[parent.clone(), child.clone()],
             std::slice::from_ref(&identity),
-            FeedbackState::new(&options.feedback),
+            FeedbackState::with_mode(&options.feedback, options.feedback_mode),
             &options.feedback,
             (Some(source), resume),
             Instant::now(),
@@ -3275,4 +3297,73 @@ fn leave_one_out_feedback_and_prior_cli_combinations_parse_cleanly() {
     let mut bad_prior = base.to_vec();
     bad_prior.extend(["--fuzz-prior-table", "maybe"]);
     assert!(Options::parse(&opts.parse(bad_prior).unwrap()).is_err());
+}
+
+#[test]
+fn campaign_output_admits_novel_sample_under_data_diversity_only_mode_and_replays_journal() {
+    use super::super::feedback::FeedbackMode;
+
+    let root = std::env::temp_dir().join(format!("data-div-admit-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+
+    let mut parent = super::super::tests::example_sample();
+    parent.sample_id = 0;
+    parent.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 3u64)}));
+    parent.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 5u64)}));
+
+    // Distinct concrete operand/writeback boundary values within the EXACT SAME class as parent.
+    let mut child = parent.clone();
+    child.sample_id = 1;
+    child.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x7fff_ffff_ffff_ffffu64)}));
+    child.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 1u64 << 63)}));
+
+    let mut options = test_options(&root);
+    options.feedback = "data_diversity".parse().unwrap();
+    options.feedback_mode = FeedbackMode::DataDiversity;
+
+    // Without model_semantic / dut_native_perf / verilator_cov / path_jump_active,
+    // DataDiversity-only mode must still set can_admit=true and admit child to corpus.jsonl!
+    let state = record_feedback_cases(&options, &parent, vec![(child.clone(), None)], |_| {});
+    assert_eq!(state.admitted, 1);
+    assert_eq!(state.entries[0].len(), 2);
+    let expected_snapshot = state.feedback.snapshot();
+    assert_eq!(expected_snapshot["data_diversity"]["unique_state_fingerprints"], 2);
+    assert_eq!(expected_snapshot["data_diversity"]["total_observations"], 2);
+
+    // Verify journal committed data_obs with 32-char lowercase hex u128 fingerprint.
+    let admitted = lines(&root.join("corpus-added.jsonl"));
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0]["sample_id"], 1);
+    let journal = lines(&root.join("feedback-state.jsonl"));
+    let data_obs_row = journal.iter().find(|row| row.get("data_obs").is_some()).expect("journal must record data_obs");
+    let fp_hex = data_obs_row["data_obs"]["state_transition_fingerprint"]
+        .as_str()
+        .expect("state_transition_fingerprint must serialize as hex string");
+    assert_eq!(fp_hex.len(), 32);
+
+    // SHA-256 recover_history + CampaignOutput::open(..., true) resume must reproduce exact snapshot.
+    recover_history(&root);
+    let identity: ClassIdentity = serde_json::from_value(admitted[0]["identity"].clone()).unwrap();
+    let directory = Directory {
+        classes: BTreeMap::from([(identity.clone(), (0, parent.sample_id))]),
+        entries: BTreeMap::from([(parent.sample_id, identity.clone()), (child.sample_id, identity.clone())]),
+    };
+    let (writer, resumed, last) = CampaignOutput::open(
+        &options,
+        None,
+        &directory,
+        std::slice::from_ref(&parent),
+        std::slice::from_ref(&identity),
+        FeedbackState::with_mode(&options.feedback, options.feedback_mode),
+        &options.feedback,
+        (Some(&root), true),
+        Instant::now(),
+        false,
+    );
+    assert_eq!(last, Some(1));
+    assert_eq!(resumed.feedback.snapshot(), expected_snapshot);
+    drop(writer);
+
+    std::fs::remove_dir_all(root).unwrap();
 }

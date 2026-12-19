@@ -730,3 +730,51 @@ fn data_diversity_breaks_fcov_isa_self_referential_loop_within_same_class() {
     assert_eq!(snap["fcov_isa"]["unique_signatures"], 1);
     assert_eq!(snap["data_diversity"]["unique_state_fingerprints"], 3);
 }
+
+#[test]
+fn fcov_data_mode_awards_cycle_delta_stall_novelty_without_verilator_cov() {
+    use super::super::data_diversity::DataObservation;
+
+    let sel: FeedbackSelection = "model_semantic,data_diversity,dut_native_perf".parse().unwrap();
+    let mut state = FeedbackState::with_mode(&sel, FeedbackMode::FcovData);
+    assert!(state.verilator.is_none());
+    assert!(state.dut_perf.is_some());
+
+    let id = ClassIdentity {
+        scenario_config_id: "scen".into(),
+        clause_id: "zDIV".into(),
+        path_signature: 77,
+        guard_vector: "10".into(),
+    };
+    let feat = Feature { identity: id, buckets: ["pre.x1:positive".into()].into_iter().collect(), potential: 8 };
+    let mut s = sample(0, 0, &[], None);
+    s.clause_id = "zDIV".into();
+    s.path_signature = 77;
+    s.pre_registers = BTreeMap::from([("x1".into(), bits(3, 64))]);
+    s.post_registers = BTreeMap::from([("x2".into(), bits(5, 64))]);
+    let d_obs = DataObservation::from_sample(&s);
+
+    // Observation 1: establishes baseline cycles=100 (no Δcycle stall yet), saturates fcov_isa & data_diversity.
+    // Also includes an RTL [PERF] hazard counter which FcovData must NOT score (zero-RTL-instrumentation).
+    let perf_base =
+        BTreeMap::from([("hardware_cycles".into(), 100), ("ctrlBlock.dispatch.LoadVioReplayStall".into(), 4)]);
+    let o1 = state.record_observation_with_data(Some(&feat), Some(&d_obs), None, None, Some(&perf_base));
+    assert_eq!(o1.strict_subspace_novelty[UarchSubspace::RenameDispatchRob as usize], 1); // guard obligation only
+    assert_eq!(state.snapshot()["fcov_isa"]["stall_tiers_discovered"], 0);
+
+    // Observation 2: identical feature & data_obs (0 fcov + 0 data novelty), but cycles jump 100 -> 140
+    // (excess = (140 - 100) / 8 = 5 => stall_tier = 2). Must award exact Δcycle novelty=1, gain=0.75 on RenameDispatchRob!
+    let perf_stalled =
+        BTreeMap::from([("hardware_cycles".into(), 140), ("ctrlBlock.dispatch.LoadVioReplayStall".into(), 16)]);
+    let o2 = state.record_observation_with_data(Some(&feat), Some(&d_obs), None, None, Some(&perf_stalled));
+    assert_eq!(o2.admission_novelty, 1);
+    assert_eq!(o2.strict_subspace_novelty[UarchSubspace::RenameDispatchRob as usize], 1);
+    assert_eq!(o2.vector_gain[UarchSubspace::RenameDispatchRob as usize], 0.75);
+    assert_eq!(o2.weighted_energy, 0.75 / (1.0 + 1.0_f64.sqrt()));
+    assert_eq!(state.snapshot()["fcov_isa"]["stall_tiers_discovered"], 1);
+
+    // Observation 3: duplicate stall tier yields exact 0 novelty and 0.0 energy.
+    let o3 = state.record_observation_with_data(Some(&feat), Some(&d_obs), None, None, Some(&perf_stalled));
+    assert_eq!(o3.admission_novelty, 0);
+    assert_eq!(o3.weighted_energy, 0.0);
+}
