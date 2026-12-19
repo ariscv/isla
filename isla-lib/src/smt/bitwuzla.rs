@@ -65,6 +65,8 @@ impl Drop for Session {
             // 删除管理器会一并释放所有导出的项和排序。
             bitwuzla_term_manager_delete(self.tm);
         }
+        #[cfg(test)]
+        memory_reclaim::record_reclaim_event("session");
     }
 }
 
@@ -95,11 +97,11 @@ pub(super) struct Incremental<'ctx> {
 }
 
 // 在查询会话之前声明，保证提前返回时也先汇合线程并释放未缓存的会话，再收缩宿主堆。
-struct TrimAfterSessions(crate::config::PathMergeMemoryConfig);
+struct TrimAfterSessions(crate::config::PathMergeMemoryConfig, &'static str);
 
 impl Drop for TrimAfterSessions {
     fn drop(&mut self) {
-        memory_reclaim::trim_process_heap(self.0, memory_reclaim::estimated_bytes());
+        memory_reclaim::trim_process_heap(self.0, memory_reclaim::estimated_bytes(), self.1);
     }
 }
 
@@ -245,7 +247,7 @@ pub(super) unsafe fn compete<'ctx, T>(
     use crate::executor::program_control;
     let start = Instant::now();
     let memory = query.ctx.config.solver_options.memory;
-    let _trim = TrimAfterSessions(memory);
+    let _trim = TrimAfterSessions(memory, "bitwuzla::compete");
     let cancel = Arc::new(AtomicBool::new(false));
     let interrupt = Interrupt { until: Some(until), cancel: Some(cancel.clone()) };
     let z3 = query.ctx.z3_ctx;

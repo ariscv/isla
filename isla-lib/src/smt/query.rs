@@ -3681,6 +3681,44 @@ pub(super) mod tests {
 
     #[cfg(has_bitwuzla)]
     #[test]
+    fn bitwuzla_compete_releases_uncached_session_before_trim() {
+        if !crate::run_in_test_process(concat!(
+            module_path!(),
+            "::bitwuzla_compete_releases_uncached_session_before_trim"
+        )) {
+            return;
+        }
+        configure_solver(Tactic::Default, Z3Backend::Bitwuzla);
+        let ctx = Context::new(Config::new());
+        for probe in [None, Some(())] {
+            let mut cache = None;
+            let query = unsafe { QuerySolver::lowered(&ctx, 0, Z3Backend::Bitwuzla, None) };
+            *memory_reclaim::TEST_RECLAIM_EVENTS.lock().unwrap() = Some(Vec::new());
+            let answer = unsafe {
+                Z3_solver_assert(ctx.z3_ctx, query.z3_solver, Z3_mk_false(ctx.z3_ctx));
+                bitwuzla::compete(
+                    query.lowering.as_ref().unwrap(),
+                    &mut cache,
+                    &[],
+                    query.z3_solver,
+                    Instant::now() + Duration::from_secs(30),
+                    SourceLoc::unknown(),
+                    |_, _| Ok(probe),
+                )
+                .unwrap()
+            };
+            assert!(matches!(
+                (probe, answer),
+                (None, bitwuzla::Outcome::Exact(Z3_L_FALSE)) | (Some(()), bitwuzla::Outcome::Probe(()))
+            ));
+            assert!(cache.is_none());
+            let events = memory_reclaim::TEST_RECLAIM_EVENTS.lock().unwrap().take().unwrap();
+            assert_eq!(events, ["session", "bitwuzla::compete"]);
+        }
+    }
+
+    #[cfg(has_bitwuzla)]
+    #[test]
     fn bitwuzla_compete_skips_only_whole_replay_under_pressure() {
         if !crate::run_in_test_process(concat!(
             module_path!(),

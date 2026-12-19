@@ -18,7 +18,7 @@ pub(in crate::smt) unsafe fn refute_grid<'ctx>(
     permit: QueryPermit<'static>,
 ) -> Outcome<'ctx> {
     assert!(!cells.is_empty());
-    let _trim = TrimAfterSessions(ctx.config.solver_options.memory);
+    let _trim = TrimAfterSessions(ctx.config.solver_options.memory, "bitwuzla::refute_grid");
     let checks = program_control::checks_enabled();
     let cancel = Arc::new(AtomicBool::new(false));
     let stopped = || exact_done() || sat::interrupted(Some(until)) || cancel.load(Ordering::Acquire);
@@ -143,6 +143,7 @@ fn grid_stops_translation_when_exact_wins() {
             done.store(true, Ordering::Release);
         })));
     })));
+    *memory_reclaim::TEST_RECLAIM_EVENTS.lock().unwrap() = Some(Vec::new());
     let result = unsafe {
         refute_grid(
             &ctx,
@@ -156,6 +157,29 @@ fn grid_stops_translation_when_exact_wins() {
     assert!(matches!(result, Outcome::Unknown));
     assert_eq!(TEST_ASSERTIONS.get().1, 0);
     assert_eq!(HEAVY_QUERIES.active(), 0);
+    let events = memory_reclaim::TEST_RECLAIM_EVENTS.lock().unwrap().take().unwrap();
+    assert_eq!(events, ["session", "session", "session", "bitwuzla::refute_grid"]);
+}
+
+#[test]
+fn grid_releases_unsat_session_before_trim() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::grid_releases_unsat_session_before_trim")) {
+        return;
+    }
+    let ctx = Context::new(crate::smt::Config::new());
+    *memory_reclaim::TEST_RECLAIM_EVENTS.lock().unwrap() = Some(Vec::new());
+    let result = unsafe {
+        refute_grid(
+            &ctx,
+            &[Ast::mk_bool(&ctx, false)],
+            Instant::now() + Duration::from_secs(20),
+            SourceLoc::unknown(),
+            HEAVY_QUERIES.try_acquire().unwrap(),
+        )
+    };
+    assert!(matches!(result, Outcome::Unsat));
+    let events = memory_reclaim::TEST_RECLAIM_EVENTS.lock().unwrap().take().unwrap();
+    assert_eq!(events, ["session", "bitwuzla::refute_grid"]);
 }
 
 #[test]

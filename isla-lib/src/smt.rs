@@ -1629,7 +1629,7 @@ impl Drop for Context {
         self.small_simplifications.get_mut().clear(self.z3_ctx);
         self.lowered_terms.get_mut().clear(self.z3_ctx);
         unsafe { Z3_del_context(self.z3_ctx) }
-        memory_reclaim::trim_process_heap(self.config.solver_options.memory, native_bytes);
+        memory_reclaim::trim_process_heap(self.config.solver_options.memory, native_bytes, "smt::Context::drop");
         #[cfg(test)]
         TEST_CONTEXT_LIFETIMES.set((TEST_CONTEXT_LIFETIMES.get().0, TEST_CONTEXT_LIFETIMES.get().1 + 1));
     }

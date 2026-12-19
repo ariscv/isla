@@ -292,6 +292,7 @@ mod tests {
                 now + Duration::from_secs(seconds),
                 mb * 1024u64 * 1024,
                 Default::default(),
+                "managed::默认堆归还阈值与间隔",
             )
         };
         assert!(!trim(8191, 0));
