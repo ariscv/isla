@@ -544,6 +544,9 @@ unsafe fn bitvector_range_with(
             continue;
         }
         let Some((app, kind)) = rewrite::application(z3, ast) else {
+            if matches!(mode, RangeMode::Capacity) {
+                return None;
+            }
             bounds.insert(ast, Some(full));
             continue;
         };
@@ -574,6 +577,11 @@ unsafe fn bitvector_range_with(
             decl_kind::BAND | decl_kind::CONCAT | decl_kind::BADD | decl_kind::BSUB => 0..arity,
             decl_kind::BMUL | decl_kind::BSHL => 0..arity,
             _ => {
+                // 自由变量可以取遍本身的位宽。未知运算的全域只是占位，
+                // 不能经零扩展变成看似可用的载荷容量。
+                if matches!(mode, RangeMode::Capacity) && !(arity == 0 && kind == decl_kind::UNINTERPRETED) {
+                    return None;
+                }
                 bounds.insert(ast, Some(full));
                 continue;
             }
@@ -634,18 +642,15 @@ unsafe fn bitvector_range_with(
                         .clone()
                         .map(operand)
                         .try_fold(0u128, |upper, value| upper.checked_add(value?.unsigned_upper))
-                        .filter(|&upper| upper <= mask)
-                        .unwrap_or(mask);
-                    let unsigned = from_upper(upper);
+                        .filter(|&upper| upper <= mask);
                     let signed = args.map(operand).try_fold((0i128, 0i128), |(min, max), value| {
                         let value = value?;
                         Some((min.checked_add(value.min)?, max.checked_add(value.max)?))
                     });
-                    Some(
-                        signed
-                            .filter(|&(min, max)| min >= full.min && max <= full.max)
-                            .map_or(unsigned, |(min, max)| unsigned.intersect_signed(min, max, mask)),
-                    )
+                    match signed.filter(|&(min, max)| min >= full.min && max <= full.max) {
+                        Some((min, max)) => Some(from_upper(upper.unwrap_or(mask)).intersect_signed(min, max, mask)),
+                        None => upper.map(from_upper),
+                    }
                 }
                 decl_kind::BMUL => {
                     let (min, max) = args.map(operand).try_fold((1i128, 1i128), |(min, max), value| {
@@ -679,7 +684,11 @@ unsafe fn bitvector_range_with(
             }
         })();
         // 位向量越过本身的有符号边界时会回绕，未经证明不能沿用数学区间。
-        bounds.insert(ast, Some(range.unwrap_or(full)));
+        let range = match mode {
+            RangeMode::Structural => range.unwrap_or(full),
+            RangeMode::Capacity => range?,
+        };
+        bounds.insert(ast, Some(range));
     }
     bounds[&root]
 }
@@ -950,7 +959,8 @@ mod tests {
         }
         let small = Ite(Box::new(Var(guard)), Box::new(bits64(42, 8)), Box::new(bits64(43, 8)));
         let wrapped = Bvmul(Box::new(small), Box::new(bits64(3, 8)));
-        assert_eq!(solver.capacity_int_bounds(&wrapped), Some((-128, 127)));
+        assert_eq!(solver.capacity_int_bounds(&wrapped), None);
+        assert_eq!(solver.structural_int_bounds(&wrapped), Some((-128, 127)));
     }
 
     #[test]

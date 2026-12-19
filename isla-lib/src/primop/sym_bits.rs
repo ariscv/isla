@@ -346,13 +346,14 @@ fn candidate_width_cap(values: &[Term]) -> Option<(i128, u32)> {
 fn scoped_width_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Option<(i128, u32)> {
     let Exp::Var(sym) = len else { return cap_for(len, solver) };
     if let Some(range) = solver.known_signed_range(*sym).filter(|range| range.start() < range.end()) {
-        if let Some(cap) = width_cap(range.into_inner()) {
-            return Some(cap);
-        }
+        let cap = width_cap(range.into_inner());
         if solver.region_queries_deferred() {
-            if let Some(cap) = solver.bit_length_candidates(*sym).as_deref().and_then(candidate_width_cap) {
-                return Some(cap);
+            if let Some(values) = solver.scoped_bit_length_candidates(*sym, info, cap.is_some()) {
+                return candidate_width_cap(&values);
             }
+        }
+        if cap.is_some() {
+            return cap;
         }
     }
     if crate::executor::program_control::stopping() {
@@ -375,6 +376,17 @@ pub(super) fn output_width_cap<B: BV>(
     info: SourceLoc,
 ) -> Result<Option<u32>, ExecError> {
     let bounds = constant_length(len).map(|n| (n, n)).or_else(|| solver.capacity_int_bounds(len));
+    checked_width_cap(len, bounds, minimum, operation, solver, info)
+}
+
+fn checked_width_cap<B: BV>(
+    len: &Term,
+    bounds: Option<(i128, i128)>,
+    minimum: u32,
+    operation: &str,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Option<u32>, ExecError> {
     let cap = bounds.and_then(width_cap).or_else(|| scoped_width_cap(len, solver, info));
     let Some((min, cap)) = cap.filter(|_| !crate::executor::program_control::stopping()) else {
         return Ok(None);
@@ -405,7 +417,28 @@ pub(super) fn fill<B: BV>(
         return Ok(None);
     }
     let len = int_exp_128(len, solver, "位向量构造", info)?;
-    let Some(cap) = output_width_cap(&len, 0, "位向量构造", solver, info)? else { return Ok(None) };
+    let bounds = solver.capacity_int_bounds(&len).filter(|&range| width_cap(range).is_some());
+    let Some(cap) = checked_width_cap(&len, bounds, 0, "位向量构造", solver, info)? else { return Ok(None) };
+    if let Some((min, max)) = bounds {
+        if min == max {
+            let width = u32::try_from(min).unwrap();
+            if width <= B::MAX_WIDTH {
+                return Ok(Some(Val::Bits(if ones { B::ones(width) } else { B::zeros(width) })));
+            }
+            let data = if ones { Exp::Bvnot(Box::new(zero(width))) } else { zero(width) };
+            return Ok(Some(Val::Symbolic(solver.define_bitvector(data, info))));
+        }
+        // 区间已覆盖所有值臂。构造掩码也只需保留长度表达式，无须读取守卫。
+        return Ok(Some(solver.with_raw_operands(|solver| {
+            let len = match len {
+                Exp::Var(sym) => sym,
+                other => solver.define_const(other, info),
+            };
+            let data = if ones { low_mask(cap, Exp::Var(len)) } else { zero(cap) };
+            let data = solver.define_bitvector(data, info);
+            Val::SymBits { data, len, cap }
+        })));
+    }
     let data = if ones { low_mask(cap, len.clone()) } else { zero(cap) };
     Ok(Some(finish(data, len, cap, solver, info)?))
 }

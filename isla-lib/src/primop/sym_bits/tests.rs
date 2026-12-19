@@ -689,6 +689,22 @@ fn fill_uses_arm_length_bounds_without_selecting_a_width() -> Result<(), ExecErr
 }
 
 #[test]
+fn output_capacity_simplifies_unhandled_shift_before_sizing() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let input = solver.declare_bitvector(32, info);
+    let shifted = binary(Exp::Bvlshr, Exp::Var(input), bits64(30, 32));
+    let len = solver.define_const(Exp::ZeroExtend(96, Box::new(shifted)), info);
+    assert_eq!(output_width_cap(&Exp::Var(len), 0, "测试", &mut solver, info)?, Some(3));
+    let diff = binary(Exp::Bvsub, Exp::Var(input), Exp::Var(input));
+    let len = solver.define_const(Exp::ZeroExtend(96, Box::new(diff)), info);
+    assert_eq!(output_width_cap(&Exp::Var(len), 0, "测试", &mut solver, info)?, Some(1));
+    Ok(())
+}
+
+#[test]
 fn output_capacity_skips_guard_simplification() -> Result<(), ExecError> {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -709,9 +725,34 @@ fn output_capacity_skips_guard_simplification() -> Result<(), ExecError> {
     let before = crate::smt::AST_SIMPLIFY_CALLS.get();
     assert_eq!(output_width_cap(&Exp::Var(len), 0, "测试", &mut solver, info)?, Some(27));
     assert_eq!(crate::smt::AST_SIMPLIFY_CALLS.get() - before, 0);
+    for construct in [zeros, ones] {
+        let before = crate::smt::AST_SIMPLIFY_CALLS.get();
+        let filled = construct(Val::Symbolic(len), &mut solver, info)?;
+        assert_eq!(crate::smt::AST_SIMPLIFY_CALLS.get() - before, 0);
+        assert!(matches!(filled, Val::SymBits { cap: 27, len: result, .. } if result == len));
+    }
     assert_eq!(output_width_cap(&int(0), 0, "测试", &mut solver, info)?, Some(1));
     let wide = Exp::ZeroExtend(64, Box::new(Exp::Var(input)));
     assert_eq!(output_width_cap(&wide, 0, "测试", &mut solver, info)?, None);
+    Ok(())
+}
+
+#[test]
+fn fill_folds_singleton_capacity_to_fixed_bits() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let guard = solver.declare_const(Ty::Bool, info);
+    let choice = choose(Exp::Var(guard), int(2), int(9));
+    let base = binary(Exp::Bvmul, choice, int(0));
+    for width in [0, 5] {
+        let len = solver.define_const(binary(Exp::Bvadd, base.clone(), int(width)), info);
+        let before = crate::smt::AST_SIMPLIFY_CALLS.get();
+        assert_eq!(zeros(Val::Symbolic(len), &mut solver, info)?, Val::Bits(B64::zeros(width)));
+        assert_eq!(ones(Val::Symbolic(len), &mut solver, info)?, Val::Bits(B64::ones(width)));
+        assert_eq!(crate::smt::AST_SIMPLIFY_CALLS.get() - before, 0);
+    }
     Ok(())
 }
 
@@ -798,6 +839,36 @@ fn deferred_capacity_retries_after_interruption() {
         assert_eq!(Model::new(&solver).get_val(&filled).unwrap(), Val::Bits(B64::ones(width)));
         solver.rollback_transaction(tx);
     }
+}
+
+#[test]
+fn deferred_capacity_intersects_complete_definition_with_exclusions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let field = solver.declare_bitvector(2, info);
+    let shift = Exp::ZeroExtend(126, Box::new(Exp::Var(field)));
+    let len = solver.define_const(binary(Exp::Bvshl, int(1), shift), info);
+    solver.with_deferred_region_queries(|solver| {
+        let tx = solver.start_transaction();
+        for (excluded, expected) in [(8, Some(4)), (4, Some(2)), (2, None), (1, None)] {
+            solver.assert(binary(Exp::Neq, Exp::Var(len), int(excluded)));
+            assert_eq!(output_width_cap(&Exp::Var(len), 0, "测试", solver, info).unwrap(), expected);
+        }
+        solver.rollback_transaction(tx);
+        let tx = solver.start_transaction();
+        solver.set_operand_bound(len, info, vec![int(1), int(2)]);
+        assert_eq!(output_width_cap(&Exp::Var(len), 0, "测试", solver, info).unwrap(), Some(2));
+        solver.set_retry_bound(len, info, vec![int(2)]);
+        assert_eq!(output_width_cap(&Exp::Var(len), 0, "测试", solver, info).unwrap(), None);
+        solver.rollback_transaction(tx);
+        let tx = solver.start_transaction_with_guard(Some(binary(Exp::Neq, Exp::Var(len), int(8))));
+        solver.assert(binary(Exp::Bvsle, Exp::Var(len), int(8)));
+        assert_eq!(output_width_cap(&Exp::Var(len), 0, "测试", solver, info).unwrap(), Some(4));
+        solver.rollback_transaction(tx);
+        assert_eq!(output_width_cap(&Exp::Var(len), 0, "测试", solver, info).unwrap(), Some(8));
+    });
 }
 
 #[test]

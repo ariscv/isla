@@ -4403,6 +4403,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.with_def_attrs(self.def_attrs.sail_bitvector(), |solver| solver.define_const(exp, info))
     }
 
+    /// 与历史定义一样冻结原始操作数，首次读取新定义时再整体化简。
+    pub(crate) fn with_raw_operands<T>(&mut self, define: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.replay_mode;
+        if previous == ReplayMode::None {
+            self.replay_mode = ReplayMode::History;
+        }
+        let result = define(self);
+        self.replay_mode = previous;
+        result
+    }
+
     fn tracks_declarations(&self) -> bool {
         !self.savepoints.is_empty() || self.replay_assertions.is_some() || self.arm_entry_z3.replaying
     }
