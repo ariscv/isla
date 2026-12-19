@@ -609,6 +609,7 @@ with tarfile.open(p,'w:gz') as a:
     let settings = HostSettings { observer, max_cycles: 100_000, timeout: 120 };
     let built = BuiltArtifact {
         elf,
+        elf_sha256: String::new(),
         symbols: BTreeMap::from([
             ("payload_ins".into(), 80),
             ("good_trap_ins".into(), 100),

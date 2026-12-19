@@ -69,6 +69,7 @@ pub struct PreparedCase {
 #[derive(Debug, Serialize)]
 pub struct BuiltArtifact {
     pub elf: PathBuf,
+    pub elf_sha256: String,
     pub symbols: BTreeMap<String, u64>,
     pub build_command: Vec<String>,
 }
@@ -139,10 +140,8 @@ pub(in crate::isarch::fuzz) fn build_elf(
     std::fs::write(&assembly, &prepared.assembly).map_err(|error| error.to_string())?;
     std::fs::write(&linker, &prepared.linker).map_err(|error| error.to_string())?;
     let mut log = String::new();
-    let (mut nm, mut build) = match tools {
+    let mut build = match tools {
         BuildTools::Gcc(compiler) => {
-            let name = compiler.to_str().ok_or("编译器路径必须为 UTF-8")?;
-            let prefix = name.strip_suffix("gcc").ok_or("编译器名必须以 gcc 结尾，以定位配套 nm")?;
             let mut build = Command::new(compiler);
             build
                 .args(prepared.gcc_flags)
@@ -151,7 +150,7 @@ pub(in crate::isarch::fuzz) fn build_elf(
                 .arg("-o")
                 .arg(&elf)
                 .arg(&assembly);
-            (Command::new(format!("{prefix}nm")), build)
+            build
         }
         BuildTools::Separate(tools) => {
             let object = output.join("program.o");
@@ -160,28 +159,37 @@ pub(in crate::isarch::fuzz) fn build_elf(
             compile(&mut assembler, &mut log, output, stop)?;
             let mut linker_command = tools.linker.command("差分链接")?;
             linker_command.arg("-T").arg(&linker).arg("-o").arg(&elf).arg(&object);
-            (tools.nm.command("差分 ELF 符号检查")?, linker_command)
+            linker_command
         }
     };
     let build_command = command_line(&build);
     compile(&mut build, &mut log, output, stop)?;
-    let (status, nm, stderr) = tool_output(nm.arg("-n").arg(&elf), output, stop)?;
-    if status != 0 {
-        return Err(format!("nm 失败：{}", String::from_utf8_lossy(&stderr)));
-    }
-    let nm = String::from_utf8(nm).map_err(|error| error.to_string())?;
-    std::fs::write(output.join("symbols.txt"), &nm).map_err(|error| error.to_string())?;
+    let elf_bytes = std::fs::read(&elf).map_err(|error| error.to_string())?;
+    let elf_sha256 = {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.input(&elf_bytes);
+        format!("{:x}", digest.result())
+    };
+    let parsed = goblin::elf::Elf::parse(&elf_bytes).map_err(|error| format!("ELF 符号解析失败：{error}"))?;
     let mut symbols = BTreeMap::new();
-    for line in nm.lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() == 3 {
-            let address = u64::from_str_radix(fields[0], 16).map_err(|error| error.to_string())?;
-            if symbols.insert(fields[2].to_owned(), address).is_some() {
-                return Err("出口静态检查：重复符号".into());
-            }
+    for sym in parsed.syms.iter() {
+        if sym.st_shndx == goblin::elf::section_header::SHN_UNDEF as usize
+            || matches!(sym.st_type(), goblin::elf::sym::STT_FILE | goblin::elf::sym::STT_SECTION)
+        {
+            continue;
+        }
+        let Some(name) = parsed.strtab.get_at(sym.st_name) else {
+            continue;
+        };
+        if name.is_empty() || name.starts_with('$') {
+            continue;
+        }
+        if symbols.insert(name.to_owned(), sym.st_value).is_some() {
+            return Err("出口静态检查：重复符号".into());
         }
     }
-    Ok(BuiltArtifact { elf, symbols, build_command })
+    Ok(BuiltArtifact { elf, elf_sha256, symbols, build_command })
 }
 
 pub(in crate::isarch::fuzz) mod feedback;

@@ -75,6 +75,7 @@ fn artifact(directory: &Path) -> BuiltArtifact {
     std::fs::write(&path, elf).unwrap();
     BuiltArtifact {
         elf: path,
+        elf_sha256: String::new(),
         symbols: [
             ("_start", 0),
             ("payload_ins", 0x20),

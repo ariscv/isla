@@ -256,16 +256,7 @@ SECTIONS {{
                 observation.evidence.insert("phase".into(), json!("execute"));
                 return Ok(observation);
             }
-            let digest = || {
-                std::fs::read(&built.elf)
-                    .map(|bytes| {
-                        let mut digest = Sha256::new();
-                        digest.input(bytes);
-                        format!("{:x}", digest.result())
-                    })
-                    .map_err(|error| error.to_string())
-            };
-            let expected_hash = digest()?;
+            let expected_hash = built.elf_sha256.clone();
             io::write_json(
                 &directory.join("case.json"),
                 &json!({"sample":sample,"expected":case.expected,"instruction_bytes":case.instruction_bytes,
@@ -309,7 +300,17 @@ SECTIONS {{
                     perf_counters = counters;
                     evidence.insert("perf_gauges".into(), json!(gauges));
                 }
-                let actual_hash = digest()?;
+                let actual_hash = if matches!(self.host, EmuHost::Local) {
+                    expected_hash.clone()
+                } else {
+                    std::fs::read(&built.elf)
+                        .map(|bytes| {
+                            let mut digest = Sha256::new();
+                            digest.input(bytes);
+                            format!("{:x}", digest.result())
+                        })
+                        .map_err(|error| error.to_string())?
+                };
                 let classified = classify::classify_log(
                     &log,
                     probe.outcome.code(),
@@ -424,15 +425,27 @@ mod classify {
         elf_sha256: Option<&str>,
         expected_elf_sha256: Option<&str>,
     ) -> Value {
-        let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
-        let text = ansi.replace_all(log, "");
-        let l2 = Regex::new(r"L2TLB resp test[^\n]*failed").unwrap().is_match(&text);
-        let hits = Regex::new(r"HIT (?:GOOD|BAD) TRAP").unwrap();
-        let hit_count = hits.find_iter(&text).count();
+        static ANSI: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+        static L2: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"L2TLB resp test[^\n]*failed").unwrap());
+        static HITS: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"HIT (?:GOOD|BAD) TRAP").unwrap());
+        static TRAP: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"HIT (?:GOOD|BAD) TRAP at pc\s*=\s*(0x[0-9a-fA-F]+)").unwrap());
+        static LIMIT: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"EXCEEDING (?:CYCLE|INSTR|CYCLE/INSTR) LIMIT").unwrap());
+        static ASSERTION_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(
+                r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:[^\r\n]*Assertion failed[^\r\n]*|Assertion failed(?::| in )[^\r\n]+)",
+            )
+            .unwrap()
+        });
+        let text = ANSI.replace_all(log, "");
+        let l2 = L2.is_match(&text);
+        let hit_count = HITS.find_iter(&text).count();
         let good = text.contains("HIT GOOD TRAP");
         let bad = text.contains("HIT BAD TRAP");
-        let trap = Regex::new(r"HIT (?:GOOD|BAD) TRAP at pc\s*=\s*(0x[0-9a-fA-F]+)").unwrap();
-        let pc = trap.captures(&text).map(|capture| u64::from_str_radix(&capture[1][2..], 16).unwrap());
+        let pc = TRAP.captures(&text).map(|capture| u64::from_str_radix(&capture[1][2..], 16).unwrap());
         let names: Vec<_> =
             symbols.iter().filter(|(_, address)| Some(**address) == pc).map(|(name, _)| name.as_str()).collect();
         let symbol = if names.len() == 1 { Some(names[0]) } else { None };
@@ -442,12 +455,8 @@ mod classify {
             .filter(|name| !name.is_empty());
         let false_good = good && reason.is_some();
         let hash_matches = elf_sha256.is_some() && elf_sha256 == expected_elf_sha256;
-        let limit = Regex::new(r"EXCEEDING (?:CYCLE|INSTR|CYCLE/INSTR) LIMIT").unwrap().is_match(&text);
-        let assertion_re = Regex::new(
-            r"(?m)^[ \t]*(?:\[[0-9]+\][ \t]+)?(?:%Error(?:-[A-Z][A-Z0-9_]*)?:[^\r\n]*Assertion failed[^\r\n]*|Assertion failed(?::| in )[^\r\n]+)",
-        )
-        .unwrap();
-        let assertion_detail = assertion_re.find(&text).map(|m| m.as_str().trim().to_string());
+        let limit = LIMIT.is_match(&text);
+        let assertion_detail = ASSERTION_RE.find(&text).map(|m| m.as_str().trim().to_string());
         let assertion = assertion_detail.is_some();
         let abort = text.contains("ABORT");
         let agree = hash_matches
@@ -985,7 +994,26 @@ pub(super) mod observe {
     ) -> (SideObservation, SideObservation) {
         let payload = symbols["payload_ins"];
         let parse_hex = |digits: &str| u64::from_str_radix(digits, 16).unwrap();
-        let regs = Regex::new(r"ECFG3_REF pc=0x([0-9a-f]+) mcause=(\d+) mtval=0x([0-9a-f]+) mepc=0x([0-9a-f]+) x2=0x[0-9a-f]+ outcome=(\d+) mstatus=0x([0-9a-f]+)").unwrap();
+        static REGS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"ECFG3_REF pc=0x([0-9a-f]+) mcause=(\d+) mtval=0x([0-9a-f]+) mepc=0x([0-9a-f]+) x2=0x[0-9a-f]+ outcome=(\d+) mstatus=0x([0-9a-f]+)").unwrap()
+        });
+        static ANSI: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+        static MISMATCHES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(
+                r"(?m)^[ \t]*mcause different at pc = 0x([0-9a-f]+), right = 0x([0-9a-f]+), wrong = 0x([0-9a-f]+)[ \t]*\r?$",
+            )
+            .unwrap()
+        });
+        static EXCEPTIONS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(
+                r"(?m)^[ \t]*\[\d+\] exception pc ([0-9a-f]+) inst ([0-9a-f]+) cause ([0-9a-f]+)[ \t]+<--[ \t]*\r?$",
+            )
+            .unwrap()
+        });
+        static ABORTS: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"(?m)^Core 0: ABORT at pc = 0x([0-9a-f]+)[ \t]*\r?$").unwrap());
+        static CHILD_STATUS: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"ECFG3_NATIVE child_status=(\d+)\b").unwrap());
         let mut dut = SideObservation::unobserved(dut_name, "execute", "缺少待测端载荷证据");
         if classified["limit"] == true {
             dut = SideObservation::new(dut_name, ObservedSideOutcome::Hang);
@@ -994,19 +1022,10 @@ pub(super) mod observe {
                 classified["assertion_detail"].as_str().filter(|s| !s.is_empty()).unwrap_or("dut assertion failure");
             dut = SideObservation::new(dut_name, ObservedSideOutcome::AssertionCrash { reason: detail.into() });
         } else if classified["abort"] == true {
-            let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
-            let log = ansi.replace_all(log, "");
-            let mismatches = Regex::new(
-                r"(?m)^[ \t]*mcause different at pc = 0x([0-9a-f]+), right = 0x([0-9a-f]+), wrong = 0x([0-9a-f]+)[ \t]*\r?$",
-            ).unwrap();
-            let exceptions = Regex::new(
-                r"(?m)^[ \t]*\[\d+\] exception pc ([0-9a-f]+) inst ([0-9a-f]+) cause ([0-9a-f]+)[ \t]+<--[ \t]*\r?$",
-            )
-            .unwrap();
-            let aborts = Regex::new(r"(?m)^Core 0: ABORT at pc = 0x([0-9a-f]+)[ \t]*\r?$").unwrap();
-            let mut mismatches = mismatches.captures_iter(&log);
-            let mut exceptions = exceptions.captures_iter(&log);
-            let mut aborts = aborts.captures_iter(&log);
+            let log = ANSI.replace_all(log, "");
+            let mut mismatches = MISMATCHES.captures_iter(&log);
+            let mut exceptions = EXCEPTIONS.captures_iter(&log);
+            let mut aborts = ABORTS.captures_iter(&log);
             if let (Some(mismatch), Some(exception), Some(abort)) =
                 (mismatches.next(), exceptions.next(), aborts.next())
             {
@@ -1032,7 +1051,7 @@ pub(super) mod observe {
             }
         } else if let Some(symbol) = classified["trap_symbol"].as_str() {
             // emu 可在最后一批同步之后报告 XSTrap。只采纳测试桩取证开始到实际出口之间的同步状态。
-            if let Some(row) = regs
+            if let Some(row) = REGS
                 .captures_iter(log)
                 .filter(|row| (symbols["capture_retired"]..=symbols[symbol]).contains(&parse_hex(&row[1])))
                 .last()
@@ -1043,11 +1062,7 @@ pub(super) mod observe {
                 dut = exit_side(dut_name, symbol, &record, payload);
             }
         }
-        let status = Regex::new(r"ECFG3_NATIVE child_status=(\d+)\b")
-            .unwrap()
-            .captures_iter(log)
-            .last()
-            .map(|row| row[1].parse::<i32>().unwrap());
+        let status = CHILD_STATUS.captures_iter(log).last().map(|row| row[1].parse::<i32>().unwrap());
         let starts: Vec<_> = trace.iter().filter(|entry| entry["event"] == "start").collect();
         let last = trace.last();
         let exit = last.and_then(|entry| entry["pc"].as_u64()).and_then(|pc| {

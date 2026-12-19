@@ -110,7 +110,7 @@ fn sigterm_cancels_elf_build_tools_after_startup() {
     if !run_in_program_control_process(concat!(module_path!(), "::sigterm_cancels_elf_build_tools_after_startup")) {
         return;
     }
-    for tool in ["gcc", "nm", "objcopy"] {
+    for tool in ["gcc", "objcopy"] {
         let control = ProgramControl::install();
         let output = std::env::temp_dir().join(format!("build-{tool}-{}", std::process::id()));
         std::fs::create_dir(&output).unwrap();
