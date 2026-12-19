@@ -70,6 +70,60 @@ fn group_paths_by_clause<T>(
     groups.into_iter().map(|(_, indices, normal_count)| (indices, normal_count)).collect()
 }
 
+/// 按子句轮转、正常终态优先构造按需 `pre_state` 符号路径队列（纯元数据遍历，零 SMT）。
+pub(super) fn order_lazy_seed_paths<B: BV>(paths: &[ResidentPath<B>], class_limit: Option<usize>) -> Vec<usize> {
+    let executable: Vec<(usize, &ResidentPath<B>)> = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, resident)| {
+            !matches!(resident.path.terminal, isla_lib::executor::samples::Terminal::ExecutionError { .. })
+        })
+        .collect();
+    if executable.is_empty() {
+        return Vec::new();
+    }
+    let groups = group_paths_by_clause(
+        &executable,
+        |(_, resident)| resident.clause_id.as_str(),
+        |(_, resident)| resident.path.terminal == isla_lib::executor::samples::Terminal::Normal,
+    );
+    let mut normal_queues: Vec<std::collections::VecDeque<usize>> = Vec::with_capacity(groups.len());
+    let mut other_queues: Vec<std::collections::VecDeque<usize>> = Vec::with_capacity(groups.len());
+    for (ordered, normal_count) in groups {
+        let mut normal = std::collections::VecDeque::with_capacity(normal_count);
+        let mut other = std::collections::VecDeque::with_capacity(ordered.len() - normal_count);
+        for (pos, group_pos) in ordered.into_iter().enumerate() {
+            let path_index = executable[group_pos].0;
+            if pos < normal_count {
+                normal.push_back(path_index);
+            } else {
+                other.push_back(path_index);
+            }
+        }
+        normal_queues.push(normal);
+        other_queues.push(other);
+    }
+    let mut result = Vec::with_capacity(executable.len());
+    for queues in [&mut normal_queues, &mut other_queues] {
+        loop {
+            let mut progressed = false;
+            for queue in queues.iter_mut() {
+                if let Some(path_index) = queue.pop_front() {
+                    result.push(path_index);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+    if let Some(limit) = class_limit {
+        result.truncate(limit);
+    }
+    result
+}
+
 fn canonicalize_generated_class_ids(
     samples: &mut [Sample],
     rows: &[Option<Value>],
@@ -474,9 +528,40 @@ pub fn run<B: BV>(
     }
     paths.sort_by(|a, b| (&a.clause_id, a.signature).cmp(&(&b.clause_id, b.signature)));
     let output = &options.output;
+    let lazy_prestate = matches!(options.mode, Mode::Campaign) && options.corpus.is_none();
+    let mut lazy_seed_paths = Vec::new();
     let mut generated_initial_corpus = None;
     let mut corpus = if options.corpus.is_some() {
         session.corpus.clone()
+    } else if lazy_prestate {
+        if cache.loaded.is_none() {
+            return Err("没有 --fuzz-corpus 时需要 --path-cache-read 生成初始 corpus".into());
+        }
+        lazy_seed_paths = order_lazy_seed_paths(&paths, options.class_limit);
+        if lazy_seed_paths.is_empty() {
+            return super::campaign::finish_empty(options, &cache.summary, "no-corpus", std::time::Duration::ZERO);
+        }
+        eprintln!(
+            "[FUZZ_LAZY_PRESTATE] {}",
+            json!({
+                "skipped_pre_enumeration": true,
+                "symbolic_seed_paths": lazy_seed_paths.len(),
+                "total_paths": paths.len(),
+                "class_limit": options.class_limit,
+            })
+        );
+        cache.stages.record(
+            "initial_corpus_enumeration",
+            0.0,
+            json!({
+                "skipped": true,
+                "mode": "lazy_on_demand",
+                "symbolic_seed_paths": lazy_seed_paths.len(),
+                "total_paths": paths.len(),
+                "class_limit": options.class_limit,
+            }),
+        );
+        Vec::new()
     } else {
         if cache.loaded.is_none() {
             return Err("没有 --fuzz-corpus 时需要 --path-cache-read 生成初始 corpus".into());
@@ -663,7 +748,9 @@ pub fn run<B: BV>(
     let external = options.corpus.is_some();
     let isolate_live = external && matches!(options.mode, Mode::Campaign);
     let mut rejected = if isolate_live { super::report::rejected_live_prefixes(output) } else { BTreeMap::new() };
-    let result = {
+    let result = if lazy_prestate {
+        Ok(Vec::new())
+    } else {
         let mode = if external { Classification::ExternalCorpus } else { Classification::Certified };
         let workers = threads.max(1).min(corpus.len().max(1));
         if workers <= 1 {
@@ -822,9 +909,13 @@ pub fn run<B: BV>(
         &output.join("corpus-judged.jsonl"),
         &corpus_rows.iter().map(|r| r.as_ref().unwrap()).collect::<Vec<_>>(),
     );
-    let reconfirm = started.elapsed();
+    let reconfirm = if lazy_prestate { std::time::Duration::ZERO } else { started.elapsed() };
     let reconfirm_seconds = reconfirm.as_secs_f64();
-    cache.stages.record("corpus_certification", reconfirm_seconds, json!({"entries":corpus.len(),"certified":true}));
+    cache.stages.record(
+        "corpus_certification",
+        reconfirm_seconds,
+        json!({"entries":corpus.len(),"certified":!lazy_prestate,"skipped":lazy_prestate}),
+    );
     if matches!(options.mode, Mode::Campaign) {
         cache_timing.to_campaign_seconds = cache.started.elapsed().as_secs_f64();
         write_json(&output.join("path-cache-timing.json"), &cache_timing);
@@ -840,6 +931,7 @@ pub fn run<B: BV>(
             &facts,
             shared,
             target,
+            &lazy_seed_paths,
             #[cfg(test)]
             &mut super::campaign::tests::NoModel,
             threads,
@@ -848,14 +940,18 @@ pub fn run<B: BV>(
         write_json(
             &output.join("timing.json"),
             &json!({"threads":threads,"exploration_seconds":exploration_seconds,
-            "index_seconds":index_seconds,"reconfirm_seconds":reconfirm_seconds,"campaign":timing}),
+            "index_seconds":index_seconds,"reconfirm_seconds":reconfirm_seconds,
+            "lazy_prestate":timing["lazy_prestate"],"campaign":timing}),
         );
         cache.stages.record(
             "campaign_end",
             timing["campaign_seconds"].as_f64().unwrap(),
-            json!({"mutants":timing["mutants"],"corpus":corpus.len()}),
+            json!({"mutants":timing["mutants"],"corpus":corpus.len(),"corpus_added":timing["corpus_added"]}),
         );
-        eprintln!("[FUZZ_COMPLETE] {}", json!({"corpus":corpus.len(),"mutants":timing["mutants"]}));
+        eprintln!(
+            "[FUZZ_COMPLETE] {}",
+            json!({"corpus":corpus.len(),"corpus_added":timing["corpus_added"],"mutants":timing["mutants"]})
+        );
         return Ok(());
     }
     let (input_tx, input_rx) = crossbeam::channel::bounded::<Job>(threads * 2);
@@ -1063,4 +1159,48 @@ fn 续跑隔离失效活前导并保留有效样本() {
         certify_corpus(&mut corpus, true, &mut rejected, |_| Err("主指令不兼容".into())),
         Err("主指令不兼容".into())
     );
+}
+
+#[cfg(test)]
+#[test]
+fn 按需_prestate_符号路径队列按子句轮转且正常终态优先并遵守上限() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        executor::samples::{SamplePath, Terminal},
+        smt::{checkpoint, Config, Context, Solver},
+    };
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::for_model());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let cp = checkpoint(&mut solver);
+    let make = |clause_id: &str, signature: u64, terminal: Terminal| ResidentPath {
+        coverage: Default::default(),
+        clause_id: clause_id.into(),
+        signature,
+        checkpoint: cp.clone(),
+        path: SamplePath {
+            terminal,
+            pre: Default::default(),
+            post: Default::default(),
+            result: isla_lib::ir::Val::Unit,
+            memory: Vec::new(),
+            memory_guards: Default::default(),
+            register_write_guards: Default::default(),
+        },
+        records: Vec::new().into(),
+        pure_definitions: Vec::new(),
+    };
+    let paths = vec![
+        make("zLOAD", 1, Terminal::SailException { throw_location: "trap".into() }),
+        make("zLOAD", 2, Terminal::Normal),
+        make("zLOAD", 3, Terminal::ExecutionError { message: "err".into(), location: String::new() }),
+        make("zSTORE", 10, Terminal::Normal),
+        make("zSTORE", 11, Terminal::Normal),
+        make("zSTORE", 12, Terminal::SailException { throw_location: "trap".into() }),
+    ];
+    // 可执行路径：zLOAD=[1(exc), 2(norm)]（共2条），zSTORE=[10(norm), 11(norm), 12(exc)]（共3条）。
+    // 子句按路径数升序排列（zLOAD 在前、zSTORE 在后），正常终态先跨子句轮转，再异常终态跨子句轮转。
+    assert_eq!(order_lazy_seed_paths(&paths, None), vec![1, 3, 4, 0, 5]);
+    assert_eq!(order_lazy_seed_paths(&paths, Some(3)), vec![1, 3, 4]);
+    assert_eq!(order_lazy_seed_paths(&paths, Some(1)), vec![1]);
 }

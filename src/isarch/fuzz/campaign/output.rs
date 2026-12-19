@@ -247,6 +247,7 @@ impl<'a> CampaignOutput<'a> {
                 let origin = match row["origin"].as_str().unwrap() {
                     "novel" => "novel",
                     "known_bug_seed" => "known_bug_seed",
+                    "lazy_seed" => "lazy_seed",
                     value => panic!("未知语料来源：{value}"),
                 };
                 let input_id = row["input_id"].as_str().expect("语料接纳缺少语料标识");
@@ -497,6 +498,8 @@ impl<'a> CampaignOutput<'a> {
         #[cfg(not(feature = "fuzz-simfuzz"))]
         let simfuzz_active = false;
         let path_jump_active = options.effective_path_jump_mode().is_enabled();
+        let lazy_prestate = schedule.state.lock().unwrap().lazy_prestate;
+        let dynamic_classes_enabled = path_jump_active || lazy_prestate;
         let dut_perf_ready = self.selection.enabled("dut_native_perf") && !perf.is_empty();
         let data_div_ready =
             self.selection.enabled("data_diversity") && (input.judged.is_some() || input.hardware_only);
@@ -510,14 +513,14 @@ impl<'a> CampaignOutput<'a> {
                     || drvfuzz_active
                     || divefuzz_active
                     || simfuzz_active
-                    || path_jump_active));
+                    || dynamic_classes_enabled));
         let mut certified_sample = if input.hardware_only {
             None
         } else {
             input
                 .certificate
                 .as_ref()
-                .filter(|_| (static_actual_class.is_some() || path_jump_active) && can_admit && effective)
+                .filter(|_| (static_actual_class.is_some() || dynamic_classes_enabled) && can_admit && effective)
                 .map(|row| {
                     let mut sample = input
                         .judged_sample
@@ -545,7 +548,7 @@ impl<'a> CampaignOutput<'a> {
         let (added, shadow_inspect, new_coverage, mut scores, data_obs) = {
             let mut state = schedule.state.lock().unwrap();
             let mut was_new_dynamic_class = false;
-            let actual_class = if path_jump_active {
+            let actual_class = if dynamic_classes_enabled {
                 identity.as_ref().and_then(|id| {
                     if effective {
                         let (idx, newly_registered) = state.ensure_class(id);
@@ -558,7 +561,7 @@ impl<'a> CampaignOutput<'a> {
             } else {
                 static_actual_class
             };
-            if let Some(class) = actual_class.filter(|_| path_jump_active && !input.hardware_only) {
+            if let Some(class) = actual_class.filter(|_| dynamic_classes_enabled && !input.hardware_only) {
                 let id = state.class_ids[class];
                 input.sample.class_id = Some(id);
                 for row in [&mut input.judged, &mut input.certificate].into_iter().flatten() {
@@ -575,7 +578,9 @@ impl<'a> CampaignOutput<'a> {
                 if let Some(id) = &identity {
                     if let Some(&pidx) = state.path_key_to_idx.get(&(id.clause_id.clone(), id.path_signature)) {
                         state.path_hits[pidx] += 1;
-                        state.path_mutant_hits[pidx] += 1;
+                        if input.record["operator"] != "lazy_prestate" {
+                            state.path_mutant_hits[pidx] += 1;
+                        }
                     }
                 }
             }
@@ -664,6 +669,7 @@ impl<'a> CampaignOutput<'a> {
                 }
                 if effective
                     && state.weighted.is_none()
+                    && !classes.is_empty()
                     && options.budget.is_some_and(|budget| state.hits[class] == budget.div_ceil(classes.len()))
                 {
                     state.rounds.needs_refresh = true;
@@ -713,7 +719,7 @@ impl<'a> CampaignOutput<'a> {
                 .or(hw_only_class)
                 .filter(|&class| {
                     let dynamic_unseeded = !input.hardware_only
-                        && path_jump_active
+                        && dynamic_classes_enabled
                         && !known
                         && class >= state.initial_classes_len
                         && state.entries[class].is_empty();
@@ -728,7 +734,13 @@ impl<'a> CampaignOutput<'a> {
                         (certified_sample.as_ref().expect("新增正式语料必须先认证"), false)
                     };
                     state.keys.insert(*key).then(|| {
-                        let origin = if regression { "known_bug_seed" } else { "novel" };
+                        let origin = if regression {
+                            "known_bug_seed"
+                        } else if input.record["operator"] == "lazy_prestate" {
+                            "lazy_seed"
+                        } else {
+                            "novel"
+                        };
                         let id = format!("mutant:{index}");
                         let parent_smt_eligible = input
                             .parent_entry
@@ -779,7 +791,9 @@ impl<'a> CampaignOutput<'a> {
                 });
             let prev_round = state.rounds.completed;
             if effective {
-                state.rounds.complete(cluster_id);
+                if let Some(class) = cluster_id {
+                    state.rounds.complete(class);
+                }
                 state.progress.record(new_coverage != 0, new_bug, Instant::now());
             } else if !cancelled {
                 state.progress.invalid_attempt();
