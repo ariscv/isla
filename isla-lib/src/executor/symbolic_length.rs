@@ -80,6 +80,10 @@ pub(super) fn eval_operands_before_concrete_choice<'exp, 'ir, B: BV>(
 ) -> Result<Vec<Val<B>>, ExecError> {
     if let Some((pc, operand)) = &frame.pending_retry_operand {
         assert_eq!(*pc, frame.pc, "重试操作数必须属于当前指令");
+        if let Some(bound) = frame.retry_remainder.take() {
+            let (sym, site, values) = *bound;
+            solver.set_retry_bound(sym, site, values);
+        }
         if let Val::Vector(operands) = operand {
             return Ok(operands.clone());
         }
@@ -412,6 +416,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                     if let Some((in_region, outside_region)) = partition {
                         return fork_retry_operand(
                             operand,
+                            None,
                             sym,
                             in_region,
                             outside_region,
@@ -448,6 +453,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                         {
                             return fork_retry_operand(
                                 operand,
+                                None,
                                 sym,
                                 condition,
                                 opposite,
@@ -649,6 +655,9 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
                     let guard = if selected { equal } else { remainder };
                     cache_retry_operand(frame, operands);
                     solver.assert(guard.clone());
+                    if !selected {
+                        solver.set_retry_bound(sym, info, values.into_iter().skip(1).collect());
+                    }
                     btrace_push_branch_condition!(frame, guard);
                     return Ok(ValueRetry::Forked);
                 }
@@ -661,7 +670,7 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
             if retry_partition(
                 operand,
                 consumer,
-                (in_region && solver.region_queries_deferred()).then_some(values),
+                (bounded || (in_region && solver.region_queries_deferred())).then_some(values),
                 sym,
                 equal,
                 remainder,
@@ -825,20 +834,14 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
         }
     }
-    let alive = fork_retry_operand(
-        operand, sym, equal, remainder, operands, info, task_id, fraction, stop, sink, frame, state, solver, shared,
-    )?;
-    // 局部拆分的首臂已有等值守卫。互补臂只排除首值，保留其余候选的原始顺序。
-    if let Some(mut values) = split {
-        if !frame.region_arrivals.is_empty() {
-            let [_, other] = frame.region_arrivals.as_mut_slice() else {
-                panic!("操作数拆分必须产生两个互补片段")
-            };
-            values.remove(0);
-            other.retry_remainder = Some(Box::new((sym, info, values)));
-        }
-    }
-    Ok(alive)
+    let remaining = split.map(|mut values| {
+        values.remove(0);
+        values
+    });
+    fork_retry_operand(
+        operand, remaining, sym, equal, remainder, operands, info, task_id, fraction, stop, sink, frame, state, solver,
+        shared,
+    )
 }
 
 /// 两种重试都保存操作数，并沿用同一套执行限制和检查点语义。
@@ -847,6 +850,7 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     operand: RetryOperandKind,
+    remaining: Option<Vec<smtlib::Exp<crate::smt::Sym>>>,
     sym: crate::smt::Sym,
     equal: smtlib::Exp<crate::smt::Sym>,
     remainder: smtlib::Exp<crate::smt::Sym>,
@@ -866,13 +870,25 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         let selected = super::region_merge::feasible(frame, solver, &equal, info, shared)?;
         let other = super::region_merge::feasible(frame, solver, &remainder, info, shared)?;
         if selected && other {
-            if super::region_engine::prefix_resume::active(frame) {
-                cache_retry_operand(frame, operands);
-                super::region_engine::prefix_resume::split_operand([equal, remainder], frame, solver);
-                return Ok(true);
-            }
             cache_retry_operand(frame, operands);
-            super::region_merge::separate_nested_retry(operand, [equal, remainder], frame, task_state, shared, solver);
+            if super::region_engine::prefix_resume::active(frame) {
+                super::region_engine::prefix_resume::split_operand([equal, remainder], frame, solver);
+            } else {
+                super::region_merge::separate_nested_retry(
+                    operand,
+                    [equal, remainder],
+                    frame,
+                    task_state,
+                    shared,
+                    solver,
+                );
+            }
+            if let Some(values) = remaining {
+                let [_, other] = frame.region_arrivals.as_mut_slice() else {
+                    panic!("操作数拆分必须产生两个互补片段")
+                };
+                other.retry_remainder = Some(Box::new((sym, info, values)));
+            }
             return Ok(true);
         }
         if !selected && !other {
@@ -880,6 +896,9 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         }
         cache_retry_operand(frame, operands);
         solver.assert(if selected { equal } else { remainder });
+        if let Some(values) = remaining.filter(|_| other) {
+            solver.set_retry_bound(sym, info, values);
+        }
         return Ok(true);
     }
     branch_decision_with_detail(
@@ -920,6 +939,7 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         let point = checkpoint(solver);
         frame.capture_path_smt_stats();
         let mut child = trace_fork_frame_with_branch_condition!(frame, frame.pc, remainder.clone());
+        child.retry_remainder = remaining.map(|values| Box::new((sym, info, values)));
         Arc::make_mut(&mut child.execution_limit_state).advance_path_signature(false);
         Arc::make_mut(&mut frame.execution_limit_state).advance_path_signature(true);
         let child_fraction = task_fraction.min_split(6);
@@ -946,6 +966,9 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             }
         };
         solver.add(Assert(selected.clone()));
+        if let Some(values) = remaining.filter(|_| matches!(selected, smtlib::Exp::Neq(..))) {
+            solver.set_retry_bound(sym, info, values);
+        }
         btrace_push_branch_condition!(frame, selected);
         return Ok(true);
     }

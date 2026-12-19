@@ -1907,6 +1907,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
     let mut fraction = Fraction::one();
     symbolic_length::fork_retry_operand(
         RetryOperandKind::Condition,
+        None,
         symbol,
         smtlib::Exp::Var(symbol),
         smtlib::Exp::Not(Box::new(smtlib::Exp::Var(symbol))),

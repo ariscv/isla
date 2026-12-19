@@ -173,6 +173,7 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) projection: RefCell<ProjectionCache>,
     pub(super) rewrites: rewrites::ScopedRewriteCache<'ctx>,
     pub(super) domains: RefCell<HashMap<DomainKey, FiniteDomain>>,
+    pub(super) retry_bound: Option<Box<OperandBound>>,
     // 仅用于排列谓词反证的候选。守卫变化后仍要逐项检查当前前缀。
     pub(super) last_assignment: RefCell<HashMap<Sym, Exp<Sym>>>,
     pub(super) asts: ProjectionAsts<'ctx>,
@@ -590,6 +591,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             asts: ProjectionAsts::new(ctx),
             ordinary_asts: ProjectionAsts::new(ctx),
             domains: Default::default(),
+            retry_bound: None,
             last_assignment: Default::default(),
             rewrites: rewrites::ScopedRewriteCache::new(ctx),
             branch: RefCell::default(),
@@ -735,6 +737,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 }
             }
             self.domains.get_mut().clear();
+            self.retry_bound = None;
             self.bound_index.push(shape);
             self.assertions.push(position);
             self.assertion_inputs.push(exp);
@@ -947,6 +950,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         cache.guards.clear();
         self.asts.release_all();
         self.domains.get_mut().clear();
+        self.retry_bound = None;
         self.rewrites.advance();
         *self.branch.get_mut() = None;
     }
@@ -1004,6 +1008,11 @@ impl<'ctx> PrefixIndex<'ctx> {
         definition_bytes
             + projected_bytes
             + self.arm_facts.borrow().heap_bytes()
+            + self.retry_bound.as_ref().map_or(0, |bound| {
+                size_of::<OperandBound>()
+                    + bound.values.capacity() * size_of::<Exp<Sym>>()
+                    + bound.values.iter().map(exp_heap_bytes).sum::<usize>()
+            })
             + map_bytes::<Sym, ScalarLayout>(self.layouts.capacity())
             + layers.capacity() * size_of::<GuardBounds>()
             + guarded_bytes
