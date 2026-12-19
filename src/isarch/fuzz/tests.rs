@@ -258,6 +258,9 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
         records: Vec::new().into(),
         pure_definitions: vec![],
     }];
+    assert_eq!(solver.transaction_depth(), 0);
+    drop(solver);
+    drop(context);
     let shared = SharedState::empty(Symtab::new());
     let mut sample = example_sample();
     sample.pre_memory.clear();
@@ -274,13 +277,12 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
     ] {
         sample.post_registers.insert("a".into(), json!({"bits":a}));
         sample.post_registers.insert("b".into(), json!({"bits":b}));
-        let mut solver_slot = Some(Solver::from_checkpoint(&context, paths[0].checkpoint.clone()));
+        let mut managed = isla_lib::smt::ManagedContext::new(Config::for_model());
         let result = super::classifier::classify_input(
             &sample,
             super::classifier::Classification::ExternalCorpus,
             &paths,
-            &context,
-            std::slice::from_mut(&mut solver_slot),
+            &mut managed,
             &facts,
             &shared,
             &RV64::default(),
@@ -294,7 +296,34 @@ fn 外部语料拒绝非法单值及联合不可达的见证() {
                 "{a}, {b}"
             );
         }
-        assert_eq!(solver.transaction_depth(), 0);
+    }
+
+    // 两条路径都接纳此输入。第二次判定必须在第一个求解器释放后进行。
+    let [first] = paths;
+    let second = ResidentPath {
+        clause_id: first.clause_id.clone(),
+        signature: 124,
+        checkpoint: first.checkpoint.clone(),
+        path: first.path.clone(),
+        records: first.records.clone(),
+        pure_definitions: first.pure_definitions.clone(),
+    };
+    let paths = [first, second];
+    let [fact] = facts;
+    let facts = [fact.clone(), fact];
+    let mut managed = isla_lib::smt::ManagedContext::new(Config::for_model());
+    for mode in [
+        super::classifier::Classification::Fast,
+        super::classifier::Classification::Certified,
+        super::classifier::Classification::ExternalCorpus,
+    ] {
+        super::classifier::TEST_SCAN.set((0, 0, 0));
+        let result =
+            super::classifier::classify_input(&sample, mode, &paths, &mut managed, &facts, &shared, &RV64::default());
+        assert!(
+            matches!(result, Err(ExecError::Type(message, _)) if message == format!("输入 {} 被多条路径接纳", sample.sample_id))
+        );
+        assert_eq!(super::classifier::TEST_SCAN.get(), (0, 1, 2));
     }
 }
 

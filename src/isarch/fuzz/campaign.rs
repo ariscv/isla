@@ -18,7 +18,7 @@ use isla_lib::{
         samples::{fast::FastFacts, Sample},
     },
     ir::SharedState,
-    smt::{Config, Context, Solver},
+    smt::{Config, ManagedContext},
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -1246,13 +1246,9 @@ pub(super) fn run<B: BV>(
                 let guard = CampaignStopGuard::new(schedule, "producer-panic");
                 let _checks = program_control::CheckScope::enter(program_checks);
                 let mut preparation = Preparation::default();
-                let mut config = Config::new();
-                config.set_param_value("model", "true");
-                let context = Context::new(config);
-                let mut mutators = BTreeMap::new();
-                let mut solvers: Vec<Option<Solver<B>>> = (0..paths.len()).map(|_| None).collect();
-                let mut shadow_solvers = shadow_catalog.new_solver_cache();
-                let classify = |solvers: &mut _, sample: &Sample, certified| {
+                let mut context = ManagedContext::new(Config::for_model());
+                let mut histories = BTreeMap::new();
+                let classify = |context: &mut ManagedContext, sample: &Sample, certified| {
                     #[cfg(test)]
                     if paths.is_empty() {
                         let mut executor = test_executor.lock().unwrap();
@@ -1260,7 +1256,7 @@ pub(super) fn run<B: BV>(
                         return Ok(executor.drain().pop().unwrap().1);
                     }
                     let mode = super::classifier::Classification::for_mutant(certified);
-                    super::classifier::classify_input(sample, mode, paths, &context, solvers, facts, shared, target)
+                    super::classifier::classify_input(sample, mode, paths, context, facts, shared, target)
                 };
                 'produce: loop {
                     let (scheduled, cluster_id, mut reservation) = {
@@ -1692,8 +1688,7 @@ pub(super) fn run<B: BV>(
                                     effective_isa.expect("Shadow 需要 ISA 能力实现"),
                                     &mut job.rng,
                                     paths,
-                                    &context,
-                                    &mut shadow_solvers,
+                                    &mut context,
                                 ),
                                 super::options::ShadowMode::Random => shadow_catalog.synthesize_random(
                                     &job.parent,
@@ -1703,8 +1698,7 @@ pub(super) fn run<B: BV>(
                                     effective_isa.expect("Shadow 需要 ISA 能力实现"),
                                     &mut job.rng,
                                     paths,
-                                    &context,
-                                    &mut shadow_solvers,
+                                    &mut context,
                                 ),
                             };
                             #[cfg(not(feature = "fuzz-ablation"))]
@@ -1716,8 +1710,7 @@ pub(super) fn run<B: BV>(
                                 effective_isa.expect("Shadow 需要 ISA 能力实现"),
                                 &mut job.rng,
                                 paths,
-                                &context,
-                                &mut shadow_solvers,
+                                &mut context,
                             );
                             let Some((mut candidate, spec, rematerialized)) = synthesized else {
                                 break;
@@ -1756,7 +1749,7 @@ pub(super) fn run<B: BV>(
                         }
                         let (actual_identity, row) = if rematerialized {
                             let certify_started = Instant::now();
-                            let judged = until_program_stop(classify(&mut solvers, &candidate, true), "早陷入重求解认证失败");
+                            let judged = until_program_stop(classify(&mut context, &candidate, true), "早陷入重求解认证失败");
                             preparation.certify.record(certify_started.elapsed());
                             let Some(Some(mut row)) = judged else {
                                 preparation.duplicates += 1;
@@ -2137,12 +2130,11 @@ pub(super) fn run<B: BV>(
                             }
                             let generate_started = Instant::now();
                             let key = classes[target_index].path_key();
-                            let mutator = mutators.entry(key).or_insert_with(|| {
-                                let m = super::mutator::SolverMutator::new(paths_by_key[&key], &context, shared, target);
-                                #[cfg(feature = "fuzz-ablation")]
-                                m.set_structured_bitvec(options.ablation.structured_mut);
-                                m
-                            });
+                            let mutator = super::mutator::SolverMutator::new(
+                                paths_by_key[&key], &mut context, histories.entry(key).or_default(), shared, target,
+                            );
+                            #[cfg(feature = "fuzz-ablation")]
+                            let mutator = mutator.set_structured_bitvec(options.ablation.structured_mut);
                             assert!(
                                 !is_hardware_only_sample(&job.parent),
                                 "非 SMT 认证样本不得进入 Isla SMT 路径变异"
@@ -2234,7 +2226,7 @@ pub(super) fn run<B: BV>(
                     if schedule.producer_stop.requested() || difftest::cancelled_requested() { break; }
                     let direct_certified = options.difftest.is_some() && !options.certify_all;
                     let classification_started = Instant::now();
-                    let judged = until_program_stop(classify(&mut solvers, &sample, direct_certified), "fuzz 判定失败");
+                    let judged = until_program_stop(classify(&mut context, &sample, direct_certified), "fuzz 判定失败");
                     if direct_certified { preparation.certify.record(classification_started.elapsed()); }
                     else { preparation.fast_seconds += classification_started.elapsed().as_secs_f64(); }
                     let Some(mut judged) = judged else { break; };
@@ -2274,7 +2266,7 @@ pub(super) fn run<B: BV>(
                     let mut certificate = if needs_certificate {
                         let certified = if direct_certified { judged.clone() } else {
                             let started = Instant::now();
-                            let certified = until_program_stop(classify(&mut solvers, &sample, true), "fuzz 认证判定失败");
+                            let certified = until_program_stop(classify(&mut context, &sample, true), "fuzz 认证判定失败");
                             preparation.certify.record(started.elapsed());
                             let Some(certified) = certified else { break; };
                             if let (Some(fast), Some(proof)) = (&mut judged, &certified) {

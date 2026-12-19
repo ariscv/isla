@@ -34,7 +34,7 @@ mod shadow {
         bitvector::BV,
         executor::samples::{Sample, ShadowSpec},
         ir::SharedState,
-        smt::{Context, Solver},
+        smt::ManagedContext,
     };
     use rand::RngCore;
 
@@ -70,11 +70,8 @@ mod shadow {
         pub fn has_candidates(&self) -> bool {
             false
         }
-        pub fn new_solver_cache<'ctx>(&self) -> Vec<Option<Solver<'ctx, B>>> {
-            Vec::new()
-        }
         #[allow(clippy::too_many_arguments)]
-        pub fn synthesize_or_grow<'ctx>(
+        pub fn synthesize_or_grow(
             &self,
             _: &Sample,
             _: FlushSlots,
@@ -83,14 +80,13 @@ mod shadow {
             _: &dyn crate::isarch::isa::Isa,
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
-            _: &'ctx Context,
-            _: &mut [Option<Solver<'ctx, B>>],
+            _: &mut ManagedContext,
         ) -> Option<(Sample, ShadowSpec, bool)> {
             None
         }
         #[cfg(feature = "fuzz-ablation")]
         #[allow(clippy::too_many_arguments)]
-        pub fn synthesize_random<'ctx>(
+        pub fn synthesize_random(
             &self,
             _: &Sample,
             _: FlushSlots,
@@ -99,8 +95,7 @@ mod shadow {
             _: &dyn crate::isarch::isa::Isa,
             _: &mut impl RngCore,
             _: &[ResidentPath<B>],
-            _: &'ctx Context,
-            _: &mut [Option<Solver<'ctx, B>>],
+            _: &mut ManagedContext,
         ) -> Option<(Sample, ShadowSpec, bool)> {
             None
         }

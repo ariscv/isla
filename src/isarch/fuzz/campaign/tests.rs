@@ -475,8 +475,9 @@ fn check_candidate_history(case: &str, class_count: u64, budget: Option<usize>, 
     let entries = classes.iter().map(|(identity, (_, id))| (*id, identity.clone())).collect();
     let directory = Directory { classes, entries };
     if shared_signature {
+        let mut managed = ManagedContext::new(Config::new());
         for _ in 0..2 {
-            super::super::dag::export(&paths, &context, &shared, &options.output);
+            super::super::dag::export(&paths, &mut managed, &shared, &options.output);
         }
         let manifest: Value =
             serde_json::from_reader(std::fs::File::open(options.output.join("dag-manifest.json")).unwrap()).unwrap();
