@@ -79,7 +79,11 @@ impl ManagedContext {
                 let managed = &mut self.0;
                 let context = managed.context.as_ref().unwrap();
                 let mut budget = ScopeBudget { context, jobs: &mut managed.jobs };
-                if budget.record_job() || std::thread::panicking() || program_control::reason().is_some() {
+                if budget.record_job()
+                    || std::thread::panicking()
+                    || program_control::reason().is_some()
+                    || program_control::stopping()
+                {
                     managed.context = None;
                     managed.jobs = 0;
                 }
@@ -207,6 +211,32 @@ mod tests {
             drop(managed);
             assert_eq!(TEST_CONTEXT_LIFETIMES.get(), after);
         }
+    }
+
+    #[test]
+    fn with_context_软停止后立即释放缓存的上下文() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::with_context_软停止后立即释放缓存的上下文"))
+        {
+            return;
+        }
+        let mut managed = session(10);
+        managed.with_context(|_| ());
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (1, 0));
+        let checks = program_control::CheckScope::enter(true);
+        let stop = program_control::SoftStopGuard::new();
+        managed.with_context(|_| {
+            program_control::request_soft_stop();
+            assert_eq!(program_control::reason(), None);
+            assert!(program_control::soft_stop_active());
+        });
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (1, 1));
+        assert_eq!(managed.jobs, 0);
+        drop(stop);
+        drop(checks);
+        managed.with_context(|_| ());
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (2, 1));
+        drop(managed);
+        assert_eq!(TEST_CONTEXT_LIFETIMES.get(), (2, 2));
     }
 
     #[test]

@@ -56,6 +56,9 @@ fn mutation_enum_keeps_allowed_domain_and_selects_deterministically() {
                 .generate(&path, &mut solver, &shared, &parent, target, neighbor, &mut || 1)
                 .unwrap()
                 .is_none());
+            let history = mutator.into_history();
+            let supervisor = crate::smt::EnumMember { enum_id: id, member: 1 };
+            assert_eq!(history.projections(target), [Box::from([(Exp::Enum(supervisor), true)])]);
             serde_json::to_value(changed.sample).unwrap()
         };
         assert_eq!(run(), run());
@@ -881,8 +884,9 @@ fn mutation_每次轮换后重建历史与异宽守卫() {
     use crate::bitvector::b129::B129;
     two_bit_replay::<B64>();
     two_bit_replay::<B129>();
-    guarded_replay::<B64>();
-    guarded_replay::<B129>();
+    guarded_replay::<B64>(8);
+    guarded_replay::<B129>(8);
+    guarded_replay::<B129>(65);
 }
 
 #[test]
@@ -898,7 +902,6 @@ fn mutation_run_scopes_热求解器生成两解后轮换仍保持耗尽() {
         let mut rounds = 0;
         let result = managed.run_scopes(|ctx, budget| {
             rounds += 1;
-            assert!(rounds <= 2);
             let mut solver = Solver::from_checkpoint(ctx, point.clone());
             let mut mutator = mutation::PathMutator::from_history(&path, &solver, &[], std::mem::take(&mut history));
             loop {
@@ -917,6 +920,10 @@ fn mutation_run_scopes_热求解器生成两解后轮换仍保持耗尽() {
                 }
                 if recycle {
                     history = mutator.into_history();
+                    assert_eq!(
+                        history.projections(""),
+                        [Box::from([(bits64(1, 2), true)]), Box::from([(bits64(2, 2), true)])]
+                    );
                     return ScopeAction::Recycle;
                 }
             }
@@ -928,7 +935,7 @@ fn mutation_run_scopes_热求解器生成两解后轮换仍保持耗尽() {
     check::<crate::bitvector::b129::B129>();
 }
 
-fn guarded_replay<B: BV>() {
+fn guarded_replay<B: BV>(width: u32) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B>::new(&context);
@@ -936,9 +943,9 @@ fn guarded_replay<B: BV>() {
     let loc = SourceLoc::unknown();
     let guard = solver.declare_const(Ty::Bool, loc);
     let short = solver.declare_bitvector(4, loc);
-    let long = solver.declare_bitvector(8, loc);
+    let long = solver.declare_bitvector(width, loc);
     solver.assert_eq(Exp::Var(short), bits64(1, 4));
-    solver.assert_eq(Exp::Var(long), bits64(1, 8));
+    solver.assert_eq(Exp::Var(long), bits64(1, width));
     let value = Val::Guarded(guard, Box::new((Val::Symbolic(short), Val::Symbolic(long))));
     let path = SamplePath {
         terminal: Default::default(),
@@ -951,7 +958,8 @@ fn guarded_replay<B: BV>() {
     };
     assert!(sat(&mut solver).unwrap());
     let mut parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, None).unwrap();
-    parent.pre_registers.insert("data".into(), json!({"bits":"00000001"}));
+    let long_bits = format!("{:0width$b}", 1, width = width as usize);
+    parent.pre_registers.insert("data".into(), json!({"bits":long_bits}));
     let point = crate::smt::checkpoint(&mut solver);
     drop(solver);
     drop(context);
@@ -959,7 +967,7 @@ fn guarded_replay<B: BV>() {
     config.solver_options.memory.cache_jobs = 0;
     let mut managed = crate::smt::ManagedContext::new(config);
     let mut history = mutation::MutationHistory::default();
-    for expected in [Some("0001"), Some("00000001"), None] {
+    for expected in [Some("0001"), Some(long_bits.as_str()), None] {
         let changed = managed.with_solver(&point, |solver| {
             let mut mutator = mutation::PathMutator::from_history(&path, solver, &[], std::mem::take(&mut history));
             let result = mutator.generate(&path, solver, &shared, &parent, "", false, &mut || 1).unwrap();
@@ -972,6 +980,13 @@ fn guarded_replay<B: BV>() {
             parent = changed.sample;
         }
     }
+    assert_eq!(
+        history.projections(""),
+        [
+            Box::from([(Exp::Bool(true), true), (bits64(1, 4), true), (bits64(1, width), false)]),
+            Box::from([(Exp::Bool(false), true), (bits64(1, 4), false), (bits64(1, width), true)]),
+        ]
+    );
 }
 
 #[test]

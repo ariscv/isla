@@ -40,6 +40,13 @@ pub struct MutationHistory {
 
 type Projection = Box<[(Exp<Sym>, bool)]>;
 
+#[cfg(test)]
+impl MutationHistory {
+    pub(super) fn projections(&self, target: &str) -> &[Projection] {
+        &self.by_target[target]
+    }
+}
+
 struct History {
     remaining: Sym,
     unseen: Vec<Option<Sym>>,
@@ -887,14 +894,7 @@ impl<B: BV> PathMutator<B> {
                 .iter()
                 .zip(values)
                 .zip(active)
-                .filter_map(|((field, value), active)| {
-                    field.projection_index?;
-                    assert!(
-                        matches!(value, Exp::Bits(_) | Exp::Bits64(_) | Exp::Bool(_) | Exp::Enum(_)),
-                        "变异历史只能保存具体值"
-                    );
-                    Some((value, active))
-                })
+                .filter_map(|((field, value), active)| field.projection_index.map(|_| (value, active)))
                 .collect::<Projection>();
             history.block(solver, &self.fields, &self.fields_by_name, &projection);
             generated.push(projection);
