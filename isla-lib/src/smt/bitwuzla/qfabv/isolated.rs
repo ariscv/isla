@@ -1,6 +1,8 @@
 //! cmd_context 的 set-option 会改写库级 gparams，SIGINT 处理器也只读库级 ctrl_c。
 //! Bitwuzla 后端只在 Linux/glibc 上构建。并发反证各自独占一个链接命名空间，
 //! 只有 SMT-LIB2 文本跨库，所有句柄均由创建它的库操作。
+use crate::log;
+use crate::smt::memory_reclaim::process_rss_bytes;
 use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 use z3_sys::*;
@@ -96,9 +98,22 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        unsafe {
-            (self.api.del_context)(self.raw);
-            (self.api.malloc_trim)(0);
+        unsafe { (self.api.del_context)(self.raw) };
+        let mut before = None;
+        crate::if_logging!(log::MEMORY, {
+            before = Some(process_rss_bytes());
+        });
+        let result = unsafe { (self.api.malloc_trim)(0) };
+        if let Some(rss_before) = before {
+            crate::log!(
+                log::MEMORY,
+                format_args!(
+                    "隔离 Z3 堆回收 namespace={:p} rss_before_bytes={rss_before} \
+                     rss_after_bytes={} malloc_trim={result}",
+                    self.api.malloc_trim as *const (),
+                    process_rss_bytes(),
+                )
+            );
         }
         AVAILABLE.lock().unwrap().push(self.api);
     }
@@ -119,15 +134,28 @@ fn isolated_heap_is_trimmed_before_reuse() {
     if !crate::run_in_test_process(concat!(module_path!(), "::isolated_heap_is_trimmed_before_reuse")) {
         return;
     }
+    log::set_flags(log::MEMORY);
+    // 只在这个子进程中代理函数指针，转发给隔离库后记录实际参数。
+    static TRIM: std::sync::OnceLock<unsafe extern "C" fn(usize) -> i32> = std::sync::OnceLock::new();
+    static CALLS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn observe_trim(pad: usize) -> i32 {
+        let result = TRIM.get().unwrap()(pad);
+        CALLS.lock().unwrap().push(pad);
+        result
+    }
     for (value, expected) in [("false", Z3_L_FALSE), ("true", Z3_L_TRUE), ("false", Z3_L_FALSE)] {
-        let ctx = Context::new();
+        let mut ctx = Context::new();
         assert!(AVAILABLE.lock().unwrap().is_empty());
         let trim = ctx.api.malloc_trim as *const ();
         assert_ne!(trim, libc::malloc_trim as *const ());
+        assert_eq!(*TRIM.get_or_init(|| ctx.api.malloc_trim) as *const (), trim);
+        ctx.api.malloc_trim = observe_trim;
         assert_eq!(ctx.eval(&format!("(assert {value})(check-sat)")), expected);
         drop(ctx);
-        let pool = AVAILABLE.lock().unwrap();
+        assert_eq!(std::mem::take(&mut *CALLS.lock().unwrap()), [0]);
+        let mut pool = AVAILABLE.lock().unwrap();
         assert_eq!(pool.len(), 1);
-        assert_eq!(pool[0].malloc_trim as *const (), trim);
+        assert_eq!(pool[0].malloc_trim as *const (), observe_trim as *const ());
+        pool[0].malloc_trim = *TRIM.get().unwrap();
     }
 }
