@@ -1353,7 +1353,7 @@ pub fn solve_state_main<'ir, B: BV>(
         panic!("itrace: 使用 --itrace 时必须同时指定 --arch/-A 提供 IR 文件路径");
     }
 
-    let resolved_cache_dirs = if samples.path_cache.read.is_some() {
+    let mut resolved_cache_dirs = if samples.path_cache.read.is_some() {
         let encoding = samples.path_cache.encoding.unwrap();
         match super::path_cache::discover_cache_dirs(&samples.path_cache.read_roots(), encoding) {
             Ok(dirs) => dirs,
@@ -1371,6 +1371,14 @@ pub fn solve_state_main<'ir, B: BV>(
             Ok(derived) => clause_set.extend(derived),
             Err(error) => {
                 eprintln!("从路径缓存推导 clause 失败：{error}");
+                return false;
+            }
+        }
+    } else if !clause_set.is_empty() && !run_all && !resolved_cache_dirs.is_empty() {
+        match super::path_cache::filter_cache_dirs_by_clauses(&resolved_cache_dirs, &clause_set) {
+            Ok(filtered) => resolved_cache_dirs = filtered,
+            Err(error) => {
+                eprintln!("按显式 clause 筛选路径缓存失败：{error}");
                 return false;
             }
         }

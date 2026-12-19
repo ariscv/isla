@@ -64,6 +64,21 @@ enum Subcommand {
     SolveState { clauses: Vec<String>, extensions: Vec<String>, instruction_names: Vec<String>, run_all: bool },
 }
 
+fn resolve_export_dag_cache_dir(
+    roots: &[std::path::PathBuf],
+    encoding: isarch::path_cache::Encoding,
+) -> Result<std::path::PathBuf, String> {
+    let dirs = isarch::path_cache::discover_cache_dirs(roots, encoding)
+        .map_err(|error| format!("路径缓存发现失败：{error}"))?;
+    if dirs.len() != 1 {
+        return Err(format!(
+            "错误：export-dag 仅支持单个路径缓存目录，但共发现 {} 个缓存目录；请指定单一叶子缓存目录",
+            dirs.len()
+        ));
+    }
+    Ok(dirs.into_iter().next().unwrap())
+}
+
 /// 从命令行参数解析子命令
 fn parse_subcommand(matches: &getopts::Matches) -> Result<Subcommand, String> {
     if matches.free.is_empty() {
@@ -702,7 +717,15 @@ fn isla_main() -> i32 {
     };
     if let Subcommand::ExportDag { output } = &subcommand {
         let cache = isarch::path_cache::Options::parse(&matches);
-        isarch::path_cache::export_cache(&cache.read.unwrap(), output, cache.encoding.unwrap(), cache.crosscheck);
+        let encoding = cache.encoding.unwrap();
+        let dir = match resolve_export_dag_cache_dir(&cache.read_roots(), encoding) {
+            Ok(dir) => dir,
+            Err(error) => {
+                eprintln!("{error}");
+                return 1;
+            }
+        };
+        isarch::path_cache::export_cache(&dir, output, encoding, cache.crosscheck);
         return 0;
     }
 
@@ -1445,5 +1468,39 @@ mod tests {
         let result = parse_subcommand(&matches);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("debug-clause-args-yaml"));
+    }
+
+    #[test]
+    fn export_dag_resolves_single_nested_cache_and_rejects_multiple() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = TempDir(std::env::temp_dir().join(format!("isla-export-dag-test-{}-{nanos}", std::process::id())));
+        let single_parent = root.0.join("single_parent");
+        let leaf1 = single_parent.join("nested/ITYPE");
+        std::fs::create_dir_all(&leaf1).unwrap();
+        std::fs::write(leaf1.join("manifest.json"), b"{\"clause\":\"zITYPE\"}").unwrap();
+        std::fs::write(leaf1.join("paths.bin"), b"stub").unwrap();
+        std::fs::write(leaf1.join("segments.bin"), b"stub").unwrap();
+
+        let resolved =
+            resolve_export_dag_cache_dir(&[single_parent.clone()], isarch::path_cache::Encoding::Bin).unwrap();
+        assert_eq!(resolved, leaf1);
+
+        let leaf2 = single_parent.join("nested/BTYPE");
+        std::fs::create_dir_all(&leaf2).unwrap();
+        std::fs::write(leaf2.join("manifest.json"), b"{\"clause\":\"zBTYPE\"}").unwrap();
+        std::fs::write(leaf2.join("paths.bin"), b"stub").unwrap();
+        std::fs::write(leaf2.join("segments.bin"), b"stub").unwrap();
+
+        let err = resolve_export_dag_cache_dir(&[single_parent], isarch::path_cache::Encoding::Bin).unwrap_err();
+        assert_eq!(err, "错误：export-dag 仅支持单个路径缓存目录，但共发现 2 个缓存目录；请指定单一叶子缓存目录");
     }
 }
