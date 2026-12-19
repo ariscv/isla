@@ -2519,9 +2519,10 @@ fn 跨路径阴影使用认证后态和真实回放配置() {
         &mut certificate,
         Some(&isa)
     ));
-    assert_eq!(raw.shadow, parent.shadow);
+    // 继承保留指令字节，原路径的依赖拓扑在新路径上尚未验证。
+    child.shadow = Some(ShadowSpec { topology: "unverified_inherited".into(), ..parent.shadow.unwrap() });
+    assert_eq!(raw.shadow, child.shadow);
     assert_eq!(judged, certificate);
-    child.shadow = parent.shadow;
     assert_eq!(judged.unwrap()["sample"], json!(child));
     assert_eq!(corpus::input_key(&raw), corpus::input_key(&child));
     assert_eq!(
