@@ -106,18 +106,12 @@ pub(super) fn validate_sample_prelude(
     #[cfg(not(feature = "fuzz-prelude"))]
     {
         let _ = prelude;
-        return Err(incompatible(format!(
-            "样本 {} 携带外部前导，但当前构建未启用 fuzz-prelude",
-            sample.sample_id
-        )));
+        return Err(incompatible(format!("样本 {} 携带外部前导，但当前构建未启用 fuzz-prelude", sample.sample_id)));
     }
     #[cfg(feature = "fuzz-prelude")]
     {
         if !allow_prelude {
-            return Err(incompatible(format!(
-                "样本 {} 携带外部前导，但运行时已禁用前导功能",
-                sample.sample_id
-            )));
+            return Err(incompatible(format!("样本 {} 携带外部前导，但运行时已禁用前导功能", sample.sample_id)));
         }
         let Some(isa) = isa else {
             return Err(incompatible(format!(

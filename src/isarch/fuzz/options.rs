@@ -351,7 +351,9 @@ impl Options {
         }
         #[cfg(feature = "fuzz-drvfuzz")]
         if options.drvfuzz_mode.is_enabled() && options.difftest.is_none() {
-            return Err("--fuzz-drvfuzz-mode 需要 --executor difftest（纯模型模式不支持硬件反馈与 SDModel 变异）".into());
+            return Err(
+                "--fuzz-drvfuzz-mode 需要 --executor difftest（纯模型模式不支持硬件反馈与 SDModel 变异）".into()
+            );
         }
         #[cfg(feature = "fuzz-simfuzz")]
         if options.simfuzz_mode.is_enabled() && options.difftest.is_none() {

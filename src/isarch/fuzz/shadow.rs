@@ -2,10 +2,7 @@
 //! 不做任何机器码 5-bit 手工位域替换；所有阴影指令均经 `ResidentPath` 的 Sail `encdec` 约束物化。
 //! 所有具体 ISA 寄存器域、退休判定、编码合法性与冲刷槽位均通过 `Isa` trait 查询，保持模型无关。
 pub use crate::isarch::isa::RegBank;
-use crate::isarch::{
-    isa::Isa,
-    resident::ResidentPath,
-};
+use crate::isarch::{isa::Isa, resident::ResidentPath};
 use isla_lib::{
     bitvector::{b64::B64, BV},
     executor::{
@@ -82,13 +79,7 @@ pub struct ShadowGrowthConfig {
 
 impl Default for ShadowGrowthConfig {
     fn default() -> Self {
-        Self {
-            initial_max_len: 6,
-            max_len: 24,
-            initial_max_prefix: 4,
-            max_prefix: 16,
-            allow_incremental_grow: true,
-        }
+        Self { initial_max_len: 6, max_len: 24, initial_max_prefix: 4, max_prefix: 16, allow_incremental_grow: true }
     }
 }
 
@@ -283,10 +274,10 @@ fn val_can_retire<B: BV>(val: &Val<B>, decode_name: &impl Fn(Name) -> String, is
     match val {
         Val::Unit | Val::Bool(true) | Val::Symbolic(_) => true,
         Val::Ctor(name, _) => isa.outcome_ctor_can_retire(&decode_name(*name)),
-        Val::Guarded(_, pair) => {
-            val_can_retire(&pair.0, decode_name, isa) || val_can_retire(&pair.1, decode_name, isa)
+        Val::Guarded(_, pair) => val_can_retire(&pair.0, decode_name, isa) || val_can_retire(&pair.1, decode_name, isa),
+        Val::SymbolicCtor(_, choices) => {
+            choices.iter().any(|(name, _)| isa.outcome_ctor_can_retire(&decode_name(*name)))
         }
-        Val::SymbolicCtor(_, choices) => choices.iter().any(|(name, _)| isa.outcome_ctor_can_retire(&decode_name(*name))),
         _ => true,
     }
 }
@@ -764,9 +755,7 @@ fn analyze_single_path<B: BV>(
         for v in 0..(1u64 << leaf.width) {
             let bindings = HashMap::from([(leaf.sym, B64::new(v, leaf.width))]);
             let (subst, _) = build_leaf_subst(&bindings, &dependent_defs);
-            let ok = leaf_assertions
-                .iter()
-                .all(|assertion| substitute_and_fold(assertion, &subst) != Exp::Bool(false));
+            let ok = leaf_assertions.iter().all(|assertion| substitute_and_fold(assertion, &subst) != Exp::Bool(false));
             if ok {
                 valid.push(v);
             }
@@ -1128,9 +1117,7 @@ fn analyze_single_path<B: BV>(
 
     let touches_mem_or_control = !resident.path.memory.is_empty()
         || resident.path.register_write_guards.iter().any(|(name, g)| {
-            *g != Exp::Bool(false)
-                && isa.classify_register(name).is_none()
-                && !isa.is_program_counter_register(name)
+            *g != Exp::Bool(false) && isa.classify_register(name).is_none() && !isa.is_program_counter_register(name)
         })
         || !resident.records.is_empty();
     let uses_float = srcs.iter().chain(dsts.iter()).any(|r| r.bank == RegBank::Fpr)
@@ -1336,9 +1323,7 @@ impl<B: BV> ShadowCatalog<B> {
         let mut needs_encoding = vec![false; signatures.len()];
         for (index, sig) in signatures.iter().enumerate() {
             by_key.insert((sig.clause_id.clone(), sig.path_signature), index);
-            if sig.is_normal_terminal
-                && sig.encoding_bits.is_some_and(|w| isa.is_valid_shadow_encoding_width(w))
-            {
+            if sig.is_normal_terminal && sig.encoding_bits.is_some_and(|w| isa.is_valid_shadow_encoding_width(w)) {
                 needs_encoding[index] = true;
                 if sig.can_retire {
                     candidate_nodes.push(index);
@@ -1625,12 +1610,8 @@ impl<B: BV> ShadowCatalog<B> {
         let imm_hint = if variant_tag == 0 || sig.imm_leaves.is_empty() {
             None
         } else {
-            let unpinned: Vec<(Sym, u32)> = sig
-                .imm_leaves
-                .iter()
-                .copied()
-                .filter(|(sym, _)| !bound_by_sym.contains_key(&sym.as_u32()))
-                .collect();
+            let unpinned: Vec<(Sym, u32)> =
+                sig.imm_leaves.iter().copied().filter(|(sym, _)| !bound_by_sym.contains_key(&sym.as_u32())).collect();
             if unpinned.is_empty() {
                 None
             } else {
@@ -2312,26 +2293,25 @@ impl<B: BV> ShadowCatalog<B> {
             return None;
         }
         let (max_len, max_prefix) = compute_growth_limits(config, novelty_credit);
-        let pick_random_node = |rng: &mut dyn RngCore,
-                                    shadow_solvers: &mut [Option<Solver<'ctx, B>>]|
-         -> Option<Vec<u8>> {
-            let sig_idx = allowed_nodes[(rng.next_u64() as usize) % allowed_nodes.len()];
-            let imm_variant = (rng.next_u64() % 4) as u8;
-            self.materialize_node(
-                sig_idx,
-                &[],
-                None,
-                &[],
-                RegBank::Gpr,
-                imm_variant,
-                isa,
-                rng,
-                paths,
-                context,
-                shadow_solvers,
-            )
-            .map(|(bytes, _)| bytes)
-        };
+        let pick_random_node =
+            |rng: &mut dyn RngCore, shadow_solvers: &mut [Option<Solver<'ctx, B>>]| -> Option<Vec<u8>> {
+                let sig_idx = allowed_nodes[(rng.next_u64() as usize) % allowed_nodes.len()];
+                let imm_variant = (rng.next_u64() % 4) as u8;
+                self.materialize_node(
+                    sig_idx,
+                    &[],
+                    None,
+                    &[],
+                    RegBank::Gpr,
+                    imm_variant,
+                    isa,
+                    rng,
+                    paths,
+                    context,
+                    shadow_solvers,
+                )
+                .map(|(bytes, _)| bytes)
+            };
 
         // 与原生 synthesize_or_grow 共享相同的增量生长决策与前导保留逻辑。
         if config.allow_incremental_grow {

@@ -458,7 +458,8 @@ impl From<EncodingError> for CaseGenerationError {
 
 pub(crate) fn instruction_encoding(sample: &Sample) -> Result<Vec<u8>, EncodingError> {
     let value = sample.pre_registers.get("$encoding").ok_or(EncodingError::Missing)?;
-    let width = value["bits"].as_str().ok_or_else(|| EncodingError::InvalidFormat("$encoding 必须为位串".into()))?.len();
+    let width =
+        value["bits"].as_str().ok_or_else(|| EncodingError::InvalidFormat("$encoding 必须为位串".into()))?.len();
     let word = match width {
         16 | 32 => bits(value, width).map_err(EncodingError::InvalidFormat)? as u32,
         _ => return Err(EncodingError::InvalidFormat("$encoding 必须恰好为 16 或 32 位".into())),

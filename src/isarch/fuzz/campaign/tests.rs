@@ -1724,9 +1724,8 @@ fn sdmodel_hardware_only_entries_are_excluded_from_smt_parent_selection() {
     }
     #[cfg(not(feature = "fuzz-drvfuzz"))]
     {
-        sd_sample.terminal = isla_lib::executor::samples::Terminal::SailException {
-            throw_location: "hardware_only".to_owned(),
-        };
+        sd_sample.terminal =
+            isla_lib::executor::samples::Terminal::SailException { throw_location: "hardware_only".to_owned() };
         sd_sample.result = serde_json::Value::Null;
         sd_sample.ret_val.clear();
         sd_sample.post_registers.clear();

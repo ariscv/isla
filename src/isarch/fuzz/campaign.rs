@@ -427,11 +427,8 @@ impl Schedule {
                     } else if drvfuzz_only {
                         1.0
                     } else {
-                        let base = self
-                            .feedback
-                            .model
-                            .as_ref()
-                            .map_or(1.0, |model| model.score(class, *known, *unknown));
+                        let base =
+                            self.feedback.model.as_ref().map_or(1.0, |model| model.score(class, *known, *unknown));
                         #[cfg(feature = "fuzz-divefuzz")]
                         let mult = if self.divefuzz_mode.is_hybrid() {
                             self.divefuzz_cache.class_energy_multiplier(index)
@@ -471,14 +468,7 @@ impl Schedule {
         }
     }
 
-    fn eligible(
-        &self,
-        parent: usize,
-        entry: usize,
-        target: usize,
-        op: MutationOperator,
-        quota: Option<usize>,
-    ) -> bool {
+    fn eligible(&self, parent: usize, entry: usize, target: usize, op: MutationOperator, quota: Option<usize>) -> bool {
         !self.exhausted.contains(&(parent, entry, target, op))
             && (target == parent || quota.is_none_or(|quota| self.hits[target] < quota))
     }
@@ -676,8 +666,8 @@ impl Reservation {
             if let Some((targets, quota, has_control, shadow_enabled, enabled_ops)) = exhausted {
                 assert!(state.exhausted.insert(key));
                 let parent = key.0;
-                state.rounds.active[parent] = has_control
-                    || state.has_eligible(parent, targets, quota, shadow_enabled, enabled_ops);
+                state.rounds.active[parent] =
+                    has_control || state.has_eligible(parent, targets, quota, shadow_enabled, enabled_ops);
                 state.rounds.advance();
             }
             self.schedule.changed.notify_all();
@@ -915,9 +905,7 @@ fn consume(
                 drop(state);
                 Some(stall_rem)
             }
-            (None, Some(t)) => {
-                Some(Duration::from_secs(t as u64).saturating_sub(schedule.campaign_started.elapsed()))
-            }
+            (None, Some(t)) => Some(Duration::from_secs(t as u64).saturating_sub(schedule.campaign_started.elapsed())),
             (None, None) => None,
         };
         if let Some(remaining) = timeout {
