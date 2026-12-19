@@ -167,9 +167,9 @@ impl DagCatalog {
         }
 
         // 2. 同一 clause_id 内结构最接近的未访问兄弟 ResidentPath。
-        let mut visited_siblings = Vec::new();
+        let mut best_visited_sibling: Option<(bool, usize, usize, u64, usize)> = None;
         if let Some(siblings) = self.by_clause.get(&parent.clause_id) {
-            let mut unvisited_siblings: Vec<(bool, usize, u64, usize)> = Vec::new();
+            let mut unvisited_siblings: Top2<(bool, usize, u64, usize)> = Top2::new();
             for &idx in siblings {
                 if Some(idx) == parent_pidx || path_exhausted[idx] {
                     continue;
@@ -183,26 +183,27 @@ impl DagCatalog {
                         idx,
                     ));
                 } else {
-                    visited_siblings.push((
-                        m.is_normal_terminal != parent_normal,
-                        m.num_guards.abs_diff(parent_guards),
-                        path_hits[idx],
-                        rng.next_u64(),
-                        idx,
-                    ));
+                    update_min(
+                        &mut best_visited_sibling,
+                        (
+                            m.is_normal_terminal != parent_normal,
+                            m.num_guards.abs_diff(parent_guards),
+                            path_hits[idx],
+                            rng.next_u64(),
+                            idx,
+                        ),
+                    );
                 }
             }
-            unvisited_siblings.sort_unstable();
-            for (_, _, _, idx) in unvisited_siblings.into_iter().take(2) {
+            for (_, _, _, idx) in unvisited_siblings.into_iter() {
                 plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "same_clause_near_sibling_path" });
             }
-            visited_siblings.sort_unstable();
         }
 
         // 3. 同指令族（family）尚未访问的邻近 ResidentPath。
-        let mut visited_cross = Vec::new();
-        let mut unvisited_same_family: Vec<(bool, usize, u64, usize)> = Vec::new();
-        let mut unvisited_other_family: Vec<(bool, usize, u64, usize)> = Vec::new();
+        let mut best_visited_cross: Option<(bool, bool, usize, usize, u64, usize)> = None;
+        let mut best_unvisited_same_family: Option<(bool, usize, u64, usize)> = None;
+        let mut best_unvisited_other_family: Option<(bool, usize, u64, usize)> = None;
         for &idx in &self.executable_indices {
             if self.paths[idx].clause_id == parent.clause_id || path_exhausted[idx] {
                 continue;
@@ -212,30 +213,32 @@ impl DagCatalog {
                 let entry =
                     (m.is_normal_terminal != parent_normal, m.num_guards.abs_diff(parent_guards), rng.next_u64(), idx);
                 if m.family == parent_family {
-                    unvisited_same_family.push(entry);
+                    update_min(&mut best_unvisited_same_family, entry);
                 } else {
-                    unvisited_other_family.push(entry);
+                    update_min(&mut best_unvisited_other_family, entry);
                 }
             } else {
-                visited_cross.push((
-                    m.family != parent_family,
-                    m.is_normal_terminal != parent_normal,
-                    m.num_guards.abs_diff(parent_guards),
-                    path_hits[idx],
-                    rng.next_u64(),
-                    idx,
-                ));
+                update_min(
+                    &mut best_visited_cross,
+                    (
+                        m.family != parent_family,
+                        m.is_normal_terminal != parent_normal,
+                        m.num_guards.abs_diff(parent_guards),
+                        path_hits[idx],
+                        rng.next_u64(),
+                        idx,
+                    ),
+                );
             }
         }
-        unvisited_same_family.sort_unstable();
-        if let Some(&(_, _, _, idx)) = unvisited_same_family.first() {
+        if let Some((_, _, _, idx)) = best_unvisited_same_family {
             plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "related_family_unvisited_near_path" });
         }
 
         // 4. 当前 ResidentPath 上已发现的 1..=2 邻近守卫类重访，以及同子句已访问兄弟路径轮转。
         let sibling_before_flip = rng.next_u64() & 1 == 0;
         if sibling_before_flip {
-            if let Some(&(_, _, _, _, idx)) = visited_siblings.first() {
+            if let Some((_, _, _, _, idx)) = best_visited_sibling {
                 plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "same_clause_near_sibling_path" });
             }
         }
@@ -255,18 +258,16 @@ impl DagCatalog {
             }
         }
         if !sibling_before_flip {
-            if let Some(&(_, _, _, _, idx)) = visited_siblings.first() {
+            if let Some((_, _, _, _, idx)) = best_visited_sibling {
                 plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "same_clause_near_sibling_path" });
             }
         }
 
         // 5. 若当前子句无邻近分支，回退到其他未访问或低命中邻近路径。
-        unvisited_other_family.sort_unstable();
-        if let Some(&(_, _, _, idx)) = unvisited_other_family.first() {
+        if let Some((_, _, _, idx)) = best_unvisited_other_family {
             plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "related_clause_near_path" });
         }
-        visited_cross.sort_unstable();
-        if let Some(&(_, _, _, _, _, idx)) = visited_cross.first() {
+        if let Some((_, _, _, _, _, idx)) = best_visited_cross {
             plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "related_clause_near_path" });
         }
 
@@ -299,8 +300,8 @@ impl DagCatalog {
                 && !all_far_exhausted.contains(&(pidx, parent.guard_vector.clone()))
         });
 
-        let mut unvisited_same_clause: Vec<(bool, usize, u64, usize)> = Vec::new();
-        let mut visited_same_clause: Vec<(usize, bool, usize, u64, usize)> = Vec::new();
+        let mut unvisited_same_clause: Top2<(bool, usize, u64, usize)> = Top2::new();
+        let mut best_visited_same_clause: Option<(usize, bool, usize, u64, usize)> = None;
         for &idx in self.by_clause.get(&parent.clause_id).into_iter().flatten() {
             if Some(idx) == parent_pidx || path_exhausted[idx] {
                 continue;
@@ -314,20 +315,21 @@ impl DagCatalog {
                     idx,
                 ));
             } else {
-                visited_same_clause.push((
-                    path_hits[idx],
-                    m.is_normal_terminal == parent_normal,
-                    usize::MAX - m.num_guards.abs_diff(parent_guards),
-                    rng.next_u64(),
-                    idx,
-                ));
+                update_min(
+                    &mut best_visited_same_clause,
+                    (
+                        path_hits[idx],
+                        m.is_normal_terminal == parent_normal,
+                        usize::MAX - m.num_guards.abs_diff(parent_guards),
+                        rng.next_u64(),
+                        idx,
+                    ),
+                );
             }
         }
-        unvisited_same_clause.sort_unstable();
-        visited_same_clause.sort_unstable();
 
         // 1. 同子句尚未访问的远端 ResidentPath。
-        for (_, _, _, idx) in unvisited_same_clause.into_iter().take(2) {
+        for (_, _, _, idx) in unvisited_same_clause.into_iter() {
             plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "same_clause_unvisited_far_path" });
         }
 
@@ -343,8 +345,8 @@ impl DagCatalog {
         }
 
         // 3. 全量 DAG 中尚未访问的跨子句远端 ResidentPath（均匀铺开各子句，优先适中复杂度路径避免单条重路径垄断）。
-        let mut unvisited_cross: Vec<(usize, u64, usize)> = Vec::new();
-        let mut visited_cross: Vec<(usize, usize, u64, usize)> = Vec::new();
+        let mut unvisited_cross: Top2<(usize, u64, usize)> = Top2::new();
+        let mut best_visited_cross: Option<(usize, usize, u64, usize)> = None;
         for &idx in &self.executable_indices {
             if self.paths[idx].clause_id == parent.clause_id || path_exhausted[idx] {
                 continue;
@@ -354,19 +356,17 @@ impl DagCatalog {
             if path_hits[idx] == 0 {
                 unvisited_cross.push((heavy_bucket, rng.next_u64(), idx));
             } else {
-                visited_cross.push((path_hits[idx], heavy_bucket, rng.next_u64(), idx));
+                update_min(&mut best_visited_cross, (path_hits[idx], heavy_bucket, rng.next_u64(), idx));
             }
         }
-        unvisited_cross.sort_unstable();
-        visited_cross.sort_unstable();
-        for (_, _, idx) in unvisited_cross.into_iter().take(2) {
+        for (_, _, idx) in unvisited_cross.into_iter() {
             plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "cross_clause_unvisited_far_path" });
         }
 
         // 4. 已访问的远端路径与 >= 3 守卫子树轮转（按最低命中优先）。
         let cross_turn = rng.next_u64() % 3 == 0;
         if !cross_turn {
-            if let Some(&(_, _, _, _, idx)) = visited_same_clause.first() {
+            if let Some((_, _, _, _, idx)) = best_visited_same_clause {
                 plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "same_clause_far_path" });
             }
         }
@@ -379,16 +379,49 @@ impl DagCatalog {
                 kind: "same_path_guard_flip_ge3",
             });
         }
-        if let Some(&(_, _, _, idx)) = visited_cross.first() {
+        if let Some((_, _, _, idx)) = best_visited_cross {
             plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "cross_clause_far_path" });
         }
         if cross_turn {
-            if let Some(&(_, _, _, _, idx)) = visited_same_clause.first() {
+            if let Some((_, _, _, _, idx)) = best_visited_same_clause {
                 plan.push(PathJumpStep::CrossResidentPath { path_index: idx, kind: "same_clause_far_path" });
             }
         }
 
         plan
+    }
+}
+
+#[inline]
+fn update_min<T: Ord>(slot: &mut Option<T>, cand: T) {
+    if slot.as_ref().is_none_or(|cur| cand < *cur) {
+        *slot = Some(cand);
+    }
+}
+
+struct Top2<T> {
+    first: Option<T>,
+    second: Option<T>,
+}
+
+impl<T: Ord> Top2<T> {
+    fn new() -> Self {
+        Self { first: None, second: None }
+    }
+
+    #[inline]
+    fn push(&mut self, cand: T) {
+        match &self.first {
+            None => self.first = Some(cand),
+            Some(first) if cand < *first => {
+                self.second = self.first.replace(cand);
+            }
+            Some(_) => update_min(&mut self.second, cand),
+        }
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = T> {
+        self.first.into_iter().chain(self.second)
     }
 }
 

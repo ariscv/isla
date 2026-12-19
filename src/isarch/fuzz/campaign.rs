@@ -43,48 +43,125 @@ pub(super) struct FeedbackScheduler {
     scores: Vec<f64>,
     last_served: Vec<usize>,
     position: usize,
+    cached_order: Vec<usize>,
 }
 impl FeedbackScheduler {
     pub(super) fn new(scores: Vec<f64>) -> Self {
         assert!(!scores.is_empty());
         assert!(scores.iter().all(|s| s.is_finite() && *s > 0.0));
-        Self { counts: vec![0; scores.len()], last_served: vec![0; scores.len()], scores, position: 0 }
+        let len = scores.len();
+        let mut sched = Self {
+            counts: vec![0; len],
+            last_served: vec![0; len],
+            scores,
+            position: 0,
+            cached_order: (0..len).collect(),
+        };
+        sched.resort();
+        sched
     }
-    pub fn set_scores(&mut self, scores: Vec<f64>) {
-        assert_eq!(scores.len(), self.scores.len());
-        assert!(scores.iter().all(|s| s.is_finite() && *s > 0.0));
-        self.scores = scores;
+
+    #[inline]
+    fn cmp_classes(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        let len2 = 2 * self.counts.len();
+        let overdue_a = self.position.saturating_sub(self.last_served[a]) >= len2;
+        let overdue_b = self.position.saturating_sub(self.last_served[b]) >= len2;
+        overdue_b
+            .cmp(&overdue_a)
+            .then_with(|| {
+                if overdue_a && overdue_b {
+                    self.last_served[a].cmp(&self.last_served[b])
+                } else {
+                    ((self.counts[a] + 1) as f64 / self.scores[a])
+                        .total_cmp(&((self.counts[b] + 1) as f64 / self.scores[b]))
+                }
+            })
+            .then(a.cmp(&b))
     }
-    pub(super) fn order(&self) -> Vec<usize> {
-        let mut classes = (0..self.counts.len()).collect::<Vec<_>>();
-        let overdue = |index: usize| self.position.saturating_sub(self.last_served[index]) >= 2 * self.counts.len();
-        classes.sort_by(|&a, &b| {
-            overdue(b)
-                .cmp(&overdue(a))
+
+    fn resort(&mut self) {
+        let counts = &self.counts;
+        let scores = &self.scores;
+        let last_served = &self.last_served;
+        let position = self.position;
+        let len2 = 2 * counts.len();
+        self.cached_order.sort_by(|&a, &b| {
+            let overdue_a = position.saturating_sub(last_served[a]) >= len2;
+            let overdue_b = position.saturating_sub(last_served[b]) >= len2;
+            overdue_b
+                .cmp(&overdue_a)
                 .then_with(|| {
-                    if overdue(a) && overdue(b) {
-                        self.last_served[a].cmp(&self.last_served[b])
+                    if overdue_a && overdue_b {
+                        last_served[a].cmp(&last_served[b])
                     } else {
-                        ((self.counts[a] + 1) as f64 / self.scores[a])
-                            .total_cmp(&((self.counts[b] + 1) as f64 / self.scores[b]))
+                        ((counts[a] + 1) as f64 / scores[a]).total_cmp(&((counts[b] + 1) as f64 / scores[b]))
                     }
                 })
                 .then(a.cmp(&b))
         });
-        classes
+    }
+
+    fn reposition(&mut self, class: usize) {
+        if let Some(pos) = self.cached_order.iter().position(|&c| c == class) {
+            self.cached_order.remove(pos);
+        }
+        let insert_at = self.cached_order.partition_point(|&other| self.cmp_classes(other, class).is_lt());
+        self.cached_order.insert(insert_at, class);
+    }
+
+    pub fn set_scores(&mut self, scores: Vec<f64>) {
+        assert_eq!(scores.len(), self.scores.len());
+        assert!(scores.iter().all(|s| s.is_finite() && *s > 0.0));
+        self.scores = scores;
+        self.resort();
+    }
+
+    pub fn set_score(&mut self, class: usize, score: f64) {
+        assert!(score.is_finite() && score > 0.0);
+        if (self.scores[class] - score).abs() == 0.0 {
+            return;
+        }
+        self.scores[class] = score;
+        self.reposition(class);
+    }
+
+    pub(super) fn order_slice(&self) -> &[usize] {
+        &self.cached_order
+    }
+
+    #[cfg(test)]
+    pub(super) fn order(&self) -> Vec<usize> {
+        self.cached_order.clone()
     }
 
     pub(super) fn scheduled(&mut self, class: usize) {
         self.position += 1;
         self.counts[class] += 1;
         self.last_served[class] = self.position;
+        let len2 = 2 * self.counts.len();
+        if let Some(threshold) = self.position.checked_sub(len2) {
+            if threshold == 0 {
+                // 首次跨过 2*C 阈值时可能有多个初始类同时过期，一次性重排。
+                self.resort();
+                return;
+            }
+            // position 仅增 1，至多 1 个类的 last_served 恰好等于 threshold 而新晋过期。
+            if let Some(newly_overdue) = self.last_served.iter().position(|&t| t == threshold) {
+                self.reposition(newly_overdue);
+            }
+        }
+        self.reposition(class);
     }
 
     pub(super) fn grow(&mut self, initial_score: f64) {
         assert!(initial_score.is_finite() && initial_score > 0.0);
+        let new_idx = self.counts.len();
         self.counts.push(0);
         self.scores.push(initial_score);
         self.last_served.push(self.position);
+        // 类别总数变化会改变 2*C 过期阈值，同步重排一次。
+        self.cached_order.push(new_idx);
+        self.resort();
     }
 }
 
@@ -290,13 +367,19 @@ fn write_corpus_lineage(output: &Path, entries: &[Vec<CorpusEntry>]) {
     );
 }
 
-pub fn neighbors(parent: &ClassIdentity, classes: &[ClassIdentity], hits: &[usize]) -> Vec<usize> {
+fn neighbors_in_targets(
+    parent: &ClassIdentity,
+    targets: &[usize],
+    classes: &[ClassIdentity],
+    hits: &[usize],
+) -> Vec<usize> {
     assert_eq!(classes.len(), hits.len());
-    let mut candidates = classes
+    let mut candidates = targets
         .iter()
-        .enumerate()
-        .filter(|(_, key)| key.path_key() == parent.path_key() && *key != parent)
-        .map(|(index, key)| {
+        .copied()
+        .filter(|&index| &classes[index] != parent)
+        .map(|index| {
+            let key = &classes[index];
             assert_eq!(parent.guard_vector.len(), key.guard_vector.len());
             (
                 parent.guard_vector.bytes().zip(key.guard_vector.bytes()).filter(|(a, b)| a != b).count(),
@@ -307,6 +390,13 @@ pub fn neighbors(parent: &ClassIdentity, classes: &[ClassIdentity], hits: &[usiz
         .collect::<Vec<_>>();
     candidates.sort();
     candidates.into_iter().map(|(_, _, index)| index).collect()
+}
+
+#[cfg(test)]
+pub fn neighbors(parent: &ClassIdentity, classes: &[ClassIdentity], hits: &[usize]) -> Vec<usize> {
+    let targets: Vec<usize> =
+        classes.iter().enumerate().filter_map(|(i, key)| (key.path_key() == parent.path_key()).then_some(i)).collect();
+    neighbors_in_targets(parent, &targets, classes, hits)
 }
 
 fn targets_by_path(classes: &[ClassIdentity]) -> BTreeMap<(&str, u64), Vec<usize>> {
@@ -427,6 +517,7 @@ struct Schedule {
     path_hits: Vec<usize>,
     path_mutant_hits: Vec<usize>,
     path_exhausted: Vec<bool>,
+    unexhausted_paths_count: usize,
     path_priors: Vec<SemanticPriorClass>,
     class_priors: Vec<SemanticPriorClass>,
     prior_tracker: SemanticPriorTracker,
@@ -498,6 +589,7 @@ impl Schedule {
             path_hits: Vec::new(),
             path_mutant_hits: Vec::new(),
             path_exhausted: Vec::new(),
+            unexhausted_paths_count: 0,
             path_priors: Vec::new(),
             class_priors: vec![SemanticPriorClass::PlainAlu; classes],
             prior_tracker: SemanticPriorTracker::new(false),
@@ -576,6 +668,7 @@ impl Schedule {
         self.path_hits = vec![0; dag.paths.len()];
         self.path_mutant_hits = vec![0; dag.paths.len()];
         self.path_exhausted = dag.paths.iter().map(|m| !m.executable).collect();
+        self.unexhausted_paths_count = dag.executable_indices.len();
         let mut seeded_paths = BTreeSet::new();
         for class in directory.classes.keys() {
             if let Some(&pidx) = dag.by_key.get(&(class.clause_id.clone(), class.path_signature)) {
@@ -1603,7 +1696,7 @@ pub(super) fn run<B: BV>(
         .map(|budget| budget.div_ceil(classes.len()));
     let refresh_round = |state: &mut Schedule| {
         if state.rounds.needs_refresh {
-            let dag_open = path_jump_active && dag_catalog.has_unexhausted_paths(&state.path_exhausted);
+            let dag_open = path_jump_active && state.unexhausted_paths_count > 0;
             for parent in 0..state.classes.len() {
                 let targets = state.targets_for_class(parent);
                 let has_path_parent = dag_open && state.entries[parent].iter().any(|e| e.smt_parent_eligible);
@@ -1773,16 +1866,23 @@ pub(super) fn run<B: BV>(
                                 .map_or(attempt % 100 >= (100 - options.control_percent) as u64, |guided| {
                                     state.progress.completed + state.pending >= guided
                                 });
-                            let order = state.weighted.as_ref().map_or_else(
-                                || state.baseline.next_batch(state.classes.len()),
-                                FeedbackScheduler::order,
-                            );
+                            let baseline_order = if state.weighted.is_some() {
+                                Vec::new()
+                            } else {
+                                state.baseline.next_batch(state.classes.len())
+                            };
+                            let order_len =
+                                state.weighted.as_ref().map_or(baseline_order.len(), |w| w.order_slice().len());
                             let mut selected = None;
                             if !use_control && options.control_percent < 100 {
                                 let feedback_none = selection == &FeedbackSelection::None && !external_only;
                                 if path_jump_active {
-                                    for &parent in &order {
-                                        let dag_avail = dag_catalog.has_unexhausted_paths(&state.path_exhausted);
+                                    let dag_avail = state.unexhausted_paths_count > 0;
+                                    for pos in 0..order_len {
+                                        let parent = state
+                                            .weighted
+                                            .as_ref()
+                                            .map_or_else(|| baseline_order[pos], |w| w.order_slice()[pos]);
                                         let Some(entry) =
                                             state.select_path_jump_entry(parent, feedback_none, dag_avail)
                                         else {
@@ -1924,14 +2024,18 @@ pub(super) fn run<B: BV>(
                                     #[cfg(feature = "fuzz-simfuzz")]
                                     let simfuzz_hybrid_block_slot =
                                         simfuzz_hybrid_possible && attempt % 3 == simfuzz_slot_rem;
-                                    for &parent in &order {
+                                    for pos in 0..order_len {
+                                        let parent = state
+                                            .weighted
+                                            .as_ref()
+                                            .map_or_else(|| baseline_order[pos], |w| w.order_slice()[pos]);
                                         let base = &classes[parent];
                                         let targets = &targets_by_path[&base.path_key()];
                                         let is_available = |state: &Schedule, entry, target, op: MutationOperator| {
                                             state.eligible(parent, entry, target, op, quota)
                                                 && !state.generating.contains(&(parent, entry, target, op))
                                         };
-                                        let neighbor_list = neighbors(base, classes, &state.hits);
+                                        let neighbor_list = neighbors_in_targets(base, targets, classes, &state.hits);
 
                                         let smt_entry = if enabled_ops.contains(&MutationOperator::Smt) {
                                             state.select_parent_entry(
@@ -2911,7 +3015,11 @@ pub(super) fn run<B: BV>(
                                                         path_index,
                                                         ..
                                                     } => {
-                                                        state.path_exhausted[path_index] = true;
+                                                        if !state.path_exhausted[path_index] {
+                                                            state.path_exhausted[path_index] = true;
+                                                            state.unexhausted_paths_count =
+                                                                state.unexhausted_paths_count.saturating_sub(1);
+                                                        }
                                                     }
                                                     _ => (),
                                                 }

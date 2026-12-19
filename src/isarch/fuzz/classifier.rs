@@ -350,6 +350,7 @@ fn classify_with<B: BV>(
             Solvers::Single(solver) => visit(solver),
             Solvers::Scan(context) => with_path_solver(context, path, visit),
         }?;
+        #[allow(unused_mut)]
         if let Some(mut row) = candidate {
             if live {
                 #[cfg(not(all(feature = "fuzz-shadow", feature = "fuzz-prelude")))]
